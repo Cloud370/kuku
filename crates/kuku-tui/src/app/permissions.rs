@@ -8,6 +8,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use crate::jobs::{Job, Selection};
+use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap_bounded};
 use crate::theme::{ACCENT, MUTED, emphasis};
 
@@ -87,14 +88,11 @@ impl App {
         let Some(Modal::Permissions(editor)) = self.modal.as_mut() else {
             return;
         };
-        match key.code {
-            KeyCode::Up => editor.move_selection(-1),
-            KeyCode::Down => editor.move_selection(1),
-            KeyCode::Enter => {
-                let mode = MODES[editor.selected];
-                self.set_permission_mode(mode);
-            }
-            _ => {}
+        if let Some(offset) = Shortcut::list_offset(key) {
+            editor.move_selection(offset);
+        } else if Shortcut::ENTER.matches(key) {
+            let mode = MODES[editor.selected];
+            self.set_permission_mode(mode);
         }
     }
 
@@ -301,7 +299,7 @@ impl ApprovalEditor {
             ));
         }
         lines.push(Line::styled(
-            "↑↓ Select · Enter Apply · Tab Next request · Esc Close",
+            "↑↓ Select · Enter Apply · Tab/Shift+Tab Requests · Esc Close",
             emphasis(MUTED),
         ));
         frame.render_widget(Paragraph::new(lines), area);
@@ -523,7 +521,7 @@ impl App {
             item.request.id == editor.request_id
                 && item.request.conversation.as_str() == editor.address.agent
         }) else {
-            if key.code == KeyCode::Tab {
+            if Shortcut::tab_offset(key).is_some() {
                 self.open_approvals();
             } else {
                 self.problem("This approval is no longer waiting");
@@ -533,34 +531,35 @@ impl App {
         let approval = &approvals[index];
         let can_trust = ApprovalEditor::can_trust(approval, self.permission_mode);
         let last = if can_trust { 2 } else { 1 };
-        let choice = match key.code {
-            KeyCode::Up => {
-                editor.selected = editor.selected.min(last).saturating_sub(1);
-                None
-            }
-            KeyCode::Down => {
-                editor.selected = (editor.selected + 1).min(last);
-                None
-            }
-            KeyCode::Tab => {
-                let next = &approvals[(index + 1) % approvals.len()];
+        let choice = match (key.code, Shortcut::tab_offset(key)) {
+            (_, Some(offset)) => {
+                let index = (index as isize + offset).rem_euclid(approvals.len() as isize) as usize;
+                let next = &approvals[index];
                 editor.request_id = next.request.id.clone();
                 editor.address.agent = next.request.conversation.as_str().into();
                 editor.selected = 0;
                 editor.detail_offset.set(0);
                 None
             }
-            KeyCode::PageUp | KeyCode::PageDown => {
+            (KeyCode::Up, None) => {
+                editor.selected = editor.selected.min(last).saturating_sub(1);
+                None
+            }
+            (KeyCode::Down, None) => {
+                editor.selected = (editor.selected + 1).min(last);
+                None
+            }
+            (KeyCode::PageUp | KeyCode::PageDown, None) => {
                 let amount = if key.code == KeyCode::PageUp { -5 } else { 5 };
                 editor
                     .detail_offset
                     .set(editor.detail_offset.get().saturating_add_signed(amount));
                 None
             }
-            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+            (KeyCode::Enter, None) if Shortcut::ENTER.matches(key) => {
                 Some(APPROVAL_CHOICES[editor.selected.min(last)])
             }
-            KeyCode::Char(character)
+            (KeyCode::Char(character), None)
                 if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE =>
             {
                 match character {

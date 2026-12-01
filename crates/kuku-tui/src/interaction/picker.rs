@@ -19,19 +19,18 @@ impl App {
         let Some(Modal::Picker(picker)) = &mut self.modal else {
             return;
         };
-        if matches!(picker.kind, PickerKind::MessageActions) {
-            match key.code {
-                KeyCode::Tab | KeyCode::Right if key.modifiers.is_empty() => {
-                    picker.cycle_by(1);
-                    return;
-                }
-                KeyCode::Left if key.modifiers.is_empty() => {
-                    picker.cycle_by(-1);
-                    return;
-                }
-                _ => {}
+        if matches!(picker.kind, PickerKind::MessageActions | PickerKind::Images) {
+            let offset = match key.code {
+                KeyCode::Left if key.modifiers.is_empty() => Some(-1),
+                KeyCode::Right if key.modifiers.is_empty() => Some(1),
+                _ => None,
+            };
+            if let Some(offset) = offset {
+                picker.cycle_by(offset);
+                return;
             }
         }
+        let offset = Shortcut::list_offset(key);
         match key {
             key if Shortcut::ENTER.matches(key) => {
                 if let Some(choice) = picker.selected_choice() {
@@ -39,9 +38,6 @@ impl App {
                     let ticket = picker.ticket.id;
                     self.choose(kind, choice, ticket);
                 }
-            }
-            key if Shortcut::TAB.matches(key) && picker.kind == PickerKind::Images => {
-                picker.cycle_by(1);
             }
             key if Shortcut::TAB.matches(key) && picker.kind.completes_text() => {
                 match (&picker.kind, picker.selected_choice()) {
@@ -66,8 +62,6 @@ impl App {
                     _ => {}
                 }
             }
-            key if Shortcut::UP.matches(key) => picker.cycle_by(-1),
-            key if Shortcut::DOWN.matches(key) => picker.cycle_by(1),
             key if Shortcut::PAGE_UP.matches(key) && picker.kind.scrollable_header() => {
                 picker.header_top = picker.header_top.saturating_add_signed(-details_page);
             }
@@ -76,6 +70,7 @@ impl App {
             }
             key if Shortcut::PAGE_UP.matches(key) => picker.move_by(-page),
             key if Shortcut::PAGE_DOWN.matches(key) => picker.move_by(page),
+            _ if let Some(offset) = offset => picker.cycle_by(offset),
             _ if picker.kind.searchable()
                 && super::edit(&mut picker.query, key, self.modal_editor_width, false) =>
             {

@@ -9,6 +9,10 @@ impl App {
             return;
         }
         self.dismiss_confirmation();
+        if self.modal.is_none() && self.pane().transcript.browsing_edits() {
+            self.message_edit_navigation_key(key);
+            return;
+        }
         if self.modal.is_none()
             && Shortcut::PERMISSIONS.matches(key)
             && key.kind == KeyEventKind::Press
@@ -88,6 +92,8 @@ impl App {
         } else if self.pane().transcript.focused_rewind_group().is_some() {
             self.deactivate_context_focus();
             self.focus_composer();
+        } else if self.composer_focused() && self.cancel_message_edit() {
+            self.rewind_armed = None;
         } else if !self.pane_mut().transcript.close_notes() {
             self.rewind_escape();
             return;
@@ -99,6 +105,7 @@ impl App {
         if self.back_from_thinking_confirmation()
             || self.back_from_agent_setup()
             || self.back_from_history_jump()
+            || self.back_to_output()
         {
             return;
         }
@@ -144,7 +151,7 @@ impl App {
             self.text_selection.cancel_drag();
         }
         self.rewind_armed = None;
-        if matches!(&self.modal, Some(Modal::Help)) {
+        if matches!(&self.modal, Some(Modal::Help)) || self.pane().transcript.browsing_edits() {
             return;
         }
         let address = self.active.clone();

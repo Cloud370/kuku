@@ -55,6 +55,8 @@ Behavioral Prompt assets stay separate from context selection and provider trans
 
 ## Message rewind
 
+Each submitted message has its own history position, including when several inputs are admitted at one model step. Editing a message prepares a local draft. Sending it records the history rewind and replacement delivery together and retains the old branch. A model request already prepared for a branch keeps its original input. Previously merged entries keep their original history position.
+
 Rewinding to a finished Turn restores the conversation up to the end of that Turn while keeping the original branch in the same Session (reopening remembers whichever branch is active). The next request reuses the frozen provider prefix and compaction state from that Turn; actual cache TTL depends on the provider.
 
 Optional file restore reverts only verifiable edits made *after* the chosen Turn in the current branch, using versions logged by direct built-in `write_file` and `edit_file` calls (restoring prior contents or removing files created by those calls). Shell and script changes stay on disk, and files whose logged or current content cannot be verified are skipped. Switching back to a previously saved branch restores conversation only. [Terminal controls](../reference/cli.md#rewinding-and-branching) · [History API](../reference/server-api.md#snapshot-history-and-observation)

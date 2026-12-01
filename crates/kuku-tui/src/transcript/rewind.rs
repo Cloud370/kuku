@@ -1,8 +1,111 @@
-use super::{Body, Key, Transcript, Window};
+use super::{Anchor, AnchorLine, Body, HistoryRequest, Key, Reading, Transcript, Window};
+
+#[derive(Debug)]
+pub(super) struct RewindView {
+    previous: Option<Reading>,
+    pub(super) selected: Option<u64>,
+    advance_after_page: Option<bool>,
+}
 
 impl Transcript {
-    pub(crate) fn rewind_before(&self) -> Option<u64> {
-        self.recent.older
+    pub(crate) fn browsing_edits(&self) -> bool {
+        self.rewind_view.is_some()
+    }
+
+    pub(crate) fn selected_edit(&self) -> Option<u64> {
+        self.rewind_view.as_ref()?.selected
+    }
+
+    pub(crate) fn begin_edit_browsing(&mut self) {
+        self.rewind_view = Some(RewindView {
+            previous: self.reading.take(),
+            selected: None,
+            advance_after_page: None,
+        });
+    }
+
+    pub(crate) fn end_edit_browsing(&mut self) {
+        if let Some(view) = self.rewind_view.take() {
+            self.reading = view.previous;
+        }
+    }
+
+    pub(crate) fn move_edit_selection(
+        &mut self,
+        agent: &str,
+        older: bool,
+    ) -> Option<HistoryRequest> {
+        let view = self.rewind_view.as_mut()?;
+        let window = self
+            .reading
+            .as_ref()
+            .map_or(&self.recent, |reading| &reading.window);
+        let mut messages =
+            window
+                .records
+                .iter()
+                .filter_map(|record| match (&record.key, &record.body) {
+                    (Key::Event(id), Body::User { sender: None, .. })
+                        if record.owner.as_deref() == Some(agent) =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                });
+        let target = match (view.selected, older) {
+            (None, _) => messages.next_back(),
+            (Some(id), true) => messages.rev().find(|candidate| *candidate < id),
+            (Some(id), false) => messages.find(|candidate| *candidate > id),
+        };
+        if let Some(id) = target {
+            view.selected = Some(id);
+            let anchor = Anchor {
+                key: Key::Event(id),
+                line: AnchorLine::Body(0),
+            };
+            let reading = self.reading.get_or_insert_with(|| Reading {
+                window: self.recent.reading_copy(),
+                anchor: anchor.clone(),
+                newer: None,
+                rebase_after_page: false,
+                visible_through: None,
+                unseen: false,
+                manual: true,
+            });
+            reading.anchor = anchor;
+            None
+        } else if older {
+            let before = window.older?;
+            let key = window
+                .records
+                .first()
+                .map_or(Key::Event(before), |record| record.key.clone());
+            self.reading.get_or_insert_with(|| Reading {
+                window: self.recent.reading_copy(),
+                anchor: Anchor {
+                    key,
+                    line: AnchorLine::Body(0),
+                },
+                newer: None,
+                rebase_after_page: false,
+                visible_through: None,
+                unseen: false,
+                manual: true,
+            });
+            view.advance_after_page = Some(true);
+            Some(HistoryRequest::Older(before))
+        } else {
+            let after = self.reading.as_ref()?.newer?;
+            view.advance_after_page = Some(false);
+            Some(HistoryRequest::Newer(after))
+        }
+    }
+
+    pub(crate) fn edit_page_direction(&mut self) -> Option<bool> {
+        let view = self.rewind_view.as_mut()?;
+        view.advance_after_page
+            .take()
+            .or_else(|| view.selected.is_none().then_some(true))
     }
 
     pub(crate) fn invalidate_after_rewind(&mut self) {
@@ -10,6 +113,7 @@ impl Transcript {
         self.reset_pending_rewind_group_pages();
         self.reply_position = None;
         self.reading = None;
+        self.rewind_view = None;
         self.restore = None;
         self.recent = Window::default();
         self.current_execution = None;
@@ -18,6 +122,7 @@ impl Transcript {
         self.focused_rewind_group = None;
     }
 
+    #[cfg(test)]
     pub(crate) fn rewind_messages(&self, agent: &str) -> Vec<(u64, u64, String)> {
         self.recent
             .records

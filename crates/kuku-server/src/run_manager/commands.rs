@@ -26,11 +26,22 @@ impl RunManager {
         if replay_only && !replayed {
             return Err(ApiError::receipt_not_found());
         }
+        let original_message = match &command {
+            Command::Send {
+                original_message, ..
+            } => *original_message,
+            _ => None,
+        };
         let original_input = input
             .as_ref()
-            .map(|input| {
-                open.session
-                    .input_receipt_with_values(input, command.values())
+            .map(|input| match original_message {
+                Some(event_id) => {
+                    open.session
+                        .edited_input_receipt(input, command.values(), event_id)
+                }
+                None => open
+                    .session
+                    .input_receipt_with_values(input, command.values()),
             })
             .transpose()?
             .flatten();
@@ -60,16 +71,21 @@ impl RunManager {
                 values,
                 ..
             } => {
-                send(
-                    &open.session,
-                    input.expect("send has input"),
-                    create.as_deref(),
-                    config_patch.as_deref(),
-                    create_agent_if_missing,
-                    replayed,
-                    (&values, &images),
-                )
-                .await
+                let input = input.expect("send has input");
+                if replayed {
+                    deliver(&open.session, input, &values, original_message)
+                } else {
+                    send(
+                        &open.session,
+                        input,
+                        create.as_deref(),
+                        config_patch.as_deref(),
+                        create_agent_if_missing,
+                        original_message,
+                        (&values, &images),
+                    )
+                    .await
+                }
             }
             Command::CreateAgent { config } => {
                 open.session.create_agent(command_id, address, *config)
@@ -223,13 +239,10 @@ async fn send(
     create: Option<&AgentConfig>,
     patch: Option<&AgentConfig>,
     create_agent_if_missing: bool,
-    replayed: bool,
+    original_message: Option<u64>,
     attachments: (&[OutputReference], &[Vec<u8>]),
 ) -> kuku::Result<Receipt> {
     let (values, images) = attachments;
-    if replayed {
-        return session.send_with_values(input, values);
-    }
     let address = input.target.clone();
     let current = session.agent(&address);
     let initial = create.cloned().or_else(|| {
@@ -258,6 +271,18 @@ async fn send(
     }
     match update {
         Some(config) => session.send_configured_with_values(input, config, values),
+        None => deliver(session, input, values, original_message),
+    }
+}
+
+fn deliver(
+    session: &Session,
+    input: Input,
+    values: &[OutputReference],
+    original_message: Option<u64>,
+) -> kuku::Result<Receipt> {
+    match original_message {
+        Some(event_id) => session.send_edited(input, values, event_id),
         None => session.send_with_values(input, values),
     }
 }

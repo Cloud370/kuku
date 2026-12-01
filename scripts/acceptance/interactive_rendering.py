@@ -787,6 +787,11 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         assert reference["id"] != result["output_ref"]["id"], script_result
         terminal.press("s")
         terminal.expect("Name saved value")
+        terminal.type("Cancel this name")
+        terminal.press("\x1b")
+        terminal.expect(host_log, state="S Name", also=(page_range,), absent=("Name saved value",))
+        terminal.press("s")
+        terminal.expect("Name saved value")
         terminal.press("baseline\r")
         terminal.expect("Saved baseline")
         terminal.exit_cleanly()

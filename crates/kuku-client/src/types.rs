@@ -84,6 +84,9 @@ pub enum Action {
         text: String,
         /// The boundary where the Agent may accept the input.
         timing: Timing,
+        /// Rewind to before this committed message when accepting the edited input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_message: Option<u64>,
         /// Exact saved output references attached to the input.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         values: Vec<OutputReference>,

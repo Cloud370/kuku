@@ -223,9 +223,8 @@ fn messages_and_group_escape_do_not_arm_rewind_until_composer_escapes() {
     assert!(app.modal.is_none());
     assert!(app.rewind_armed.is_some());
     press(&mut app, KeyCode::Esc);
-    assert!(
-        matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::HistoryJump)
-    );
+    assert!(app.modal.is_none());
+    assert!(app.pane().transcript.browsing_edits());
 }
 
 #[test]

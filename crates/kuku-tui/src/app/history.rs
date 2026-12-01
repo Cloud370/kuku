@@ -1,52 +1,15 @@
 use std::collections::BTreeMap;
 
-use kuku_client::{Error, HistoryPage, RewindGroupPage};
+use kuku_client::{Error, RewindGroupPage};
 
 use crate::jobs::{Job, Selection};
 use crate::menu::{Choice, ChoiceKind, Picker, RewindLoad, Ticket};
-use crate::transcript::{HistoryRequest, RewindGroupRequest};
+use crate::transcript::{HistoryRequest, MAX_RECORDS, RewindGroupRequest};
 
 use super::App;
-use super::rewind::{
-    RewindWindow, bound_rewind_choices, rewind_choice, rewind_event_id, rewind_history_header,
-};
+use super::rewind::{rewind_event_id, rewind_history_header};
 
 impl App {
-    pub(super) fn apply_rewind_history_update(
-        &mut self,
-        selection: Selection,
-        ticket: Ticket,
-        before: u64,
-        result: Result<HistoryPage, Error>,
-    ) {
-        let choices = result.map(|page| {
-            let agent = &selection.target.agent;
-            let choices = page
-                .entries
-                .into_iter()
-                .filter(|entry| {
-                    entry.id < before
-                        && &entry.agent == agent
-                        && entry.kind == kuku_client::HistoryKind::User
-                })
-                .filter_map(|entry| {
-                    let turn = entry
-                        .details
-                        .get("turn_number")
-                        .and_then(serde_json::Value::as_u64)
-                        .or(entry.turn)?;
-                    Some(rewind_choice(
-                        entry.id,
-                        turn,
-                        entry.text.unwrap_or_default(),
-                    ))
-                })
-                .collect();
-            (choices, page.next_before)
-        });
-        self.apply_rewind_page(selection, ticket, Some(before), choices);
-    }
-
     pub(super) fn apply_rewind_page(
         &mut self,
         selection: Selection,
@@ -90,25 +53,16 @@ impl App {
                     .as_mut()
                     .expect("rewind history exists");
                 history.window_limited |= limited;
-                picker.header =
-                    rewind_history_header(&picker.kind, next_before, false, history.window_limited);
+                picker.header = rewind_history_header(next_before, false, history.window_limited);
             }
             Ok(_) => {
                 picker.problem = Some("History did not advance · ↑ at the top retries".into());
-                picker.header = rewind_history_header(
-                    &picker.kind,
-                    history.next_before,
-                    false,
-                    history.window_limited,
-                );
+                picker.header =
+                    rewind_history_header(history.next_before, false, history.window_limited);
             }
             Err(error) => {
-                picker.header = rewind_history_header(
-                    &picker.kind,
-                    history.next_before,
-                    false,
-                    history.window_limited,
-                );
+                picker.header =
+                    rewind_history_header(history.next_before, false, history.window_limited);
                 if before.is_none() {
                     picker.set_local(vec![Choice::new(
                         "Retry",
@@ -141,13 +95,24 @@ impl App {
         } else {
             self.pane_mut().history_in_flight = None;
             match result {
-                Ok(crate::jobs::LoadedHistory::Before(page)) => {
-                    self.pane_mut().transcript.apply_page(request, page)
+                Ok(loaded) => {
+                    let transcript = &mut self.pane_mut().transcript;
+                    match loaded {
+                        crate::jobs::LoadedHistory::Before(page) => {
+                            transcript.apply_page(request, page)
+                        }
+                        crate::jobs::LoadedHistory::After(page) => {
+                            transcript.apply_forward_page(request, page)
+                        }
+                    }
+                    if let Some(older) = transcript.edit_page_direction() {
+                        self.navigate_message_edits(older);
+                    }
                 }
-                Ok(crate::jobs::LoadedHistory::After(page)) => {
-                    self.pane_mut().transcript.apply_forward_page(request, page)
+                Err(error) => {
+                    self.pane_mut().transcript.edit_page_direction();
+                    self.problem(format!("History · {error} · scroll up to retry"));
                 }
-                Err(error) => self.problem(format!("History · {error} · scroll up to retry")),
             }
         }
     }
@@ -183,7 +148,8 @@ fn merge_rewind_choices(picker: &mut Picker, earlier: Vec<Choice>, pending_up: u
         }
     }
     let mut choices: Vec<_> = choices.into_values().collect();
-    let limited = bound_rewind_choices(&mut choices, selected, RewindWindow::Earlier);
+    let limited = choices.len() > MAX_RECORDS;
+    choices.truncate(MAX_RECORDS);
     let anchor = selected
         .and_then(|selected| {
             choices

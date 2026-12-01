@@ -130,6 +130,7 @@ enum AssistantView {
 pub(crate) struct Transcript {
     recent: Window,
     reading: Option<Reading>,
+    rewind_view: Option<rewind::RewindView>,
     restore: Option<(u64, Anchor, AutoActivity)>,
     details: ToolDetails,
     assistant_view: AssistantView,
@@ -659,6 +660,11 @@ impl Record {
             .map(str::to_owned);
         let body = match entry.kind {
             HistoryKind::User => Body::User {
+                steering: entry
+                    .details
+                    .get("steering")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 sender: entry
                     .details
                     .get("from")
@@ -915,15 +921,23 @@ impl Record {
             .is_none_or(|(stored, _)| *stored != cache_key)
         {
             let mut lines = match &self.body {
-                Body::User { sender, text } => {
+                Body::User {
+                    sender,
+                    text,
+                    steering,
+                } => {
                     let title = match sender {
                         Some(sender) => shorten(
                             &format!("From {}", single_line(sender)),
                             width.saturating_sub(usize::from(body_inset(width))),
                         ),
+                        None if *steering => self.turn_number.map_or_else(
+                            || "You · Steer".to_owned(),
+                            |number| format!("You · Steer · Turn {number}"),
+                        ),
                         None => "You".to_owned(),
                     };
-                    render_user(&title, text, width, user_turn)
+                    render_user(&title, text, width, user_turn.filter(|_| !steering))
                 }
                 Body::Assistant(_) if cache_key.in_timeline && self.reasoning_only() => {
                     render_rows(

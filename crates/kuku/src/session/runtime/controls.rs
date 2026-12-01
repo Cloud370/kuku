@@ -96,61 +96,16 @@ impl Session {
         let store = EventStore::open(self.events_path())?;
         let (after, controls) = store.rewind_facts(address, target_event_id)?;
         let visibility = RewindVisibility::new(&controls);
-        let target = store
-            .read_after(target_event_id.saturating_sub(1), 1)?
-            .into_iter()
-            .find(|event| event.id == target_event_id)
-            .ok_or_else(|| Error::InvalidArgument("rewind target is no longer available".into()))?;
-        let EventPayload::MessageUser {
-            conversation,
-            turn,
-            text,
-            job_delivery: false,
-            ..
-        } = &target.payload
-        else {
-            return Err(Error::InvalidArgument(
-                "rewind target is not a committed user message".into(),
-            ));
-        };
-        if conversation != address
-            || text != expected_text
-            || !visibility.includes(&target, Some(address))
-        {
-            return Err(Error::InvalidArgument(
-                "rewind target belongs to another Agent or is no longer visible".into(),
-            ));
-        }
+        let turn = rewind_target(
+            &store,
+            address,
+            target_event_id,
+            Some(expected_text),
+            &visibility,
+        )?;
 
-        let agent = state.agent(address)?;
-        let mut inputs = RewindInputs::default();
-        if !agent.accepted.is_empty() {
-            EventStore::visit_after_path(self.events_path(), after, |event| {
-                inputs.observe(&event, address, target_event_id, &visibility);
-                Ok(())
-            })?;
-        }
-        let removed_input_ids = agent
-            .accepted
-            .iter()
-            .map(|entry| &entry.input.command_id)
-            .filter(|id| inputs.removed.contains(*id))
-            .cloned()
-            .collect();
-        if rewind_blocked_except(agent, &removed_input_ids) {
-            return Err(Error::InvalidArgument(
-                "cannot rewind while this Agent is executing or has pending input".into(),
-            ));
-        }
-        let abandoned_turn = agent.snapshot.turn.filter(|_| {
-            agent.snapshot.status == AgentStatus::Interrupted
-                && !removed_input_ids.is_empty()
-                && agent.snapshot.permission.is_none()
-                && agent.permission_reply.is_none()
-                && agent.snapshot.question.is_none()
-                && agent.stopped_at.is_none()
-                && !state.cleanup_failures.contains_key(address)
-        });
+        let (removed_input_ids, abandoned_turn) =
+            self.validate_message_rewind(&state, address, after, target_event_id, &visibility)?;
         if restore_files
             && (state.jobs.has_active()
                 || state.agents.iter().any(|(candidate, agent)| {
@@ -200,15 +155,56 @@ impl Session {
                     command,
                     address: address.into(),
                     target_event_id,
-                    target_turn: *turn,
+                    target_turn: turn,
                     restore_files,
                     removed_input_ids: removed_input_ids.into_iter().collect(),
                     abandoned_turn,
                     warnings: warnings.clone(),
+                    replacement: None,
                 },
             )
         })?;
         Ok((state.commands[command_id].1.clone(), warnings))
+    }
+
+    pub(super) fn validate_message_rewind(
+        &self,
+        state: &State,
+        address: &str,
+        after: u64,
+        target_event_id: u64,
+        visibility: &RewindVisibility,
+    ) -> Result<(BTreeSet<String>, Option<u64>)> {
+        let agent = state.agent(address)?;
+        let mut inputs = RewindInputs::default();
+        if !agent.accepted.is_empty() {
+            EventStore::visit_after_path(self.events_path(), after, |event| {
+                inputs.observe(&event, address, target_event_id, visibility);
+                Ok(())
+            })?;
+        }
+        let removed_input_ids = agent
+            .accepted
+            .iter()
+            .map(|entry| &entry.input.command_id)
+            .filter(|id| inputs.removed.contains(*id))
+            .cloned()
+            .collect();
+        if rewind_blocked_except(agent, &removed_input_ids) {
+            return Err(Error::InvalidArgument(
+                "cannot rewind while this Agent is executing or has pending input".into(),
+            ));
+        }
+        let abandoned_turn = agent.snapshot.turn.filter(|_| {
+            agent.snapshot.status == AgentStatus::Interrupted
+                && !removed_input_ids.is_empty()
+                && agent.snapshot.permission.is_none()
+                && agent.permission_reply.is_none()
+                && agent.snapshot.question.is_none()
+                && agent.stopped_at.is_none()
+                && !state.cleanup_failures.contains_key(address)
+        });
+        Ok((removed_input_ids, abandoned_turn))
     }
 
     /// Explicitly authorize advancement of pending or interrupted work.
@@ -742,6 +738,41 @@ impl Session {
     }
 }
 
+pub(super) fn rewind_target(
+    store: &EventStore,
+    address: &str,
+    target_event_id: u64,
+    expected_text: Option<&str>,
+    visibility: &RewindVisibility,
+) -> Result<u64> {
+    let target = store
+        .read_after(target_event_id.saturating_sub(1), 1)?
+        .into_iter()
+        .find(|event| event.id == target_event_id)
+        .ok_or_else(|| Error::InvalidArgument("rewind target is no longer available".into()))?;
+    let EventPayload::MessageUser {
+        conversation,
+        turn,
+        text,
+        job_delivery: false,
+        ..
+    } = &target.payload
+    else {
+        return Err(Error::InvalidArgument(
+            "rewind target is not a committed user message".into(),
+        ));
+    };
+    if conversation != address
+        || expected_text.is_some_and(|expected| text != expected)
+        || !visibility.includes(&target, Some(address))
+    {
+        return Err(Error::InvalidArgument(
+            "rewind target belongs to another Agent or is no longer visible".into(),
+        ));
+    }
+    Ok(*turn)
+}
+
 pub(super) fn rewind_blocked(agent: &AgentState) -> bool {
     rewind_blocked_except(agent, &BTreeSet::new())
 }
@@ -761,8 +792,18 @@ impl RewindInputs {
         visibility: &RewindVisibility,
     ) {
         match &event.payload {
-            EventPayload::MessageUser { conversation, .. } if conversation == address => {
-                if event.id >= target && visibility.includes(event, Some(address)) {
+            EventPayload::MessageUser {
+                conversation,
+                delivery,
+                ..
+            } if conversation == address => {
+                let visible = event.id >= target && visibility.includes(event, Some(address));
+                if let Some(delivery) = delivery {
+                    self.last_accepted.remove(&delivery.command_id);
+                    if visible {
+                        self.removed.insert(delivery.command_id.clone());
+                    }
+                } else if visible {
                     self.removed.append(&mut self.last_accepted);
                 } else {
                     self.last_accepted.clear();
@@ -985,6 +1026,7 @@ mod rewind_guard_tests {
             removed_input_ids: vec!["rewound".into()],
             abandoned_turn: None,
             warnings: Vec::new(),
+            replacement: None,
         };
         let rewind = Record::from_event(&StoredEvent {
             id: 3,
@@ -1054,6 +1096,7 @@ mod rewind_guard_tests {
                     from: None,
                     images: Vec::new(),
                     job_delivery: false,
+                    delivery: None,
                 },
             },
         ];
@@ -1087,6 +1130,7 @@ mod rewind_guard_tests {
                     text: "same prompt".into(),
                     from: None,
                     job_delivery: false,
+                    delivery: None,
                     images: Vec::new(),
                 },
             },

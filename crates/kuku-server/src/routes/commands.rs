@@ -96,8 +96,16 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
             create_agent_if_missing,
             prompts_dir,
             bootstrap_skill,
+            original_message,
             ..
         } => {
+            if original_message.is_some()
+                && (create.is_some() || config_patch.is_some() || *create_agent_if_missing)
+            {
+                return Err(ApiError::invalid(
+                    "Editing a message requires an existing Agent",
+                ));
+            }
             let bootstrap = bootstrap_skill.is_some()
                 || create
                     .as_ref()

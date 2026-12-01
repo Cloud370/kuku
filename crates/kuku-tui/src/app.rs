@@ -112,6 +112,8 @@ pub(crate) struct Pane {
     pub(crate) exists: bool,
     pub(crate) title: String,
     pub(crate) draft: Editor,
+    edited_draft: Option<rewind::EditedDraft>,
+    edit_source: Option<(crate::menu::Ticket, u64)>,
     pub(crate) question_drafts: HashMap<String, Editor>,
     pub(crate) draft_revision: u64,
     pub(crate) transcript: Transcript,
@@ -458,7 +460,6 @@ pub(crate) struct App {
     pub(crate) modal_selection: TextSelection,
     pub(crate) pending: HashMap<String, PendingItem>,
     pub(crate) queued_draft_reads: HashSet<(Target, String)>,
-    pub(crate) rewind_drafts: HashMap<String, RewindDraft>,
     pub(crate) editor_width: usize,
     pub(crate) transcript_area: (usize, usize),
     pub(crate) delivery_area: Rect,
@@ -496,14 +497,6 @@ pub(crate) enum StartupSkills {
     Loading,
     Ready(Vec<String>),
     Unavailable,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RewindDraft {
-    pub(crate) address: Address,
-    pub(crate) draft: kuku_client::MessageDraft,
-    pub(crate) revision: u64,
-    pub(crate) restored: Option<bool>,
 }
 
 impl App {
@@ -544,7 +537,6 @@ impl App {
             modal_selection: TextSelection::default(),
             pending: HashMap::new(),
             queued_draft_reads: HashSet::new(),
-            rewind_drafts: HashMap::new(),
             editor_width: 80,
             transcript_area: (80, 16),
             delivery_area: Rect::ZERO,
@@ -821,9 +813,6 @@ impl App {
             Update::History(selection, request, result) => {
                 self.apply_history_update(selection, request, result);
             }
-            Update::RewindHistory(selection, ticket, before, result) => {
-                self.apply_rewind_history_update(selection, ticket, before, result);
-            }
             Update::RecallImageDraft(selection, event_id, result) => {
                 self.recalled_image_draft(selection, event_id, result);
             }
@@ -835,9 +824,6 @@ impl App {
             }
             Update::HistoryJump(selection, ticket, before, result) => {
                 self.apply_history_jump(selection, ticket, before, result);
-            }
-            Update::HistoryJumpDraft(selection, ticket, result) => {
-                self.history_jump_draft(selection, ticket, result);
             }
             Update::FileRewindPreview(selection, ticket, result) => {
                 self.history_jump_files(selection, ticket, result);

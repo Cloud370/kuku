@@ -38,11 +38,6 @@ pub(crate) enum ChoiceKind {
     CancelModelDefault,
     Thinking(Option<String>),
     Speed(crate::app::speed::SpeedAction),
-    RewindMessage {
-        event_id: u64,
-        turn: u64,
-        text: String,
-    },
     HistoryJumpLatest,
     HistoryJumpReview(kuku_client::HistoryDestination),
     MessageEntry(SelectedMessage),
@@ -93,6 +88,7 @@ impl ChoiceKind {
             Self::Command(
                 CommandMenu::Resume
                     | CommandMenu::Rewind
+                    | CommandMenu::Tree
                     | CommandMenu::Agents
                     | CommandMenu::Jobs
                     | CommandMenu::Model
@@ -116,7 +112,6 @@ impl ChoiceKind {
                 | Self::SetCurrentModelAsDefault
                 | Self::ConfirmModelDefault
                 | Self::CancelModelDefault
-                | Self::RewindMessage { .. }
                 | Self::MessageEntry(_)
                 | Self::MessageAction { .. }
                 | Self::RewindGroup { .. }
@@ -222,7 +217,6 @@ pub(crate) enum PickerKind {
     ValueActions,
     Images,
     Server,
-    Rewind,
     HistoryJump,
     Messages,
     MessageActions,
@@ -253,7 +247,6 @@ impl PickerKind {
             Self::Images => "Image quality",
             Self::ValueActions => "Saved value",
             Self::Server => "Service status",
-            Self::Rewind => "Rewind to message",
             Self::HistoryJump => "Conversation history",
             Self::Messages => "Operate on message",
             Self::MessageActions => "Message actions",
@@ -302,6 +295,12 @@ impl PickerKind {
 pub(crate) struct Ticket {
     pub(crate) id: u64,
     revision: u64,
+}
+
+impl Ticket {
+    pub(crate) fn initial(id: u64) -> Self {
+        Self { id, revision: 0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -610,10 +609,6 @@ pub(crate) enum RewindLoad {
         before: Option<u64>,
         pending_up: usize,
     },
-    Source {
-        event_id: u64,
-        turn: u64,
-    },
 }
 
 #[derive(Debug)]
@@ -631,16 +626,11 @@ pub(crate) enum PromptKind {
         selection: crate::jobs::Selection,
         input_command_id: String,
     },
-    RewindMessage {
-        event_id: u64,
-        text: String,
-        images: Vec<kuku_client::ImageAttachment>,
-        restore_files: bool,
-    },
     HistoryJump(Box<crate::app::history_jump::HistoryJumpPrompt>),
     SavePaste,
     SaveValue {
         output_id: Option<String>,
+        previous_output: Option<Box<crate::output::OutputViewer>>,
     },
 }
 
@@ -691,6 +681,7 @@ mod tests {
             "/new",
             "/resume",
             "/rewind",
+            "/tree",
             "/compact",
             "/speed",
             "/fast",
@@ -703,7 +694,7 @@ mod tests {
         ] {
             assert!(labels.contains(&retained));
         }
-        assert_eq!(20, choices.len());
+        assert_eq!(21, choices.len());
     }
 
     #[test]

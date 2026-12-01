@@ -127,7 +127,7 @@ impl SetupState {
 
     pub(in crate::setup) fn choose_service(&mut self, key: KeyEvent, settings: &Settings) {
         let choices = self.service_choices(settings);
-        if matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
+        if key.code == KeyCode::Enter {
             if let (Some(model), Some(tier)) =
                 (self.primary_model(), choices.get(self.models.cursor))
             {
@@ -234,7 +234,7 @@ impl SetupState {
         }
     }
     pub(in crate::setup) fn choose_advanced(&mut self, key: KeyEvent, settings: &Settings) {
-        if matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
+        if key.code == KeyCode::Enter {
             let Some(id) = self.primary_model() else {
                 return;
             };
@@ -289,7 +289,7 @@ impl SetupState {
     }
 
     pub(in crate::setup) fn edit_override(&mut self, key: KeyEvent) {
-        if matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
+        if key.code == KeyCode::Enter {
             let Some(id) = self.primary_model() else {
                 return;
             };

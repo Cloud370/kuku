@@ -1,47 +1,129 @@
-use kuku_client::{Action, Command, Error, MessageDraft, new_id};
+use kuku_client::{Error, ImageAttachment, MessageDraft, OutputReference};
 
-use super::{App, PendingItem, PendingStage, RewindDraft};
+use super::{App, Pane};
+use crate::editor::Editor;
 use crate::jobs::{Job, Selection};
 use crate::menu::{Choice, ChoiceKind, PickerKind, RewindHistory, RewindLoad, Ticket};
-use crate::text::{shorten, single_line};
-use crate::transcript::{HistoryRequest, MAX_BODY_BYTES, MAX_RECORDS};
+use crate::transcript::HistoryRequest;
 
 pub(crate) const REWIND_PAGE: usize = 12;
 const PREFETCH_UP_ROWS: usize = 2;
 
-pub(super) enum RewindWindow {
-    Recent,
-    Earlier,
+#[derive(Debug)]
+pub(super) struct EditedDraft {
+    event_id: u64,
+    editor: Editor,
+    images: Vec<super::images::DraftImage>,
+    recalled_images: Option<Vec<super::images::DraftImage>>,
+    values: Vec<(String, OutputReference)>,
+}
+
+impl Pane {
+    pub(crate) fn original_message(&self) -> Option<u64> {
+        self.edited_draft.as_ref().map(|draft| draft.event_id)
+    }
+
+    pub(super) fn start_edited_draft(
+        &mut self,
+        event_id: u64,
+        text: &str,
+        images: Vec<ImageAttachment>,
+    ) {
+        self.edited_draft = Some(EditedDraft {
+            event_id,
+            editor: std::mem::take(&mut self.draft),
+            images: std::mem::take(&mut self.draft_images),
+            recalled_images: self.recall_images.take(),
+            values: std::mem::take(&mut self.value_attachments),
+        });
+        self.restore_draft_images(text, images);
+    }
+
+    pub(super) fn finish_edited_draft(&mut self) -> Option<u64> {
+        let previous = self.edited_draft.take()?;
+        self.clear_draft_images();
+        self.draft = previous.editor;
+        self.draft_images = previous.images;
+        self.recall_images = previous.recalled_images;
+        self.value_attachments = previous.values;
+        self.draft_changed();
+        Some(previous.event_id)
+    }
 }
 
 impl App {
-    pub(crate) fn open_rewind_picker(&mut self) {
-        let selection = self.selection();
-        let mut next_before = self.pane().transcript.rewind_before();
-        let mut messages = self.pane().transcript.rewind_messages(&self.active.agent);
-        messages.sort_by_key(|(event_id, _, _)| *event_id);
-        let selected = messages.last().map(|(event_id, _, _)| *event_id);
-        let mut choices = messages
-            .into_iter()
-            .map(|(event_id, turn, text)| rewind_choice(event_id, turn, text))
-            .collect();
-        let window_limited = bound_rewind_choices(&mut choices, selected, RewindWindow::Recent);
-        if window_limited {
-            next_before = choices.first().and_then(rewind_event_id);
+    pub(crate) fn browse_message_edits(&mut self) {
+        let pane = self.pane();
+        if !pane.exists || pane.busy_or_waiting() {
+            self.problem("Open an idle Session to edit a past message");
+            return;
         }
-        let preload = self.pane().exists && choices.len() < REWIND_PAGE && next_before.is_some();
-        let picker = self.picker(PickerKind::Rewind, choices);
-        picker.rewind_history = Some(RewindHistory {
-            selection,
-            next_before,
-            load: RewindLoad::Idle,
-            window_limited,
-        });
-        picker.selected = picker.choice_count().saturating_sub(1);
-        picker.header = rewind_history_header(&picker.kind, next_before, false, window_limited);
-        if preload {
-            self.load_rewind_history(0);
+        if pane.original_message().is_some()
+            || pane.clipboard_ticket.is_some()
+            || pane.draft.recalled_image_event().is_some()
+            || pane.value_saving
+            || pane.sending
+        {
+            self.problem("Finish the current draft action before editing a past message");
+            return;
         }
+        if !self.require_service() {
+            return;
+        }
+        self.pane_mut().transcript.begin_edit_browsing();
+        self.navigate_message_edits(true);
+    }
+
+    pub(crate) fn navigate_message_edits(&mut self, older: bool) {
+        if self.pane().edit_source.is_some() || self.pane().history_in_flight.is_some() {
+            return;
+        }
+        let agent = self.active.agent.clone();
+        let request = self
+            .pane_mut()
+            .transcript
+            .move_edit_selection(&agent, older);
+        if let Some(request) = request {
+            self.pane_mut().history_in_flight = Some(request);
+            self.effects.push(Job::History(self.selection(), request));
+        } else if self.pane().transcript.selected_edit().is_none() {
+            self.pane_mut().transcript.end_edit_browsing();
+            self.problem("No earlier user messages");
+        }
+    }
+
+    pub(crate) fn scroll_message_edits(&mut self, amount: isize) {
+        let (width, height) = self.transcript_area;
+        if let Some(request) = self.pane_mut().transcript.scroll(amount, width, height)
+            && self.pane().history_in_flight.is_none()
+            && self.require_service()
+        {
+            self.pane_mut().history_in_flight = Some(request);
+            self.effects.push(Job::History(self.selection(), request));
+        }
+    }
+
+    pub(crate) fn cancel_message_edit(&mut self) -> bool {
+        let pane = self.pane_mut();
+        if pane.transcript.browsing_edits() {
+            pane.transcript.end_edit_browsing();
+            pane.edit_source = None;
+            return true;
+        }
+        pane.finish_edited_draft().is_some()
+    }
+
+    pub(crate) fn load_message_for_edit(&mut self) {
+        let Some(event_id) = self.pane().transcript.selected_edit() else {
+            return;
+        };
+        if self.pane().edit_source.is_some() || !self.require_service() {
+            return;
+        }
+        let ticket = Ticket::initial(self.modal_id());
+        self.pane_mut().edit_source = Some((ticket, event_id));
+        self.effects
+            .push(Job::RewindSource(self.selection(), ticket, event_id));
     }
 
     pub(crate) fn rewind_picker_current(&mut self, ticket: u64) -> bool {
@@ -49,9 +131,7 @@ impl App {
         let Some(super::Modal::Picker(picker)) = &self.modal else {
             return false;
         };
-        if !matches!(picker.kind, PickerKind::Rewind | PickerKind::HistoryJump)
-            || picker.ticket.id != ticket
-        {
+        if picker.kind != PickerKind::HistoryJump || picker.ticket.id != ticket {
             return false;
         }
         let current = picker
@@ -61,7 +141,7 @@ impl App {
         if !current {
             self.modal = None;
             self.effects.push(Job::ClosePicker);
-            self.problem("Selected history is no longer current · reopen rewind");
+            self.problem("Selected history is no longer current · reopen /tree");
         }
         current
     }
@@ -70,7 +150,7 @@ impl App {
         let Some(super::Modal::Picker(picker)) = &self.modal else {
             return false;
         };
-        if !matches!(picker.kind, PickerKind::Rewind | PickerKind::HistoryJump) {
+        if picker.kind != PickerKind::HistoryJump {
             return false;
         }
         if !self.rewind_picker_current(picker.ticket.id) {
@@ -79,13 +159,6 @@ impl App {
         let Some(super::Modal::Picker(picker)) = &mut self.modal else {
             return true;
         };
-        if picker
-            .rewind_history
-            .as_ref()
-            .is_some_and(|history| matches!(history.load, RewindLoad::Source { .. }))
-        {
-            return true;
-        }
         let pending_up = amount
             .unsigned_abs()
             .saturating_sub(picker.selected)
@@ -109,30 +182,6 @@ impl App {
         true
     }
 
-    pub(crate) fn load_rewind_source(&mut self, ticket: u64, event_id: u64, turn: u64) {
-        if !self.rewind_picker_current(ticket) || !self.require_service() {
-            return;
-        }
-        let Some(super::Modal::Picker(picker)) = &mut self.modal else {
-            return;
-        };
-        let Some(history) = &mut picker.rewind_history else {
-            return;
-        };
-        let source = RewindLoad::Source { event_id, turn };
-        if history.load == source {
-            return;
-        }
-        history.load = source;
-        let selection = history.selection.clone();
-        let selected = picker.selected;
-        let ticket = picker.begin_search();
-        picker.selected = selected;
-        picker.header = "Loading original message… · Esc cancels".into();
-        self.effects
-            .push(Job::RewindSource(selection, ticket, event_id));
-    }
-
     pub(super) fn apply_rewind_source_update(
         &mut self,
         selection: Selection,
@@ -143,38 +192,21 @@ impl App {
         if selection != self.selection() {
             return;
         }
-        let Some(super::Modal::Picker(picker)) = &mut self.modal else {
-            return;
-        };
-        if picker.ticket != ticket {
+        let pane = self.pane_mut();
+        if pane.edit_source != Some((ticket, event_id)) {
             return;
         }
-        let Some(history) = &mut picker.rewind_history else {
-            return;
-        };
-        let RewindLoad::Source {
-            event_id: expected,
-            turn,
-        } = history.load
-        else {
-            return;
-        };
-        if history.selection != selection || expected != event_id {
+        pane.edit_source = None;
+        if !pane.transcript.browsing_edits() {
             return;
         }
-        history.load = RewindLoad::Idle;
-        picker.loading = false;
         match result {
-            Ok(draft) => self.confirm_rewind_message(event_id, turn, draft),
-            Err(error) => {
-                picker.header = rewind_history_header(
-                    &picker.kind,
-                    history.next_before,
-                    false,
-                    history.window_limited,
-                );
-                picker.problem = Some(format!("Message · {error} · Enter retries"));
+            Ok(draft) => {
+                pane.transcript.end_edit_browsing();
+                pane.start_edited_draft(event_id, &draft.text, draft.images);
+                self.focus_composer();
             }
+            Err(error) => self.problem(format!("Could not load message · {error}")),
         }
     }
 
@@ -199,87 +231,6 @@ impl App {
         self.effects.push(Job::History(selection, request));
     }
 
-    pub(super) fn restore_rewind_draft(&mut self, draft: &mut RewindDraft) -> bool {
-        *draft.restored.get_or_insert_with(|| {
-            let Some(pane) = self.panes.get_mut(&draft.address) else {
-                return false;
-            };
-            if pane.draft_revision != draft.revision
-                || !pane.draft.text().is_empty()
-                || !pane.value_attachments.is_empty()
-            {
-                return false;
-            }
-            pane.restore_draft_images(&draft.draft.text, draft.draft.images.clone());
-            if self.active == draft.address {
-                self.deactivate_context_focus();
-                self.focus_composer();
-            }
-            true
-        })
-    }
-
-    pub(crate) fn rewind_message(
-        &mut self,
-        event_id: u64,
-        draft: MessageDraft,
-        restore_files: bool,
-    ) {
-        if !self.pane().draft.text().is_empty() || !self.pane().value_attachments.is_empty() {
-            self.problem("Clear the draft before editing a past message");
-            return;
-        }
-        self.issue_history_change(
-            Action::RewindMessage {
-                target_event_id: event_id,
-                text: draft.text.clone(),
-                draft_images: draft.images.clone(),
-                restore_files,
-            },
-            Some(draft),
-        );
-    }
-
-    pub(super) fn issue_history_change(&mut self, action: Action, draft: Option<MessageDraft>) {
-        if !self.require_service() {
-            return;
-        }
-        let address = self.active.clone();
-        let command = Command {
-            target: self.target(&address),
-            command_id: new_id(),
-            action,
-        };
-        let id = command.command_id.clone();
-        if let Some(draft) = draft {
-            self.pane_mut().draft.remember_draft(draft.clone());
-            if self.rewind_drafts.len() >= super::pending::MAX_REWIND_DRAFTS {
-                if let Some(oldest) = self.rewind_drafts.keys().next().cloned() {
-                    self.rewind_drafts.remove(&oldest);
-                }
-            }
-            self.rewind_drafts.insert(
-                id.clone(),
-                RewindDraft {
-                    address,
-                    draft,
-                    revision: self.pane().draft_revision,
-                    restored: None,
-                },
-            );
-        }
-        self.pending.insert(
-            id.clone(),
-            PendingItem {
-                command: command.clone(),
-                stage: PendingStage::Saving,
-                origin: Some(self.generation),
-            },
-        );
-        self.update_pending_delivery(&id);
-        self.effects.push(Job::Save(command));
-    }
-
     fn load_rewind_history(&mut self, pending_up: usize) {
         if !self.require_service() {
             return;
@@ -297,7 +248,6 @@ impl App {
                 *queued = (*queued).max(pending_up);
                 return;
             }
-            RewindLoad::Source { .. } => return,
             RewindLoad::Idle => {}
         }
         let Some(before) = history.next_before else {
@@ -312,85 +262,34 @@ impl App {
         let selected = picker.selected;
         let ticket = picker.begin_search();
         picker.selected = selected;
-        picker.header = rewind_history_header(&picker.kind, Some(before), true, window_limited);
-        let job = if picker.kind == PickerKind::HistoryJump {
-            Job::HistoryJump(selection, ticket, Some(before))
-        } else {
-            Job::RewindHistory(selection, ticket, before)
-        };
-        self.effects.push(job);
+        picker.header = rewind_history_header(Some(before), true, window_limited);
+        self.effects
+            .push(Job::HistoryJump(selection, ticket, Some(before)));
     }
 }
 
-pub(super) fn rewind_choice(event_id: u64, turn: u64, text: String) -> Choice {
-    Choice::new(
-        format!("Turn {turn}"),
-        shorten(&single_line(&text), 160),
-        ChoiceKind::RewindMessage {
-            event_id,
-            turn,
-            text,
-        },
-    )
-}
-
 pub(super) fn rewind_history_header(
-    kind: &PickerKind,
     next_before: Option<u64>,
     loading: bool,
     window_limited: bool,
 ) -> String {
-    let items = if *kind == PickerKind::HistoryJump {
-        "turns"
-    } else {
-        "messages"
-    };
     let status = if loading {
-        format!("Loading earlier {items}…")
+        "Loading earlier turns…"
     } else if next_before.is_some() {
-        format!("↑ at the top loads earlier {items}")
+        "↑ at the top loads earlier turns"
     } else {
-        format!("All earlier {items} loaded")
+        "All earlier turns loaded"
     };
     if window_limited {
-        format!("{status}\nHistory window limit reached · reopen rewind for recent {items}")
+        format!("{status}\nHistory window limit reached · reopen /tree for recent turns")
     } else {
-        status
+        status.into()
     }
-}
-
-pub(super) fn bound_rewind_choices(
-    choices: &mut Vec<Choice>,
-    selected: Option<u64>,
-    window: RewindWindow,
-) -> bool {
-    let mut bytes: usize = choices.iter().map(rewind_text_bytes).sum();
-    let mut limited = false;
-    while choices.len() > MAX_RECORDS || bytes > MAX_RECORDS * MAX_BODY_BYTES {
-        let removable = |choice: &Choice| rewind_event_id(choice) != selected;
-        let index = match window {
-            RewindWindow::Recent => choices.iter().position(removable),
-            RewindWindow::Earlier => choices.iter().rposition(removable),
-        }
-        // NOTE: Opening choices use bounded transcript bodies; later selections come from this already bounded window.
-        .expect("the selected message fits the rewind window");
-        bytes -= rewind_text_bytes(&choices.remove(index));
-        limited = true;
-    }
-    limited
 }
 
 pub(super) fn rewind_event_id(choice: &Choice) -> Option<u64> {
     match &choice.kind {
-        ChoiceKind::RewindMessage { event_id, .. } => Some(*event_id),
         ChoiceKind::HistoryJumpReview(destination) => Some(destination.point.event_id),
         _ => None,
-    }
-}
-
-fn rewind_text_bytes(choice: &Choice) -> usize {
-    match &choice.kind {
-        ChoiceKind::RewindMessage { text, .. } => text.len(),
-        _ => 0,
     }
 }

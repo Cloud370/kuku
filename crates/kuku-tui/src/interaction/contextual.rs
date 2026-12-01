@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyEvent;
 use kuku_client::Action;
 
 use crate::app::{App, KeyboardFocus};
@@ -13,14 +13,9 @@ impl App {
         }
         let request_focused = self.pane().keyboard_focus == KeyboardFocus::Request;
         if (self.pane().contextual_focus.active || request_focused)
-            && (Shortcut::TAB.matches(key)
-                || key.code == KeyCode::BackTab
-                || key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+            && let Some(offset) = Shortcut::tab_offset(key)
         {
-            return self.cycle_context_control(
-                key.code == KeyCode::BackTab
-                    || key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT),
-            );
+            return self.cycle_context_control(offset < 0);
         }
         if !self.pane().contextual_focus.active {
             return false;

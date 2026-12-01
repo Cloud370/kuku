@@ -364,3 +364,88 @@ fn assert_wire_prefix(original: &serde_json::Value, body: &serde_json::Value) {
         serde_json::to_vec(preserved).unwrap()
     );
 }
+
+#[tokio::test]
+async fn edited_send_rewinds_and_accepts_replacement_once() {
+    let root = tempfile::tempdir().unwrap();
+    let (model, mut calls) = mpsc::unbounded_channel();
+    let mut options = SessionOptions::new(
+        root.path(),
+        root.path().join("data"),
+        super::common::test_config(),
+    );
+    options.session_id = Some("edit-and-send".into());
+    options.model_adapter = Some(Arc::new(Model(model)));
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    for (id, prompt, answer) in [
+        ("kept", "keep this prompt", "keep this answer"),
+        ("old", "old prompt to edit", "old answer to replace"),
+    ] {
+        session.send(Input::new(id, "main", prompt)).unwrap();
+        next_call(&mut calls)
+            .await
+            .response
+            .send(Reply::Text(answer))
+            .unwrap();
+        ready(&session, AgentStatus::Idle).await;
+    }
+    let history = EventStore::replay(session.events_path()).unwrap();
+    let original = history.iter().find(|event| {
+        matches!(&event.payload, EventPayload::MessageUser { text, .. } if text == "old prompt to edit")
+    }).unwrap().id;
+    let edit = Input::new("edit", "main", "edited user prompt");
+    assert!(
+        session
+            .send_edited(edit.clone(), &[], original + 1)
+            .is_err()
+    );
+    assert!(session.receipt("edit").unwrap().is_none());
+    assert_eq!(
+        history.len(),
+        EventStore::replay(session.events_path()).unwrap().len()
+    );
+
+    let receipt = session.send_edited(edit.clone(), &[], original).unwrap();
+    assert_eq!(
+        receipt,
+        session.send_edited(edit.clone(), &[], original).unwrap()
+    );
+    assert!(
+        session
+            .send_edited(edit.clone(), &[], original + 1)
+            .is_err()
+    );
+    let edit_call = next_call(&mut calls).await;
+    let body = edit_call.request.body.to_string();
+    assert!(
+        body.contains("keep this prompt") && body.contains("keep this answer"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("old prompt to edit") && !body.contains("old answer to replace"),
+        "{body}"
+    );
+    assert_eq!(1, body.matches("edited user prompt").count(), "{body}");
+    edit_call.response.send(Reply::Text("new result")).unwrap();
+    ready(&session, AgentStatus::Idle).await;
+    session.close().await.unwrap();
+
+    let reopened = Session::open(options).await.unwrap();
+    assert_eq!(
+        Some(receipt),
+        reopened.edited_input_receipt(&edit, &[], original).unwrap()
+    );
+    assert_eq!(
+        InputStatus::Accepted,
+        reopened.input_status("main", "edit").unwrap()
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), calls.recv())
+            .await
+            .is_err()
+    );
+    reopened.close().await.unwrap();
+}

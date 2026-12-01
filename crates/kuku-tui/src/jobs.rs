@@ -90,12 +90,10 @@ pub(crate) enum Job {
     Refresh(Selection),
     RefreshProgress(Selection),
     History(Selection, HistoryRequest),
-    RewindHistory(Selection, Ticket, u64),
     RewindSource(Selection, Ticket, u64),
     QueuedDraft(Selection, String, crate::app::QueueAction),
     RecallImageDraft(Selection, u64),
     HistoryJump(Selection, Ticket, Option<u64>),
-    HistoryJumpDraft(Selection, u64, u64),
     FileRewindPreview(Selection, u64, u64),
     RewindGroupHistory(Selection, RewindGroupRequest),
     Find(Ticket, Search),
@@ -169,7 +167,6 @@ pub(crate) enum Update {
     Observation(Selection, Observation),
     Refreshed(Selection, Result<Box<Snapshot>, Error>),
     History(Selection, HistoryRequest, Result<LoadedHistory, Error>),
-    RewindHistory(Selection, Ticket, u64, Result<HistoryPage, Error>),
     QueuedDraft(
         Selection,
         String,
@@ -189,7 +186,6 @@ pub(crate) enum Update {
         Option<u64>,
         Result<HistoryDestinations, Error>,
     ),
-    HistoryJumpDraft(Selection, u64, Result<kuku_client::MessageDraft, Error>),
     FileRewindPreview(
         Selection,
         u64,
@@ -385,7 +381,7 @@ impl Jobs {
                 }
             }
             Job::ClosePicker => Self::abort(&mut self.finder),
-            history @ (Job::RewindHistory(..) | Job::RewindSource(..) | Job::HistoryJump(..)) => {
+            history @ (Job::RewindSource(..) | Job::HistoryJump(..)) => {
                 Self::abort(&mut self.finder);
                 if let Some(connection) = self.connection.clone() {
                     self.finder = Some(self.spawn(run_connected(history, connection)));
@@ -596,12 +592,6 @@ async fn run_connected(job: Job, connection: Connection) -> Update {
             let result = history::load(client, &selection.target, request).await;
             Update::History(selection, request, result)
         }
-        Job::RewindHistory(selection, ticket, before) => {
-            let result = client
-                .user_history(&selection.target, Some(before), crate::app::REWIND_PAGE)
-                .await;
-            Update::RewindHistory(selection, ticket, before, result)
-        }
         Job::RecallImageDraft(selection, event_id) => {
             let result = client.message_draft(&selection.target, event_id).await;
             Update::RecallImageDraft(selection, event_id, result)
@@ -619,10 +609,6 @@ async fn run_connected(job: Job, connection: Connection) -> Update {
                 .history_destinations(&selection.target, before, 24)
                 .await;
             Update::HistoryJump(selection, ticket, before, result)
-        }
-        Job::HistoryJumpDraft(selection, ticket, event_id) => {
-            let result = client.message_draft(&selection.target, event_id).await;
-            Update::HistoryJumpDraft(selection, ticket, result)
         }
         Job::FileRewindPreview(selection, ticket, event_id) => {
             let result = client

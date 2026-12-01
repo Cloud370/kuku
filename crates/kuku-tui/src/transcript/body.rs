@@ -9,6 +9,7 @@ use super::tool::Tool;
 pub(super) enum Body {
     User {
         sender: Option<String>,
+        steering: bool,
         text: String,
     },
     Assistant(String),

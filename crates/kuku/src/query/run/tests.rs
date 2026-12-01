@@ -281,6 +281,7 @@ async fn assert_prepared_handoff_after_rewind(target_before_handoff: bool, expec
                     text: "rewound target input".into(),
                     from: None,
                     job_delivery: false,
+                    delivery: None,
                     images: Vec::new(),
                 })
                 .unwrap(),
@@ -315,6 +316,7 @@ async fn assert_prepared_handoff_after_rewind(target_before_handoff: bool, expec
                     text: "rewound target input".into(),
                     from: None,
                     job_delivery: false,
+                    delivery: None,
                     images: Vec::new(),
                 })
                 .unwrap()
@@ -360,6 +362,7 @@ async fn assert_prepared_handoff_after_rewind(target_before_handoff: bool, expec
             text: "new input after rewind".into(),
             from: None,
             job_delivery: false,
+            delivery: None,
             images: Vec::new(),
         })
         .unwrap();

@@ -874,7 +874,7 @@ impl SetupState {
 
     pub(super) fn choose_thinking(&mut self, key: KeyEvent, settings: &Settings) {
         let choices = self.thinking_choices(settings);
-        if matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
+        if key.code == KeyCode::Enter {
             self.reasoning = choices.get(self.models.cursor).cloned();
             self.reasoning_changed = true;
             self.step = SetupStep::ReviewSettings;
@@ -884,7 +884,7 @@ impl SetupState {
     }
 
     pub(super) fn choose_output(&mut self, key: KeyEvent) {
-        if matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
+        if key.code == KeyCode::Enter {
             self.output = if self.models.cursor == 0 {
                 RequestedOutput::Text
             } else {

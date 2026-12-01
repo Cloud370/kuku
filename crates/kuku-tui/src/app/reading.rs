@@ -86,17 +86,25 @@ impl App {
             return;
         }
         if selection == self.selection() {
-            if let Some(Modal::Output(viewer)) = &mut self.modal {
-                if viewer.id == id {
-                    match result {
-                        Ok(chunk) => viewer.apply(chunk),
-                        Err(error) => {
-                            viewer.loading = false;
-                            viewer.problem = Some(format!("Saved output · {error} · R Retry"));
-                        }
+            let viewer = match &mut self.modal {
+                Some(Modal::Output(viewer)) => Some(viewer),
+                Some(Modal::Prompt(prompt)) => match &mut prompt.kind {
+                    crate::menu::PromptKind::SaveValue {
+                        previous_output, ..
+                    } => previous_output.as_mut(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(viewer) = viewer.filter(|viewer| viewer.id == id) {
+                match result {
+                    Ok(chunk) => viewer.apply(chunk),
+                    Err(error) => {
+                        viewer.loading = false;
+                        viewer.problem = Some(format!("Saved output · {error} · R Retry"));
                     }
-                    return;
                 }
+                return;
             }
         }
         let address = Address {

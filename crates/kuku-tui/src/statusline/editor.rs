@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -98,18 +98,18 @@ impl StatusLineEditor {
     }
 
     fn key(&mut self, key: KeyEvent) {
+        if let Some(offset) = Shortcut::list_offset(key) {
+            let count = Field::all().count() as isize;
+            self.selected = (self.selected as isize + offset).rem_euclid(count) as usize;
+            return;
+        }
         if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
             return;
         }
         match key.code {
-            KeyCode::Up | KeyCode::Down => {
-                let count = Field::all().count() as isize;
-                let step = if key.code == KeyCode::Up { -1 } else { 1 };
-                self.selected = (self.selected as isize + step).rem_euclid(count) as usize;
-            }
             KeyCode::Left => self.reorder(-1),
             KeyCode::Right => self.reorder(1),
-            KeyCode::Char(' ') => self.toggle(),
+            KeyCode::Char(' ') if key.kind == KeyEventKind::Press => self.toggle(),
             KeyCode::Char('r' | 'R') => {
                 self.layout = StatusLine::default();
                 self.selected = 0;

@@ -132,6 +132,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 用 `Session::read_agent_output(agent, output_id, &OutputRead)` 在 Agent 的权限内读取输出，或用 `Session::read_saved_agent_output` 读取已关闭 Session 的输出。通过 `Session::send_with_values` 或 `Session::send_configured_with_values` 提交已解析的 `OutputReference` 值，将这些引用绑定到输入。见[命名与分享语义](tools.md#命名会话值)。
 
+用 `Session::send_edited(input, values, event_id)` 从一条可见用户消息之前回退，并在同一次持久化操作中提交替代消息。用相同的命令 ID、替代消息和原事件重试，返回原接收回执。
+
 ## 调用程序
 
 ```bash

@@ -81,7 +81,10 @@ impl Transcript {
                 }
                 let id = MessageId::from_key(&record.key)?;
                 let (label, detail) = match &record.body {
-                    Body::User { text, .. } => ("User".into(), text.clone()),
+                    Body::User { text, steering, .. } => (
+                        if *steering { "User · Steer" } else { "User" }.into(),
+                        text.clone(),
+                    ),
                     Body::Interrupted(text) if text.trim().is_empty() => return None,
                     Body::Assistant(text) | Body::Interrupted(text) => {
                         let detail = if text.is_empty() {

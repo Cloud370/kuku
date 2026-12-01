@@ -70,13 +70,15 @@ Press `Enter` to review the image quality above the draft. **Compressed** is sel
 
 An image stays in the draft until you send it. When the selected model cannot accept images, kuku keeps the draft so you can switch models or remove the attachments.
 
-### Rewinding and branching
+### Editing messages and switching branches
 
-When the Agent is idle, press `Ctrl+G` or run `/rewind` (or `/jump`) to open conversation history. Active Turns and saved branches appear in chronological order with the latest Turn selected; scroll up to load older Turns.
+When the Agent is idle, press `Ctrl+G` or run `/tree` (or `/jump`) to open conversation history. Active Turns and saved branches appear in chronological order with the latest Turn selected; scroll up to load older Turns.
 
-Select a completed Turn and press `Enter` twice to switch back to that point (preserving its reply and tool results). If the composer is empty, the original prompt loads as a draft; existing drafts are kept. Select any **Saved** entry in the same list to return to a prior branch.
+Select a completed Turn and press `Enter` twice to switch back to that point (preserving its reply and tool results). The composer keeps the current draft. Select any **Saved** entry in the same list to return to a prior branch.
 
 Workspace files stay unchanged by default. When rewinding to an earlier Turn on the current branch, press `Space` on the confirmation screen to preview restorable files and line diffs; `Enter` switches the conversation and applies those file changes. [How rewind works](../how-it-works/sessions.md#message-rewind)
+
+Double `Esc` from an idle, empty composer or run `/rewind` to highlight a user message in the transcript. Left and Right move between messages. Press `Enter` to edit the original message and attachments as a draft. `Esc` cancels the edit and restores the prior draft. Sending the edit starts a branch immediately before the selected message.
 
 ### Keybindings and controls
 
@@ -84,7 +86,7 @@ Workspace files stay unchanged by default. When rewinding to an earlier Turn on 
 |---|---|
 | `Ctrl+C` | Clear the current draft (or exit TUI when the draft is empty; active server work continues). Inside an edit dialog, clears only that field. |
 | `Shift+Enter` or `Ctrl+J` | Insert a newline in the draft. |
-| `Esc` | Close an overlay or leave focused controls without submitting; with the composer focused, interrupt the running Turn. Closing a reply editor preserves the reply draft. When idle with an empty composer, press `Esc` twice to open conversation history. |
+| `Esc` | Close an overlay or leave focused controls without submitting; with the composer focused, interrupt the running Turn. Closing a reply editor preserves the reply draft. When idle with an empty composer, press `Esc` twice to locate a past user message. |
 | `Ctrl+P` or `F1` | Show shortcut help and how to ask about kuku. The draft stays open. |
 | `/` (on empty draft) or `Ctrl+P` then `/` | Search slash commands and Skills above the composer. Picking a Skill inserts an editable `/skill:NAME` prefix. |
 | `@` or `Tab` | Complete workspace-relative file paths into the draft. |
@@ -99,8 +101,10 @@ Workspace files stay unchanged by default. When rewinding to an earlier Turn on 
 | Mouse drag | Highlight text and copy to clipboard on release. |
 | Wheel, `Page Up` / `Page Down` | Scroll the transcript. |
 | `Ctrl+End` or `Alt+↑` | Jump back to the latest output and resume auto-follow. `Alt+↑` acts here when reading the transcript. |
-| `↑` / `↓` in composer | Move across multi-line drafts, then scroll at edges. `Ctrl+↑` / `Ctrl+↓` browse sent prompt history. With the queue focused, plain arrow keys select a queued message. |
-| `exit` or `quit` | Submitting a bare lowercase `exit` or `quit` with no attachments opens **Exit kuku?** (`Y` to exit, `Esc` to keep editing). |
+| `↑` / `↓` in composer | Move within the draft. From an empty composer, Up recalls the last sent message. Scroll the transcript with Page Up or the wheel. `Ctrl+↑` / `Ctrl+↓` browse sent prompt history. With the queue focused, plain arrow keys select a queued message. |
+| `exit` or `quit` | Submitting a bare lowercase `exit` or `quit` with no attachments opens **Exit kuku?** (`Enter` to exit, `Esc` to keep editing). |
+
+In panels, `↑` / `↓` move through choices, `Enter` applies the focused action, and `Esc` goes back or closes the panel. `Tab` / `Shift+Tab` move between choices or controls. Actions, paths, and service-tier completion use `Tab` to complete text. In tool approvals, `Tab` / `Shift+Tab` switch between pending requests. Read-only output uses the arrow and page keys to scroll.
 
 Clicking rows in picker modals highlights them; clicking can also switch Agents/Sessions, open model input, or inspect messages and retained outputs. Applying model/thinking changes, permission decisions, or service restarts still requires `Enter`.
 
@@ -112,7 +116,8 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 |---|---|---|
 | `/new` | `/new-session` | Open a fresh draft (previous Sessions remain accessible). |
 | `/resume` | `/sessions` | Browse and switch to an existing Session in this workspace. |
-| `/rewind` | `/backtrack`, `/jump` | Open conversation history and switch to a selected Turn. |
+| `/rewind` | `/backtrack` | Locate and edit a past user message in the transcript. Sending applies the edit to a new branch. |
+| `/tree` | `/jump` | Browse conversation branches and continue after a selected Turn. |
 | `/compact` | `/compress`, `/summarize` | Compact older context for the selected Agent once idle (also `/compact retry` and `/compact undo`). |
 | `/agents` | `/agent`, `/subagents` | Search Session Agents, switch recipients, or create an Agent. |
 | `/jobs` | `/job`, `/ps` | List background Jobs for the selected Agent, read live output, or cancel (`/jobs cancel <id>`). |

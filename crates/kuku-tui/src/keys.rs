@@ -51,7 +51,7 @@ impl Shortcut {
     );
     pub(crate) const CLEAR: Self = Self::control('c', "Ctrl+C");
     pub(crate) const RECONNECT: Self = Self::control('r', "Ctrl+R");
-    pub(crate) const REWIND: Self = Self::control('g', "Ctrl+G");
+    pub(crate) const HISTORY_BRANCHES: Self = Self::control('g', "Ctrl+G");
     pub(crate) const MODEL: Self = Self::control('l', "Ctrl+L");
     pub(crate) const MODEL_DEFAULT: Self =
         Self::new(KeyCode::Char('d'), KeyModifiers::ALT, "Alt+D");
@@ -68,6 +68,25 @@ impl Shortcut {
             KeyEventKind::Press => true,
             KeyEventKind::Release => false,
             KeyEventKind::Repeat => !matches!(key.code, KeyCode::Esc | KeyCode::Enter),
+        }
+    }
+
+    pub(crate) fn tab_offset(key: KeyEvent) -> Option<isize> {
+        match (key.code, key.modifiers) {
+            (KeyCode::Tab, KeyModifiers::NONE) => Some(1),
+            (KeyCode::Tab | KeyCode::BackTab, KeyModifiers::SHIFT)
+            | (KeyCode::BackTab, KeyModifiers::NONE) => Some(-1),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn list_offset(key: KeyEvent) -> Option<isize> {
+        if Self::UP.matches(key) {
+            Some(-1)
+        } else if Self::DOWN.matches(key) {
+            Some(1)
+        } else {
+            Self::tab_offset(key)
         }
     }
 

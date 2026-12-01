@@ -65,6 +65,21 @@ impl Session {
             .retry(&input.command_id, &digest)
     }
 
+    /// Verify a replacement input and its original message against a committed receipt.
+    pub fn edited_input_receipt(
+        &self,
+        input: &Input,
+        values: &[OutputReference],
+        original_message: u64,
+    ) -> Result<Option<Receipt>> {
+        let digest = edited_input_fingerprint(input, values, original_message)?;
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .retry(&input.command_id, &digest)
+    }
+
     /// Verify an authorization reply receipt without committing or resuming its action.
     pub fn reply_permission_receipt(
         &self,
@@ -140,6 +155,15 @@ pub(super) fn input_fingerprint_with_values(
             .map_err(|error| Error::InvalidArgument(error.to_string()))?;
     }
     fingerprint(&("send", input, values))
+}
+
+pub(super) fn edited_input_fingerprint(
+    input: &Input,
+    values: &[OutputReference],
+    original_message: u64,
+) -> Result<String> {
+    let delivery = input_fingerprint_with_values(input, values)?;
+    fingerprint(&("send_edited", original_message, delivery))
 }
 
 pub(super) fn permission_fingerprint(

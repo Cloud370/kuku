@@ -23,6 +23,7 @@ impl Transcript {
             items: &self.detail_items,
             notes: self.notes.as_ref(),
         };
+        let selected_edit = self.selected_edit().map(Key::Event);
         let (blocks, start, following) = if let Some(reading) = &mut self.reading {
             let blocks = reading.window.blocks(layout);
             if std::mem::take(&mut reading.rebase_after_page) {
@@ -174,7 +175,17 @@ impl Transcript {
                 row_insets.push(row.text_insets());
                 self.visible_links
                     .extend(row.links.into_iter().map(|link| (lines.len(), link)));
-                lines.push(row.line);
+                let line = if selected_edit.as_ref() == Some(block.key) {
+                    let style = crate::theme::focused_row();
+                    let mut line = row.line.style(style);
+                    for span in &mut line.spans {
+                        span.style = span.style.patch(style);
+                    }
+                    line
+                } else {
+                    row.line
+                };
+                lines.push(line);
             }
             let placeholder = 1 + block.note_height();
             if following

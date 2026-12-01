@@ -151,16 +151,39 @@ impl Session {
             .map(|entry| entry.input.command_id.clone())
             .collect::<Vec<_>>();
         self.accept(state, address, inputs, Some(turn), &message_input_ids)?;
-        EventStore::open(self.events_path())?.append(EventPayload::MessageUser {
-            turn,
-            ts: timestamp()?,
-            conversation: address.into(),
-            text: source.message_text(input_text(inputs)),
-            from: source.agent_address().map(str::to_owned),
-            job_delivery: source.is_job_delivery(),
-            images: images_for_inputs(inputs),
-        })?;
+        self.append_admitted_messages(address, turn, inputs.iter(), true)?;
         Ok(Some(source))
+    }
+
+    fn append_admitted_messages<'a>(
+        &self,
+        address: &str,
+        turn: u64,
+        inputs: impl Iterator<Item = &'a QueuedDelivery>,
+        steering: bool,
+    ) -> Result<()> {
+        let ts = timestamp()?;
+        EventStore::open(self.events_path())?.append_batch(|_| {
+            Ok(inputs
+                .map(|entry| {
+                    let source = &entry.input.source;
+                    EventPayload::MessageUser {
+                        turn,
+                        ts: ts.clone(),
+                        conversation: address.into(),
+                        text: source.message_text(input_text(std::slice::from_ref(entry))),
+                        from: source.agent_address().map(str::to_owned),
+                        job_delivery: source.is_job_delivery(),
+                        delivery: Some(crate::event::types::MessageDelivery {
+                            command_id: entry.input.command_id.clone(),
+                            steering,
+                        }),
+                        images: entry.input.images.clone(),
+                    }
+                })
+                .collect())
+        })?;
+        Ok(())
     }
 
     pub(crate) fn require_execution(&self, address: &str, execution: u64) -> Result<()> {
@@ -264,11 +287,12 @@ impl Session {
         if reply.is_some() {
             source_turns.extend(turn);
         }
-        let persisted_messages = user_message_texts(self.events_path(), address, &source_turns)?;
+        let persisted_messages =
+            persisted_user_messages(self.events_path(), address, &source_turns)?;
         let (text, skip_user_message, resume_input_turn, message_input_ids) = if reply.is_some() {
             let resume_input_turn = inputs.last().and_then(|entry| entry.accepted_turn).or(turn);
             let text = resume_input_turn
-                .and_then(|source_turn| persisted_messages.get(&source_turn).cloned())
+                .and_then(|source_turn| persisted_messages.texts.get(&source_turn).cloned())
                 .unwrap_or_else(|| input_text(&inputs));
             (text, true, resume_input_turn, Vec::new())
         } else {
@@ -281,10 +305,7 @@ impl Session {
                         message_input_ids.push(entry.input.command_id.clone());
                     }
                     InputStatus::Accepted => {
-                        let persisted = entry.accepted_turn.is_some_and(|source_turn| {
-                            persisted_messages.contains_key(&source_turn)
-                        });
-                        if !persisted {
+                        if !persisted_messages.contains(entry) {
                             prompt_inputs.push(entry.clone());
                             message_input_ids.push(entry.input.command_id.clone());
                         }
@@ -300,7 +321,7 @@ impl Session {
             if prompt_inputs.is_empty() && !inputs.is_empty() {
                 let resume_input_turn = inputs.last().and_then(|entry| entry.accepted_turn);
                 if let Some(source_turn) = resume_input_turn {
-                    if let Some(text) = persisted_messages.get(&source_turn) {
+                    if let Some(text) = persisted_messages.texts.get(&source_turn) {
                         (text.clone(), true, Some(source_turn), Vec::new())
                     } else {
                         let message_input_ids = inputs
@@ -341,12 +362,23 @@ impl Session {
         } else {
             self.accept(&mut state, address, &inputs, None, &message_input_ids)?
         };
+        let saved_batch = !skip_user_message && message_input_ids.len() > 1;
+        if saved_batch {
+            let inputs = inputs
+                .iter()
+                .filter(|entry| message_input_ids.contains(&entry.input.command_id));
+            self.append_admitted_messages(address, turn, inputs, false)?;
+        }
         Ok(Some(TurnWork {
             config,
             text,
             images,
-            skip_user_message,
-            resume_input_turn,
+            skip_user_message: skip_user_message || saved_batch,
+            resume_input_turn: if saved_batch {
+                Some(turn)
+            } else {
+                resume_input_turn
+            },
             source,
             skills: input_skills(&inputs),
             reply,
@@ -483,37 +515,77 @@ fn input_text(entries: &[QueuedDelivery]) -> String {
         .join("\n\n")
 }
 
-fn user_message_texts(
+#[derive(Default)]
+struct PersistedUserMessages {
+    texts: HashMap<u64, String>,
+    unwritten: HashMap<u64, HashSet<String>>,
+}
+
+impl PersistedUserMessages {
+    fn contains(&self, entry: &QueuedDelivery) -> bool {
+        entry.accepted_turn.is_some_and(|turn| {
+            self.texts.contains_key(&turn)
+                && !self
+                    .unwritten
+                    .get(&turn)
+                    .is_some_and(|commands| commands.contains(&entry.input.command_id))
+        })
+    }
+}
+
+fn persisted_user_messages(
     events_path: &std::path::Path,
     address: &str,
     turns: &HashSet<u64>,
-) -> Result<HashMap<u64, String>> {
-    let mut after = 0;
-    let mut texts = HashMap::new();
+) -> Result<PersistedUserMessages> {
+    let mut messages = PersistedUserMessages::default();
     if turns.is_empty() {
-        return Ok(texts);
+        return Ok(messages);
     }
-    loop {
-        let events = EventStore::read_page(events_path, after, 256)?;
-        if events.is_empty() {
-            break;
-        }
-        for event in events {
-            after = event.id;
-            if let EventPayload::MessageUser {
-                conversation,
-                turn: event_turn,
-                text: event_text,
-                ..
-            } = event.payload
+    EventStore::visit_after_path(events_path, 0, |event| {
+        match event.payload {
+            EventPayload::Unknown(ref value)
+                if value["record"]["operation"] == "inputs_accepted"
+                    && value["record"]["address"] == address =>
             {
-                if conversation == address && turns.contains(&event_turn) {
-                    texts.insert(event_turn, event_text);
+                if let Some(Record::InputsAccepted {
+                    turn,
+                    message_input_ids,
+                    ..
+                }) = Record::from_event(&event)?
+                {
+                    let turn = turn.unwrap_or(event.id);
+                    if turns.contains(&turn) {
+                        messages
+                            .unwritten
+                            .entry(turn)
+                            .or_default()
+                            .extend(message_input_ids);
+                    }
                 }
             }
+            EventPayload::MessageUser {
+                conversation,
+                turn,
+                text,
+                delivery,
+                ..
+            } if conversation == address && turns.contains(&turn) => {
+                messages.texts.insert(turn, text);
+                if let Some(delivery) = delivery {
+                    if let Some(commands) = messages.unwritten.get_mut(&turn) {
+                        commands.remove(&delivery.command_id);
+                    }
+                } else {
+                    // Older journals recorded a single message for the whole admission.
+                    messages.unwritten.remove(&turn);
+                }
+            }
+            _ => {}
         }
-    }
-    Ok(texts)
+        Ok(())
+    })?;
+    Ok(messages)
 }
 
 pub(super) fn input_model_text<'a>(text: &'a str, values: &[OutputReference]) -> Cow<'a, str> {

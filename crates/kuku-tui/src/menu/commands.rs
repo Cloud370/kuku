@@ -5,6 +5,7 @@ pub(crate) enum CommandMenu {
     New,
     Resume,
     Rewind,
+    Tree,
     Agents,
     Jobs,
     Compact,
@@ -29,6 +30,7 @@ impl CommandMenu {
         Self::New,
         Self::Resume,
         Self::Rewind,
+        Self::Tree,
         Self::Agents,
         Self::Jobs,
         Self::Compact,
@@ -85,11 +87,12 @@ impl CommandMenu {
                 "Find a Session in this workspace",
                 None,
             ),
-            Self::Rewind => (
-                "rewind",
-                &["backtrack", "jump"],
-                "Edit a past message or return to a branch",
-                Some(Shortcut::REWIND),
+            Self::Rewind => ("rewind", &["backtrack"], "Edit a past user message", None),
+            Self::Tree => (
+                "tree",
+                &["jump"],
+                "Return to a completed Turn or saved branch",
+                Some(Shortcut::HISTORY_BRANCHES),
             ),
             Self::Agents => (
                 "agents",

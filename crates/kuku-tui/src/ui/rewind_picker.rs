@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::REWIND_PAGE;
 use crate::app::history_jump::{HistoryJumpPrompt, Preview};
 use crate::markup::render_literal;
-use crate::menu::{ChoiceKind, Picker, PickerKind, Prompt, PromptKind};
+use crate::menu::{ChoiceKind, Picker, Prompt, PromptKind};
 use crate::text::{shorten, single_line};
 use crate::theme::{
     ACCENT, ERROR, MUTED, TURN_CARD, TURN_RULE, WARNING, emphasis, focused_row, panel,
@@ -34,7 +34,6 @@ pub(super) fn render(
     picker: &mut Picker,
 ) -> (usize, usize, usize) {
     let width = inner.width as usize;
-    let all_turns = picker.kind == PickerKind::HistoryJump;
     let overview = u16::from(inner.height >= 7);
     let preview_rows = if inner.height >= 12 {
         5
@@ -55,11 +54,7 @@ pub(super) fn render(
     let muted = Style::new().fg(MUTED);
     frame.render_widget(
         Paragraph::new(message_row(
-            if all_turns {
-                "  Branch    Message"
-            } else {
-                "  Message"
-            },
+            "  Branch    Message",
             "Turn",
             width,
             muted,
@@ -83,7 +78,6 @@ pub(super) fn render(
         let style = if selected { focused_row() } else { panel() };
         let prefix = if selected { "› " } else { "  " };
         let (message, turn) = match &choice.kind {
-            ChoiceKind::RewindMessage { turn, .. } => (choice.detail.clone(), turn.to_string()),
             ChoiceKind::HistoryJumpReview(destination) => {
                 let branch = if destination.current_branch {
                     "Current"
@@ -107,32 +101,20 @@ pub(super) fn render(
         ));
     }
     if rows.is_empty() {
-        let placeholder = if all_turns {
-            if picker.loading {
-                "Loading turns…"
-            } else {
-                "No finished Turns"
-            }
-        } else if picker.loading {
-            "Loading messages…"
+        let placeholder = if picker.loading {
+            "Loading turns…"
         } else {
-            "No messages to rewind"
+            "No finished Turns"
         };
         rows.push(Line::styled(shorten(placeholder, width), muted));
     }
     frame.render_widget(Paragraph::new(rows), list);
-    if preview_rows > 0 {
-        match choices.get(picker.selected).map(|choice| &choice.kind) {
-            Some(ChoiceKind::RewindMessage { turn, text, .. }) => {
-                render_preview(frame, preview, *turn, text);
-            }
-            Some(ChoiceKind::HistoryJumpReview(destination)) => {
-                if let Some(text) = &destination.point.preview {
-                    render_preview(frame, preview, destination.point.number, text);
-                }
-            }
-            _ => {}
-        }
+    if preview_rows > 0
+        && let Some(ChoiceKind::HistoryJumpReview(destination)) =
+            choices.get(picker.selected).map(|choice| &choice.kind)
+        && let Some(text) = &destination.point.preview
+    {
+        render_preview(frame, preview, destination.point.number, text);
     }
     let show_hint = picker.loading
         || picker.rewind_history.as_ref().is_some_and(|history| {
@@ -249,8 +231,6 @@ pub(super) fn render_history_jump(
     let mut keys = Vec::new();
     if review.ready() {
         keys.push("Enter Switch");
-    } else if matches!(review.draft, Preview::Failed(_)) {
-        keys.push("Enter Retry");
     }
     if review.can_restore_files() {
         keys.push(if review.file_restore_selected() {
@@ -274,34 +254,19 @@ pub(super) fn render_history_jump(
 }
 
 fn switch_description(review: &HistoryJumpPrompt) -> Paragraph<'static> {
-    let (text, color) = match &review.draft {
-        Preview::Loading(_) => ("Loading original message…".to_owned(), MUTED),
-        Preview::Failed(error) => (
-            format!("Could not load the original message. {error}"),
-            ERROR,
-        ),
-        Preview::Ready(_) if review.existing_draft => {
-            ("Your draft stays in the input box.".to_owned(), MUTED)
-        }
-        Preview::Ready(Some(_)) => (
-            "The original message returns as an unsent draft.".to_owned(),
-            MUTED,
-        ),
-        Preview::Ready(None) => (
-            "Conversation and tool results through this turn.".to_owned(),
-            MUTED,
-        ),
+    let text = if review.existing_draft {
+        "Your draft stays in the input box."
+    } else {
+        "Conversation and tool results through this turn."
     };
-    let mode = if !review.destination.point.can_continue {
-        "Reopen an unfinished turn"
-    } else if review.destination.current_branch {
+    let mode = if review.destination.current_branch {
         "Current history"
     } else {
         "Saved history"
     };
     Paragraph::new(vec![
         Line::styled(mode, emphasis(ACCENT)),
-        Line::styled(text, Style::new().fg(color)),
+        Line::styled(text, Style::new().fg(MUTED)),
     ])
     .wrap(Wrap { trim: true })
 }
@@ -393,105 +358,6 @@ fn file_row(path: &str, status: &str, width: usize, color: ratatui::style::Color
             Style::new().fg(color),
         ),
     ])
-}
-
-pub(super) fn render_review(
-    frame: &mut Frame<'_>,
-    inner: Rect,
-    prompt: &mut Prompt,
-) -> (usize, usize) {
-    let PromptKind::RewindMessage {
-        text,
-        restore_files,
-        ..
-    } = &prompt.kind
-    else {
-        unreachable!("rewind confirmation requires a selected message");
-    };
-    let restore_files = *restore_files;
-    let spacious = inner.height >= 13;
-    let gaps = u16::from(spacious);
-    let [effect, _before, message, _after, files, footer] = Layout::vertical([
-        Constraint::Length(if spacious { 3 } else { 2 }),
-        Constraint::Length(gaps),
-        Constraint::Min(0),
-        Constraint::Length(gaps),
-        Constraint::Length(if spacious { 4 } else { 2 }),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::styled("Conversation", emphasis(ACCENT)),
-            Line::styled(
-                "This message and later activity leave this Agent’s active history.",
-                panel(),
-            ),
-            Line::styled(
-                "The original conversation is saved. The message returns as an unsent draft.",
-                Style::new().fg(MUTED),
-            ),
-        ])
-        .wrap(Wrap { trim: true }),
-        effect,
-    );
-
-    let body = message_card(frame, message, "Selected message");
-    let paragraph = message_paragraph(text);
-    let message_rows = paragraph.line_count(body.width);
-    let visible = body.height as usize;
-    let top = message_rows.saturating_sub(visible).min(u16::MAX as usize);
-    prompt.instructions_top = prompt.instructions_top.min(top);
-    frame.render_widget(paragraph.scroll((prompt.instructions_top as u16, 0)), body);
-
-    let files_title = if restore_files {
-        "Files   Restore from journal"
-    } else {
-        "Files   Keep current files"
-    };
-    let files_style = if restore_files {
-        emphasis(WARNING)
-    } else {
-        emphasis(ACCENT)
-    };
-    let file_lines = if restore_files {
-        [
-            "Restore earlier contents and remove files recorded as created after this message.",
-            "Only built-in write_file and edit_file. Script and shell changes stay.",
-        ]
-    } else {
-        [
-            "Workspace files stay as they are.",
-            "Restore mode can replace file contents or remove files created after this message.",
-        ]
-    };
-    let mut file_text = vec![Line::styled(files_title, files_style)];
-    file_text.extend(file_lines.map(|line| Line::styled(line, Style::new().fg(MUTED))));
-    frame.render_widget(Paragraph::new(file_text).wrap(Wrap { trim: true }), files);
-
-    let action = if restore_files {
-        " Edit and restore files   "
-    } else {
-        " Edit this message   "
-    };
-    let keys = emphasis(ACCENT);
-    let muted = Style::new().fg(MUTED);
-    let mut controls = vec![
-        Span::styled("Enter", keys),
-        Span::styled(action, muted),
-        Span::styled("Space", keys),
-        Span::styled(" Change files mode   ", muted),
-        Span::styled("Esc", keys),
-        Span::styled(" Cancel", muted),
-    ];
-    if top != 0 && usize::from(footer.width) >= 81 {
-        controls.extend([
-            Span::styled("   PgUp/PgDn", keys),
-            Span::styled(" Message", muted),
-        ]);
-    }
-    frame.render_widget(Paragraph::new(Line::from(controls)), footer);
-    (body.width as usize, visible)
 }
 
 fn controls(width: usize) -> Line<'static> {

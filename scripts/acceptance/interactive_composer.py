@@ -294,9 +294,9 @@ def composer_actions(client):
         terminal.press("\x03")
         for word, submit in (("  exit  ", "\r"), (" quit ", "\x1b\r")):
             terminal.press(f"\x1b[200~{word}\x1b[201~{submit}")
-            terminal.expect("Exit kuku? Y exit · Esc edit")
-            terminal.press("\r\r")
-            confirmation = terminal.expect("Exit kuku? Y exit · Esc edit")["screen"]
+            terminal.expect("Exit kuku? Enter exit · Esc edit")
+            terminal.press("\x1b[13;1:2u")
+            confirmation = terminal.expect("Exit kuku? Enter exit · Esc edit")["screen"]
             assert position(confirmation, word.rstrip())[0] > position(confirmation, "Exit kuku?")[0]
             assert snapshot()["pending"] == [] and snapshot()["agent"]["status"] == "running"
             terminal.press("\x1b")
@@ -305,8 +305,8 @@ def composer_actions(client):
             terminal.press("\x03")
 
         terminal.press("exit\r")
-        screens.append(("Exit confirmation", terminal.expect("Exit kuku? Y exit · Esc edit")["screen"]))
-        terminal.exit_cleanly(keys="Y")
+        screens.append(("Exit confirmation", terminal.expect("Exit kuku? Enter exit · Esc edit")["screen"]))
+        terminal.exit_cleanly(keys="\r")
 
     call.text(output)
     eventually("the original reply to settle after detach",

@@ -7,7 +7,7 @@ use crate::menu::{Choice, ChoiceKind, PickerKind, PromptKind};
 use crate::text::shorten;
 use crate::transcript::ToolView;
 
-use super::{Address, App, Pane};
+use super::{Address, App, Modal, Pane};
 
 impl App {
     pub(crate) fn open_value_save(&mut self) {
@@ -31,8 +31,15 @@ impl App {
     }
 
     pub(crate) fn prompt_value_name(&mut self, output_id: Option<String>) {
+        let previous_output = match self.modal.take() {
+            Some(Modal::Output(viewer)) if output_id.is_some() => Some(viewer),
+            _ => None,
+        };
         self.prompt(
-            PromptKind::SaveValue { output_id },
+            PromptKind::SaveValue {
+                output_id,
+                previous_output,
+            },
             "Name saved value",
             "Enter a name, or NAME --replace to update an existing value.",
         );

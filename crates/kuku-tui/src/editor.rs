@@ -316,6 +316,10 @@ impl Editor {
         self.recall = None;
     }
 
+    pub(crate) fn is_recalling(&self) -> bool {
+        self.recall.is_some()
+    }
+
     pub(crate) fn recalled_images(&self) -> Option<&[kuku_client::ImageAttachment]> {
         self.recall
             .as_ref()

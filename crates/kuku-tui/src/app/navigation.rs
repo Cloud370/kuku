@@ -24,6 +24,9 @@ struct PickerState {
 impl App {
     pub(crate) fn select(&mut self, address: Address, exists: bool, title: String) {
         self.rewind_armed = None;
+        if self.pane().transcript.browsing_edits() {
+            self.cancel_message_edit();
+        }
         if address.session != self.active.session {
             self.navigation = AgentNavigation::default();
             self.related_agents.reset_roster();

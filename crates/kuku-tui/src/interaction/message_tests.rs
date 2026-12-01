@@ -658,8 +658,7 @@ fn message_and_rewind_picker_footers_name_their_distinct_modes() {
     let _ = screen_position(&screen, "Operate message");
 
     press(&mut app, KeyCode::Esc);
-    press(&mut app, KeyCode::Esc);
-    press(&mut app, KeyCode::Esc);
+    app.open_history_jump();
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
         if matches!(picker.kind, PickerKind::HistoryJump)));
     let screen = draw(&mut app, &mut terminal);

@@ -1,6 +1,6 @@
 use crate::app::{App, Modal};
 use crate::jobs::Job;
-use crate::menu::{Choice, ChoiceKind, PickerKind};
+use crate::menu::{Choice, ChoiceKind, PickerKind, PromptKind};
 use crate::output::OutputViewer;
 use crate::transcript::ToolView;
 
@@ -34,6 +34,24 @@ impl App {
         let id = self.modal_id();
         self.modal = Some(Modal::Output(Box::new(OutputViewer::new(id, tool))));
         self.read_output(offset);
+    }
+
+    pub(super) fn back_to_output(&mut self) -> bool {
+        let Some(Modal::Prompt(prompt)) = &mut self.modal else {
+            return false;
+        };
+        let PromptKind::SaveValue {
+            previous_output, ..
+        } = &mut prompt.kind
+        else {
+            return false;
+        };
+        let Some(viewer) = previous_output.take() else {
+            return false;
+        };
+        self.modal_selection.clear();
+        self.modal = Some(Modal::Output(viewer));
+        true
     }
 
     pub(super) fn read_output(&mut self, offset: u64) {

@@ -184,6 +184,7 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
             text,
             from,
             job_delivery,
+            delivery,
             images
         },
         MessageAssistant {

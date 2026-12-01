@@ -640,6 +640,7 @@ mod tests {
                 text: "Read the start of the file".into(),
                 from: None,
                 job_delivery: false,
+                delivery: None,
                 images: Vec::new(),
             },
         };

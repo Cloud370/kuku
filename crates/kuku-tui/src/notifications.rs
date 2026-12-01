@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use kuku_client::Observation;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -9,6 +9,7 @@ use ratatui::widgets::Paragraph;
 use serde::Deserialize;
 
 use crate::app::{App, Modal};
+use crate::keys::Shortcut;
 use crate::theme::{ACCENT, MUTED, emphasis};
 
 const BELL_INTERVAL: Duration = Duration::from_millis(250);
@@ -196,18 +197,21 @@ impl App {
         let Some(Modal::Notifications(editor)) = self.modal.as_mut() else {
             return;
         };
-        match key.code {
-            KeyCode::Up => editor.move_selection(-1),
-            KeyCode::Down => editor.move_selection(1),
-            KeyCode::Char(' ') => editor.draft.toggle(Sound::ALL[editor.selected]),
-            KeyCode::Enter => match self.notification_settings.save(editor.draft) {
+        if let Some(offset) = Shortcut::list_offset(key) {
+            editor.move_selection(offset);
+        } else if Shortcut::ENTER.matches(key) {
+            match self.notification_settings.save(editor.draft) {
                 Ok(()) => {
                     self.modal = None;
                     self.confirmation("Terminal notifications saved");
                 }
                 Err(error) => editor.problem = Some(error),
-            },
-            _ => {}
+            }
+        } else if key.code == KeyCode::Char(' ')
+            && key.modifiers.is_empty()
+            && key.kind == KeyEventKind::Press
+        {
+            editor.draft.toggle(Sound::ALL[editor.selected]);
         }
     }
 }

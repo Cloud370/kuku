@@ -607,7 +607,10 @@ impl Restore {
         execute!(stdout, EnableMouseCapture)?;
         self.enhanced_keyboard = execute!(
             stdout,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            )
         )
         .is_ok();
         Ok(())

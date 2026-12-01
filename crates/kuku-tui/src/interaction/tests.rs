@@ -34,13 +34,6 @@ pub(super) fn press(app: &mut App, code: KeyCode) {
     app.key(KeyEvent::new(code, KeyModifiers::NONE));
 }
 
-fn picker_ticket(app: &App) -> u64 {
-    match &app.modal {
-        Some(Modal::Picker(picker)) => picker.ticket.id,
-        _ => panic!("picker expected"),
-    }
-}
-
 fn finish_rewind_source(app: &mut App, event_id: u64, text: &str) {
     let (selection, ticket) = app
         .effects
@@ -911,9 +904,20 @@ fn control_c_clears_dialogs_and_exits_only_from_an_empty_composer() {
 }
 
 #[test]
-fn double_escape_opens_rewind_picker_and_confirmation_is_cancelable_and_opt_in() {
+fn double_escape_selects_in_place_and_escape_cancels_the_edit() {
     let mut app = connected_app();
     app.pane_mut().exists = true;
+    let entry: kuku_client::HistoryEntry = serde_json::from_value(serde_json::json!({
+        "type": "user", "id": 17, "agent": "main", "turn": 4, "text": "original prompt"
+    }))
+    .unwrap();
+    app.pane_mut()
+        .transcript
+        .replace_recent(kuku_client::HistoryPage {
+            entries: vec![entry],
+            rewind_groups: Vec::new(),
+            next_before: None,
+        });
     press(&mut app, KeyCode::Esc);
     assert!(app.modal.is_none());
     assert!(app.rewind_armed.is_some());
@@ -922,191 +926,21 @@ fn double_escape_opens_rewind_picker_and_confirmation_is_cancelable_and_opt_in()
     press(&mut app, KeyCode::Esc);
     assert!(app.modal.is_none());
     press(&mut app, KeyCode::Esc);
-    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
-        if matches!(picker.kind, PickerKind::HistoryJump)));
-    app.open_rewind_picker();
-    app.choose(
-        PickerKind::Rewind,
-        ChoiceKind::RewindMessage {
-            event_id: 17,
-            turn: 4,
-            text: "original prompt".into(),
-        },
-        picker_ticket(&app),
-    );
-    finish_rewind_source(&mut app, 17, "original prompt");
-    assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
-        if matches!(prompt.kind, PromptKind::RewindMessage { event_id: 17, restore_files: false, .. })));
-
-    press(&mut app, KeyCode::Char('x'));
-    assert!(matches!(&app.modal, Some(Modal::Prompt(prompt)) if prompt.editor.text().is_empty()));
-    press(&mut app, KeyCode::Char(' '));
-    assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
-        if matches!(prompt.kind, PromptKind::RewindMessage { restore_files: true, .. })));
-    press(&mut app, KeyCode::Esc);
     assert!(app.modal.is_none());
-    assert!(app.pending.is_empty());
-    assert!(!app.effects.iter().any(|job| matches!(job, Job::Save(_))));
-}
-
-#[test]
-fn rewind_confirmation_commits_an_unsent_action_without_sending_the_draft() {
-    let mut app = connected_app();
-    app.open_rewind_picker();
-    app.choose(
-        PickerKind::Rewind,
-        ChoiceKind::RewindMessage {
-            event_id: 23,
-            turn: 6,
-            text: "restore me as a draft".into(),
-        },
-        picker_ticket(&app),
-    );
-    finish_rewind_source(&mut app, 23, "restore me as a draft");
-    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(Some(17), app.pane().transcript.selected_edit());
     press(&mut app, KeyCode::Enter);
-    assert!(app.pane().draft.text().is_empty());
-    assert!(matches!(app.effects.last(), Some(Job::Save(command))
-        if matches!(&command.action, Action::RewindMessage {
-            target_event_id: 23,
-            text,
-            restore_files: true,
-            ..
-        } if text == "restore me as a draft")));
-}
-
-#[test]
-fn rewind_ack_restores_unsent_text_but_never_replaces_a_changed_draft() {
-    let mut app = connected_app();
-    app.open_rewind_picker();
-    app.choose(
-        PickerKind::Rewind,
-        ChoiceKind::RewindMessage {
-            event_id: 31,
-            turn: 8,
-            text: "original text".into(),
-        },
-        picker_ticket(&app),
-    );
-    finish_rewind_source(&mut app, 31, "original text");
-    press(&mut app, KeyCode::Enter);
-    let Some(Job::Save(command)) = app.effects.iter().find(|job| matches!(job, Job::Save(_)))
-    else {
-        panic!("rewind command is durably saved")
-    };
-    let id = command.command_id.clone();
-    let event = serde_json::from_value(json!({
-        "type":"committed", "id":32, "agent":"main", "kind":"runtime.operation",
-        "operation":"message_rewind", "rewind_command_id": id,
-    }))
-    .unwrap();
-    app.update(Update::Observation(app.selection(), event));
-    assert_eq!("original text", app.pane().draft.text());
-    let refreshes = app
-        .effects
-        .iter()
-        .filter(|job| matches!(job, Job::History(..)))
-        .count();
-    app.update(Update::Sent(
-        id.clone(),
-        Ok(Acknowledgement {
-            receipt: Receipt {
-                command_id: id.clone(),
-                event_id: 32,
-                agent: "main".into(),
-            },
-            replayed: false,
-            status: None,
-            warnings: vec![],
-        }),
-    ));
-    assert_eq!("original text", app.pane().draft.text());
-    assert_eq!(
-        refreshes,
+    finish_rewind_source(&mut app, 17, "original prompt");
+    assert!(app.modal.is_none());
+    assert_eq!(Some(17), app.pane().original_message());
+    assert_eq!("original prompt", app.pane().draft.text());
+    assert!(
         app.effects
             .iter()
-            .filter(|job| matches!(job, Job::History(..)))
-            .count()
+            .all(|effect| !matches!(effect, Job::Save(_)))
     );
-    assert!(!app.effects.iter().any(|job| matches!(job, Job::Send(_))));
-
-    let mut edited = connected_app();
-    edited.open_rewind_picker();
-    edited.choose(
-        PickerKind::Rewind,
-        ChoiceKind::RewindMessage {
-            event_id: 41,
-            turn: 9,
-            text: "recoverable original".into(),
-        },
-        picker_ticket(&edited),
-    );
-    finish_rewind_source(&mut edited, 41, "recoverable original");
-    press(&mut edited, KeyCode::Enter);
-    let Some(Job::Save(command)) = edited
-        .effects
-        .iter()
-        .find(|job| matches!(job, Job::Save(_)))
-    else {
-        panic!("rewind command is durably saved")
-    };
-    let id = command.command_id.clone();
-    edited.paste("draft typed while rewind was pending");
-    edited.update(Update::Sent(
-        id.clone(),
-        Ok(Acknowledgement {
-            receipt: Receipt {
-                command_id: id.clone(),
-                event_id: 42,
-                agent: "main".into(),
-            },
-            replayed: false,
-            status: None,
-            warnings: vec![],
-        }),
-    ));
-    assert_eq!(
-        "draft typed while rewind was pending",
-        edited.pane().draft.text()
-    );
-    assert!(!edited.rewind_drafts.contains_key(&id));
-    edited.pane_mut().draft.recall(-1);
-    assert_eq!("recoverable original", edited.pane().draft.text());
-}
-
-#[test]
-fn rewind_confirmation_render_shows_file_scope_without_an_editor() {
-    let mut app = connected_app();
-    app.open_rewind_picker();
-    app.choose(
-        PickerKind::Rewind,
-        ChoiceKind::RewindMessage {
-            event_id: 99,
-            turn: 2,
-            text: "selected prompt".into(),
-        },
-        picker_ticket(&app),
-    );
-    finish_rewind_source(&mut app, 99, "selected prompt");
-    let mut terminal = Terminal::new(TestBackend::new(92, 26)).unwrap();
-    let frame = terminal
-        .draw(|frame| crate::ui::render(frame, &mut app))
-        .unwrap();
-    let rendered = frame
-        .buffer
-        .content
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<Vec<_>>()
-        .join("")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    assert!(rendered.contains("Files Keep current files"), "{rendered}");
-    assert!(rendered.contains("can replace file contents or remove files"));
-    assert!(rendered.contains("Space Change files mode"));
-    assert!(!rendered.contains("Type here"));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.pane().draft.text().is_empty());
+    assert!(app.pane().original_message().is_none());
 }
 
 #[test]
@@ -1239,60 +1073,49 @@ fn restart_requires_confirmation_and_preserves_draft_across_cancel_defer_and_suc
 }
 
 #[test]
-fn a_rewound_image_can_be_recalled_with_its_attachment_after_later_typing() {
+fn editing_a_message_preserves_the_attachment_and_the_prior_draft() {
     let mut app = connected_app();
-    let mut draft = kuku_client::MessageDraft {
-        text: "Compare the label [Image #1] with this [Image #1]".into(),
-        images: vec![kuku_client::ImageAttachment {
-            marker: kuku_client::ImageMarker {
-                offset: "Compare the label [Image #1] with this ".len(),
-                label: "[Image #1]".into(),
-            },
-            data: "encoded-fixture".into(),
-            transparent: false,
-        }],
+    app.pane_mut().exists = true;
+    let text = "Compare the label [Image #1] with this [Image #1]";
+    insert_message(
+        &mut app,
+        31,
+        HistoryKind::User,
+        text,
+        json!({}).as_object().unwrap().clone(),
+    );
+    let marker = kuku_client::ImageMarker {
+        offset: "Compare the label [Image #1] with this ".len(),
+        label: "[Image #1]".into(),
     };
-    let marker = draft.images[0].marker.clone();
-    for changed_draft in [false, true] {
-        app.confirm_rewind_message(31, 8, draft.clone());
-        press(&mut app, KeyCode::Enter);
-        let Some(Job::Save(command)) = app.effects.last() else {
-            panic!("rewind command is durably saved");
-        };
-        let id = command.command_id.clone();
-        if changed_draft {
-            app.paste("draft typed before the rewind finished");
-        }
-        app.update(Update::Sent(
-            id.clone(),
-            Ok(Acknowledgement {
-                receipt: Receipt {
-                    command_id: id,
-                    event_id: 32,
-                    agent: "main".into(),
-                },
-                replayed: false,
-                status: None,
-                warnings: vec![],
-            }),
-        ));
-        if changed_draft {
-            assert_eq!(
-                app.pane().draft.text(),
-                "draft typed before the rewind finished"
-            );
-            app.pane_mut().recall_draft(-1);
-        }
-        assert_eq!(
-            app.pane().draft.atom_range(&marker.label),
-            marker.range_in(&draft.text)
-        );
-        assert_eq!(app.pane().attached_images().count(), 1);
-        press(&mut app, KeyCode::Backspace);
-        assert_eq!(app.pane().attached_images().count(), 0);
-        assert!(app.pane().draft.text().contains("[Image #1]"));
-        app.pane_mut().draft.set_text(String::new());
-        // Use a distinct caption to prove the second rewind can be recalled independently.
-        draft.text.replace_range(..7, "Inspect");
-    }
+    app.paste("Write this separately");
+    app.browse_message_edits();
+    press(&mut app, KeyCode::Enter);
+    let Some(Job::RewindSource(selection, ticket, event_id)) = app.effects.pop() else {
+        panic!("enter requests the complete message");
+    };
+    app.update(Update::RewindSource(
+        selection,
+        ticket,
+        event_id,
+        Ok(kuku_client::MessageDraft {
+            text: text.into(),
+            images: vec![kuku_client::ImageAttachment {
+                marker: marker.clone(),
+                data: "encoded-fixture".into(),
+                transparent: false,
+            }],
+        }),
+    ));
+    assert_eq!(
+        app.pane().draft.atom_range(&marker.label),
+        marker.range_in(text)
+    );
+    assert_eq!(app.pane().attached_images().count(), 1);
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.pane().attached_images().count(), 0);
+    assert!(app.pane().draft.text().contains("[Image #1]"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!("Write this separately", app.pane().draft.text());
+    assert!(app.pending.is_empty());
 }
