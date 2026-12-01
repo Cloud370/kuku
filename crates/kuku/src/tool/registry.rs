@@ -283,6 +283,9 @@ pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> 
         "type":"string","description":"Optional short description of the action."
     });
     if !shells.is_empty() {
+        description.push_str(
+            " Use shell command text only when shell syntax is needed or explicitly requested.",
+        );
         let platform_shell = if cfg!(windows) {
             CommandShell::Powershell
         } else {
@@ -294,9 +297,7 @@ pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> 
         });
         if shells.contains(&platform_shell) {
             let default = serde_json::json!(platform_shell);
-            description.push_str(&format!(
-                r#" Example: {{"command":"git status"}} runs in {default}."#
-            ));
+            description.push_str(&format!(" When omitted, shell defaults to {default}."));
             schema["properties"]["shell"]["default"] = default;
         } else {
             description.push_str(" For shell syntax, supply command and a listed shell.");
@@ -412,6 +413,16 @@ mod tests {
     fn shell_text_requires_a_listed_interpreter_when_the_platform_default_is_absent() {
         let workspace = tempfile::tempdir().unwrap();
         let definition = run_command_definition(&[CommandShell::Bash], false);
+        assert!(
+            definition
+                .description
+                .contains("only when shell syntax is needed")
+        );
+        assert!(
+            definition
+                .description
+                .contains(r#"{"program":"git","args":["status"]}"#)
+        );
         let schema = &definition.input_schema;
         assert!(schema["properties"]["shell"].get("default").is_none());
         assert_eq!(schema["oneOf"][1]["required"], json!(["command", "shell"]));
