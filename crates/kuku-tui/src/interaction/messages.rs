@@ -85,9 +85,22 @@ impl App {
                 }
             }
         }
+        let has_session = self.pane().exists;
+        if has_session {
+            choices.insert(
+                0,
+                Choice::new(
+                    "Conversation branches",
+                    "Return to a finished Turn or see file changes",
+                    ChoiceKind::OpenHistoryBranches,
+                ),
+            );
+        }
+        let first = usize::from(has_session && choices.len() > 1);
         let picker = self.picker(PickerKind::Messages, choices);
+        picker.selected = first;
         picker.clamp_selection();
-        picker.header = "Active messages · older history is not loaded".into();
+        picker.header = "Active messages · Select an entry to see its actions".into();
         if let Some(previous) = previous {
             if let Some(index) = picker
                 .visible_choices()
@@ -115,6 +128,16 @@ impl App {
                 |entry| format!("Selected · {} · {}", entry.label, entry.detail),
             );
         let mut choices = Vec::new();
+        if info.editable_event.is_some() {
+            choices.push(Choice::new(
+                MessageAction::Edit.label(),
+                "Open as a draft · Sending applies the edit",
+                ChoiceKind::MessageAction {
+                    message: message.clone(),
+                    action: MessageAction::Edit,
+                },
+            ));
+        }
         if !info.copy_text.is_empty() {
             choices.push(Choice::new(
                 MessageAction::Copy.label(),
@@ -178,6 +201,11 @@ impl App {
             return;
         };
         match action {
+            MessageAction::Edit => {
+                if let Some(event_id) = info.editable_event {
+                    self.browse_message_edits(Some(event_id));
+                }
+            }
             MessageAction::Copy if !info.copy_text.is_empty() => {
                 self.copy_selected_message(message, info)
             }

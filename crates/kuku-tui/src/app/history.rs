@@ -67,7 +67,7 @@ impl App {
                     picker.set_local(vec![Choice::new(
                         "Retry",
                         "",
-                        ChoiceKind::HistoryJumpLatest,
+                        ChoiceKind::OpenHistoryBranches,
                     )]);
                     picker.problem = Some(format!("History · {error} · Enter retries"));
                 } else {

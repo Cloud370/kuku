@@ -30,6 +30,7 @@ mod delivery;
 mod history;
 pub(crate) mod history_jump;
 pub(crate) mod images;
+pub(crate) mod input_history;
 mod model_default;
 mod model_editor;
 mod navigation;
@@ -142,6 +143,7 @@ pub(crate) struct Pane {
     pub(crate) model_problem: Option<String>,
     pub(crate) opening: bool,
     pub(crate) sending: bool,
+    recall_values: Option<Vec<(String, OutputReference)>>,
     pub(crate) draft_images: Vec<images::DraftImage>,
     recall_images: Option<Vec<images::DraftImage>>,
     pub(crate) encoded_images: Vec<kuku_client::ImageAttachment>,
@@ -431,6 +433,7 @@ pub(crate) struct App {
     pub(crate) related_agents: AgentActivities,
     pub(crate) workspace: PathBuf,
     pub(crate) startup_skills: StartupSkills,
+    pub(crate) input_history: input_history::InputHistory,
     pub(crate) endpoint: Option<String>,
     pub(crate) remote: bool,
     pub(crate) model_editor: Option<Box<crate::setup::ModelEditor>>,
@@ -510,6 +513,7 @@ impl App {
             active,
             workspace,
             startup_skills: StartupSkills::default(),
+            input_history: input_history::InputHistory::default(),
             remote,
             endpoint,
             connection_problem: None,
@@ -756,6 +760,8 @@ impl App {
             Update::ImagesEncoded(selection, ticket, result) => {
                 self.images_encoded(selection, ticket, result);
             }
+            Update::InputHistoryLoaded(path, result) => self.input_history_loaded(path, result),
+            Update::InputHistorySaved(path, result) => self.input_history_saved(path, result),
             Update::SetupRequired => self.need_model_setup(),
             Update::Connected {
                 endpoint,
@@ -960,6 +966,7 @@ impl App {
         }
         self.workspace = workspace;
         self.resolved_workspace = true;
+        self.bind_input_history();
         self.connection_problem = None;
         self.begin_observing();
         self.permission_mode = None;

@@ -36,7 +36,7 @@ impl App {
             .take()
             .is_some_and(|deadline| now <= deadline)
         {
-            self.browse_message_edits();
+            self.browse_message_edits(None);
         } else {
             self.rewind_armed = Some(now + DOUBLE_ESCAPE_WINDOW);
             self.notice = Some(crate::app::Notice::temporary(

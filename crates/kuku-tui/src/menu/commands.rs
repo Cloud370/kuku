@@ -4,6 +4,8 @@ use crate::keys::Shortcut;
 pub(crate) enum CommandMenu {
     New,
     Resume,
+    Messages,
+    InputHistory,
     Rewind,
     Tree,
     Agents,
@@ -29,6 +31,8 @@ impl CommandMenu {
     pub(crate) const ALL: &[Self] = &[
         Self::New,
         Self::Resume,
+        Self::Messages,
+        Self::InputHistory,
         Self::Rewind,
         Self::Tree,
         Self::Agents,
@@ -49,6 +53,10 @@ impl CommandMenu {
         Self::Help,
         Self::Quit,
     ];
+
+    pub(crate) fn listed(self) -> bool {
+        !matches!(self, Self::Rewind | Self::Tree)
+    }
 
     pub(crate) fn name(self) -> &'static str {
         self.spec().0
@@ -87,12 +95,19 @@ impl CommandMenu {
                 "Find a Session in this workspace",
                 None,
             ),
+            Self::InputHistory => ("input-history", &[], "Find previously sent inputs", None),
+            Self::Messages => (
+                "messages",
+                &[],
+                "Edit messages or browse saved branches",
+                None,
+            ),
             Self::Rewind => ("rewind", &["backtrack"], "Edit a past user message", None),
             Self::Tree => (
                 "tree",
                 &["jump"],
                 "Return to a completed Turn or saved branch",
-                Some(Shortcut::HISTORY_BRANCHES),
+                None,
             ),
             Self::Agents => (
                 "agents",

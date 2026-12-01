@@ -170,13 +170,17 @@ pub(crate) fn render_at(
         .height
         .saturating_sub(editor_height + above_editor + below_editor + MIN_TRANSCRIPT_ROWS)
         .min(MAX_BANNER_ROWS);
-    let edit_rows = u16::from(app.pane().original_message().is_some() && banner_rows > 0);
-    let mut banner = banner(app, width, usize::from(banner_rows - edit_rows));
-    if edit_rows > 0 {
-        banner.push(Line::raw(shorten(
-            "Editing past message · Enter sends from this point · Esc cancel",
-            width,
-        )));
+    let draft_hint = if app.pane().original_message().is_some() {
+        Some("Editing past message · Enter sends from this point · Esc cancel")
+    } else if app.pane().draft.is_recalling() {
+        Some("Input from history · Enter send · Esc restores previous draft")
+    } else {
+        None
+    };
+    let hint_rows = u16::from(draft_hint.is_some() && banner_rows > 0);
+    let mut banner = banner(app, width, usize::from(banner_rows - hint_rows));
+    if let Some(hint) = draft_hint.filter(|_| hint_rows > 0) {
+        banner.push(Line::raw(shorten(hint, width)));
     }
     let [
         transcript,
@@ -940,14 +944,13 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
             Style::default().fg(ERROR),
         )
     } else if let Some(help) = match picker.kind {
+        PickerKind::InputHistory => Some("↑↓ Select · Enter Load draft · Esc Close"),
         PickerKind::Messages => Some("Operate message · ↑↓ Select · Enter Actions · Esc Close"),
         PickerKind::MessageActions => {
             Some("Operate message · ←→/Tab Select · Enter Run · Esc Back")
         }
         PickerKind::AgentSetup(_) => Some("↑↓ Select · Enter Choose · Esc Back"),
-        PickerKind::Tools if picker.output_parent.is_some() => {
-            Some("↑↓ Select · Enter Open · Esc Back")
-        }
+        PickerKind::Tools if picker.previous.is_some() => Some("↑↓ Select · Enter Open · Esc Back"),
         PickerKind::JobActions if width < 38 => Some("PgUp/Dn · ↑↓ · Enter · Esc"),
         PickerKind::JobActions => Some("PgUp/Dn Details · ↑↓ · Enter · Esc"),
         _ => None,

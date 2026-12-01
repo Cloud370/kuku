@@ -1,4 +1,4 @@
-use super::{Anchor, AnchorLine, Body, HistoryRequest, Key, Reading, Transcript, Window};
+use super::{Anchor, AnchorLine, Body, HistoryRequest, Key, Reading, Record, Transcript, Window};
 
 #[derive(Debug)]
 pub(super) struct RewindView {
@@ -17,10 +17,17 @@ impl Transcript {
         self.rewind_view.as_ref()?.selected
     }
 
-    pub(crate) fn begin_edit_browsing(&mut self) {
+    pub(crate) fn begin_edit_browsing(&mut self, selected: Option<u64>) {
+        let previous = self.reading.take();
+        if let Some(event_id) = selected {
+            let window = previous
+                .as_ref()
+                .map_or(&self.recent, |reading| &reading.window);
+            self.reading = Some(edit_reading(window, edit_anchor(event_id)));
+        }
         self.rewind_view = Some(RewindView {
-            previous: self.reading.take(),
-            selected: None,
+            previous,
+            selected,
             drafting: false,
             advance_after_page: None,
         });
@@ -53,18 +60,11 @@ impl Transcript {
             .reading
             .as_ref()
             .map_or(&self.recent, |reading| &reading.window);
-        let mut messages =
-            window
-                .records
-                .iter()
-                .filter_map(|record| match (&record.key, &record.body) {
-                    (Key::Event(id), Body::User { sender: None, .. })
-                        if record.owner.as_deref() == Some(agent) =>
-                    {
-                        Some(*id)
-                    }
-                    _ => None,
-                });
+        let mut messages = window
+            .records
+            .iter()
+            .filter(|record| record.owner.as_deref() == Some(agent))
+            .filter_map(Record::editable_user_event);
         let target = match (view.selected, older) {
             (None, _) => messages.next_back(),
             (Some(id), true) => messages.rev().find(|candidate| *candidate < id),
@@ -73,15 +73,9 @@ impl Transcript {
         if let Some(id) = target {
             view.selected = Some(id);
             let anchor = edit_anchor(id);
-            let reading = self.reading.get_or_insert_with(|| Reading {
-                window: self.recent.reading_copy(),
-                anchor: anchor.clone(),
-                newer: None,
-                rebase_after_page: false,
-                visible_through: None,
-                unseen: false,
-                manual: true,
-            });
+            let reading = self
+                .reading
+                .get_or_insert_with(|| edit_reading(&self.recent, anchor.clone()));
             reading.anchor = anchor;
             None
         } else if older {
@@ -90,17 +84,14 @@ impl Transcript {
                 .records
                 .first()
                 .map_or(Key::Event(before), |record| record.key.clone());
-            self.reading.get_or_insert_with(|| Reading {
-                window: self.recent.reading_copy(),
-                anchor: Anchor {
-                    key,
-                    line: AnchorLine::Body(0),
-                },
-                newer: None,
-                rebase_after_page: false,
-                visible_through: None,
-                unseen: false,
-                manual: true,
+            self.reading.get_or_insert_with(|| {
+                edit_reading(
+                    &self.recent,
+                    Anchor {
+                        key,
+                        line: AnchorLine::Body(0),
+                    },
+                )
             });
             view.advance_after_page = Some(true);
             Some(HistoryRequest::Older(before))
@@ -158,5 +149,26 @@ fn edit_anchor(event_id: u64) -> Anchor {
     Anchor {
         key: Key::Event(event_id),
         line: AnchorLine::Body(0),
+    }
+}
+
+impl Record {
+    pub(super) fn editable_user_event(&self) -> Option<u64> {
+        match (&self.key, &self.body) {
+            (Key::Event(id), Body::User { sender: None, .. }) if self.visible() => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+fn edit_reading(window: &Window, anchor: Anchor) -> Reading {
+    Reading {
+        window: window.reading_copy(),
+        anchor,
+        newer: None,
+        rebase_after_page: false,
+        visible_through: None,
+        unseen: false,
+        manual: true,
     }
 }

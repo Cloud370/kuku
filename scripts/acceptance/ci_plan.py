@@ -53,7 +53,7 @@ CASE_RULES = (
       "crates/kuku/src/session/runtime/history.rs", "crates/kuku-server/src/routes/events.rs",
       "crates/kuku-server/src/routes/rewind*", "crates/kuku-tui/src/*rewind*",
       "scripts/acceptance/interactive_history.py", "scripts/acceptance/interactive_lifecycle.py"),
-     ("rewind", "rewind-history", "rewind-files", "edit-message")),
+     ("rewind", "rewind-history", "rewind-files", "edit-message", "input-history")),
 )
 WEB = ("apps/web/*", ".github/workflows/web-ci.yml")
 BROWSER = (*WEB, "crates/kuku-server/src/routes/*", "crates/kuku-server/src/service/*",

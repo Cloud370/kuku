@@ -42,7 +42,7 @@ fn app() -> App {
 fn all_turns_opens_at_the_bottom_and_loads_older_turns_above_the_selection() {
     let mut app = app();
     app.pane_mut().exists = true;
-    app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    app.open_history_jump();
     let (selection, ticket, before) = app
         .effects
         .iter()
@@ -202,7 +202,7 @@ fn inline_edit_loads_earlier_messages_and_ignores_a_canceled_source() {
     let mut app = app();
     app.pane_mut().exists = true;
     app.paste("Independent draft");
-    app.browse_message_edits();
+    app.browse_message_edits(None);
     assert_eq!(Some(102), app.pane().transcript.selected_edit());
     press(&mut app, KeyCode::Up);
     assert_eq!(Some(101), app.pane().transcript.selected_edit());

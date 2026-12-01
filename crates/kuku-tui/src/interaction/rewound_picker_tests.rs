@@ -133,15 +133,16 @@ fn f2_messages_separates_rewound_choices_and_preserves_restored_draft() {
         panic!("Messages picker expected")
     };
     let choices = picker.visible_choices();
-    let active_count = choices
-        .iter()
-        .filter(|choice| matches!(choice.kind, ChoiceKind::MessageEntry(_)))
-        .count();
     let section = choices
         .iter()
         .position(|choice| matches!(choice.kind, ChoiceKind::RewindSection))
         .expect("read-only section is shown");
-    assert_eq!(active_count, section);
+    assert!(matches!(choices[0].kind, ChoiceKind::OpenHistoryBranches));
+    assert!(
+        choices[1..section]
+            .iter()
+            .all(|choice| matches!(choice.kind, ChoiceKind::MessageEntry(_)))
+    );
     assert!(
         choices[section + 1..]
             .iter()

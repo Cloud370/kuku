@@ -672,24 +672,28 @@ fn docs_skill_from_slash_menu_inserts_an_editable_question() {
 }
 
 #[test]
-fn plain_arrows_preserve_the_draft_and_history_requires_an_explicit_shortcut() {
+fn plain_arrows_move_within_the_draft_and_return_from_its_history_boundary() {
     let mut app = connected_app();
     app.pane_mut().draft.remember("Earlier prompt");
     app.paste("first\nsecond");
     press(&mut app, KeyCode::Up);
     assert_eq!("first\nsecond", app.pane().draft.text());
     assert_eq!(5, app.pane().draft.cursor());
+    press(&mut app, KeyCode::Left);
+    assert_eq!(4, app.pane().draft.cursor());
     press(&mut app, KeyCode::Up);
-    assert_eq!("first\nsecond", app.pane().draft.text());
-    app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
     assert_eq!("Earlier prompt", app.pane().draft.text());
-    app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
-    assert_eq!("Earlier prompt", app.pane().draft.text());
-    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+    press(&mut app, KeyCode::Down);
     assert_eq!("first\nsecond", app.pane().draft.text());
+    assert_eq!(4, app.pane().draft.cursor());
+    press(&mut app, KeyCode::Right);
     assert_eq!(5, app.pane().draft.cursor());
     press(&mut app, KeyCode::Down);
     assert_eq!("first\nsecond", app.pane().draft.text());
+    assert_eq!(11, app.pane().draft.cursor());
+    app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+    assert_eq!("Earlier prompt", app.pane().draft.text());
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
     assert_eq!(11, app.pane().draft.cursor());
 }
 
@@ -1089,7 +1093,7 @@ fn editing_a_message_preserves_the_attachment_and_the_prior_draft() {
         label: "[Image #1]".into(),
     };
     app.paste("Write this separately");
-    app.browse_message_edits();
+    app.browse_message_edits(None);
     press(&mut app, KeyCode::Enter);
     let Some(Job::RewindSource(selection, ticket, event_id)) = app.effects.pop() else {
         panic!("enter requests the complete message");

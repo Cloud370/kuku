@@ -78,6 +78,8 @@ pub(crate) enum Job {
         saved: SavedCredentialRepair,
     },
     Connect,
+    ReadInputHistory(PathBuf),
+    SaveInputHistory(PathBuf, crate::app::input_history::InputRecord),
     WorkspacePermission {
         ticket: u64,
         workspace: PathBuf,
@@ -144,6 +146,11 @@ pub(crate) enum Update {
         Result<Vec<kuku_client::ImageAttachment>, String>,
     ),
     SetupRequired,
+    InputHistoryLoaded(
+        PathBuf,
+        Result<Vec<crate::app::input_history::InputRecord>, String>,
+    ),
+    InputHistorySaved(PathBuf, Result<(), String>),
     ModelEditorOpened(u64, Result<Box<crate::setup::ModelEditor>, String>),
     ModelEditorSaved(u64, Box<crate::setup::ModelEditor>, Result<bool, String>),
     ModelSettingSaved(Result<bool, String>),
@@ -304,6 +311,31 @@ impl Jobs {
                 });
             }
             Job::Connect => self.connect(),
+            Job::ReadInputHistory(path) => {
+                let source = path.clone();
+                let task =
+                    tokio::task::spawn_blocking(move || crate::app::input_history::read(&source));
+                self.spawn(async move {
+                    let result = task
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result.map_err(|error| error.to_string()));
+                    Update::InputHistoryLoaded(path, result)
+                });
+            }
+            Job::SaveInputHistory(path, entry) => {
+                let target = path.clone();
+                let task = tokio::task::spawn_blocking(move || {
+                    crate::app::input_history::save(&target, entry)
+                });
+                self.spawn(async move {
+                    let result = task
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result.map_err(|error| error.to_string()));
+                    Update::InputHistorySaved(path, result)
+                });
+            }
             Job::Observe(selection) => {
                 Self::abort(&mut self.observer);
                 if let Some(connection) = &self.connection {
@@ -712,6 +744,8 @@ async fn run_connected(job: Job, connection: Connection) -> Update {
         | Job::SaveCredentialRepair { .. }
         | Job::RestartCredentialRepair { .. }
         | Job::Connect
+        | Job::ReadInputHistory(..)
+        | Job::SaveInputHistory(..)
         | Job::Observe(_)
         | Job::ObserveWorkspacePermissions(_)
         | Job::StopObserving

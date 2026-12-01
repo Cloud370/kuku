@@ -89,7 +89,7 @@ pub(super) fn render(
                     destination.point.number.to_string(),
                 )
             }
-            ChoiceKind::HistoryJumpLatest => (choice.label.clone(), String::new()),
+            ChoiceKind::OpenHistoryBranches => (choice.label.clone(), String::new()),
             _ => continue,
         };
         rows.push(message_row(
@@ -131,7 +131,10 @@ pub(super) fn render(
             status,
         );
     }
-    frame.render_widget(Paragraph::new(controls(width)), footer);
+    frame.render_widget(
+        Paragraph::new(controls(width, picker.previous.is_some())),
+        footer,
+    );
     picker.set_rows(list, visible, 1);
     (width.max(1), count.max(1), 0)
 }
@@ -360,7 +363,7 @@ fn file_row(path: &str, status: &str, width: usize, color: ratatui::style::Color
     ])
 }
 
-fn controls(width: usize) -> Line<'static> {
+fn controls(width: usize, has_previous: bool) -> Line<'static> {
     let keys = emphasis(ACCENT);
     let muted = Style::new().fg(MUTED);
     if width < "↑↓ Select   Enter Review   Esc Close".width() {
@@ -372,7 +375,7 @@ fn controls(width: usize) -> Line<'static> {
         Span::styled("Enter", keys),
         Span::styled(" Review   ", muted),
         Span::styled("Esc", keys),
-        Span::styled(" Close", muted),
+        Span::styled(if has_previous { " Back" } else { " Close" }, muted),
     ])
 }
 

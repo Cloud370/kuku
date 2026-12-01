@@ -26,22 +26,22 @@ impl App {
                 Choice::new(name, detail, ChoiceKind::Tool(tool))
             })
             .collect();
-        let previous = self.take_output_parent();
+        let previous = self.take_picker();
         let picker = self.picker(PickerKind::Tools, choices);
         picker.header = "Outputs for selected message".into();
-        picker.output_parent = previous;
+        picker.previous = previous;
     }
 
     pub(crate) fn show_output(&mut self, tool: ToolView) {
         let offset = tool.output_range.as_ref().map_or(0, |range| range.start);
         let id = self.modal_id();
         let mut viewer = OutputViewer::new(id, tool);
-        viewer.previous = self.take_output_parent();
+        viewer.previous = self.take_picker();
         self.modal = Some(Modal::Output(Box::new(viewer)));
         self.read_output(offset);
     }
 
-    fn take_output_parent(&mut self) -> Option<Box<Picker>> {
+    pub(crate) fn take_picker(&mut self) -> Option<Box<Picker>> {
         if let Some(Modal::Picker(picker)) = self.modal.take() {
             self.close_picker();
             Some(picker)
@@ -50,10 +50,10 @@ impl App {
         }
     }
 
-    pub(super) fn back_from_output(&mut self) -> bool {
+    pub(super) fn back_to_parent_picker(&mut self) -> bool {
         let previous = match &mut self.modal {
             Some(Modal::Output(viewer)) => viewer.previous.take(),
-            Some(Modal::Picker(picker)) => picker.output_parent.take(),
+            Some(Modal::Picker(picker)) => picker.previous.take(),
             _ => None,
         };
         let Some(picker) = previous else {

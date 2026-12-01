@@ -51,7 +51,6 @@ impl Shortcut {
     );
     pub(crate) const CLEAR: Self = Self::control('c', "Ctrl+C");
     pub(crate) const RECONNECT: Self = Self::control('r', "Ctrl+R");
-    pub(crate) const HISTORY_BRANCHES: Self = Self::control('g', "Ctrl+G");
     pub(crate) const MODEL: Self = Self::control('l', "Ctrl+L");
     pub(crate) const MODEL_DEFAULT: Self =
         Self::new(KeyCode::Char('d'), KeyModifiers::ALT, "Alt+D");

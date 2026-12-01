@@ -186,10 +186,6 @@ impl App {
             self.reconnect();
             return;
         }
-        if Shortcut::HISTORY_BRANCHES.matches(key) {
-            self.open_history_jump();
-            return;
-        }
         if self.composer_focused() && Shortcut::QUEUE.matches(key) && self.has_queued_input() {
             self.focus_queued();
             return;
@@ -241,10 +237,7 @@ impl App {
                 let width = self.editor_width;
                 let pane = self.pane_mut();
                 if !pane.draft.vertical(width, direction)
-                    && (pane.draft.is_recalling()
-                        || direction < 0
-                            && pane.draft.text().is_empty()
-                            && pane.value_attachments.is_empty())
+                    && (direction < 0 || pane.draft.is_recalling())
                 {
                     self.recall_composer_draft(direction);
                 }
@@ -281,9 +274,16 @@ impl App {
         }
     }
 
-    fn recall_composer_draft(&mut self, direction: isize) {
+    pub(crate) fn recall_composer_draft(&mut self, direction: isize) {
+        if self.pane().original_message().is_some() {
+            return;
+        }
         self.focus_composer();
-        self.pane_mut().recall_draft(direction);
+        if direction < 0 && !self.pane().draft.is_recalling() && self.defer_input_recall() {
+            return;
+        }
+        let shared = self.input_history.drafts();
+        self.pane_mut().recall_draft(direction, &shared);
         if let Some(event_id) = self.pane().draft.recalled_image_event() {
             self.effects
                 .push(Job::RecallImageDraft(self.selection(), event_id));
@@ -517,6 +517,10 @@ impl App {
         if picker == PickerKind::HistoryJump && !self.rewind_picker_current(ticket) {
             return;
         }
+        if matches!(choice, ChoiceKind::OpenHistoryBranches) {
+            self.open_history_jump();
+            return;
+        }
         if let ChoiceKind::HistoryJumpReview(destination) = choice {
             self.review_history_jump(destination);
             return;
@@ -591,8 +595,13 @@ impl App {
             ChoiceKind::CancelModelDefault => self.cancel_model_default(ticket),
             ChoiceKind::Speed(_) => unreachable!("Service tier choices use the main Agent"),
             ChoiceKind::Thinking(_) => unreachable!("thinking uses the checked model route"),
-            ChoiceKind::HistoryJumpLatest => self.open_history_jump(),
+            ChoiceKind::OpenHistoryBranches => unreachable!("branch picker opened above"),
             ChoiceKind::HistoryJumpReview(_) => unreachable!("history destination reviewed above"),
+            ChoiceKind::InputDraft(draft) => {
+                let shared = self.input_history.drafts();
+                self.focus_composer();
+                self.pane_mut().select_input_history(&shared, &draft);
+            }
             ChoiceKind::MessageEntry(message) => self.open_message_actions(message),
             ChoiceKind::MessageAction { message, action } => {
                 self.execute_message_action(message, action)

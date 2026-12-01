@@ -45,7 +45,12 @@ impl App {
             return;
         }
         let selection = self.selection();
+        let previous = match self.take_picker() {
+            Some(mut picker) if picker.kind == PickerKind::HistoryJump => picker.previous.take(),
+            picker => picker,
+        };
         let picker = self.picker(PickerKind::HistoryJump, Vec::new());
+        picker.previous = previous;
         picker.rewind_history = Some(RewindHistory {
             selection: selection.clone(),
             next_before: None,

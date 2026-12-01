@@ -160,18 +160,21 @@ pub(super) fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
         )),
         Line::raw("Ctrl+P/F1   Show this help"),
         Line::raw("Esc Esc     Edit a past message"),
-        Line::raw("Ctrl+G      Browse conversation branches"),
+        Line::raw("Messages    Edit messages or browse branches"),
         Line::raw("Ctrl+V / Ctrl+Shift+V  Paste when forwarded"),
         Line::raw("/           Search actions and Skills"),
         Line::default(),
     ];
-    lines.extend(CommandMenu::ALL.chunks(4).map(|commands| {
-        let labels = commands
-            .iter()
-            .map(|command| format!("/{}", command.name()))
-            .collect::<Vec<_>>();
-        Line::raw(labels.join("  "))
-    }));
+    let commands = CommandMenu::ALL
+        .iter()
+        .filter(|command| command.listed())
+        .map(|command| format!("/{}", command.name()))
+        .collect::<Vec<_>>();
+    lines.extend(
+        commands
+            .chunks(4)
+            .map(|labels| Line::raw(labels.join("  "))),
+    );
     frame.render_widget(Paragraph::new(lines).style(Style::new().fg(MUTED)), inner);
     inner
 }

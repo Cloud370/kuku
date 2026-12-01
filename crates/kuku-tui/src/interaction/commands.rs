@@ -166,12 +166,17 @@ impl App {
             }
         };
         match command {
-            CommandMenu::New => self.new_draft(),
+            CommandMenu::New => {
+                self.new_draft();
+                self.refresh_input_history();
+            }
             CommandMenu::Resume => {
                 self.picker(PickerKind::Sessions, self.unsent_drafts());
                 self.search(true);
             }
-            CommandMenu::Rewind => self.browse_message_edits(),
+            CommandMenu::Messages => self.open_messages_picker(),
+            CommandMenu::InputHistory => self.open_input_history(),
+            CommandMenu::Rewind => self.browse_message_edits(None),
             CommandMenu::Tree => self.open_history_jump(),
             CommandMenu::Agents => self.open_agents(),
             CommandMenu::Jobs => self.open_jobs(),

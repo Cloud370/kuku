@@ -53,7 +53,7 @@ impl Pane {
 }
 
 impl App {
-    pub(crate) fn browse_message_edits(&mut self) {
+    pub(crate) fn browse_message_edits(&mut self, selected: Option<u64>) {
         let pane = self.pane();
         if !pane.exists || pane.busy_or_waiting() {
             self.problem("Open an idle Session to edit a past message");
@@ -71,8 +71,13 @@ impl App {
         if !self.require_service() {
             return;
         }
-        self.pane_mut().transcript.begin_edit_browsing();
-        self.navigate_message_edits(true);
+        self.pane_mut().cancel_draft_recall();
+        self.pane_mut().transcript.begin_edit_browsing(selected);
+        if selected.is_some() {
+            self.load_message_for_edit();
+        } else {
+            self.navigate_message_edits(true);
+        }
     }
 
     pub(crate) fn navigate_message_edits(&mut self, older: bool) {
@@ -131,7 +136,7 @@ impl App {
         if !current {
             self.modal = None;
             self.effects.push(Job::ClosePicker);
-            self.problem("Selected history is no longer current · reopen /tree");
+            self.problem("Selected history is no longer current · reopen Conversation branches");
         }
         current
     }
@@ -271,7 +276,9 @@ pub(super) fn rewind_history_header(
         "All earlier turns loaded"
     };
     if window_limited {
-        format!("{status}\nHistory window limit reached · reopen /tree for recent turns")
+        format!(
+            "{status}\nHistory window limit reached · reopen Conversation branches for recent turns"
+        )
     } else {
         status.into()
     }

@@ -9,6 +9,9 @@ impl App {
             return;
         }
         self.dismiss_confirmation();
+        if !Shortcut::UP.matches(key) && !Shortcut::PREVIOUS_PROMPT.matches(key) {
+            self.clear_deferred_input_recall();
+        }
         if self.modal.is_none() && self.pane().transcript.browsing_edits() {
             self.message_edit_navigation_key(key);
             return;
@@ -54,8 +57,7 @@ impl App {
         }
         self.rewind_armed = None;
         let address = self.active.clone();
-        let draft = self.pane().draft.text().to_owned();
-        let atoms = self.pane().draft.atom_count();
+        let draft = self.pane().draft.content_revision();
         match self.modal {
             Some(Modal::Help) if key.code == KeyCode::Char('/') && super::is_text(key) => {
                 self.command_menu()
@@ -78,7 +80,7 @@ impl App {
             None => self.composer_key(key),
         }
         if let Some(pane) = self.panes.get_mut(&address) {
-            if pane.draft.text() != draft || pane.draft.atom_count() != atoms {
+            if pane.draft.content_revision() != draft {
                 pane.draft_changed();
             }
         }
@@ -96,7 +98,9 @@ impl App {
         } else if self.pane().transcript.focused_rewind_group().is_some() {
             self.deactivate_context_focus();
             self.focus_composer();
-        } else if self.composer_focused() && self.cancel_message_edit() {
+        } else if self.composer_focused()
+            && (self.cancel_message_edit() || self.pane_mut().cancel_draft_recall())
+        {
             self.rewind_armed = None;
         } else if !self.pane_mut().transcript.close_notes() {
             self.rewind_escape();
@@ -110,7 +114,7 @@ impl App {
             || self.back_from_agent_setup()
             || self.back_from_history_jump()
             || self.back_to_output()
-            || self.back_from_output()
+            || self.back_to_parent_picker()
         {
             return;
         }
@@ -160,8 +164,7 @@ impl App {
             return;
         }
         let address = self.active.clone();
-        let draft = self.pane().draft.text().to_owned();
-        let atoms = self.pane().draft.atom_count();
+        let draft = self.pane().draft.content_revision();
         if let Some(Modal::Picker(picker)) = &mut self.modal {
             if picker.kind.searchable() {
                 picker.query.insert(&text.replace(['\r', '\n'], " "));
@@ -181,7 +184,7 @@ impl App {
             self.pane_mut().draft.insert(text);
         }
         if let Some(pane) = self.panes.get_mut(&address) {
-            if pane.draft.text() != draft || pane.draft.atom_count() != atoms {
+            if pane.draft.content_revision() != draft {
                 pane.draft_changed();
             }
         }

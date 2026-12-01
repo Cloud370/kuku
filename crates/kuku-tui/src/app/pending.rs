@@ -261,7 +261,7 @@ mod tests {
             .unwrap(),
         ));
 
-        app.pane_mut().recall_draft(-1);
+        app.pane_mut().recall_draft(-1, &[]);
         assert_eq!(app.pane().draft.recalled_image_event(), Some(10));
     }
 
@@ -959,6 +959,7 @@ impl App {
                 text,
                 timing,
                 images,
+                original_message,
                 ..
             } => {
                 let pane = self.panes.entry(address).or_default();
@@ -980,6 +981,13 @@ impl App {
                 if active && initial {
                     self.begin_observing();
                 }
+                if active && original_message.is_some() {
+                    self.confirmation("Original branch saved · Open Messages");
+                }
+                self.record_input_history(
+                    id.to_owned(),
+                    kuku_client::MessageDraft { text, images },
+                );
             }
             Action::CreateAgent { .. } => {
                 self.message(format!("Agent {} created", address.agent));
@@ -1094,7 +1102,7 @@ impl App {
                 if active {
                     self.refresh_rewind_history(ack.receipt.event_id);
                     if ack.warnings.is_empty() {
-                        self.confirmation("Conversation switched · Ctrl+G to choose another turn");
+                        self.confirmation("Conversation switched · Open Messages for branches");
                     } else {
                         self.problem(ack.warnings.join(" · "));
                     }

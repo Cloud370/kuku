@@ -38,8 +38,9 @@ pub(crate) enum ChoiceKind {
     CancelModelDefault,
     Thinking(Option<String>),
     Speed(crate::app::speed::SpeedAction),
-    HistoryJumpLatest,
+    OpenHistoryBranches,
     HistoryJumpReview(kuku_client::HistoryDestination),
+    InputDraft(std::sync::Arc<kuku_client::MessageDraft>),
     MessageEntry(SelectedMessage),
     MessageAction {
         message: SelectedMessage,
@@ -87,6 +88,8 @@ impl ChoiceKind {
             self,
             Self::Command(
                 CommandMenu::Resume
+                    | CommandMenu::Messages
+                    | CommandMenu::InputHistory
                     | CommandMenu::Rewind
                     | CommandMenu::Tree
                     | CommandMenu::Agents
@@ -112,6 +115,8 @@ impl ChoiceKind {
                 | Self::SetCurrentModelAsDefault
                 | Self::ConfirmModelDefault
                 | Self::CancelModelDefault
+                | Self::OpenHistoryBranches
+                | Self::InputDraft(_)
                 | Self::MessageEntry(_)
                 | Self::MessageAction { .. }
                 | Self::RewindGroup { .. }
@@ -129,6 +134,7 @@ impl ChoiceKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MessageAction {
+    Edit,
     Copy,
     Source,
     Thinking,
@@ -139,6 +145,7 @@ pub(crate) enum MessageAction {
 impl MessageAction {
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Edit => "Edit message",
             Self::Copy => "Copy",
             Self::Source => "Source",
             Self::Thinking => "Thinking",
@@ -171,6 +178,24 @@ impl Choice {
             search,
             kind,
         }
+    }
+
+    pub(crate) fn input(draft: std::sync::Arc<kuku_client::MessageDraft>) -> Self {
+        let preview = crate::text::shorten(&crate::text::single_line(&draft.text), 92);
+        let label = if preview.is_empty() {
+            "Image input".into()
+        } else {
+            preview
+        };
+        let detail = if draft.images.is_empty() {
+            String::new()
+        } else {
+            format!("Images attached · {}", draft.images.len())
+        };
+        let search = draft.text.to_lowercase();
+        let mut choice = Self::new(label, detail, ChoiceKind::InputDraft(draft));
+        choice.search = search;
+        choice
     }
 
     pub(crate) fn commands() -> Vec<Self> {
@@ -218,6 +243,7 @@ pub(crate) enum PickerKind {
     Images,
     Server,
     HistoryJump,
+    InputHistory,
     Messages,
     MessageActions,
 }
@@ -248,6 +274,7 @@ impl PickerKind {
             Self::ValueActions => "Saved value",
             Self::Server => "Service status",
             Self::HistoryJump => "Conversation history",
+            Self::InputHistory => "Input history",
             Self::Messages => "Operate on message",
             Self::MessageActions => "Message actions",
         }
@@ -259,6 +286,7 @@ impl PickerKind {
             Self::Commands
                 | Self::Paths(_)
                 | Self::Sessions
+                | Self::InputHistory
                 | Self::Agents
                 | Self::AgentSetup(crate::app::agent_setup::AgentSetupStep::Model)
                 | Self::Models
@@ -329,7 +357,7 @@ pub(crate) struct Picker {
     pub(crate) header_top: usize,
     pub(crate) ticket: Ticket,
     pub(crate) rewind_history: Option<RewindHistory>,
-    pub(crate) output_parent: Option<Box<Picker>>,
+    pub(crate) previous: Option<Box<Picker>>,
     pub(crate) thinking: Option<Box<crate::app::ThinkingPicker>>,
     pub(crate) speed: Option<Box<crate::app::speed::SpeedTarget>>,
     pub(crate) agent_setup: Option<Box<crate::app::agent_setup::AgentSetup>>,
@@ -353,7 +381,7 @@ impl Picker {
             header_top: 0,
             ticket: Ticket { id, revision: 0 },
             rewind_history: None,
-            output_parent: None,
+            previous: None,
             thinking: None,
             speed: None,
             agent_setup: None,
@@ -502,6 +530,9 @@ impl Picker {
             .local
             .iter()
             .filter(|choice| match (&choice.kind, command_query) {
+                (ChoiceKind::Command(command), Some(_)) if !command.listed() => {
+                    exact_command == Some(*command)
+                }
                 (ChoiceKind::Command(command), Some(input)) => exact_command.map_or_else(
                     || command.starts_with(input.name) || choice.matches(query),
                     |exact| exact == *command,
@@ -660,7 +691,8 @@ mod tests {
 
     #[test]
     fn action_picker_omits_contextual_and_inline_controls() {
-        let choices = Choice::commands();
+        let picker = Picker::new(PickerKind::Commands, 1, Choice::commands());
+        let choices = picker.visible_choices();
         let labels = choices
             .iter()
             .map(|choice| choice.label.as_str())
@@ -682,8 +714,8 @@ mod tests {
         for retained in [
             "/new",
             "/resume",
-            "/rewind",
-            "/tree",
+            "/messages",
+            "/input-history",
             "/compact",
             "/speed",
             "/fast",
@@ -696,7 +728,7 @@ mod tests {
         ] {
             assert!(labels.contains(&retained));
         }
-        assert_eq!(21, choices.len());
+        assert!(!labels.contains(&"/rewind") && !labels.contains(&"/tree"));
     }
 
     #[test]
