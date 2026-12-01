@@ -193,9 +193,12 @@ pub(crate) fn input_status(session: &Session, receipt: &Receipt) -> Option<Input
 fn activating(command: &Command, session: &Session, address: &str) -> bool {
     let agent = session.agent(address).ok();
     match command {
-        Command::Send { .. } => agent.as_ref().is_none_or(|agent| {
+        Command::Send {
+            original_message, ..
+        } => agent.as_ref().is_none_or(|agent| {
             agent.job_needing_review().is_none()
-                && matches!(agent.status, AgentStatus::Idle | AgentStatus::Stopped)
+                && (matches!(agent.status, AgentStatus::Idle | AgentStatus::Stopped)
+                    || original_message.is_some() && agent.status == AgentStatus::Interrupted)
         }),
         Command::ReplyPermission { request_id, .. } => agent.is_some_and(|agent| {
             agent.status == AgentStatus::Waiting

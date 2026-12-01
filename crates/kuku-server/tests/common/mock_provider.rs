@@ -31,8 +31,9 @@ impl ControlledProvider {
                         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
                     reply
                         .await
-                        .map(|body| {
+                        .map(|(status, body)| {
                             (
+                                status,
                                 [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
                                 body,
                             )
@@ -76,13 +77,27 @@ impl Drop for ControlledProvider {
 
 pub(crate) struct ProviderCall {
     pub(crate) request: Value,
-    response: oneshot::Sender<String>,
+    response: oneshot::Sender<(StatusCode, String)>,
 }
 
 impl ProviderCall {
     pub(crate) fn reply(self, body: String) {
         self.response
-            .send(body)
+            .send((StatusCode::OK, body))
+            .expect("Provider call was already cancelled");
+    }
+
+    #[allow(
+        dead_code,
+        reason = "integration binaries use different mock responses"
+    )]
+    pub(crate) fn reject_invalid_request(self) {
+        self.response
+            .send((
+                StatusCode::BAD_REQUEST,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid fixture request"}}"#
+                    .into(),
+            ))
             .expect("Provider call was already cancelled");
     }
 }

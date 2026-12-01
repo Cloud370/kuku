@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kuku_client::{ConnectionOptions, MessageDraft};
+use kuku_client::{Action, Command, ConnectionOptions, Error, MessageDraft, PendingStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -20,6 +20,23 @@ pub(crate) struct InputRecord {
     command_id: String,
     submitted_at: u64,
     pub(crate) draft: Arc<MessageDraft>,
+}
+
+impl InputRecord {
+    fn new(command_id: String, draft: MessageDraft, submitted_at: u64) -> Self {
+        Self {
+            command_id,
+            submitted_at,
+            draft: Arc::new(draft),
+        }
+    }
+}
+
+pub(crate) fn receipt_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
 }
 
 fn trim(records: &mut Vec<InputRecord>) {
@@ -95,15 +112,43 @@ pub(crate) fn save(path: &Path, entry: InputRecord) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::InvalidData => Vec::new(),
         Err(error) => return Err(error),
     };
-    if records
+    if !records
         .iter()
         .any(|record| record.command_id == entry.command_id)
     {
-        return Ok(());
+        records.push(entry);
+        trim(&mut records);
+        crate::config::replace_file(path, &serde_json::to_string(&records)?)?;
     }
-    records.push(entry);
-    trim(&mut records);
-    crate::config::replace_file(path, &serde_json::to_string(&records)?)
+    #[cfg(unix)]
+    if let Some(directory) = path.parent() {
+        File::open(directory)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn archive_acknowledged(
+    path: &Path,
+    pending: &PendingStore,
+    command: &Command,
+    received_at: u64,
+) -> Result<(), Error> {
+    if let Action::Send { text, images, .. } = &command.action
+        && !(text.is_empty() && images.is_empty())
+    {
+        save(
+            path,
+            InputRecord::new(
+                command.command_id.clone(),
+                MessageDraft {
+                    text: text.clone(),
+                    images: images.clone(),
+                },
+                received_at,
+            ),
+        )?;
+    }
+    pending.remove(command)
 }
 
 #[derive(Debug, Default)]
@@ -133,8 +178,8 @@ impl InputHistory {
         }
     }
 
-    fn bind(&mut self, workspace: &Path, endpoint: Option<&str>) {
-        let path = self.root.as_ref().map(|root| {
+    pub(crate) fn path_for(&self, workspace: &Path, endpoint: Option<&str>) -> Option<PathBuf> {
+        self.root.as_ref().map(|root| {
             let mut hash = Sha256::new();
             hash.update(b"kuku tui input history\0");
             if let Some(endpoint) = endpoint {
@@ -149,7 +194,11 @@ impl InputHistory {
             hash.update(b"\0");
             hash.update(workspace.as_os_str().as_encoded_bytes());
             root.join(format!("{:x}.json", hash.finalize()))
-        });
+        })
+    }
+
+    fn bind(&mut self, workspace: &Path, endpoint: Option<&str>) {
+        let path = self.path_for(workspace, endpoint);
         if self.path != path {
             self.path = path;
             self.records.clear();
@@ -187,10 +236,8 @@ impl App {
     }
 
     pub(super) fn record_input_history(&mut self, command_id: String, draft: MessageDraft) {
-        let Some(path) = self.input_history.path.clone() else {
-            return;
-        };
-        if (draft.text.is_empty() && draft.images.is_empty())
+        if self.input_history.path.is_none()
+            || (draft.text.is_empty() && draft.images.is_empty())
             || self
                 .input_history
                 .records
@@ -199,17 +246,10 @@ impl App {
         {
             return;
         }
-        let entry = InputRecord {
-            command_id,
-            submitted_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64,
-            draft: Arc::new(draft),
-        };
-        self.input_history.records.push(entry.clone());
+        self.input_history
+            .records
+            .push(InputRecord::new(command_id, draft, receipt_time()));
         trim(&mut self.input_history.records);
-        self.effects.push(Job::SaveInputHistory(path, entry));
     }
 
     pub(crate) fn open_input_history(&mut self) {
@@ -289,6 +329,7 @@ impl App {
             && let Err(error) = result
         {
             self.input_history.problem = Some(format!("Save input history · {error}"));
+            self.show_input_history();
         }
     }
 }
@@ -306,6 +347,33 @@ mod tests {
                 images: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn failed_archive_keeps_the_confirmed_intent_available_for_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let pending = PendingStore::open(&root.path().join("pending")).unwrap();
+        let command: Command = serde_json::from_value(serde_json::json!({
+            "command_id": "confirmation",
+            "target": {"workspace": root.path(), "session_id": "session", "agent": "main"},
+            "action": {"type": "send", "text": "Keep this exact input", "timing": "steer"}
+        }))
+        .unwrap();
+        pending.save(&command).unwrap();
+        let blocked = root.path().join("history");
+        fs::write(&blocked, b"cannot create subdirectory").unwrap();
+        let file = blocked.join("scope.json");
+        assert!(archive_acknowledged(&file, &pending, &command, 1).is_err());
+        assert_eq!(pending.list().unwrap(), vec![command.clone()]);
+
+        fs::remove_file(blocked).unwrap();
+        archive_acknowledged(&file, &pending, &command, 1).unwrap();
+        archive_acknowledged(&file, &pending, &command, 2).unwrap();
+        assert!(pending.list().unwrap().is_empty());
+        let records = read(&file).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].submitted_at, 1);
+        assert_eq!(records[0].draft.text, "Keep this exact input");
     }
 
     #[test]

@@ -735,6 +735,68 @@ async fn a_late_stop_cannot_cancel_a_replacement_execution() {
 }
 
 #[tokio::test]
+async fn editing_an_interrupted_input_respects_the_server_execution_limit() {
+    let mut provider = ControlledProvider::start().await;
+    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
+    let session = "interrupted-edit";
+    server
+        .submit(
+            session,
+            json!({"type":"send","command_id":"original","text":"Original input","create":{}}),
+        )
+        .await;
+    provider.next().await.reject_invalid_request();
+    server
+        .wait_for_snapshot(session, "main", |snapshot| {
+            snapshot["agent"]["status"] == "interrupted"
+        })
+        .await;
+    let original_event = EventStore::replay(server.events_path(session))
+        .unwrap()
+        .into_iter()
+        .find(|event| matches!(&event.payload, EventPayload::MessageUser { text, .. } if text == "Original input"))
+        .unwrap()
+        .id;
+
+    let other = "occupied";
+    server
+        .submit(
+            other,
+            json!({"type":"send","command_id":"occupied","text":"Keep this worker active","create":{}}),
+        )
+        .await;
+    let ongoing = provider.next().await;
+    let edited = json!({
+        "type":"send","command_id":"edit","text":"Replacement input","original_message":original_event
+    });
+    let (status, problem) = server.command(session, edited.clone()).await;
+    assert_eq!(429, status);
+    assert_eq!("execution_limit", problem["code"]);
+    assert_eq!(0, operations(&server, session, "message_rewind"));
+    provider.assert_idle();
+
+    ongoing.reply(text_response("Released capacity"));
+    server
+        .wait_for_snapshot(other, "main", |snapshot| {
+            snapshot["agent"]["status"] == "idle"
+        })
+        .await;
+    server.submit(session, edited).await;
+    let replacement = provider.next().await;
+    let messages = replacement.request["messages"].to_string();
+    assert!(messages.contains("Replacement input"));
+    assert!(!messages.contains("Original input"));
+    replacement.reply(text_response("Edited work complete"));
+    server
+        .wait_for_snapshot(session, "main", |snapshot| {
+            snapshot["agent"]["last_output"] == "Edited work complete"
+        })
+        .await;
+    assert_eq!(1, operations(&server, session, "message_rewind"));
+}
+
+#[tokio::test]
 async fn interrupt_wakes_the_queued_input_under_its_original_receipt_and_replays_safely() {
     let mut provider = ControlledProvider::start().await;
     let mut server = TestServer::start(mock_provider::make_test_config(provider.port())).await;

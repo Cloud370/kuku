@@ -698,6 +698,39 @@ fn plain_arrows_move_within_the_draft_and_return_from_its_history_boundary() {
 }
 
 #[test]
+fn contextual_focus_consumes_alt_enter_and_ctrl_c_keeps_the_draft() {
+    let mut app = connected_app();
+    app.paste("unsent draft");
+    assert!(app.focus_context_control(crate::contextual::ContextControl::Messages));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    assert!(!app.composer_focused());
+    assert!(app.modal.is_none());
+    assert!(app.effects.is_empty());
+
+    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(app.composer_focused());
+    assert_eq!(app.pane().draft.text(), "unsent draft");
+    assert!(app.focus_context_control(crate::contextual::ContextControl::Messages));
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::Messages)
+    );
+    assert_eq!(app.pane().draft.text(), "unsent draft");
+}
+
+#[test]
+fn ctrl_c_leaves_queue_focus_before_clearing_the_composer() {
+    let mut app = connected_app();
+    app.paste("independent draft");
+    app.pane_mut().keyboard_focus = KeyboardFocus::Queue;
+
+    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(app.composer_focused());
+    assert_eq!(app.pane().draft.text(), "independent draft");
+    assert!(app.effects.is_empty());
+}
+
+#[test]
 fn escape_from_history_focus_returns_to_composer_with_multiline_draft() {
     let mut app = connected_app();
     for id in 1..=20 {

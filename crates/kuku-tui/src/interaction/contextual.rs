@@ -24,6 +24,9 @@ impl App {
             self.activate_context_control();
             return true;
         }
+        if Shortcut::NEXT_TURN.matches(key) {
+            return true;
+        }
         if matches!(key.code, crossterm::event::KeyCode::Char(_)) && super::is_text(key)
             || Shortcut::NEW_LINE.matches(key)
             || Shortcut::CONTROL_NEW_LINE.matches(key)

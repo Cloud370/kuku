@@ -38,8 +38,9 @@ impl App {
         }
         if Shortcut::ESCAPE.matches(key)
             || Shortcut::CLEAR.matches(key)
-                && matches!(&self.modal, Some(Modal::Picker(picker))
-                    if matches!(picker.kind, PickerKind::Messages | PickerKind::MessageActions))
+                && (self.modal.is_none() && !self.composer_focused()
+                    || matches!(&self.modal, Some(Modal::Picker(picker))
+                        if matches!(picker.kind, PickerKind::Messages | PickerKind::MessageActions)))
         {
             self.escape();
             return;
