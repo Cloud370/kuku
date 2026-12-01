@@ -18,7 +18,7 @@ interface ServiceStatus {
   draining: boolean;
 }
 
-const supportedProtocol = 3;
+const supportedProtocol = 4;
 
 export function useHealth() {
   return useQuery({
