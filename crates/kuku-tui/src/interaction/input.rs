@@ -5,8 +5,21 @@ use crate::menu::{ChoiceKind, PickerKind};
 
 impl App {
     pub(super) fn key(&mut self, key: KeyEvent) {
+        if !Shortcut::accepts_event(key) {
+            return;
+        }
         self.dismiss_confirmation();
-        if Shortcut::PERMISSIONS.matches(key) && key.kind == KeyEventKind::Press {
+        if !Shortcut::UP.matches(key) && !Shortcut::PREVIOUS_PROMPT.matches(key) {
+            self.clear_deferred_input_recall();
+        }
+        if self.modal.is_none() && self.pane().transcript.browsing_edits() {
+            self.message_edit_navigation_key(key);
+            return;
+        }
+        if self.modal.is_none()
+            && Shortcut::PERMISSIONS.matches(key)
+            && key.kind == KeyEventKind::Press
+        {
             self.open_permissions();
             return;
         }
@@ -23,12 +36,13 @@ impl App {
         {
             self.close_picker();
         }
-        if self.modal.is_none()
-            && Shortcut::ESCAPE.matches(key)
-            && self.text_selection.is_selecting()
+        if Shortcut::ESCAPE.matches(key)
+            || Shortcut::CLEAR.matches(key)
+                && (self.modal.is_none() && !self.composer_focused()
+                    || matches!(&self.modal, Some(Modal::Picker(picker))
+                        if matches!(picker.kind, PickerKind::Messages | PickerKind::MessageActions)))
         {
-            self.text_selection.cancel_drag();
-            self.rewind_armed = false;
+            self.escape();
             return;
         }
         if self.modal.is_some() {
@@ -42,76 +56,10 @@ impl App {
         {
             self.text_selection.cancel_drag();
         }
-        if !Shortcut::ESCAPE.matches(key) {
-            self.rewind_armed = false;
-        }
-        if Shortcut::ESCAPE.matches(key) {
-            if key.kind == KeyEventKind::Repeat
-                || self.back_from_thinking_confirmation()
-                || self.back_from_agent_setup()
-                || self.back_from_history_jump()
-            {
-                self.rewind_armed = false;
-                return;
-            }
-            let selected_message = match &self.modal {
-                Some(Modal::Picker(picker))
-                    if matches!(picker.kind, PickerKind::MessageActions) =>
-                {
-                    match picker.selected_choice() {
-                        Some(ChoiceKind::MessageAction { message, .. }) => Some(message),
-                        Some(ChoiceKind::Detail {
-                            message: Some(message),
-                            ..
-                        }) => Some(message),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            if let Some(message) = selected_message {
-                self.back_to_messages(message);
-                self.rewind_armed = false;
-                return;
-            }
-            if self.modal.is_none() && self.pane().transcript.focused_rewind_group().is_some() {
-                self.deactivate_context_focus();
-                self.focus_composer();
-                self.rewind_armed = false;
-                return;
-            }
-            let messages_picker = matches!(
-                &self.modal,
-                Some(Modal::Picker(picker)) if matches!(picker.kind, PickerKind::Messages)
-            );
-            if let Some(modal) = self.modal.take() {
-                self.modal_selection.clear();
-                let close_picker = !matches!(&modal, Modal::Help | Modal::ExitConfirmation);
-                if let Modal::Prompt(prompt) = modal {
-                    if let PromptKind::Question { target, request_id } = prompt.kind {
-                        self.save_question_draft(&target, &request_id, prompt.editor);
-                    }
-                }
-                if close_picker {
-                    self.effects.push(Job::ClosePicker);
-                }
-                if messages_picker {
-                    self.deactivate_context_focus();
-                    self.focus_composer();
-                }
-                self.rewind_armed = false;
-                return;
-            }
-            if self.pane_mut().transcript.close_notes() {
-                self.rewind_armed = false;
-                return;
-            }
-            self.rewind_escape();
-            return;
-        }
+        self.rewind_armed = None;
         let address = self.active.clone();
-        let draft = self.pane().draft.text().to_owned();
-        let atoms = self.pane().draft.atom_count();
+        let draft = self.pane().draft.content_revision();
+        let from_composer_view = self.modal.is_none();
         match self.modal {
             Some(Modal::Help) if key.code == KeyCode::Char('/') && super::is_text(key) => {
                 self.command_menu()
@@ -126,7 +74,7 @@ impl App {
             Some(Modal::Approvals(_)) => self.approval_key(key),
             Some(Modal::ExitConfirmation) => self.exit_confirmation_key(key),
             Some(Modal::SendRouteConfirmation(_)) => {
-                if Shortcut::ENTER.matches(key) && key.kind == KeyEventKind::Press {
+                if Shortcut::ENTER.matches(key) {
                     self.confirm_send_route();
                 }
             }
@@ -134,9 +82,75 @@ impl App {
             None => self.composer_key(key),
         }
         if let Some(pane) = self.panes.get_mut(&address) {
-            if pane.draft.text() != draft || pane.draft.atom_count() != atoms {
+            if pane.draft.content_revision() != draft {
+                if from_composer_view {
+                    self.wait_for_enter_release = false;
+                }
                 pane.draft_changed();
             }
+        }
+    }
+
+    fn escape(&mut self) {
+        if self.modal.is_some() {
+            self.rewind_armed = None;
+            self.modal_selection.cancel_drag();
+            self.escape_modal();
+            return;
+        }
+        if self.text_selection.is_selecting() {
+            self.text_selection.cancel_drag();
+        } else if self.pane().transcript.focused_rewind_group().is_some() {
+            self.deactivate_context_focus();
+            self.focus_composer();
+        } else if self.composer_focused()
+            && (self.cancel_message_edit() || self.pane_mut().cancel_draft_recall())
+        {
+            self.rewind_armed = None;
+        } else if !self.pane_mut().transcript.close_notes() {
+            self.rewind_escape();
+            return;
+        }
+        self.rewind_armed = None;
+    }
+
+    fn escape_modal(&mut self) {
+        if self.back_from_thinking_confirmation()
+            || self.back_from_agent_setup()
+            || self.back_from_history_jump()
+            || self.back_to_output()
+            || self.back_to_parent_picker()
+        {
+            return;
+        }
+        if let Some(Modal::Picker(picker)) = &self.modal
+            && matches!(picker.kind, PickerKind::MessageActions)
+            && let Some(
+                ChoiceKind::MessageAction { message, .. }
+                | ChoiceKind::Detail {
+                    message: Some(message),
+                    ..
+                },
+            ) = picker.selected_choice()
+        {
+            self.back_to_messages(message);
+            return;
+        }
+        self.modal_selection.clear();
+        match self.modal.take() {
+            Some(Modal::Prompt(prompt)) => {
+                if let PromptKind::Question { target, request_id } = prompt.kind {
+                    self.save_question_draft(&target, &request_id, prompt.editor);
+                }
+                self.effects.push(Job::ClosePicker);
+            }
+            Some(Modal::Picker(picker)) if matches!(picker.kind, PickerKind::Messages) => {
+                self.deactivate_context_focus();
+                self.focus_composer();
+                self.effects.push(Job::ClosePicker);
+            }
+            Some(Modal::Help | Modal::ExitConfirmation) | None => {}
+            Some(_) => self.effects.push(Job::ClosePicker),
         }
     }
 
@@ -150,13 +164,12 @@ impl App {
         } else {
             self.text_selection.cancel_drag();
         }
-        self.rewind_armed = false;
-        if matches!(&self.modal, Some(Modal::Help)) {
+        self.rewind_armed = None;
+        if matches!(&self.modal, Some(Modal::Help)) || self.pane().transcript.browsing_edits() {
             return;
         }
         let address = self.active.clone();
-        let draft = self.pane().draft.text().to_owned();
-        let atoms = self.pane().draft.atom_count();
+        let draft = self.pane().draft.content_revision();
         if let Some(Modal::Picker(picker)) = &mut self.modal {
             if picker.kind.searchable() {
                 picker.query.insert(&text.replace(['\r', '\n'], " "));
@@ -176,7 +189,8 @@ impl App {
             self.pane_mut().draft.insert(text);
         }
         if let Some(pane) = self.panes.get_mut(&address) {
-            if pane.draft.text() != draft || pane.draft.atom_count() != atoms {
+            if pane.draft.content_revision() != draft {
+                self.wait_for_enter_release = false;
                 pane.draft_changed();
             }
         }

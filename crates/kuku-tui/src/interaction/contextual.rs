@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyEvent;
 use kuku_client::Action;
 
 use crate::app::{App, KeyboardFocus};
@@ -13,25 +13,18 @@ impl App {
         }
         let request_focused = self.pane().keyboard_focus == KeyboardFocus::Request;
         if (self.pane().contextual_focus.active || request_focused)
-            && (Shortcut::TAB.matches(key)
-                || key.code == KeyCode::BackTab
-                || key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+            && let Some(offset) = Shortcut::tab_offset(key)
         {
-            return self.cycle_context_control(
-                key.code == KeyCode::BackTab
-                    || key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT),
-            );
+            return self.cycle_context_control(offset < 0);
         }
         if !self.pane().contextual_focus.active {
             return false;
         }
-        if Shortcut::ESCAPE.matches(key) {
-            self.deactivate_context_focus();
-            self.focus_composer();
-            return true;
-        }
         if Shortcut::ENTER.matches(key) {
             self.activate_context_control();
+            return true;
+        }
+        if Shortcut::NEXT_TURN.matches(key) {
             return true;
         }
         if matches!(key.code, crossterm::event::KeyCode::Char(_)) && super::is_text(key)
@@ -239,10 +232,10 @@ mod tests {
             .unwrap();
         assert!(app.focus_context_control(control.clone()));
         assert!(app.pane().contextual_focus.active);
-        assert!(app.contextual_key(KeyEvent::new(
+        app.key(KeyEvent::new(
             crossterm::event::KeyCode::Esc,
-            KeyModifiers::NONE
-        )));
+            KeyModifiers::NONE,
+        ));
         assert!(!app.pane().contextual_focus.active);
         assert_eq!(Some(&control), app.pane().contextual_focus.cursor.as_ref());
     }

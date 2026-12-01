@@ -30,6 +30,7 @@ mod delivery;
 mod history;
 pub(crate) mod history_jump;
 pub(crate) mod images;
+pub(crate) mod input_history;
 mod model_default;
 mod model_editor;
 mod navigation;
@@ -112,6 +113,8 @@ pub(crate) struct Pane {
     pub(crate) exists: bool,
     pub(crate) title: String,
     pub(crate) draft: Editor,
+    edited_draft: Option<rewind::EditedDraft>,
+    edit_source: Option<(crate::menu::Ticket, u64)>,
     pub(crate) question_drafts: HashMap<String, Editor>,
     pub(crate) draft_revision: u64,
     pub(crate) transcript: Transcript,
@@ -140,6 +143,7 @@ pub(crate) struct Pane {
     pub(crate) model_problem: Option<String>,
     pub(crate) opening: bool,
     pub(crate) sending: bool,
+    recall_values: Option<Vec<(String, OutputReference)>>,
     pub(crate) draft_images: Vec<images::DraftImage>,
     recall_images: Option<Vec<images::DraftImage>>,
     pub(crate) encoded_images: Vec<kuku_client::ImageAttachment>,
@@ -429,6 +433,7 @@ pub(crate) struct App {
     pub(crate) related_agents: AgentActivities,
     pub(crate) workspace: PathBuf,
     pub(crate) startup_skills: StartupSkills,
+    pub(crate) input_history: input_history::InputHistory,
     pub(crate) endpoint: Option<String>,
     pub(crate) remote: bool,
     pub(crate) model_editor: Option<Box<crate::setup::ModelEditor>>,
@@ -458,7 +463,6 @@ pub(crate) struct App {
     pub(crate) modal_selection: TextSelection,
     pub(crate) pending: HashMap<String, PendingItem>,
     pub(crate) queued_draft_reads: HashSet<(Target, String)>,
-    pub(crate) rewind_drafts: HashMap<String, RewindDraft>,
     pub(crate) editor_width: usize,
     pub(crate) transcript_area: (usize, usize),
     pub(crate) delivery_area: Rect,
@@ -487,7 +491,8 @@ pub(crate) struct App {
     resolved_workspace: bool,
     cached: VecDeque<Address>,
     navigation: AgentNavigation,
-    pub(crate) rewind_armed: bool,
+    pub(crate) rewind_armed: Option<Instant>,
+    pub(crate) wait_for_enter_release: bool,
 }
 
 #[derive(Debug, Default)]
@@ -496,14 +501,6 @@ pub(crate) enum StartupSkills {
     Loading,
     Ready(Vec<String>),
     Unavailable,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RewindDraft {
-    pub(crate) address: Address,
-    pub(crate) draft: kuku_client::MessageDraft,
-    pub(crate) revision: u64,
-    pub(crate) restored: Option<bool>,
 }
 
 impl App {
@@ -517,6 +514,7 @@ impl App {
             active,
             workspace,
             startup_skills: StartupSkills::default(),
+            input_history: input_history::InputHistory::default(),
             remote,
             endpoint,
             connection_problem: None,
@@ -544,7 +542,6 @@ impl App {
             modal_selection: TextSelection::default(),
             pending: HashMap::new(),
             queued_draft_reads: HashSet::new(),
-            rewind_drafts: HashMap::new(),
             editor_width: 80,
             transcript_area: (80, 16),
             delivery_area: Rect::ZERO,
@@ -574,7 +571,8 @@ impl App {
             quit_after_save: false,
             resolved_workspace: false,
             navigation: AgentNavigation::default(),
-            rewind_armed: false,
+            rewind_armed: None,
+            wait_for_enter_release: false,
         }
     }
 
@@ -764,6 +762,8 @@ impl App {
             Update::ImagesEncoded(selection, ticket, result) => {
                 self.images_encoded(selection, ticket, result);
             }
+            Update::InputHistoryLoaded(path, result) => self.input_history_loaded(path, result),
+            Update::InputHistorySaved(path, result) => self.input_history_saved(path, result),
             Update::SetupRequired => self.need_model_setup(),
             Update::Connected {
                 endpoint,
@@ -821,9 +821,6 @@ impl App {
             Update::History(selection, request, result) => {
                 self.apply_history_update(selection, request, result);
             }
-            Update::RewindHistory(selection, ticket, before, result) => {
-                self.apply_rewind_history_update(selection, ticket, before, result);
-            }
             Update::RecallImageDraft(selection, event_id, result) => {
                 self.recalled_image_draft(selection, event_id, result);
             }
@@ -835,9 +832,6 @@ impl App {
             }
             Update::HistoryJump(selection, ticket, before, result) => {
                 self.apply_history_jump(selection, ticket, before, result);
-            }
-            Update::HistoryJumpDraft(selection, ticket, result) => {
-                self.history_jump_draft(selection, ticket, result);
             }
             Update::FileRewindPreview(selection, ticket, result) => {
                 self.history_jump_files(selection, ticket, result);
@@ -974,6 +968,7 @@ impl App {
         }
         self.workspace = workspace;
         self.resolved_workspace = true;
+        self.bind_input_history();
         self.connection_problem = None;
         self.begin_observing();
         self.permission_mode = None;

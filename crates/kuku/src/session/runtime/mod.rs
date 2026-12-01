@@ -410,12 +410,12 @@ impl Session {
 
     /// Persist delivery before acknowledging it and optionally wake an idle recipient.
     pub fn send(&self, input: Input) -> Result<Receipt> {
-        self.send_input(input, None, &[])
+        self.send_input(input, None, &[], None)
     }
 
     /// Deliver exact retained references to the recipient with the input's durable receipt.
     pub fn send_with_values(&self, input: Input, values: &[OutputReference]) -> Result<Receipt> {
-        self.send_input(input, None, values)
+        self.send_input(input, None, values, None)
     }
 
     /// Commit a configuration and input together, using the input correlation to identify the configuration intent.
@@ -436,7 +436,17 @@ impl Session {
                     .into(),
             ));
         }
-        self.send_input(input, Some(config), values)
+        self.send_input(input, Some(config), values, None)
+    }
+
+    /// Rewind to a recorded user message and deliver its replacement in one durable operation.
+    pub fn send_edited(
+        &self,
+        input: Input,
+        values: &[OutputReference],
+        original_message: u64,
+    ) -> Result<Receipt> {
+        self.send_input(input, None, values, Some(original_message))
     }
 
     fn send_input(
@@ -444,8 +454,12 @@ impl Session {
         input: Input,
         config: Option<AgentConfig>,
         values: &[OutputReference],
+        original_message: Option<u64>,
     ) -> Result<Receipt> {
-        let digest = receipts::input_fingerprint_with_values(&input, values)?;
+        let digest = match original_message {
+            Some(event_id) => receipts::edited_input_fingerprint(&input, values, event_id)?,
+            None => receipts::input_fingerprint_with_values(&input, values)?,
+        };
         if boundary::input_model_text(&input.text, values).len()
             > self.inner.options.limits.max_input_bytes
         {
@@ -497,15 +511,40 @@ impl Session {
         )?;
         self.validate_steering_skill(state.agent(&target)?, &input)?;
         let key = input.command_id.clone();
-        self.commit(
-            &mut state,
+        let record = if let Some(target_event_id) = original_message {
+            let store = EventStore::open(self.events_path())?;
+            let (after, controls) = store.rewind_facts(&target, target_event_id)?;
+            let visible = crate::context::revert::RewindVisibility::new(&controls);
+            let target_turn =
+                controls::rewind_target(&store, &target, target_event_id, None, &visible)?;
+            let (removed_input_ids, abandoned_turn) =
+                self.validate_message_rewind(&state, &target, after, target_event_id, &visible)?;
+            Record::MessageRewind {
+                command: record::Command {
+                    command_id: key.clone(),
+                    fingerprint: digest,
+                },
+                address: target.clone(),
+                target_event_id,
+                target_turn,
+                restore_files: false,
+                removed_input_ids: removed_input_ids.into_iter().collect(),
+                abandoned_turn,
+                warnings: Vec::new(),
+                replacement: Some(Box::new(record::RewindReplacement {
+                    input,
+                    values: values.to_vec(),
+                })),
+            }
+        } else {
             Record::InputDelivered {
                 fingerprint: digest,
                 input,
                 config,
                 values: values.to_vec(),
-            },
-        )?;
+            }
+        };
+        self.commit(&mut state, record)?;
         let receipt = state.commands[&key].1.clone();
         if wake {
             self.activate_delivery(&mut state, &target, &receipt)?;

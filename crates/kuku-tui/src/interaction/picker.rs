@@ -4,7 +4,7 @@ use kuku::config::ModelRef;
 use crate::app::speed::SpeedAction;
 use crate::app::{App, Modal};
 use crate::keys::Shortcut;
-use crate::menu::{ChoiceKind, PickerKind};
+use crate::menu::{ChoiceKind, MessageAction, PickerKind, PromptKind};
 
 impl App {
     pub(super) fn picker_key(&mut self, key: KeyEvent) {
@@ -19,32 +19,42 @@ impl App {
         let Some(Modal::Picker(picker)) = &mut self.modal else {
             return;
         };
-        if matches!(picker.kind, PickerKind::MessageActions) {
-            match key.code {
-                KeyCode::Tab | KeyCode::Right if key.modifiers.is_empty() => {
-                    picker.cycle_by(1);
-                    return;
-                }
-                KeyCode::Left if key.modifiers.is_empty() => {
-                    picker.cycle_by(-1);
-                    return;
-                }
-                _ => {}
+        if matches!(picker.kind, PickerKind::MessageActions | PickerKind::Images) {
+            let offset = match key.code {
+                KeyCode::Left if key.modifiers.is_empty() => Some(-1),
+                KeyCode::Right if key.modifiers.is_empty() => Some(1),
+                _ => None,
+            };
+            if let Some(offset) = offset {
+                picker.cycle_by(offset);
+                return;
             }
         }
+        let offset = Shortcut::list_offset(key);
         match key {
             key if Shortcut::ENTER.matches(key) => {
-                if picker.kind == PickerKind::Images && key.kind != KeyEventKind::Press {
-                    return;
-                }
                 if let Some(choice) = picker.selected_choice() {
                     let kind = picker.kind.clone();
                     let ticket = picker.ticket.id;
+                    let recalled = matches!(&choice, ChoiceKind::InputDraft(_));
+                    let branches = matches!(&choice, ChoiceKind::HistoryJumpReview(_));
+                    let editing = matches!(
+                        &choice,
+                        ChoiceKind::MessageAction {
+                            action: MessageAction::Edit,
+                            ..
+                        }
+                    );
                     self.choose(kind, choice, ticket);
+                    if recalled
+                        || editing && self.pane().loading_message_edit()
+                        || branches
+                            && matches!(&self.modal, Some(Modal::Prompt(prompt))
+                            if matches!(prompt.kind, PromptKind::HistoryJump(_)))
+                    {
+                        self.wait_for_enter_release = true;
+                    }
                 }
-            }
-            key if Shortcut::TAB.matches(key) && picker.kind == PickerKind::Images => {
-                picker.cycle_by(1);
             }
             key if Shortcut::TAB.matches(key) && picker.kind.completes_text() => {
                 match (&picker.kind, picker.selected_choice()) {
@@ -69,8 +79,6 @@ impl App {
                     _ => {}
                 }
             }
-            key if Shortcut::UP.matches(key) => picker.cycle_by(-1),
-            key if Shortcut::DOWN.matches(key) => picker.cycle_by(1),
             key if Shortcut::PAGE_UP.matches(key) && picker.kind.scrollable_header() => {
                 picker.header_top = picker.header_top.saturating_add_signed(-details_page);
             }
@@ -79,6 +87,7 @@ impl App {
             }
             key if Shortcut::PAGE_UP.matches(key) => picker.move_by(-page),
             key if Shortcut::PAGE_DOWN.matches(key) => picker.move_by(page),
+            _ if let Some(offset) = offset => picker.cycle_by(offset),
             _ if picker.kind.searchable()
                 && super::edit(&mut picker.query, key, self.modal_editor_width, false) =>
             {

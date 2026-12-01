@@ -308,6 +308,7 @@ async fn prepare_run(
             create: is_creation.then(|| Box::new(config.clone())),
             config_patch: (!is_creation).then(|| Box::new(config)),
             prompts_dir,
+            original_message: None,
             create_agent_if_missing: !is_creation,
         },
     };
@@ -350,6 +351,7 @@ async fn replay_run(
                     create: None,
                     config_patch: None,
                     prompts_dir: None,
+                    original_message: None,
                     create_agent_if_missing: false,
                 },
                 ..command.clone()

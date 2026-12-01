@@ -1,4 +1,4 @@
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use kuku::adapter::ProbeBatch;
 use kuku::config::{
     ApiKey, ModelPricing, ModelRef, ProviderFormat, ProviderProxy, RequestedOutput,
@@ -6,6 +6,7 @@ use kuku::config::{
 };
 
 use crate::editor::Editor;
+use crate::keys::Shortcut;
 
 use super::config::Settings;
 use super::models::Models;
@@ -292,7 +293,9 @@ impl SetupState {
     }
 
     pub(super) fn handle(&mut self, event: Event, settings: &Settings, mode: SetupMode) {
-        if self.finish.is_some() {
+        if self.finish.is_some()
+            || matches!(event, Event::Key(key) if !Shortcut::accepts_event(key))
+        {
             return;
         }
         if self.step == SetupStep::SubscriptionSignIn {
@@ -301,7 +304,7 @@ impl SetupState {
         }
         let previous = self.step;
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key, settings, mode),
+            Event::Key(key) => self.key(key, settings, mode),
             Event::Paste(text) => {
                 let Some(editor) = self.editor_mut() else {
                     return;
@@ -329,21 +332,51 @@ impl SetupState {
         }
     }
 
-    fn key(&mut self, key: KeyEvent, settings: &Settings, mode: SetupMode) {
+    fn key(&mut self, mut key: KeyEvent, settings: &Settings, mode: SetupMode) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.finish = Some(Finish::Cancel);
             return;
         }
-        if key.code == KeyCode::Esc
-            || key.code == KeyCode::BackTab
-            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
-        {
-            if key.code == KeyCode::Esc && self.step == SetupStep::Consent {
+        if Shortcut::ESCAPE.matches(key) {
+            if self.step == SetupStep::Consent {
                 self.finish = Some(Finish::Cancel);
             } else {
                 self.go_back(settings);
             }
             return;
+        }
+        if let Some(offset) = Shortcut::tab_offset(key) {
+            match self.step {
+                SetupStep::Consent
+                | SetupStep::Connection
+                | SetupStep::Protocol
+                | SetupStep::AddressKind
+                | SetupStep::Network
+                | SetupStep::ModelSource
+                | SetupStep::Discover
+                | SetupStep::DefaultModel
+                | SetupStep::Thinking
+                | SetupStep::Service
+                | SetupStep::Output
+                | SetupStep::Pricing
+                | SetupStep::Advanced
+                | SetupStep::CredentialSource
+                | SetupStep::Review
+                | SetupStep::ReviewSettings
+                | SetupStep::RecoveryModels
+                | SetupStep::RecoveryActions
+                | SetupStep::RecoveryDefault => {
+                    key = KeyEvent::new(
+                        if offset < 0 {
+                            KeyCode::Up
+                        } else {
+                            KeyCode::Down
+                        },
+                        KeyModifiers::NONE,
+                    );
+                }
+                _ => return,
+            }
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
             if let Some(editor) = self.editor_mut() {
@@ -392,7 +425,7 @@ impl SetupState {
             SetupStep::Connection => match key.code {
                 KeyCode::Up | KeyCode::Left => self.change_choice(-1, settings),
                 KeyCode::Down | KeyCode::Right => self.change_choice(1, settings),
-                KeyCode::Tab | KeyCode::Enter => self.advance(settings),
+                KeyCode::Enter => self.advance(settings),
                 _ => {}
             },
             SetupStep::SubscriptionSignIn => unreachable!("handled as private sign-in input"),
@@ -442,13 +475,13 @@ impl SetupState {
                     self.review_selection = 0;
                     self.problem = None;
                 }
-                KeyCode::Tab | KeyCode::Enter => self.advance(settings),
+                KeyCode::Enter => self.advance(settings),
                 _ => {}
             },
             SetupStep::Credential => self.edit_credential(key, settings),
             SetupStep::Review | SetupStep::ReviewSettings => match key.code {
                 KeyCode::Up | KeyCode::Left => self.move_review(-1, mode),
-                KeyCode::Down | KeyCode::Right | KeyCode::Tab => self.move_review(1, mode),
+                KeyCode::Down | KeyCode::Right => self.move_review(1, mode),
                 KeyCode::Enter => self.choose_review(mode, settings),
                 _ => {}
             },
@@ -456,7 +489,7 @@ impl SetupState {
     }
 
     fn edit_model(&mut self, key: KeyEvent, settings: &Settings) {
-        if matches!(key.code, KeyCode::Tab | KeyCode::Enter) {
+        if Shortcut::ENTER.matches(key) {
             self.advance(settings);
         } else {
             edit_field(&mut self.model, key);
@@ -465,7 +498,7 @@ impl SetupState {
     }
 
     fn edit_credential(&mut self, key: KeyEvent, settings: &Settings) {
-        if matches!(key.code, KeyCode::Tab | KeyCode::Enter) {
+        if Shortcut::ENTER.matches(key) {
             self.advance(settings);
             return;
         }

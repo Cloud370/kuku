@@ -197,6 +197,7 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
         .unwrap_or_default();
     let mut app = App::new(workspace, options.remote.clone());
     app.remote |= options.token.is_some();
+    app.input_history = crate::app::input_history::InputHistory::new(&options);
     let (settings, problem) = load_statusline(&options);
     app.statusline_settings = settings;
     if let Some(problem) = problem {
@@ -607,7 +608,10 @@ impl Restore {
         execute!(stdout, EnableMouseCapture)?;
         self.enhanced_keyboard = execute!(
             stdout,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            )
         )
         .is_ok();
         Ok(())

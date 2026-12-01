@@ -3,7 +3,7 @@ use kuku_client::{Acknowledgement, Action, Command, Error, InputStatus, Target, 
 use crate::jobs::Job;
 
 use super::send_route::RouteChange;
-use super::{Address, App, RewindDraft, SubmissionStatus};
+use super::{Address, App, SubmissionStatus};
 
 const MAX_CHECKING: usize = 4;
 
@@ -72,6 +72,7 @@ impl App {
         let values = pane.take_values();
         let images = std::mem::take(&mut pane.encoded_images);
         pane.clear_draft_images();
+        let original_message = pane.finish_edited_draft();
         pane.sending = true;
         self.issue(
             active,
@@ -81,6 +82,7 @@ impl App {
                 values,
                 images,
                 create,
+                original_message,
                 create_agent_if_missing: false,
                 config_patch: None,
                 prompts_dir: None,
@@ -259,7 +261,7 @@ mod tests {
             .unwrap(),
         ));
 
-        app.pane_mut().recall_draft(-1);
+        app.pane_mut().recall_draft(-1, &[]);
         assert_eq!(app.pane().draft.recalled_image_event(), Some(10));
     }
 
@@ -625,8 +627,6 @@ impl PendingStage {
     }
 }
 
-pub(super) const MAX_REWIND_DRAFTS: usize = 64;
-
 impl App {
     pub(crate) fn pending_check(&mut self, id: &str) {
         if self.require_service() {
@@ -721,6 +721,7 @@ impl App {
             create,
             values,
             images,
+            original_message,
             ..
         } = item.command.action
         {
@@ -731,8 +732,12 @@ impl App {
             if create.is_some() {
                 pane.creation_rejected = true;
             }
+            if let Some(event_id) = original_message {
+                pane.start_edited_draft(event_id, &text, images);
+            } else {
+                pane.restore_draft_images(&text, images);
+            }
             pane.restore_values(values);
-            pane.restore_draft_images(&text, images);
             self.message("Restored rejected text to draft");
         }
     }
@@ -865,7 +870,6 @@ impl App {
         let Some(item) = self.pending.get_mut(id) else {
             return;
         };
-        let rewind = matches!(&item.command.action, Action::RewindMessage { .. });
         let address = Address::from_target(&item.command.target);
         let rejected = error.definitively_rejected();
         let clear = rejected || save_failure;
@@ -891,13 +895,22 @@ impl App {
                 create,
                 values,
                 images,
+                original_message,
                 ..
             } = &item.command.action
             {
                 pane.sending = false;
                 pane.creation_rejected |= rejected && create.is_some();
-                if clear && pane.draft.text().is_empty() {
-                    pane.restore_draft_images(text, images.clone());
+                if clear
+                    && pane.draft.text().is_empty()
+                    && pane.original_message().is_none()
+                    && (original_message.is_none() || pane.value_attachments.is_empty())
+                {
+                    if let Some(event_id) = original_message {
+                        pane.start_edited_draft(*event_id, text, images.clone());
+                    } else {
+                        pane.restore_draft_images(text, images.clone());
+                    }
                     pane.restore_values(values.clone());
                     restored = true;
                 }
@@ -918,8 +931,6 @@ impl App {
         }
         let recovery = if restored {
             "Draft restored"
-        } else if rewind {
-            "Selected text retained in pending action"
         } else {
             "Use delivery recovery"
         };
@@ -948,6 +959,7 @@ impl App {
                 text,
                 timing,
                 images,
+                original_message,
                 ..
             } => {
                 let pane = self.panes.entry(address).or_default();
@@ -969,6 +981,13 @@ impl App {
                 if active && initial {
                     self.begin_observing();
                 }
+                if active && original_message.is_some() {
+                    self.confirmation("Original branch saved · Open Messages");
+                }
+                self.record_input_history(
+                    id.to_owned(),
+                    kuku_client::MessageDraft { text, images },
+                );
             }
             Action::CreateAgent { .. } => {
                 self.message(format!("Agent {} created", address.agent));
@@ -1079,47 +1098,14 @@ impl App {
                     Some(InputStatus::Queued) | None => "Queued input replaced",
                 });
             }
-            Action::RewindMessage {
-                text, draft_images, ..
-            } => {
-                let mut draft = self.rewind_drafts.remove(id).unwrap_or(RewindDraft {
-                    address: address.clone(),
-                    draft: kuku_client::MessageDraft {
-                        text,
-                        images: draft_images,
-                    },
-                    revision: 0,
-                    restored: None,
-                });
-                let restored = self.restore_rewind_draft(&mut draft);
-                if ack.warnings.is_empty() {
-                    self.confirmation(if restored {
-                        "Message rewound · original message restored as an unsent draft"
-                    } else {
-                        "Message rewound · original text retained in Ctrl+Up history"
-                    });
-                } else {
-                    self.problem(format!(
-                        "Message rewound with warnings · original text retained in Ctrl+Up history · {}",
-                        ack.warnings.join(" · "),
-                    ));
-                }
+            Action::RewindMessage { .. } | Action::HistoryJump { .. } => {
                 if active {
                     self.refresh_rewind_history(ack.receipt.event_id);
-                }
-            }
-            Action::HistoryJump { .. } => {
-                let restored = self
-                    .rewind_drafts
-                    .remove(id)
-                    .is_some_and(|mut draft| self.restore_rewind_draft(&mut draft));
-                if active {
-                    self.refresh_rewind_history(ack.receipt.event_id);
-                    self.confirmation(if restored {
-                        "Conversation switched · Original message is in the draft"
+                    if ack.warnings.is_empty() {
+                        self.confirmation("Conversation switched · Open Messages for branches");
                     } else {
-                        "Conversation switched · Ctrl+G to choose another turn"
-                    });
+                        self.problem(ack.warnings.join(" · "));
+                    }
                 }
             }
             Action::Compact | Action::RestoreContext => {}

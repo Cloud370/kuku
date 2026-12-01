@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Modifier, Style};
@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::editor::Editor;
 use crate::jobs::Selection;
+use crate::keys::Shortcut;
 use crate::theme::{ACCENT, MUTED, SUCCESS, WARNING};
 
 use super::repair_backend::{
@@ -183,15 +184,20 @@ impl CredentialRepair {
         let Event::Key(key) = event else {
             return CredentialRepairAction::None;
         };
-        if key.kind == KeyEventKind::Release {
+        if !Shortcut::accepts_event(key) {
             return CredentialRepairAction::None;
         }
-        if key.code == KeyCode::Esc
+        if Shortcut::ESCAPE.matches(key) && self.stage == Stage::Confirm {
+            self.stage = Stage::Input;
+            self.problem = None;
+            return CredentialRepairAction::None;
+        }
+        if Shortcut::ESCAPE.matches(key)
             || key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
         {
             return CredentialRepairAction::Close;
         }
-        if key.code == KeyCode::Enter {
+        if Shortcut::ENTER.matches(key) {
             if !self.usable && matches!(self.stage, Stage::Input | Stage::Confirm) {
                 self.problem =
                     Some("Resize to at least 60 columns by 20 rows before saving.".into());
@@ -347,7 +353,7 @@ impl CredentialRepair {
         }
         let footer = match self.stage {
             Stage::Input => "Enter reviews · Ctrl+A clears · Esc cancels without saving",
-            Stage::Confirm => "Enter saves and restarts · Esc cancels without saving",
+            Stage::Confirm => "Enter saves and restarts · Esc edits the key",
             Stage::SavedNotApplied if self.saved.is_some() => {
                 "Enter restarts local service · Esc returns without retrying"
             }
@@ -453,9 +459,19 @@ mod tests {
         ));
         assert_eq!(Stage::Confirm, state.stage);
         assert!(matches!(
-            state.handle(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
-            CredentialRepairAction::Close
+            state.handle(Event::Key(KeyEvent {
+                kind: crossterm::event::KeyEventKind::Repeat,
+                ..KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            })),
+            CredentialRepairAction::None
         ));
+        assert_eq!(Stage::Confirm, state.stage);
+        assert!(matches!(
+            state.handle(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
+            CredentialRepairAction::None
+        ));
+        assert_eq!(Stage::Input, state.stage);
+        assert_eq!("fixture-only-key", state.key.text());
         state.stage = Stage::Saving;
         assert!(state.saved(Ok(CredentialRepairApplied::Applied)));
         state.reconnected();

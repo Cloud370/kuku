@@ -11,6 +11,10 @@ use crate::menu::{
 impl App {
     pub(crate) fn open_history_jump(&mut self) {
         let pane = self.pane();
+        if pane.original_message().is_some() {
+            self.problem("Send the edited draft or press Esc before switching branches");
+            return;
+        }
         if !pane.exists {
             self.problem("Open a Session before switching conversation history");
             return;
@@ -38,11 +42,15 @@ impl App {
             return;
         }
         if !self.require_service() {
-            self.open_rewind_picker();
             return;
         }
         let selection = self.selection();
+        let previous = match self.take_picker() {
+            Some(mut picker) if picker.kind == PickerKind::HistoryJump => picker.previous.take(),
+            picker => picker,
+        };
         let picker = self.picker(PickerKind::HistoryJump, Vec::new());
+        picker.previous = previous;
         picker.rewind_history = Some(RewindHistory {
             selection: selection.clone(),
             next_before: None,
@@ -69,7 +77,8 @@ impl App {
                 .points
                 .into_iter()
                 .filter(|destination| {
-                    before.is_none_or(|cursor| destination.point.event_id < cursor)
+                    destination.point.can_continue
+                        && before.is_none_or(|cursor| destination.point.event_id < cursor)
                 })
                 .map(|destination| {
                     let preview = destination
@@ -90,16 +99,14 @@ impl App {
     }
 
     pub(crate) fn review_history_jump(&mut self, destination: HistoryDestination) {
-        if matches!(&self.modal, Some(Modal::Picker(picker)) if picker.loading) {
+        if !destination.point.can_continue
+            || matches!(&self.modal, Some(Modal::Picker(picker)) if picker.loading)
+        {
             return;
         }
         let selection = self.selection();
-        let ticket = self.modal_id();
         let existing_draft =
             !self.pane().draft.text().is_empty() || !self.pane().value_attachments.is_empty();
-        let load_draft = destination
-            .prompt_event_id
-            .filter(|_| !existing_draft || !destination.point.can_continue);
         let title = format!("Switch to Turn {}", destination.point.number);
         let previous = match self.modal.take() {
             Some(Modal::Picker(picker)) => Some(picker),
@@ -113,16 +120,11 @@ impl App {
                 destination,
                 previous,
                 existing_draft,
-                draft: load_draft.map_or(Preview::Ready(None), |_| Preview::Loading(ticket)),
                 files: None,
             })),
             title,
             "",
         );
-        if let Some(event_id) = load_draft {
-            self.effects
-                .push(Job::HistoryJumpDraft(selection, ticket, event_id));
-        }
     }
 
     pub(crate) fn back_from_history_jump(&mut self) -> bool {
@@ -158,19 +160,6 @@ impl App {
         }
     }
 
-    pub(super) fn history_jump_draft(
-        &mut self,
-        selection: Selection,
-        ticket: u64,
-        result: Result<kuku_client::MessageDraft, Error>,
-    ) {
-        if selection == self.selection() {
-            if let Some(prompt) = self.history_jump_prompt() {
-                prompt.draft.complete(ticket, result.map(Some));
-            }
-        }
-    }
-
     pub(super) fn history_jump_files(
         &mut self,
         selection: Selection,
@@ -196,19 +185,7 @@ impl App {
             self.modal = None;
             return;
         }
-        if !prompt.ready() {
-            if matches!(prompt.draft, Preview::Failed(_)) {
-                let event_id = prompt
-                    .destination
-                    .prompt_event_id
-                    .expect("draft request has a source");
-                let ticket = self.modal_id();
-                if let Some(prompt) = self.history_jump_prompt() {
-                    prompt.draft = Preview::Loading(ticket);
-                }
-                self.effects
-                    .push(Job::HistoryJumpDraft(selection, ticket, event_id));
-            }
+        if !prompt.ready() || !self.require_service() {
             return;
         }
         let Some(Modal::Prompt(prompt)) = self.modal.take() else {
@@ -217,39 +194,17 @@ impl App {
         let PromptKind::HistoryJump(prompt) = prompt.kind else {
             unreachable!("checked history confirmation");
         };
-        let Preview::Ready(draft) = prompt.draft else {
-            unreachable!("checked draft readiness");
-        };
-        let action = if prompt.destination.point.can_continue {
+        let file_restore = prompt.files.and_then(|files| match files {
+            Preview::Ready(files) if !files.changes.is_empty() => Some(files.fingerprint),
+            _ => None,
+        });
+        self.issue(
+            self.active.clone(),
             Action::HistoryJump {
                 target_event_id: prompt.destination.point.event_id,
-                file_restore: prompt.files.and_then(|files| {
-                    let Preview::Ready(files) = files else {
-                        unreachable!("checked file preview readiness");
-                    };
-                    (!files.changes.is_empty()).then_some(files.fingerprint)
-                }),
-            }
-        } else {
-            Action::RewindMessage {
-                target_event_id: prompt
-                    .destination
-                    .prompt_event_id
-                    .expect("unfinished turn has a source"),
-                text: draft
-                    .as_ref()
-                    .expect("unfinished turn has a message")
-                    .text
-                    .clone(),
-                draft_images: draft
-                    .as_ref()
-                    .expect("unfinished turn has a message")
-                    .images
-                    .clone(),
-                restore_files: false,
-            }
-        };
-        self.issue_history_change(action, draft);
+                file_restore,
+            },
+        );
     }
 
     fn history_jump_prompt(&mut self) -> Option<&mut HistoryJumpPrompt> {
@@ -287,13 +242,12 @@ pub(crate) struct HistoryJumpPrompt {
     previous: Option<Box<Picker>>,
     pub(crate) destination: HistoryDestination,
     pub(crate) existing_draft: bool,
-    pub(crate) draft: Preview<Option<kuku_client::MessageDraft>>,
     pub(crate) files: Option<Preview<FileRewindPreview>>,
 }
 
 impl HistoryJumpPrompt {
     pub(crate) fn can_restore_files(&self) -> bool {
-        self.destination.current_branch && self.destination.point.can_continue
+        self.destination.current_branch
     }
 
     pub(crate) fn file_restore_selected(&self) -> bool {
@@ -303,10 +257,8 @@ impl HistoryJumpPrompt {
     }
 
     pub(crate) fn ready(&self) -> bool {
-        matches!(self.draft, Preview::Ready(_))
-            && self
-                .files
-                .as_ref()
-                .is_none_or(|files| matches!(files, Preview::Ready(_)))
+        self.files
+            .as_ref()
+            .is_none_or(|files| matches!(files, Preview::Ready(_)))
     }
 }

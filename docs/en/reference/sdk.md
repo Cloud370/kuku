@@ -132,6 +132,8 @@ Call `Session::save_named_value(agent, name, source, replace).await` with a `kuk
 
 Use `Session::read_agent_output(agent, output_id, &OutputRead)` to enforce the Agent's output access, and `Session::read_saved_agent_output` for the equivalent read from a closed Session. Submit resolved `OutputReference` values with `Session::send_with_values` or `Session::send_configured_with_values` to bind them to the input. [Naming and sharing semantics](tools.md#named-session-values)
 
+Use `Session::send_edited(input, values, event_id)` to rewind to a visible user message and submit its replacement in one durable operation. Reusing the same command ID with the same replacement and original event returns the original receipt.
+
 ## Calling program
 
 ```bash

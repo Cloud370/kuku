@@ -364,6 +364,7 @@ mod tests {
                 text: "a".repeat(20_000),
                 from: None,
                 job_delivery: false,
+                delivery: None,
                 images: Vec::new(),
             })
             .unwrap();

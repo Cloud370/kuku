@@ -1,7 +1,8 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use kuku_client::Timing;
 
 use crate::app::{App, Modal, Notice};
+use crate::keys::Shortcut;
 use crate::menu::{Choice, CommandInput, CommandMenu, PickerKind};
 
 use super::is_text;
@@ -61,6 +62,10 @@ impl App {
     }
 
     pub(super) fn submit_composer(&mut self, timing: Timing) {
+        if self.pane().original_message().is_some() {
+            self.send(timing);
+            return;
+        }
         if self.bare_exit_draft() {
             self.modal = Some(Modal::ExitConfirmation);
             return;
@@ -104,7 +109,11 @@ impl App {
     }
 
     pub(super) fn exit_confirmation_key(&mut self, key: KeyEvent) {
-        if matches!(key.code, KeyCode::Char('y' | 'Y')) && is_text(key) {
+        if Shortcut::ENTER.matches(key)
+            || key.kind == KeyEventKind::Press
+                && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                && is_text(key)
+        {
             self.modal = None;
             self.exit();
         }
@@ -157,12 +166,18 @@ impl App {
             }
         };
         match command {
-            CommandMenu::New => self.new_draft(),
+            CommandMenu::New => {
+                self.new_draft();
+                self.refresh_input_history();
+            }
             CommandMenu::Resume => {
                 self.picker(PickerKind::Sessions, self.unsent_drafts());
                 self.search(true);
             }
-            CommandMenu::Rewind => self.rewind_from_menu(),
+            CommandMenu::Messages => self.open_messages_picker(),
+            CommandMenu::InputHistory => self.open_input_history(),
+            CommandMenu::Rewind => self.browse_message_edits(None),
+            CommandMenu::Tree => self.open_history_jump(),
             CommandMenu::Agents => self.open_agents(),
             CommandMenu::Jobs => self.open_jobs(),
             CommandMenu::Compact => {

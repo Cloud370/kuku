@@ -5,14 +5,15 @@ use kuku::config::ModelRef;
 use kuku_client::local::BuildPolicy;
 use kuku_client::local::RestartOutcome;
 use kuku_client::{
-    Acknowledgement, AgentConfig, Client, Command, Connection, ConnectionOptions, Error,
+    Acknowledgement, Action, AgentConfig, Client, Command, Connection, ConnectionOptions, Error,
     HistoryDestinations, HistoryKind, HistoryPage, JobSnapshot, JobStatus, ModelCatalog,
     ModelSelection, NamedValue, NamedValueKind, NamedValueSource, Observation, OutputChunk,
-    RewindGroupPage, Snapshot, Target,
+    PendingStore, RewindGroupPage, Snapshot, Target,
 };
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 
+use crate::app::input_history;
 use crate::menu::{Choice, ChoiceKind, Ticket};
 use crate::model_default::{self, PreparedDefaultSave};
 use crate::setup::{
@@ -78,6 +79,7 @@ pub(crate) enum Job {
         saved: SavedCredentialRepair,
     },
     Connect,
+    ReadInputHistory(PathBuf),
     WorkspacePermission {
         ticket: u64,
         workspace: PathBuf,
@@ -90,12 +92,10 @@ pub(crate) enum Job {
     Refresh(Selection),
     RefreshProgress(Selection),
     History(Selection, HistoryRequest),
-    RewindHistory(Selection, Ticket, u64),
     RewindSource(Selection, Ticket, u64),
     QueuedDraft(Selection, String, crate::app::QueueAction),
     RecallImageDraft(Selection, u64),
     HistoryJump(Selection, Ticket, Option<u64>),
-    HistoryJumpDraft(Selection, u64, u64),
     FileRewindPreview(Selection, u64, u64),
     RewindGroupHistory(Selection, RewindGroupRequest),
     Find(Ticket, Search),
@@ -146,6 +146,11 @@ pub(crate) enum Update {
         Result<Vec<kuku_client::ImageAttachment>, String>,
     ),
     SetupRequired,
+    InputHistoryLoaded(
+        PathBuf,
+        Result<Vec<crate::app::input_history::InputRecord>, String>,
+    ),
+    InputHistorySaved(PathBuf, Result<(), String>),
     ModelEditorOpened(u64, Result<Box<crate::setup::ModelEditor>, String>),
     ModelEditorSaved(u64, Box<crate::setup::ModelEditor>, Result<bool, String>),
     ModelSettingSaved(Result<bool, String>),
@@ -169,7 +174,6 @@ pub(crate) enum Update {
     Observation(Selection, Observation),
     Refreshed(Selection, Result<Box<Snapshot>, Error>),
     History(Selection, HistoryRequest, Result<LoadedHistory, Error>),
-    RewindHistory(Selection, Ticket, u64, Result<HistoryPage, Error>),
     QueuedDraft(
         Selection,
         String,
@@ -189,7 +193,6 @@ pub(crate) enum Update {
         Option<u64>,
         Result<HistoryDestinations, Error>,
     ),
-    HistoryJumpDraft(Selection, u64, Result<kuku_client::MessageDraft, Error>),
     FileRewindPreview(
         Selection,
         u64,
@@ -308,6 +311,18 @@ impl Jobs {
                 });
             }
             Job::Connect => self.connect(),
+            Job::ReadInputHistory(path) => {
+                let source = path.clone();
+                let task =
+                    tokio::task::spawn_blocking(move || crate::app::input_history::read(&source));
+                self.spawn(async move {
+                    let result = task
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result.map_err(|error| error.to_string()));
+                    Update::InputHistoryLoaded(path, result)
+                });
+            }
             Job::Observe(selection) => {
                 Self::abort(&mut self.observer);
                 if let Some(connection) = &self.connection {
@@ -385,10 +400,10 @@ impl Jobs {
                 }
             }
             Job::ClosePicker => Self::abort(&mut self.finder),
-            history @ (Job::RewindHistory(..) | Job::RewindSource(..) | Job::HistoryJump(..)) => {
+            history @ (Job::RewindSource(..) | Job::HistoryJump(..)) => {
                 Self::abort(&mut self.finder);
                 if let Some(connection) = self.connection.clone() {
-                    self.finder = Some(self.spawn(run_connected(history, connection)));
+                    self.finder = Some(self.spawn(run_connected(history, connection, None)));
                 }
             }
             Job::PrepareDefault {
@@ -514,7 +529,23 @@ impl Jobs {
             Job::Copy(_) => unreachable!("clipboard belongs to the terminal"),
             connected => {
                 if let Some(connection) = self.connection.clone() {
-                    self.spawn(run_connected(connected, connection));
+                    let history = match &connected {
+                        Job::Send(command) | Job::Check(command)
+                            if matches!(&command.action, Action::Send { .. }) =>
+                        {
+                            input_history::InputHistory::new(&self.options)
+                                .path_for(
+                                    &command.target.workspace,
+                                    self.options
+                                        .remote
+                                        .as_ref()
+                                        .map(|_| connection.client.endpoint()),
+                                )
+                                .map(|path| (path, self.sender.clone()))
+                        }
+                        _ => None,
+                    };
+                    self.spawn(run_connected(connected, connection, history));
                 }
             }
         }
@@ -556,7 +587,11 @@ impl Jobs {
     }
 }
 
-async fn run_connected(job: Job, connection: Connection) -> Update {
+async fn run_connected(
+    job: Job,
+    connection: Connection,
+    history: Option<(PathBuf, mpsc::Sender<Message>)>,
+) -> Update {
     let client = &connection.client;
     match job {
         Job::WorkspacePermission {
@@ -596,12 +631,6 @@ async fn run_connected(job: Job, connection: Connection) -> Update {
             let result = history::load(client, &selection.target, request).await;
             Update::History(selection, request, result)
         }
-        Job::RewindHistory(selection, ticket, before) => {
-            let result = client
-                .user_history(&selection.target, Some(before), crate::app::REWIND_PAGE)
-                .await;
-            Update::RewindHistory(selection, ticket, before, result)
-        }
         Job::RecallImageDraft(selection, event_id) => {
             let result = client.message_draft(&selection.target, event_id).await;
             Update::RecallImageDraft(selection, event_id, result)
@@ -619,10 +648,6 @@ async fn run_connected(job: Job, connection: Connection) -> Update {
                 .history_destinations(&selection.target, before, 24)
                 .await;
             Update::HistoryJump(selection, ticket, before, result)
-        }
-        Job::HistoryJumpDraft(selection, ticket, event_id) => {
-            let result = client.message_draft(&selection.target, event_id).await;
-            Update::HistoryJumpDraft(selection, ticket, result)
         }
         Job::FileRewindPreview(selection, ticket, event_id) => {
             let result = client
@@ -672,12 +697,40 @@ async fn run_connected(job: Job, connection: Connection) -> Update {
             Update::BackgroundJobCancelled(selection, result)
         }
         Job::Send(command) => {
-            let result = connection.pending.submit_saved(client, &command).await;
-            Update::Sent(command.command_id, result)
+            let id = command.command_id.clone();
+            let result = if let Some(history) = history {
+                match client.submit(&command).await {
+                    Ok(ack) => {
+                        archive_input(connection.pending, history, command);
+                        Ok(ack)
+                    }
+                    Err(error) if error.definitively_rejected() => {
+                        let removal = tokio::task::spawn_blocking(move || {
+                            connection.pending.remove(&command)
+                        });
+                        Err(disk_result(removal.await).err().unwrap_or(error))
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                connection.pending.submit_saved(client, &command).await
+            };
+            Update::Sent(id, result)
         }
         Job::Check(command) => {
-            let result = connection.pending.reconcile(client, &command).await;
-            Update::Checked(command.command_id, result)
+            let id = command.command_id.clone();
+            let result = if let Some(history) = history {
+                match client.recover(&command).await {
+                    Ok(Some(ack)) => {
+                        archive_input(connection.pending, history, command);
+                        Ok(Some(ack))
+                    }
+                    result => result,
+                }
+            } else {
+                connection.pending.reconcile(client, &command).await
+            };
+            Update::Checked(id, result)
         }
         Job::Discard(command) => {
             let id = command.command_id.clone();
@@ -726,6 +779,7 @@ async fn run_connected(job: Job, connection: Connection) -> Update {
         | Job::SaveCredentialRepair { .. }
         | Job::RestartCredentialRepair { .. }
         | Job::Connect
+        | Job::ReadInputHistory(..)
         | Job::Observe(_)
         | Job::ObserveWorkspacePermissions(_)
         | Job::StopObserving
@@ -740,6 +794,22 @@ async fn run_connected(job: Job, connection: Connection) -> Update {
         | Job::EncodeImages(..)
         | Job::Copy(_) => unreachable!("job requires service options or terminal"),
     }
+}
+
+fn archive_input(
+    pending: PendingStore,
+    (path, sender): (PathBuf, mpsc::Sender<Message>),
+    command: Command,
+) {
+    let destination = path.clone();
+    let received_at = input_history::receipt_time();
+    let task = tokio::task::spawn_blocking(move || {
+        input_history::archive_acknowledged(&destination, &pending, &command, received_at)
+    });
+    tokio::spawn(async move {
+        let result = disk_result(task.await).map_err(|error| error.to_string());
+        push(&sender, Update::InputHistorySaved(path, result)).await;
+    });
 }
 
 async fn history_text(

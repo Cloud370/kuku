@@ -188,7 +188,11 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
     }
     let mut hints = String::new();
     if app.has_queued_input() {
-        hints.push_str(&format!("{} select", Shortcut::UP.label));
+        if selection_active {
+            hints.push_str("↑↓ select");
+        } else {
+            hints.push_str(&format!("{} select", Shortcut::QUEUE.label));
+        }
         if selected_id.map_or_else(
             || {
                 rows.iter().any(|row| {

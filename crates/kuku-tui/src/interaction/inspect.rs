@@ -1,6 +1,6 @@
 use crate::app::{App, Modal};
 use crate::jobs::Job;
-use crate::menu::{Choice, ChoiceKind, PickerKind};
+use crate::menu::{Choice, ChoiceKind, Picker, PickerKind, PromptKind};
 use crate::output::OutputViewer;
 use crate::transcript::ToolView;
 
@@ -26,14 +26,60 @@ impl App {
                 Choice::new(name, detail, ChoiceKind::Tool(tool))
             })
             .collect();
-        self.picker(PickerKind::Tools, choices).header = "Outputs for selected message".into();
+        let previous = self.take_picker();
+        let picker = self.picker(PickerKind::Tools, choices);
+        picker.header = "Outputs for selected message".into();
+        picker.previous = previous;
     }
 
     pub(crate) fn show_output(&mut self, tool: ToolView) {
         let offset = tool.output_range.as_ref().map_or(0, |range| range.start);
         let id = self.modal_id();
-        self.modal = Some(Modal::Output(Box::new(OutputViewer::new(id, tool))));
+        let mut viewer = OutputViewer::new(id, tool);
+        viewer.previous = self.take_picker();
+        self.modal = Some(Modal::Output(Box::new(viewer)));
         self.read_output(offset);
+    }
+
+    pub(crate) fn take_picker(&mut self) -> Option<Box<Picker>> {
+        if let Some(Modal::Picker(picker)) = self.modal.take() {
+            self.close_picker();
+            Some(picker)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn back_to_parent_picker(&mut self) -> bool {
+        let previous = match &mut self.modal {
+            Some(Modal::Output(viewer)) => viewer.previous.take(),
+            Some(Modal::Picker(picker)) => picker.previous.take(),
+            _ => None,
+        };
+        let Some(picker) = previous else {
+            return false;
+        };
+        self.modal_selection.clear();
+        self.modal = Some(Modal::Picker(picker));
+        true
+    }
+
+    pub(super) fn back_to_output(&mut self) -> bool {
+        let Some(Modal::Prompt(prompt)) = &mut self.modal else {
+            return false;
+        };
+        let PromptKind::SaveValue {
+            previous_output, ..
+        } = &mut prompt.kind
+        else {
+            return false;
+        };
+        let Some(viewer) = previous_output.take() else {
+            return false;
+        };
+        self.modal_selection.clear();
+        self.modal = Some(Modal::Output(viewer));
+        true
     }
 
     pub(super) fn read_output(&mut self, offset: u64) {

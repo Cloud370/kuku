@@ -18,10 +18,14 @@ pub(crate) struct Notice {
 
 impl Notice {
     pub(crate) fn confirmation(text: impl Into<String>) -> Self {
+        Self::temporary(text, Instant::now() + Duration::from_secs(4))
+    }
+
+    pub(crate) fn temporary(text: impl Into<String>, deadline: Instant) -> Self {
         Self {
             text: text.into(),
             error: false,
-            lifetime: NoticeLifetime::Transient(Instant::now() + Duration::from_secs(4)),
+            lifetime: NoticeLifetime::Transient(deadline),
         }
     }
 

@@ -53,7 +53,7 @@ fn escape_closes_thinking_notes_before_running_interrupt_or_idle_rewind() {
     assert!(!running.effects.iter().any(|job| matches!(job,
         Job::Save(command) if matches!(command.action, Action::Cancel { .. } | Action::Interrupt { .. })
     )));
-    assert!(!running.rewind_armed);
+    assert!(running.rewind_armed.is_none());
 
     key(&mut running, KeyCode::Esc, KeyModifiers::NONE);
     assert!(running.effects.iter().any(|job| matches!(job,
@@ -67,7 +67,7 @@ fn escape_closes_thinking_notes_before_running_interrupt_or_idle_rewind() {
     key(&mut idle, KeyCode::Esc, KeyModifiers::NONE);
     assert!(!idle.pane().transcript.note_is_open(&idle_notes));
     assert!(idle.effects.is_empty());
-    assert!(!idle.rewind_armed);
+    assert!(idle.rewind_armed.is_none());
 }
 
 #[test]

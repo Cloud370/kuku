@@ -1069,7 +1069,7 @@ def markdown_document(client, document=None, reference=False):
         assert not any(marker in screen for marker in (outer, document.fence, "```python")), screen
 
     def toggle_source(terminal):
-        screen = terminal.expect("Enter steer", state="Finished")["screen"]
+        screen = terminal.expect("Enter send", state="Finished")["screen"]
         operate_on_assistant(terminal, screen, document.intro, "Source")
 
     with client.terminal(workspace) as terminal:
@@ -1113,7 +1113,7 @@ def markdown_document(client, document=None, reference=False):
 
             preserved = eventually("shortcut help to close without changing the draft", help_closed)
             terminal.press("\x03")
-            empty = terminal.expect("Enter steer", state="Finished")["screen"]
+            empty = terminal.expect("Enter send", state="Finished")["screen"]
             assert document.draft not in empty, empty
             toggle_source(terminal)
             frames["source"] = terminal.expect(document.fence, state="Finished")["screen"]

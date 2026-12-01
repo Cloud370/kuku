@@ -194,7 +194,7 @@ fn first_run_prompts_for_model_setup_instead_of_service_recovery() {
         assert!(rendered.contains("/model"), "{rendered}");
         assert!(!rendered.contains("offline"), "{rendered}");
         assert!(!rendered.contains("Reconnect"), "{rendered}");
-        assert!(!rendered.contains("Enter steer"), "{rendered}");
+        assert!(!rendered.contains("Enter send"), "{rendered}");
     }
     assert!(
         !app.contextual_controls()
@@ -299,7 +299,7 @@ fn composer_follows_wrapped_draft_rows_and_caps_the_visible_paste() {
     let statusline = StatusLine::default();
     let rows = screen(&mut app, &statusline, 80, 20);
     assert!(rows[15].contains("Ready"));
-    assert!(rows[17].contains("Enter steer"));
+    assert!(rows[17].contains("Enter send"));
     app.pane_mut().draft.insert(&"a".repeat(76));
     let rows = screen(&mut app, &statusline, 80, 20);
     assert!(rows[14].contains("Ready") && rows[17].trim_end().ends_with('a'));
@@ -520,7 +520,7 @@ fn configured_status_line_can_show_full_metrics_and_connection_state() {
         footer.ends_with("Context 89% used · 129M in · 210K out · Cache hit 75% · 18.4 TPS"),
         "{footer}"
     );
-    assert!(rows[21].contains("Enter steer"));
+    assert!(rows[21].contains("Enter send"));
     let connection = StatusLine::parse("connection").unwrap();
     let rows = screen(&mut app, &connection, 140, 24);
     assert_eq!("Connected Local", rows[23].trim());
@@ -543,7 +543,7 @@ fn selected_agent_metrics_change_with_the_address_and_custom_order() {
         "Agent main · 18.4 TPS · Context 89% used · 210K out · Cache hit 75% · 129M in · /workspace",
         fields
     );
-    assert!(rows[16].contains("Enter steer"));
+    assert!(rows[16].contains("Enter send"));
 
     let assert_wide_footer = |app: &mut App, agent, expected| {
         let rows = screen(app, &statusline, 120, 20);

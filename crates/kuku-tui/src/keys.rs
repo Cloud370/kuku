@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AgentDirection {
@@ -51,7 +51,6 @@ impl Shortcut {
     );
     pub(crate) const CLEAR: Self = Self::control('c', "Ctrl+C");
     pub(crate) const RECONNECT: Self = Self::control('r', "Ctrl+R");
-    pub(crate) const REWIND: Self = Self::control('g', "Ctrl+G");
     pub(crate) const MODEL: Self = Self::control('l', "Ctrl+L");
     pub(crate) const MODEL_DEFAULT: Self =
         Self::new(KeyCode::Char('d'), KeyModifiers::ALT, "Alt+D");
@@ -60,6 +59,37 @@ impl Shortcut {
     pub(crate) const DETAILS: Self = Self::control('o', "Ctrl+O");
     pub(crate) const LATEST: Self = Self::new(KeyCode::End, KeyModifiers::CONTROL, "Ctrl+End");
     pub(crate) const READING_BACK: Self = Self::new(KeyCode::Up, KeyModifiers::ALT, "Alt+↑");
+
+    pub(crate) const QUEUE: Self = Self::READING_BACK;
+
+    pub(crate) fn accepts_event(key: KeyEvent) -> bool {
+        match key.kind {
+            KeyEventKind::Press => true,
+            KeyEventKind::Release => false,
+            KeyEventKind::Repeat => {
+                !matches!(key.code, KeyCode::Esc | KeyCode::Enter) && !Self::CLEAR.matches(key)
+            }
+        }
+    }
+
+    pub(crate) fn tab_offset(key: KeyEvent) -> Option<isize> {
+        match (key.code, key.modifiers) {
+            (KeyCode::Tab, KeyModifiers::NONE) => Some(1),
+            (KeyCode::Tab | KeyCode::BackTab, KeyModifiers::SHIFT)
+            | (KeyCode::BackTab, KeyModifiers::NONE) => Some(-1),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn list_offset(key: KeyEvent) -> Option<isize> {
+        if Self::UP.matches(key) {
+            Some(-1)
+        } else if Self::DOWN.matches(key) {
+            Some(1)
+        } else {
+            Self::tab_offset(key)
+        }
+    }
 
     pub(crate) fn clipboard_paste(key: KeyEvent) -> bool {
         Self::PASTE.matches(key)

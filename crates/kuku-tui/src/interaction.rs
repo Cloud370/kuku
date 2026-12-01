@@ -29,6 +29,14 @@ const MOUSE_SCROLL_LINES: isize = 3;
 
 impl App {
     pub(crate) fn event(&mut self, event: Event, screen: &Buffer) {
+        if let Event::Key(key) = &event
+            && key.kind == KeyEventKind::Release
+        {
+            if key.code == KeyCode::Enter {
+                self.wait_for_enter_release = false;
+            }
+            return;
+        }
         if self.model_editor.is_some() {
             self.model_editor_input(event);
             return;
@@ -37,24 +45,37 @@ impl App {
             self.credential_repair_input(event);
             return;
         }
-        if matches!(&event,
-            Event::Key(key) if key.kind != KeyEventKind::Release)
-            || matches!(
+        if self.modal.is_none()
+            && self.pane().transcript.browsing_edits()
+            && matches!(
                 &event,
                 Event::Paste(_)
-                    | Event::FocusLost
                     | Event::Mouse(MouseEvent {
                         kind: MouseEventKind::Down(_)
-                            | MouseEventKind::ScrollUp
-                            | MouseEventKind::ScrollDown,
+                            | MouseEventKind::Up(_)
+                            | MouseEventKind::Drag(_),
                         ..
                     })
             )
         {
+            return;
+        }
+        if matches!(
+            &event,
+            Event::Key(_)
+                | Event::Paste(_)
+                | Event::FocusLost
+                | Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(_)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown,
+                    ..
+                })
+        ) {
             self.cancel_image_countdown();
         }
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            Event::Key(key) => self.key(key),
             Event::Paste(text) => self.paste_transfer(text),
             Event::Mouse(MouseEvent {
                 kind: MouseEventKind::ScrollUp,
@@ -69,7 +90,7 @@ impl App {
                 self.text_selection.cancel_drag();
                 self.modal_selection.cancel_drag();
             }
-            Event::Resize(_, _) | Event::FocusGained | Event::Key(_) => {}
+            Event::Resize(_, _) | Event::FocusGained => {}
         }
         self.clear_model_default_if_closed();
     }
@@ -171,8 +192,8 @@ impl App {
             self.reconnect();
             return;
         }
-        if Shortcut::REWIND.matches(key) {
-            self.rewind_from_menu();
+        if self.composer_focused() && Shortcut::QUEUE.matches(key) && self.has_queued_input() {
+            self.focus_queued();
             return;
         }
         if self.inline_key(key) {
@@ -192,8 +213,21 @@ impl App {
             self.focus_composer();
         }
         let editing = self.composer_focused();
+        if editing && self.wait_for_enter_release {
+            if Shortcut::ENTER.matches(key) || Shortcut::NEXT_TURN.matches(key) {
+                self.confirmation("Tab then Enter to send");
+                return;
+            }
+            if Shortcut::TAB.matches(key) {
+                if key.kind == KeyEventKind::Press {
+                    self.wait_for_enter_release = false;
+                }
+                return;
+            }
+        }
         match key {
             key if Shortcut::clipboard_paste(key) => {
+                self.wait_for_enter_release = false;
                 self.paste_clipboard();
             }
             key if Shortcut::CLEAR.matches(key) => {
@@ -210,31 +244,21 @@ impl App {
                 }
             }
             key if Shortcut::REPLY.matches(key) => self.focus_request(),
-            key if Shortcut::ESCAPE.matches(key) => self.rewind_escape(),
             key if editing && Shortcut::NEXT_TURN.matches(key) => {
                 self.submit_composer(Timing::NextTurn)
             }
             key if editing && Shortcut::ENTER.matches(key) => self.submit_composer(Timing::Steer),
-            key if Shortcut::UP.matches(key)
-                && self.pane().draft.text().is_empty()
-                && self.has_queued_input() =>
-            {
-                self.focus_queued()
-            }
             key if Shortcut::PREVIOUS_PROMPT.matches(key) || Shortcut::NEXT_PROMPT.matches(key) => {
-                self.focus_composer();
-                self.pane_mut()
-                    .recall_draft(if key.code == KeyCode::Up { -1 } else { 1 });
-                if let Some(event_id) = self.pane().draft.recalled_image_event() {
-                    self.effects
-                        .push(Job::RecallImageDraft(self.selection(), event_id));
-                }
+                self.recall_composer_draft(if key.code == KeyCode::Up { -1 } else { 1 });
             }
             key if Shortcut::UP.matches(key) || Shortcut::DOWN.matches(key) => {
                 let direction = if key.code == KeyCode::Up { -1 } else { 1 };
                 let width = self.editor_width;
-                if !self.pane_mut().draft.vertical(width, direction) {
-                    self.scroll(direction);
+                let pane = self.pane_mut();
+                if !pane.draft.vertical(width, direction)
+                    && (direction < 0 || pane.draft.is_recalling())
+                {
+                    self.recall_composer_draft(direction);
                 }
             }
             key if Shortcut::MODEL.matches(key) => self.open_models(),
@@ -269,6 +293,22 @@ impl App {
         }
     }
 
+    pub(crate) fn recall_composer_draft(&mut self, direction: isize) {
+        if self.pane().original_message().is_some() {
+            return;
+        }
+        self.focus_composer();
+        if direction < 0 && !self.pane().draft.is_recalling() && self.defer_input_recall() {
+            return;
+        }
+        let shared = self.input_history.drafts();
+        self.pane_mut().recall_draft(direction, &shared);
+        if let Some(event_id) = self.pane().draft.recalled_image_event() {
+            self.effects
+                .push(Job::RecallImageDraft(self.selection(), event_id));
+        }
+    }
+
     fn prompt_key(&mut self, key: KeyEvent) {
         let Some(Modal::Prompt(prompt)) = &mut self.modal else {
             return;
@@ -284,8 +324,10 @@ impl App {
             return;
         }
         if matches!(prompt.kind, PromptKind::HistoryJump(_)) {
-            if Shortcut::ENTER.matches(key) {
+            if Shortcut::ENTER.matches(key) && !self.wait_for_enter_release {
                 self.confirm_history_jump();
+            } else if Shortcut::TAB.matches(key) && key.kind == KeyEventKind::Press {
+                self.wait_for_enter_release = false;
             } else if key.code == KeyCode::Char(' ')
                 && key.modifiers.is_empty()
                 && key.kind == KeyEventKind::Press
@@ -307,23 +349,6 @@ impl App {
             return;
         }
         if Shortcut::ENTER.matches(key) {
-            if let PromptKind::RewindMessage {
-                event_id,
-                text,
-                images,
-                restore_files,
-            } = &prompt.kind
-            {
-                let event_id = *event_id;
-                let draft = kuku_client::MessageDraft {
-                    text: text.clone(),
-                    images: images.clone(),
-                };
-                let restore_files = *restore_files;
-                self.modal = None;
-                self.rewind_message(event_id, draft, restore_files);
-                return;
-            }
             let empty = if matches!(prompt.kind, PromptKind::SavePaste) {
                 prompt.editor.text().is_empty()
             } else {
@@ -332,7 +357,7 @@ impl App {
             if empty {
                 return;
             }
-            if let PromptKind::SaveValue { output_id } = &prompt.kind {
+            if let PromptKind::SaveValue { output_id, .. } = &prompt.kind {
                 let output_id = output_id.clone();
                 let name = prompt.editor.text().to_owned();
                 if self.save_value(&name, output_id) {
@@ -403,16 +428,8 @@ impl App {
                 PromptKind::SavePaste => self.name_paste(content.to_owned()),
                 PromptKind::SaveValue { .. } => unreachable!("saved value handled above"),
                 PromptKind::QueuedInput { .. } => unreachable!("queued input edited above"),
-                PromptKind::RewindMessage { .. } => unreachable!("rewind confirmed above"),
                 PromptKind::HistoryJump(_) => unreachable!("history switch confirmed above"),
                 PromptKind::WithdrawAgentInput { .. } => unreachable!("withdrawal confirmed above"),
-            }
-        } else if let PromptKind::RewindMessage { restore_files, .. } = &mut prompt.kind {
-            if key.code == KeyCode::Char(' ')
-                && key.modifiers.is_empty()
-                && key.kind == KeyEventKind::Press
-            {
-                *restore_files = !*restore_files;
             }
         } else {
             let multiline = prompt.kind.multiline();
@@ -445,7 +462,10 @@ impl App {
     }
 
     fn opens_command_menu(&self, key: KeyEvent) -> bool {
-        key.code == KeyCode::Char('/') && is_text(key) && self.pane().draft.text().is_empty()
+        key.code == KeyCode::Char('/')
+            && is_text(key)
+            && self.pane().draft.text().is_empty()
+            && self.pane().original_message().is_none()
     }
 
     fn show_shortcut_help(&mut self) {
@@ -515,13 +535,11 @@ impl App {
     }
 
     pub(crate) fn choose(&mut self, picker: PickerKind, choice: ChoiceKind, ticket: u64) {
-        if matches!(picker, PickerKind::Rewind | PickerKind::HistoryJump)
-            && !self.rewind_picker_current(ticket)
-        {
+        if picker == PickerKind::HistoryJump && !self.rewind_picker_current(ticket) {
             return;
         }
-        if let ChoiceKind::RewindMessage { event_id, turn, .. } = &choice {
-            self.load_rewind_source(ticket, *event_id, *turn);
+        if matches!(choice, ChoiceKind::OpenHistoryBranches) {
+            self.open_history_jump();
             return;
         }
         if let ChoiceKind::HistoryJumpReview(destination) = choice {
@@ -545,7 +563,17 @@ impl App {
             self.choose_agent_setup(action);
             return;
         }
-        self.close_picker();
+        if !matches!(
+            &choice,
+            ChoiceKind::Tool(_)
+                | ChoiceKind::ReadValue(_)
+                | ChoiceKind::MessageAction {
+                    action: crate::menu::MessageAction::FullOutput,
+                    ..
+                },
+        ) {
+            self.close_picker();
+        }
         match choice {
             ChoiceKind::Command(_) => unreachable!("commands use the picker query"),
             ChoiceKind::Skill(skill) => {
@@ -588,11 +616,13 @@ impl App {
             ChoiceKind::CancelModelDefault => self.cancel_model_default(ticket),
             ChoiceKind::Speed(_) => unreachable!("Service tier choices use the main Agent"),
             ChoiceKind::Thinking(_) => unreachable!("thinking uses the checked model route"),
-            ChoiceKind::RewindMessage { .. } => {
-                unreachable!("rewind messages load their source before confirmation")
-            }
-            ChoiceKind::HistoryJumpLatest => self.open_history_jump(),
+            ChoiceKind::OpenHistoryBranches => unreachable!("branch picker opened above"),
             ChoiceKind::HistoryJumpReview(_) => unreachable!("history destination reviewed above"),
+            ChoiceKind::InputDraft(draft) => {
+                let shared = self.input_history.drafts();
+                self.focus_composer();
+                self.pane_mut().select_input_history(&shared, &draft);
+            }
             ChoiceKind::MessageEntry(message) => self.open_message_actions(message),
             ChoiceKind::MessageAction { message, action } => {
                 self.execute_message_action(message, action)

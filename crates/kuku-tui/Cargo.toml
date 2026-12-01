@@ -22,7 +22,7 @@ kuku-client = { path = "../kuku-client" }
 open = "5"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }

@@ -161,22 +161,7 @@ fn history_confirmation_previews_only_verified_file_effects() {
         }))
         .unwrap(),
     );
-    let (selection, ticket) = app
-        .effects
-        .iter()
-        .find_map(|job| match job {
-            Job::HistoryJumpDraft(selection, ticket, 50) => Some((selection.clone(), *ticket)),
-            _ => None,
-        })
-        .unwrap();
-    app.update(Update::HistoryJumpDraft(
-        selection.clone(),
-        ticket,
-        Ok(kuku_client::MessageDraft {
-            text: prompt.into(),
-            images: vec![],
-        }),
-    ));
+    let selection = app.selection();
 
     for (width, height) in [(100, 32), (60, 15)] {
         let rendered = screen(&mut app, width, height);

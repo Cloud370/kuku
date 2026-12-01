@@ -97,7 +97,8 @@ pub(crate) fn render_at(
         .saturating_sub(below_editor + chrome_rows + padding_rows + composer_gap + 2);
     let unobstructed = app.modal.is_none();
     let anchored = app.modal.as_ref().is_some_and(Modal::composer_anchored);
-    let focused = unobstructed && app.composer_focused();
+    let browsing_edits = app.pane().transcript.browsing_edits();
+    let focused = unobstructed && app.composer_focused() && !browsing_edits;
     let composer_edge = if app.is_subagent() {
         MODEL
     } else if focused || anchored {
@@ -119,7 +120,18 @@ pub(crate) fn render_at(
     } else {
         content_width.saturating_sub(7)
     };
-    let reading = contextual::reading_line(app, hint_limit);
+    let reading = if browsing_edits {
+        let hint = if app.pane().transcript.selected_edit().is_some() {
+            "↑↓ Select · Enter Edit · Esc Back"
+        } else {
+            "Loading messages · Esc Back"
+        };
+        Some(Line::raw(shorten(hint, hint_limit)))
+    } else if app.pane().original_message().is_some() {
+        None
+    } else {
+        contextual::reading_line(app, hint_limit)
+    };
     let hint_width = reading.as_ref().map_or(0, Line::width);
     let stats_width = content_width.saturating_sub(hint_width + usize::from(hint_width > 0));
     let expanded_request = app.pane().keyboard_focus == crate::app::KeyboardFocus::Request
@@ -158,7 +170,28 @@ pub(crate) fn render_at(
         .height
         .saturating_sub(editor_height + above_editor + below_editor + MIN_TRANSCRIPT_ROWS)
         .min(MAX_BANNER_ROWS);
-    let banner = banner(app, width, usize::from(banner_rows));
+    let draft_hint = if app.pane().original_message().is_some() {
+        Some(if app.wait_for_enter_release {
+            "Editing past message · Tab then Enter to send · Esc cancel"
+        } else {
+            "Editing past message · Enter sends from this point · Esc cancel"
+        })
+    } else if app.pane().draft.is_recalling() {
+        Some(if app.wait_for_enter_release {
+            "Input from history · Tab then Enter to send · Esc restores previous draft"
+        } else {
+            "Input from history · Enter send · Esc restores previous draft"
+        })
+    } else if app.wait_for_enter_release && !app.pane().draft.text().is_empty() {
+        Some("Tab then Enter to send")
+    } else {
+        None
+    };
+    let hint_rows = u16::from(draft_hint.is_some() && banner_rows > 0);
+    let mut banner = banner(app, width, usize::from(banner_rows - hint_rows));
+    if let Some(hint) = draft_hint.filter(|_| hint_rows > 0) {
+        banner.push(Line::raw(shorten(hint, width)));
+    }
     let [
         transcript,
         banner_area,
@@ -338,7 +371,7 @@ pub(crate) fn render_at(
     }
     if let Some(draft) = draft {
         let pane = app.pane();
-        let placeholder = pane.draft.text().is_empty().then(|| {
+        let placeholder = (!browsing_edits && pane.draft.text().is_empty()).then(|| {
             if app.setup_required {
                 return shorten("Ctrl+L or /model to set up a model", content_width);
             }
@@ -349,20 +382,13 @@ pub(crate) fn render_at(
             let send = match (paused, pane.value_attachments.is_empty()) {
                 (true, true) => "Enter queue only",
                 (true, false) => "Enter queue with values",
-                (false, true) => "Enter steer",
+                (false, true) => "Enter send",
                 (false, false) => "Enter send with values",
             };
-            let mut hint = format!("{send} · / actions · {} help", Shortcut::ACTIONS.label);
-            let next = if paused {
-                "queue next Turn"
-            } else {
-                "next Turn"
-            };
-            let next = format!(" · {} {next}", Shortcut::NEXT_TURN.label);
-            if hint.width() + next.width() <= content_width {
-                hint.push_str(&next);
-            }
-            shorten(&hint, content_width)
+            shorten(
+                &format!("{send} · / actions · {} help", Shortcut::ACTIONS.label),
+                content_width,
+            )
         });
         render_editor_view(frame, inner, draft, focused, placeholder.as_deref());
     }
@@ -716,9 +742,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Option<Rect
                     let rows = picker.choice_count().clamp(4, 8) as u16;
                     (PICKER_WIDTH, 9 + rows * 2)
                 }
-                PickerKind::Rewind | PickerKind::HistoryJump => {
-                    (rewind_picker::WIDTH, rewind_picker::height(picker))
-                }
+                PickerKind::HistoryJump => (rewind_picker::WIDTH, rewind_picker::height(picker)),
                 _ => (PICKER_WIDTH, PICKER_HEIGHT),
             };
             let area = popup(area, width, height);
@@ -739,33 +763,27 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Option<Rect
                 return Some(inner);
             }
             if matches!(prompt.kind, PromptKind::HistoryJump(_)) {
-                let (inner, page) = rewind_picker::render_history_jump(frame, area, prompt);
+                let (inner, page) = rewind_picker::render_history_jump(
+                    frame,
+                    area,
+                    prompt,
+                    app.wait_for_enter_release,
+                );
                 app.modal_info_rows = page;
                 return Some(inner);
             }
-            let rewind = matches!(prompt.kind, PromptKind::RewindMessage { .. });
             let height = match prompt.kind {
                 PromptKind::Agent => SHORT_PROMPT_HEIGHT,
                 PromptKind::Question { .. }
                 | PromptKind::QueuedInput { .. }
-                | PromptKind::RewindMessage { .. }
                 | PromptKind::SavePaste => PICKER_HEIGHT,
                 PromptKind::SaveValue { .. } => SHORT_PROMPT_HEIGHT,
                 PromptKind::WithdrawAgentInput { .. } => SHORT_PROMPT_HEIGHT,
                 PromptKind::HistoryJump(_) => unreachable!("history switch rendered above"),
             };
-            let width = if rewind {
-                rewind_picker::WIDTH
-            } else {
-                PICKER_WIDTH
-            };
-            let area = popup(area, width, height);
+            let area = popup(area, PICKER_WIDTH, height);
             let inner = render_popup(frame, area, &prompt.title);
-            let (width, header) = if rewind {
-                rewind_picker::render_review(frame, inner, prompt)
-            } else {
-                render_prompt(frame, inner, prompt)
-            };
+            let (width, header) = render_prompt(frame, inner, prompt);
             app.modal_editor_width = width;
             app.modal_info_rows = header;
             inner
@@ -801,7 +819,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Option<Rect
 }
 
 fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (usize, usize, usize) {
-    if matches!(picker.kind, PickerKind::Rewind | PickerKind::HistoryJump) {
+    if picker.kind == PickerKind::HistoryJump {
         return rewind_picker::render(frame, inner, picker);
     }
     if matches!(picker.kind, PickerKind::ModelDefault)
@@ -941,11 +959,13 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
             Style::default().fg(ERROR),
         )
     } else if let Some(help) = match picker.kind {
+        PickerKind::InputHistory => Some("↑↓ Select · Enter Load draft · Esc Close"),
         PickerKind::Messages => Some("Operate message · ↑↓ Select · Enter Actions · Esc Close"),
         PickerKind::MessageActions => {
             Some("Operate message · ←→/Tab Select · Enter Run · Esc Back")
         }
         PickerKind::AgentSetup(_) => Some("↑↓ Select · Enter Choose · Esc Back"),
+        PickerKind::Tools if picker.previous.is_some() => Some("↑↓ Select · Enter Open · Esc Back"),
         PickerKind::JobActions if width < 38 => Some("PgUp/Dn · ↑↓ · Enter · Esc"),
         PickerKind::JobActions => Some("PgUp/Dn Details · ↑↓ · Enter · Esc"),
         _ => None,

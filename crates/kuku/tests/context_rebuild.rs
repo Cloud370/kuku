@@ -61,6 +61,7 @@ fn rebuilds_and_assembles_context_from_events_and_explicit_sources() {
             text: "inspect".to_string(),
             from: None,
             job_delivery: false,
+            delivery: None,
             images: Vec::new(),
         })
         .unwrap();
@@ -340,6 +341,7 @@ fn rebuilds_multi_group_tool_history_at_crate_boundary() {
             text: "inspect".to_string(),
             from: None,
             job_delivery: false,
+            delivery: None,
             images: Vec::new(),
         })
         .unwrap();
@@ -488,6 +490,7 @@ fn restores_frozen_prelude_from_fact_event() {
                 text: "inspect".to_string(),
                 from: None,
                 job_delivery: false,
+                delivery: None,
                 images: Vec::new(),
             },
         },
@@ -610,6 +613,7 @@ fn rebuild_history_replays_non_main_scoped_tool_result() {
                 text: "inspect".to_string(),
                 from: Some("main".to_string()),
                 job_delivery: false,
+                delivery: None,
                 images: Vec::new(),
             },
         },
@@ -695,6 +699,7 @@ fn rebuild_history_ignores_context_source_facts_and_respects_handoff_cutoff() {
                 text: "old".to_string(),
                 from: None,
                 job_delivery: false,
+                delivery: None,
                 images: Vec::new(),
             },
         },
@@ -731,6 +736,7 @@ fn rebuild_history_ignores_context_source_facts_and_respects_handoff_cutoff() {
                 text: "new".to_string(),
                 from: None,
                 job_delivery: false,
+                delivery: None,
                 images: Vec::new(),
             },
         },

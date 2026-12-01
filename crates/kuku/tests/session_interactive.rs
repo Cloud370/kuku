@@ -1118,6 +1118,7 @@ async fn interrupted_cleanup_recovery(stops: StopRecords, retain_queue: bool) {
                 text: "old interrupted input".into(),
                 from: None,
                 job_delivery: false,
+                delivery: None,
                 images: vec![],
             })
             .unwrap();

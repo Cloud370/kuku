@@ -61,7 +61,7 @@ Without a network flag, `login` uses the saved account setting or follows the en
 |---|---|
 | Send immediately | Press `Enter`. If the Agent is running, it may pick up the message during the current Turn. |
 | Queue for the next Turn | Press `Alt+Enter` to place the message in **Pending inputs**. |
-| Edit a queued message | Click it, or press `↑` from an empty composer. `Enter` edits it; `Delete` removes it. |
+| Edit a queued message | Click it, or press `Alt+↑` from the composer. `Enter` edits it; `Delete` removes it. |
 | Interrupt the current Turn | Press `Esc` while the Agent is running. Output already shown stays visible; after successful cleanup, already queued inputs proceed in order. The unsent draft is not submitted. Use the explicit Stop control to pause the queue. |
 
 Use your terminal’s usual paste shortcut in the composer. When the terminal forwards `Ctrl+V` or `Ctrl+Shift+V` as a key, kuku reads the local clipboard. An empty bracketed paste event also triggers a local image lookup. For terminals that handle the shortcut and forward only nonempty text, `Ctrl+Alt+V` can trigger the clipboard lookup directly. A pasted image appears as a highlighted `[Image #1]` in the draft. The cursor moves across the marker in one step. Press Backspace or Delete next to it to remove the whole attachment. Text paste continues to use the terminal's usual shortcut. A paste containing a single readable PNG or JPEG file path attaches that image too. On WSL, kuku resolves Windows drive paths through the mounted drive. An attachment hint above the composer shows the image count and whether PNG preserves transparency.
@@ -70,21 +70,25 @@ Press `Enter` to review the image quality above the draft. **Compressed** is sel
 
 An image stays in the draft until you send it. When the selected model cannot accept images, kuku keeps the draft so you can switch models or remove the attachments.
 
-### Rewinding and branching
+### Editing messages and switching branches
 
-When the Agent is idle, press `Ctrl+G` or run `/rewind` (or `/jump`) to open conversation history. Active Turns and saved branches appear in chronological order with the latest Turn selected; scroll up to load older Turns.
+When the Agent is idle, open **Messages → Conversation branches** to choose a finished Turn or saved branch. Active Turns and saved branches appear in chronological order with the latest Turn selected; scroll up to load older Turns.
 
-Select a completed Turn and press `Enter` twice to switch back to that point (preserving its reply and tool results). If the composer is empty, the original prompt loads as a draft; existing drafts are kept. Select any **Saved** entry in the same list to return to a prior branch.
+Select a completed Turn and press `Enter` to review it. Release and press `Enter` again to switch back to that point, preserving its reply and tool results. If the preview says **Tab then Enter Switch**, press `Tab` first. The composer keeps the current draft. Select any **Saved** entry in the same list to return to a prior branch.
 
 Workspace files stay unchanged by default. When rewinding to an earlier Turn on the current branch, press `Space` on the confirmation screen to preview restorable files and line diffs; `Enter` switches the conversation and applies those file changes. [How rewind works](../how-it-works/sessions.md#message-rewind)
+
+Open **Messages**, select one of your messages and choose **Edit message** to load its text and attachments into the draft. The selected card stays in view. To select directly in the transcript, double tap `Esc` from an idle, empty composer. Use Up and Down to select a card, the wheel or Page Up / Page Down to scroll, and `Enter` to load the draft. `Esc` restores the prior draft and reading position. Sending the edit starts a branch immediately before the selected message and shows where to find the saved branch.
+
+When `Enter` loads a past message or a result from **Input history**, release it before sending. On a terminal that only reports key presses, the draft shows **Tab then Enter to send**. Press `Tab` or edit the draft, then press `Enter`. The same hint protects the prior draft if you cancel before releasing `Enter`.
 
 ### Keybindings and controls
 
 | Control | Behavior |
 |---|---|
-| `Ctrl+C` | Clear the current draft (or exit TUI when the draft is empty; active server work continues). Inside an edit dialog, clears only that field. |
+| `Ctrl+C` | Back out of message selection. In a text field, clear the current draft. From an empty composer, exit the TUI while active server work continues. |
 | `Shift+Enter` or `Ctrl+J` | Insert a newline in the draft. |
-| `Esc` | Close an overlay or leave focused controls without submitting; with the composer focused, interrupt the running Turn. Closing a reply editor preserves the reply draft. When idle with an empty composer, press `Esc` twice to open conversation history. |
+| `Esc` | Close an overlay or leave focused controls without submitting; with the composer focused, interrupt the running Turn. Closing a reply editor preserves the reply draft. When idle with an empty composer, press `Esc` twice to locate a past user message. |
 | `Ctrl+P` or `F1` | Show shortcut help and how to ask about kuku. The draft stays open. |
 | `/` (on empty draft) or `Ctrl+P` then `/` | Search slash commands and Skills above the composer. Picking a Skill inserts an editable `/skill:NAME` prefix. |
 | `@` or `Tab` | Complete workspace-relative file paths into the draft. |
@@ -93,16 +97,24 @@ Workspace files stay unchanged by default. When rewinding to an earlier Turn on 
 | `F3` | Open workspace permission modes. |
 | `Ctrl+T` | Cycle supported thinking levels for the active model (applies on the next safe request boundary). |
 | **Repair credentials** | Shown after a matching auth failure to update the failing managed local connection and explicitly restart its service (remote connections show server-side instructions). [Recovering from an auth failure](../start/configuration.md#recover-an-authentication-failure) |
-| **Messages** (narrow: **Msg**) | Inspect user, assistant, and tool entries in the current Agent's transcript. Pick an entry, then choose an action (`Full output` opens retained output or full inline content; multi-output JS scripts let you pick individual actions). |
+| **Messages** (narrow: **Msg**) | Inspect user, assistant, and tool entries in the current Agent's transcript. Pick an entry, then choose an action (`Full output` opens retained output or full inline content; multi-output JS scripts let you pick individual actions). `Esc` takes you back to the previous panel and selection. |
 | `Ctrl+O` | Expand or collapse visible transcript previews (tool groups and Agent cards). |
 | `S` (in output viewer) | Name the selected retained output (`NAME --replace` overwrites an existing name). |
 | Mouse drag | Highlight text and copy to clipboard on release. |
 | Wheel, `Page Up` / `Page Down` | Scroll the transcript. |
-| `Ctrl+End` or `Alt+↑` | Jump back to the latest output and resume auto-follow. |
-| `↑` / `↓` in composer | Move across multi-line drafts, then scroll at edges. `Ctrl+↑` / `Ctrl+↓` browse sent prompt history (or queued inputs when focused on the queue). |
-| `exit` or `quit` | Submitting a bare lowercase `exit` or `quit` with no attachments opens **Exit kuku?** (`Y` to exit, `Esc` to keep editing). |
+| `Ctrl+End` or `Alt+↑` | Jump back to the latest output and resume auto-follow. `Alt+↑` acts here when reading the transcript. |
+| `↑` / `↓` in composer | Move within the wrapped draft. Up at the first row recalls a sent input. Down past the latest recalled input restores the current draft and cursor. Scroll the transcript with Page Up or the wheel. `Ctrl+↑` / `Ctrl+↓` browse sent prompt history. With the queue focused, plain arrow keys select a queued message. |
+| `exit` or `quit` | Submitting a bare lowercase `exit` or `quit` with no attachments opens **Exit kuku?** (`Enter` to exit, `Esc` to keep editing). |
+
+In panels, `↑` / `↓` move through choices, `Enter` applies the focused action, and `Esc` goes back or closes the panel. `Tab` / `Shift+Tab` move between choices or controls. Actions, paths, and service-tier completion use `Tab` to complete text. In tool approvals, `Tab` / `Shift+Tab` switch between pending requests. Read-only output uses the arrow and page keys to scroll.
 
 Clicking rows in picker modals highlights them; clicking can also switch Agents/Sessions, open model input, or inspect messages and retained outputs. Applying model/thinking changes, permission decisions, or service restarts still requires `Enter`.
+
+### Input history
+
+Open **Input history** from the action menu or run `/input-history`. Type to search sent inputs, then press `Enter` to load a result as a draft. Up at the first row of the composer recalls the latest input. Use `Ctrl+↑` and `Ctrl+↓` to browse with a draft open. Going past the newest input or pressing `Esc` restores that draft, including its cursor and attachments.
+
+The TUI stores acknowledged inputs in the local client data directory in `input-history/`, shared across Sessions in the same workspace and service connection. It keeps up to 128 entries within 16 MiB per scope and evicts older entries. Text and image data can be reused across Sessions. Saved output references belong to their original Session. This local list is separate from the Session journal and only changes a Session when you send the draft.
 
 ### Slash commands
 
@@ -112,7 +124,8 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 |---|---|---|
 | `/new` | `/new-session` | Open a fresh draft (previous Sessions remain accessible). |
 | `/resume` | `/sessions` | Browse and switch to an existing Session in this workspace. |
-| `/rewind` | `/backtrack`, `/jump` | Open conversation history and switch to a selected Turn. |
+| `/messages` | | Inspect or edit a message and browse conversation branches. |
+| `/input-history` | | Search and recall previously sent inputs. |
 | `/compact` | `/compress`, `/summarize` | Compact older context for the selected Agent once idle (also `/compact retry` and `/compact undo`). |
 | `/agents` | `/agent`, `/subagents` | Search Session Agents, switch recipients, or create an Agent. |
 | `/jobs` | `/job`, `/ps` | List background Jobs for the selected Agent, read live output, or cancel (`/jobs cancel <id>`). |

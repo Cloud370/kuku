@@ -1,5 +1,8 @@
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Arc;
+
+use kuku_client::MessageDraft;
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
@@ -17,19 +20,25 @@ pub(crate) struct Editor {
     cursor: usize,
     top: usize,
     preferred_column: Option<usize>,
+    layout: Option<VisualLayout>,
+    content_revision: u64,
     history: VecDeque<HistoryDraft>,
     recall: Option<Recall>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct HistoryDraft {
-    draft: kuku_client::MessageDraft,
+    draft: Arc<MessageDraft>,
     image_event: Option<u64>,
 }
 
 #[derive(Debug)]
 struct Recall {
+    history: Vec<HistoryDraft>,
     index: usize,
+    top: usize,
+    preferred_column: Option<usize>,
+    layout: Option<VisualLayout>,
     pending_image_event: Option<u64>,
     text: String,
     cursor: usize,
@@ -39,6 +48,10 @@ struct Recall {
 impl Editor {
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    pub(crate) fn content_revision(&self) -> u64 {
+        self.content_revision
     }
 
     pub(crate) fn set_text(&mut self, text: String) {
@@ -110,6 +123,7 @@ impl Editor {
         self.cursor = end;
     }
 
+    #[cfg(test)]
     pub(crate) fn atom_count(&self) -> usize {
         self.atoms.len()
     }
@@ -132,6 +146,9 @@ impl Editor {
     }
 
     pub(crate) fn replace(&mut self, mut range: Range<usize>, text: &str) {
+        if range.is_empty() && text.is_empty() {
+            return;
+        }
         let text = normalized(text);
         for atom in &self.atoms {
             if atom.start < range.end && range.start < atom.end {
@@ -234,8 +251,8 @@ impl Editor {
     }
 
     pub(crate) fn vertical(&mut self, width: usize, direction: isize) -> bool {
-        let rows = visual_rows(&self.text, &self.atoms, width.max(1));
-        let current = row_index(&rows, self.cursor);
+        let rows = cached_rows(&mut self.layout, &self.text, &self.atoms, width.max(1));
+        let current = row_index(rows, self.cursor);
         let Some(destination) = current
             .checked_add_signed(direction)
             .filter(|row| *row < rows.len())
@@ -246,14 +263,14 @@ impl Editor {
         let preferred = self
             .preferred_column
             .get_or_insert_with(|| columns(&self.text, &self.atoms, row.start..self.cursor));
-        self.cursor = offset_at_column(&self.text, &self.atoms, &rows, destination, *preferred);
+        self.cursor = offset_at_column(&self.text, &self.atoms, rows, destination, *preferred);
         true
     }
 
     pub(crate) fn place_cursor(&mut self, width: usize, column: usize, visible_row: usize) {
-        let rows = visual_rows(&self.text, &self.atoms, width.max(1));
+        let rows = cached_rows(&mut self.layout, &self.text, &self.atoms, width.max(1));
         let row = (self.top + visible_row).min(rows.len() - 1);
-        self.cursor = offset_at_column(&self.text, &self.atoms, &rows, row, column);
+        self.cursor = offset_at_column(&self.text, &self.atoms, rows, row, column);
         self.preferred_column = None;
     }
 
@@ -274,17 +291,17 @@ impl Editor {
 
     pub(crate) fn remember_image_event(&mut self, text: &str, event_id: u64) {
         self.remember_history(HistoryDraft {
-            draft: kuku_client::MessageDraft {
+            draft: Arc::new(MessageDraft {
                 text: text.into(),
                 images: Vec::new(),
-            },
+            }),
             image_event: Some(event_id),
         });
     }
 
     pub(crate) fn remember_draft(&mut self, draft: kuku_client::MessageDraft) {
         self.remember_history(HistoryDraft {
-            draft,
+            draft: Arc::new(draft),
             image_event: None,
         });
     }
@@ -313,13 +330,16 @@ impl Editor {
             })
             .count();
         self.history.truncate(keep);
-        self.recall = None;
+    }
+
+    pub(crate) fn is_recalling(&self) -> bool {
+        self.recall.is_some()
     }
 
     pub(crate) fn recalled_images(&self) -> Option<&[kuku_client::ImageAttachment]> {
         self.recall
             .as_ref()
-            .map(|recall| self.history[recall.index].draft.images.as_slice())
+            .map(|recall| recall.history[recall.index].draft.images.as_slice())
     }
 
     pub(crate) fn recalled_image_event(&self) -> Option<u64> {
@@ -339,19 +359,23 @@ impl Editor {
         recall.pending_image_event = None;
         (self.text, self.atoms) = recalled_content(draft);
         self.cursor = self.text.len();
+        self.invalidate_layout();
     }
 
     pub(crate) fn cancel_recall(&mut self) {
         if let Some(recall) = self.recall.take() {
             self.text = recall.text;
             self.cursor = recall.cursor;
+            self.top = recall.top;
             self.atoms = recall.atoms;
-            self.preferred_column = None;
+            self.preferred_column = recall.preferred_column;
+            self.invalidate_layout();
+            self.layout = recall.layout;
         }
     }
 
     fn load_history(&mut self, recall: &mut Recall) {
-        let entry = &self.history[recall.index];
+        let entry = &recall.history[recall.index];
         recall.pending_image_event = entry.image_event;
         if entry.image_event.is_some() {
             self.text.clear();
@@ -360,23 +384,84 @@ impl Editor {
             (self.text, self.atoms) = recalled_content(&entry.draft);
         }
         self.cursor = self.text.len();
+        self.preferred_column = None;
+        self.invalidate_layout();
     }
 
-    pub(crate) fn recall(&mut self, direction: isize) {
+    fn start_recall(&mut self, history: Vec<HistoryDraft>, index: usize) {
+        let mut recall = Recall {
+            history,
+            index,
+            top: self.top,
+            preferred_column: self.preferred_column,
+            layout: self.layout.take(),
+            pending_image_event: None,
+            text: std::mem::take(&mut self.text),
+            cursor: self.cursor,
+            atoms: std::mem::take(&mut self.atoms),
+        };
+        self.load_history(&mut recall);
+        self.recall = Some(recall);
+    }
+
+    pub(crate) fn select_history(
+        &mut self,
+        shared: &[Arc<MessageDraft>],
+        selected: &Arc<MessageDraft>,
+    ) {
+        self.cancel_recall();
+        let mut history = self.history_for_recall(shared);
+        let index = history
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.draft, selected));
+        let index = index.unwrap_or_else(|| {
+            history.insert(
+                0,
+                HistoryDraft {
+                    draft: selected.clone(),
+                    image_event: None,
+                },
+            );
+            0
+        });
+        self.start_recall(history, index);
+    }
+
+    fn history_for_recall(&self, shared: &[Arc<MessageDraft>]) -> Vec<HistoryDraft> {
+        let mut history: Vec<_> = shared
+            .iter()
+            .cloned()
+            .map(|draft| HistoryDraft {
+                draft,
+                image_event: None,
+            })
+            .collect();
+        history.extend(
+            self.history
+                .iter()
+                .filter(|entry| {
+                    !shared.iter().any(|draft| {
+                        *draft == entry.draft
+                            || entry.image_event.is_some()
+                                && !draft.images.is_empty()
+                                && draft.text == entry.draft.text
+                    })
+                })
+                .cloned(),
+        );
+        history
+    }
+
+    pub(crate) fn recall(&mut self, direction: isize, shared: &[Arc<MessageDraft>]) {
         match (direction.is_negative(), self.recall.take()) {
-            (true, None) if !self.history.is_empty() => {
-                let mut recall = Recall {
-                    index: 0,
-                    pending_image_event: None,
-                    text: std::mem::take(&mut self.text),
-                    cursor: self.cursor,
-                    atoms: std::mem::take(&mut self.atoms),
-                };
-                self.load_history(&mut recall);
-                self.recall = Some(recall);
+            (true, None) => {
+                let history = self.history_for_recall(shared);
+                if !history.is_empty() {
+                    self.start_recall(history, 0);
+                }
             }
             (true, Some(mut recall)) => {
-                recall.index = (recall.index + 1).min(self.history.len() - 1);
+                recall.index = (recall.index + 1).min(recall.history.len() - 1);
                 self.load_history(&mut recall);
                 self.recall = Some(recall);
             }
@@ -389,16 +474,15 @@ impl Editor {
                 self.load_history(&mut recall);
                 self.recall = Some(recall);
             }
-            (_, None) => {}
+            (false, None) => {}
         }
-        self.preferred_column = None;
     }
 
     pub(crate) fn project(&mut self, width: usize, height: usize) -> EditorView {
         let width = width.max(1);
         let height = height.max(1);
-        let rows = visual_rows(&self.text, &self.atoms, width);
-        let cursor_row = row_index(&rows, self.cursor);
+        let rows = cached_rows(&mut self.layout, &self.text, &self.atoms, width);
+        let cursor_row = row_index(rows, self.cursor);
         self.top = self.top.min(rows.len().saturating_sub(height));
         self.top = self
             .top
@@ -508,7 +592,13 @@ impl Editor {
         }
     }
 
+    fn invalidate_layout(&mut self) {
+        self.layout = None;
+        self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
     fn reset_motion(&mut self) {
+        self.invalidate_layout();
         self.recall = None;
         self.preferred_column = None;
     }
@@ -538,6 +628,27 @@ fn recalled_content(draft: &kuku_client::MessageDraft) -> (String, Vec<Range<usi
     }
     atoms.sort_unstable_by_key(|range| range.start);
     (text, atoms)
+}
+
+#[derive(Debug)]
+struct VisualLayout {
+    width: usize,
+    rows: Vec<Range<usize>>,
+}
+
+fn cached_rows<'a>(
+    cache: &'a mut Option<VisualLayout>,
+    text: &str,
+    atoms: &[Range<usize>],
+    width: usize,
+) -> &'a [Range<usize>] {
+    if cache.as_ref().is_none_or(|layout| layout.width != width) {
+        *cache = Some(VisualLayout {
+            width,
+            rows: visual_rows(text, atoms, width),
+        });
+    }
+    &cache.as_ref().expect("visual layout fitted").rows
 }
 
 fn visual_rows(text: &str, atoms: &[Range<usize>], width: usize) -> Vec<Range<usize>> {
@@ -669,6 +780,34 @@ mod tests {
     }
 
     #[test]
+    fn long_draft_reuses_its_wrapped_layout_after_navigation_and_history_recall() {
+        let mut editor = Editor::default();
+        editor.set_text("左右移动 不丢光标\n".repeat(1_800));
+        editor.remember("Earlier input");
+        editor.project(60, 10);
+        let layout = editor.layout.as_ref().unwrap().rows.as_ptr();
+        let revision = editor.content_revision();
+        for _ in 0..64 {
+            editor.left();
+            editor.right();
+            editor.vertical(60, -1);
+            editor.vertical(60, 1);
+            editor.project(60, 10);
+        }
+        assert_eq!(revision, editor.content_revision());
+        assert_eq!(layout, editor.layout.as_ref().unwrap().rows.as_ptr());
+        let original_cursor = editor.cursor();
+        editor.recall(-1, &[]);
+        assert_eq!("Earlier input", editor.text());
+        editor.project(60, 10);
+        editor.recall(1, &[]);
+        assert_eq!(original_cursor, editor.cursor());
+        assert_eq!(layout, editor.layout.as_ref().unwrap().rows.as_ptr());
+        editor.insert("!");
+        assert!(editor.layout.is_none());
+    }
+
+    #[test]
     fn atom_wraps_as_a_unit_and_mouse_placement_skips_its_interior() {
         let mut editor = Editor::default();
         editor.insert("甲 ");
@@ -692,7 +831,7 @@ mod tests {
         let caption = "Literal [Image #1]";
         editor.remember_image_event(caption, 42);
         editor.remember(caption);
-        editor.recall(-1);
+        editor.recall(-1, &[]);
         assert_eq!(editor.text(), caption);
         assert_eq!(editor.recalled_image_event(), None);
         assert_eq!(editor.atom_count(), 0);
@@ -706,9 +845,9 @@ mod tests {
         editor.remember_image_event(caption, 48);
         editor.remember_image_event(caption, 48);
 
-        editor.recall(-1);
+        editor.recall(-1, &[]);
         assert_eq!(editor.recalled_image_event(), Some(48));
-        editor.recall(-1);
+        editor.recall(-1, &[]);
         assert_eq!(editor.recalled_image_event(), Some(42));
     }
 
@@ -718,11 +857,11 @@ mod tests {
         editor.insert_atom("[Image #1]");
         editor.remember("[Image #1]");
 
-        editor.recall(-1);
+        editor.recall(-1, &[]);
         assert!(editor.atom_range("[Image #1]").is_none());
         assert!(editor.retains_atom("[Image #1]"));
 
-        editor.recall(1);
+        editor.recall(1, &[]);
         assert_eq!(Some(0..10), editor.atom_range("[Image #1]"));
         editor.backspace();
         assert!(editor.text().is_empty());
@@ -734,12 +873,12 @@ mod tests {
         editor.insert("unsent draft");
         editor.remember("older prompt");
         editor.remember("newer prompt");
-        editor.recall(-1);
+        editor.recall(-1, &[]);
         assert_eq!("newer prompt", editor.text());
-        editor.recall(-1);
+        editor.recall(-1, &[]);
         assert_eq!("older prompt", editor.text());
-        editor.recall(1);
-        editor.recall(1);
+        editor.recall(1, &[]);
+        editor.recall(1, &[]);
         assert_eq!("unsent draft", editor.text());
     }
 }

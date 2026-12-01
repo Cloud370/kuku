@@ -6,7 +6,7 @@
 
 客户端访问接口时发送 `Authorization: Bearer TOKEN`，回环连接也需要认证。显式启动的服务使用其配置的访问令牌。服务的默认工具策略信任已认证用户，允许文件和命令工具。
 
-公开的 `GET /health` 返回 `version`、`protocol_version` 和 `management_version`。当前 Session HTTP API 报告 `protocol_version: 3`。受管服务的状态和重启接口使用 `management_version`。缺少令牌或令牌无效时返回 `401` 和 `auth_required`。受管服务还会检查回环主机和请求提供的来源。
+公开的 `GET /health` 返回 `version`、`protocol_version` 和 `management_version`。当前 Session HTTP API 报告 `protocol_version: 4`。受管服务的状态和重启接口使用 `management_version`。缺少令牌或令牌无效时返回 `401` 和 `auth_required`。受管服务还会检查回环主机和请求提供的来源。
 
 ## 接口一览
 
@@ -69,7 +69,7 @@
 
 | 命令 `type` | 其他字段 | 行为 |
 |---|---|---|
-| `send` | `text`，可选 `timing`、`create` 和 `values` | 持久投递。默认的 `steer` 可在下一个安全的模型请求边界接纳，`next_turn` 等待下一轮。 |
+| `send` | `text`，可选 `timing`、`create`、`values` 和 `original_message` | 持久投递。默认的 `steer` 可在下一个安全的模型请求边界接纳，`next_turn` 等待下一轮。向已有 Agent 发送修改时，`original_message` 指向可见用户消息的事件 ID。一次回执同时确认对话回退和新版投递。 |
 | `create_agent` | `config` | 按地址创建拥有独立上下文的 Agent。 |
 | `configure` | `config` | 在安全边界修改模型或默认值。 |
 | `reply_question` | `request_id`、`text` | 回答精确的待决问题。 |

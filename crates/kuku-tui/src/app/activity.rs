@@ -558,7 +558,6 @@ impl App {
             id,
             agent: Some(agent),
             operation: Some(operation),
-            rewind_command_id,
             settlement,
             ..
         } = &event
@@ -578,12 +577,6 @@ impl App {
                 && matches!(operation.as_str(), "message_rewind" | "history_jump")
                 && *id > self.pane().last_event
             {
-                if let Some(command) = rewind_command_id {
-                    if let Some(mut draft) = self.rewind_drafts.remove(command) {
-                        self.restore_rewind_draft(&mut draft);
-                        self.rewind_drafts.insert(command.clone(), draft);
-                    }
-                }
                 self.refresh_rewind_history(*id);
             }
         }

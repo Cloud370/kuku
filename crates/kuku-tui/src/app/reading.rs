@@ -86,17 +86,25 @@ impl App {
             return;
         }
         if selection == self.selection() {
-            if let Some(Modal::Output(viewer)) = &mut self.modal {
-                if viewer.id == id {
-                    match result {
-                        Ok(chunk) => viewer.apply(chunk),
-                        Err(error) => {
-                            viewer.loading = false;
-                            viewer.problem = Some(format!("Saved output · {error} · R Retry"));
-                        }
+            let viewer = match &mut self.modal {
+                Some(Modal::Output(viewer)) => Some(viewer),
+                Some(Modal::Prompt(prompt)) => match &mut prompt.kind {
+                    crate::menu::PromptKind::SaveValue {
+                        previous_output, ..
+                    } => previous_output.as_mut(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(viewer) = viewer.filter(|viewer| viewer.id == id) {
+                match result {
+                    Ok(chunk) => viewer.apply(chunk),
+                    Err(error) => {
+                        viewer.loading = false;
+                        viewer.problem = Some(format!("Saved output · {error} · R Retry"));
                     }
-                    return;
                 }
+                return;
             }
         }
         let address = Address {
@@ -126,17 +134,6 @@ impl App {
     }
 
     pub(crate) fn reading_key(&mut self, key: KeyEvent) -> bool {
-        if Shortcut::ESCAPE.matches(key) {
-            if self.pane_mut().transcript.close_notes() {
-                return true;
-            }
-            if self.pane().keyboard_focus == KeyboardFocus::Transcript
-                && self.pane().transcript.is_reading()
-            {
-                self.focus_composer();
-                return true;
-            }
-        }
         if Shortcut::LATEST.matches(key)
             || Shortcut::READING_BACK.matches(key) && self.pane().transcript.is_reading()
         {
@@ -162,10 +159,13 @@ impl App {
     pub(crate) fn scroll(&mut self, amount: isize) {
         let (width, height) = self.transcript_area;
         let request = self.pane_mut().transcript.scroll(amount, width, height);
-        if self.pane().transcript.is_reading() {
-            self.focus_history();
-        } else {
-            self.focus_composer();
+        let pane = self.pane();
+        if !pane.transcript.browsing_edits() && pane.original_message().is_none() {
+            if pane.transcript.is_reading() {
+                self.focus_history();
+            } else {
+                self.focus_composer();
+            }
         }
         if let Some(request) = request {
             if self.pane().history_in_flight.is_none() && self.require_service() {

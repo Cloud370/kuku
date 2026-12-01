@@ -57,7 +57,7 @@ pub(super) fn render(
     let inner = render_panel(frame, area, text_x, max_width);
     match modal {
         Modal::ExitConfirmation => {
-            let line = Line::styled("Exit kuku? Y exit · Esc edit", emphasis(ACCENT));
+            let line = Line::styled("Exit kuku? Enter exit · Esc edit", emphasis(ACCENT));
             frame.render_widget(Paragraph::new(line), inner);
         }
         Modal::SendRouteConfirmation(review) => {
@@ -143,11 +143,15 @@ pub(super) fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
     let mut lines = vec![
         Line::raw(ask),
         Line::raw(discover),
-        Line::raw("Enter       Send or steer"),
+        Line::raw("Enter       Send"),
         Line::raw("Alt+Enter   Send on the next turn"),
-        Line::raw("Esc         Close/back; stop active work"),
-        Line::raw("↑ / ↓       Edit draft; select queued input"),
-        Line::raw("Delete      Remove selected input from queue"),
+        Line::raw("Esc         Back, or interrupt active work"),
+        Line::raw("↑ / ↓       Move in draft or recall input"),
+        Line::raw(format!(
+            "{:<12}Queue · Enter edit, Delete remove",
+            Shortcut::QUEUE.label
+        )),
+        Line::raw("Panels      ↑↓ / Tab select, Enter apply"),
         Line::raw("F2          Review tool approvals or reply"),
         Line::raw("F3          Change workspace permissions"),
         Line::raw(format!(
@@ -155,18 +159,22 @@ pub(super) fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
             Shortcut::CYCLE_THINKING.label
         )),
         Line::raw("Ctrl+P/F1   Show this help"),
-        Line::raw("Ctrl+G      Rewind to a message"),
+        Line::raw("Esc Esc     Edit a past message"),
+        Line::raw("Messages    Edit messages or browse branches"),
         Line::raw("Ctrl+V / Ctrl+Shift+V  Paste when forwarded"),
         Line::raw("/           Search actions and Skills"),
         Line::default(),
     ];
-    lines.extend(CommandMenu::ALL.chunks(4).map(|commands| {
-        let labels = commands
-            .iter()
-            .map(|command| format!("/{}", command.name()))
-            .collect::<Vec<_>>();
-        Line::raw(labels.join("  "))
-    }));
+    let commands = CommandMenu::ALL
+        .iter()
+        .filter(|command| command.listed())
+        .map(|command| format!("/{}", command.name()))
+        .collect::<Vec<_>>();
+    lines.extend(
+        commands
+            .chunks(4)
+            .map(|labels| Line::raw(labels.join("  "))),
+    );
     frame.render_widget(Paragraph::new(lines).style(Style::new().fg(MUTED)), inner);
     inner
 }

@@ -773,18 +773,31 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         )["screen"]
         assert (workspace / "summary.txt").read_text(encoding="utf-8") == edited_text + "\n"
         operate_on_message(terminal, display, "Tool · run_command", None, "Full output")
-        terminal.expect(log, state="S Name", also=(page_range,))
+        terminal.expect(log, state="S Name", also=(page_range, "Esc Back"))
         terminal.press("\x1b")
-        display = terminal.expect("Edited   summary.txt", absent=("S Name",))["screen"]
+        terminal.expect("Message actions", also=("› Full output",))
+        terminal.press("\x1b")
+        terminal.expect("Active messages", also=("› Tool · run_command",))
+        terminal.press("\x1b")
+        display = terminal.expect("Edited   summary.txt", absent=("S Name", "Active messages"))["screen"]
         operate_on_message(terminal, display, "Tool · run_js", None, "Full output")
         outputs = terminal.expect("Outputs for selected message")["screen"]
         terminal.click_text(outputs, "Script action 3 · Run command")
         terminal.expect(host_log, state="S Name", also=(page_range,))
+        terminal.press("\x1b")
+        terminal.expect("Outputs for selected message", also=("› Script action 3 · Run command",))
+        terminal.press("\r")
+        terminal.expect(host_log, state="S Name")
         entries = client.request("GET", f"/sessions/{session}/history?{query}").as_json()["entries"]
         script_result = next(entry["structured"] for entry in entries
                              if entry["type"] == "tool_result" and entry["tool_call_id"] == "summarize-log")
         reference = script_result["actions"][2]["result"]["output_ref"]
         assert reference["id"] != result["output_ref"]["id"], script_result
+        terminal.press("s")
+        terminal.expect("Name saved value")
+        terminal.type("Cancel this name")
+        terminal.press("\x1b")
+        terminal.expect(host_log, state="S Name", also=(page_range,), absent=("Name saved value",))
         terminal.press("s")
         terminal.expect("Name saved value")
         terminal.press("baseline\r")
@@ -811,15 +824,8 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         terminal.press("\x1b[B\r")
         restored = terminal.expect(host_log, state="baseline", also=(page_range,))["screen"]
         terminal.press("\x1b")
-        eventually("closing the saved output viewer", lambda: (
-            "Enter steer" in (screen := terminal.request("screen")["screen"])
-            and page_range not in screen and "S Name" not in screen
-        ))
-        terminal.press("/values\r")
-        terminal.expect("baseline", state="Saved values")
-        terminal.press("baseline\r")
-        terminal.expect("Attach to draft")
-        terminal.press("\r")
+        terminal.expect("Attach to draft", also=("› Read saved value",))
+        terminal.press("\x1b[A\r")
         attached = terminal.expect("Attached · baseline")["screen"]
         terminal.submit("Read the attached replay output")
         call = client.provider.next("Read the attached replay output")
@@ -968,7 +974,7 @@ def published_reasoning(client):
             assert not any("Check" in row for row in compact.splitlines() if is_composer_heading(row))
             terminal.click_text(compact, "View thinking")
             reader = terminal.expect("Comparing the published results.", state="Esc back")["screen"]
-            assert hidden not in reader and "Esc back" in reader.splitlines()[header_row] and "Enter steer" in reader
+            assert hidden not in reader and "Esc back" in reader.splitlines()[header_row] and "Enter send" in reader
             terminal.press("\x1b")
             terminal.expect("View thinking", state="Thinking")
             with client.terminal(workspace) as attached:
@@ -1081,7 +1087,7 @@ def check_agent_reading_position(client, terminal):
         terminal.type(original)
         terminal.press("\x1b\r")
         terminal.expect(original, state="Queued · next Turn")
-        terminal.press("\x1b[A")
+        terminal.press("\x1b[1;3A")
         terminal.press("\r")
         terminal.expect("Edit queued input", also=(original,))
         terminal.press("\x03")
@@ -1138,7 +1144,7 @@ def check_agent_reading_position(client, terminal):
             if (
                 composer
                 and "Draft" not in composer[0]
-                and "Enter steer" in "\n".join(composer[1:])
+                and "Enter send" in "\n".join(composer[1:])
                 and discarded not in "\n".join(composer[1:])
             ):
                 return result
@@ -1165,7 +1171,7 @@ def check_reading_focus(terminal, markers, stream_pause, new_content, queued):
     def checkpoint_at(expected):
         reading = terminal.request("screen")["screen"]
         lines = reading.splitlines()
-        return ("Reading history · ↑↓ scroll" in reading and "Enter steer" in reading
+        return ("Reading history · ↑↓ scroll" in reading and "Enter send" in reading
                 and len(lines) > expected and anchor in lines[expected])
 
     terminal.press("\x1b[A")
@@ -1211,7 +1217,7 @@ def scroll_mixed_table(client):
         terminal.submit(prompt)
         client.provider.next(prompt).text("\n\n".join([*intro, table, *tail]))
         finished = terminal.expect("Turn 1", state="Finished")["screen"].splitlines()
-        editor_row = next(i for i, row in enumerate(finished) if "Enter steer" in row)
+        editor_row = next(i for i, row in enumerate(finished) if "Enter send" in row)
         turn_row = next(i for i, row in enumerate(finished) if "Turn 1" in row and "in" in row)
         last_reply = next(row for row in finished if "After table 15" in row)
         left = last_reply.index("│")

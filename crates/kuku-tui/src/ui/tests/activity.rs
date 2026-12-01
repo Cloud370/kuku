@@ -610,7 +610,7 @@ fn interrupted_retry_explains_the_pause_and_the_composer_only_queues() {
     );
     assert!(rendered.contains("Waiting to send"), "{rendered}");
     assert!(rendered.contains("Enter queue only"), "{rendered}");
-    assert!(!rendered.contains("Enter steer"), "{rendered}");
+    assert!(!rendered.contains("Enter send"), "{rendered}");
     let narrow = screen(&mut app, 34, 20);
     assert!(narrow.contains("Continue session"), "{narrow}");
     assert!(narrow.contains("1 saved"), "{narrow}");

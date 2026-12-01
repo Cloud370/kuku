@@ -22,6 +22,13 @@ pub struct ContextMessage {
     pub content: String,
 }
 
+/// Identity of a submitted input recorded as an individual user message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageDelivery {
+    pub command_id: String,
+    pub steering: bool,
+}
+
 /// All fact events that can be written to and read from a session's events.jsonl.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +178,7 @@ pub enum EventPayload {
         text: String,
         from: Option<String>,
         job_delivery: bool,
+        delivery: Option<MessageDelivery>,
         images: Vec<crate::execution::InputImage>,
     },
     MessageAssistant {
@@ -420,6 +428,10 @@ impl EventPayload {
                 turn: u64_field(object, "turn")?,
                 text: string_field(object, "text")?,
                 from: optional_string_field(object, "from"),
+                delivery: match object.get("delivery") {
+                    Some(value) => Some(serde_json::from_value(value.clone()).ok()?),
+                    None => None,
+                },
                 images: match object.get("images") {
                     Some(value) => serde_json::from_value(value.clone()).ok()?,
                     None => Vec::new(),
@@ -536,6 +548,7 @@ impl EventPayload {
                 conversation,
                 from,
                 job_delivery,
+                delivery,
                 images,
             } => {
                 let mut map = Map::new();
@@ -550,6 +563,9 @@ impl EventPayload {
                 }
                 if *job_delivery {
                     map.insert("job_delivery".into(), Value::Bool(true));
+                }
+                if let Some(delivery) = delivery {
+                    map.insert("delivery".into(), serde_json::to_value(delivery)?);
                 }
                 if !images.is_empty() {
                     map.insert("images".into(), serde_json::to_value(images)?);

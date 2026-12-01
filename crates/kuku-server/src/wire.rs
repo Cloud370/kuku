@@ -32,6 +32,7 @@ pub(crate) enum Command {
         text: String,
         #[serde(default)]
         timing: SendTiming,
+        original_message: Option<u64>,
         #[serde(default)]
         values: Vec<OutputReference>,
         #[serde(default)]
@@ -264,10 +265,14 @@ pub(crate) fn history_entry_for_agent(
             text,
             from,
             job_delivery: false,
+            delivery,
             images,
             ..
         } => {
             let mut entry = json!({"ts":ts,"type":"user","turn":turn,"text":text,"from":from});
+            if delivery.as_ref().is_some_and(|delivery| delivery.steering) && from.is_none() {
+                entry["steering"] = json!(true);
+            }
             if !images.is_empty() {
                 entry["has_images"] = json!(true);
             }
@@ -813,6 +818,7 @@ mod retry_tests {
                 text: "Input to the model".into(),
                 from: None,
                 job_delivery,
+                delivery: None,
                 images: Vec::new(),
             },
         };

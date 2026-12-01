@@ -41,6 +41,7 @@ async fn ledger_events_decode_known_and_unknown_payloads_from_the_server_envelop
                 ts:"2026-11-20T00:00:00Z".into(),conversation:"main".into(),turn:7,
                 text:"retained input".into(),from:None,
                 job_delivery: false,
+                delivery: None,
                 images: Vec::new(),
             }},
             {"id":10,"payload":EventPayload::Unknown(json!({
@@ -331,6 +332,7 @@ async fn missing_acknowledgement_reopens_exact_command_and_checks_receipt_before
             create: Some(Box::default()),
             config_patch: None,
             prompts_dir: None,
+            original_message: None,
             create_agent_if_missing: false,
         },
     };

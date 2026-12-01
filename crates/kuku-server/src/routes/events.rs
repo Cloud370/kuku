@@ -916,6 +916,7 @@ mod tests {
                 text: text.into(),
                 from: None,
                 job_delivery: false,
+                delivery: None,
                 images: Vec::new(),
             },
         }

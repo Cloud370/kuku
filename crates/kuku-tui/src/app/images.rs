@@ -412,7 +412,13 @@ impl App {
 impl Pane {
     pub(super) fn remember_history_entry(&mut self, entry: &kuku_client::HistoryEntry) {
         let Some(text) = &entry.text else { return };
-        self.cancel_image_recall();
+        if entry
+            .details
+            .get("from")
+            .is_some_and(serde_json::Value::is_string)
+        {
+            return;
+        }
         if entry
             .details
             .get("has_images")
@@ -427,21 +433,48 @@ impl Pane {
 
     pub(super) fn cancel_image_recall(&mut self) {
         if self.draft.recalled_image_event().is_some() {
-            self.draft.cancel_recall();
-            self.draft_images = self.recall_images.take().unwrap_or_default();
-            self.draft_changed();
+            self.cancel_draft_recall();
         }
     }
 
-    pub(crate) fn recall_draft(&mut self, direction: isize) {
-        self.draft.recall(direction);
+    pub(crate) fn cancel_draft_recall(&mut self) -> bool {
+        if !self.draft.is_recalling() {
+            return false;
+        }
+        self.draft.cancel_recall();
+        self.sync_recall_attachments();
+        true
+    }
+
+    pub(crate) fn recall_draft(
+        &mut self,
+        direction: isize,
+        shared: &[std::sync::Arc<kuku_client::MessageDraft>],
+    ) {
+        self.draft.recall(direction, shared);
+        self.sync_recall_attachments();
+    }
+
+    pub(crate) fn select_input_history(
+        &mut self,
+        shared: &[std::sync::Arc<kuku_client::MessageDraft>],
+        draft: &std::sync::Arc<kuku_client::MessageDraft>,
+    ) {
+        self.draft.select_history(shared, draft);
+        self.sync_recall_attachments();
+    }
+
+    fn sync_recall_attachments(&mut self) {
         if let Some(images) = self.draft.recalled_images() {
             self.recall_images
                 .get_or_insert_with(|| std::mem::take(&mut self.draft_images));
+            self.recall_values
+                .get_or_insert_with(|| std::mem::take(&mut self.value_attachments));
             self.draft_images = images.iter().cloned().map(DraftImage::Recovered).collect();
             self.draft_changed();
         } else if let Some(images) = self.recall_images.take() {
             self.draft_images = images;
+            self.value_attachments = self.recall_values.take().unwrap_or_default();
             self.draft_changed();
         }
     }
@@ -449,6 +482,7 @@ impl Pane {
     pub(crate) fn draft_changed(&mut self) {
         if self.draft.recalled_images().is_none() {
             self.recall_images = None;
+            self.recall_values = None;
         }
         self.draft_revision = self.draft_revision.wrapping_add(1);
         self.draft_images
@@ -553,7 +587,7 @@ mod tests {
         let address = app.active.clone();
         let caption = "[Image #1]";
         app.pane_mut().draft.remember_image_event(caption, 42);
-        app.pane_mut().recall_draft(-1);
+        app.pane_mut().recall_draft(-1, &[]);
         let selection = app.selection();
 
         let other = Address::new(address.session.clone(), "other".into());

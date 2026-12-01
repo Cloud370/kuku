@@ -60,6 +60,7 @@ pub(crate) struct MessageInfo {
     pub(crate) kind: MessageKind,
     pub(crate) copy_text: String,
     pub(crate) fetch_source: bool,
+    pub(crate) editable_event: Option<u64>,
     pub(crate) thinking: Option<DetailKey>,
     pub(crate) expandable: Option<DetailKey>,
     pub(crate) outputs: Vec<ToolView>,
@@ -81,7 +82,10 @@ impl Transcript {
                 }
                 let id = MessageId::from_key(&record.key)?;
                 let (label, detail) = match &record.body {
-                    Body::User { text, .. } => ("User".into(), text.clone()),
+                    Body::User { text, steering, .. } => (
+                        if *steering { "User · Steer" } else { "User" }.into(),
+                        text.clone(),
+                    ),
                     Body::Interrupted(text) if text.trim().is_empty() => return None,
                     Body::Assistant(text) | Body::Interrupted(text) => {
                         let detail = if text.is_empty() {
@@ -170,6 +174,7 @@ impl Transcript {
         let (thinking, expandable) = self.message_action_keys(record);
         Some(MessageInfo {
             kind,
+            editable_event: record.editable_user_event(),
             fetch_source,
             copy_text,
             thinking,

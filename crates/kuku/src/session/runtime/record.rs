@@ -47,6 +47,13 @@ pub(super) struct InterruptedExecution {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct RewindReplacement {
+    pub(super) input: Input,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) values: Vec<OutputReference>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(super) enum Record {
     SessionClaimed {
@@ -122,6 +129,8 @@ pub(super) enum Record {
         abandoned_turn: Option<u64>,
         #[serde(default)]
         warnings: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replacement: Option<Box<RewindReplacement>>,
     },
     HistoryJump {
         command: Command,
@@ -599,6 +608,7 @@ impl State {
                 removed_input_ids,
                 abandoned_turn,
                 warnings,
+                replacement,
                 ..
             } => {
                 let removed = {
@@ -650,7 +660,16 @@ impl State {
                 }
                 self.message_rewind_warnings
                     .insert(command.command_id.clone(), warnings);
-                self.remember_command(command, event_id, address);
+                if let Some(replacement) = replacement {
+                    self.deliver(
+                        event_id,
+                        command.fingerprint,
+                        replacement.input,
+                        replacement.values,
+                    )?;
+                } else {
+                    self.remember_command(command, event_id, address);
+                }
             }
             Record::HistoryJump {
                 command,

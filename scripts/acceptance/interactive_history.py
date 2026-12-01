@@ -15,6 +15,14 @@ def expect_draft(terminal, prompt, reply, replaced_reply):
     return screen
 
 
+def open_branches(terminal):
+    screen = terminal.expect("Messages")["screen"]
+    terminal.click_text(screen, "Messages")
+    picker = terminal.expect("Conversation branches", state="Active messages")["screen"]
+    terminal.click_text(picker, "Conversation branches")
+    return terminal.expect("Conversation history")["screen"]
+
+
 def paginated_rewind(client):
     workspace = client.workspace("work-rewind-history")
     prompts = [f"HISTORY-PAGE-USER-{index:02d}" for index in range(1, 27)]
@@ -25,7 +33,7 @@ def paginated_rewind(client):
         return client.request("GET", f"/sessions/{session}/history?{urlencode(query)}").as_json()
 
     def oldest_message(terminal):
-        terminal.press("\x07")
+        terminal.press("/tree\r")
         terminal.expect("Conversation history", also=(f"Preview  ·  Turn {len(prompts)}", prompts[-1]))
         for turn in range(len(prompts) - 1, 0, -1):
             terminal.press("\x1b[A")
@@ -57,13 +65,13 @@ def paginated_rewind(client):
         assert history() == before, "Browsing and cancelling rewind changed durable history"
         client.provider.assert_idle()
         confirmed_steps, selected = oldest_message(terminal)
-        terminal.press("\r")
-        confirmation = terminal.expect("Switch to Turn 1", also=(prompts[0], "Enter Switch"))["screen"]
-        terminal.press("\r")
-        expect_draft(terminal, prompts[0], replies[0], replies[-1])
+        terminal.press("\r\r")
+        confirmation = terminal.expect("Switch to Turn 1", also=(prompts[0], "Tab then Enter Switch"))["screen"]
+        assert history() == before, "Repeated Enter crossed the branch preview"
+        terminal.press("\t\r")
+        terminal.expect(replies[0], state="Finished", also=("Enter send",), absent=(replies[-1], "Draft"))
         rewound = history()
         assert [entry["id"] for entry in rewound["entries"] if entry["type"] == "user"] == [first_id]
-        terminal.press("\x03")
         terminal.submit("Continue after the earliest paginated rewind")
         call = client.provider.next("Continue after the earliest paginated rewind")
         context = json.dumps(call.request["messages"])
@@ -100,26 +108,23 @@ def rewind_failed_input(client):
 
             terminal.submit(failed)
             client.provider.next(failed).fail()
-            retry_banner = "Paused · F2 Continue"
+            retry_banner = "F2 Continue"
             terminal.expect(retry_banner, state="Model request failed",
                             also=("Reply interrupted", "HTTP 400", "Enter queue only"))
-            terminal.press("\x07")
-            terminal.expect("Conversation history", also=("Preview  ·  Turn 2", failed))
+            terminal.press("/rewind\r")
+            terminal.expect("Enter Edit · Esc Back", also=(failed,))
             terminal.press("\r")
-            terminal.expect("Switch to Turn 2", also=(failed, "Enter Switch"))
-            terminal.press("\r")
-
-            def rewind_is_idle():
-                agent = client.snapshot(workspace, session)
-                return agent["status"] == "idle" and agent["pending_inputs"] == 0
-
-            eventually("rewind to leave the Agent idle with no queued input", rewind_is_idle)
-            screen = terminal.expect(prior_reply, also=("Draft", failed),
-                                     absent=(retry_banner, "Pending inputs"))["screen"]
+            screen = terminal.expect("Editing past message", also=(failed, retry_banner))["screen"]
+            assert client.snapshot(workspace, session)["status"] == "interrupted"
             rows = screen.splitlines()
             heading = next(index for index, row in enumerate(rows) if is_composer_heading(row))
             assert failed in "\n".join(rows[heading:]), screen
             client.provider.assert_idle(duration=0.2)
+            terminal.press("\r\r")
+            terminal.expect("Tab then Enter to send", also=("Editing past message",))
+            assert client.snapshot(workspace, session)["status"] == "interrupted"
+            client.provider.assert_idle(duration=0.2)
+            terminal.press("\t")
             terminal.press(key)
             call = client.provider.next(failed)
             context = json.dumps(call.request["messages"])
@@ -140,7 +145,7 @@ def rewind_files(client):
     first, second = "Set up the original workspace notes", "Change the workspace for the next report"
 
     def switch_to(terminal, turn, *, steps=()):
-        terminal.press("\x07")
+        open_branches(terminal)
         terminal.expect("Conversation history", also=("Preview  ·  Turn 2",))
         for step in steps:
             terminal.press(step)
@@ -181,20 +186,21 @@ def rewind_files(client):
         empty_preview = terminal.expect("No files to restore.", also=(
             "[ ] Restore files", "Enter Switch",
         ))["screen"]
-        terminal.press("\r")
-        expect_draft(terminal, second, "The next report is ready.", "Switch to Turn 2")
+        terminal.press("\t\r")
+        terminal.expect("The next report is ready.", state="Finished", also=("Enter send",), absent=("Switch to Turn 2", "Draft"))
         assert notes.read_bytes() == b"updated\nextra\n" and created.is_file()
-        terminal.press("\x03")
 
         default_screen = switch_to(terminal, 1, steps=("\x1b[A",))
         assert "[ ] Restore files" in default_screen
-        terminal.press("\r")
-        expect_draft(terminal, first, "Original workspace note recorded.", "The next report is ready.")
+        terminal.press("\t\r")
+        terminal.expect("Original workspace note recorded.", state="Finished", also=("Enter send",), absent=("The next report is ready.", "Draft"))
         assert notes.read_bytes() == b"updated\nextra\n" and created.is_file()
+        draft = "Keep my independent draft across branch changes"
+        terminal.type(draft)
         saved = switch_to(terminal, 2)
         assert "Keep current files" in saved and "Your draft stays" in saved
-        terminal.press("\r")
-        expect_draft(terminal, first, "The next report is ready.", "Switch to Turn 2")
+        terminal.press("\t\r")
+        expect_draft(terminal, draft, "The next report is ready.", "Switch to Turn 2")
 
         switch_to(terminal, 1, steps=("\x1b[A",))
         terminal.press(" ")
@@ -202,8 +208,10 @@ def rewind_files(client):
             "notes.txt", "Restore   +1 −2", "created.txt", "Remove   +0 −2",
             "Script and shell changes stay as they are.", "Enter Switch",
         ))["screen"]
-        terminal.press("\r")
-        expect_draft(terminal, first, "Original workspace note recorded.", "The next report is ready.")
+        terminal.press("\r\r")
+        assert notes.read_bytes() == b"updated\nextra\n" and created.is_file()
+        terminal.press("\t\r")
+        expect_draft(terminal, draft, "Original workspace note recorded.", "The next report is ready.")
         assert notes.read_bytes() == b"original\n" and not created.exists()
         assert script_only.read_bytes() == b"script\n"
         assert command_only.read_bytes() == b"command\n"
@@ -217,3 +225,207 @@ def rewind_files(client):
         "kept_script_file": script_only.name, "kept_command_file": command_only.name,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     print("Conversation switching kept files by default and applied only the approved native file preview.")
+
+
+def edit_message_in_transcript(client):
+    workspace = client.workspace('work-message-edit')
+    (workspace / 'anchor.txt').write_text('Keep the earlier tool result\n', encoding='utf-8')
+    first, before_edit, original = (
+        'Start the work in the current Turn',
+        'Keep this first steering message',
+        'Edit this second steering message',
+    )
+    old_answer = 'Answer to the unedited messages'
+    replacement = 'Send the second message with this edit'
+    with client.terminal(workspace) as terminal:
+        terminal.expect('New session', state='Ready', also=('Enter send',))
+        terminal.submit(first)
+        opening = client.provider.next(first)
+        session = client.session(workspace)
+        query = urlencode({'workspace': workspace, 'agent': 'main'})
+        path = f'/sessions/{session}'
+
+        def history():
+            return client.request('GET', f'{path}/history?{query}').as_json()['entries']
+
+        terminal.submit(before_edit)
+        terminal.expect(before_edit, state='Queued · next step')
+        terminal.submit(original)
+        terminal.expect(original, state='Queued · next step')
+        opening.tool('read_file', 'edit-anchor-read', path='anchor.txt')
+        client.provider.next().text(old_answer)
+        terminal.expect(old_answer, state='Finished', also=('You · Steer · Turn 1',))
+        baseline = history()
+        user_entries = [entry for entry in baseline if entry['type'] == 'user']
+        assert [entry['text'] for entry in user_entries] == [first, before_edit, original]
+        assert len({entry['turn'] for entry in user_entries}) == 1
+        assert len({entry['id'] for entry in user_entries}) == 3
+
+        def selected_card():
+            screen = terminal.request('screen')['screen']
+            rows = screen.splitlines()
+            return next((text for marker, text in zip(rows, rows[1:]) if '▸ You' in marker), '')
+
+        normal_size = {'rows': terminal.rows, 'cols': terminal.cols}
+        terminal.request('resize', rows=17, cols=68)
+        terminal.press('\x1b[27u\x1b[27u')
+        terminal.expect('↑↓ Select', also=('▸ You',))
+        terminal.press('\x1b[A')
+        eventually('the preceding steer selected with Up', lambda: before_edit in selected_card())
+        terminal.press('\x1b[B')
+        eventually('the next steer selected with Down', lambda: original in selected_card())
+        terminal.press('\x1b[A\x1b[A')
+        eventually('the first message selected with Up', lambda: first in selected_card())
+        terminal.press('\x1b[<65;10;5M')
+        eventually('wheel scroll moved the selected card offscreen', lambda: not selected_card())
+        terminal.press('\r')
+        screen = terminal.expect('Editing past message', also=('▸ You', first))['screen']
+        rows = screen.splitlines()
+        marker = next(index for index, row in enumerate(rows) if '▸ You' in row)
+        heading = next(index for index, row in enumerate(rows) if is_composer_heading(row))
+        assert marker < heading and first in rows[marker + 1], screen
+        assert first in '\n'.join(rows[heading:]), screen
+        terminal.press('\x1b[27u')
+        terminal.expect(old_answer, absent=('Editing past message', '▸ You'))
+        assert history() == baseline
+        terminal.request('resize', **normal_size)
+
+        def open_edit(keys):
+            terminal.press(keys)
+            terminal.expect('Enter Edit · Esc Back', also=(original, old_answer))
+            terminal.press('\r')
+            screen = terminal.expect('Editing past message', also=(original, old_answer))['screen']
+            rows = screen.splitlines()
+            heading = next(index for index, row in enumerate(rows) if is_composer_heading(row))
+            assert original in '\n'.join(rows[heading:]), screen
+            assert history() == baseline
+            client.provider.assert_idle()
+
+        open_edit('\x1b[27u\x1b[27u')
+        terminal.press('\x1b[27u')
+        terminal.expect(old_answer, also=('Enter send',), absent=('Editing past message',))
+        assert history() == baseline
+        prior_draft = 'Keep this separate unsent draft'
+        terminal.type(prior_draft)
+        terminal.press('\x10/rewind\r')
+        terminal.expect('↑↓ Select', also=('▸ You',))
+        terminal.press('\x03')
+        terminal.expect(prior_draft, also=(old_answer,), absent=('↑↓ Select', '▸ You'))
+        assert history() == baseline
+        open_edit('\x10/rewind\r')
+        terminal.press('\x1b[27u')
+        terminal.expect(prior_draft, also=(old_answer,), absent=('Editing past message',))
+        assert history() == baseline
+        terminal.press('\x03')
+        ready = terminal.expect('Messages', also=(old_answer,))['screen']
+        terminal.click_text(ready, 'Messages')
+        picker = terminal.expect('Active messages', also=(original,))['screen']
+        terminal.click_text(picker, original)
+        actions = terminal.expect('Edit message', also=('Open as a draft',))['screen']
+        terminal.click_text(actions, 'Edit message')
+        terminal.expect('Editing past message', also=('▸ You', original))
+        assert history() == baseline
+        terminal.press('\x03')
+        terminal.submit(replacement)
+        call = client.provider.next(replacement)
+        terminal.expect('Original branch saved · Open Messages')
+        context = json.dumps(call.request['messages'], ensure_ascii=False)
+        assert all(text in context for text in (first, before_edit, 'Keep the earlier tool result'))
+        assert original not in context and old_answer not in context
+        assert context.count(replacement) == 1
+        call.text('Answer after the edited message')
+        terminal.expect('Answer after the edited message', state='Finished')
+        assert [entry['text'] for entry in history() if entry['type'] == 'user'] == [
+            first, before_edit, replacement,
+        ]
+        open_branches(terminal)
+        terminal.press('\x1b[27u')
+        terminal.expect('› Conversation branches', state='Active messages')
+        terminal.press('\r')
+        branches = terminal.expect('Saved', state='Conversation history')['screen']
+        terminal.click_text(branches, 'Saved')
+        terminal.press('\r')
+        terminal.expect('Enter Switch')
+        terminal.press('\t\r')
+        terminal.expect(old_answer, state='Finished', absent=('Answer after the edited message',))
+        terminal.exit_cleanly()
+    client.provider.assert_idle()
+    print('Edited a same-step steering message in place, preserved the earlier message and tool result, and restored the saved branch.')
+
+
+def cross_session_input_history(client):
+    workspace = client.workspace("work-input-history")
+    first_line = "交接记录草稿"
+    tail = "用这句检索完整的跨会话历史"
+    full = first_line + "\n" + "正文" * 6800 + "\n" + tail
+    recent = "先确认仓库联系人"
+    preserved = "这段还没发送的草稿"
+
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        terminal.press(f"\x1b[200~{full}\x1b[201~")
+        terminal.expect(tail, also=("Draft",))
+        terminal.press("\r")
+        terminal.expect("Waiting for model")
+        client.provider.next(tail).text("已接收多行输入。")
+        terminal.expect("已接收多行输入。", state="Finished")
+        terminal.submit(recent)
+        client.provider.next(recent).text("已接收最近输入。")
+        terminal.expect("已接收最近输入。", state="Finished")
+        terminal.exit_cleanly()
+
+    client.cli(workspace, "server", "restart")
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        terminal.type(preserved)
+        terminal.press("\x1b[A")
+        terminal.expect(recent, also=("Draft", "Esc restores previous draft"), absent=(preserved,))
+        terminal.press("\x1b[B")
+        terminal.expect(preserved, absent=(recent,))
+        terminal.press("\x1b[1;5A")
+        terminal.expect(recent, also=("Draft",))
+        terminal.press("\x1b[27u")
+        terminal.expect(preserved, absent=(recent,))
+        assert len(client.sessions(workspace)) == 1
+        client.provider.assert_idle()
+
+        terminal.press("\x10")
+        terminal.expect("Help and shortcuts")
+        terminal.type("/input")
+        terminal.expect("/input-history", also=("Find previously sent inputs",))
+        terminal.press("\r")
+        terminal.expect("Input history", also=("Type to search",))
+        terminal.type(tail)
+        terminal.expect(first_line, state="Input history", absent=(recent,))
+        terminal.press("\r\r")
+        terminal.expect(tail, also=("Draft", "Tab then Enter to send"), absent=("Input history",))
+        assert len(client.sessions(workspace)) == 1
+        client.provider.assert_idle()
+        terminal.press("\x1b[27u\r\r")
+        terminal.expect(preserved, also=("Draft", "Tab then Enter to send"), absent=(tail,))
+        assert len(client.sessions(workspace)) == 1
+        client.provider.assert_idle()
+        terminal.press("\x03/input-history\r")
+        terminal.expect("Input history")
+        terminal.type(tail)
+        terminal.press("\r")
+        terminal.expect(tail, also=("Draft",), absent=("Input history",))
+        terminal.press("\t\r")
+        call = client.provider.next(tail)
+        body = json.dumps(call.request["messages"], ensure_ascii=False)
+        assert json.dumps(full, ensure_ascii=False) in body
+        call.text("新 Session 收到了完整输入。")
+        terminal.expect("新 Session 收到了完整输入。", state="Finished")
+        assert len(client.sessions(workspace)) == 2
+        terminal.exit_cleanly()
+
+    other = client.workspace("work-input-history-isolated")
+    with client.terminal(other) as terminal:
+        terminal.expect("New session", state="Ready", also=("Enter send",))
+        terminal.press("/input-history\r")
+        terminal.expect("Input history", also=("No matching entries",), absent=(first_line, recent))
+        terminal.press("\x1b[27u")
+        terminal.exit_cleanly()
+
+    client.provider.assert_idle()
+    print("Cross-Session input history restored the draft after restart, searched beyond the preview, and isolated other workspaces.")

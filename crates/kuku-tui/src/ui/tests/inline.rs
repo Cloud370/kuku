@@ -90,7 +90,7 @@ fn interrupted_agent_can_show_and_confirm_withdrawal_of_a_blocking_agent_message
     let rendered = screen(&mut app, 112, 28);
     assert!(rendered.contains("Agent worker") && rendered.contains("A queued update"));
     assert!(rendered.contains("Queued input blocks switching"));
-    key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Up, KeyModifiers::ALT);
     assert_eq!(
         Some("queued-agent-message"),
         app.pane().selected_queue_input.as_deref()
@@ -269,12 +269,16 @@ fn inline_queue_click_scroll_and_edit_keep_the_selected_identity() {
 }
 
 #[test]
-fn empty_composer_up_selects_and_delete_withdraws_the_exact_queue_entry() {
+fn alt_up_selects_and_delete_withdraws_the_exact_queue_entry() {
     let mut app = app();
     let state = queued_state(&app, 3);
     load(&mut app, state);
     key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    assert_ne!(KeyboardFocus::Queue, app.pane().keyboard_focus);
+    event(&mut app, Event::Paste("independent draft".into()));
+    key(&mut app, KeyCode::Up, KeyModifiers::ALT);
     assert_eq!(KeyboardFocus::Queue, app.pane().keyboard_focus);
+    assert_eq!("independent draft", app.pane().draft.text());
     assert_eq!(Some("queue-2"), app.pane().selected_queue_input.as_deref());
     key(&mut app, KeyCode::Up, KeyModifiers::NONE);
     assert_eq!(Some("queue-1"), app.pane().selected_queue_input.as_deref());
@@ -1104,7 +1108,7 @@ fn permission_card_requires_an_explicit_choice_and_stale_requests_do_not_reply()
     waiting.effects.clear();
     key(&mut waiting, KeyCode::Esc, KeyModifiers::NONE);
     assert!(waiting.effects.is_empty());
-    assert!(!waiting.rewind_armed);
+    assert!(waiting.rewind_armed.is_none());
 
     let deny_state = snapshot(&deny, "waiting", json!(null), permission.clone());
     load(&mut deny, deny_state);
@@ -1205,7 +1209,7 @@ fn stale_permission_click_cannot_focus_or_select_a_replacement_request() {
 fn help_overlay_is_inert_on_mouse_and_fits_narrow_terminals() {
     let mut empty = super::app();
     let hint = screen(&mut empty, 90, 24);
-    assert!(hint.contains("Enter steer") && hint.contains("Alt+Enter next Turn"));
+    assert!(hint.contains("Enter send") && !hint.contains("Alt+Enter"));
     assert!(hint.contains("/ actions") && hint.contains("Ctrl+P help"));
 
     let mut app = app();
@@ -1215,7 +1219,7 @@ fn help_overlay_is_inert_on_mouse_and_fits_narrow_terminals() {
     key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
     let regular = screen(&mut app, 90, 24);
     assert!(regular.contains("Help and shortcuts") && regular.contains("Alt+Enter"));
-    assert!(regular.contains("Close/back; stop active work"));
+    assert!(regular.contains("Back, or interrupt active work"));
     assert!(regular.contains("How do I use kuku?") && regular.contains("kuku-docs"));
     assert!(!regular.contains("/queue"));
     let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();

@@ -218,6 +218,14 @@ fn completed_job_opens_retained_output_from_its_message() {
         if viewer.tool.name == "job-1" && viewer.tool.summary.contains("command exited 7")));
     assert!(app.effects.iter().any(|effect| matches!(effect,
         Job::Output(selection, _, id, 0, _) if selection == &app.selection() && id == "saved-job-output")));
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
+        if picker.kind == PickerKind::MessageActions
+            && matches!(picker.selected_choice(), Some(ChoiceKind::MessageAction { action: MessageAction::FullOutput, .. }))));
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
+        if picker.kind == PickerKind::Messages
+            && matches!(picker.selected_choice(), Some(ChoiceKind::MessageEntry(ref message)) if message.id == MessageId::Event(70))));
 }
 
 #[test]
@@ -350,6 +358,17 @@ fn script_message_selects_retained_action_output_and_saves_its_reference() {
         if viewer.tool.output_id.as_deref() == Some("second-output")));
     assert!(app.effects.iter().any(|effect| matches!(effect,
         Job::Output(target, _, id, 0, _) if target == &app.selection() && id == "second-output")));
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
+        if picker.kind == PickerKind::Tools
+            && matches!(picker.selected_choice(), Some(ChoiceKind::Tool(tool)) if tool.output_id.as_deref() == Some("second-output"))));
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
+        if picker.kind == PickerKind::MessageActions
+            && matches!(picker.selected_choice(), Some(ChoiceKind::MessageAction { action: MessageAction::FullOutput, .. }))));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Char('s'));
     app.paste("script-result");
     press(&mut app, KeyCode::Enter);
@@ -658,8 +677,7 @@ fn message_and_rewind_picker_footers_name_their_distinct_modes() {
     let _ = screen_position(&screen, "Operate message");
 
     press(&mut app, KeyCode::Esc);
-    press(&mut app, KeyCode::Esc);
-    press(&mut app, KeyCode::Esc);
+    app.open_history_jump();
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
         if matches!(picker.kind, PickerKind::HistoryJump)));
     let screen = draw(&mut app, &mut terminal);

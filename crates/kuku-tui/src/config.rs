@@ -232,7 +232,7 @@ fn save_notifications(path: &Path, settings: Notifications) -> Result<(), String
     replace_file(path, &content).map_err(|error| error.to_string())
 }
 
-fn replace_file(path: &Path, content: &str) -> io::Result<()> {
+pub(crate) fn replace_file(path: &Path, content: &str) -> io::Result<()> {
     let directory = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())

@@ -219,7 +219,7 @@ fn bare_exit_words_only_open_local_confirmation_on_both_submit_keys() {
         assert!(!app.quit);
         for width in [60, 120] {
             let buffer = frame(&mut app, width);
-            let (x, y) = position(&buffer, "Exit kuku? Y exit · Esc edit");
+            let (x, y) = position(&buffer, "Exit kuku? Enter exit · Esc edit");
             assert_eq!(app.composer_area.x, x);
             assert!(y < app.composer_area.y && app.composer_area.y - y <= 4);
         }
@@ -232,7 +232,7 @@ fn bare_exit_words_only_open_local_confirmation_on_both_submit_keys() {
         assert!(app.pending.is_empty() && app.effects.is_empty());
 
         app.key(KeyEvent::new(KeyCode::Enter, modifiers));
-        press(&mut app, KeyCode::Char('Y'));
+        press(&mut app, KeyCode::Enter);
         assert!(app.quit);
         assert!(app.pending.is_empty() && app.effects.is_empty());
     }

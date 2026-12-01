@@ -6,7 +6,7 @@ The terminal and script clients use the same HTTP Session contract. The server o
 
 Authenticated clients send `Authorization: Bearer TOKEN`, including on loopback. An explicitly started service uses its configured access token. The default server tool policy trusts the authenticated user and permits file and command tools.
 
-`GET /health` is public and reports `version`, `protocol_version` and `management_version`. The current Session HTTP API reports `protocol_version: 3`. Managed service status and restart use `management_version`. Missing or rejected credentials return `401` with `auth_required`. A managed server also checks its loopback host and any supplied origin.
+`GET /health` is public and reports `version`, `protocol_version` and `management_version`. The current Session HTTP API reports `protocol_version: 4`. Managed service status and restart use `management_version`. Missing or rejected credentials return `401` with `auth_required`. A managed server also checks its loopback host and any supplied origin.
 
 ## Endpoints
 
@@ -69,7 +69,7 @@ Use `create: {}` for the Session default. For an explicit selection, pass both `
 
 | Command `type` | Additional fields | Effect |
 |---|---|---|
-| `send` | `text`, optional `timing`, `create`, and `values` | Durable delivery. The default `steer` allows the next safe model-request boundary. `next_turn` waits for the next Turn. |
+| `send` | `text`, optional `timing`, `create`, `values`, and `original_message` | Durable delivery. The default `steer` allows the next safe model-request boundary. `next_turn` waits for the next Turn. `original_message` sends an edit to an existing Agent. The event ID must identify a visible user message. A single receipt confirms the history rewind and replacement delivery. |
 | `create_agent` | `config` | Create the addressed Agent with independent context. |
 | `configure` | `config` | Change model or defaults at a safe boundary. |
 | `reply_question` | `request_id`, `text` | Answer the exact pending question. |
