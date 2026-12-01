@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Instant;
 
 use serde_json::json;
@@ -80,19 +81,32 @@ pub(super) async fn compact(
         .request_base
         .as_ref()
         .expect("prepared task request");
+    if !context.can_checkpoint() {
+        return Ok(Outcome::Keep);
+    }
+    let execution = pending
+        .query
+        .runtime_execution
+        .expect("compaction belongs to an execution");
+    let session = super::runtime_session(pending, execution)?;
+    let agent = pending.conversation.as_str().to_owned();
+    let input_turns = if closed_turn {
+        None
+    } else {
+        let mut turns = session.accepted_input_turns(&agent, execution)?;
+        turns.insert(pending.turn);
+        Some(turns)
+    };
+    let retained = context.retained_at_checkpoint(input_turns.as_ref());
     let can_admit_input = manual || !task.has_current_images();
     let headroom = task.context_headroom(resolved);
     let context_limit = headroom.total_budget();
     let budget = headroom.input_budget();
     let before_tokens = task.estimated_input_tokens();
-    let recent_tokens = budget.min(context.estimated_input_tokens) / 4;
-    let Some(cut) = context.checkpoint_cut(pending.turn, recent_tokens, closed_turn) else {
-        return Ok(Outcome::Keep);
-    };
     let pressure = matches!(trigger, Trigger::Pressure);
     let mut minimum_savings = 1;
     let material_tokens = if pressure {
-        let tokens = context.new_checkpoint_material_tokens(cut, pending.turn);
+        let tokens = context.new_checkpoint_material_tokens(&retained);
         if pending.failed_compaction.as_ref().is_some_and(|failure| {
             context.matches_failed_compaction(failure)
                 && tokens
@@ -120,17 +134,32 @@ pub(super) async fn compact(
     let Some(instruction) = task.checkpoint_instruction()? else {
         return Ok(Outcome::Keep);
     };
+    let mut jobs: Vec<_> = session
+        .running_jobs()
+        .into_iter()
+        .filter_map(|(owner, id)| (owner == agent).then_some(id))
+        .collect();
+    jobs.sort_unstable();
+    let running_jobs = if jobs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n## Jobs running at the checkpoint\n\n{}. Use `wait_job` when the next action needs a Job's result.",
+            jobs.join(", ")
+        )
+    };
+    let instruction = format!("{instruction}{running_jobs}");
     let mut candidate = context.clone();
     let mut next = task.clone();
-    candidate.record_checkpoint_files(cut, pending, closed_turn)?;
-    let empty_checkpoint = task.render_checkpoint(&candidate.summary_with_files(""))?;
-    candidate.apply_checkpoint(&mut next, cut, pending.turn, empty_checkpoint, closed_turn);
+    candidate.record_checkpoint_files(pending, &retained)?;
+    let empty_checkpoint = task.render_checkpoint(&candidate.summary_with_files(&running_jobs))?;
+    candidate.apply_checkpoint(&mut next, pending.turn, empty_checkpoint, &retained);
     if before_tokens.saturating_sub(next.estimated_input_tokens()) < minimum_savings {
         return Ok(Outcome::Keep);
     }
 
     let prepared = {
-        let mut source = context.checkpoint_source(cut, pending.turn);
+        let source = context.checkpoint_source(pending.turn);
         let max_summary_input = if rejected_request.is_some() {
             context_limit.min(before_tokens.saturating_sub((before_tokens / 32).max(1)))
         } else {
@@ -147,28 +176,18 @@ pub(super) async fn compact(
                 .is_none_or(|limit| prepared.body.as_bytes().len() <= limit)
                 .then_some(prepared)
         };
-        let warm = task.checkpoint_request(source.clone(), instruction.clone(), true);
+        let warm = task.checkpoint_request(source, instruction.clone(), true);
         match prepare_summary(warm) {
             Some(prepared) => prepared,
             None => {
-                for message in &mut source {
-                    message.blocks.retain(|block| {
-                        !matches!(
-                            block,
-                            MessageBlock::Thinking(_) | MessageBlock::ProviderReplay { .. }
-                        )
-                    });
-                }
-                let text = format!(
-                    "<checkpoint_source>\n{}\n</checkpoint_source>",
-                    serde_json::to_string(&source)?
-                );
-                let isolated = task.checkpoint_request(
-                    vec![CanonicalMessage::user_text(text)],
-                    instruction,
-                    false,
-                );
-                let Some(prepared) = prepare_summary(isolated) else {
+                let Some(prepared) = prepare_isolated_summary(
+                    task,
+                    context,
+                    &retained,
+                    &instruction,
+                    prepare_summary,
+                )?
+                else {
                     return Ok(Outcome::Keep);
                 };
                 prepared
@@ -176,12 +195,6 @@ pub(super) async fn compact(
         }
     };
 
-    let execution = pending
-        .query
-        .runtime_execution
-        .expect("compaction belongs to an execution");
-    let session = super::runtime_session(pending, execution)?;
-    let agent = pending.conversation.as_str().to_owned();
     let request_id = if manual {
         format!("compact_{execution}")
     } else {
@@ -257,7 +270,8 @@ pub(super) async fn compact(
     });
     let mut record_too_large = false;
     if completed && !waiting_for_input && summary.usable() {
-        let summary_with_files = candidate.summary_with_files(summary.text.trim());
+        let text = format!("{}{running_jobs}", summary.text.trim());
+        let summary_with_files = candidate.summary_with_files(&text);
         let text = next.render_checkpoint(&summary_with_files)?;
         candidate.fill_checkpoint(&mut next, pending.turn, text);
         candidate.restore_selected_skills(pending, &mut next)?;
@@ -333,6 +347,68 @@ pub(super) async fn compact(
     }
     session.commit_compaction_accounting(&agent, execution, EventPayload::Unknown(finish))?;
     Ok(outcome)
+}
+
+fn prepare_isolated_summary(
+    task: &OwnedRequestBase,
+    context: &ContextCommit,
+    retained: &HashSet<usize>,
+    instruction: &str,
+    prepare: impl Fn(OwnedRequestBase) -> Option<PreparedProviderRequest>,
+) -> Result<Option<PreparedProviderRequest>> {
+    let mut active_goal = context.checkpoint_active_goal(retained);
+    if !active_goal.is_empty() {
+        active_goal = format!("<active_input_excerpt>\n{active_goal}\n</active_input_excerpt>\n\n");
+    }
+    let attempt = |transcript| {
+        let text = format!("{active_goal}<checkpoint_source>\n{transcript}\n</checkpoint_source>");
+        prepare(task.checkpoint_request(
+            vec![CanonicalMessage::user_text(text)],
+            instruction.to_owned(),
+            false,
+        ))
+    };
+    let mut evidence = context.checkpoint_evidence(retained, None);
+    for limit in [4096, 1024, 256] {
+        if let Some(prepared) = attempt(serde_json::to_string(&evidence)?) {
+            return Ok(Some(prepared));
+        }
+        evidence = context.checkpoint_evidence(retained, Some(limit));
+    }
+    if let Some(prepared) = attempt(serde_json::to_string(&evidence)?) {
+        return Ok(Some(prepared));
+    }
+
+    // Drop old evidence by model step so a result keeps the call that produced it.
+    let groups: Vec<_> = evidence
+        .chunk_by(|_, next| {
+            next.blocks
+                .iter()
+                .any(|block| matches!(block, MessageBlock::ToolResult(_)))
+        })
+        .collect();
+    let latest_tool_batch = groups.iter().rposition(|group| group.len() > 1);
+    let early = groups.len().min(2);
+    let omitted = CanonicalMessage::user_text(
+        "Some intermediate evidence is omitted from this excerpt. The Session retains the original entries.",
+    );
+    let mut recent = groups.len() - early;
+    while recent > 1 {
+        recent /= 2;
+        let start = groups.len() - recent;
+        let batch = latest_tool_batch.filter(|index| (early..start).contains(index));
+        let excerpt: Vec<_> = groups[..early]
+            .iter()
+            .flat_map(|group| group.iter())
+            .chain(std::iter::once(&omitted))
+            .chain(batch.into_iter().flat_map(|index| groups[index]))
+            .chain(groups[start..].iter().flat_map(|group| group.iter()))
+            .collect();
+        if let Some(prepared) = attempt(serde_json::to_string(&excerpt)?) {
+            return Ok(Some(prepared));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Default)]

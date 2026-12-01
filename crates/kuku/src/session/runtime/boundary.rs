@@ -401,6 +401,20 @@ impl Session {
         }))
     }
 
+    pub(crate) fn accepted_input_turns(
+        &self,
+        address: &str,
+        execution: u64,
+    ) -> Result<HashSet<u64>> {
+        let state = self.inner.state.lock().unwrap();
+        let agent = self.executing_agent(&state, address, execution)?;
+        Ok(agent
+            .accepted
+            .iter()
+            .filter_map(|entry| entry.accepted_turn)
+            .collect())
+    }
+
     fn select_inputs(
         &self,
         agent: &AgentState,

@@ -8,6 +8,8 @@ use crate::event::{EventPayload, EventStore};
 use crate::query::request::estimated_message_tokens;
 use crate::query::types::{FailedCompaction, PendingRun};
 
+const CHECKPOINT_TOOL_PREVIEW_BYTES: usize = 2048;
+
 impl ContextCommit {
     pub(in crate::query) fn failed_compaction(&self, material_tokens: u32) -> FailedCompaction {
         FailedCompaction {
@@ -44,131 +46,169 @@ impl ContextCommit {
         Ok(true)
     }
 
-    pub(in crate::query) fn checkpoint_cut(
-        &self,
-        turn: u64,
-        recent_tokens: u32,
-        compact_only: bool,
-    ) -> Option<usize> {
-        let newest_work = if compact_only {
-            self.messages.len()
-        } else {
-            self.messages
-                .iter()
-                .rposition(|entry| entry.turn == turn && entry.origin == MessageOrigin::Response)
-                .unwrap_or(self.current_input)
-        };
-        let mut boundaries = Vec::new();
+    pub(in crate::query) fn can_checkpoint(&self) -> bool {
         let mut open_calls = HashSet::new();
-        let mut settled_response = false;
-        let mut preceding_turn = None;
-        for (index, entry) in self.messages.iter().enumerate() {
-            let starts_turn = entry.origin == MessageOrigin::Input
-                && preceding_turn.is_some_and(|prior| prior != entry.turn);
-            let within_current_turn =
-                !compact_only && entry.turn == turn && entry.origin == MessageOrigin::Response;
-            if index <= newest_work
-                && open_calls.is_empty()
-                && settled_response
-                && (starts_turn || within_current_turn)
-            {
-                boundaries.push(index);
-            }
+        let mut has_response = false;
+        for entry in &self.messages {
             for block in &entry.message.blocks {
                 match block {
                     MessageBlock::ToolUse(call) => {
                         if !open_calls.insert(call.id.as_str()) {
-                            return None;
+                            return false;
                         }
                     }
                     MessageBlock::ToolResult(result)
                         if !open_calls.remove(result.tool_call_id.as_str()) =>
                     {
-                        return None;
+                        return false;
                     }
                     _ => {}
                 }
             }
-            settled_response |= entry.origin == MessageOrigin::Response;
-            if matches!(
-                entry.origin,
-                MessageOrigin::Input | MessageOrigin::Response | MessageOrigin::ToolResults
-            ) {
-                preceding_turn = Some(entry.turn);
-            }
+            has_response |= entry.origin == MessageOrigin::Response;
         }
-        if !open_calls.is_empty() {
-            return None;
-        }
-        if boundaries.is_empty() {
-            return (compact_only && settled_response).then_some(self.messages.len());
-        }
-        let mut tail_tokens = 0u32;
-        let mut cut = *boundaries.last().expect("at least one balanced cut");
-        for (index, entry) in self.messages.iter().enumerate().rev() {
-            tail_tokens = tail_tokens
-                .saturating_add(estimated_message_tokens(std::iter::once(&entry.message)));
-            if boundaries.last() == Some(&index) {
-                cut = index;
-                boundaries.pop();
-            }
-            if tail_tokens >= recent_tokens || boundaries.is_empty() {
-                break;
-            }
-        }
-        Some(cut)
+        has_response && open_calls.is_empty()
     }
 
-    pub(in crate::query) fn checkpoint_source(
+    pub(in crate::query) fn checkpoint_source(&self, turn: u64) -> Vec<CanonicalMessage> {
+        model_history(&self.messages, turn)
+    }
+
+    pub(in crate::query) fn checkpoint_evidence(
         &self,
-        cut: usize,
-        turn: u64,
+        retained: &HashSet<usize>,
+        preview_bytes: Option<usize>,
     ) -> Vec<CanonicalMessage> {
-        model_history(&self.messages[..cut], turn)
+        let handoff = self
+            .segment
+            .handoff_prelude
+            .and_then(|index| self.segment.prelude.get(index));
+        let history = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !retained.contains(index))
+            .map(|(_, entry)| &entry.message);
+        handoff
+            .into_iter()
+            .chain(history)
+            .filter_map(|message| {
+                let mut message = message.clone();
+                message.blocks.retain_mut(|block| match block {
+                    MessageBlock::Thinking(_) | MessageBlock::ProviderReplay { .. } => false,
+                    MessageBlock::ToolResult(result) => {
+                        result.structured = None;
+                        let limit = preview_bytes.unwrap_or(CHECKPOINT_TOOL_PREVIEW_BYTES);
+                        result.truncated |= excerpt(&mut result.model_content, limit);
+                        if let Some(limit) = preview_bytes {
+                            excerpt(&mut result.summary, limit);
+                        }
+                        true
+                    }
+                    MessageBlock::Text(text) => {
+                        if let Some(limit) = preview_bytes {
+                            excerpt(text, limit);
+                        }
+                        true
+                    }
+                    MessageBlock::ToolUse(call) => {
+                        if let Some(limit) = preview_bytes {
+                            let mut args = call.args.to_string();
+                            if excerpt(&mut args, limit) {
+                                call.args = serde_json::Value::String(args);
+                            }
+                        }
+                        true
+                    }
+                    _ => true,
+                });
+                (!message.blocks.is_empty()).then_some(message)
+            })
+            .collect()
     }
 
-    pub(in crate::query) fn new_checkpoint_material_tokens(&self, cut: usize, turn: u64) -> u32 {
+    pub(in crate::query) fn checkpoint_active_goal(&self, retained: &HashSet<usize>) -> String {
+        let mut goal = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| {
+                retained.contains(index) && entry.origin == MessageOrigin::Input
+            })
+            .flat_map(|(_, entry)| &entry.message.blocks)
+            .filter_map(|block| match block {
+                MessageBlock::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        excerpt(&mut goal, 4096);
+        goal
+    }
+
+    pub(in crate::query) fn new_checkpoint_material_tokens(
+        &self,
+        retained: &HashSet<usize>,
+    ) -> u32 {
         estimated_message_tokens(
-            self.messages[..cut]
+            self.messages
                 .iter()
                 .enumerate()
                 .filter(|(index, entry)| {
-                    entry.origin != MessageOrigin::Checkpoint
-                        && !self.preserved_by_checkpoint(*index, entry, turn, false)
+                    entry.origin != MessageOrigin::Checkpoint && !retained.contains(index)
                 })
                 .map(|(_, entry)| &entry.message),
         )
     }
 
-    fn preserved_by_checkpoint(
+    pub(in crate::query) fn retained_at_checkpoint(
         &self,
-        index: usize,
-        entry: &AdmittedMessage,
-        turn: u64,
-        closed_turn: bool,
-    ) -> bool {
-        Some(index) == self.runtime_date_index
-            || Some(index) == self.permission_mode_index
-            || (!closed_turn
-                && (index == self.current_input
-                    || (entry.turn == turn && entry.origin == MessageOrigin::Input)))
+        input_turns: Option<&HashSet<u64>>,
+    ) -> HashSet<usize> {
+        let mut retained: HashSet<usize> = [self.runtime_date_index, self.permission_mode_index]
+            .into_iter()
+            .flatten()
+            .collect();
+        if let Some(input_turns) = input_turns {
+            retained.insert(self.current_input);
+            let after_response = self
+                .messages
+                .iter()
+                .rposition(|entry| entry.origin == MessageOrigin::Response)
+                .map_or(0, |position| position + 1);
+            retained.extend(
+                self.messages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| {
+                        // Notices added after the last response still belong to the next task request.
+                        match entry.origin {
+                            MessageOrigin::Input if input_turns.contains(&entry.turn) => {
+                                Some(index)
+                            }
+                            MessageOrigin::Runtime if index >= after_response => Some(index),
+                            _ => None,
+                        }
+                    }),
+            );
+        }
+        retained
     }
 
     pub(in crate::query) fn record_checkpoint_files(
         &mut self,
-        cut: usize,
         pending: &PendingRun,
-        closed_turn: bool,
+        retained: &HashSet<usize>,
     ) -> Result<()> {
         let mut response = 0;
         let mut first = u64::MAX;
         let mut last = 0;
         let mut sources = HashMap::<_, Vec<_>>::new();
-        for (index, entry) in self.messages[..cut].iter().enumerate() {
+        for (index, entry) in self.messages.iter().enumerate() {
             if entry.origin == MessageOrigin::Response {
                 response = entry.admitted_at;
             }
-            if self.preserved_by_checkpoint(index, entry, pending.turn, closed_turn) {
+            if retained.contains(&index) {
                 continue;
             }
             for block in &entry.message.blocks {
@@ -225,11 +265,17 @@ impl ContextCommit {
     pub(in crate::query) fn apply_checkpoint(
         &mut self,
         request: &mut OwnedRequestBase,
-        cut: usize,
         turn: u64,
         checkpoint: String,
-        compact_only: bool,
+        retained: &HashSet<usize>,
     ) {
+        if let Some(index) = self.segment.handoff_prelude.take() {
+            self.segment.prelude.remove(index);
+            request.remove_handoff_prelude(index);
+            if self.segment.identity_slot > index {
+                self.segment.identity_slot -= 1;
+            }
+        }
         let previous_input = self.current_input;
         let mut history = vec![AdmittedMessage {
             turn,
@@ -239,7 +285,7 @@ impl ContextCommit {
         }];
         let mut current_input = 0;
         for (index, entry) in std::mem::take(&mut self.messages).into_iter().enumerate() {
-            if index < cut && !self.preserved_by_checkpoint(index, &entry, turn, compact_only) {
+            if !retained.contains(&index) {
                 self.checkpointed_messages += 1;
                 continue;
             }
@@ -293,4 +339,18 @@ impl ContextCommit {
         self.messages[0].message = CanonicalMessage::user_text(checkpoint);
         request.replace_checkpoint_history(model_history(&self.messages, turn), self.current_input);
     }
+}
+
+fn excerpt(text: &mut String, limit: usize) -> bool {
+    if text.len() <= limit {
+        return false;
+    }
+    let half = limit / 2;
+    let head = text.floor_char_boundary(half);
+    let tail = text.ceil_char_boundary(text.len() - half);
+    text.replace_range(
+        head..tail,
+        "\n[Additional content remains in the Session]\n",
+    );
+    true
 }
