@@ -67,7 +67,9 @@ impl Shortcut {
         match key.kind {
             KeyEventKind::Press => true,
             KeyEventKind::Release => false,
-            KeyEventKind::Repeat => !matches!(key.code, KeyCode::Esc | KeyCode::Enter),
+            KeyEventKind::Repeat => {
+                !matches!(key.code, KeyCode::Esc | KeyCode::Enter) && !Self::CLEAR.matches(key)
+            }
         }
     }
 

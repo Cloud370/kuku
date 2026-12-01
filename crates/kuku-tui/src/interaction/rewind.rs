@@ -47,6 +47,10 @@ impl App {
     }
 
     pub(super) fn message_edit_navigation_key(&mut self, key: KeyEvent) {
+        if Shortcut::ESCAPE.matches(key) || Shortcut::CLEAR.matches(key) {
+            self.cancel_message_edit();
+            return;
+        }
         if let Some(offset) = Shortcut::list_offset(key) {
             self.navigate_message_edits(offset < 0);
             return;
@@ -55,9 +59,6 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Esc => {
-                self.cancel_message_edit();
-            }
             KeyCode::Left => self.navigate_message_edits(true),
             KeyCode::Right => self.navigate_message_edits(false),
             KeyCode::Enter => self.load_message_for_edit(),

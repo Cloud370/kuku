@@ -84,7 +84,7 @@ Double `Esc` from an idle, empty composer or run `/rewind` to highlight a user m
 
 | Control | Behavior |
 |---|---|
-| `Ctrl+C` | Clear the current draft (or exit TUI when the draft is empty; active server work continues). Inside an edit dialog, clears only that field. |
+| `Ctrl+C` | Back out of message selection. In a text field, clear the current draft. From an empty composer, exit the TUI while active server work continues. |
 | `Shift+Enter` or `Ctrl+J` | Insert a newline in the draft. |
 | `Esc` | Close an overlay or leave focused controls without submitting; with the composer focused, interrupt the running Turn. Closing a reply editor preserves the reply draft. When idle with an empty composer, press `Esc` twice to locate a past user message. |
 | `Ctrl+P` or `F1` | Show shortcut help and how to ask about kuku. The draft stays open. |

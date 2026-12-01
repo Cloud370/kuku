@@ -291,6 +291,11 @@ def edit_message_in_transcript(client):
         assert history() == baseline
         prior_draft = 'Keep this separate unsent draft'
         terminal.type(prior_draft)
+        terminal.press('\x10/rewind\r')
+        terminal.expect('↑↓ Select', also=('▸ You',))
+        terminal.press('\x03')
+        terminal.expect(prior_draft, also=(old_answer,), absent=('↑↓ Select', '▸ You'))
+        assert history() == baseline
         open_edit('\x10/rewind\r')
         terminal.press('\x1b[27u')
         terminal.expect(prior_draft, also=(old_answer,), absent=('Editing past message',))

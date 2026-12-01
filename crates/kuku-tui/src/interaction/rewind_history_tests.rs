@@ -227,7 +227,14 @@ fn inline_edit_loads_earlier_messages_and_ignores_a_canceled_source() {
         panic!("enter loads the original message");
     };
     assert_eq!(99, event_id);
-    press(&mut app, KeyCode::Esc);
+    let cancel = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    app.key(cancel);
+    assert!(!app.pane().transcript.browsing_edits());
+    assert!(!app.pane().transcript.is_reading());
+    app.key(KeyEvent {
+        kind: KeyEventKind::Repeat,
+        ..cancel
+    });
     app.update(Update::RewindSource(
         selection,
         ticket,
