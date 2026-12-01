@@ -171,9 +171,19 @@ pub(crate) fn render_at(
         .saturating_sub(editor_height + above_editor + below_editor + MIN_TRANSCRIPT_ROWS)
         .min(MAX_BANNER_ROWS);
     let draft_hint = if app.pane().original_message().is_some() {
-        Some("Editing past message · Enter sends from this point · Esc cancel")
+        Some(if app.wait_for_enter_release {
+            "Editing past message · Tab then Enter to send · Esc cancel"
+        } else {
+            "Editing past message · Enter sends from this point · Esc cancel"
+        })
     } else if app.pane().draft.is_recalling() {
-        Some("Input from history · Enter send · Esc restores previous draft")
+        Some(if app.wait_for_enter_release {
+            "Input from history · Tab then Enter to send · Esc restores previous draft"
+        } else {
+            "Input from history · Enter send · Esc restores previous draft"
+        })
+    } else if app.wait_for_enter_release && !app.pane().draft.text().is_empty() {
+        Some("Tab then Enter to send")
     } else {
         None
     };
@@ -753,7 +763,12 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Option<Rect
                 return Some(inner);
             }
             if matches!(prompt.kind, PromptKind::HistoryJump(_)) {
-                let (inner, page) = rewind_picker::render_history_jump(frame, area, prompt);
+                let (inner, page) = rewind_picker::render_history_jump(
+                    frame,
+                    area,
+                    prompt,
+                    app.wait_for_enter_release,
+                );
                 app.modal_info_rows = page;
                 return Some(inner);
             }

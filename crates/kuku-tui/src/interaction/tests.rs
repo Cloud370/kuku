@@ -698,6 +698,81 @@ fn plain_arrows_move_within_the_draft_and_return_from_its_history_boundary() {
 }
 
 #[test]
+fn repeated_enter_cannot_send_a_loaded_input_until_release_or_tab() {
+    for release in [true, false] {
+        let mut app = connected_app();
+        app.paste("keep this draft if cancelled");
+        let draft = std::sync::Arc::new(kuku_client::MessageDraft {
+            text: "queued only after a separate action".into(),
+            images: Vec::new(),
+        });
+        app.picker(PickerKind::InputHistory, vec![Choice::input(draft)]);
+        press(&mut app, KeyCode::Enter);
+        app.effects.clear();
+        assert!(app.wait_for_enter_release);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Enter);
+        }
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert!(app.effects.is_empty());
+        assert_eq!(
+            app.pane().draft.text(),
+            "queued only after a separate action"
+        );
+
+        if release {
+            app.event(
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                    crossterm::event::KeyEventKind::Release,
+                )),
+                &Buffer::empty(ratatui::layout::Rect::default()),
+            );
+        } else {
+            press(&mut app, KeyCode::Tab);
+        }
+        assert!(!app.wait_for_enter_release);
+        assert!(app.modal.is_none());
+        assert!(app.effects.is_empty());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.effects.iter().any(|job| matches!(job, Job::Save(_))));
+    }
+}
+
+#[test]
+fn cancelling_loaded_history_and_switching_panes_keeps_enter_guarded() {
+    let mut app = connected_app();
+    app.paste("original draft");
+    let draft = std::sync::Arc::new(kuku_client::MessageDraft {
+        text: "recalled draft".into(),
+        images: Vec::new(),
+    });
+    app.picker(PickerKind::InputHistory, vec![Choice::input(draft)]);
+    press(&mut app, KeyCode::Enter);
+    app.effects.clear();
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.pane().draft.text(), "original draft");
+    assert!(app.effects.is_empty());
+
+    let original = app.active.clone();
+    app.select(
+        crate::app::Address::main("another".into()),
+        false,
+        String::new(),
+    );
+    app.select(original, false, String::new());
+    app.effects.clear();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.pane().draft.text(), "original draft");
+    assert!(app.effects.is_empty());
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.effects.iter().any(|job| matches!(job, Job::Save(_))));
+}
+
+#[test]
 fn contextual_focus_consumes_alt_enter_and_ctrl_c_keeps_the_draft() {
     let mut app = connected_app();
     app.paste("unsent draft");

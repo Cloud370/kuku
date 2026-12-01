@@ -138,6 +138,7 @@ fn all_turns_opens_at_the_bottom_and_loads_older_turns_above_the_selection() {
     });
     assert!(matches!(&app.modal, Some(Modal::Prompt(_))));
     assert!(!app.effects.iter().any(|job| matches!(job, Job::Save(_))));
+    press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Enter);
     let command = app
         .effects

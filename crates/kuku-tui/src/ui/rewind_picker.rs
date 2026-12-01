@@ -176,6 +176,7 @@ pub(super) fn render_history_jump(
     frame: &mut Frame<'_>,
     area: Rect,
     prompt: &mut Prompt,
+    wait_for_enter_release: bool,
 ) -> (Rect, usize) {
     let PromptKind::HistoryJump(review) = &prompt.kind else {
         unreachable!("history switch requires a selected Turn");
@@ -233,7 +234,11 @@ pub(super) fn render_history_jump(
     );
     let mut keys = Vec::new();
     if review.ready() {
-        keys.push("Enter Switch");
+        keys.push(if wait_for_enter_release {
+            "Tab then Enter Switch"
+        } else {
+            "Enter Switch"
+        });
     }
     if review.can_restore_files() {
         keys.push(if review.file_restore_selected() {

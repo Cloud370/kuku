@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_MENU, VK_RETURN};
 
 const INPUT_RECORDS: usize = 128;
 const EVENT_QUEUE: usize = 64;
@@ -183,6 +183,13 @@ impl Decoder {
             KEY_EVENT => {
                 // SAFETY: The event type identifies the union member, and ReadConsoleInputW returns UTF-16.
                 let key = unsafe { record.Event.KeyEvent };
+                if key.wVirtualKeyCode == VK_RETURN && key.bKeyDown == 0 {
+                    return Some(Event::Key(KeyEvent::new_with_kind(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                        KeyEventKind::Release,
+                    )));
+                }
                 // SAFETY: ReadConsoleInputW populated the Unicode member of the key record.
                 let unit = unsafe { key.uChar.UnicodeChar };
                 if unit != 0 && (key.bKeyDown != 0 || key.wVirtualKeyCode == VK_MENU) {
@@ -456,8 +463,8 @@ mod tests {
 
     use super::{
         COORD, Decoder, Event, FROM_LEFT_1ST_BUTTON_PRESSED, INPUT_RECORD, KEY_EVENT, KeyCode,
-        KeyEvent, KeyModifiers, MOUSE_EVENT, MOUSE_EVENT_RECORD, MOUSE_MOVED, MOUSE_WHEELED,
-        MouseButton, MouseEventKind, SHIFT_PRESSED, VK_MENU, mouse_event,
+        KeyEvent, KeyEventKind, KeyModifiers, MOUSE_EVENT, MOUSE_EVENT_RECORD, MOUSE_MOVED,
+        MOUSE_WHEELED, MouseButton, MouseEventKind, SHIFT_PRESSED, VK_MENU, VK_RETURN, mouse_event,
     };
 
     fn input(decoder: &mut Decoder, text: &str) {
@@ -480,6 +487,19 @@ mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn native_enter_key_up_is_a_release() {
+        let mut decoder = Decoder::default();
+        assert_eq!(
+            Some(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ))),
+            decoder.record(&event(0, false, VK_RETURN)),
+        );
     }
 
     #[test]

@@ -65,9 +65,10 @@ def paginated_rewind(client):
         assert history() == before, "Browsing and cancelling rewind changed durable history"
         client.provider.assert_idle()
         confirmed_steps, selected = oldest_message(terminal)
-        terminal.press("\r")
-        confirmation = terminal.expect("Switch to Turn 1", also=(prompts[0], "Enter Switch"))["screen"]
-        terminal.press("\r")
+        terminal.press("\r\r")
+        confirmation = terminal.expect("Switch to Turn 1", also=(prompts[0], "Tab then Enter Switch"))["screen"]
+        assert history() == before, "Repeated Enter crossed the branch preview"
+        terminal.press("\t\r")
         terminal.expect(replies[0], state="Finished", also=("Enter send",), absent=(replies[-1], "Draft"))
         rewound = history()
         assert [entry["id"] for entry in rewound["entries"] if entry["type"] == "user"] == [first_id]
@@ -119,6 +120,11 @@ def rewind_failed_input(client):
             heading = next(index for index, row in enumerate(rows) if is_composer_heading(row))
             assert failed in "\n".join(rows[heading:]), screen
             client.provider.assert_idle(duration=0.2)
+            terminal.press("\r\r")
+            terminal.expect("Tab then Enter to send", also=("Editing past message",))
+            assert client.snapshot(workspace, session)["status"] == "interrupted"
+            client.provider.assert_idle(duration=0.2)
+            terminal.press("\t")
             terminal.press(key)
             call = client.provider.next(failed)
             context = json.dumps(call.request["messages"])
@@ -180,20 +186,20 @@ def rewind_files(client):
         empty_preview = terminal.expect("No files to restore.", also=(
             "[ ] Restore files", "Enter Switch",
         ))["screen"]
-        terminal.press("\r")
+        terminal.press("\t\r")
         terminal.expect("The next report is ready.", state="Finished", also=("Enter send",), absent=("Switch to Turn 2", "Draft"))
         assert notes.read_bytes() == b"updated\nextra\n" and created.is_file()
 
         default_screen = switch_to(terminal, 1, steps=("\x1b[A",))
         assert "[ ] Restore files" in default_screen
-        terminal.press("\r")
+        terminal.press("\t\r")
         terminal.expect("Original workspace note recorded.", state="Finished", also=("Enter send",), absent=("The next report is ready.", "Draft"))
         assert notes.read_bytes() == b"updated\nextra\n" and created.is_file()
         draft = "Keep my independent draft across branch changes"
         terminal.type(draft)
         saved = switch_to(terminal, 2)
         assert "Keep current files" in saved and "Your draft stays" in saved
-        terminal.press("\r")
+        terminal.press("\t\r")
         expect_draft(terminal, draft, "The next report is ready.", "Switch to Turn 2")
 
         switch_to(terminal, 1, steps=("\x1b[A",))
@@ -202,7 +208,9 @@ def rewind_files(client):
             "notes.txt", "Restore   +1 −2", "created.txt", "Remove   +0 −2",
             "Script and shell changes stay as they are.", "Enter Switch",
         ))["screen"]
-        terminal.press("\r")
+        terminal.press("\r\r")
+        assert notes.read_bytes() == b"updated\nextra\n" and created.is_file()
+        terminal.press("\t\r")
         expect_draft(terminal, draft, "Original workspace note recorded.", "The next report is ready.")
         assert notes.read_bytes() == b"original\n" and not created.exists()
         assert script_only.read_bytes() == b"script\n"
@@ -338,7 +346,7 @@ def edit_message_in_transcript(client):
         terminal.click_text(branches, 'Saved')
         terminal.press('\r')
         terminal.expect('Enter Switch')
-        terminal.press('\r')
+        terminal.press('\t\r')
         terminal.expect(old_answer, state='Finished', absent=('Answer after the edited message',))
         terminal.exit_cleanly()
     client.provider.assert_idle()
@@ -389,18 +397,20 @@ def cross_session_input_history(client):
         terminal.expect("Input history", also=("Type to search",))
         terminal.type(tail)
         terminal.expect(first_line, state="Input history", absent=(recent,))
-        terminal.press("\r")
-        terminal.expect(tail, also=("Draft",), absent=("Input history",))
+        terminal.press("\r\r")
+        terminal.expect(tail, also=("Draft", "Tab then Enter to send"), absent=("Input history",))
         assert len(client.sessions(workspace)) == 1
         client.provider.assert_idle()
-        terminal.press("\x1b[27u")
-        terminal.expect(preserved, also=("Draft",), absent=(tail,))
+        terminal.press("\x1b[27u\r\r")
+        terminal.expect(preserved, also=("Draft", "Tab then Enter to send"), absent=(tail,))
+        assert len(client.sessions(workspace)) == 1
+        client.provider.assert_idle()
         terminal.press("\x03/input-history\r")
         terminal.expect("Input history")
         terminal.type(tail)
         terminal.press("\r")
         terminal.expect(tail, also=("Draft",), absent=("Input history",))
-        terminal.press("\r")
+        terminal.press("\t\r")
         call = client.provider.next(tail)
         body = json.dumps(call.request["messages"], ensure_ascii=False)
         assert json.dumps(full, ensure_ascii=False) in body

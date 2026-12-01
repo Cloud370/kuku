@@ -59,6 +59,7 @@ impl App {
         self.rewind_armed = None;
         let address = self.active.clone();
         let draft = self.pane().draft.content_revision();
+        let from_composer_view = self.modal.is_none();
         match self.modal {
             Some(Modal::Help) if key.code == KeyCode::Char('/') && super::is_text(key) => {
                 self.command_menu()
@@ -82,6 +83,9 @@ impl App {
         }
         if let Some(pane) = self.panes.get_mut(&address) {
             if pane.draft.content_revision() != draft {
+                if from_composer_view {
+                    self.wait_for_enter_release = false;
+                }
                 pane.draft_changed();
             }
         }
@@ -186,6 +190,7 @@ impl App {
         }
         if let Some(pane) = self.panes.get_mut(&address) {
             if pane.draft.content_revision() != draft {
+                self.wait_for_enter_release = false;
                 pane.draft_changed();
             }
         }

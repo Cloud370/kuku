@@ -23,6 +23,10 @@ impl Pane {
         self.edited_draft.as_ref().map(|draft| draft.event_id)
     }
 
+    pub(crate) fn loading_message_edit(&self) -> bool {
+        self.edit_source.is_some()
+    }
+
     pub(super) fn start_edited_draft(
         &mut self,
         event_id: u64,

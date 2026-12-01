@@ -74,11 +74,13 @@ An image stays in the draft until you send it. When the selected model cannot ac
 
 When the Agent is idle, open **Messages → Conversation branches** to choose a finished Turn or saved branch. Active Turns and saved branches appear in chronological order with the latest Turn selected; scroll up to load older Turns.
 
-Select a completed Turn and press `Enter` twice to switch back to that point (preserving its reply and tool results). The composer keeps the current draft. Select any **Saved** entry in the same list to return to a prior branch.
+Select a completed Turn and press `Enter` to review it. Release and press `Enter` again to switch back to that point, preserving its reply and tool results. If the preview says **Tab then Enter Switch**, press `Tab` first. The composer keeps the current draft. Select any **Saved** entry in the same list to return to a prior branch.
 
 Workspace files stay unchanged by default. When rewinding to an earlier Turn on the current branch, press `Space` on the confirmation screen to preview restorable files and line diffs; `Enter` switches the conversation and applies those file changes. [How rewind works](../how-it-works/sessions.md#message-rewind)
 
 Open **Messages**, select one of your messages and choose **Edit message** to load its text and attachments into the draft. The selected card stays in view. To select directly in the transcript, double tap `Esc` from an idle, empty composer. Use Up and Down to select a card, the wheel or Page Up / Page Down to scroll, and `Enter` to load the draft. `Esc` restores the prior draft and reading position. Sending the edit starts a branch immediately before the selected message and shows where to find the saved branch.
+
+When `Enter` loads a past message or a result from **Input history**, release it before sending. On a terminal that only reports key presses, the draft shows **Tab then Enter to send**. Press `Tab` or edit the draft, then press `Enter`. The same hint protects the prior draft if you cancel before releasing `Enter`.
 
 ### Keybindings and controls
 

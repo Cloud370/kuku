@@ -74,6 +74,7 @@ impl App {
             Some(MouseAction::Click(ClickTarget::Composer)) => {
                 let area = self.composer_area;
                 self.focus_composer();
+                self.wait_for_enter_release = false;
                 self.pane_mut().draft.place_cursor(
                     usize::from(area.width),
                     usize::from(mouse.column - area.x),

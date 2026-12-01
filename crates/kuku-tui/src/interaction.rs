@@ -29,6 +29,14 @@ const MOUSE_SCROLL_LINES: isize = 3;
 
 impl App {
     pub(crate) fn event(&mut self, event: Event, screen: &Buffer) {
+        if let Event::Key(key) = &event
+            && key.kind == KeyEventKind::Release
+        {
+            if key.code == KeyCode::Enter {
+                self.wait_for_enter_release = false;
+            }
+            return;
+        }
         if self.model_editor.is_some() {
             self.model_editor_input(event);
             return;
@@ -52,24 +60,22 @@ impl App {
         {
             return;
         }
-        if matches!(&event,
-            Event::Key(key) if key.kind != KeyEventKind::Release)
-            || matches!(
-                &event,
-                Event::Paste(_)
-                    | Event::FocusLost
-                    | Event::Mouse(MouseEvent {
-                        kind: MouseEventKind::Down(_)
-                            | MouseEventKind::ScrollUp
-                            | MouseEventKind::ScrollDown,
-                        ..
-                    })
-            )
-        {
+        if matches!(
+            &event,
+            Event::Key(_)
+                | Event::Paste(_)
+                | Event::FocusLost
+                | Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(_)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown,
+                    ..
+                })
+        ) {
             self.cancel_image_countdown();
         }
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            Event::Key(key) => self.key(key),
             Event::Paste(text) => self.paste_transfer(text),
             Event::Mouse(MouseEvent {
                 kind: MouseEventKind::ScrollUp,
@@ -84,7 +90,7 @@ impl App {
                 self.text_selection.cancel_drag();
                 self.modal_selection.cancel_drag();
             }
-            Event::Resize(_, _) | Event::FocusGained | Event::Key(_) => {}
+            Event::Resize(_, _) | Event::FocusGained => {}
         }
         self.clear_model_default_if_closed();
     }
@@ -207,8 +213,21 @@ impl App {
             self.focus_composer();
         }
         let editing = self.composer_focused();
+        if editing && self.wait_for_enter_release {
+            if Shortcut::ENTER.matches(key) || Shortcut::NEXT_TURN.matches(key) {
+                self.confirmation("Tab then Enter to send");
+                return;
+            }
+            if Shortcut::TAB.matches(key) {
+                if key.kind == KeyEventKind::Press {
+                    self.wait_for_enter_release = false;
+                }
+                return;
+            }
+        }
         match key {
             key if Shortcut::clipboard_paste(key) => {
+                self.wait_for_enter_release = false;
                 self.paste_clipboard();
             }
             key if Shortcut::CLEAR.matches(key) => {
@@ -305,8 +324,10 @@ impl App {
             return;
         }
         if matches!(prompt.kind, PromptKind::HistoryJump(_)) {
-            if Shortcut::ENTER.matches(key) {
+            if Shortcut::ENTER.matches(key) && !self.wait_for_enter_release {
                 self.confirm_history_jump();
+            } else if Shortcut::TAB.matches(key) && key.kind == KeyEventKind::Press {
+                self.wait_for_enter_release = false;
             } else if key.code == KeyCode::Char(' ')
                 && key.modifiers.is_empty()
                 && key.kind == KeyEventKind::Press

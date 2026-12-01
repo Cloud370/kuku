@@ -61,7 +61,12 @@ impl App {
         match key.code {
             KeyCode::Left => self.navigate_message_edits(true),
             KeyCode::Right => self.navigate_message_edits(false),
-            KeyCode::Enter => self.load_message_for_edit(),
+            KeyCode::Enter => {
+                self.load_message_for_edit();
+                if self.pane().loading_message_edit() {
+                    self.wait_for_enter_release = true;
+                }
+            }
             KeyCode::PageUp | KeyCode::PageDown => {
                 let page = self.transcript_area.1.saturating_sub(1).max(1) as isize;
                 let amount = if key.code == KeyCode::PageUp {

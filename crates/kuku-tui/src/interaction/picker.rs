@@ -4,7 +4,7 @@ use kuku::config::ModelRef;
 use crate::app::speed::SpeedAction;
 use crate::app::{App, Modal};
 use crate::keys::Shortcut;
-use crate::menu::{ChoiceKind, PickerKind};
+use crate::menu::{ChoiceKind, MessageAction, PickerKind, PromptKind};
 
 impl App {
     pub(super) fn picker_key(&mut self, key: KeyEvent) {
@@ -36,7 +36,24 @@ impl App {
                 if let Some(choice) = picker.selected_choice() {
                     let kind = picker.kind.clone();
                     let ticket = picker.ticket.id;
+                    let recalled = matches!(&choice, ChoiceKind::InputDraft(_));
+                    let branches = matches!(&choice, ChoiceKind::HistoryJumpReview(_));
+                    let editing = matches!(
+                        &choice,
+                        ChoiceKind::MessageAction {
+                            action: MessageAction::Edit,
+                            ..
+                        }
+                    );
                     self.choose(kind, choice, ticket);
+                    if recalled
+                        || editing && self.pane().loading_message_edit()
+                        || branches
+                            && matches!(&self.modal, Some(Modal::Prompt(prompt))
+                            if matches!(prompt.kind, PromptKind::HistoryJump(_)))
+                    {
+                        self.wait_for_enter_release = true;
+                    }
                 }
             }
             key if Shortcut::TAB.matches(key) && picker.kind.completes_text() => {

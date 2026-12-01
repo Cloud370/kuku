@@ -492,6 +492,7 @@ pub(crate) struct App {
     cached: VecDeque<Address>,
     navigation: AgentNavigation,
     pub(crate) rewind_armed: Option<Instant>,
+    pub(crate) wait_for_enter_release: bool,
 }
 
 #[derive(Debug, Default)]
@@ -571,6 +572,7 @@ impl App {
             resolved_workspace: false,
             navigation: AgentNavigation::default(),
             rewind_armed: None,
+            wait_for_enter_release: false,
         }
     }
 
