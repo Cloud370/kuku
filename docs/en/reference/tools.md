@@ -80,7 +80,7 @@ Pass the executable as `program` and one literal string per argument in `args`. 
 {"program":"git","args":["status","--short"]}
 ```
 
-If the task requires a shell script, supply its interpreter and arguments explicitly. For example, on Windows a batch file can run with `{"program":"cmd.exe","args":["/D","/C","build.cmd"]}`.
+Use a shell only for operations that need its syntax or when the user explicitly requests it. This also applies to commands launched through `run_js`. Pass an interpreter available on the current platform as `program`. On Windows, a batch file can run with `{"program":"cmd.exe","args":["/D","/C","build.cmd"]}`.
 
 ```json
 {"program":"sh","args":["./verify.sh"]}

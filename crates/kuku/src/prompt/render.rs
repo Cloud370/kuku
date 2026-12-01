@@ -437,16 +437,23 @@ mod tests {
             assert!(guidance.contains(&format!("Use `{name}` directly")));
         }
         assert!(guidance.contains("call `run_command` directly"));
+        assert!(guidance.contains("each literal argument separately in `args`"));
         assert!(guidance.contains("prefer the workspace tool when it can do the job"));
         assert!(guidance.contains("If a single action has a matching direct tool"));
+        let shell_guidance =
+            "only when the task needs shell syntax or the user explicitly requests one";
+        assert!(guidance.contains(shell_guidance));
+        assert!(render(&["run_command"]).contains(shell_guidance));
 
         let read_only = render(&["read_file"]);
         assert!(read_only.contains("Use `read_file` directly"));
+        assert!(!read_only.contains(shell_guidance));
         for name in ["find_files", "search_text", "run_command", "run_js"] {
             assert!(!read_only.contains(name));
         }
         let script_only = render(&["run_js"]);
         assert!(script_only.contains("If a single action has a matching direct tool"));
+        assert!(script_only.contains(shell_guidance));
         for name in ["find_files", "read_file", "search_text", "run_command"] {
             assert!(!script_only.contains(name));
         }

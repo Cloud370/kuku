@@ -15,10 +15,13 @@ Use tools when the task needs information or an action outside the conversation.
 - Use `read_file` directly to read a file or a range of lines.
 {% endif %}
 {% if "run_command" in tools %}
-- For a single external command, call `run_command` directly. For file work, prefer the workspace tool when it can do the job. Check exit codes and read only the parts of long outputs you need.
+- For a single external command, call `run_command` directly. Pass the executable in `program` and each literal argument separately in `args`. For file work, prefer the workspace tool when it can do the job. Check exit codes and read only the parts of long outputs you need.
 {% endif %}
 {% if "run_js" in tools %}
 - Use `run_js` to chain operations or filter results with a rule you know in advance. If a single action has a matching direct tool, call it directly.
+{% endif %}
+{% if "run_command" in tools or "run_js" in tools %}
+- Use a shell, including from a script, only when the task needs shell syntax or the user explicitly requests one. Choose an interpreter available on the current platform.
 {% endif %}
 {% if "edit_file" in tools %}
 - A committed edit confirms the reported file changes.

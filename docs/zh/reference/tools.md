@@ -80,7 +80,7 @@
 {"program":"git","args":["status","--short"]}
 ```
 
-需要执行 shell 脚本时，显式传入解释器和参数。例如，在 Windows 上可以用 `{"program":"cmd.exe","args":["/D","/C","build.cmd"]}` 运行批处理文件。
+仅在操作需要 shell 语法或用户明确要求时使用 shell。通过 `run_js` 启动命令时也遵循这条规则。将当前平台可用的解释器传入 `program`。在 Windows 上可以用 `{"program":"cmd.exe","args":["/D","/C","build.cmd"]}` 运行批处理文件。
 
 ```json
 {"program":"sh","args":["./verify.sh"]}
