@@ -470,7 +470,7 @@ impl Transcript {
                     return Some(HistoryRequest::Newer(after));
                 }
             }
-            if next >= bottom {
+            if next >= bottom && self.rewind_view.is_none() {
                 self.show_latest();
             }
         }

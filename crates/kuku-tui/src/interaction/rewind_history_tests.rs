@@ -204,13 +204,17 @@ fn inline_edit_loads_earlier_messages_and_ignores_a_canceled_source() {
     app.paste("Independent draft");
     app.browse_message_edits();
     assert_eq!(Some(102), app.pane().transcript.selected_edit());
+    press(&mut app, KeyCode::Up);
+    assert_eq!(Some(101), app.pane().transcript.selected_edit());
+    press(&mut app, KeyCode::Down);
+    assert_eq!(Some(102), app.pane().transcript.selected_edit());
     for _ in 0..3 {
-        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Up);
     }
     assert_eq!(Some(100), app.pane().transcript.selected_edit());
     let Some(Job::History(selection, request @ HistoryRequest::Older(100))) = app.effects.pop()
     else {
-        panic!("left at the oldest message loads earlier history");
+        panic!("up at the oldest message loads earlier history");
     };
     app.update(Update::History(
         selection,

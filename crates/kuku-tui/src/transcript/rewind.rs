@@ -3,13 +3,14 @@ use super::{Anchor, AnchorLine, Body, HistoryRequest, Key, Reading, Transcript, 
 #[derive(Debug)]
 pub(super) struct RewindView {
     previous: Option<Reading>,
-    pub(super) selected: Option<u64>,
+    selected: Option<u64>,
+    drafting: bool,
     advance_after_page: Option<bool>,
 }
 
 impl Transcript {
     pub(crate) fn browsing_edits(&self) -> bool {
-        self.rewind_view.is_some()
+        self.rewind_view.as_ref().is_some_and(|view| !view.drafting)
     }
 
     pub(crate) fn selected_edit(&self) -> Option<u64> {
@@ -20,11 +21,23 @@ impl Transcript {
         self.rewind_view = Some(RewindView {
             previous: self.reading.take(),
             selected: None,
+            drafting: false,
             advance_after_page: None,
         });
     }
 
-    pub(crate) fn end_edit_browsing(&mut self) {
+    pub(crate) fn show_edit_draft(&mut self, event_id: u64) {
+        let Some(view) = &mut self.rewind_view else {
+            return;
+        };
+        view.drafting = true;
+        view.advance_after_page = None;
+        if let Some(reading) = &mut self.reading {
+            reading.anchor = edit_anchor(event_id);
+        }
+    }
+
+    pub(crate) fn finish_edit_view(&mut self) {
         if let Some(view) = self.rewind_view.take() {
             self.reading = view.previous;
         }
@@ -59,10 +72,7 @@ impl Transcript {
         };
         if let Some(id) = target {
             view.selected = Some(id);
-            let anchor = Anchor {
-                key: Key::Event(id),
-                line: AnchorLine::Body(0),
-            };
+            let anchor = edit_anchor(id);
             let reading = self.reading.get_or_insert_with(|| Reading {
                 window: self.recent.reading_copy(),
                 anchor: anchor.clone(),
@@ -102,7 +112,7 @@ impl Transcript {
     }
 
     pub(crate) fn edit_page_direction(&mut self) -> Option<bool> {
-        let view = self.rewind_view.as_mut()?;
+        let view = self.rewind_view.as_mut().filter(|view| !view.drafting)?;
         view.advance_after_page
             .take()
             .or_else(|| view.selected.is_none().then_some(true))
@@ -141,5 +151,12 @@ impl Transcript {
                 Some((id, record.turn_number.or(record.turn)?, text.clone()))
             })
             .collect()
+    }
+}
+
+fn edit_anchor(event_id: u64) -> Anchor {
+    Anchor {
+        key: Key::Event(event_id),
+        line: AnchorLine::Body(0),
     }
 }

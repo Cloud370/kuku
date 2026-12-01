@@ -47,7 +47,7 @@ impl App {
     }
 
     pub(super) fn message_edit_navigation_key(&mut self, key: KeyEvent) {
-        if let Some(offset) = Shortcut::tab_offset(key) {
+        if let Some(offset) = Shortcut::list_offset(key) {
             self.navigate_message_edits(offset < 0);
             return;
         }
@@ -61,8 +61,6 @@ impl App {
             KeyCode::Left => self.navigate_message_edits(true),
             KeyCode::Right => self.navigate_message_edits(false),
             KeyCode::Enter => self.load_message_for_edit(),
-            KeyCode::Up => self.scroll_message_edits(-1),
-            KeyCode::Down => self.scroll_message_edits(1),
             KeyCode::PageUp | KeyCode::PageDown => {
                 let page = self.transcript_area.1.saturating_sub(1).max(1) as isize;
                 let amount = if key.code == KeyCode::PageUp {
@@ -70,7 +68,7 @@ impl App {
                 } else {
                     page
                 };
-                self.scroll_message_edits(amount);
+                self.scroll(amount);
             }
             _ => {}
         }

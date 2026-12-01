@@ -18,6 +18,7 @@ pub(crate) struct OutputViewer {
     pub(crate) tool: ToolView,
     pub(crate) loading: bool,
     pub(crate) problem: Option<String>,
+    pub(crate) previous: Option<Box<crate::menu::Picker>>,
     chunk: Option<OutputChunk>,
     top: usize,
     height: usize,
@@ -35,6 +36,7 @@ impl OutputViewer {
             tool,
             loading,
             problem: None,
+            previous: None,
             chunk: None,
             top: 0,
             height: 1,
@@ -230,6 +232,11 @@ impl OutputViewer {
         if let Some(error) = &self.problem {
             return Line::styled(crate::text::single_line(error), Style::default().fg(ERROR));
         }
+        let exit = if self.previous.is_some() {
+            "Back"
+        } else {
+            "Close"
+        };
         let Some(chunk) = &self.chunk else {
             let name = if self.tool.output_id.is_some() {
                 "S Name · "
@@ -238,7 +245,7 @@ impl OutputViewer {
             };
             return Line::styled(
                 format!(
-                    "{name}{}/{} Scroll · {} Close",
+                    "{name}{}/{} Scroll · {} {exit}",
                     Shortcut::PAGE_UP.label,
                     Shortcut::PAGE_DOWN.label,
                     Shortcut::ESCAPE.label,
@@ -248,7 +255,7 @@ impl OutputViewer {
         };
         Line::styled(
             format!(
-                "{} · {} Name · {}/{} · {} Refresh · {}",
+                "{} · {} Name · {}/{} · {} Refresh · {} {exit}",
                 page_caption(chunk),
                 Shortcut::NAME_OUTPUT.label,
                 Shortcut::PAGE_UP.label,

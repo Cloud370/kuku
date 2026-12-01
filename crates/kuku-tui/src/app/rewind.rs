@@ -41,6 +41,7 @@ impl Pane {
 
     pub(super) fn finish_edited_draft(&mut self) -> Option<u64> {
         let previous = self.edited_draft.take()?;
+        self.transcript.finish_edit_view();
         self.clear_draft_images();
         self.draft = previous.editor;
         self.draft_images = previous.images;
@@ -87,26 +88,15 @@ impl App {
             self.pane_mut().history_in_flight = Some(request);
             self.effects.push(Job::History(self.selection(), request));
         } else if self.pane().transcript.selected_edit().is_none() {
-            self.pane_mut().transcript.end_edit_browsing();
+            self.pane_mut().transcript.finish_edit_view();
             self.problem("No earlier user messages");
-        }
-    }
-
-    pub(crate) fn scroll_message_edits(&mut self, amount: isize) {
-        let (width, height) = self.transcript_area;
-        if let Some(request) = self.pane_mut().transcript.scroll(amount, width, height)
-            && self.pane().history_in_flight.is_none()
-            && self.require_service()
-        {
-            self.pane_mut().history_in_flight = Some(request);
-            self.effects.push(Job::History(self.selection(), request));
         }
     }
 
     pub(crate) fn cancel_message_edit(&mut self) -> bool {
         let pane = self.pane_mut();
         if pane.transcript.browsing_edits() {
-            pane.transcript.end_edit_browsing();
+            pane.transcript.finish_edit_view();
             pane.edit_source = None;
             return true;
         }
@@ -202,7 +192,7 @@ impl App {
         }
         match result {
             Ok(draft) => {
-                pane.transcript.end_edit_browsing();
+                pane.transcript.show_edit_draft(event_id);
                 pane.start_edited_draft(event_id, &draft.text, draft.images);
                 self.focus_composer();
             }

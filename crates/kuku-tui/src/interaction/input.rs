@@ -106,6 +106,7 @@ impl App {
             || self.back_from_agent_setup()
             || self.back_from_history_jump()
             || self.back_to_output()
+            || self.back_from_output()
         {
             return;
         }

@@ -245,6 +245,35 @@ def edit_message_in_transcript(client):
         assert len({entry['turn'] for entry in user_entries}) == 1
         assert len({entry['id'] for entry in user_entries}) == 3
 
+        def selected_card():
+            screen = terminal.request('screen')['screen']
+            rows = screen.splitlines()
+            return next((text for marker, text in zip(rows, rows[1:]) if '▸ You' in marker), '')
+
+        normal_size = {'rows': terminal.rows, 'cols': terminal.cols}
+        terminal.request('resize', rows=17, cols=68)
+        terminal.press('\x1b[27u\x1b[27u')
+        terminal.expect('↑↓ Select', also=('▸ You',))
+        terminal.press('\x1b[A')
+        eventually('the preceding steer selected with Up', lambda: before_edit in selected_card())
+        terminal.press('\x1b[B')
+        eventually('the next steer selected with Down', lambda: original in selected_card())
+        terminal.press('\x1b[A\x1b[A')
+        eventually('the first message selected with Up', lambda: first in selected_card())
+        terminal.press('\x1b[<65;10;5M')
+        eventually('wheel scroll moved the selected card offscreen', lambda: not selected_card())
+        terminal.press('\r')
+        screen = terminal.expect('Editing past message', also=('▸ You', first))['screen']
+        rows = screen.splitlines()
+        marker = next(index for index, row in enumerate(rows) if '▸ You' in row)
+        heading = next(index for index, row in enumerate(rows) if is_composer_heading(row))
+        assert marker < heading and first in rows[marker + 1], screen
+        assert first in '\n'.join(rows[heading:]), screen
+        terminal.press('\x1b[27u')
+        terminal.expect(old_answer, absent=('Editing past message', '▸ You'))
+        assert history() == baseline
+        terminal.request('resize', **normal_size)
+
         def open_edit(keys):
             terminal.press(keys)
             terminal.expect('Enter Edit · Esc Back', also=(original, old_answer))

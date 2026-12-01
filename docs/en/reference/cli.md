@@ -78,7 +78,7 @@ Select a completed Turn and press `Enter` twice to switch back to that point (pr
 
 Workspace files stay unchanged by default. When rewinding to an earlier Turn on the current branch, press `Space` on the confirmation screen to preview restorable files and line diffs; `Enter` switches the conversation and applies those file changes. [How rewind works](../how-it-works/sessions.md#message-rewind)
 
-Double `Esc` from an idle, empty composer or run `/rewind` to highlight a user message in the transcript. Left and Right move between messages. Press `Enter` to edit the original message and attachments as a draft. `Esc` cancels the edit and restores the prior draft. Sending the edit starts a branch immediately before the selected message.
+Double `Esc` from an idle, empty composer or run `/rewind` to highlight a user message in the transcript. Use Up and Down to select a message. The wheel and Page Up / Page Down scroll the transcript. Press `Enter` to load the original message and attachments into the draft with the selected card still in view. `Esc` restores the prior draft and reading position. Sending the edit starts a branch immediately before the selected message.
 
 ### Keybindings and controls
 
@@ -95,7 +95,7 @@ Double `Esc` from an idle, empty composer or run `/rewind` to highlight a user m
 | `F3` | Open workspace permission modes. |
 | `Ctrl+T` | Cycle supported thinking levels for the active model (applies on the next safe request boundary). |
 | **Repair credentials** | Shown after a matching auth failure to update the failing managed local connection and explicitly restart its service (remote connections show server-side instructions). [Recovering from an auth failure](../start/configuration.md#recover-an-authentication-failure) |
-| **Messages** (narrow: **Msg**) | Inspect user, assistant, and tool entries in the current Agent's transcript. Pick an entry, then choose an action (`Full output` opens retained output or full inline content; multi-output JS scripts let you pick individual actions). |
+| **Messages** (narrow: **Msg**) | Inspect user, assistant, and tool entries in the current Agent's transcript. Pick an entry, then choose an action (`Full output` opens retained output or full inline content; multi-output JS scripts let you pick individual actions). `Esc` takes you back to the previous panel and selection. |
 | `Ctrl+O` | Expand or collapse visible transcript previews (tool groups and Agent cards). |
 | `S` (in output viewer) | Name the selected retained output (`NAME --replace` overwrites an existing name). |
 | Mouse drag | Highlight text and copy to clipboard on release. |

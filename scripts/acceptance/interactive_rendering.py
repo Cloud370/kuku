@@ -773,13 +773,21 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         )["screen"]
         assert (workspace / "summary.txt").read_text(encoding="utf-8") == edited_text + "\n"
         operate_on_message(terminal, display, "Tool · run_command", None, "Full output")
-        terminal.expect(log, state="S Name", also=(page_range,))
+        terminal.expect(log, state="S Name", also=(page_range, "Esc Back"))
         terminal.press("\x1b")
-        display = terminal.expect("Edited   summary.txt", absent=("S Name",))["screen"]
+        terminal.expect("Message actions", also=("› Full output",))
+        terminal.press("\x1b")
+        terminal.expect("Active messages", also=("› Tool · run_command",))
+        terminal.press("\x1b")
+        display = terminal.expect("Edited   summary.txt", absent=("S Name", "Active messages"))["screen"]
         operate_on_message(terminal, display, "Tool · run_js", None, "Full output")
         outputs = terminal.expect("Outputs for selected message")["screen"]
         terminal.click_text(outputs, "Script action 3 · Run command")
         terminal.expect(host_log, state="S Name", also=(page_range,))
+        terminal.press("\x1b")
+        terminal.expect("Outputs for selected message", also=("› Script action 3 · Run command",))
+        terminal.press("\r")
+        terminal.expect(host_log, state="S Name")
         entries = client.request("GET", f"/sessions/{session}/history?{query}").as_json()["entries"]
         script_result = next(entry["structured"] for entry in entries
                              if entry["type"] == "tool_result" and entry["tool_call_id"] == "summarize-log")
@@ -816,15 +824,8 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         terminal.press("\x1b[B\r")
         restored = terminal.expect(host_log, state="baseline", also=(page_range,))["screen"]
         terminal.press("\x1b")
-        eventually("closing the saved output viewer", lambda: (
-            "Enter send" in (screen := terminal.request("screen")["screen"])
-            and page_range not in screen and "S Name" not in screen
-        ))
-        terminal.press("/values\r")
-        terminal.expect("baseline", state="Saved values")
-        terminal.press("baseline\r")
-        terminal.expect("Attach to draft")
-        terminal.press("\r")
+        terminal.expect("Attach to draft", also=("› Read saved value",))
+        terminal.press("\x1b[A\r")
         attached = terminal.expect("Attached · baseline")["screen"]
         terminal.submit("Read the attached replay output")
         call = client.provider.next("Read the attached replay output")

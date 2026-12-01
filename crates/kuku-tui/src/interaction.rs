@@ -125,10 +125,6 @@ impl App {
         }
     }
     fn wheel(&mut self, amount: isize) {
-        if self.modal.is_none() && self.pane().transcript.browsing_edits() {
-            self.scroll_message_edits(amount);
-            return;
-        }
         if self.modal.is_some() {
             self.modal_selection.cancel_drag();
         } else {
@@ -542,7 +538,17 @@ impl App {
             self.choose_agent_setup(action);
             return;
         }
-        self.close_picker();
+        if !matches!(
+            &choice,
+            ChoiceKind::Tool(_)
+                | ChoiceKind::ReadValue(_)
+                | ChoiceKind::MessageAction {
+                    action: crate::menu::MessageAction::FullOutput,
+                    ..
+                },
+        ) {
+            self.close_picker();
+        }
         match choice {
             ChoiceKind::Command(_) => unreachable!("commands use the picker query"),
             ChoiceKind::Skill(skill) => {

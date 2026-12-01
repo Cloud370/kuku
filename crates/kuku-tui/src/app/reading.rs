@@ -159,10 +159,13 @@ impl App {
     pub(crate) fn scroll(&mut self, amount: isize) {
         let (width, height) = self.transcript_area;
         let request = self.pane_mut().transcript.scroll(amount, width, height);
-        if self.pane().transcript.is_reading() {
-            self.focus_history();
-        } else {
-            self.focus_composer();
+        let pane = self.pane();
+        if !pane.transcript.browsing_edits() && pane.original_message().is_none() {
+            if pane.transcript.is_reading() {
+                self.focus_history();
+            } else {
+                self.focus_composer();
+            }
         }
         if let Some(request) = request {
             if self.pane().history_in_flight.is_none() && self.require_service() {

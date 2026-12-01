@@ -122,11 +122,13 @@ pub(crate) fn render_at(
     };
     let reading = if browsing_edits {
         let hint = if app.pane().transcript.selected_edit().is_some() {
-            "←/→ Messages · Enter Edit · Esc Back"
+            "↑↓ Select · Enter Edit · Esc Back"
         } else {
             "Loading messages · Esc Back"
         };
         Some(Line::raw(shorten(hint, hint_limit)))
+    } else if app.pane().original_message().is_some() {
+        None
     } else {
         contextual::reading_line(app, hint_limit)
     };
@@ -943,6 +945,9 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
             Some("Operate message · ←→/Tab Select · Enter Run · Esc Back")
         }
         PickerKind::AgentSetup(_) => Some("↑↓ Select · Enter Choose · Esc Back"),
+        PickerKind::Tools if picker.output_parent.is_some() => {
+            Some("↑↓ Select · Enter Open · Esc Back")
+        }
         PickerKind::JobActions if width < 38 => Some("PgUp/Dn · ↑↓ · Enter · Esc"),
         PickerKind::JobActions => Some("PgUp/Dn Details · ↑↓ · Enter · Esc"),
         _ => None,
