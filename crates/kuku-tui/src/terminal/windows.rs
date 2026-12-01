@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_MENU, VK_RETURN};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
 
 const INPUT_RECORDS: usize = 128;
 const EVENT_QUEUE: usize = 64;
@@ -183,15 +183,10 @@ impl Decoder {
             KEY_EVENT => {
                 // SAFETY: The event type identifies the union member, and ReadConsoleInputW returns UTF-16.
                 let key = unsafe { record.Event.KeyEvent };
-                if key.wVirtualKeyCode == VK_RETURN && key.bKeyDown == 0 {
-                    return Some(Event::Key(KeyEvent::new_with_kind(
-                        KeyCode::Enter,
-                        KeyModifiers::NONE,
-                        KeyEventKind::Release,
-                    )));
-                }
                 // SAFETY: ReadConsoleInputW populated the Unicode member of the key record.
                 let unit = unsafe { key.uChar.UnicodeChar };
+                // ConPTY can synthesize key-up records for each input byte, including repeated Enter.
+                // Only the terminal byte stream can report an explicit release.
                 if unit != 0 && (key.bKeyDown != 0 || key.wVirtualKeyCode == VK_MENU) {
                     for _ in 0..key.wRepeatCount.max(1) {
                         self.push(unit);
@@ -460,11 +455,12 @@ mod tests {
     use windows_sys::Win32::System::Console::{
         INPUT_RECORD_0, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, RIGHTMOST_BUTTON_PRESSED,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 
     use super::{
         COORD, Decoder, Event, FROM_LEFT_1ST_BUTTON_PRESSED, INPUT_RECORD, KEY_EVENT, KeyCode,
         KeyEvent, KeyEventKind, KeyModifiers, MOUSE_EVENT, MOUSE_EVENT_RECORD, MOUSE_MOVED,
-        MOUSE_WHEELED, MouseButton, MouseEventKind, SHIFT_PRESSED, VK_MENU, VK_RETURN, mouse_event,
+        MOUSE_WHEELED, MouseButton, MouseEventKind, SHIFT_PRESSED, VK_MENU, mouse_event,
     };
 
     fn input(decoder: &mut Decoder, text: &str) {
@@ -490,15 +486,22 @@ mod tests {
     }
 
     #[test]
-    fn native_enter_key_up_is_a_release() {
+    fn enter_release_requires_an_explicit_terminal_event() {
         let mut decoder = Decoder::default();
+        for _ in 0..2 {
+            assert_eq!(None, decoder.record(&event(b'\r'.into(), true, VK_RETURN)));
+            assert_eq!(None, decoder.record(&event(b'\r'.into(), false, VK_RETURN)));
+            assert_eq!(Some(Event::Key(KeyCode::Enter.into())), decoder.next());
+            assert_eq!(None, decoder.next());
+        }
+        input(&mut decoder, "\x1b[13;1:3u");
         assert_eq!(
             Some(Event::Key(KeyEvent::new_with_kind(
                 KeyCode::Enter,
                 KeyModifiers::NONE,
                 KeyEventKind::Release,
             ))),
-            decoder.record(&event(0, false, VK_RETURN)),
+            decoder.next(),
         );
     }
 

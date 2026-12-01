@@ -421,7 +421,7 @@ def cross_session_input_history(client):
 
     other = client.workspace("work-input-history-isolated")
     with client.terminal(other) as terminal:
-        terminal.expect("Enter send")
+        terminal.expect("New session", state="Ready", also=("Enter send",))
         terminal.press("/input-history\r")
         terminal.expect("Input history", also=("No matching entries",), absent=(first_line, recent))
         terminal.press("\x1b[27u")
