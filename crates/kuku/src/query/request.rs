@@ -126,6 +126,10 @@ impl OwnedRequestBase {
         self.current_input.parts = vec![self.assembly.history[current_user_index].clone()];
     }
 
+    pub(super) fn remove_handoff_prelude(&mut self, index: usize) {
+        self.assembly.prelude_messages.remove(index);
+    }
+
     pub(super) fn checkpoint_request(
         &self,
         mut history: Vec<crate::context::CanonicalMessage>,

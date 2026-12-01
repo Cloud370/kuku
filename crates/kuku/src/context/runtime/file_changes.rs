@@ -143,34 +143,11 @@ impl CheckpointFileChanges {
         if !output.is_empty() {
             output.push_str("\n\n");
         }
-        output.push_str("## Recorded file changes\n\n");
+        output.push_str("## Confirmed changed files\n\n");
         let start = output.len();
-        for (path, change) in &self.0 {
-            let mut details = Vec::with_capacity(4);
-            if change.edits > change.edits_without_counts {
-                details.push(format!(
-                    "edited +{} −{} lines",
-                    change.added, change.removed
-                ));
-            }
-            if change.edits_without_counts > 0 {
-                details.push(format!(
-                    "{} edits without line counts",
-                    change.edits_without_counts
-                ));
-            }
-            if change.writes > 0 {
-                details.push(match change.last_write_lines {
-                    Some(1) => "last write 1 line".into(),
-                    Some(lines) => format!("last write {lines} lines"),
-                    None => "written, line count unavailable".into(),
-                });
-            }
-            if change.removals > 0 {
-                details.push("removed in a recorded operation".into());
-            }
+        for path in self.0.keys() {
             let path = serde_json::to_string(path).expect("a path string serializes");
-            let line = format!("- {path} · {}\n", details.join(" · "));
+            let line = format!("- {path}\n");
             if output.len() - start + line.len() <= PREVIEW_BYTES {
                 output.push_str(&line);
             } else {
@@ -229,7 +206,14 @@ mod tests {
         let omitted = preview.update_preview(&delta).unwrap();
         assert!(omitted);
         let text = preview.append_to("Work completed.", omitted);
-        assert!(text.contains("edited +1 −1 lines"));
+        assert!(
+            text.starts_with("Work completed.\n\n## Confirmed changed files\n\n- \"docs/00000/")
+        );
+        assert_eq!(
+            preview.0.len(),
+            text.lines().filter(|line| line.starts_with("- \"")).count()
+        );
+        assert!(!text.contains("edited +1 −1 lines"));
         assert!(text.contains("Additional file changes"));
         assert!(text.len() < PREVIEW_BYTES + 256);
 

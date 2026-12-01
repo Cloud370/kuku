@@ -293,6 +293,93 @@ async fn interrupting_a_reply_does_not_cancel_its_independent_background_job() {
     session.close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn compaction_carries_the_running_job_even_when_the_summary_omits_it() {
+    const JOBS: &str = "Jobs running at the checkpoint";
+    const FOLLOW_UP: &str = "Continue the remaining verification.";
+    let server = MockServer::start_async().await;
+    let route = "/compact-detached-job";
+    let fixture = Fixture::new(&server, route, SHORT_FOREGROUND_MS);
+    let (start, finish) = model_fixture(&server, route, "run_command", command_args(true)).await;
+    let session = fixture.open().await;
+    let mut observer = session.observe(0);
+    submit(&session);
+    let (_, receipt) = first_result(&mut observer).await;
+    let id = job_id(&receipt);
+    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    for request in [start, finish] {
+        request.assert_hits_async(1).await;
+        request.delete_async().await;
+    }
+    let path = format!("{route}/chat/completions");
+    let reply = |text| {
+        common::openai_sse_response(json!({
+            "id":"job-checkpoint", "model":"session-jobs",
+            "choices":[{"message":{"content":text},"finish_reason":"stop"}]
+        }))
+    };
+    let summary = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .body_contains("Write a checkpoint")
+                .body_contains(JOBS)
+                .body_contains(id);
+            then.status(200).body(reply("Verification was started."));
+        })
+        .await;
+    let continuation = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .body_contains("<kuku_checkpoint>")
+                .body_contains(JOBS)
+                .body_contains(id)
+                .body_contains(FOLLOW_UP)
+                .matches(|request| {
+                    wire_body(request)["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|message| {
+                            message["role"] != "tool" && message.get("tool_calls").is_none()
+                        })
+                });
+            then.status(200).body(reply("Job handle retained."));
+        })
+        .await;
+    session.compact_command("compact", AGENT).unwrap();
+    let checkpoint = committed(&mut observer, |event| {
+        matches!(event, EventPayload::Unknown(value)
+            if value["kind"] == "runtime.compaction_finished" && value["status"] == "completed")
+    })
+    .await;
+    let EventPayload::Unknown(value) = checkpoint.payload else {
+        unreachable!();
+    };
+    assert!(value["summary"].as_str().unwrap().contains(id));
+    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    session
+        .send(Input::new("continue", AGENT, FOLLOW_UP))
+        .unwrap();
+    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    assert_eq!(
+        Some("Job handle retained."),
+        session.agent(AGENT).unwrap().last_output.as_deref()
+    );
+    assert_eq!(JobStatus::Running, session.job(AGENT, id).unwrap().status);
+    fixture.release();
+    assert_eq!(
+        JobStatus::Failed,
+        session.wait_job(AGENT, id).await.unwrap().status
+    );
+    fixture.assert_launch();
+    for request in [summary, continuation] {
+        request.assert_hits_async(1).await;
+    }
+    session.close().await.unwrap();
+}
+
 async fn committed(
     observer: &mut SessionObserver,
     mut predicate: impl FnMut(&EventPayload) -> bool,

@@ -282,7 +282,141 @@ fn page_data(index: usize) -> String {
 }
 
 #[tokio::test]
-async fn compaction_preserves_recent_batches_and_rewind_restores_the_predecessor() {
+async fn overflow_summary_bounds_large_assistant_evidence_and_keeps_the_latest_batch() {
+    const PRIOR: &str = "Older evidence from the completed turn.";
+    const LATEST: &str = "Latest evidence before checking the file.";
+    const CURRENT: &str = "Check the fixture and report.";
+    const HOOK: &str = "Keep the just-issued runtime instruction verbatim.";
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("seed.txt"), "workspace fact").unwrap();
+    let (mut config, path) = options(&server, workspace.path(), data.path());
+    config.config.handoff.enabled = true;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        config.config.plugin.enabled = true;
+        let package = workspace.path().join(".kuku/packages/context-fixture");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("kuku.toml"),
+            format!(
+                "[package]\nname = 'context-fixture'\nversion = '1.0.0'\n[[hooks]]\nevent = 'model.post_response'\ncommand = 'context.sh'\nmatcher = 'text contains \"{LATEST}\"'\n"
+            ),
+        )
+        .unwrap();
+        let script = package.join("context.sh");
+        let output = json!({"additional_context": HOOK});
+        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{output}'\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let model = config
+        .config
+        .models
+        .get_mut(&config.config.default_model)
+        .unwrap();
+    model.context_window = 38_000;
+    model.max_output_tokens = Some(8_000);
+    let earlier = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(|request| last_user(&request_body(request)) == Some(EARLIER));
+            then.status(200).body(response(
+                json!({"content":format!("{PRIOR}{}", "p".repeat(80_000))}),
+                "stop",
+            ));
+        })
+        .await;
+    let check = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                let body = request_body(request);
+                last_user(&body) == Some(CURRENT)
+                    && !body.to_string().contains(LATEST)
+                    && !body.to_string().contains("<kuku_checkpoint>")
+            });
+            then.status(200).body(response(
+                json!({
+                    "content":format!("{LATEST}{}", "z".repeat(68_000)),
+                    "tool_calls":[{"id":"stat-seed","type":"function","function":{
+                        "name":"stat_file","arguments":r#"{"path":"seed.txt"}"#}}],
+                }),
+                "tool_calls",
+            ));
+        })
+        .await;
+    let overflow = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .body_contains(LATEST)
+                .matches(|request| {
+                    let body = request_body(request);
+                    let expected_last = if cfg!(unix) { HOOK } else { CURRENT };
+                    last_user(&body).is_some_and(|text| text.contains(expected_last))
+                });
+            then.status(400).json_body(
+                json!({"error":{"code":"context_length_exceeded","message":"test overflow"}}),
+            );
+        })
+        .await;
+    let summary = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .body_contains(PRIOR)
+                .body_contains(LATEST)
+                .body_contains("stat-seed")
+                .body_contains(CURRENT)
+                .body_contains("Additional content remains in the Session")
+                .matches(|request| {
+                    last_user(&request_body(request))
+                        .is_some_and(|text| text.starts_with("Write a checkpoint"))
+                });
+            then.status(200)
+                .body(response(json!({"content":CHECKPOINT}), "stop"));
+        })
+        .await;
+    let replacement = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .body_contains("<kuku_checkpoint>")
+                .matches(|request| {
+                    let body = request_body(request);
+                    let expected_last = if cfg!(unix) { HOOK } else { CURRENT };
+                    last_user(&body).is_some_and(|text| text.contains(expected_last))
+                        && body.to_string().contains(CURRENT)
+                        && !body.to_string().contains("stat-seed")
+                });
+            then.status(200)
+                .body(response(json!({"content":"Resumed."}), "stop"));
+        })
+        .await;
+
+    let session = Session::open(config).await.unwrap();
+    let mut agent = agent();
+    agent.tools = Some(vec!["stat_file".into()]);
+    session.create_agent("create", "main", agent).unwrap();
+    for (id, text) in [("prior", EARLIER), ("current", CURRENT)] {
+        session.send(Input::new(id, "main", text)).unwrap();
+        idle(&session, "main").await;
+    }
+    assert_eq!(
+        Some("Resumed."),
+        session.agent("main").unwrap().last_output.as_deref()
+    );
+    for request in [earlier, check, overflow, summary, replacement] {
+        request.assert_hits_async(1).await;
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_summarizes_settled_batches_and_rewind_restores_the_predecessor() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -317,7 +451,7 @@ async fn compaction_preserves_recent_batches_and_rewind_restores_the_predecessor
                 .body(response(json!({"content":EARLIER_REPLY}), "stop"));
         })
         .await;
-    let summaries = server
+    let summary = server
         .mock_async(|when, then| {
             when.method(POST).path(&path).matches(|request| {
                 last_user(&request_body(request)).is_some_and(|prompt| {
@@ -336,23 +470,18 @@ async fn compaction_preserves_recent_batches_and_rewind_restores_the_predecessor
     idle(&session, "main").await;
 
     let mut replies = Vec::new();
-    for index in 0..=PAGE_COUNT {
-        let (message, reason) = if index < PAGE_COUNT {
-            let args = json!({"name":"capture","offset":index * PAGE_BYTES,"limit":PAGE_BYTES});
-            let call = json!({"id":format!("page-{index}"),"type":"function",
-                "function":{"name":"read_output","arguments":args.to_string()}});
-            let calls = if index == 0 {
-                vec![
-                    call,
-                    json!({"id":"stat-seed","type":"function","function":{
+    for index in 0..PAGE_COUNT {
+        let args = json!({"name":"capture","offset":index * PAGE_BYTES,"limit":PAGE_BYTES});
+        let call = json!({"id":format!("page-{index}"),"type":"function",
+            "function":{"name":"read_output","arguments":args.to_string()}});
+        let calls = if index == 0 {
+            vec![
+                call,
+                json!({"id":"stat-seed","type":"function","function":{
                     "name":"stat_file","arguments":r#"{"path":"seed.txt"}"#}}),
-                ]
-            } else {
-                vec![call]
-            };
-            (json!({"tool_calls":calls}), "tool_calls")
+            ]
         } else {
-            (json!({"content":"Scan complete."}), "stop")
+            vec![call]
         };
         replies.push(
             server
@@ -362,9 +491,11 @@ async fn compaction_preserves_recent_batches_and_rewind_restores_the_predecessor
                             && common::capture_http_request(request)
                     });
                     match index {
-                        0 => {
-                            when.matches(|request| page_results(&request_body(request)).is_empty())
-                        }
+                        0 => when.matches(|request| {
+                            let body = request_body(request);
+                            page_results(&body).is_empty()
+                                && !body.to_string().contains("<kuku_checkpoint>")
+                        }),
                         1 => when.matches(|request| {
                             request_body(request)["messages"]
                                 .as_array()
@@ -373,20 +504,32 @@ async fn compaction_preserves_recent_batches_and_rewind_restores_the_predecessor
                                 .unwrap()["tool_call_id"]
                                 == "stat-seed"
                         }),
-                        _ => {
-                            when.body_contains(format!(r#""tool_call_id":"page-{}"}}]"#, index - 1))
-                        }
+                        _ => when.body_contains(format!(r#""tool_call_id":"page-{}"}}]"#, index - 1)),
                     };
                     then.status(200)
                         .header("content-type", "text/event-stream")
                         .body(common::openai_sse_response(json!({
                             "id":"context-fixture",
-                            "choices":[{"message":message,"finish_reason":reason}]
+                            "choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]
                         })));
                 })
                 .await,
         );
     }
+    let continuation = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .body_contains("<kuku_checkpoint>")
+                .matches(|request| {
+                    let body = request_body(request);
+                    last_user(&body) == Some(QUERY) && common::capture_http_request(request)
+                });
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(response(json!({"content":"Scan complete."}), "stop"));
+        })
+        .await;
     let follow_up = server
         .mock_async(|when, then| {
             when.method(POST).path(&path).matches(|request| {
@@ -460,9 +603,12 @@ async fn compaction_preserves_recent_batches_and_rewind_restores_the_predecessor
         .unwrap();
     idle(&reopened, "main").await;
     reopened.close().await.unwrap();
+    let mut read_steps = 0;
     for reply in replies {
-        reply.assert_hits_async(1).await;
+        read_steps += reply.hits_async().await;
     }
+    assert!(read_steps >= 2);
+    continuation.assert_hits_async(1).await;
     follow_up.assert_hits_async(1).await;
 
     earlier.assert_hits_async(1).await;
@@ -487,11 +633,11 @@ async fn compaction_preserves_recent_batches_and_rewind_restores_the_predecessor
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
-    assert_eq!(PAGE_COUNT, original_pages.len());
-    assert!(!starts.is_empty());
+    assert_eq!(read_steps, original_pages.len());
+    assert_eq!(1, starts.len());
     assert_eq!(starts.len(), completions.len());
-    summaries.assert_hits_async(starts.len()).await;
-    assert_eq!(PAGE_COUNT + 4, steps.len());
+    summary.assert_hits_async(starts.len()).await;
+    assert_eq!(read_steps + 4, steps.len());
     assert_eq!(bodies.len(), steps.len() + starts.len());
     assert_eq!(segments.len(), 1 + completions.len());
 
@@ -509,6 +655,8 @@ async fn compaction_preserves_recent_batches_and_rewind_restores_the_predecessor
     for body in &bodies {
         assert!(serde_json::to_vec(body).unwrap().len() <= WIRE_LIMIT);
         if last_user(body).is_some_and(|prompt| prompt.starts_with("Write a checkpoint")) {
+            let last_result = format!("page-{}", read_steps - 1);
+            assert!(body.to_string().contains(&last_result));
             continue;
         }
         task_bodies.push(body);
@@ -520,6 +668,18 @@ async fn compaction_preserves_recent_batches_and_rewind_restores_the_predecessor
         );
         for (id, payload) in page_results(body) {
             assert_eq!(original_pages[id], payload, "a retained page changed");
+        }
+        if index > 0 && index + 1 != steps.len() && step["segment"] != steps[index - 1]["segment"] {
+            for message in body["messages"].as_array().unwrap() {
+                assert_ne!(
+                    message["role"], "tool",
+                    "checkpoint replayed a settled result"
+                );
+                assert!(
+                    message.get("tool_calls").is_none(),
+                    "checkpoint replayed settled calls"
+                );
+            }
         }
         if index > 0 && index + 1 != steps.len() && step["segment"] == steps[index - 1]["segment"] {
             assert!(

@@ -219,7 +219,9 @@ pub(super) async fn prepare(
         )?;
         segment.tools = tools;
         adapt_new_segment_tools(&resolved, &mut segment.tools);
-        if handoff != 0 && (handoff_changed || tool_names_changed) {
+        if handoff != 0
+            && (handoff_changed || (tool_names_changed && segment.handoff_prelude.is_some()))
+        {
             let event = if let Some(event) = &cursor.handoff {
                 event.clone()
             } else {

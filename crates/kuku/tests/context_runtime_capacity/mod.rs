@@ -3,7 +3,7 @@ use std::time::Duration;
 mod budgets;
 use super::{HttpMockRequest, MockServer, POST, agent, common, facts, idle, options, response};
 use kuku::event::{EventPayload, EventStore};
-use kuku::{AgentStatus, Input, Session};
+use kuku::{Activation, AgentStatus, Input, Session};
 use serde_json::{Value, json};
 
 const WIRE_LIMIT: usize = 48 * 1024;
@@ -42,6 +42,126 @@ async fn context_rejection_keeps_budget_for_a_replacement_before_attempting_comp
 #[tokio::test]
 async fn cancelling_overflow_compaction_settles_its_card_before_the_agent_stops() {
     context_rejection(OverflowCase::Cancelled).await;
+}
+
+#[tokio::test]
+async fn resumed_compaction_preserves_every_accepted_input_after_reopen() {
+    const EARLY: &str = "earlier completed work";
+    const INPUTS: [&str; 3] = [
+        "Keep the original goal.",
+        "Keep the added constraint.",
+        "Use the new clarification.",
+    ];
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut config, path) = options(&server, workspace.path(), data.path());
+    config.config.handoff.enabled = true;
+    let prior = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                last_user(&request_body(request)).is_some_and(|text| text.starts_with(EARLY))
+            });
+            then.status(200)
+                .body(response(json!({"content": EARLIER_REPLY}), "stop"));
+        })
+        .await;
+    let failed = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(|request| last_user(&request_body(request)) == Some(INPUTS[1]));
+            then.status(400).body("initial provider failure");
+        })
+        .await;
+    let session = Session::open(config.clone()).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    session
+        .send(Input::new(
+            "prior",
+            "main",
+            format!("{EARLY} {}", "verified facts ".repeat(1400)),
+        ))
+        .unwrap();
+    idle(&session, "main").await;
+    for (id, text) in ["first", "steer"].into_iter().zip(INPUTS) {
+        let mut input = Input::new(id, "main", text);
+        input.activation = Activation::Enqueue;
+        session.send(input).unwrap();
+    }
+    session.advance("main").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while session.agent("main").unwrap().status == AgentStatus::Running {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        AgentStatus::Interrupted,
+        session.agent("main").unwrap().status
+    );
+    failed.assert_hits_async(1).await;
+    failed.delete_async().await;
+    prior.assert_hits_async(1).await;
+    config.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    let overflow = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .body_contains(EARLY)
+                .matches(|request| last_user(&request_body(request)) == Some(INPUTS[2]));
+            then.status(400).json_body(
+                json!({"error":{"code":"context_length_exceeded","message":"test overflow"}}),
+            );
+        })
+        .await;
+    let summary = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                last_user(&request_body(request))
+                    .is_some_and(|text| text.starts_with("Write a checkpoint"))
+            });
+            then.status(200)
+                .body(response(json!({"content":CHECKPOINT}), "stop"));
+        })
+        .await;
+    let replacement = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .body_contains("<kuku_checkpoint>")
+                .matches(|request| {
+                    last_user(&request_body(request)) == Some(INPUTS[2])
+                        && common::capture_http_request(request)
+                });
+            then.status(200)
+                .body(response(json!({"content":"Resumed."}), "stop"));
+        })
+        .await;
+    let reopened = Session::open(config).await.unwrap();
+    let mut input = Input::new("clarify", "main", INPUTS[2]);
+    input.activation = Activation::Enqueue;
+    reopened.send(input).unwrap();
+    reopened.advance("main").unwrap();
+    idle(&reopened, "main").await;
+    overflow.assert_hits_async(1).await;
+    summary.assert_hits_async(1).await;
+    replacement.assert_hits_async(1).await;
+    let bodies = common::take_http_requests(&path);
+    assert_eq!(1, bodies.len());
+    let user = bodies[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|msg| msg["role"] == "user")
+        .filter_map(|msg| msg["content"].as_str())
+        .filter(|text| INPUTS.contains(text))
+        .collect::<Vec<_>>();
+    assert_eq!(INPUTS, user.as_slice());
+    reopened.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -183,16 +303,12 @@ async fn selected_skill_survives_compaction(after_dispatch: bool) {
         .await;
     let replacement = server
         .mock_async(|when, then| {
-            let when = when.method(POST).path(&path);
-            let when = if after_dispatch {
-                when.matches(|request| contains_tool_reply(&request_body(request), "selected-list"))
-            } else {
-                when
-            };
-            when.matches(|request| {
-                let wire = request_body(request).to_string();
+            when.method(POST).path(&path).matches(|request| {
+                let body = request_body(request);
+                let wire = body.to_string();
                 !wire.contains(OLD)
                     && wire.contains(INPUT)
+                    && !contains_tool_reply(&body, "selected-list")
                     && wire.matches(SKILL).count() == 1
                     && wire.matches(CATALOG_CHANGE).count() == 1
             });
@@ -363,8 +479,9 @@ async fn context_rejection(case: OverflowCase) {
                 .matches(|req| {
                     let body = request_body(req);
                     last_user(&body) == Some(CURRENT)
-                        && has_write_result(&body)
+                        && !has_write_result(&body)
                         && !body.to_string().contains(PRIOR)
+                        && body.to_string().contains("result.txt")
                 });
             if matches!(case, OverflowCase::RejectedAgain) {
                 then.status(400).json_body(context_error.clone());
@@ -495,6 +612,7 @@ async fn context_rejection(case: OverflowCase) {
 
 #[tokio::test]
 async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() {
+    const PRIOR_HANDOFF: &str = "PRIOR_HANDOFF_EVIDENCE";
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -529,6 +647,19 @@ async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() 
     ] {
         session.send(Input::new(command, target, text)).unwrap();
         idle(&session, target).await;
+        if command == "main-first" {
+            let turn = session.agent("main").unwrap().turn.unwrap();
+            EventStore::open(session.events_path())
+                .unwrap()
+                .append(EventPayload::Handoff {
+                    turn,
+                    ts: "2026-12-01T00:00:00Z".into(),
+                    request_id: "prior-handoff".into(),
+                    summary: PRIOR_HANDOFF.into(),
+                    keep_turns: 2,
+                })
+                .unwrap();
+        }
     }
 
     let previous = session.agent("main").unwrap();
@@ -557,7 +688,8 @@ async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() 
     rejected.assert_hits_async(1).await;
     rejected.delete_async().await;
     let summary = server.mock_async(|when, then| {
-        when.method(POST).path(&path).body_contains("Write a checkpoint for the same agent");
+        when.method(POST).path(&path).body_contains("Write a checkpoint for the same agent")
+            .body_contains(PRIOR_HANDOFF);
         then.status(200).delay(Duration::from_millis(150)).body(response(
             json!({"content":"## Delivered and verified\nMAIN_SUMMARY, prior answer delivered.\n## Course corrections\nRecheck src/parser.rs at parse_range before editing."}),
             "stop",
@@ -616,11 +748,13 @@ async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() 
     assert!(!bodies[3].to_string().contains("MAIN_SUMMARY"));
     let main_body = bodies[4].to_string();
     assert!(!main_body.contains("MAIN_OLD"));
-    assert!(main_body.contains("MAIN_SUMMARY") && main_body.contains("MAIN_RECENT"));
+    assert!(main_body.contains("MAIN_SUMMARY") && !main_body.contains("MAIN_RECENT"));
+    assert!(!main_body.contains(PRIOR_HANDOFF));
     assert!(main_body.contains("src/parser.rs at parse_range"));
     assert_eq!(1, main_body.matches("<kuku_runtime_date>").count());
     let restored = bodies[5].to_string();
     assert!(restored.contains("MAIN_OLD") && restored.contains("MAIN_NEXT"));
+    assert!(restored.contains(PRIOR_HANDOFF));
     assert!(!restored.contains("MAIN_SUMMARY"));
     let compactions = facts(&events, "runtime.compaction_finished", "main");
     assert_eq!(compactions[0]["status"], "failed");
@@ -635,7 +769,7 @@ async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() 
         1,
         facts(&events, "runtime.context_segment", "reviewer").len()
     );
-    assert_eq!(2, facts(&events, "runtime.context_segment", "main").len());
+    assert_eq!(3, facts(&events, "runtime.context_segment", "main").len());
     assert_eq!(
         6,
         events
@@ -805,15 +939,16 @@ async fn undo_after_reopen_restores_only_the_preceding_checkpoint() {
         assert_eq!("completed", entry["status"]);
         let summary = entry["summary"].as_str().unwrap();
         assert!(summary.starts_with(expected), "{summary}");
-        assert!(
-            summary.contains(r#""a.txt" · last write 1 line"#),
-            "{summary}"
-        );
-        assert_eq!(
-            index == 1,
-            summary.contains(r#""b.txt" · edited +1 −1 lines · last write 2 lines"#),
-            "{summary}"
-        );
+        let paths = summary
+            .split_once("## Confirmed changed files\n\n")
+            .unwrap()
+            .1;
+        let expected_paths = if index == 0 {
+            "- \"a.txt\""
+        } else {
+            "- \"a.txt\"\n- \"b.txt\""
+        };
+        assert_eq!(expected_paths, paths);
         assert!(entry["after_bytes"].as_u64().unwrap() < entry["before_bytes"].as_u64().unwrap());
         assert!(entry["after_bytes"].as_u64().unwrap() < WIRE_LIMIT as u64);
     }
