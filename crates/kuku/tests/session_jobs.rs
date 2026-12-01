@@ -306,6 +306,11 @@ async fn compaction_carries_the_running_job_even_when_the_summary_omits_it() {
     submit(&session);
     let (_, receipt) = first_result(&mut observer).await;
     let id = job_id(&receipt);
+    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    for request in [start, finish] {
+        request.assert_hits_async(1).await;
+        request.delete_async().await;
+    }
     let path = format!("{route}/chat/completions");
     let reply = |text| {
         common::openai_sse_response(json!({
@@ -343,7 +348,6 @@ async fn compaction_carries_the_running_job_even_when_the_summary_omits_it() {
             then.status(200).body(reply("Job handle retained."));
         })
         .await;
-    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
     session.compact_command("compact", AGENT).unwrap();
     let checkpoint = committed(&mut observer, |event| {
         matches!(event, EventPayload::Unknown(value)
@@ -370,7 +374,7 @@ async fn compaction_carries_the_running_job_even_when_the_summary_omits_it() {
         session.wait_job(AGENT, id).await.unwrap().status
     );
     fixture.assert_launch();
-    for request in [start, finish, summary, continuation] {
+    for request in [summary, continuation] {
         request.assert_hits_async(1).await;
     }
     session.close().await.unwrap();
