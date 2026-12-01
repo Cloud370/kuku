@@ -61,7 +61,7 @@ Without a network flag, `login` uses the saved account setting or follows the en
 |---|---|
 | Send immediately | Press `Enter`. If the Agent is running, it may pick up the message during the current Turn. |
 | Queue for the next Turn | Press `Alt+Enter` to place the message in **Pending inputs**. |
-| Edit a queued message | Click it, or press `↑` from an empty composer. `Enter` edits it; `Delete` removes it. |
+| Edit a queued message | Click it, or press `Alt+↑` from the composer. `Enter` edits it; `Delete` removes it. |
 | Interrupt the current Turn | Press `Esc` while the Agent is running. Output already shown stays visible; after successful cleanup, already queued inputs proceed in order. The unsent draft is not submitted. Use the explicit Stop control to pause the queue. |
 
 Use your terminal’s usual paste shortcut in the composer. When the terminal forwards `Ctrl+V` or `Ctrl+Shift+V` as a key, kuku reads the local clipboard. An empty bracketed paste event also triggers a local image lookup. For terminals that handle the shortcut and forward only nonempty text, `Ctrl+Alt+V` can trigger the clipboard lookup directly. A pasted image appears as a highlighted `[Image #1]` in the draft. The cursor moves across the marker in one step. Press Backspace or Delete next to it to remove the whole attachment. Text paste continues to use the terminal's usual shortcut. A paste containing a single readable PNG or JPEG file path attaches that image too. On WSL, kuku resolves Windows drive paths through the mounted drive. An attachment hint above the composer shows the image count and whether PNG preserves transparency.
@@ -98,8 +98,8 @@ Workspace files stay unchanged by default. When rewinding to an earlier Turn on 
 | `S` (in output viewer) | Name the selected retained output (`NAME --replace` overwrites an existing name). |
 | Mouse drag | Highlight text and copy to clipboard on release. |
 | Wheel, `Page Up` / `Page Down` | Scroll the transcript. |
-| `Ctrl+End` or `Alt+↑` | Jump back to the latest output and resume auto-follow. |
-| `↑` / `↓` in composer | Move across multi-line drafts, then scroll at edges. `Ctrl+↑` / `Ctrl+↓` browse sent prompt history (or queued inputs when focused on the queue). |
+| `Ctrl+End` or `Alt+↑` | Jump back to the latest output and resume auto-follow. `Alt+↑` acts here when reading the transcript. |
+| `↑` / `↓` in composer | Move across multi-line drafts, then scroll at edges. `Ctrl+↑` / `Ctrl+↓` browse sent prompt history. With the queue focused, plain arrow keys select a queued message. |
 | `exit` or `quit` | Submitting a bare lowercase `exit` or `quit` with no attachments opens **Exit kuku?** (`Y` to exit, `Esc` to keep editing). |
 
 Clicking rows in picker modals highlights them; clicking can also switch Agents/Sessions, open model input, or inspect messages and retained outputs. Applying model/thinking changes, permission decisions, or service restarts still requires `Enter`.

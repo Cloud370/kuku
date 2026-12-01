@@ -175,6 +175,10 @@ impl App {
             self.rewind_from_menu();
             return;
         }
+        if self.composer_focused() && Shortcut::QUEUE.matches(key) && self.has_queued_input() {
+            self.focus_queued();
+            return;
+        }
         if self.inline_key(key) {
             return;
         }
@@ -210,17 +214,10 @@ impl App {
                 }
             }
             key if Shortcut::REPLY.matches(key) => self.focus_request(),
-            key if Shortcut::ESCAPE.matches(key) => self.rewind_escape(),
             key if editing && Shortcut::NEXT_TURN.matches(key) => {
                 self.submit_composer(Timing::NextTurn)
             }
             key if editing && Shortcut::ENTER.matches(key) => self.submit_composer(Timing::Steer),
-            key if Shortcut::UP.matches(key)
-                && self.pane().draft.text().is_empty()
-                && self.has_queued_input() =>
-            {
-                self.focus_queued()
-            }
             key if Shortcut::PREVIOUS_PROMPT.matches(key) || Shortcut::NEXT_PROMPT.matches(key) => {
                 self.focus_composer();
                 self.pane_mut()

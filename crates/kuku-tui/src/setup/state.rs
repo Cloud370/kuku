@@ -1,4 +1,4 @@
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use kuku::adapter::ProbeBatch;
 use kuku::config::{
     ApiKey, ModelPricing, ModelRef, ProviderFormat, ProviderProxy, RequestedOutput,
@@ -6,6 +6,7 @@ use kuku::config::{
 };
 
 use crate::editor::Editor;
+use crate::keys::Shortcut;
 
 use super::config::Settings;
 use super::models::Models;
@@ -292,7 +293,9 @@ impl SetupState {
     }
 
     pub(super) fn handle(&mut self, event: Event, settings: &Settings, mode: SetupMode) {
-        if self.finish.is_some() {
+        if self.finish.is_some()
+            || matches!(event, Event::Key(key) if !Shortcut::accepts_event(key))
+        {
             return;
         }
         if self.step == SetupStep::SubscriptionSignIn {
@@ -301,7 +304,7 @@ impl SetupState {
         }
         let previous = self.step;
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key, settings, mode),
+            Event::Key(key) => self.key(key, settings, mode),
             Event::Paste(text) => {
                 let Some(editor) = self.editor_mut() else {
                     return;

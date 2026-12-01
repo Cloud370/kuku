@@ -163,7 +163,7 @@ fn f2_messages_separates_rewound_choices_and_preserves_restored_draft() {
     press(&mut app, KeyCode::Esc);
     assert!(app.composer_focused());
     assert!(!app.pane().contextual_focus.active);
-    assert!(!app.rewind_armed);
+    assert!(app.rewind_armed.is_none());
     assert_eq!(draft, app.pane().draft.text());
     assert_eq!(cursor, app.pane().draft.cursor());
 }
@@ -210,18 +210,18 @@ fn messages_and_group_escape_do_not_arm_rewind_until_composer_escapes() {
     press(&mut app, KeyCode::Esc);
     assert!(app.modal.is_none());
     assert!(app.composer_focused());
-    assert!(!app.rewind_armed);
+    assert!(app.rewind_armed.is_none());
 
     open_messages_with_f2(&mut app);
     choose_group_action(&mut app, RewindGroupAction::Toggle);
     press(&mut app, KeyCode::Esc);
     assert!(app.modal.is_none());
     assert!(app.composer_focused());
-    assert!(!app.rewind_armed);
+    assert!(app.rewind_armed.is_none());
 
     press(&mut app, KeyCode::Esc);
     assert!(app.modal.is_none());
-    assert!(app.rewind_armed);
+    assert!(app.rewind_armed.is_some());
     press(&mut app, KeyCode::Esc);
     assert!(
         matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::HistoryJump)

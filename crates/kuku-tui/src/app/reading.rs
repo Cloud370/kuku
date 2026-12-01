@@ -126,17 +126,6 @@ impl App {
     }
 
     pub(crate) fn reading_key(&mut self, key: KeyEvent) -> bool {
-        if Shortcut::ESCAPE.matches(key) {
-            if self.pane_mut().transcript.close_notes() {
-                return true;
-            }
-            if self.pane().keyboard_focus == KeyboardFocus::Transcript
-                && self.pane().transcript.is_reading()
-            {
-                self.focus_composer();
-                return true;
-            }
-        }
         if Shortcut::LATEST.matches(key)
             || Shortcut::READING_BACK.matches(key) && self.pane().transcript.is_reading()
         {

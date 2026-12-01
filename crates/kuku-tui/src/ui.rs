@@ -349,20 +349,13 @@ pub(crate) fn render_at(
             let send = match (paused, pane.value_attachments.is_empty()) {
                 (true, true) => "Enter queue only",
                 (true, false) => "Enter queue with values",
-                (false, true) => "Enter steer",
+                (false, true) => "Enter send",
                 (false, false) => "Enter send with values",
             };
-            let mut hint = format!("{send} · / actions · {} help", Shortcut::ACTIONS.label);
-            let next = if paused {
-                "queue next Turn"
-            } else {
-                "next Turn"
-            };
-            let next = format!(" · {} {next}", Shortcut::NEXT_TURN.label);
-            if hint.width() + next.width() <= content_width {
-                hint.push_str(&next);
-            }
-            shorten(&hint, content_width)
+            shorten(
+                &format!("{send} · / actions · {} help", Shortcut::ACTIONS.label),
+                content_width,
+            )
         });
         render_editor_view(frame, inner, draft, focused, placeholder.as_deref());
     }

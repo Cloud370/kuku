@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use crossterm::event::KeyEvent;
 
 use crate::app::{App, Modal};
@@ -5,6 +7,8 @@ use crate::editor::Editor;
 use crate::jobs::Job;
 use crate::keys::Shortcut;
 use crate::menu::{Prompt, PromptKind};
+
+const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(500);
 
 impl App {
     pub(crate) fn confirm_rewind_message(
@@ -41,32 +45,39 @@ impl App {
 
     pub(super) fn rewind_escape(&mut self) {
         if !self.composer_focused() {
-            self.rewind_armed = false;
+            self.rewind_armed = None;
             self.deactivate_context_focus();
             self.focus_composer();
             return;
         }
         if self.pane().running_execution().is_some() {
-            self.rewind_armed = false;
+            self.rewind_armed = None;
             self.interrupt_current_turn();
             self.deactivate_context_focus();
             self.focus_composer();
             return;
         }
         if self.pane().busy_or_waiting() {
-            self.rewind_armed = false;
+            self.rewind_armed = None;
             return;
         }
         if !self.pane().draft.text().is_empty() {
-            self.rewind_armed = false;
+            self.rewind_armed = None;
             return;
         }
-        if self.rewind_armed {
-            self.rewind_armed = false;
+        let now = Instant::now();
+        if self
+            .rewind_armed
+            .take()
+            .is_some_and(|deadline| now <= deadline)
+        {
             self.rewind_from_menu();
         } else {
-            self.rewind_armed = true;
-            self.confirmation("Press Esc again to open conversation history");
+            self.rewind_armed = Some(now + DOUBLE_ESCAPE_WINDOW);
+            self.notice = Some(crate::app::Notice::temporary(
+                "Press Esc again to open conversation history",
+                now + DOUBLE_ESCAPE_WINDOW,
+            ));
         }
     }
 

@@ -512,7 +512,7 @@ fn queued_input_edit_waits_for_complete_text_in_the_receipt_snapshot() {
     let mut terminal = Terminal::new(TestBackend::new(92, 26)).unwrap();
     draw(&mut app, &mut terminal);
     assert!(app.delivery_hits.iter().any(|(_, id)| id == &input_id));
-    press(&mut app, KeyCode::Up);
+    app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     assert!(matches!(app.pane().keyboard_focus, KeyboardFocus::Queue));
     assert!(
         !app.pane().deliveries.rows()[0]
@@ -547,7 +547,7 @@ fn deferred_queued_input_actions_do_not_survive_cancel_draft_edits_or_target_cha
     ] {
         let (mut app, mut snapshot) = queued_receipt_before_snapshot("queued text");
         let mut selection = app.selection();
-        press(&mut app, KeyCode::Up);
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
         press(&mut app, KeyCode::Enter);
         app.effects.clear();
         match invalidation {
@@ -580,7 +580,7 @@ fn deferred_queued_input_actions_do_not_survive_cancel_draft_edits_or_target_cha
 fn deferred_queued_withdrawal_uses_the_refreshed_input_identity() {
     let (mut app, snapshot) = queued_receipt_before_snapshot("queued text");
     let id = snapshot.pending[0].receipt.command_id.clone();
-    press(&mut app, KeyCode::Up);
+    app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     press(&mut app, KeyCode::Delete);
     app.effects.clear();
     app.update(Update::Refreshed(app.selection(), Ok(snapshot)));
@@ -600,6 +600,7 @@ fn help_shortcuts_are_read_only_and_slash_opens_actions() {
         assert!(matches!(&app.modal, Some(Modal::Help)));
         assert_eq!("unsent draft", app.pane().draft.text());
         app.paste("ignored paste");
+        press(&mut app, KeyCode::F(3));
         press(&mut app, KeyCode::Enter);
         assert!(matches!(&app.modal, Some(Modal::Help)));
         assert_eq!("unsent draft", app.pane().draft.text());
@@ -732,7 +733,7 @@ fn escape_from_history_focus_returns_to_composer_with_multiline_draft() {
     );
     assert_eq!(draft, app.pane().draft.text());
     assert_eq!(cursor, app.pane().draft.cursor());
-    assert!(!app.rewind_armed);
+    assert!(app.rewind_armed.is_none());
     assert!(app.modal.is_none());
 }
 
@@ -915,8 +916,11 @@ fn double_escape_opens_rewind_picker_and_confirmation_is_cancelable_and_opt_in()
     app.pane_mut().exists = true;
     press(&mut app, KeyCode::Esc);
     assert!(app.modal.is_none());
-    assert!(app.rewind_armed);
+    assert!(app.rewind_armed.is_some());
 
+    app.rewind_armed = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
     press(&mut app, KeyCode::Esc);
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
         if matches!(picker.kind, PickerKind::HistoryJump)));

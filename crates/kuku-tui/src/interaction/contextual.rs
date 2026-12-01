@@ -25,11 +25,6 @@ impl App {
         if !self.pane().contextual_focus.active {
             return false;
         }
-        if Shortcut::ESCAPE.matches(key) {
-            self.deactivate_context_focus();
-            self.focus_composer();
-            return true;
-        }
         if Shortcut::ENTER.matches(key) {
             self.activate_context_control();
             return true;
@@ -239,10 +234,10 @@ mod tests {
             .unwrap();
         assert!(app.focus_context_control(control.clone()));
         assert!(app.pane().contextual_focus.active);
-        assert!(app.contextual_key(KeyEvent::new(
+        app.key(KeyEvent::new(
             crossterm::event::KeyCode::Esc,
-            KeyModifiers::NONE
-        )));
+            KeyModifiers::NONE,
+        ));
         assert!(!app.pane().contextual_focus.active);
         assert_eq!(Some(&control), app.pane().contextual_focus.cursor.as_ref());
     }

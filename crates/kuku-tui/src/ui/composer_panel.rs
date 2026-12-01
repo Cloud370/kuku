@@ -143,10 +143,11 @@ pub(super) fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
     let mut lines = vec![
         Line::raw(ask),
         Line::raw(discover),
-        Line::raw("Enter       Send or steer"),
+        Line::raw("Enter       Send"),
         Line::raw("Alt+Enter   Send on the next turn"),
         Line::raw("Esc         Close/back; stop active work"),
-        Line::raw("↑ / ↓       Edit draft; select queued input"),
+        Line::raw("↑ / ↓       Move in draft or transcript"),
+        Line::raw(format!("{:<12}Select queued input", Shortcut::QUEUE.label)),
         Line::raw("Delete      Remove selected input from queue"),
         Line::raw("F2          Review tool approvals or reply"),
         Line::raw("F3          Change workspace permissions"),

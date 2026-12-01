@@ -138,7 +138,7 @@ def first_run_credential_repair(binary, bridge, directory):
             terminal.expect("Paste your API key")
             terminal.press("\x03")
             terminal.expect("New session", also=("/model", "Set up a model"),
-                            absent=("kuku service offline", "F2 Reconnect", "Enter steer"))
+                            absent=("kuku service offline", "F2 Reconnect", "Enter send"))
             terminal.press("\x0c")
             terminal.expect_first_model_settings()
             terminal.press("\x1b")
@@ -923,14 +923,14 @@ def keyboard_queue_withdrawal(client):
                            for text in (kept, withdrawn))
 
             eventually("both exact inputs to appear in the pending-input panel", both_queue_rows_visible)
-            terminal.press("\x1b[A")
+            terminal.press("\x1b[1;3A")
 
             def selected_input():
                 value = terminal.request("screen")["screen"]
                 return value if has_selected_queued_input(value, withdrawn) else None
 
             try:
-                selected = eventually("Up to select the newest exact queued input", selected_input)
+                selected = eventually("Alt+Up to select the newest exact queued input", selected_input)
             except AssertionError as error:
                 raise AssertionError(
                     f"{error}\nLast terminal screen:\n{terminal.request('screen')['screen']}"
@@ -962,7 +962,7 @@ def keyboard_queue_withdrawal(client):
         "kept_input_occurrences_in_request": messages.count(kept),
         "withdrawn_input_in_request": withdrawn in messages,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("Keyboard Up/Delete withdrew the exact input, restored its draft and kept the other input queued.")
+    print("Keyboard Alt+Up/Delete withdrew the exact input, restored its draft and kept the other input queued.")
 
 
 def runtime_credential_repair(binary, bridge, directory):

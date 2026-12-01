@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AgentDirection {
@@ -60,6 +60,16 @@ impl Shortcut {
     pub(crate) const DETAILS: Self = Self::control('o', "Ctrl+O");
     pub(crate) const LATEST: Self = Self::new(KeyCode::End, KeyModifiers::CONTROL, "Ctrl+End");
     pub(crate) const READING_BACK: Self = Self::new(KeyCode::Up, KeyModifiers::ALT, "Alt+↑");
+
+    pub(crate) const QUEUE: Self = Self::READING_BACK;
+
+    pub(crate) fn accepts_event(key: KeyEvent) -> bool {
+        match key.kind {
+            KeyEventKind::Press => true,
+            KeyEventKind::Release => false,
+            KeyEventKind::Repeat => !matches!(key.code, KeyCode::Esc | KeyCode::Enter),
+        }
+    }
 
     pub(crate) fn clipboard_paste(key: KeyEvent) -> bool {
         Self::PASTE.matches(key)

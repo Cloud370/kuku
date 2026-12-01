@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use kuku_client::{Action, Error, HistoryDestinations, HistoryEntry, HistoryKind, HistoryPage};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -160,6 +160,12 @@ fn all_turns_opens_at_the_bottom_and_loads_older_turns_above_the_selection() {
         }),
     ));
     press(&mut app, KeyCode::Char(' '));
+    app.key(KeyEvent {
+        kind: KeyEventKind::Repeat,
+        ..KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+    });
+    assert!(matches!(&app.modal, Some(Modal::Prompt(_))));
+    assert!(!app.effects.iter().any(|job| matches!(job, Job::Save(_))));
     press(&mut app, KeyCode::Enter);
     let command = app
         .effects

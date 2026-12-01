@@ -34,9 +34,6 @@ impl App {
         }
         match key {
             key if Shortcut::ENTER.matches(key) => {
-                if picker.kind == PickerKind::Images && key.kind != KeyEventKind::Press {
-                    return;
-                }
                 if let Some(choice) = picker.selected_choice() {
                     let kind = picker.kind.clone();
                     let ticket = picker.ticket.id;

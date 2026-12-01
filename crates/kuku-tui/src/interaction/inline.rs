@@ -98,12 +98,6 @@ impl App {
     }
 
     fn queue_key(&mut self, key: KeyEvent) -> bool {
-        if Shortcut::ESCAPE.matches(key) {
-            let pane = self.pane_mut();
-            pane.keyboard_focus = KeyboardFocus::Composer;
-            pane.selected_queue_input = None;
-            return true;
-        }
         if Shortcut::UP.matches(key) || Shortcut::DOWN.matches(key) {
             self.cancel_queue_action();
             let direction = if Shortcut::UP.matches(key) { -1 } else { 1 };
@@ -144,12 +138,6 @@ impl App {
     }
 
     fn request_key(&mut self, key: KeyEvent) -> bool {
-        if Shortcut::ESCAPE.matches(key) {
-            let pane = self.pane_mut();
-            pane.keyboard_focus = KeyboardFocus::Composer;
-            pane.selected_queue_input = None;
-            return true;
-        }
         let focused = self.pane().focused_request.clone();
         let current = self.pending_request_id();
         if focused.is_none() || focused != current {
