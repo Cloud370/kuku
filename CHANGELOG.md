@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### 体验改进
 
-- **压缩后从交接继续。** 保留活动输入、关键证据和运行中的 Job。已结算的工具输出可从 Session 按需查阅。在同一个 9 份日志的 DeepSeek Flash 验收任务中，压缩后首笔输入从 11,784 降到 7,149 tokens，任务报告仍完整准确。 [验收记录](https://github.com/Cloud370/kuku/pull/259)
+- **压缩后从交接继续。** 保留活动输入、关键证据和运行中的 Job。已结算的工具输出可从 Session 按需查阅。在同一个 9 份日志的 DeepSeek Flash 验收任务中，第一次压缩后的首笔输入从 11,784 降到 7,149 tokens，任务报告仍完整准确。 [验收记录](https://github.com/Cloud370/kuku/pull/259)
 - **插话也有可编辑的消息卡。** 忙时 `Enter` 的输入会在当前 Turn 的安全边界交给 Agent，`Alt+Enter` 排到下一轮。已投递的插话会单独显示，可从 **Messages** 选中编辑。
 - **消息选择和滚动各有按键。** 上下方向键选消息，滚轮或翻页键滚动正文，Esc 或 Ctrl+C 返回。多行草稿中的方向键按可见行移动，从首行可向上召回旧输入，再向下回到原草稿。
 - **工具指引优先使用可移植的调用方式。** 模型会收到直接使用原生工具、程序名和字面参数的指引。需要 shell 语法或用户明确指定时才建议启动解释器。这也适用于 `run_js` 中的命令。
@@ -35,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Bug 修复
 
 - **有待发消息时也能直接跳回最新。** 历史阅读区提示 `Ctrl+End`，跳回时保留当前草稿。输入框中的 `Alt+↑` 仍可进入待发队列。
-- 长按 Enter 可以载入草稿或打开分支预览。发送及确认切换需要松开后再按。终端仅上报按下时，界面会提示先按 Tab。
+- 按 Enter 载入旧消息草稿或打开分支预览，松开后再按才会发送或确认切换。终端仅上报按下时，界面会提示先按 Tab。
 
 ### 安装与升级
 
