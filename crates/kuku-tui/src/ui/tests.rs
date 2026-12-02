@@ -728,12 +728,12 @@ fn reading_arrows_and_clicks_keep_pending_input_drafts_and_live_content_scoped()
         before,
         app.pane_mut().transcript.project(width, height).lines
     );
-    assert!(screen(&mut app, 24, 12).contains("New · Alt+↑"));
+    assert!(screen(&mut app, 24, 12).contains("New · Ctrl+End"));
     key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
     event(&mut app, Event::Paste("raft".into()));
     let editing_screen = screen(&mut app, 105, 24);
     assert!(
-        editing_screen.contains("Reading history · Editing"),
+        editing_screen.contains("Reading history · Editing · Jump to latest (Ctrl+End)"),
         "{editing_screen}"
     );
     assert_eq!("draft", app.pane().draft.text());

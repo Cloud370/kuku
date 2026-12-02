@@ -59,7 +59,7 @@ Each submitted message has its own history position, including when several inpu
 
 Rewinding to a finished Turn restores the conversation up to the end of that Turn while keeping the original branch in the same Session (reopening remembers whichever branch is active). The next request reuses the frozen provider prefix and compaction state from that Turn; actual cache TTL depends on the provider.
 
-Optional file restore reverts only verifiable edits made *after* the chosen Turn in the current branch, using versions logged by direct built-in `write_file` and `edit_file` calls (restoring prior contents or removing files created by those calls). Shell and script changes stay on disk, and files whose logged or current content cannot be verified are skipped. Switching back to a previously saved branch restores conversation only. [Terminal controls](../reference/cli.md#rewinding-and-branching) · [History API](../reference/server-api.md#snapshot-history-and-observation)
+Optional file restore reverts only verifiable edits made *after* the chosen Turn in the current branch, using versions logged by direct built-in `write_file` and `edit_file` calls (restoring prior contents or removing files created by those calls). Shell and script changes stay on disk, and files whose logged or current content cannot be verified are skipped. Switching back to a previously saved branch restores conversation only. [Terminal controls](../reference/cli.md#editing-messages-and-switching-branches) · [History API](../reference/server-api.md#snapshot-history-and-observation)
 
 ## Waiting and replies
 
