@@ -102,7 +102,7 @@ When `Enter` loads a past message or a result from **Input history**, release it
 | `S` (in output viewer) | Name the selected retained output (`NAME --replace` overwrites an existing name). |
 | Mouse drag | Highlight text and copy to clipboard on release. |
 | Wheel, `Page Up` / `Page Down` | Scroll the transcript. |
-| `Ctrl+End` or `Alt+↑` | Jump back to the latest output and resume auto-follow. `Alt+↑` acts here when reading the transcript. |
+| `Ctrl+End` | Jump back to the latest output and resume auto-follow, including while editing a draft with pending inputs. |
 | `↑` / `↓` in composer | Move within the wrapped draft. Up at the first row recalls a sent input. Down past the latest recalled input restores the current draft and cursor. Scroll the transcript with Page Up or the wheel. `Ctrl+↑` / `Ctrl+↓` browse sent prompt history. With the queue focused, plain arrow keys select a queued message. |
 | `exit` or `quit` | Submitting a bare lowercase `exit` or `quit` with no attachments opens **Exit kuku?** (`Enter` to exit, `Esc` to keep editing). |
 

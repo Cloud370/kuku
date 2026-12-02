@@ -151,7 +151,7 @@ pub(super) fn action_label(control: &ContextControl) -> &'static str {
 
 pub(super) fn reading_line(app: &App, width: usize) -> Option<Line<'static>> {
     let unseen = app.pane().transcript.history_hint()?;
-    let back = Shortcut::READING_BACK.label;
+    let back = Shortcut::LATEST.label;
     let focus = if app.composer_focused() {
         "Editing"
     } else {

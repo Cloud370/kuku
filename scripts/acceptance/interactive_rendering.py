@@ -1185,11 +1185,12 @@ def check_reading_focus(terminal, markers, stream_pause, new_content, queued):
     terminal.press("\x1b[1;3C")
     assert "Switch Agent" not in terminal.expect("reviewer ▾")["screen"]
     terminal.press("\x1b[1;3D")
-    restored = terminal.expect("draft at checkpoint", state="Reading history · Editing")["screen"]
+    restored = terminal.expect("draft at checkpoint", state="Reading history · Editing",
+                               also=("Jump to latest (Ctrl+End)",))["screen"]
     restored_lines = restored.splitlines()
     assert anchor in restored_lines[row], (visible, row, restored)
-    terminal.press("\x1b[1;3A")
-    terminal.expect(new_content, state=queued)
+    terminal.press("\x1b[1;5F")
+    terminal.expect(new_content, state=queued, also=("draft at checkpoint",))
     terminal.press("\x1b[<64;5;7M")
     scrolled = terminal.expect("Jump to latest")["screen"]
     jump = next(i for i, line in enumerate(scrolled.splitlines(), 1) if "Jump to latest" in line)

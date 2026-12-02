@@ -16,6 +16,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Version injection at build time (`kuku --version`)
 - Makefile with build-web, build, build-all targets
 
+## [0.1.0-alpha.11]
+
+这版让长任务从一份交接摘要继续，也带来了跨 Session 输入搜索、旧消息原位编辑和更直接的插话操作。
+
+### 新增功能
+
+- **跨 Session 搜索自己发过的输入。** 从 `/` 菜单打开 **Input history**，可搜全文并载入草稿。历史按工作区和服务连接隔离，升级后从 TUI 收到发送回执时开始累积。按 Esc 可恢复原草稿、光标和附件。
+- **直接编辑旧消息。** 从 **Messages** 选中自己的消息并打开 **Edit message**，原文和附件会载入草稿，原消息留在眼前。发送时才从该消息之前分出新分支。原来的 `Ctrl+G` 入口移到 **Messages → Conversation branches**，可切回保存的对话，也可在预览后选择恢复可用的工作区文件。
+
+### 体验改进
+
+- **压缩后从交接继续。** 保留活动输入、关键证据和运行中的 Job。已结算的工具输出可从 Session 按需查阅。在同一个 9 份日志的 DeepSeek Flash 验收任务中，第一次压缩后的首笔输入从 11,784 降到 7,149 tokens，任务报告仍完整准确。 [验收记录](https://github.com/Cloud370/kuku/pull/259)
+- **插话也有可编辑的消息卡。** 忙时 `Enter` 的输入会在当前 Turn 的安全边界交给 Agent，`Alt+Enter` 排到下一轮。已投递的插话会单独显示，可从 **Messages** 选中编辑。
+- **消息选择和滚动各有按键。** 上下方向键选消息，滚轮或翻页键滚动正文，Esc 或 Ctrl+C 返回。多行草稿中的方向键按可见行移动，从首行可向上召回旧输入，再向下回到原草稿。
+- **工具指引优先使用可移植的调用方式。** 模型会收到直接使用原生工具、程序名和字面参数的指引。需要 shell 语法或用户明确指定时才建议启动解释器。这也适用于 `run_js` 中的命令。
+
+### Bug 修复
+
+- **有待发消息时也能直接跳回最新。** 历史阅读区提示 `Ctrl+End`，跳回时保留当前草稿。输入框中的 `Alt+↑` 仍可进入待发队列。
+- 按 Enter 载入旧消息草稿或打开分支预览，松开后再按才会发送或确认切换。终端仅上报按下时，界面会提示先按 Tab。
+
+### 安装与升级
+
+- **Session HTTP 协议升级到 4。** 使用独立或远程服务时，请同步升级服务端、终端客户端和 Web 客户端。受管服务会等当前工作结束后再切换版本。[升级指南](https://github.com/Cloud370/kuku/blob/v0.1.0-alpha.11/docs/zh/guides/upgrade-kuku.md)
+
 ## [0.1.0-alpha.9]
 
 ### Bug 修复
