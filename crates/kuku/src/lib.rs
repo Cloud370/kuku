@@ -56,8 +56,8 @@ pub use query::{
     ToolKind, ToolSummary, UiEvent, query,
 };
 pub use session::{
-    Activation, AgentConfig, AgentSnapshot, AgentStatus, AgentView, Input, InputSource,
-    InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES,
+    Activation, AgentConfig, AgentSnapshot, AgentStatus, AgentView, ContextUsage, Input,
+    InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES,
     MAX_VALUE_NAME_BYTES, ModelUsageSample, NamedValue, NamedValueKind, NamedValueSource,
     Observation, OutputChunk, OutputRead, OutputSegment, OutputStream, PendingInput,
     QuestionRequest, Receipt, ReplyPreview, RuntimeLimits, Session, SessionObserver,

@@ -18,7 +18,7 @@ use crate::provider::types::{
 use crate::query::frozen::ContextCommit;
 use crate::query::helpers::now_timestamp;
 use crate::query::request::OwnedRequestBase;
-use crate::query::types::PendingRun;
+use crate::query::types::{PendingRun, StreamGeneration};
 
 use super::dispatch::prepare_request;
 
@@ -250,6 +250,11 @@ pub(super) async fn compact(
         )?;
     pending.model_request_count += 1;
     let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    let generation_us = if completed && summary.end {
+        summary.generation.elapsed_us()
+    } else {
+        None
+    };
     let pricing = RequestPricing::new(
         &resolved.options,
         &prepared.model,
@@ -260,6 +265,7 @@ pub(super) async fn compact(
     session.commit_compaction_accounting(&agent, execution, EventPayload::Unknown(json!({
             "kind":"runtime.model_usage", "ts":now_timestamp()?, "agent":agent, "turn":pending.turn,
             "request_id":request_id, "attempt":1, "usage":summary.usage, "elapsed_us":elapsed_us, "cost":cost,
+            "generation_us":generation_us,
         })))?;
     if let Some(usage) = &summary.usage {
         crate::query::step::accumulate_usage(&mut pending.cumulative, usage)?;
@@ -424,12 +430,17 @@ struct Summary {
     end: bool,
     stop: Option<ModelStopReason>,
     problem: Option<String>,
+    generation: StreamGeneration,
 }
 
 impl Summary {
     async fn read(&mut self, mut stream: ProviderChunkStream) {
         while let Some(chunk) = stream.next().await {
-            match chunk {
+            match chunk.map(|received| {
+                self.generation
+                    .observe(&received.chunk, received.received_at);
+                received.chunk
+            }) {
                 Ok(ProviderChunk::TextDelta { text }) => {
                     if text.len() > MAX_RECORD_BYTES.saturating_sub(self.text.len()) {
                         self.problem =

@@ -1,6 +1,6 @@
 use super::{
     EventPayload, EventStore, PendingStep, Run, RunState, StreamingChunkState, UiEvent,
-    make_cancelled_run, make_test_pending,
+    fixture_stream, make_cancelled_run, make_test_pending,
 };
 
 #[tokio::test]
@@ -338,27 +338,18 @@ async fn incomplete_handoff_marker_does_not_leak_to_final_output() {
     );
     pending.handoff_triggered = true;
 
-    let stream: std::pin::Pin<
-        Box<
-            dyn futures_core::Stream<
-                    Item = std::result::Result<
-                        crate::provider::chunk::ProviderChunk,
-                        crate::provider::types::ProviderFailure,
-                    >,
-                > + Send,
-        >,
-    > = Box::pin(tokio_stream::iter(vec![
-        Ok(crate::provider::chunk::ProviderChunk::TextDelta {
+    let stream = fixture_stream(vec![
+        crate::provider::chunk::ProviderChunk::TextDelta {
             text: "visible".to_string(),
-        }),
-        Ok(crate::provider::chunk::ProviderChunk::TextDelta {
+        },
+        crate::provider::chunk::ProviderChunk::TextDelta {
             text: "\n\n<kuku_handoff".to_string(),
-        }),
-        Ok(crate::provider::chunk::ProviderChunk::StopReason {
+        },
+        crate::provider::chunk::ProviderChunk::StopReason {
             reason: crate::event::ModelStopReason::EndTurn,
-        }),
-        Ok(crate::provider::chunk::ProviderChunk::StreamEnd),
-    ]));
+        },
+        crate::provider::chunk::ProviderChunk::StreamEnd,
+    ]);
 
     let mut streaming = StreamingChunkState {
         model_permit: None,
@@ -435,24 +426,12 @@ async fn cancel_during_streaming_aborts_stream() {
 
     let pending = make_test_pending(events_path.clone(), dir.path(), cancel_token.clone());
 
-    let stream: std::pin::Pin<
-        Box<
-            dyn futures_core::Stream<
-                    Item = std::result::Result<
-                        crate::provider::chunk::ProviderChunk,
-                        crate::provider::types::ProviderFailure,
-                    >,
-                > + Send
-                + Sync,
-        >,
-    > = Box::pin(tokio_stream::pending());
-
     let mut streaming = StreamingChunkState {
         model_permit: None,
         pending,
         conversation: crate::conversation::address::ConversationAddress::MAIN,
         request_id: "req_1".to_string(),
-        stream,
+        stream: Box::pin(tokio_stream::pending()),
         provider_attempt: 1,
         stream_failure: None,
         accounting: Default::default(),

@@ -168,10 +168,10 @@ Customize fields interactively with `/statusline` (writes `tui.toml`) or per-lau
 
 | Metric | Meaning |
 |---|---|
-| `Context` | Input tokens of the latest measured request divided by its context window. With sufficient width, the default layout also shows the input token count and window size. |
+| `Context` | The most recent reported input token count in the current context. The percentage uses that request’s input limit when known. The reading stays visible while the next request runs. The wide default layout shows both counts. |
 | `in`, `out` | Cumulative input (including cache) and output tokens across the Agent's requests. `≥` means only some requests reported usage. |
 | `Cache hit …%` | Cumulative cache-read tokens divided by cumulative input tokens across requests reporting both. `0%` is measured zero; `—` means no positive measured input yet. |
-| `TPS` | Total output tokens divided by total request duration across completed requests with output and valid timing (includes time-to-first-token; excludes tool execution and retry backoff). |
+| `TPS` | Total provider-reported output tokens divided by the observed generation time across completed requests with both measurements. Generation time runs from the first reasoning, tool-call, or text output to the last observed output. Output totals include reasoning and tool-call tokens when counted by the provider. A request without a measurable stream interval contributes no sample. |
 | Request cost | Session request cost in USD. `~` marks a total that includes estimates. `≥` marks a lower bound. |
 
 ## `kuku run`

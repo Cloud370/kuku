@@ -204,7 +204,7 @@ mod provider {
     )]
     pub type ProviderChunkStream = Pin<
         Box<
-            dyn Stream<Item = std::result::Result<chunk::ProviderChunk, types::ProviderFailure>>
+            dyn Stream<Item = std::result::Result<chunk::ReceivedChunk, types::ProviderFailure>>
                 + Send,
         >,
     >;

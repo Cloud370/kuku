@@ -1,9 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
-
-use futures_core::Stream;
+use std::time::Instant;
 
 use crate::config::Config;
 use crate::context::HostResponseContract;
@@ -540,8 +538,7 @@ pub(super) struct StreamingChunkState {
     pub(super) pending: PendingRun,
     pub(super) conversation: ConversationAddress,
     pub(super) request_id: String,
-    pub(super) stream:
-        Pin<Box<dyn Stream<Item = std::result::Result<ProviderChunk, ProviderFailure>> + Send>>,
+    pub(super) stream: crate::provider::ProviderChunkStream,
     pub(super) provider_attempt: u8,
     pub(super) stream_failure: Option<ProviderFailure>,
     pub(super) accounting: RequestAccounting,
@@ -566,8 +563,38 @@ pub(super) struct StreamingChunkState {
 }
 
 pub(super) struct RequestTiming {
-    pub(super) started: std::time::Instant,
+    pub(super) started: Instant,
     pub(super) elapsed_us: Option<u64>,
+    pub(super) generation: StreamGeneration,
+}
+
+#[derive(Default)]
+pub(super) struct StreamGeneration {
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl StreamGeneration {
+    pub(super) fn observe(&mut self, chunk: &ProviderChunk, received_at: Instant) {
+        let output = match chunk {
+            ProviderChunk::TextDelta { text } | ProviderChunk::ThinkingDelta { text } => {
+                !text.is_empty()
+            }
+            ProviderChunk::ToolCallStart { name, .. } => !name.is_empty(),
+            ProviderChunk::ToolCallArgDelta { fragment, .. } => !fragment.is_empty(),
+            ProviderChunk::Reasoning => true,
+            _ => false,
+        };
+        if output {
+            self.first.get_or_insert(received_at);
+            self.last = Some(received_at);
+        }
+    }
+
+    pub(super) fn elapsed_us(&self) -> Option<u64> {
+        let elapsed = self.last?.checked_duration_since(self.first?)?;
+        u64::try_from(elapsed.as_micros()).ok().filter(|us| *us > 0)
+    }
 }
 
 impl StreamingChunkState {
@@ -848,6 +875,45 @@ impl Query {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn generation_timing_uses_output_arrivals_and_ignores_metadata() {
+        let started = Instant::now();
+        let first = started + Duration::from_secs(2);
+        let mut generation = StreamGeneration::default();
+        generation.observe(
+            &ProviderChunk::StreamStart {
+                request_id: "id".into(),
+            },
+            started,
+        );
+        generation.observe(&ProviderChunk::Reasoning, first);
+        generation.observe(
+            &ProviderChunk::ThinkingDelta {
+                text: "reasoning".into(),
+            },
+            first,
+        );
+        assert_eq!(None, generation.elapsed_us());
+
+        generation.observe(
+            &ProviderChunk::ToolCallArgDelta {
+                index: 0,
+                fragment: "{}".into(),
+            },
+            first + Duration::from_millis(500),
+        );
+        assert_eq!(Some(500_000), generation.elapsed_us());
+        generation.observe(
+            &ProviderChunk::TextDelta {
+                text: "answer".into(),
+            },
+            first + Duration::from_secs(1),
+        );
+        generation.observe(&ProviderChunk::StreamEnd, first + Duration::from_secs(10));
+        assert_eq!(Some(1_000_000), generation.elapsed_us());
+    }
 
     #[test]
     fn tool_kind_serialization() {

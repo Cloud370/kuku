@@ -1,7 +1,9 @@
+use std::time::Instant;
+
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::ProviderChunkStream;
-use super::chunk::ProviderChunk;
+use super::chunk::{ProviderChunk, ReceivedChunk};
 use super::error::{image_error_summary, stream_error_kind, transport_error};
 use super::trace::ProviderTrace;
 use super::transport::TransportResponse;
@@ -41,7 +43,7 @@ pub(crate) fn stream_sse_events(
     mut on_frame: impl FnMut(&str) -> Result<Vec<ProviderChunk>, ProviderFailure> + Send + 'static,
     mut on_eof: impl FnMut() -> Result<Vec<ProviderChunk>, ProviderFailure> + Send + 'static,
 ) -> ProviderChunkStream {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<ProviderChunk, ProviderFailure>>(16);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<ReceivedChunk, ProviderFailure>>(16);
     tokio::spawn(async move {
         let TransportResponse {
             response,
@@ -77,38 +79,42 @@ async fn run_sse_loop(
     contains_images: bool,
     on_frame: &mut (impl FnMut(&str) -> Result<Vec<ProviderChunk>, ProviderFailure> + Send),
     on_eof: &mut (impl FnMut() -> Result<Vec<ProviderChunk>, ProviderFailure> + Send),
-    tx: &tokio::sync::mpsc::Sender<Result<ProviderChunk, ProviderFailure>>,
+    tx: &tokio::sync::mpsc::Sender<Result<ReceivedChunk, ProviderFailure>>,
 ) -> Result<(), ProviderFailure> {
     use tokio_stream::StreamExt;
     let mut byte_stream = response.bytes_stream();
     let mut decoder = SseDecoder::default();
+    let mut received_at = Instant::now();
     loop {
         let next = tokio::select! {
             _ = tx.closed() => return Ok(()),
             next = byte_stream.next() => next,
         };
         let Some(bytes) = next else { break };
+        // Frames decoded from the same body chunk arrived together.
+        received_at = Instant::now();
         for frame in decoder.feed(&bytes.map_err(|error| transport_error(&error))?)? {
-            if !emit_frame(&frame, trace, contains_images, on_frame, tx).await? {
+            if !emit_frame(&frame, received_at, trace, contains_images, on_frame, tx).await? {
                 return Ok(());
             }
         }
     }
     if let Some(frame) = decoder.finish()? {
-        if !emit_frame(&frame, trace, contains_images, on_frame, tx).await? {
+        if !emit_frame(&frame, received_at, trace, contains_images, on_frame, tx).await? {
             return Ok(());
         }
     }
-    forward_chunks(on_eof(), trace, contains_images, tx).await?;
+    forward_chunks(on_eof(), received_at, trace, contains_images, tx).await?;
     Ok(())
 }
 
 async fn emit_frame(
     frame: &str,
+    received_at: Instant,
     trace: Option<&ProviderTrace>,
     contains_images: bool,
     on_frame: &mut (impl FnMut(&str) -> Result<Vec<ProviderChunk>, ProviderFailure> + Send),
-    tx: &tokio::sync::mpsc::Sender<Result<ProviderChunk, ProviderFailure>>,
+    tx: &tokio::sync::mpsc::Sender<Result<ReceivedChunk, ProviderFailure>>,
 ) -> Result<bool, ProviderFailure> {
     if frame.trim().is_empty() {
         return Ok(true);
@@ -117,14 +123,15 @@ async fn emit_frame(
     if let Some(trace) = trace {
         trace.frame(frame);
     }
-    forward_chunks(on_frame(frame), trace, contains_images, tx).await
+    forward_chunks(on_frame(frame), received_at, trace, contains_images, tx).await
 }
 
 async fn forward_chunks(
     chunks: Result<Vec<ProviderChunk>, ProviderFailure>,
+    received_at: Instant,
     trace: Option<&ProviderTrace>,
     contains_images: bool,
-    tx: &tokio::sync::mpsc::Sender<Result<ProviderChunk, ProviderFailure>>,
+    tx: &tokio::sync::mpsc::Sender<Result<ReceivedChunk, ProviderFailure>>,
 ) -> Result<bool, ProviderFailure> {
     let full_trace = trace.is_some_and(ProviderTrace::full);
     let chunks = chunks.map_err(|mut failure| {
@@ -138,7 +145,11 @@ async fn forward_chunks(
             // Keep an ordered protocol event: the caller validates it against StreamEnd.
             *message = image_error_summary(stream_error_kind(code), None, full_trace);
         }
-        if tx.send(Ok(chunk)).await.is_err() {
+        if tx
+            .send(Ok(ReceivedChunk { chunk, received_at }))
+            .await
+            .is_err()
+        {
             return Ok(false);
         }
     }

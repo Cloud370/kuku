@@ -629,9 +629,33 @@ pub struct UsageTotals {
     /// Total microseconds spent on the requests counted in measured output tokens.
     #[serde(default)]
     pub measured_elapsed_us: u64,
+    /// Provider-reported output tokens from completed requests with observed generation time.
+    #[serde(default)]
+    pub generation_output_tokens: u64,
+    /// Observed generation time in microseconds for those same requests.
+    #[serde(default)]
+    pub generation_elapsed_us: u64,
     /// Provider measurement for the most recently prepared request, once available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_request: Option<ModelUsageSample>,
+    /// Most recent reported input measurement in the current context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_context: Option<ContextUsage>,
+}
+
+/// A provider-reported input count and the limit for the same request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub input_tokens: u64,
+    pub input_limit_tokens: Option<u32>,
+}
+
+impl ContextUsage {
+    /// Return the percentage of the request's input limit used.
+    pub fn percent(&self) -> Option<f64> {
+        let limit = self.input_limit_tokens.filter(|limit| *limit > 0)?;
+        Some(self.input_tokens as f64 / f64::from(limit) * 100.0)
+    }
 }
 
 /// Request amounts rounded to billionths of a US dollar.
@@ -661,11 +685,9 @@ impl UsageTotals {
         self.complete(self.output_tokens, self.output_reported_requests)
     }
 
-    /// Return the latest reported input as a percentage of that request's effective input limit.
+    /// Return the most recent measured context percentage for this agent.
     pub fn context_percent(&self) -> Option<f64> {
-        let latest = self.latest_request.as_ref()?;
-        let limit = latest.input_limit_tokens.filter(|limit| *limit > 0)?;
-        Some(latest.input_tokens? as f64 / f64::from(limit) * 100.0)
+        self.latest_context.as_ref()?.percent()
     }
 
     /// Return the token-weighted cache-read percentage over requests with paired counts.
@@ -684,6 +706,11 @@ impl UsageTotals {
     /// Return total measured output tokens divided by total measured request duration.
     pub fn average_output_tokens_per_second(&self) -> Option<f64> {
         output_rate(self.measured_output_tokens, self.measured_elapsed_us)
+    }
+
+    /// Return provider-reported output tokens per second of observed stream generation.
+    pub fn average_generation_tokens_per_second(&self) -> Option<f64> {
+        output_rate(self.generation_output_tokens, self.generation_elapsed_us)
     }
 
     fn complete(&self, tokens: Option<u64>, reported: u64) -> bool {

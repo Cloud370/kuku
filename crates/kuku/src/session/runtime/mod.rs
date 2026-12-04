@@ -52,8 +52,8 @@ pub use history::{
 pub use observe::{Observation, ReplyPreview, ReplyPreviews, SessionObserver};
 pub use turns::{HistoryPoint, TurnIndex};
 pub use types::{
-    Activation, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning, CostTotals,
-    Input, InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus,
+    Activation, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning, ContextUsage,
+    CostTotals, Input, InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus,
     ModelRequestRoute, ModelUsageSample, PendingInput, QuestionRequest, Receipt, RuntimeLimits,
     SessionCostSummary, SessionOptions, TurnSummary, UsageTotals, Withdrawal, WorkspaceIoLimits,
 };

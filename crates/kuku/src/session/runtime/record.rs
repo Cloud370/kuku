@@ -355,6 +355,7 @@ impl AgentState {
     fn set_config(&mut self, config: AgentConfig) {
         if self.snapshot.active_config.is_none() && self.snapshot.config != config {
             self.snapshot.usage.latest_request = None;
+            self.snapshot.usage.latest_context = None;
         }
         self.snapshot.config = config;
     }
@@ -365,6 +366,7 @@ impl AgentState {
             != config.as_ref().unwrap_or(requested)
         {
             self.snapshot.usage.latest_request = None;
+            self.snapshot.usage.latest_context = None;
         }
         self.snapshot.active_config = config;
     }
@@ -640,6 +642,7 @@ impl State {
                 let removed = {
                     let agent = self.agent_mut(&address)?;
                     agent.snapshot.last_output = None;
+                    agent.snapshot.usage.latest_context = None;
                     if abandoned_turn.is_some() {
                         agent.snapshot.status = AgentStatus::Idle;
                         agent.snapshot.execution_id = None;
@@ -706,6 +709,7 @@ impl State {
                 let snapshot = &mut self.agent_mut(&address)?.snapshot;
                 snapshot.turn = Some(target_turn);
                 snapshot.last_output = None;
+                snapshot.usage.latest_context = None;
                 snapshot.last_error = None;
                 snapshot.resume_blocked = false;
                 snapshot.admitted_task = None;
@@ -747,7 +751,9 @@ impl State {
             Record::CompactionReverted {
                 command, address, ..
             } => {
-                self.agent_mut(&address)?.snapshot.usage.latest_request = None;
+                let usage = &mut self.agent_mut(&address)?.snapshot.usage;
+                usage.latest_request = None;
+                usage.latest_context = None;
                 self.remember_command(command, event_id, address);
             }
             Record::StepConfigured { address, config } => {

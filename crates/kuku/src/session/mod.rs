@@ -23,7 +23,7 @@ pub mod paths;
 pub mod runtime;
 
 pub use runtime::{
-    Activation, AgentConfig, AgentSnapshot, AgentStatus, AgentView, FileRewindChange,
+    Activation, AgentConfig, AgentSnapshot, AgentStatus, AgentView, ContextUsage, FileRewindChange,
     FileRewindPreview, HistoryPoint, Input, InputSource, InputStatus, InputTiming, JobResult,
     JobSnapshot, JobStatus, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, MessageRewind,
     ModelUsageSample, NamedValue, NamedValueKind, NamedValueSource, Observation, OutputChunk,

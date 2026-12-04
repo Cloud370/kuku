@@ -8,6 +8,8 @@ use super::{
     UiEvent,
 };
 use crate::event::{EventPayload, EventStore};
+use crate::provider::ProviderChunkStream;
+use crate::provider::chunk::{ProviderChunk, ReceivedChunk};
 use crate::provider::types::{ProviderKind, ProviderToolCall, ResolvedProvider, SecretString};
 use crate::query::types::{
     CumulativeUsage, ExecSlot, PermissionRequest, ResolvedRuntime, SlotEvent, ToolKind,
@@ -99,16 +101,22 @@ pub(super) fn make_test_pending(
     }
 }
 
-fn tool_stream_state(
-    pending: PendingRun,
-    chunks: Vec<crate::provider::chunk::ProviderChunk>,
-) -> StreamingChunkState {
+fn fixture_stream(chunks: Vec<ProviderChunk>) -> ProviderChunkStream {
+    let received_at = std::time::Instant::now();
+    Box::pin(tokio_stream::iter(
+        chunks
+            .into_iter()
+            .map(move |chunk| Ok(ReceivedChunk { chunk, received_at })),
+    ))
+}
+
+fn tool_stream_state(pending: PendingRun, chunks: Vec<ProviderChunk>) -> StreamingChunkState {
     StreamingChunkState {
         model_permit: None,
         pending,
         conversation: crate::conversation::address::ConversationAddress::MAIN,
         request_id: "req_tool_stream".to_string(),
-        stream: Box::pin(tokio_stream::iter(chunks.into_iter().map(Ok))),
+        stream: fixture_stream(chunks),
         provider_attempt: 1,
         stream_failure: None,
         accounting: Default::default(),

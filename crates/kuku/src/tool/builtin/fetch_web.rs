@@ -283,7 +283,7 @@ async fn call_secondary_llm(
     let mut response_text = String::new();
     let mut truncated = false;
     while let Some(chunk) = stream.next().await {
-        match chunk {
+        match chunk.map(|received| received.chunk) {
             Ok(crate::provider::chunk::ProviderChunk::TextDelta { text }) => {
                 let remaining = SMALL_CONTENT_THRESHOLD - response_text.len();
                 if text.len() > remaining {

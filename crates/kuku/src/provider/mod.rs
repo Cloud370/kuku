@@ -60,7 +60,7 @@ use types::{
 };
 
 pub(crate) type ProviderChunkStream =
-    Pin<Box<dyn Stream<Item = Result<chunk::ProviderChunk, ProviderFailure>> + Send>>;
+    Pin<Box<dyn Stream<Item = Result<chunk::ReceivedChunk, ProviderFailure>> + Send>>;
 
 pub(crate) async fn stream_provider(
     config: &ResolvedProvider,

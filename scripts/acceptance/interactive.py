@@ -334,14 +334,34 @@ def configure_statusline(client):
             })
             restored.expect(reply, state="Finished")
             footer(restored, lambda line: "Context 178K/193K (92%)" in line and "Cache hit 75%" in line)
+            followup = "Measure a second request."
+            prefix = "Streaming the next measurement."
+            tail = "Generation measured."
+            restored.submit(followup)
+            call = client.provider.next(followup)
+            time.sleep(0.45)
+            with call.streaming_text(prefix, tail, usage={
+                "input_tokens": 106_000, "output_tokens": 120,
+                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+            }):
+                live = restored.expect(prefix)["screen"].splitlines()[-1]
+                assert "Context 178K/193K (92%)" in live, live
+            restored.expect(tail, state="Finished")
+            footer(restored, lambda line: "Context 106K/193K (55%)" in line and bool(
+                re.search(r"\b[0-9]+(?:\.[0-9]+)?[KMB]? TPS\b", line)
+            ))
+            usage = client.snapshot(workspace, client.session(workspace))["usage"]
+            assert usage["generation_output_tokens"] == 120, usage
+            request_elapsed = usage["latest_request"]["elapsed_us"]
+            assert 0 < usage["generation_elapsed_us"] < request_elapsed - 350_000, usage
             restored.request("resize", rows=24, cols=42)
-            footer(restored, lambda line: "Ctx 92%" in line and "Cache 75%" in line)
+            footer(restored, lambda line: "Ctx 55%" in line and "Cache 47%" in line)
             restored.exit_cleanly()
         assert (client.home / "config.toml").read_bytes() == sdk_settings
         client.provider.assert_idle()
     finally:
         settings.unlink(missing_ok=True)
-    print("Status line settings preserved SDK settings. Restored defaults showed measured context and cache on wide and narrow terminals.")
+    print("Status line preserved measured context during generation and timed TPS without the first-output wait.")
 
 
 def preserve_draft_after_interrupt(client):

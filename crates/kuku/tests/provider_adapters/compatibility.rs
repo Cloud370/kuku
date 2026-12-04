@@ -266,7 +266,7 @@ async fn collect_response(
     let mut reports = Vec::new();
     let mut ended = false;
     while let Some(chunk) = stream.next().await {
-        match chunk.unwrap() {
+        match chunk.unwrap().chunk {
             ProviderChunk::TextDelta { text: fragment } => text.push_str(&fragment),
             ProviderChunk::ThinkingDelta { text: fragment } => thinking.push_str(&fragment),
             ProviderChunk::ToolCallStart { index, id, name } => {

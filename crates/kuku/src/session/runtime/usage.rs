@@ -8,7 +8,7 @@ use crate::provider::RequestCost;
 use crate::{Error, ProviderUsage, Result};
 
 use super::record::{Record, State, timestamp};
-use super::{CostTotals, ModelUsageSample, Session, UsageTotals};
+use super::{ContextUsage, CostTotals, ModelUsageSample, Session, UsageTotals};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct SummaryRequest {
@@ -53,6 +53,8 @@ pub(super) struct AgentUsage {
 struct ModelAttempt {
     context_window_tokens: Option<u32>,
     input_limit_tokens: Option<u32>,
+    #[serde(default)]
+    compaction: bool,
     retry: Option<u64>,
     finished: bool,
 }
@@ -79,6 +81,7 @@ impl AgentUsage {
         request: &str,
         context_window_tokens: Option<u32>,
         input_limit_tokens: Option<u32>,
+        compaction: bool,
         usage: &mut UsageTotals,
     ) -> Result<()> {
         if self.attempts.contains_key(request) {
@@ -89,6 +92,7 @@ impl AgentUsage {
             ModelAttempt {
                 context_window_tokens,
                 input_limit_tokens,
+                compaction,
                 ..ModelAttempt::default()
             },
         );
@@ -115,11 +119,12 @@ impl AgentUsage {
         request: &str,
         report: ProviderUsage,
         elapsed_us: Option<u64>,
+        generation_us: Option<u64>,
         cost: RequestCost,
         usage: &mut UsageTotals,
     ) -> Result<()> {
         if !self.attempts.contains_key(request) {
-            self.prepare(request, None, None, usage)?;
+            self.prepare(request, None, None, false, usage)?;
         }
         let attempt = self.attempts.get_mut(request).expect("prepared request");
         if attempt.finished {
@@ -134,6 +139,19 @@ impl AgentUsage {
                 input_limit_tokens: attempt.input_limit_tokens,
                 elapsed_us,
             };
+            if !attempt.compaction
+                && let Some(input_tokens) = report.input_tokens
+            {
+                let context = ContextUsage {
+                    input_tokens,
+                    input_limit_tokens: attempt
+                        .input_limit_tokens
+                        .or(attempt.context_window_tokens)
+                        .filter(|limit| *limit > 0),
+                };
+                self.totals.latest_context = Some(context.clone());
+                usage.latest_context = Some(context);
+            }
             usage.latest_request = Some(latest.clone());
             self.totals.latest_request = Some(latest);
         }
@@ -143,6 +161,11 @@ impl AgentUsage {
             (Some(output), Some(elapsed)) if elapsed > 0 => (output, elapsed),
             _ => (0, 0),
         };
+        let (generation_output_tokens, generation_elapsed_us) =
+            match (report.output_tokens, generation_us) {
+                (Some(output), Some(elapsed)) if output > 0 && elapsed > 0 => (output, elapsed),
+                _ => (0, 0),
+            };
         let (cache_measured_read_tokens, cache_measured_input_tokens) =
             report.cache_input_counts().unwrap_or_default();
         let costs = match cost {
@@ -169,6 +192,8 @@ impl AgentUsage {
             cache_measured_read_tokens,
             measured_output_tokens,
             measured_elapsed_us,
+            generation_output_tokens,
+            generation_elapsed_us,
             costs,
             ..UsageTotals::default()
         };
@@ -272,6 +297,16 @@ pub(super) fn reduce_model_fact(state: &mut State, payload: &EventPayload) -> Re
     let EventPayload::Unknown(value) = payload else {
         return Ok(());
     };
+    if value["kind"] == "runtime.context_segment" {
+        if let Some(agent) = value["agent"]
+            .as_str()
+            .and_then(|address| state.agents.get_mut(address))
+        {
+            agent.snapshot.usage.latest_context = None;
+            agent.model_usage.totals.latest_context = None;
+        }
+        return Ok(());
+    }
     let Some(
         kind @ ("runtime.step_prepared"
         | "runtime.compaction_started"
@@ -344,6 +379,7 @@ pub(super) fn reduce_model_fact(state: &mut State, payload: &EventPayload) -> Re
             value["input_limit_tokens"]
                 .as_u64()
                 .and_then(|limit| u32::try_from(limit).ok()),
+            kind == "runtime.compaction_started",
             usage,
         ),
         "runtime.model_retry" => match value.get("phase").and_then(Value::as_str) {
@@ -355,7 +391,14 @@ pub(super) fn reduce_model_fact(state: &mut State, payload: &EventPayload) -> Re
                 .unwrap_or_default();
             let cost = serde_json::from_value::<Option<RequestCost>>(value["cost"].clone())?
                 .unwrap_or_default();
-            ledger.finish(request, report, value["elapsed_us"].as_u64(), cost, usage)
+            ledger.finish(
+                request,
+                report,
+                value["elapsed_us"].as_u64(),
+                value["generation_us"].as_u64(),
+                cost,
+                usage,
+            )
         }
         _ => unreachable!(),
     }
@@ -440,6 +483,14 @@ fn add_totals(total: &mut UsageTotals, delta: &UsageTotals) -> Result<()> {
             delta.measured_output_tokens,
         ),
         (&mut total.measured_elapsed_us, delta.measured_elapsed_us),
+        (
+            &mut total.generation_output_tokens,
+            delta.generation_output_tokens,
+        ),
+        (
+            &mut total.generation_elapsed_us,
+            delta.generation_elapsed_us,
+        ),
         (
             &mut total.costs.reported_nanodollars,
             delta.costs.reported_nanodollars,
@@ -682,6 +733,7 @@ mod tests {
             let turn = begin_turn(&mut store, agent);
             let measurement = json!({
                 "kind": "runtime.model_usage", "elapsed_us": 1_000_000,
+                "generation_us": 500_000,
                 "usage": {"output_tokens": output}
             });
             model_fact(&mut store, agent, turn, "req_1", measurement.clone());
@@ -705,13 +757,14 @@ mod tests {
         let running = Session::read_view(&path, "main").unwrap().snapshot.usage;
         assert_eq!(None, running.output_tokens_per_second());
         assert_eq!(Some(40.0), running.average_output_tokens_per_second());
+        assert_eq!(Some(80.0), running.average_generation_tokens_per_second());
 
-        for (request, output, elapsed) in [
-            ("req_1", Some(8), Some(3_000_000)),
-            ("req_2", Some(0), Some(2_000_000)),
-            ("req_3", Some(50), None),
-            ("req_4", Some(50), Some(0)),
-            ("req_5", None, Some(5_000_000)),
+        for (request, output, elapsed, generation) in [
+            ("req_1", Some(8), Some(3_000_000), Some(2_000_000)),
+            ("req_2", Some(0), Some(2_000_000), Some(2_000_000)),
+            ("req_3", Some(50), None, None),
+            ("req_4", Some(50), Some(0), Some(0)),
+            ("req_5", None, Some(5_000_000), Some(4_000_000)),
         ] {
             model_fact(
                 &mut store,
@@ -720,6 +773,7 @@ mod tests {
                 request,
                 json!({
                     "kind": "runtime.model_usage", "elapsed_us": elapsed,
+                    "generation_us": generation,
                     "usage": {"output_tokens": output}
                 }),
             );
@@ -729,12 +783,77 @@ mod tests {
         assert_eq!(48, main.measured_output_tokens);
         assert_eq!(6_000_000, main.measured_elapsed_us);
         assert_eq!(Some(8.0), main.average_output_tokens_per_second());
+        assert_eq!(Some(19.2), main.average_generation_tokens_per_second());
         assert_eq!(None, main.output_tokens_per_second());
         let reviewer = Session::read_view(&path, "reviewer")
             .unwrap()
             .snapshot
             .usage;
         assert_eq!(Some(0.0), reviewer.average_output_tokens_per_second());
+        assert_eq!(None, reviewer.average_generation_tokens_per_second());
+    }
+
+    #[test]
+    fn replays_context_while_a_step_is_pending_and_until_the_context_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut store = EventStore::open(&path).unwrap();
+        create_agent(&mut store, "main");
+        let turn = begin_turn(&mut store, "main");
+        let read_usage = || Session::read_view(&path, "main").unwrap().snapshot.usage;
+        let prepared = json!({
+            "kind": "runtime.step_prepared", "context_window_tokens": 200
+        });
+        model_fact(&mut store, "main", turn, "req_1", prepared.clone());
+        model_fact(
+            &mut store,
+            "main",
+            turn,
+            "req_1",
+            json!({
+                "kind": "runtime.model_usage", "usage": {"input_tokens": 20}
+            }),
+        );
+        model_fact(&mut store, "main", turn, "req_2", prepared);
+        let running = read_usage();
+        assert_eq!(Some(10.0), running.context_percent());
+        assert!(running.latest_request.is_none());
+
+        model_fact(
+            &mut store,
+            "main",
+            turn,
+            "req_2",
+            json!({
+                "kind": "runtime.model_usage", "usage": {"output_tokens": 5}
+            }),
+        );
+        model_fact(
+            &mut store,
+            "main",
+            turn,
+            "compact_1",
+            json!({
+                "kind": "runtime.compaction_started"
+            }),
+        );
+        model_fact(
+            &mut store,
+            "main",
+            turn,
+            "compact_1",
+            json!({
+                "kind": "runtime.model_usage", "usage": {"input_tokens": 300}
+            }),
+        );
+        assert_eq!(Some(10.0), read_usage().context_percent());
+
+        store
+            .append(EventPayload::Unknown(json!({
+                "kind": "runtime.context_segment", "agent": "main"
+            })))
+            .unwrap();
+        assert!(read_usage().latest_context.is_none());
     }
 
     #[test]

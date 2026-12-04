@@ -230,13 +230,13 @@ pub(super) async fn preflight_stream(
         let Some(item) = item else { break };
         match item {
             Err(failure) => return Err(PreflightError::Failure(failure)),
-            Ok(ProviderChunk::ServerError { code, message }) => {
-                return Err(PreflightError::Failure(classify_stream_error(
-                    &code, &message,
-                )));
-            }
-            Ok(chunk) => {
-                let is_stream_start = matches!(&chunk, ProviderChunk::StreamStart { .. });
+            Ok(received) => {
+                if let ProviderChunk::ServerError { code, message } = &received.chunk {
+                    return Err(PreflightError::Failure(classify_stream_error(
+                        code, message,
+                    )));
+                }
+                let is_stream_start = matches!(&received.chunk, ProviderChunk::StreamStart { .. });
                 if is_stream_start && saw_stream_start {
                     return Err(PreflightError::Failure(
                         crate::provider::prepare::invalid_response(
@@ -244,7 +244,7 @@ pub(super) async fn preflight_stream(
                         ),
                     ));
                 }
-                prefix.push(Ok(chunk));
+                prefix.push(Ok(received));
                 if is_stream_start {
                     saw_stream_start = true;
                 } else {

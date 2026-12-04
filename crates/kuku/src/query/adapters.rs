@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc, watch};
@@ -7,6 +8,7 @@ use tokio_stream::StreamExt;
 
 use crate::adapter::{RegisteredTool, ToolCancellation, ToolOutput, ToolStatus};
 use crate::permission::ToolAuthorization;
+use crate::provider::chunk::ReceivedChunk;
 use crate::provider::types::{
     PreparedProviderRequest, ProviderFailure, ProviderFailureKind, ResolvedProvider,
 };
@@ -50,7 +52,14 @@ pub(super) async fn model_stream(
         correlation_id: prepared.correlation_id.clone(),
     };
     let stream = adapter.stream(request).await.map_err(model_failure)?;
-    Ok(Box::pin(stream.map(|result| result.map_err(model_failure))))
+    Ok(Box::pin(stream.map(|result| {
+        result
+            .map(|chunk| ReceivedChunk {
+                chunk,
+                received_at: Instant::now(),
+            })
+            .map_err(model_failure)
+    })))
 }
 
 fn model_failure(error: crate::Error) -> ProviderFailure {

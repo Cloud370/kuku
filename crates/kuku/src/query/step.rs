@@ -113,14 +113,15 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
         output_tokens_total: usage.as_ref().and_then(|usage| usage.output_tokens),
     };
     if let Some(execution) = pending.query.runtime_execution {
-        let elapsed_us = request_timing
-            .filter(|_| terminal_measured)
-            .and_then(|timing| timing.elapsed_us);
+        let timing = request_timing.filter(|_| terminal_measured);
+        let elapsed_us = timing.as_ref().and_then(|timing| timing.elapsed_us);
+        let generation_us = timing.and_then(|timing| timing.generation.elapsed_us());
         let cost = accounting.cost(usage.as_ref().filter(|_| terminal_measured));
         let measurement = EventPayload::Unknown(serde_json::json!({
             "kind": "runtime.model_usage", "ts": now_timestamp()?,
             "agent": pending.conversation.as_str(), "turn": pending.turn,
             "request_id": request_id, "attempt": provider_attempt, "usage": usage, "elapsed_us": elapsed_us, "cost": cost,
+            "generation_us": generation_us,
         }));
         super::provider::runtime_session(&pending, execution)?.commit_model_facts(
             pending.conversation.as_str(),

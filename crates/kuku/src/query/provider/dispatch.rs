@@ -275,6 +275,7 @@ pub(super) async fn dispatch_provider_step(
                 request_timing: Some(RequestTiming {
                     started,
                     elapsed_us: None,
+                    generation: Default::default(),
                 }),
                 lead_events,
                 handoff_detector: if handoff_active {

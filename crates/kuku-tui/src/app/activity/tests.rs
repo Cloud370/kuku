@@ -730,6 +730,10 @@ fn new_step_or_configuration_hides_the_previous_request_sample() {
         let mut app = connected();
         app.select(app.active.clone(), true, String::new());
         let mut measured = usage_snapshot(&app, 6, Some(50));
+        measured.agent.usage.latest_context = Some(kuku::ContextUsage {
+            input_tokens: 50,
+            input_limit_tokens: Some(100),
+        });
         measured.agent.usage.latest_request = Some(
             serde_json::from_value(json!({
                 "input_tokens":50,"output_tokens":20,"input_limit_tokens":100,"elapsed_us":20_000

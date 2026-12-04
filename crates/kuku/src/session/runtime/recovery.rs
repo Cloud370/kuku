@@ -13,8 +13,12 @@ use super::jobs::JobReplay;
 use super::record::{AgentState, State};
 use super::{InputStatus, reduce_event, retention};
 
+// Packed projections are rebuilt from the journal when their derived fields change.
+const PROJECTION_VERSION: u8 = 1;
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Projection {
+    version: u8,
     id: String,
     pub(super) state: State,
     pub(super) startup: StartupCache,
@@ -24,6 +28,7 @@ pub(super) struct Projection {
 impl Projection {
     fn new(output_dir: &Path, id: &str, max_bytes: usize) -> Result<Self> {
         Ok(Self {
+            version: PROJECTION_VERSION,
             id: id.into(),
             state: State {
                 outputs: retention::OutputStore::recover(output_dir)?,
@@ -44,7 +49,8 @@ impl Projection {
                 let Ok(mut projected) = serde_json::from_str::<Self>(bytes.get()) else {
                     return Ok(false);
                 };
-                if projected.id != self.id
+                if projected.version != PROJECTION_VERSION
+                    || projected.id != self.id
                     || required_startup_limit
                         .is_some_and(|limit| !projected.startup.accepts_limit(limit))
                 {
@@ -103,6 +109,7 @@ pub(super) fn report_pack_failure(data_dir: &Path, id: &str, error: impl std::fm
 
 #[derive(Deserialize)]
 struct StateCheckpoint {
+    version: u8,
     state: State,
     jobs: JobReplay,
 }
@@ -152,6 +159,9 @@ fn recover_state(
                 let Ok(mut saved) = serde_json::from_str::<StateCheckpoint>(raw.get()) else {
                     return Ok(false);
                 };
+                if saved.version != PROJECTION_VERSION {
+                    return Ok(false);
+                }
                 let mut outputs = std::mem::take(&mut state.outputs);
                 outputs.restore_ownership(std::mem::take(&mut saved.state.outputs));
                 saved.state.outputs = outputs;

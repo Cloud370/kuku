@@ -1,3 +1,7 @@
+use std::time::Instant;
+
+use crate::event::ModelStopReason;
+
 /// Provider-neutral streaming chunk.
 /// Each adapter normalizes its native SSE into these variants.
 #[derive(Debug, Clone)]
@@ -45,4 +49,8 @@ pub enum ProviderChunk {
     /// The stream ended normally.
     StreamEnd,
 }
-use crate::event::ModelStopReason;
+
+pub(crate) struct ReceivedChunk {
+    pub(crate) chunk: ProviderChunk,
+    pub(crate) received_at: Instant,
+}

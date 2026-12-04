@@ -77,8 +77,12 @@ fn measured_usage() -> UsageTotals {
         },
         "cache_measured_input_tokens": 129_000_000,
         "cache_measured_read_tokens": 96_750_000,
-        "measured_output_tokens": 920,
-        "measured_elapsed_us": 50_000_000,
+        "generation_output_tokens": 920,
+        "generation_elapsed_us": 50_000_000,
+        "latest_context": {
+            "input_tokens": 89_000,
+            "input_limit_tokens": 100_000,
+        },
         "latest_request": {
             "input_tokens": 89_000,
             "output_tokens": 400,
@@ -585,7 +589,7 @@ fn selected_agent_metrics_change_with_the_address_and_custom_order() {
 }
 
 #[test]
-fn next_step_hides_stale_context_and_retains_average_throughput() {
+fn next_step_retains_measured_context_and_average_throughput() {
     let mut app = connected_app();
     load_agent(&mut app, "running", 0, Value::Null, measured_usage());
     let statusline = StatusLine::parse("context,tokens_in,tokens_out,cache,tps").unwrap();
@@ -596,7 +600,7 @@ fn next_step_hides_stale_context_and_retains_average_throughput() {
     app.update(Update::Observation(app.selection(), step));
     let rows = screen(&mut app, &statusline, 80, 20);
     assert_eq!(
-        "Context — · 129M in · 210K out · Cache hit 75% · 18.4 TPS",
+        "Context 89% used · 129M in · 210K out · Cache hit 75% · 18.4 TPS",
         rows[19].trim()
     );
 }
@@ -617,20 +621,16 @@ fn known_zero_measurements_have_distinct_labels_from_missing_metrics() {
         "output_reported_requests": 2,
         "cache_measured_input_tokens": 100,
         "cache_measured_read_tokens": 0,
-        "measured_output_tokens": 0,
-        "measured_elapsed_us": 1_000_000,
-        "latest_request": {
+        "latest_context": {
             "input_tokens": 0,
-            "output_tokens": 0,
             "input_limit_tokens": 100_000,
-            "elapsed_us": 1_000_000,
         },
     }))
     .unwrap();
     load_agent(&mut app, "idle", 0, Value::Null, usage);
     let rows = screen(&mut app, &statusline, 80, 20);
     assert_eq!(
-        "Context 0% used · 0 out · Cache hit 0% · 0 TPS",
+        "Context 0% used · 0 out · Cache hit 0% · — TPS",
         rows[19].trim()
     );
 }

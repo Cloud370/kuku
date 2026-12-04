@@ -365,7 +365,7 @@ impl Field {
                     Segment::model(single_line(&label), None, None, None, 0)
                 }
             }
-            Self::Context => context(app.pane().current_request_usage(), compact, custom),
+            Self::Context => context(usage, compact, custom),
             Self::InputTokens => tokens(
                 usage.and_then(|usage| usage.input_tokens),
                 usage.is_some_and(UsageTotals::input_tokens_complete),
@@ -400,7 +400,7 @@ impl Field {
                 Segment::metric(costs.flatten(), "—")
             }
             Self::Throughput => Segment::measurement(
-                usage.and_then(UsageTotals::average_output_tokens_per_second),
+                usage.and_then(UsageTotals::average_generation_tokens_per_second),
                 "— TPS",
                 tokens_per_second,
             ),
@@ -410,16 +410,19 @@ impl Field {
 }
 
 fn context(usage: Option<&UsageTotals>, compact: bool, custom: bool) -> Segment {
-    let measure = usage.and_then(|usage| {
-        let request = usage.latest_request.as_ref()?;
-        Some((
-            usage.context_percent()?,
-            request.input_tokens?,
-            request.input_limit_tokens?,
-        ))
-    });
-    let Some((percent, input, window)) = measure else {
+    let label = if compact { "Ctx" } else { "Context" };
+    let Some(sample) = usage.and_then(|usage| usage.latest_context.as_ref()) else {
         return Segment::metric(None, if compact { "Ctx —" } else { "Context —" });
+    };
+    let (Some(percent), Some(limit)) = (sample.percent(), sample.input_limit_tokens) else {
+        return Segment::labels(
+            vec![format!(
+                "{label} {}",
+                compact_token_count(sample.input_tokens)
+            )],
+            USAGE,
+            Priority::Metric,
+        );
     };
     let mut labels = vec![if compact {
         format!("Ctx {percent:.0}%")
@@ -429,8 +432,8 @@ fn context(usage: Option<&UsageTotals>, compact: bool, custom: bool) -> Segment 
     if !compact && !custom {
         labels.push(format!(
             "Context {}/{} ({percent:.0}%)",
-            compact_token_count(input),
-            compact_token_count(u64::from(window)),
+            compact_token_count(sample.input_tokens),
+            compact_token_count(u64::from(limit)),
         ));
     }
     Segment::labels(labels, USAGE, Priority::Metric)

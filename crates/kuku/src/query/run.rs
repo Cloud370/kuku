@@ -360,7 +360,7 @@ impl Run {
     ) -> Result<Option<UiEvent>> {
         use tokio_stream::StreamExt;
         loop {
-            let chunk = tokio::select! {
+            let received = tokio::select! {
                 chunk = streaming.stream.next() => match chunk {
                     Some(Ok(chunk)) => chunk,
                     Some(Err(failure)) => {
@@ -387,7 +387,12 @@ impl Run {
                 continue;
             }
 
-            match chunk {
+            if let Some(timing) = &mut streaming.request_timing {
+                timing
+                    .generation
+                    .observe(&received.chunk, received.received_at);
+            }
+            match received.chunk {
                 ProviderChunk::StreamStart { request_id: rid } => {
                     if streaming.stop_reason.is_some() || streaming.provider_request_id.is_some() {
                         streaming.terminal_stream_invalid = true;
