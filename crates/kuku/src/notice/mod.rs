@@ -4,4 +4,6 @@ pub(crate) mod types;
 
 pub(crate) use assembly::{NoticeAssemblyInput, build_runtime_notices};
 pub(crate) use render::render_notice_body;
-pub(crate) use types::{ContextHeadroom, compute_context_headroom};
+pub(crate) use types::ContextHeadroom;
+#[cfg(test)]
+pub(crate) use types::compute_context_headroom;

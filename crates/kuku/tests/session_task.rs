@@ -21,7 +21,7 @@ async fn example_separates_request_bytes_from_context_tokens_and_reports_settlem
     prepare(
         root,
         &server,
-        &"A line of example task input.\n".repeat(1024),
+        &"A line of example task input.\n".repeat(640),
     );
     let response = common::openai_sse_response(json!({
         "choices": [{"message": {"content": "done"}, "finish_reason": "stop"}],

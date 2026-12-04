@@ -215,6 +215,7 @@ context_window = 8192
     assert_eq!(2, models["models"].as_array().unwrap().len());
     assert_eq!("vendor/fixture.v2", models["models"][0]["model"]);
     assert_eq!("vendor/fixture.v3", models["models"][1]["model"]);
+    assert!(models["models"][1]["selection"]["context_window_tokens"].is_null());
 
     let move_to_other = r#"
 delete = ["provider.work", "model.work"]

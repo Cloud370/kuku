@@ -490,7 +490,7 @@ fn queued_receipt_before_snapshot(text: &str) -> (App, Box<kuku_client::Snapshot
         "session_id":app.active.session,"workspace":app.workspace,"cursor":7,
         "agent":{"address":"main","creation_event_id":1,"status":"running","config":{},"pending_inputs":1,
                  "usage":{"model_requests":0,"unreported_requests":0}},
-        "agents":[],
+        "session_costs":kuku_client::SessionCostSummary::default(), "agents":[],
         "pending":[{"receipt":receipt,"input":input}]
     }))
     .unwrap();
@@ -850,7 +850,7 @@ fn escape_from_running_history_focus_returns_to_composer_before_interrupting() {
             "session_id": app.active.session,
             "workspace": app.workspace,
             "cursor": 100,
-            "agents": [],
+            "session_costs":kuku_client::SessionCostSummary::default(), "agents": [],
             "pending": [],
             "progress": null,
             "agent": {
@@ -1098,7 +1098,7 @@ fn obsolete_message_commands_are_absent_from_picker() {
         "workspace": app.workspace,
         "cursor": 4,
         "pending": [],
-        "agents": [],
+        "session_costs":kuku_client::SessionCostSummary::default(), "agents": [],
         "agent": {
             "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": "idle", "pending_inputs": 0,
             "last_output": null,

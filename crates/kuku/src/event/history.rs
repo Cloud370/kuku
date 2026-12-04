@@ -72,11 +72,11 @@ pub(crate) fn event_turn(payload: &EventPayload) -> Option<u64> {
 
 pub(crate) fn event_conversation(payload: &EventPayload) -> Option<&str> {
     match payload {
+        EventPayload::ToolCall { conversation, .. }
+        | EventPayload::ToolResult { conversation, .. } => conversation.as_deref(),
         EventPayload::ModelResponse { conversation, .. }
         | EventPayload::ModelError { conversation, .. }
-        | EventPayload::ToolCall { conversation, .. }
-        | EventPayload::ToolResult { conversation, .. } => conversation.as_deref(),
-        EventPayload::PromptSnapshot { conversation, .. }
+        | EventPayload::PromptSnapshot { conversation, .. }
         | EventPayload::MessageUser { conversation, .. }
         | EventPayload::MessageAssistant { conversation, .. }
         | EventPayload::TurnStarted { conversation, .. }

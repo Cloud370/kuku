@@ -67,7 +67,7 @@ fn rebuilds_and_assembles_context_from_events_and_explicit_sources() {
         .unwrap();
     store
         .append(EventPayload::ModelResponse {
-            conversation: None,
+            conversation: "main".into(),
             turn: 1,
             ts: "2026-05-13T00:00:01Z".to_string(),
             request_id: "req_1".to_string(),
@@ -347,7 +347,7 @@ fn rebuilds_multi_group_tool_history_at_crate_boundary() {
         .unwrap();
     store
         .append(EventPayload::ModelResponse {
-            conversation: None,
+            conversation: "main".into(),
             turn: 1,
             ts: "2026-05-13T00:00:01Z".to_string(),
             request_id: "req_1".to_string(),
@@ -401,7 +401,7 @@ fn rebuilds_multi_group_tool_history_at_crate_boundary() {
         .unwrap();
     store
         .append(EventPayload::ModelResponse {
-            conversation: None,
+            conversation: "main".into(),
             turn: 1,
             ts: "2026-05-13T00:00:05Z".to_string(),
             request_id: "req_2".to_string(),
@@ -706,7 +706,7 @@ fn rebuild_history_ignores_context_source_facts_and_respects_handoff_cutoff() {
         kuku::event::StoredEvent {
             id: 3,
             payload: EventPayload::ModelResponse {
-                conversation: None,
+                conversation: "main".into(),
                 turn: 1,
                 ts: "2026-05-18T00:00:02Z".to_string(),
                 request_id: "req_1".to_string(),
@@ -743,7 +743,7 @@ fn rebuild_history_ignores_context_source_facts_and_respects_handoff_cutoff() {
         kuku::event::StoredEvent {
             id: 6,
             payload: EventPayload::ModelResponse {
-                conversation: None,
+                conversation: "main".into(),
                 turn: 2,
                 ts: "2026-05-18T00:00:05Z".to_string(),
                 request_id: "req_2".to_string(),
@@ -853,27 +853,6 @@ fn conversation_skill_binding_is_stable() {
         "names": ["review"],
         "hash": "sha256:registry-v1"
     });
-    let skill_registry_v2 = json!({
-        "definitions": {
-            "review": {
-                "name": "review",
-                "description": "Review carefully",
-                "instructions": "Review skill instructions v2.",
-                "source": "project",
-                "hash": "sha256:v2",
-                "source_path": "/skills/review",
-                "allowed_tools": null,
-                "disallowed_tools": null,
-                "max_turns": null,
-                "model": null,
-                "license": null,
-                "compatibility": null,
-                "metadata": null
-            }
-        },
-        "names": ["review"],
-        "hash": "sha256:registry-v2"
-    });
     let events = vec![
         kuku::event::StoredEvent {
             id: 1,
@@ -924,7 +903,7 @@ fn conversation_skill_binding_is_stable() {
                 conversation: "main".to_string(),
                 turn: 2,
                 ts: "2026-06-09T00:00:01Z".to_string(),
-                registry: skill_registry_v2,
+                catalog_id: "second-fixture".into(),
                 bootstrap_loaded: vec!["review".to_string()],
             },
         },

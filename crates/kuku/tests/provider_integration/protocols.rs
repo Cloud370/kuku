@@ -700,7 +700,7 @@ async fn openai_responses_length_recovery_keeps_original_input_and_optional_limi
         let settings = common::set_test_model(&mut config, "openai", "test-responses");
         settings.max_output_tokens = None;
         if limit.is_some() {
-            settings.context_window = 10_000;
+            settings.context_window = Some(16_000);
         }
         let mut request = query("finish the responses task")
             .connection("openai")

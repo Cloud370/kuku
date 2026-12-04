@@ -40,7 +40,11 @@ impl Settings {
         }
         let max_output_tokens = number(args, "max-output-tokens", 32_768_u32)?;
         for model in config.models.values_mut() {
-            model.context_window = model.context_window.min(max_context_tokens);
+            model.context_window = Some(
+                model
+                    .context_window
+                    .map_or(max_context_tokens, |window| window.min(max_context_tokens)),
+            );
         }
         config.handoff.enabled = false;
         config.plugin.enabled = false;
@@ -435,7 +439,7 @@ fn facts(session: &Session) -> Result<(u64, BTreeMap<String, Facts>), AnyError> 
                     (conversation.as_deref().unwrap_or("main"), "tool_results")
                 }
                 EventPayload::ModelResponse { conversation, .. } => {
-                    (conversation.as_deref().unwrap_or("main"), "model_responses")
+                    (conversation.as_str(), "model_responses")
                 }
                 EventPayload::TurnCompleted { conversation, .. } => {
                     (conversation.as_str(), "turns_completed")

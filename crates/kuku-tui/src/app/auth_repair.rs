@@ -166,7 +166,7 @@ mod tests {
             "agent":{"address":"main", "creation_event_id":1, "status":"running", "turn":7,
                 "execution_id":5, "config":{}, "pending_inputs":0,
                 "usage":{"model_requests":1,"unreported_requests":0}},
-            "agents":[], "pending":[], "progress":null
+            "session_costs":kuku_client::SessionCostSummary::default(), "agents":[], "pending":[], "progress":null
         }))
         .unwrap();
         app.update(Update::Loaded(

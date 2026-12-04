@@ -224,7 +224,7 @@ mod tests {
                 "session_id":app.active.session,
                 "workspace":app.workspace,
                 "cursor":cursor,
-                "agents":[],
+                "session_costs":kuku_client::SessionCostSummary::default(), "agents":[],
                 "pending":[],
                 "progress":null,
                 "agent":{
@@ -423,7 +423,7 @@ mod tests {
         assert!(reopened.pane().deliveries.rows().is_empty());
         let state = serde_json::from_value(json!({
             "session_id":command.target.session_id,"workspace":command.target.workspace,
-            "cursor":14,"agents":[],"pending":[],
+            "cursor":14,"session_costs":kuku_client::SessionCostSummary::default(), "agents":[],"pending":[],
             "agent":{"address":"main","creation_event_id":1,"status":"running","config":{},"pending_inputs":0,"turn":13},
         }))
         .unwrap();
@@ -999,6 +999,7 @@ impl App {
                     self.select(address, true, title);
                 }
             }
+            Action::SetContextLimit { .. } => self.message("Context input limit updated"),
             Action::Configure { config } => {
                 let route_changed = self
                     .panes

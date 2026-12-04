@@ -2,11 +2,11 @@ use kuku::event::{EventPayload, StoredEvent};
 
 pub(crate) fn event_conversation(payload: &EventPayload) -> Option<&str> {
     match payload {
+        EventPayload::ToolCall { conversation, .. }
+        | EventPayload::ToolResult { conversation, .. } => conversation.as_deref(),
         EventPayload::ModelResponse { conversation, .. }
         | EventPayload::ModelError { conversation, .. }
-        | EventPayload::ToolCall { conversation, .. }
-        | EventPayload::ToolResult { conversation, .. } => conversation.as_deref(),
-        EventPayload::PromptSnapshot { conversation, .. }
+        | EventPayload::PromptSnapshot { conversation, .. }
         | EventPayload::MessageUser { conversation, .. }
         | EventPayload::MessageAssistant { conversation, .. }
         | EventPayload::TurnStarted { conversation, .. }
@@ -104,34 +104,13 @@ fn event_details(payload: &EventPayload, verbose: bool) -> String {
             "from={from_request_id}  retry={to_request_id}  attempt={attempt}/{max_attempts}"
         ),
         EventPayload::ContextSkills {
-            registry,
+            catalog_id,
             bootstrap_loaded,
             ..
-        } => {
-            if let Some(snapshot) = registry.get("snapshot").and_then(|value| value.as_str()) {
-                return format!(
-                    "snapshot={snapshot}  bootstrap_loaded={}",
-                    bootstrap_loaded.len()
-                );
-            }
-            let skill_count = registry
-                .get("names")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            if verbose {
-                let hash = registry.get("hash").and_then(|v| v.as_str()).unwrap_or("");
-                format!(
-                    "skills={skill_count}  bootstrap_loaded={}  hash={hash}",
-                    bootstrap_loaded.len(),
-                )
-            } else {
-                format!(
-                    "skills={skill_count}  bootstrap_loaded={}",
-                    bootstrap_loaded.len()
-                )
-            }
-        }
+        } => format!(
+            "snapshot={catalog_id}  bootstrap_loaded={}",
+            bootstrap_loaded.len()
+        ),
         EventPayload::ToolCall {
             tool,
             args,
@@ -313,7 +292,7 @@ mod tests {
                 conversation: "main".into(),
                 turn: 1,
                 ts: "t".into(),
-                registry: serde_json::json!({"snapshot": "1234abcd"}),
+                catalog_id: "1234abcd".into(),
                 bootstrap_loaded: Vec::new(),
             },
         };
@@ -338,7 +317,7 @@ mod tests {
             StoredEvent {
                 id: 2,
                 payload: EventPayload::ModelResponse {
-                    conversation: None,
+                    conversation: "main".into(),
                     turn: 1,
                     ts: "t1".to_string(),
                     request_id: "req_1".to_string(),
@@ -365,7 +344,7 @@ mod tests {
             StoredEvent {
                 id: 3,
                 payload: EventPayload::ModelResponse {
-                    conversation: None,
+                    conversation: "main".into(),
                     turn: 1,
                     ts: "t3".to_string(),
                     request_id: "req_2".to_string(),

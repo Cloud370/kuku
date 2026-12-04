@@ -44,11 +44,11 @@ pub enum EventPayload {
         conversation: String,
         turn: u64,
         ts: String,
-        registry: Value,
+        catalog_id: String,
         bootstrap_loaded: Vec<String>,
     },
     ModelResponse {
-        conversation: Option<String>,
+        conversation: String,
         turn: u64,
         ts: String,
         request_id: String,
@@ -59,7 +59,7 @@ pub enum EventPayload {
         output_tokens_total: Option<u64>,
     },
     ModelError {
-        conversation: Option<String>,
+        conversation: String,
         turn: u64,
         ts: String,
         request_id: String,
@@ -145,10 +145,8 @@ pub enum EventPayload {
     },
     SessionCreated {
         ts: String,
-        schema_version: u32,
         session_id: String,
         created_at: String,
-        kuku_version: String,
         default_model: Option<crate::config::ModelRef>,
     },
     PromptSnapshot {
@@ -274,12 +272,12 @@ impl EventPayload {
                 conversation: string_field(object, "conversation")?,
                 turn: u64_field(object, "turn")?,
                 ts: string_field(object, "ts")?,
-                registry: object.get("registry")?.clone(),
+                catalog_id: string_field(object, "catalog_id")?,
                 bootstrap_loaded: serde_json::from_value(object.get("bootstrap_loaded")?.clone())
                     .ok()?,
             }),
             "model.response" => Some(Self::ModelResponse {
-                conversation: optional_string_field(object, "conversation"),
+                conversation: string_field(object, "conversation")?,
                 turn: u64_field(object, "turn")?,
                 ts: string_field(object, "ts")?,
                 request_id: string_field(object, "request_id")?,
@@ -290,7 +288,7 @@ impl EventPayload {
                 output_tokens_total: optional_u64_field(object, "output_tokens_total"),
             }),
             "model.error" => Some(Self::ModelError {
-                conversation: optional_string_field(object, "conversation"),
+                conversation: string_field(object, "conversation")?,
                 turn: u64_field(object, "turn")?,
                 ts: string_field(object, "ts")?,
                 request_id: string_field(object, "request_id")?,
@@ -376,10 +374,8 @@ impl EventPayload {
             }),
             "session.created" => Some(Self::SessionCreated {
                 ts: string_field(object, "ts")?,
-                schema_version: u32_field(object, "schema_version")?,
                 session_id: string_field(object, "session_id")?,
                 created_at: string_field(object, "created_at")?,
-                kuku_version: string_field(object, "kuku_version")?,
                 default_model: match object.get("default_model") {
                     Some(value) => serde_json::from_value(value.clone()).ok()?,
                     None => None,
@@ -483,19 +479,15 @@ impl EventPayload {
             Self::Unknown(value) => Ok(value.clone()),
             Self::SessionCreated {
                 ts,
-                schema_version,
                 session_id,
                 created_at,
-                kuku_version,
                 default_model,
             } => Ok(serde_json::json!({
                 "id": id,
                 "ts": ts,
                 "kind": "session.created",
-                "schema_version": schema_version,
                 "session_id": session_id,
                 "created_at": created_at,
-                "kuku_version": kuku_version,
                 "default_model": default_model,
             })),
             Self::ContextSources {
@@ -517,7 +509,7 @@ impl EventPayload {
                 conversation,
                 turn,
                 ts,
-                registry,
+                catalog_id,
                 bootstrap_loaded,
             } => Ok(serde_json::json!({
                 "id": id,
@@ -525,7 +517,7 @@ impl EventPayload {
                 "kind": "context.skills",
                 "conversation": conversation,
                 "turn": turn,
-                "registry": registry,
+                "catalog_id": catalog_id,
                 "bootstrap_loaded": bootstrap_loaded,
             })),
             Self::TurnStarted {
@@ -590,9 +582,7 @@ impl EventPayload {
                 map.insert("turn".into(), Value::from(*turn));
                 map.insert("request_id".into(), Value::from(request_id.clone()));
                 map.insert("text".into(), Value::from(text.clone()));
-                if let Some(conversation) = conversation {
-                    map.insert("conversation".into(), Value::from(conversation.clone()));
-                }
+                map.insert("conversation".into(), Value::from(conversation.clone()));
                 if let Some(thinking) = thinking {
                     map.insert("thinking".into(), Value::from(thinking.clone()));
                 }
@@ -629,9 +619,7 @@ impl EventPayload {
                 map.insert("request_id".into(), Value::from(request_id.clone()));
                 map.insert("error_kind".into(), Value::from(kind.clone()));
                 map.insert("message".into(), Value::from(message.clone()));
-                if let Some(conversation) = conversation {
-                    map.insert("conversation".into(), Value::from(conversation.clone()));
-                }
+                map.insert("conversation".into(), Value::from(conversation.clone()));
                 Ok(Value::Object(map))
             }
             Self::ModelRecovery {

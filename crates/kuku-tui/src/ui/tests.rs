@@ -169,7 +169,7 @@ fn snapshot(
             "workspace": app.workspace,
             "cursor": 52,
             "pending": [],
-            "agents": [],
+            "session_costs":kuku_client::SessionCostSummary::default(), "agents": [],
             "selection": null,
             "agent": {
                 "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": status, "pending_inputs": 0,

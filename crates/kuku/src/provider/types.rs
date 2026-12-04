@@ -105,6 +105,8 @@ impl fmt::Display for SecretString {
     }
 }
 
+pub(crate) const DEFAULT_CONTEXT_LIMIT: u32 = 256_000;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ResolvedProvider {
     pub(crate) connection_name: String,
@@ -113,6 +115,8 @@ pub(crate) struct ResolvedProvider {
     pub(crate) base_url: String,
     pub(crate) api_key: SecretString,
     pub(crate) max_context_tokens: u32,
+    pub(crate) route_context_window: Option<u32>,
+    pub(crate) route_max_input_tokens: Option<u32>,
     pub(crate) max_output_tokens: Option<u32>,
     pub(crate) output: RequestedOutput,
     pub(crate) think_level: crate::config::ThinkLevel,
@@ -148,7 +152,9 @@ impl Default for ResolvedProvider {
             model: "test-model".into(),
             base_url: "http://localhost".into(),
             api_key: SecretString::new(""),
-            max_context_tokens: 200_000,
+            max_context_tokens: DEFAULT_CONTEXT_LIMIT,
+            route_context_window: None,
+            route_max_input_tokens: None,
             max_output_tokens: None,
             output: RequestedOutput::Text,
             think_level: crate::config::ThinkLevel::Off,

@@ -64,10 +64,8 @@ async fn resumed_turn_restores_persisted_skill_snapshot_instead_of_live_disk() {
     store
         .append(EventPayload::SessionCreated {
             ts: "2026-06-07T00:00:00Z".to_string(),
-            schema_version: 2,
             session_id: session_id.to_string(),
             created_at: "2026-06-07T00:00:00Z".to_string(),
-            kuku_version: env!("CARGO_PKG_VERSION").to_string(),
             default_model: None,
         })
         .unwrap();
@@ -95,7 +93,12 @@ async fn resumed_turn_restores_persisted_skill_snapshot_instead_of_live_disk() {
             conversation: "main".to_string(),
             turn: 1,
             ts: "2026-06-07T00:00:03Z".to_string(),
-            registry: serde_json::to_value(&persisted_registry).unwrap(),
+            catalog_id: crate::skill::session::persist_catalog(
+                kuku_home.path(),
+                &persisted_registry,
+                None,
+            )
+            .unwrap(),
             bootstrap_loaded: vec![],
         })
         .unwrap();
@@ -190,10 +193,8 @@ async fn resumed_turn_ignores_new_bootstrap_skill_input_and_restores_snapshot() 
     store
         .append(EventPayload::SessionCreated {
             ts: "2026-06-07T00:00:00Z".to_string(),
-            schema_version: 2,
             session_id: session_id.to_string(),
             created_at: "2026-06-07T00:00:00Z".to_string(),
-            kuku_version: env!("CARGO_PKG_VERSION").to_string(),
             default_model: None,
         })
         .unwrap();
@@ -221,7 +222,12 @@ async fn resumed_turn_ignores_new_bootstrap_skill_input_and_restores_snapshot() 
             conversation: "main".to_string(),
             turn: 1,
             ts: "2026-06-07T00:00:02Z".to_string(),
-            registry: serde_json::to_value(&persisted_registry).unwrap(),
+            catalog_id: crate::skill::session::persist_catalog(
+                kuku_home.path(),
+                &persisted_registry,
+                None,
+            )
+            .unwrap(),
             bootstrap_loaded: vec!["resume-skill".to_string()],
         })
         .unwrap();
@@ -301,10 +307,8 @@ async fn resumed_turn_restores_bootstrap_skill_body_from_snapshot() {
     store
         .append(EventPayload::SessionCreated {
             ts: "2026-06-07T00:00:00Z".to_string(),
-            schema_version: 2,
             session_id: session_id.to_string(),
             created_at: "2026-06-07T00:00:00Z".to_string(),
-            kuku_version: env!("CARGO_PKG_VERSION").to_string(),
             default_model: None,
         })
         .unwrap();
@@ -332,7 +336,12 @@ async fn resumed_turn_restores_bootstrap_skill_body_from_snapshot() {
             conversation: "main".to_string(),
             turn: 1,
             ts: "2026-06-07T00:00:03Z".to_string(),
-            registry: serde_json::to_value(&persisted_registry).unwrap(),
+            catalog_id: crate::skill::session::persist_catalog(
+                kuku_home.path(),
+                &persisted_registry,
+                None,
+            )
+            .unwrap(),
             bootstrap_loaded: vec!["resume-skill".to_string()],
         })
         .unwrap();

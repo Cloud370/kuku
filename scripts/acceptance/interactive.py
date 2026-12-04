@@ -41,23 +41,8 @@ def installed_upgrade(client, previous, current):
     output = "upgrade tool finished once"
     target_hash = config_record(client.binary)["sha256"]
     config_path = client.home / "config.toml"
-    exact_config = config_path.read_text(encoding="utf-8")
     install(previous, prefix, client.env)
     assert config_record(client.binary)["sha256"] != target_hash, "Upgrade needs two distinct executables"
-    previous_help, _ = client.cli(workspace, "config", "models", "--help")
-    legacy_config = "--discover" not in previous_help
-    if legacy_config:
-        _, header, provider_settings = exact_config.partition("[provider.")
-        config_path.write_text('''default_model = "legacy-fixture"
-
-[model.legacy-fixture]
-provider = "test-anthropic"
-model = "claude-sonnet-4-6"
-think = "off"
-context_window = 200000
-max_output_tokens = 4096
-
-''' + header + provider_settings, encoding="utf-8")
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
         terminal.submit(prompt)
@@ -71,11 +56,6 @@ max_output_tokens = 4096
     install(current, prefix, client.env)
     assert config_record(client.binary)["sha256"] == target_hash
     assert config_path.read_bytes() == previous_config, "Installer altered the active configuration"
-    if legacy_config:
-        stdout, _ = client.cli(workspace, "config", "validate", success=False)
-        assert "default_model" in json.dumps(json.loads(stdout)["diagnostics"])
-        assert config_path.read_bytes() == previous_config
-        config_path.write_text(exact_config, encoding="utf-8")
     version, _ = client.cli(workspace, "--version")
     with client.terminal(workspace) as terminal:
         terminal.expect("Waiting for the previous version to finish")
@@ -88,16 +68,12 @@ max_output_tokens = 4096
         assert client.connection()["instance_id"] != original["instance_id"]
         current_status = client.status()
         assert version.strip() == "kuku " + current_status["version"]
-        if current_status["protocol_version"] == original_status["protocol_version"]:
-            terminal.resume(prompt)
-            terminal.expect(output)
-        else:
-            new_prompt = "Run with the replacement package"
-            terminal.submit(new_prompt)
-            call = client.provider.next(new_prompt)
-            assert call.request["model"] == "claude-sonnet-4-6"
-            call.text("Replacement package finished.")
-            terminal.expect("Replacement package finished.", state="Finished")
+        new_prompt = "Run with the replacement package"
+        terminal.submit(new_prompt)
+        call = client.provider.next(new_prompt)
+        assert call.request["model"] == "claude-sonnet-4-6"
+        call.text("Replacement package finished.")
+        terminal.expect("Replacement package finished.", state="Finished")
         terminal.exit_cleanly()
     client.verify_tool(workspace)
     client.provider.assert_idle()
@@ -200,7 +176,7 @@ def two_workspaces_and_disconnect(client):
             assert (measured["input_tokens"], measured["output_tokens"]) == (178_008, 210), measured
             assert abs(measured["cache_hit_percent"] - 133_500 / 178_008 * 100) < 1e-6, measured
             right.expect("1 tool", state="Finished")
-            footer = right.expect("Context 89% used")["screen"]
+            footer = right.expect("Context 92% used")["screen"]
             assert "178K in" in footer and "210 out" in footer and "Cache hit 75%" in footer, footer
             assert "Agent main" in footer and "work-right" in footer, footer
             assert re.search(r"\b[0-9]+(?:\.[0-9]+)?[KMB]? TPS\b", footer), footer
@@ -216,7 +192,7 @@ def two_workspaces_and_disconnect(client):
                 and "main" in screen[-1] and any("引号字段" in row for row in screen)
             ))
             right.request("resize", rows=42, cols=140)
-            right.expect("Context 89% used")
+            right.expect("Context 92% used")
             print(status.strip())
             assert (other / "right-marker.txt").read_text(encoding="utf-8") == "right workspace\n"
             assert not (workspace / "right-marker.txt").exists(), "Work crossed the terminal workspace boundary"
@@ -357,9 +333,9 @@ def configure_statusline(client):
                 "cache_creation_input_tokens": 0, "output_tokens": 205,
             })
             restored.expect(reply, state="Finished")
-            footer(restored, lambda line: "Context 178K/200K (89%)" in line and "Cache hit 75%" in line)
+            footer(restored, lambda line: "Context 178K/193K (92%)" in line and "Cache hit 75%" in line)
             restored.request("resize", rows=24, cols=42)
-            footer(restored, lambda line: "Ctx 89%" in line and "Cache 75%" in line)
+            footer(restored, lambda line: "Ctx 92%" in line and "Cache 75%" in line)
             restored.exit_cleanly()
         assert (client.home / "config.toml").read_bytes() == sdk_settings
         client.provider.assert_idle()

@@ -215,10 +215,8 @@ impl Query {
             let created_at = now_timestamp()?;
             store.append(EventPayload::SessionCreated {
                 ts: created_at.clone(),
-                schema_version: 2,
                 session_id: session_id.clone(),
                 created_at,
-                kuku_version: env!("CARGO_PKG_VERSION").to_string(),
                 default_model: None,
             })?;
         }
@@ -251,8 +249,8 @@ impl Query {
                     &conversation,
                     turn,
                     &self.prompt,
-                    self.input_source.agent_address(),
                     &self.input_source,
+                    self.input_delivery.take(),
                     std::mem::take(&mut self.input_images),
                 )?;
             }
@@ -315,11 +313,11 @@ impl Query {
                             None,
                         )?
                     };
-                    snapshot.catalog_id = catalog["snapshot"].as_str().map(str::to_owned);
+                    snapshot.catalog_id = catalog.clone();
                     skill_record = Some((catalog, snapshot.bootstrap_loaded.clone()));
                 }
                 bootstrap_skill = restore_bootstrap_skill(&snapshot).or(bootstrap_skill);
-                skill_catalog_id = snapshot.catalog_id;
+                skill_catalog_id = Some(snapshot.catalog_id);
                 Some(snapshot.registry)
             } else {
                 match build_registry_snapshot(
@@ -347,7 +345,7 @@ impl Query {
                         } else {
                             crate::skill::session::persist_catalog(&kuku_home, &registry, None)?
                         };
-                        skill_catalog_id = catalog["snapshot"].as_str().map(str::to_owned);
+                        skill_catalog_id = Some(catalog.clone());
                         skill_record = Some((catalog, bootstrap_loaded));
                         Some(registry)
                     }
@@ -374,12 +372,12 @@ impl Query {
             }
         }
 
-        if let Some((registry, bootstrap_loaded)) = skill_record {
+        if let Some((catalog_id, bootstrap_loaded)) = skill_record {
             store.append(EventPayload::ContextSkills {
                 conversation: conversation.as_str().to_string(),
                 turn,
                 ts: now_timestamp()?,
-                registry,
+                catalog_id,
                 bootstrap_loaded,
             })?;
         }
@@ -768,9 +766,7 @@ fn resumed_model_request_count(
                 turn: event_turn,
                 request_id,
                 ..
-            } if *event_turn == turn
-                && event_matches_conversation(event_conversation.as_deref(), conversation) =>
-            {
+            } if *event_turn == turn && event_conversation == conversation.as_str() => {
                 request_ids.insert(request_id.as_str());
             }
             EventPayload::ModelRecovery {
@@ -778,9 +774,7 @@ fn resumed_model_request_count(
                 turn: event_turn,
                 to_request_id,
                 ..
-            } if *event_turn == turn
-                && event_matches_conversation(Some(event_conversation), conversation) =>
-            {
+            } if *event_turn == turn && event_conversation == conversation.as_str() => {
                 request_ids.insert(to_request_id.as_str());
             }
             EventPayload::Unknown(value)
@@ -846,9 +840,7 @@ fn resumed_request_num(
                 turn: event_turn,
                 request_id,
                 ..
-            } if *event_turn == turn
-                && event_matches_conversation(event_conversation.as_deref(), conversation) =>
-            {
+            } if *event_turn == turn && event_conversation == conversation.as_str() => {
                 Some(request_num_from_id(request_id))
             }
             EventPayload::ModelRecovery {
@@ -856,9 +848,7 @@ fn resumed_request_num(
                 turn: event_turn,
                 to_request_id: request_id,
                 ..
-            } if *event_turn == turn
-                && event_matches_conversation(Some(event_conversation), conversation) =>
-            {
+            } if *event_turn == turn && event_conversation == conversation.as_str() => {
                 Some(request_num_from_id(request_id))
             }
             EventPayload::Unknown(value)

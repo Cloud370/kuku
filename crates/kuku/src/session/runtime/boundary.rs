@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use crate::event::types::MessageDelivery;
 use crate::event::{EventPayload, EventStore};
 use crate::execution::OutputReference;
 use crate::skill::registry::SkillRegistry;
@@ -15,6 +16,7 @@ pub(super) struct TurnWork {
     pub(super) config: AgentConfig,
     pub(super) text: String,
     pub(super) images: Vec<crate::execution::InputImage>,
+    pub(super) delivery: Option<MessageDelivery>,
     pub(super) skip_user_message: bool,
     pub(super) resume_input_turn: Option<u64>,
     pub(super) source: InputSource,
@@ -28,6 +30,8 @@ pub(crate) struct StepBoundary {
     pub(crate) source: Option<InputSource>,
     pub(crate) config: Option<AgentConfig>,
     pub(crate) skills: Vec<String>,
+    pub(crate) context_limit: Option<u32>,
+    pub(crate) route_config: Option<std::sync::Arc<crate::config::Config>>,
 }
 
 fn skill_is_eligible(input: &Input, skill_names: &[String]) -> bool {
@@ -89,6 +93,13 @@ impl Session {
         catalog: Option<&SkillRegistry>,
     ) -> Result<StepBoundary> {
         let mut state = self.inner.state.lock().unwrap();
+        let context_limit = state.context_limit_for(address);
+        let route_config = self
+            .inner
+            .options
+            .model_config_updates
+            .as_ref()
+            .map(|updates| updates.load_full());
         let agent = self.executing_agent(&state, address, execution)?;
         if agent.snapshot.turn != Some(turn) {
             return Err(Error::ExecutionNotActive(execution));
@@ -104,6 +115,8 @@ impl Session {
                 source: None,
                 config: None,
                 skills: Vec::new(),
+                context_limit,
+                route_config,
             });
         }
         let skill_names = catalog.map(SkillRegistry::names).unwrap_or_default();
@@ -132,6 +145,8 @@ impl Session {
             source,
             config,
             skills: input_skills(&inputs),
+            context_limit,
+            route_config,
         })
     }
 
@@ -174,7 +189,7 @@ impl Session {
                         text: source.message_text(input_text(std::slice::from_ref(entry))),
                         from: source.agent_address().map(str::to_owned),
                         job_delivery: source.is_job_delivery(),
-                        delivery: Some(crate::event::types::MessageDelivery {
+                        delivery: Some(MessageDelivery {
                             command_id: entry.input.command_id.clone(),
                             steering,
                         }),
@@ -369,10 +384,22 @@ impl Session {
                 .filter(|entry| message_input_ids.contains(&entry.input.command_id));
             self.append_admitted_messages(address, turn, inputs, false)?;
         }
+        let delivery = if skip_user_message || saved_batch {
+            None
+        } else {
+            message_input_ids
+                .into_iter()
+                .next()
+                .map(|command_id| MessageDelivery {
+                    command_id,
+                    steering: false,
+                })
+        };
         Ok(Some(TurnWork {
             config,
             text,
             images,
+            delivery,
             skip_user_message: skip_user_message || saved_batch,
             resume_input_turn: if saved_batch {
                 Some(turn)
@@ -586,13 +613,10 @@ fn persisted_user_messages(
                 ..
             } if conversation == address && turns.contains(&turn) => {
                 messages.texts.insert(turn, text);
-                if let Some(delivery) = delivery {
-                    if let Some(commands) = messages.unwritten.get_mut(&turn) {
-                        commands.remove(&delivery.command_id);
-                    }
-                } else {
-                    // Older journals recorded a single message for the whole admission.
-                    messages.unwritten.remove(&turn);
+                if let Some(delivery) = delivery
+                    && let Some(commands) = messages.unwritten.get_mut(&turn)
+                {
+                    commands.remove(&delivery.command_id);
                 }
             }
             _ => {}

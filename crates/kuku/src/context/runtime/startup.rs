@@ -128,16 +128,12 @@ fn startup_owner(payload: &EventPayload) -> Option<StartupOwner<'_>> {
         | EventPayload::TurnCompleted { conversation, .. }
         | EventPayload::TurnCancelled { conversation, .. }
         | EventPayload::TurnInterrupted { conversation, .. }
+        | EventPayload::ModelResponse { conversation, .. }
+        | EventPayload::ModelError { conversation, .. }
         | EventPayload::ModelRecovery { conversation, .. } => {
             Some(StartupOwner::Agent(conversation))
         }
-        EventPayload::ModelResponse {
-            turn, conversation, ..
-        }
-        | EventPayload::ModelError {
-            turn, conversation, ..
-        }
-        | EventPayload::ToolCall {
+        EventPayload::ToolCall {
             turn, conversation, ..
         }
         | EventPayload::ToolResult {
@@ -260,13 +256,7 @@ impl Selection {
             .snapshots
             .observe_result(&mut event, agent, self.latest_turn)?;
         let turn = match &event.payload {
-            EventPayload::ModelResponse {
-                turn, conversation, ..
-            }
-            | EventPayload::ModelError {
-                turn, conversation, ..
-            }
-            | EventPayload::ToolCall {
+            EventPayload::ToolCall {
                 turn, conversation, ..
             }
             | EventPayload::ToolResult {
@@ -276,6 +266,12 @@ impl Selection {
             | EventPayload::PermissionAllow { turn, .. }
             | EventPayload::PermissionDeny { turn, .. } => Some(*turn),
             EventPayload::ModelRecovery {
+                turn, conversation, ..
+            }
+            | EventPayload::ModelResponse {
+                turn, conversation, ..
+            }
+            | EventPayload::ModelError {
                 turn, conversation, ..
             } if conversation == agent => Some(*turn),
             EventPayload::TurnCompleted {
@@ -324,22 +320,11 @@ impl Selection {
         };
         if turn.is_some() && turn == self.latest_turn {
             match &mut event.payload {
-                EventPayload::ModelResponse {
-                    conversation,
-                    text,
-                    thinking,
-                    ..
-                } => {
-                    *conversation = Some(agent.into());
+                EventPayload::ModelResponse { text, thinking, .. } => {
                     text.clear();
                     *thinking = None;
                 }
-                EventPayload::ModelError {
-                    conversation,
-                    message,
-                    ..
-                } => {
-                    *conversation = Some(agent.into());
+                EventPayload::ModelError { message, .. } => {
                     message.clear();
                 }
                 EventPayload::ToolCall { conversation, .. }

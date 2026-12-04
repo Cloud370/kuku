@@ -201,9 +201,11 @@ pub(crate) fn resolve_capabilities(
             }
             ProviderKind::OpenAiResponses
                 if image_verified
-                    || input_modalities
-                        .as_ref()
-                        .is_some_and(|input| input.source == CapabilitySource::ProtocolManual) =>
+                    || input_modalities.as_ref().is_some_and(|input| {
+                        input.source == CapabilitySource::ProtocolManual
+                            || (subscription_channel == Some(SubscriptionChannel::ChatGpt)
+                                && input.source == CapabilitySource::ModelList)
+                    }) =>
             {
                 MediaAdapterSupport::ResponsesImageInput
             }

@@ -661,11 +661,11 @@ impl UsageTotals {
         self.complete(self.output_tokens, self.output_reported_requests)
     }
 
-    /// Return the latest reported input as a percentage of that request's context window.
+    /// Return the latest reported input as a percentage of that request's effective input limit.
     pub fn context_percent(&self) -> Option<f64> {
         let latest = self.latest_request.as_ref()?;
-        let window = latest.context_window_tokens.filter(|window| *window > 0)?;
-        Some(latest.input_tokens? as f64 / f64::from(window) * 100.0)
+        let limit = latest.input_limit_tokens.filter(|limit| *limit > 0)?;
+        Some(latest.input_tokens? as f64 / f64::from(limit) * 100.0)
     }
 
     /// Return the token-weighted cache-read percentage over requests with paired counts.
@@ -704,8 +704,11 @@ pub struct ModelUsageSample {
     pub input_tokens: Option<u64>,
     /// Total output tokens reported by the provider for this request.
     pub output_tokens: Option<u64>,
-    /// Configured context window bound to this request at preparation.
+    /// Total route context window known when this request was prepared.
     pub context_window_tokens: Option<u32>,
+    /// Effective input limit bound to this request at preparation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_limit_tokens: Option<u32>,
     /// Microseconds from dispatch of the serving attempt to its terminal stream marker.
     pub elapsed_us: Option<u64>,
 }
@@ -883,6 +886,10 @@ pub struct AgentView {
     /// The default connection and model captured when this Session was created.
     #[serde(default)]
     pub session_default_model: Option<crate::config::ModelRef>,
+    /// Explicit Session-wide input limit inherited by all Agents without an override.
+    pub session_context_limit: Option<std::num::NonZeroU32>,
+    /// Explicit override for this Agent's input limit.
+    pub agent_context_limit: Option<std::num::NonZeroU32>,
     /// Selected agent's current state.
     pub snapshot: AgentSnapshot,
     /// Retained agent states in stable address order.

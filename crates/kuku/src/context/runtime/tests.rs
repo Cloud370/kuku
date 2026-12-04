@@ -1,6 +1,6 @@
 use super::{
-    ContextCursor, MAX_CACHED_FILE_SNAPSHOTS, MAX_SELECTION_BYTES_FACTOR, project_source,
-    read_agent_events, read_frozen_catalog,
+    CheckpointFileChanges, ContextCursor, MAX_CACHED_FILE_SNAPSHOTS, MAX_SELECTION_BYTES_FACTOR,
+    ProviderCapabilities, project_source, read_agent_events, read_frozen_catalog,
 };
 use crate::context::{CanonicalMessage, MessageBlock, ToolResult};
 use crate::conversation::address::ConversationAddress;
@@ -185,7 +185,9 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
             "kind":"runtime.context_segment", "agent":"main", "signature":"fixture",
             "configuration":1, "handoff":0, "system_prompt":"system", "prelude":[],
             "tools":[], "catalog":catalog, "connection":"", "protocol":"", "model":"",
-            "endpoint":"", "behavior":"", "identity_slot":1, "workspace":""
+            "endpoint":"", "behavior":"", "identity_slot":1, "workspace":"",
+            "capabilities":ProviderCapabilities::default(), "route_selectors":{},
+            "project_instruction_sources":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
         })))
         .unwrap()
         .id;
@@ -197,7 +199,7 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
         .unwrap();
     writer
         .append(EventPayload::ModelResponse {
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn: 1,
             ts: "t".into(),
             request_id: "first".into(),
@@ -254,7 +256,7 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
         .id;
     let later_answer = writer
         .append(EventPayload::ModelResponse {
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn: 1,
             ts: "t".into(),
             request_id: "second".into(),
@@ -368,7 +370,9 @@ fn reopened_cursor_drops_rewound_handoff_summary_and_frozen_prelude() {
             "kind":"runtime.context_segment", "agent":"main", "signature":"old",
             "configuration":1, "handoff":2, "system_prompt":"system", "prelude":[prelude],
             "tools":[], "catalog":catalog, "connection":"", "protocol":"", "model":"",
-            "endpoint":"", "behavior":"", "identity_slot":1, "workspace":""
+            "endpoint":"", "behavior":"", "identity_slot":1, "workspace":"",
+            "capabilities":ProviderCapabilities::default(), "route_selectors":{},
+            "project_instruction_sources":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
         })))
         .unwrap()
         .id;
@@ -445,7 +449,9 @@ fn reopened_cursor_preserves_handoff_summary_before_rewind_target() {
             "kind":"runtime.context_segment", "agent":"main", "signature":"old",
             "configuration":1, "handoff":4, "system_prompt":"system", "prelude":[frozen_summary],
             "tools":[], "catalog":catalog, "connection":"", "protocol":"", "model":"",
-            "endpoint":"", "behavior":"", "identity_slot":1, "workspace":""
+            "endpoint":"", "behavior":"", "identity_slot":1, "workspace":"",
+            "capabilities":ProviderCapabilities::default(), "route_selectors":{},
+            "project_instruction_sources":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
         })))
         .unwrap()
         .id;
@@ -487,7 +493,7 @@ fn reopened_cursor_preserves_handoff_summary_before_rewind_target() {
         .id;
     writer
         .append(EventPayload::ModelResponse {
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn: 2,
             ts: "t".into(),
             request_id: "later".into(),
@@ -581,7 +587,10 @@ fn frozen_assets_are_selected_by_agent_across_bounded_pages() {
 fn segment(agent: &str, system: &str) -> EventPayload {
     EventPayload::Unknown(
         json!({"kind":"runtime.context_segment","agent":agent,"signature":"fixture","configuration":0,"handoff":0,
-        "system_prompt":system,"prelude":[],"tools":[],"catalog":crate::prompt::builtin_prompt_catalog()}),
+        "system_prompt":system,"prelude":[],"tools":[],"catalog":crate::prompt::builtin_prompt_catalog(),
+        "connection":"fixture", "protocol":"openai-chat", "model":"fixture", "endpoint":"https://example.test", "behavior":"", "identity_slot":0, "workspace":"",
+        "capabilities":ProviderCapabilities::default(), "route_selectors":{},
+            "project_instruction_sources":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false}),
     )
 }
 
@@ -594,7 +603,7 @@ fn prepared_boundary_requires_the_matching_complete_admission_batch() {
         let segment = writer.append(segment("main", "system")).unwrap();
         for ordinal in 0..2 {
             writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted", "agent":"main", "segment":segment.id,
-                "ordinal":ordinal, "turn":1, "source_head":1, "message":CanonicalMessage::user_text(format!("input-{ordinal}"))}))).unwrap();
+                "ordinal":ordinal, "turn":1, "origin":"input", "source_head":1, "admitted_at":1, "message":CanonicalMessage::user_text(format!("input-{ordinal}"))}))).unwrap();
         }
         writer
             .append(EventPayload::Unknown(
@@ -637,7 +646,7 @@ fn active_cursor_selects_one_prepared_segment_and_incrementally_reads_new_facts(
     let first = writer
         .append(segment("reviewer", "committed system"))
         .unwrap();
-    writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"reviewer","segment":first.id,"ordinal":0,"turn":1,"origin":"input","message":CanonicalMessage::user_text("input")}))).unwrap();
+    writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"reviewer","segment":first.id,"ordinal":0,"turn":1,"origin":"input","admitted_at":input.id,"source_head":input.id,"message":CanonicalMessage::user_text("input")}))).unwrap();
     writer.append(EventPayload::Unknown(json!({"kind":"runtime.step_prepared","agent":"reviewer","segment":first.id,"context_head":1,"source_head":input.id}))).unwrap();
     writer
         .append(EventPayload::TurnStarted {
@@ -650,7 +659,7 @@ fn active_cursor_selects_one_prepared_segment_and_incrementally_reads_new_facts(
         writer
             .append(EventPayload::ModelResponse {
                 ts: "ts".into(),
-                conversation: Some("noisy".into()),
+                conversation: "noisy".into(),
                 turn: 2,
                 request_id: "noise".into(),
                 text: "x".repeat(64 * 1024),
@@ -664,7 +673,7 @@ fn active_cursor_selects_one_prepared_segment_and_incrementally_reads_new_facts(
     writer
         .append(EventPayload::ModelResponse {
             ts: "ts".into(),
-            conversation: Some("reviewer".into()),
+            conversation: "reviewer".into(),
             turn: 1,
             request_id: "reply".into(),
             text: "done".into(),
@@ -677,7 +686,7 @@ fn active_cursor_selects_one_prepared_segment_and_incrementally_reads_new_facts(
     let orphan = writer
         .append(segment("reviewer", "unprepared replacement"))
         .unwrap();
-    writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"reviewer","segment":orphan.id,"ordinal":0,"turn":1,"origin":"input","message":CanonicalMessage::user_text("unprepared view")}))).unwrap();
+    writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"reviewer","segment":orphan.id,"ordinal":0,"turn":1,"origin":"input","admitted_at":input.id,"source_head":input.id,"message":CanonicalMessage::user_text("unprepared view")}))).unwrap();
     let mut cursor = ContextCursor::default();
     cursor.refresh(&path, "reviewer", 16 * 1024).unwrap();
     assert_eq!(
@@ -733,12 +742,12 @@ fn an_orphan_segment_does_not_hide_a_later_prepared_head_of_the_active_segment()
         })
         .unwrap();
     let first = writer.append(segment("main", "prepared system")).unwrap();
-    writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"main","segment":first.id,"ordinal":0,"turn":1,"origin":"input","message":CanonicalMessage::user_text("first input")}))).unwrap();
+    writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"main","segment":first.id,"ordinal":0,"turn":1,"origin":"input","admitted_at":first.id,"source_head":first.id,"message":CanonicalMessage::user_text("first input")}))).unwrap();
     writer.append(EventPayload::Unknown(json!({"kind":"runtime.step_prepared","agent":"main","segment":first.id,"context_head":1,"source_head":first.id}))).unwrap();
     let reply = writer
         .append(EventPayload::ModelResponse {
             ts: "ts".into(),
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn: 1,
             request_id: "reply".into(),
             text: "accepted response".into(),
@@ -749,8 +758,8 @@ fn an_orphan_segment_does_not_hide_a_later_prepared_head_of_the_active_segment()
         })
         .unwrap();
     let orphan = writer.append(segment("main", "unprepared system")).unwrap();
-    writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"main","segment":orphan.id,"ordinal":0,"turn":1,"origin":"input","message":CanonicalMessage::user_text("orphan input")}))).unwrap();
-    writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"main","segment":first.id,"ordinal":1,"turn":1,"origin":"response","message":CanonicalMessage::assistant(vec![MessageBlock::Text("accepted response".into())])}))).unwrap();
+    writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"main","segment":orphan.id,"ordinal":0,"turn":1,"origin":"input","admitted_at":orphan.id,"source_head":orphan.id,"message":CanonicalMessage::user_text("orphan input")}))).unwrap();
+    writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"main","segment":first.id,"ordinal":1,"turn":1,"origin":"response","admitted_at":reply.id,"source_head":reply.id,"message":CanonicalMessage::assistant(vec![MessageBlock::Text("accepted response".into())])}))).unwrap();
     writer.append(EventPayload::Unknown(json!({"kind":"runtime.step_prepared","agent":"main","segment":first.id,"context_head":2,"source_head":reply.id}))).unwrap();
     let mut cursor = ContextCursor::default();
     cursor.refresh(&path, "main", 16 * 1024).unwrap();
@@ -791,7 +800,7 @@ fn startup_keeps_request_counters_and_pending_arguments_without_response_bodies(
         .unwrap();
     writer
         .append(EventPayload::ModelResponse {
-            conversation: None,
+            conversation: "reviewer".into(),
             turn: 1,
             ts: String::new(),
             request_id: "req_3".into(),
@@ -823,7 +832,7 @@ fn startup_keeps_request_counters_and_pending_arguments_without_response_bodies(
         .unwrap();
     writer
         .append(EventPayload::ModelResponse {
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn: 2,
             ts: String::new(),
             request_id: "req_9".into(),
@@ -837,7 +846,7 @@ fn startup_keeps_request_counters_and_pending_arguments_without_response_bodies(
     let events = read_agent_events(&path, "reviewer", 1024).unwrap();
     assert_eq!(3, events.len());
     assert!(events.iter().any(|event| matches!(&event.payload,
-        EventPayload::ModelResponse { conversation: Some(agent), request_id, text, thinking, .. }
+        EventPayload::ModelResponse { conversation: agent, request_id, text, thinking, .. }
         if agent == "reviewer" && request_id == "req_3" && text.is_empty() && thinking.is_none()
     )));
     assert!(events.iter().any(|event| matches!(&event.payload,
@@ -922,7 +931,7 @@ fn startup_keeps_only_write_confirmations_in_the_prepared_context() {
         writer
             .append(EventPayload::Unknown(json!({
                 "kind":"runtime.context_admitted", "agent":"main", "segment":segment,
-                "ordinal":0, "turn":turn, "origin":"tool_results", "source_head":source_head,
+                "ordinal":0, "turn":turn, "origin":"tool_results", "source_head":source_head, "admitted_at":source_head,
                 "message": CanonicalMessage::user(blocks),
             })))
             .unwrap();

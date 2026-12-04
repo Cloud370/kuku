@@ -22,16 +22,12 @@ async fn start_creates_session_events_under_kuku_home() {
 
     match &events[0].payload {
         EventPayload::SessionCreated {
-            schema_version,
             session_id: meta_session_id,
-            kuku_version,
             ts,
             created_at,
             ..
         } => {
-            assert_eq!(*schema_version, 2);
             assert_eq!(meta_session_id, &session_id);
-            assert_eq!(kuku_version, env!("CARGO_PKG_VERSION"));
             assert!(ts.ends_with('Z'));
             assert!(created_at.ends_with('Z'));
         }
@@ -327,10 +323,8 @@ async fn resume_marks_unterminated_main_turn_interrupted() {
     store
         .append(EventPayload::SessionCreated {
             ts: "2026-06-09T00:00:00Z".to_string(),
-            schema_version: 2,
             session_id: session_id.to_string(),
             created_at: "2026-06-09T00:00:00Z".to_string(),
-            kuku_version: env!("CARGO_PKG_VERSION").to_string(),
             default_model: None,
         })
         .unwrap();

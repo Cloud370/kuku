@@ -276,7 +276,7 @@ impl Session {
     pub(crate) fn persist_skill_catalog(
         &self,
         registry: &crate::skill::registry::SkillRegistry,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<String> {
         crate::skill::session::persist_catalog(
             &self.inner.options.data_dir,
             registry,
@@ -406,6 +406,42 @@ impl Session {
             },
         )?;
         Ok(state.commands[command_id].1.clone())
+    }
+
+    /// Change this Session's input limit or the selected Agent's override for future requests.
+    /// An omitted limit restores inheritance, or the installation default at Session scope.
+    pub fn set_context_limit(
+        &self,
+        command_id: &str,
+        address: &str,
+        session: bool,
+        tokens: Option<std::num::NonZeroU32>,
+    ) -> Result<Receipt> {
+        validate_key(command_id)?;
+        let digest = fingerprint(&("context_limit", address, session, tokens))?;
+        let mut state = self.inner.state.lock().unwrap();
+        ensure_open(&state)?;
+        if let Some(receipt) = state.retry(command_id, &digest)? {
+            return Ok(receipt);
+        }
+        state.agent(address)?;
+        self.commit(
+            &mut state,
+            Record::ContextLimitChanged {
+                command: Command {
+                    command_id: command_id.into(),
+                    fingerprint: digest,
+                },
+                address: address.into(),
+                session,
+                tokens,
+            },
+        )?;
+        Ok(state.commands[command_id].1.clone())
+    }
+
+    pub(crate) fn request_context_limit(&self, address: &str) -> Option<u32> {
+        self.inner.state.lock().unwrap().context_limit_for(address)
     }
 
     /// Persist delivery before acknowledging it and optionally wake an idle recipient.

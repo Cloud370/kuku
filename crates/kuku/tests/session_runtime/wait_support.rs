@@ -199,15 +199,15 @@ fn execution_phase(event: &EventPayload, address: &str) -> Option<&'static str> 
             conversation,
             stop_reason: Some(ModelStopReason::EndTurn),
             ..
-        } if conversation.as_deref() == Some(address) => Some("settlement"),
+        } if conversation == address => Some("settlement"),
         EventPayload::ModelResponse {
             conversation,
             stop_reason: Some(ModelStopReason::ToolUse),
             ..
-        } if conversation.as_deref() == Some(address) => Some("tool"),
+        } if conversation == address => Some("tool"),
         EventPayload::ModelResponse { conversation, .. }
         | EventPayload::ModelError { conversation, .. }
-            if conversation.as_deref() == Some(address) =>
+            if conversation == address =>
         {
             Some("provider")
         }

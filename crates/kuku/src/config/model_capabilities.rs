@@ -26,7 +26,7 @@ pub enum MediaAdapterSupport {
     ChatCompletionsImageParts,
     /// Send Messages image blocks, including inside tool results.
     AnthropicMessagesImageBlocks,
-    /// Send user image attachments on a verified Responses route.
+    /// Send user image attachments on a Responses route with established image input support.
     ResponsesImageInput,
 }
 
@@ -80,6 +80,15 @@ impl ImageInputSupport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelCapabilityDeclaration {
+    /// Total context window advertised for this connection and model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    /// Input-only token ceiling advertised separately from the total window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u32>,
+    /// Scope of the catalog read when the runtime discovered these window limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_catalog_scope: Option<String>,
     /// Native reasoning values reported or supplied for this model.
     pub reasoning_efforts: Option<Vec<String>>,
     /// Upstream reasoning default when reported or supplied.

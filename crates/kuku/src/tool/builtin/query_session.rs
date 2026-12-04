@@ -246,9 +246,6 @@ fn unscoped_main_event(payload: &EventPayload) -> bool {
     matches!(
         payload,
         EventPayload::SessionCreated { .. }
-            | EventPayload::ModelResponse { .. }
-            | EventPayload::ModelError { .. }
-            | EventPayload::ModelRecovery { .. }
             | EventPayload::ToolCall {
                 conversation: None,
                 ..

@@ -4,7 +4,8 @@ mod config {
         MediaAdapterSupport, ModelCapabilityDeclaration, ModelCapabilityEntry, ModelConfig,
         ModelRef, ModelThinkingTest, PluginConfig, ProtocolCapabilityDeclaration, ProviderConfig,
         ProviderFormat, ProviderOptions, ProviderProfile, RequestFields, RequestedOutput,
-        ResolvedThinking, SubscriptionChannel, ThinkLevel, UpdateConfig, resolve_request_url,
+        ResolvedThinking, SubscriptionChannel, ThinkLevel, UpdateConfig, resolve_models_url,
+        resolve_request_url,
     };
 }
 
@@ -63,7 +64,7 @@ use config::{ApiKey, Config, ModelConfig, ModelRef, ProviderConfig, ProviderForm
 use kuku::Error;
 use kuku::adapter::inspect_model;
 use kuku::session::AgentConfig;
-use provider::config::{ResolveConfigInput, resolve_config};
+use provider::config::{ResolveConfigInput, refresh_context_capacity, resolve_config};
 use provider::types::{Provider, ProviderKind};
 
 fn default_config() -> Config {
@@ -75,7 +76,7 @@ fn default_config() -> Config {
             reasoning_effort: None,
             service_tier: None,
             think: ThinkLevel::Medium,
-            context_window: 200_000,
+            context_window: Some(200_000),
             max_output_tokens: Some(48_000),
             purpose: String::new(),
             output: Default::default(),
@@ -147,6 +148,30 @@ fn route_resolution_uses_config_defaults() {
     assert_eq!(resolved.model, "claude-sonnet-4-6");
     assert_eq!(resolved.base_url, "https://api.anthropic.com");
     assert_eq!(resolved.api_key.resolve().unwrap(), "sk-ant-config");
+}
+
+#[test]
+fn refresh_updates_capacity_only_for_the_pinned_route() {
+    let mut config = default_config();
+    let selection = config.default_model.clone();
+    let mut resolved = resolve_config(ResolveConfigInput {
+        config: Some(&config),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(Some(200_000), resolved.route_context_window);
+    config.models.get_mut(&selection).unwrap().context_window = Some(128_000);
+    refresh_context_capacity(&mut resolved, &config);
+    assert_eq!(Some(128_000), resolved.route_context_window);
+    config.models.get_mut(&selection).unwrap().context_window = Some(32_000);
+    config
+        .providers
+        .get_mut(&selection.connection)
+        .unwrap()
+        .base_url = "https://another.example".into();
+    refresh_context_capacity(&mut resolved, &config);
+    assert_eq!(Some(128_000), resolved.route_context_window);
+    assert_eq!("https://api.anthropic.com", resolved.base_url);
 }
 
 #[test]

@@ -27,7 +27,7 @@ async fn a_large_request_with_token_headroom_only_obeys_an_explicit_byte_limit()
         .models
         .get_mut(&config.config.default_model)
         .unwrap()
-        .context_window = 1_048_576;
+        .context_window = Some(1_048_576);
     config.limits.max_input_bytes = 256 * 1024;
     let text = "\\".repeat(config.limits.max_input_bytes);
     let provider = server
@@ -98,7 +98,7 @@ async fn checkpoint_with_output_ceiling(context_window: u32) {
         .models
         .get_mut(&config.config.default_model)
         .unwrap();
-    settings.context_window = context_window;
+    settings.context_window = Some(context_window);
     settings.max_output_tokens = Some(32_768);
 
     let checkpoint = "# Completed work\nVerified facts and retained pointers.\n".repeat(330);
@@ -174,7 +174,7 @@ async fn one_small_tool_result_does_not_retry_a_failed_pressure_checkpoint() {
         .models
         .get_mut(&config.config.default_model)
         .unwrap()
-        .context_window = 60_000;
+        .context_window = Some(60_000);
     std::fs::write(workspace.path().join("guide.txt"), "verified contents").unwrap();
     let reply = |message, reason| {
         common::openai_sse_response(json!({
@@ -317,7 +317,7 @@ async fn overflow_summary_bounds_large_assistant_evidence_and_keeps_the_latest_b
         .models
         .get_mut(&config.config.default_model)
         .unwrap();
-    model.context_window = 38_000;
+    model.context_window = Some(38_000);
     model.max_output_tokens = Some(8_000);
     let earlier = server
         .mock_async(|when, then| {
@@ -427,7 +427,7 @@ async fn compaction_summarizes_settled_batches_and_rewind_restores_the_predecess
         .models
         .get_mut(&config.config.default_model)
         .unwrap()
-        .context_window = 11_000;
+        .context_window = Some(11_000);
     config.limits.max_request_bytes = Some(WIRE_LIMIT);
     let session = Session::open(config.clone()).await.unwrap();
     let mut agent = agent();

@@ -111,13 +111,32 @@ pub(super) async fn dispatch_provider_step(
     let mut prepared = prepared?;
     let mut lead_events = Vec::new();
     let (request_id, outcome) = loop {
-        let request_id = format!("req_{}", pending.request_num);
         let request_bytes = prepared.body.as_bytes().len();
         if let Some(limit) = max_request_bytes.filter(|limit| request_bytes > *limit) {
             return Err(crate::Error::InvalidArgument(format!(
                 "prepared model request exceeds the configured byte limit ({request_bytes} bytes, limit {limit} bytes)"
             )));
         }
+        let request = pending
+            .request_base
+            .as_ref()
+            .expect("prepared task request");
+        let input_limit = request.context_headroom(&resolved_config).input_budget();
+        let estimated_input = frozen_context.as_ref().map_or_else(
+            || request.estimated_input_tokens(),
+            |context| context.estimated_input_tokens,
+        );
+        if estimated_input > input_limit {
+            return Err(crate::Error::Provider {
+                kind: ProviderFailureKind::ContextTooLarge,
+                message: format!(
+                    "prepared request needs about {estimated_input} input tokens; the current limit is {input_limit}"
+                ),
+                provider: Some(resolved_config.kind.as_str().to_owned()),
+                model: Some(resolved_config.model.clone()),
+            });
+        }
+        let request_id = format!("req_{}", pending.request_num);
         crate::query::budget::reserve(&pending.query)?;
         if let Some(context) = frozen_context.take() {
             crate::query::frozen::record_prepared(
@@ -126,6 +145,8 @@ pub(super) async fn dispatch_provider_step(
                 &prepared,
                 context,
                 request_prepare_us,
+                input_limit,
+                resolved_config.route_context_window,
             )?;
         }
         announce_request(
@@ -291,7 +312,7 @@ pub(super) async fn dispatch_provider_step(
                 keep_turns: pending.handoff_keep_turns,
             })?;
             store.append(EventPayload::ModelError {
-                conversation: Some(pending.conversation.as_str().to_string()),
+                conversation: pending.conversation.as_str().to_string(),
                 turn: pending.turn,
                 ts: now_timestamp()?,
                 request_id: request_id.clone(),

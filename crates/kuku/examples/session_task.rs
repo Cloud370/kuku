@@ -142,7 +142,11 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
     }
     let timeout = number(&args, "timeout", 300_u64)?;
     for model in config.models.values_mut() {
-        model.context_window = model.context_window.min(max_context_tokens);
+        model.context_window = Some(
+            model
+                .context_window
+                .map_or(max_context_tokens, |window| window.min(max_context_tokens)),
+        );
     }
     let mut options = SessionOptions::new(workspace, data_dir, config);
     options.session_id = args.get("session-id").cloned();
@@ -300,9 +304,7 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
                     }
                     Some("tool_results")
                 }
-                EventPayload::ModelResponse { conversation, .. }
-                    if conversation.as_deref().unwrap_or("main") == agent =>
-                {
+                EventPayload::ModelResponse { conversation, .. } if conversation == agent => {
                     Some("model_responses")
                 }
                 EventPayload::TurnCompleted { conversation, .. } if conversation == agent => {

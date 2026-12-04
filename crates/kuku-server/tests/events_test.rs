@@ -9,10 +9,8 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
     store
         .append(EventPayload::SessionCreated {
             ts: "2026-06-09T00:00:00Z".into(),
-            schema_version: 2,
             session_id: session_id.into(),
             created_at: "2026-06-09T00:00:00Z".into(),
-            kuku_version: "test".into(),
             default_model: None,
         })
         .unwrap();
@@ -42,7 +40,7 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
         .unwrap();
     store
         .append(EventPayload::ModelResponse {
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             ts: "2026-06-09T00:00:04.500Z".into(),
             turn: 1,
             request_id: "req_main".into(),
@@ -314,20 +312,18 @@ fn write_rewind_group_events(
     store
         .append(EventPayload::SessionCreated {
             ts: "2026-06-10T00:00:00Z".into(),
-            schema_version: 2,
             session_id: session_id.into(),
             created_at: "2026-06-10T00:00:00Z".into(),
-            kuku_version: "test".into(),
             default_model: None,
         })
         .unwrap();
     let old_target = append_group_user(&mut store, "main", 101, "old prompt");
-    append_group_response(&mut store, 101, "old reply");
+    append_group_response(&mut store, "main", 101, "old reply");
     let first_target = append_group_user(&mut store, "main", 102, "first rewind prompt");
-    append_group_response(&mut store, 102, "first rewind reply");
+    append_group_response(&mut store, "main", 102, "first rewind reply");
     let first_rewind = append_group_rewind(&mut store, "main", first_target);
     let reviewer_target = append_group_user(&mut store, "reviewer", 201, "reviewer prompt");
-    append_group_response(&mut store, 201, "reviewer reply");
+    append_group_response(&mut store, "reviewer", 201, "reviewer reply");
     append_group_user(&mut store, "main", 103, "later prompt");
     let later_rewind = append_group_rewind(&mut store, "main", old_target);
     let reviewer_rewind = append_group_rewind(&mut store, "reviewer", reviewer_target);
@@ -359,11 +355,11 @@ fn append_group_user(store: &mut EventStore, agent: &str, turn: u64, text: &str)
     id
 }
 
-fn append_group_response(store: &mut EventStore, turn: u64, text: &str) -> u64 {
+fn append_group_response(store: &mut EventStore, agent: &str, turn: u64, text: &str) -> u64 {
     let id = store.last_id() + 1;
     store
         .append(EventPayload::ModelResponse {
-            conversation: None,
+            conversation: agent.into(),
             ts: "2026-06-10T00:00:04Z".into(),
             turn,
             request_id: format!("request-{turn}"),
@@ -401,7 +397,7 @@ async fn user_history_pages_preview_only_active_messages_for_the_selected_agent(
     write_rewind_group_events(&server, id);
     let mut store = EventStore::open(server.events_path(id)).unwrap();
     let earlier = append_group_user(&mut store, "main", 301, "earlier active prompt");
-    append_group_response(&mut store, 301, "active response");
+    append_group_response(&mut store, "main", 301, "active response");
     append_group_user(&mut store, "reviewer", 302, "other Agent");
     let latest = append_group_user(&mut store, "main", 303, &"界".repeat(513));
     drop(store);

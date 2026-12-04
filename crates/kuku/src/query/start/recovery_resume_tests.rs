@@ -2,11 +2,11 @@ use super::{resumed_model_request_count, resumed_request_num, resumed_tools};
 use crate::conversation::address::ConversationAddress;
 use crate::event::{EventPayload, ModelStopReason, StoredEvent};
 
-fn response(id: u64, conversation: Option<&str>, request_id: &str) -> StoredEvent {
+fn response(id: u64, conversation: &str, request_id: &str) -> StoredEvent {
     StoredEvent {
         id,
         payload: EventPayload::ModelResponse {
-            conversation: conversation.map(str::to_string),
+            conversation: conversation.into(),
             turn: 4,
             ts: "t".to_string(),
             request_id: request_id.to_string(),
@@ -61,8 +61,8 @@ fn tool_call(id: u64, conversation: Option<&str>, request_id: &str) -> StoredEve
 #[test]
 fn resumed_request_identity_is_scoped_to_conversation() {
     let events = vec![
-        response(1, None, "req_9"),
-        response(2, Some("review"), "req_1"),
+        response(1, "main", "req_9"),
+        response(2, "review", "req_1"),
         recovery(3, "review", "req_1", "req_2"),
         tool_call(4, None, "req_9"),
         tool_call(5, Some("review"), "req_1"),

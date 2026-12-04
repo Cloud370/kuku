@@ -191,7 +191,7 @@ async fn selected_skill_survives_compaction(after_dispatch: bool) {
         .models
         .get_mut(&config.config.default_model)
         .unwrap()
-        .context_window = 131_072;
+        .context_window = Some(131_072);
     config.config.discovery.extra_project_paths = vec![workspace.path().join(".fixture")];
     let skill = workspace.path().join(".fixture/skills/keep-selected");
     std::fs::create_dir_all(&skill).unwrap();

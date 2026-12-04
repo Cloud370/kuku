@@ -15,13 +15,6 @@ struct PendingToolCall {
     args: serde_json::Value,
 }
 
-#[derive(Hash, Eq, PartialEq)]
-struct ToolCallKey {
-    conversation: Option<String>,
-    turn: u64,
-    tool_call_id: String,
-}
-
 #[derive(Default)]
 struct ResponseGroup {
     request_id: Option<String>,
@@ -198,11 +191,7 @@ fn rebuild_history_internal(
                 request_id,
                 text,
                 ..
-            } if source.as_ref().map_or_else(
-                || unscoped_turn_belongs_to_conversation(*turn, conversation, &turn_conversations),
-                |source| source == conversation.as_str(),
-            ) =>
-            {
+            } if source == conversation.as_str() => {
                 Some((*turn, request_id.as_str(), text.as_str()))
             }
             _ => None,
@@ -210,7 +199,6 @@ fn rebuild_history_internal(
         .collect::<HashSet<_>>();
     let mut messages = Vec::new();
     let mut current_group = ResponseGroup::default();
-    let mut seen_tool_call_keys = HashSet::new();
 
     for event in effective {
         if event_turn(&event.payload).is_some_and(|turn| suppressed_turns.contains(&turn))
@@ -285,16 +273,11 @@ fn rebuild_history_internal(
             }
             EventPayload::ModelResponse {
                 conversation: event_conversation,
-                turn,
                 request_id,
                 text,
                 thinking,
                 ..
-            } if event_conversation.as_ref().map_or_else(
-                || unscoped_turn_belongs_to_conversation(*turn, conversation, &turn_conversations),
-                |event_conversation| event_conversation == conversation.as_str(),
-            ) =>
-            {
+            } if event_conversation == conversation.as_str() => {
                 if current_group
                     .request_id
                     .as_ref()
@@ -309,7 +292,6 @@ fn rebuild_history_internal(
             }
             EventPayload::ToolCall {
                 conversation: None,
-                turn,
                 request_id,
                 tool_call_id,
                 index,
@@ -317,18 +299,6 @@ fn rebuild_history_internal(
                 args,
                 ..
             } if conversation.is_main() => {
-                let key = ToolCallKey {
-                    conversation: None,
-                    turn: *turn,
-                    tool_call_id: tool_call_id.clone(),
-                };
-                if request_id == tool_call_id
-                    && permission_metadata_args(args)
-                    && seen_tool_call_keys.contains(&key)
-                {
-                    continue;
-                }
-                seen_tool_call_keys.insert(key);
                 if current_group.request_id.as_ref() != Some(request_id) {
                     flush_group(&mut messages, &mut current_group);
                     current_group.request_id = Some(request_id.clone());
@@ -345,7 +315,6 @@ fn rebuild_history_internal(
             }
             EventPayload::ToolCall {
                 conversation: Some(event_conversation),
-                turn,
                 request_id,
                 tool_call_id,
                 index,
@@ -353,18 +322,6 @@ fn rebuild_history_internal(
                 args,
                 ..
             } if event_conversation == conversation.as_str() => {
-                let key = ToolCallKey {
-                    conversation: Some(event_conversation.clone()),
-                    turn: *turn,
-                    tool_call_id: tool_call_id.clone(),
-                };
-                if request_id == tool_call_id
-                    && permission_metadata_args(args)
-                    && seen_tool_call_keys.contains(&key)
-                {
-                    continue;
-                }
-                seen_tool_call_keys.insert(key);
                 if current_group.request_id.as_ref() != Some(request_id) {
                     flush_group(&mut messages, &mut current_group);
                     current_group.request_id = Some(request_id.clone());
@@ -616,10 +573,7 @@ fn event_belongs_to_history_conversation(
         | EventPayload::ModelError {
             conversation: event_conversation,
             ..
-        } => event_conversation.as_ref().map_or_else(
-            || conversation.is_main(),
-            |value| value == conversation.as_str(),
-        ),
+        } => event_conversation == conversation.as_str(),
         EventPayload::ContextSources { .. } | EventPayload::Handoff { .. } => {
             conversation.is_main()
         }
@@ -732,17 +686,6 @@ fn cancelled_tool_result(tool_call_id: &str) -> ToolResult {
         structured: None,
         truncated: false,
     }
-}
-
-fn permission_metadata_args(args: &serde_json::Value) -> bool {
-    let Some(object) = args.as_object() else {
-        return false;
-    };
-    object.len() == 4
-        && object.contains_key("risk")
-        && object.contains_key("summary")
-        && object.contains_key("candidate")
-        && object.contains_key("source")
 }
 
 #[cfg(test)]

@@ -58,6 +58,8 @@ Adapters describe and validate available reasoning and service options. These ar
 
 New Agents start with **independent context by default**, without forking the parent's transcript. A Harness explicitly chooses task material and references. Reusing an Agent preserves its own accumulated context. Resource defaults do not imply context inheritance; a route change must not silently carry incompatible provider-specific settings.
 
+Resolve the input limit at each new request from the configured route's available capacity and the user's limit, using 256,000 tokens when the user has not selected one. New Agents follow the Session limit until given an explicit override. Use the existing context compaction and recovery path. A settings change takes effect at the next new request and leaves admitted history and technical retries intact.
+
 ## Durable facts and cache continuity
 
 - **Committed files are authoritative; memory is disposable acceleration.** Start with one append-only Session log, one owning writer, and separate large-output files. Recover with bounded streaming reads and append incrementally without rescanning history. Small rebuildable indexes may support identity, idempotency, and lookup; add checkpoints or physical segmentation only for measured needs.

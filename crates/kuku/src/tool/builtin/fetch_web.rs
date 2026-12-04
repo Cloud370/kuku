@@ -226,7 +226,10 @@ async fn call_secondary_llm(
 ) -> Result<FetchedContent, ToolResultEnvelope> {
     use tokio_stream::StreamExt;
 
-    let max_chars = resolved.max_context_tokens as usize * 3;
+    let input_budget = resolved
+        .context_headroom(resolved.max_output_tokens, resolved.think_level, None)
+        .input_budget();
+    let max_chars = (input_budget as usize).saturating_mul(3);
     let end = content
         .char_indices()
         .nth(max_chars.saturating_sub(2_000))

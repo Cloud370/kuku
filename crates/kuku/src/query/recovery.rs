@@ -1,6 +1,5 @@
 use crate::error::{Error, Result};
 use crate::event::{EventPayload, EventStore, ModelStopReason};
-use crate::notice::compute_context_headroom;
 use crate::provider::trace::ProviderTraceMetadata;
 use crate::provider::types::ProviderFailureKind;
 
@@ -79,28 +78,25 @@ fn preflight_context(
     pending: &PendingRun,
     usage: Option<&crate::provider::types::ProviderUsage>,
 ) -> Result<()> {
-    let Some(estimated_input) = usage.and_then(|usage| usage.input_tokens) else {
-        return Ok(());
+    let estimated_input = match usage.and_then(|usage| usage.input_tokens) {
+        Some(tokens) => u32::try_from(tokens).map_err(|_| {
+            Error::InvalidEventStream(
+                "model input usage exceeds context accounting range".to_string(),
+            )
+        })?,
+        None => base.estimated_input_tokens(),
     };
-    let estimated_input = u32::try_from(estimated_input).map_err(|_| {
-        Error::InvalidEventStream("model input usage exceeds context accounting range".to_string())
-    })?;
-    let headroom = compute_context_headroom(
-        base.context_limit(
-            &pending
-                .resolved
-                .as_ref()
-                .expect("resolved runtime exists")
-                .config,
-        ),
-        base.max_output_tokens(),
-        Some(estimated_input),
-    );
+    let resolved = &pending
+        .resolved
+        .as_ref()
+        .expect("resolved runtime exists")
+        .config;
+    let remaining = base
+        .context_headroom(resolved)
+        .input_budget()
+        .saturating_sub(estimated_input);
     let suffix_tokens = conservative_suffix_tokens(base.recovery_notice().len())?;
-    if headroom
-        .remaining_input_tokens
-        .is_some_and(|remaining| remaining < suffix_tokens)
-    {
+    if remaining < suffix_tokens {
         return Err(Error::Provider {
             kind: ProviderFailureKind::ContextTooLarge,
             message: "insufficient context headroom for output-limit recovery".to_string(),

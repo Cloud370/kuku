@@ -40,7 +40,7 @@ fn load_agent(app: &mut App, status: &str, queued: usize, question: Value, usage
         "workspace": app.workspace,
         "cursor": 50,
         "pending": [],
-        "agents": [],
+        "session_costs":json!({"reported_nanodollars":usage.costs.reported_nanodollars,"estimated_nanodollars":usage.costs.estimated_nanodollars,"unknown_requests":usage.unknown_cost_requests()}), "agents": [],
         "agent": {
             "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": status,
             "pending_inputs": queued, "execution_id": 49, "question": question,
@@ -82,7 +82,7 @@ fn measured_usage() -> UsageTotals {
         "latest_request": {
             "input_tokens": 89_000,
             "output_tokens": 400,
-            "context_window_tokens": 100_000,
+            "input_limit_tokens": 100_000,
             "elapsed_us": 25_000_000,
         },
     }))
@@ -622,7 +622,7 @@ fn known_zero_measurements_have_distinct_labels_from_missing_metrics() {
         "latest_request": {
             "input_tokens": 0,
             "output_tokens": 0,
-            "context_window_tokens": 100_000,
+            "input_limit_tokens": 100_000,
             "elapsed_us": 1_000_000,
         },
     }))

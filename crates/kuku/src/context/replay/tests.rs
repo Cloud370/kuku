@@ -29,10 +29,20 @@ fn user_input(id: u64, turn: u64, text: &str) -> StoredEvent {
 }
 
 fn model_response(id: u64, turn: u64, request_id: &str, text: &str) -> StoredEvent {
+    model_response_for(id, "main", turn, request_id, text)
+}
+
+fn model_response_for(
+    id: u64,
+    agent: &str,
+    turn: u64,
+    request_id: &str,
+    text: &str,
+) -> StoredEvent {
     event(
         id,
         EventPayload::ModelResponse {
-            conversation: None,
+            conversation: agent.into(),
             turn,
             ts: "2026-05-13T00:00:01Z".to_string(),
             request_id: request_id.to_string(),
@@ -52,7 +62,7 @@ fn explicit_non_success_model_response_is_excluded_from_history() {
         event(
             2,
             EventPayload::ModelResponse {
-                conversation: Some("main".to_string()),
+                conversation: "main".to_string(),
                 turn: 1,
                 ts: "2026-05-13T00:00:01Z".to_string(),
                 request_id: "req_1".to_string(),
@@ -86,7 +96,7 @@ fn rejected_tool_use_response_is_excluded_from_history() {
         event(
             2,
             EventPayload::ModelResponse {
-                conversation: Some("main".to_string()),
+                conversation: "main".to_string(),
                 turn: 1,
                 ts: "2026-05-13T00:00:01Z".to_string(),
                 request_id: "req_invalid_tool".to_string(),
@@ -132,7 +142,7 @@ fn scoped_model_responses_keep_delegated_request_identity_separate() {
         event(
             2,
             EventPayload::ModelResponse {
-                conversation: Some("main".to_string()),
+                conversation: "main".to_string(),
                 turn: 1,
                 ts: "2026-05-13T00:00:01Z".to_string(),
                 request_id: "req_1".to_string(),
@@ -159,7 +169,7 @@ fn scoped_model_responses_keep_delegated_request_identity_separate() {
         event(
             4,
             EventPayload::ModelResponse {
-                conversation: Some("delegate".to_string()),
+                conversation: "delegate".to_string(),
                 turn: 1,
                 ts: "2026-05-13T00:00:03Z".to_string(),
                 request_id: "req_1".to_string(),
@@ -309,7 +319,7 @@ fn preserves_multiple_response_groups_inside_one_turn() {
 }
 
 #[test]
-fn ignores_permission_metadata_tool_call_duplicate() {
+fn permission_records_do_not_duplicate_the_tool_call() {
     let events = vec![
         user_input(1, 1, "run pwd"),
         model_response(2, 1, "req_1", "I will run it."),
@@ -324,24 +334,6 @@ fn ignores_permission_metadata_tool_call_duplicate() {
                 index: 0,
                 tool: "run_command".to_string(),
                 args: json!({"program": "pwd", "args": [], "cwd": ".", "timeout": 5}),
-            },
-        ),
-        event(
-            4,
-            EventPayload::ToolCall {
-                turn: 1,
-                ts: "2026-05-13T00:00:03Z".to_string(),
-                conversation: Some("main".to_string()),
-                tool_call_id: "tool_1".to_string(),
-                request_id: "tool_1".to_string(),
-                index: 0,
-                tool: "run_command".to_string(),
-                args: json!({
-                    "risk": "medium",
-                    "summary": "run pwd",
-                    "candidate": "run_command(command=pwd)",
-                    "source": "default_ask",
-                }),
             },
         ),
         event(
@@ -617,7 +609,7 @@ fn main_history_keeps_agent_result_when_child_model_responses_interleave() {
                 conversation: "explore".to_string(),
             },
         ),
-        model_response(6, 2, "req_1", ""),
+        model_response_for(6, "explore", 2, "req_1", ""),
         event(
             7,
             EventPayload::ToolCall {
@@ -649,7 +641,7 @@ fn main_history_keeps_agent_result_when_child_model_responses_interleave() {
                 structured: None,
             },
         ),
-        model_response(9, 2, "req_2", "CHILD_OK"),
+        model_response_for(9, "explore", 2, "req_2", "CHILD_OK"),
         event(
             10,
             EventPayload::MessageAssistant {
@@ -826,7 +818,7 @@ fn preserves_thinking_in_response_group() {
         event(
             2,
             EventPayload::ModelResponse {
-                conversation: None,
+                conversation: "main".into(),
                 turn: 1,
                 ts: "2026-05-13T00:00:01Z".to_string(),
                 request_id: "req_1".to_string(),
@@ -861,7 +853,7 @@ fn preserves_thinking_with_tool_calls() {
         event(
             2,
             EventPayload::ModelResponse {
-                conversation: None,
+                conversation: "main".into(),
                 turn: 1,
                 ts: "2026-05-13T00:00:01Z".to_string(),
                 request_id: "req_1".to_string(),
@@ -877,7 +869,7 @@ fn preserves_thinking_with_tool_calls() {
         event(
             5,
             EventPayload::ModelResponse {
-                conversation: None,
+                conversation: "main".into(),
                 turn: 1,
                 ts: "2026-05-13T00:00:05Z".to_string(),
                 request_id: "req_2".to_string(),

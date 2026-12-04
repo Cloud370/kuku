@@ -79,8 +79,11 @@ fn custom_policy_date_ignores_incidental_memory_dates_in_both_prelude_orders() {
             model: String::new(),
             endpoint: String::new(),
             last_request_url: None,
-            capabilities: None,
-            route_selectors: None,
+            capabilities: Default::default(),
+            route_selectors: super::RouteSelectors {
+                query_connection: None,
+                query_model: None,
+            },
             behavior: "shared behavior".into(),
             project_instruction_sources: Vec::new(),
             identity_slot: slot,

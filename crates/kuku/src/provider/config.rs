@@ -2,7 +2,7 @@ use crate::config::{Config, ModelRef, ThinkLevel};
 use crate::error::{Error, Result};
 
 use super::capabilities::{resolve_capabilities, resolve_settings};
-use super::types::{Provider, ProviderKind, ResolvedProvider, SecretString};
+use super::types::{DEFAULT_CONTEXT_LIMIT, Provider, ProviderKind, ResolvedProvider, SecretString};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ResolveConfigInput<'a> {
@@ -124,6 +124,14 @@ fn resolve(input: ResolveConfigInput<'_>, require_output_limit: bool) -> Result<
         &base_url,
         options.endpoint_url.as_deref(),
     )?;
+    let (route_context_window, route_max_input_tokens) = context_capacity(
+        kind.format(),
+        &base_url,
+        &endpoint,
+        &model,
+        &options,
+        model_config.and_then(|config| config.context_window),
+    );
     let capabilities = resolve_capabilities(&endpoint, &model, kind, &options);
     let route_request = model_config.and_then(|config| config.request.clone());
     let think = model_config.map(|config| config.think);
@@ -191,9 +199,9 @@ fn resolve(input: ResolveConfigInput<'_>, require_output_limit: bool) -> Result<
         model,
         base_url,
         api_key,
-        max_context_tokens: model_config
-            .map(|config| config.context_window)
-            .unwrap_or(200_000),
+        max_context_tokens: DEFAULT_CONTEXT_LIMIT,
+        route_context_window,
+        route_max_input_tokens,
         max_output_tokens,
         output,
         think_level: think.unwrap_or(ThinkLevel::Off),
@@ -207,4 +215,108 @@ fn resolve(input: ResolveConfigInput<'_>, require_output_limit: bool) -> Result<
         .validate_output_limit(max_output_tokens)
         .map_err(|message| Error::InvalidArgument(message.into()))?;
     Ok(resolved)
+}
+
+pub(super) fn context_catalog_scope(
+    endpoint: &str,
+    catalog: &str,
+    format: crate::config::ProviderFormat,
+    options: &crate::config::ProviderOptions,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = serde_json::to_vec(&(
+        endpoint,
+        catalog,
+        format,
+        options.profile,
+        options.auth,
+        &options.subscription,
+        &options.routing,
+    ))
+    .expect("serializable catalog route");
+    format!("{:x}", Sha256::digest(identity))
+}
+
+fn context_capacity(
+    format: crate::config::ProviderFormat,
+    base_url: &str,
+    endpoint: &str,
+    model: &str,
+    options: &crate::config::ProviderOptions,
+    configured_window: Option<u32>,
+) -> (Option<u32>, Option<u32>) {
+    let declaration = options
+        .model_capabilities
+        .get(model)
+        .and_then(|entry| entry.discovered.as_ref())
+        .filter(|entry| {
+            entry.context_catalog_scope.as_ref().is_some_and(|scope| {
+                crate::config::resolve_models_url(format, base_url, options).is_ok_and(|catalog| {
+                    context_catalog_scope(endpoint, &catalog, format, options) == *scope
+                })
+            })
+        });
+    let route_context_window = configured_window
+        .into_iter()
+        .chain(
+            declaration
+                .and_then(|model| model.context_window)
+                .filter(|limit| *limit > 0),
+        )
+        .min();
+    let route_max_input_tokens = declaration
+        .and_then(|model| model.max_input_tokens)
+        .filter(|limit| *limit > 0);
+    (route_context_window, route_max_input_tokens)
+}
+
+pub(crate) fn refresh_context_capacity(resolved: &mut ResolvedProvider, config: &Config) {
+    let selection = ModelRef::new(&resolved.connection_name, &resolved.model);
+    let (Some(connection), Some(model)) = (
+        config.provider(&selection.connection),
+        config.model(&selection),
+    ) else {
+        return;
+    };
+    let options = &connection.options;
+    let format = resolved.kind.format();
+    if connection.format != format
+        || resolved.options.profile != options.profile
+        || resolved.options.auth != options.auth
+        || resolved.options.subscription != options.subscription
+        || resolved.options.routing != options.routing
+    {
+        return;
+    }
+    let endpoint = |base: &str, endpoint: Option<&str>| {
+        crate::config::resolve_request_url(format, base, endpoint)
+    };
+    let Ok(current) = endpoint(&connection.base_url, options.endpoint_url.as_deref()) else {
+        return;
+    };
+    if endpoint(&resolved.base_url, resolved.options.endpoint_url.as_deref())
+        .as_ref()
+        .ok()
+        != Some(&current)
+    {
+        return;
+    }
+    let current_catalog =
+        crate::config::resolve_models_url(format, &connection.base_url, options).ok();
+    let pinned_catalog =
+        crate::config::resolve_models_url(format, &resolved.base_url, &resolved.options).ok();
+    if current_catalog != pinned_catalog {
+        return;
+    }
+    (
+        resolved.route_context_window,
+        resolved.route_max_input_tokens,
+    ) = context_capacity(
+        format,
+        &connection.base_url,
+        &current,
+        &resolved.model,
+        options,
+        model.context_window,
+    );
 }

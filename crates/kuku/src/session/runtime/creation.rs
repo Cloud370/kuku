@@ -83,10 +83,8 @@ pub(super) fn prepare_journal(
         };
         writer.append(EventPayload::SessionCreated {
             ts: ts.clone(),
-            schema_version: 3,
             session_id: id.into(),
             created_at: ts,
-            kuku_version: env!("CARGO_PKG_VERSION").into(),
             default_model: Some(default_model.clone()),
         })?;
         state.default_model = Some(default_model.clone());

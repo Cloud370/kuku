@@ -170,7 +170,7 @@ mod tests {
             input_tokens: 2000,
         };
         app.pane_mut().snapshot = Some(Box::new(serde_json::from_value(serde_json::json!({
-            "session_id":"fixture", "workspace":"/workspace", "cursor":4, "agents":[], "pending":[],
+            "session_id":"fixture", "workspace":"/workspace", "cursor":4, "session_costs":kuku_client::SessionCostSummary::default(), "agents":[], "pending":[],
             "agent":{"address":"main", "creation_event_id":1, "config":kuku_client::AgentConfig::default(), "status":"idle",
                 "pending_inputs":0, "cache_warning":warning}
         })).unwrap()));
