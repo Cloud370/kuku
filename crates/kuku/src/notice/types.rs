@@ -56,6 +56,7 @@ pub(crate) struct ContextHeadroom {
     pub(crate) estimated_input_tokens: Option<u32>,
     pub(crate) remaining_input_tokens: Option<u32>,
     pub(crate) tier: ContextBudgetTier,
+    input_limit: u32,
 }
 
 impl ContextHeadroom {
@@ -67,21 +68,52 @@ impl ContextHeadroom {
     pub(crate) fn input_budget(&self) -> u32 {
         self.total_budget()
             .saturating_sub(self.reserved_output_tokens)
+            .min(self.input_limit)
     }
 }
 
-pub(crate) fn compute_context_headroom(
-    max_context_tokens: u32,
+impl crate::provider::types::ResolvedProvider {
+    pub(crate) fn context_headroom(
+        &self,
+        max_output_tokens: Option<u32>,
+        think_level: crate::config::ThinkLevel,
+        estimated_input_tokens: Option<u32>,
+    ) -> crate::notice::ContextHeadroom {
+        let input_limit = self
+            .max_context_tokens
+            .min(self.route_max_input_tokens.unwrap_or(u32::MAX));
+        compute_route_headroom(
+            self.route_context_window
+                .map(|window| window.saturating_sub(think_level.overhead_tokens())),
+            input_limit,
+            max_output_tokens,
+            estimated_input_tokens,
+        )
+    }
+}
+
+fn compute_route_headroom(
+    window: Option<u32>,
+    input_limit: u32,
     max_output_tokens: Option<u32>,
     estimated_input_tokens: Option<u32>,
 ) -> ContextHeadroom {
+    let max_context_tokens = window.unwrap_or_else(|| {
+        input_limit
+            .saturating_add(CONTEXT_MARGIN_TOKENS)
+            .saturating_add(
+                max_output_tokens
+                    .unwrap_or(CONTEXT_OUTPUT_RESERVE_TOKENS)
+                    .min(CONTEXT_OUTPUT_RESERVE_TOKENS),
+            )
+    });
     let reserved_margin_tokens = CONTEXT_MARGIN_TOKENS.min(max_context_tokens / 4);
     let total = max_context_tokens - reserved_margin_tokens;
     let reserved_output_tokens = max_output_tokens
         .unwrap_or(CONTEXT_OUTPUT_RESERVE_TOKENS)
         .min(CONTEXT_OUTPUT_RESERVE_TOKENS)
         .min(total / 2);
-    let budget = total - reserved_output_tokens;
+    let budget = (total - reserved_output_tokens).min(input_limit);
     let remaining_input_tokens = estimated_input_tokens.map(|used| budget.saturating_sub(used));
     let tier = match remaining_input_tokens {
         Some(remaining) if budget == 0 || remaining < budget / 3 => ContextBudgetTier::Tight,
@@ -97,7 +129,22 @@ pub(crate) fn compute_context_headroom(
         estimated_input_tokens,
         remaining_input_tokens,
         tier,
+        input_limit,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn compute_context_headroom(
+    max_context_tokens: u32,
+    max_output_tokens: Option<u32>,
+    estimated_input_tokens: Option<u32>,
+) -> ContextHeadroom {
+    compute_route_headroom(
+        Some(max_context_tokens),
+        u32::MAX,
+        max_output_tokens,
+        estimated_input_tokens,
+    )
 }
 
 #[cfg(test)]

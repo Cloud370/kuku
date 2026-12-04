@@ -180,9 +180,6 @@ impl SetupState {
         }
         self.protocol = ProviderFormat::OpenAiResponses;
         self.protocol_fixed = true;
-        if let Some(discovered) = &mut self.models.discovered_from {
-            discovered.format = self.protocol;
-        }
         self.problem = None;
         self.review_models(settings);
     }
@@ -488,9 +485,6 @@ impl SetupState {
         if !self.full_url && self.address_parts().0 != evidence.base_url {
             self.address.set_text(evidence.base_url.clone());
         }
-        if let Some(discovered) = &mut self.models.discovered_from {
-            discovered.format = self.protocol;
-        }
         self.trials.append(self.remaining_trials(settings));
         self.step = SetupStep::Review;
     }
@@ -620,9 +614,6 @@ impl SetupState {
             }
             self.protocol = format;
             self.protocol_fixed = true;
-            if let Some(discovered) = &mut self.models.discovered_from {
-                discovered.format = self.protocol;
-            }
             self.problem = None;
             self.review_models(settings);
         } else {

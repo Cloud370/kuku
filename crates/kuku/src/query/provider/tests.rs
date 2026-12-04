@@ -114,3 +114,4 @@ fn custom_policy_date_detection_requires_the_recorded_template_placeholder() {
         current_date
     ));
 }
+use crate::notice::compute_context_headroom;

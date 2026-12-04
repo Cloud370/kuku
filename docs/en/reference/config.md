@@ -54,7 +54,7 @@ max_output_tokens = 4096
 | `think` | `provider-default`\|`off`\|`low`\|`medium`\|`high` | Portable thinking preference (defaults to `provider-default`) |
 | `reasoning_effort` | string | Native reasoning value; overrides `think` |
 | `service_tier` | string | Native service option, independent of reasoning |
-| `context_window` | integer | Max input tokens (defaults to 200,000) |
+| `context_window` | positive integer, optional | Explicit total context window for this route. The lower known route window applies when the provider supplies one. |
 | `max_output_tokens` | positive integer, optional | Generation ceiling (including reasoning tokens when counted as output) |
 | `purpose` | string | Route description shown to humans and delegated Agents |
 | `output` | `text`\|`image` | Requested Agent output (defaults to `text`) |
@@ -119,7 +119,7 @@ cache_read = 0.1
 
 ### Capabilities, profiles, and routing
 
-Saving model setup retains a successful image-input test for the tested endpoint, protocol, and exact model. An explicit manual modality declaration still takes precedence. A verified Responses route, or one with images explicitly declared in `manual.protocols.responses.input_modalities`, can receive user attachments without enabling images in tool results. The CLI's `config test` reports evidence without changing the configuration.
+Saving model setup retains a successful image-input test for the tested endpoint, protocol, and exact model. An explicit manual modality declaration still takes precedence. ChatGPT subscription routes use the account catalog's `input_modalities` to enable user image attachments. Other Responses routes can enable user attachments through a successful image-input test or an explicit image declaration in `manual.protocols.responses.input_modalities`. The Responses attachment adapter handles user-supplied images. The CLI's `config test` reports evidence without changing the configuration.
 
 Each model capability entry may also contain a `custom_service_tiers` table. Its keys are native tier names and its values are `unverified` for user declarations and `confirmed` when a probe reported the requested tier. These names extend the discovered or manually overridden service tier list. For example, `provider.gateway.model_capabilities."example/model".custom_service_tiers.turbo = "unverified"` adds `turbo` to that connection and exact model.
 
@@ -191,6 +191,8 @@ A subscription connection uses its account reference as the credential source. C
 `auto_discover` scans common user and project dot-directories for `skills`, `agents`, and `agent` subdirectories.
 
 ## `handoff`
+
+The default input limit is 256,000 tokens. An explicit Session or Agent setting changes the requested limit. Kuku constrains all limits to the selected route's capacity, reserving space for the reply and reasoning within a known total window. Model discovery saves capacity for its connection and model when the catalog supplies it. [Context CLI](cli.md#kuku-context)
 
 | Field | Type | Default |
 |---|---|---|

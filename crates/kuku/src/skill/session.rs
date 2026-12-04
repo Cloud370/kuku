@@ -3,7 +3,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::context::{CanonicalMessage, MessageBlock};
@@ -39,7 +38,7 @@ pub fn build_registry_snapshot_for_host(
 pub(crate) struct TurnSkillSnapshot {
     pub conversation: String,
     pub registry: SkillRegistry,
-    pub catalog_id: Option<String>,
+    pub catalog_id: String,
     pub bootstrap_loaded: Vec<String>,
 }
 
@@ -107,7 +106,7 @@ pub(crate) fn persist_catalog(
     home: &Path,
     registry: &SkillRegistry,
     last_durable: Option<&Mutex<Option<String>>>,
-) -> Result<Value> {
+) -> Result<String> {
     persist_catalog_with_sync(home, registry, last_durable, |path| {
         crate::util::fs_sync::sync_parent(path)?;
         #[cfg(unix)]
@@ -121,14 +120,14 @@ fn persist_catalog_with_sync(
     registry: &SkillRegistry,
     last_durable: Option<&Mutex<Option<String>>>,
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<Value> {
+) -> Result<String> {
     let bytes = serde_json::to_vec(registry)?;
     let digest = format!("{:x}", Sha256::digest(&bytes));
     let path = catalog_path(home, &digest);
     if last_durable.is_some_and(|last| last.lock().unwrap().as_ref() == Some(&digest))
         && path.is_file()
     {
-        return Ok(json!({"snapshot": digest}));
+        return Ok(digest);
     }
     if !path.is_file() {
         let parent = path.parent().expect("catalog has a parent");
@@ -147,17 +146,7 @@ fn persist_catalog_with_sync(
     if let Some(last) = last_durable {
         *last.lock().unwrap() = Some(digest.clone());
     }
-    Ok(json!({"snapshot": digest}))
-}
-
-fn read_catalog(home: &Path, record: &Value) -> Result<SkillRegistry> {
-    let Some(digest) = record.get("snapshot") else {
-        return Ok(serde_json::from_value(record.clone())?); // Legacy inline snapshots.
-    };
-    let digest = digest
-        .as_str()
-        .ok_or_else(|| Error::InvalidEventStream("invalid Skill catalog reference".into()))?;
-    read_catalog_id(home, digest)
+    Ok(digest)
 }
 
 pub(crate) fn read_catalog_id(home: &Path, digest: &str) -> Result<SkillRegistry> {
@@ -212,7 +201,7 @@ fn find_snapshot(
         if let EventPayload::ContextSkills {
             conversation: agent,
             turn,
-            registry,
+            catalog_id,
             bootstrap_loaded,
             ..
         } = &event.payload
@@ -221,8 +210,8 @@ fn find_snapshot(
         {
             return Ok(Some(TurnSkillSnapshot {
                 conversation: agent.clone(),
-                registry: read_catalog(home, registry)?,
-                catalog_id: registry["snapshot"].as_str().map(str::to_owned),
+                registry: read_catalog_id(home, catalog_id)?,
+                catalog_id: catalog_id.clone(),
                 bootstrap_loaded: bootstrap_loaded.clone(),
             }));
         }
@@ -317,10 +306,6 @@ mod tests {
             .build()
     }
 
-    fn registry(names: &[&str]) -> serde_json::Value {
-        serde_json::to_value(skill_registry(names)).unwrap()
-    }
-
     fn event(id: u64, payload: EventPayload) -> StoredEvent {
         StoredEvent { id, payload }
     }
@@ -347,7 +332,7 @@ mod tests {
         assert!(last_durable.lock().unwrap().is_none());
 
         let reference = persist_catalog(home.path(), &registry, Some(&last_durable)).unwrap();
-        assert_eq!(read_catalog(home.path(), &reference).unwrap(), registry);
+        assert_eq!(read_catalog_id(home.path(), &reference).unwrap(), registry);
         assert_eq!(
             persist_catalog_with_sync(home.path(), &registry, Some(&last_durable), |_| {
                 panic!("already durable catalog must not force a new sync")
@@ -359,6 +344,11 @@ mod tests {
 
     #[test]
     fn restores_current_and_previous_turn_snapshots() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = skill_registry(&["alpha"]);
+        let beta = skill_registry(&["beta"]);
+        let alpha_id = persist_catalog(home.path(), &alpha, None).unwrap();
+        let beta_id = persist_catalog(home.path(), &beta, None).unwrap();
         let events = vec![
             event(
                 1,
@@ -366,7 +356,7 @@ mod tests {
                     conversation: "main".to_string(),
                     turn: 1,
                     ts: "t1".to_string(),
-                    registry: registry(&["alpha"]),
+                    catalog_id: alpha_id.clone(),
                     bootstrap_loaded: vec!["bootstrap-alpha".to_string()],
                 },
             ),
@@ -376,27 +366,27 @@ mod tests {
                     conversation: "main".to_string(),
                     turn: 2,
                     ts: "t2".to_string(),
-                    registry: registry(&["beta"]),
+                    catalog_id: beta_id.clone(),
                     bootstrap_loaded: vec!["bootstrap-beta".to_string()],
                 },
             ),
         ];
 
         assert_eq!(
-            restore_turn_snapshot(Path::new("unused"), &events, "main", 2).unwrap(),
+            restore_turn_snapshot(home.path(), &events, "main", 2).unwrap(),
             Some(TurnSkillSnapshot {
                 conversation: "main".to_string(),
-                registry: skill_registry(&["beta"]),
-                catalog_id: None,
+                registry: beta,
+                catalog_id: beta_id,
                 bootstrap_loaded: vec!["bootstrap-beta".to_string()],
             })
         );
         assert_eq!(
-            previous_snapshot_before_turn(Path::new("unused"), &events, "main", 2).unwrap(),
+            previous_snapshot_before_turn(home.path(), &events, "main", 2).unwrap(),
             Some(TurnSkillSnapshot {
                 conversation: "main".to_string(),
-                registry: skill_registry(&["alpha"]),
-                catalog_id: None,
+                registry: alpha,
+                catalog_id: alpha_id,
                 bootstrap_loaded: vec!["bootstrap-alpha".to_string()],
             })
         );
@@ -411,7 +401,7 @@ mod tests {
                     conversation: "main".to_string(),
                     turn: 3,
                     ts: "t1".to_string(),
-                    registry: registry(&["alpha", "beta"]),
+                    catalog_id: "fixture".into(),
                     bootstrap_loaded: vec!["bootstrap-beta".to_string(), "alpha".to_string()],
                 },
             ),
@@ -494,7 +484,7 @@ mod tests {
                     conversation: "main".to_string(),
                     turn: 4,
                     ts: "t1".to_string(),
-                    registry: registry(&["alpha", "beta"]),
+                    catalog_id: "fixture".into(),
                     bootstrap_loaded: vec![],
                 },
             ),
@@ -577,7 +567,7 @@ mod tests {
                     conversation: "main".to_string(),
                     turn: 4,
                     ts: "t1".to_string(),
-                    registry: registry(&["alpha"]),
+                    catalog_id: "fixture".into(),
                     bootstrap_loaded: vec![],
                 },
             ),
@@ -626,7 +616,7 @@ mod tests {
                     conversation: "main".to_string(),
                     turn: 5,
                     ts: "t1".to_string(),
-                    registry: registry(&["alpha", "beta", "gamma"]),
+                    catalog_id: "fixture".into(),
                     bootstrap_loaded: vec![],
                 },
             ),
@@ -722,7 +712,7 @@ mod tests {
                     conversation: "main".to_string(),
                     turn: 1,
                     ts: "t1".to_string(),
-                    registry: registry(&["alpha"]),
+                    catalog_id: "fixture".into(),
                     bootstrap_loaded: vec![],
                 },
             ),
@@ -763,7 +753,7 @@ mod tests {
                     conversation: "main".to_string(),
                     turn: 2,
                     ts: "t4".to_string(),
-                    registry: registry(&["beta"]),
+                    catalog_id: "fixture".into(),
                     bootstrap_loaded: vec!["beta".to_string()],
                 },
             ),
@@ -784,7 +774,7 @@ mod tests {
                     conversation: "main".to_string(),
                     turn: 1,
                     ts: "t1".to_string(),
-                    registry: registry(&["review"]),
+                    catalog_id: "fixture".into(),
                     bootstrap_loaded: vec![],
                 },
             ),
@@ -794,7 +784,7 @@ mod tests {
                     conversation: "review".to_string(),
                     turn: 1,
                     ts: "t2".to_string(),
-                    registry: registry(&["review"]),
+                    catalog_id: "fixture".into(),
                     bootstrap_loaded: vec![],
                 },
             ),

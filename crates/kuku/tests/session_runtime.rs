@@ -210,7 +210,7 @@ async fn provider_measurements_are_request_bound_and_replay_per_agent() {
         .models
         .get_mut(&original.config.default_model)
         .unwrap()
-        .context_window = 100_000;
+        .context_window = Some(100_000);
     let mut fixtures = Vec::new();
     for (model, usage) in [
         (
@@ -266,7 +266,7 @@ async fn provider_measurements_are_request_bound_and_replay_per_agent() {
     }
     let main = settled(&session, "main").await.usage;
     let reviewer = settled(&session, "reviewer").await.usage;
-    assert_eq!(Some(10.0), main.context_percent());
+    assert_eq!(Some(10_000.0 / 89_760.0 * 100.0), main.context_percent());
     assert_eq!(Some(0.0), main.cache_hit_percent());
     assert_eq!(Some(50), main.output_tokens);
     assert!(main.input_tokens_complete() && main.output_tokens_complete());
@@ -302,7 +302,7 @@ async fn provider_measurements_are_request_bound_and_replay_per_agent() {
     assert_eq!(Some(30_000), main.input_tokens);
     assert_eq!(Some(50), main.output_tokens);
     assert!(main.input_tokens_complete() && !main.output_tokens_complete());
-    assert_eq!(Some(20.0), main.context_percent());
+    assert_eq!(Some(20_000.0 / 89_760.0 * 100.0), main.context_percent());
     assert_eq!(None, main.output_tokens_per_second());
     assert_eq!(rate, main.average_output_tokens_per_second());
     assert_eq!(Some(0.0), main.cache_hit_percent());

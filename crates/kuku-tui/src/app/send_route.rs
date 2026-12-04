@@ -221,7 +221,7 @@ mod tests {
             "session_id": app.active.session, "workspace": app.workspace, "cursor": 8,
             "agent": {"address":"main", "creation_event_id":1, "status":"idle", "config":{}, "pending_inputs":0,
                 "last_model_route": ModelRequestRoute::from_selection(previous)},
-            "pending": [], "agents": [], "selection": selection
+            "pending": [], "session_costs":kuku_client::SessionCostSummary::default(), "agents": [], "selection": selection
         }))
         .unwrap();
         app.update(Update::Loaded(

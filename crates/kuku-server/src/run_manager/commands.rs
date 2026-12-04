@@ -93,6 +93,9 @@ impl RunManager {
             Command::Configure { config } => {
                 open.session.configure_agent(command_id, address, *config)
             }
+            Command::SetContextLimit { session, tokens } => open
+                .session
+                .set_context_limit(command_id, address, session, tokens),
             Command::ReplyQuestion { request_id, text } => {
                 open.session
                     .reply_question(command_id, address, &request_id, &text)
@@ -226,6 +229,7 @@ fn activating(command: &Command, session: &Session, address: &str) -> bool {
         }),
         Command::CreateAgent { .. }
         | Command::Configure { .. }
+        | Command::SetContextLimit { .. }
         | Command::Withdraw { .. }
         | Command::ReplaceQueued { .. }
         | Command::RewindMessage { .. }

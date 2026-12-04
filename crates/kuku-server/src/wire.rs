@@ -78,6 +78,10 @@ pub(crate) enum Command {
         target_event_id: u64,
         file_restore: Option<String>,
     },
+    SetContextLimit {
+        session: bool,
+        tokens: Option<std::num::NonZeroU32>,
+    },
     Compact,
     RestoreContext,
     Advance,

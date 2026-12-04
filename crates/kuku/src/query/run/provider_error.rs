@@ -49,7 +49,7 @@ pub(super) fn record_streaming_provider_error_facts(
     let ts = now_timestamp()?;
     let facts = [
         EventPayload::ModelError {
-            conversation: Some(address.into()),
+            conversation: address.into(),
             turn,
             ts: ts.clone(),
             request_id: streaming.request_id.clone(),

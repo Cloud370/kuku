@@ -172,7 +172,7 @@ fn derive_final_output_defaults_to_main_conversation() {
         kuku::event::StoredEvent {
             id: 2,
             payload: kuku::event::EventPayload::ModelResponse {
-                conversation: None,
+                conversation: "main".into(),
                 turn: 1,
                 ts: "t1".into(),
                 request_id: "req_main".into(),
@@ -300,10 +300,8 @@ fn event_filter_excludes_main_facts_from_non_main_conversation() {
             id: 1,
             payload: kuku::event::EventPayload::SessionCreated {
                 ts: "t".into(),
-                schema_version: 2,
                 session_id: "s_filter".into(),
                 created_at: "t".into(),
-                kuku_version: "test".into(),
                 default_model: None,
             },
         },
@@ -323,7 +321,7 @@ fn event_filter_excludes_main_facts_from_non_main_conversation() {
         kuku::event::StoredEvent {
             id: 3,
             payload: kuku::event::EventPayload::ModelResponse {
-                conversation: None,
+                conversation: "main".into(),
                 turn: 1,
                 ts: "t".into(),
                 request_id: "req_main".into(),

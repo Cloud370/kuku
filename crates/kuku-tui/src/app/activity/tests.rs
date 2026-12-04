@@ -40,7 +40,7 @@ fn snapshot(
             "session_id": app.active.session,
             "workspace": app.workspace,
             "cursor": cursor,
-            "agents": [],
+            "session_costs":kuku_client::SessionCostSummary::default(), "agents": [],
             "pending": [],
             "progress": progress,
             "agent": {
@@ -547,7 +547,7 @@ fn selected_reply_preview_survives_attachment_and_replaces_matching_deltas() {
     current.reply_preview = Some(
         serde_json::from_value(json!({
             "execution_id":5,"turn":5,"turn_number":1,"text":"First reply",
-            "truncated":false,"phase":"thinking"
+            "truncated":false,"phase":"thinking","reasoning_preview_truncated":false,"output_bytes":11
         }))
         .unwrap(),
     );
@@ -732,7 +732,7 @@ fn new_step_or_configuration_hides_the_previous_request_sample() {
         let mut measured = usage_snapshot(&app, 6, Some(50));
         measured.agent.usage.latest_request = Some(
             serde_json::from_value(json!({
-                "input_tokens":50,"output_tokens":20,"context_window_tokens":100,"elapsed_us":20_000
+                "input_tokens":50,"output_tokens":20,"input_limit_tokens":100,"elapsed_us":20_000
             }))
             .unwrap(),
         );

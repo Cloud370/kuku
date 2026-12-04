@@ -772,7 +772,10 @@ async fn a_later_steer_reaches_the_current_turn_after_a_real_tool_boundary() {
     let in_progress = usage(&waiting);
     assert_eq!(Some(100_000), in_progress.input_tokens);
     assert_eq!(Some(6), in_progress.output_tokens);
-    assert_eq!(Some(50.0), in_progress.context_percent());
+    assert_eq!(
+        Some(100_000.0 / 189_760.0 * 100.0),
+        in_progress.context_percent()
+    );
     assert_eq!(Some(20.0), in_progress.cache_hit_percent());
     assert!(
         in_progress

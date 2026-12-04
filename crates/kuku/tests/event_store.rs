@@ -11,7 +11,7 @@ use kuku::event::{EventPayload, EventStore, StoredEvent};
 
 fn current_event_lines() -> Vec<&'static str> {
     vec![
-        r#"{"id":1,"ts":"2026-06-09T00:00:00Z","kind":"session.created","session_id":"s_001","created_at":"2026-06-09T00:00:00Z","kuku_version":"0.1.0","schema_version":2}"#,
+        r#"{"id":1,"ts":"2026-06-09T00:00:00Z","kind":"session.created","session_id":"s_001","created_at":"2026-06-09T00:00:00Z"}"#,
         r#"{"id":4,"ts":"2026-06-09T00:00:03Z","kind":"prompt.snapshot","conversation":"main","snapshot_id":"snapshot:main:1","turn":1,"messages":[{"role":"system","content":"You are kuku."},{"role":"user","content":"Please inspect src/lib.rs and summarize changes."}],"project_instruction_sources":[{"path":"/workspace/AGENTS.md","hash":"sha256:agents"}],"memory_sources":[{"path":"/home/user/.kuku/memory.md","hash":"sha256:memory"}],"prompt_asset_sources":[],"skills":{"names":["using-superpowers","test-driven-development"],"hash":"sha256:skills"},"bootstrap_loaded":["using-superpowers","test-driven-development"],"provider":"anthropic","model":"claude-sonnet-4-6","renderer":{"provider":"anthropic","renderer":"anthropic"},"tool_registry":{"hash":"sha256:tools","names":[],"tool_count":0},"capabilities":{"context_budget_tier":"normal","max_context_tokens":200000,"remaining_input_tokens":180000}}"#,
         r#"{"id":5,"ts":"2026-06-09T00:00:04Z","kind":"message.user","conversation":"main","turn":1,"text":"Please inspect src/lib.rs and summarize changes."}"#,
         r#"{"id":6,"ts":"2026-06-09T00:00:05Z","kind":"message.assistant","conversation":"main","turn":1,"message_id":"msg_001","text":"I am checking the file now."}"#,
@@ -27,10 +27,8 @@ fn current_event_lines() -> Vec<&'static str> {
 fn session_created() -> EventPayload {
     EventPayload::SessionCreated {
         ts: "2026-05-13T00:00:00Z".to_string(),
-        schema_version: 2,
         session_id: "s_001".to_string(),
         created_at: "2026-05-13T00:00:00Z".to_string(),
-        kuku_version: "0.1.0".to_string(),
         default_model: None,
     }
 }
@@ -136,7 +134,7 @@ fn ignores_incomplete_trailing_line_on_replay() {
     let path = temp.path().join("events.jsonl");
     std::fs::write(
         &path,
-        "{\"id\":1,\"ts\":\"2026-05-13T00:00:00Z\",\"kind\":\"session.created\",\"schema_version\":2,\"session_id\":\"s_001\",\"created_at\":\"2026-05-13T00:00:00Z\",\"kuku_version\":\"0.1.0\"}\n{\"id\":",
+        "{\"id\":1,\"ts\":\"2026-05-13T00:00:00Z\",\"kind\":\"session.created\",\"session_id\":\"s_001\",\"created_at\":\"2026-05-13T00:00:00Z\"}\n{\"id\":",
     )
     .unwrap();
 
@@ -152,7 +150,7 @@ fn rejects_invalid_middle_line_even_when_later_events_are_valid() {
     std::fs::write(
         &path,
         concat!(
-            "{\"id\":1,\"ts\":\"2026-05-13T00:00:00Z\",\"kind\":\"session.created\",\"schema_version\":2,\"session_id\":\"s_001\",\"created_at\":\"2026-05-13T00:00:00Z\",\"kuku_version\":\"0.1.0\"}\n",
+            "{\"id\":1,\"ts\":\"2026-05-13T00:00:00Z\",\"kind\":\"session.created\",\"session_id\":\"s_001\",\"created_at\":\"2026-05-13T00:00:00Z\"}\n",
             "{\"id\":\n",
             "{\"id\":2,\"ts\":\"2026-05-13T00:00:01Z\",\"kind\":\"turn.started\",\"conversation\":\"main\",\"turn\":1}\n",
         ),
@@ -169,7 +167,7 @@ fn truncates_partial_tail_before_appending_after_reopen() {
     let path = temp.path().join("events.jsonl");
     std::fs::write(
         &path,
-        "{\"id\":1,\"ts\":\"2026-05-13T00:00:00Z\",\"kind\":\"session.created\",\"schema_version\":2,\"session_id\":\"s_001\",\"created_at\":\"2026-05-13T00:00:00Z\",\"kuku_version\":\"0.1.0\"}\n{\"id\":",
+        "{\"id\":1,\"ts\":\"2026-05-13T00:00:00Z\",\"kind\":\"session.created\",\"session_id\":\"s_001\",\"created_at\":\"2026-05-13T00:00:00Z\"}\n{\"id\":",
     )
     .unwrap();
 
@@ -220,7 +218,7 @@ fn rejects_non_monotonic_ids() {
     std::fs::write(
         &path,
         concat!(
-            "{\"id\":2,\"ts\":\"2026-05-13T00:00:00Z\",\"kind\":\"session.created\",\"schema_version\":2,\"session_id\":\"s_001\",\"created_at\":\"2026-05-13T00:00:00Z\",\"kuku_version\":\"0.1.0\"}\n",
+            "{\"id\":2,\"ts\":\"2026-05-13T00:00:00Z\",\"kind\":\"session.created\",\"session_id\":\"s_001\",\"created_at\":\"2026-05-13T00:00:00Z\"}\n",
             "{\"id\":2,\"ts\":\"2026-05-13T00:00:01Z\",\"kind\":\"turn.started\",\"conversation\":\"main\",\"turn\":1}\n",
         ),
     )
@@ -238,7 +236,7 @@ fn skips_blank_lines() {
         &path,
         concat!(
             "\n",
-            "{\"id\":1,\"ts\":\"2026-05-13T00:00:00Z\",\"kind\":\"session.created\",\"schema_version\":2,\"session_id\":\"s_001\",\"created_at\":\"2026-05-13T00:00:00Z\",\"kuku_version\":\"0.1.0\"}\n",
+            "{\"id\":1,\"ts\":\"2026-05-13T00:00:00Z\",\"kind\":\"session.created\",\"session_id\":\"s_001\",\"created_at\":\"2026-05-13T00:00:00Z\"}\n",
             "  \n",
             "{\"id\":2,\"ts\":\"2026-05-13T00:00:01Z\",\"kind\":\"turn.started\",\"conversation\":\"main\",\"turn\":1}\n",
         ),
@@ -354,7 +352,7 @@ fn fact_only_events_roundtrip_without_observability_fields() {
         .unwrap();
     store
         .append(EventPayload::ModelResponse {
-            conversation: None,
+            conversation: "main".into(),
             turn: 1,
             ts: "2026-05-13T00:00:00Z".to_string(),
             request_id: "req_1".to_string(),
@@ -367,7 +365,7 @@ fn fact_only_events_roundtrip_without_observability_fields() {
         .unwrap();
     store
         .append(EventPayload::ModelError {
-            conversation: None,
+            conversation: "main".into(),
             turn: 1,
             ts: "2026-05-13T00:00:01Z".to_string(),
             request_id: "req_1".to_string(),
@@ -489,7 +487,7 @@ fn fact_event_json_omits_removed_observability_fields() {
     let response = StoredEvent {
         id: 11,
         payload: EventPayload::ModelResponse {
-            conversation: None,
+            conversation: "main".into(),
             turn: 2,
             ts: "2026-05-18T00:01:00Z".to_string(),
             request_id: "req_2".to_string(),

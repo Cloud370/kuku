@@ -328,6 +328,7 @@ mod tests {
                 "workspace": app.workspace,
                 "cursor": cursor,
                 "agents": agents,
+                "session_costs": kuku_client::SessionCostSummary::default(),
                 "pending": [],
                 "agent": {
                     "address": app.active.agent,

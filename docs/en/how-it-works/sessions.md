@@ -49,13 +49,12 @@ Provider-visible system text, prelude, tools, and admitted canonical messages ar
 - **Overflow fallback**: If a provider rejects a request for context size *before* streaming starts and auto-compaction is enabled, the Agent can make one compaction attempt and issue a smaller replacement request in the same Turn (the rejected call still counts against request budgets).
 - **Manual compaction & undo**: When idle, run `Session::compact_command` or `/compact` to create the same handoff without starting a new Turn or reply. Failed or canceled attempts leave existing context untouched. `Session::restore_context_command` or `/compact undo` restores the context from before the latest active checkpoint while keeping later visible messages.
 - **Route and capability snapshots.** Each Agent segment records its connection and exact model ID, effective settings, and provider capabilities. API-key rotation can leave the segment intact. A passive change to the endpoint, protocol, model, profile, or capabilities stops projection or dispatch when the recorded route can no longer be used. Select a pair with `configure_agent` or a configured input to open a successor segment that carries portable text and tool history. New Sessions take their default from the running service's config.
-- **Legacy segments**: Older segments lacking the newer snapshot fields match on their exact pre-snapshot signature plus recorded connection, protocol, model, and endpoint, keeping strict replay validation (signed native replay and portable text/tool history continue; ambiguous un-replayed thinking or changed legacy routes fail closed rather than fabricating metadata).
 
 Behavioral Prompt assets stay separate from context selection and provider translation. Protocol-native continuation data stays tied to its assistant response and never silently crosses incompatible protocols.
 
 ## Message rewind
 
-Each submitted message has its own history position, including when several inputs are admitted at one model step. Editing a message prepares a local draft. Sending it records the history rewind and replacement delivery together and retains the old branch. A model request already prepared for a branch keeps its original input. Previously merged entries keep their original history position.
+Each submitted message has its own history position, including when several inputs are admitted at one model step. Editing a message prepares a local draft. Sending it records the history rewind and replacement delivery together and retains the old branch. A model request already prepared for a branch keeps its original input.
 
 Rewinding to a finished Turn restores the conversation up to the end of that Turn while keeping the original branch in the same Session (reopening remembers whichever branch is active). The next request reuses the frozen provider prefix and compaction state from that Turn; actual cache TTL depends on the provider.
 

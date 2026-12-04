@@ -5,7 +5,7 @@ fn model_response_round_trips_scoped_terminal_state_and_u64_usage() {
     let event = StoredEvent {
         id: 1,
         payload: EventPayload::ModelResponse {
-            conversation: Some("delegate".to_string()),
+            conversation: "delegate".to_string(),
             turn: 7,
             ts: "t".to_string(),
             request_id: "req_1".to_string(),
@@ -60,10 +60,11 @@ fn model_recovery_round_trips_prompt_provenance_and_zero_usage() {
 }
 
 #[test]
-fn legacy_model_response_defaults_to_main_and_preserves_unknown_stop_reason() {
+fn model_response_preserves_unknown_upstream_stop_reason() {
     let event: StoredEvent = serde_json::from_value(serde_json::json!({
         "id": 1,
         "kind": "model.response",
+        "conversation": "main",
         "turn": 7,
         "ts": "t",
         "request_id": "req_1",
@@ -75,10 +76,10 @@ fn legacy_model_response_defaults_to_main_and_preserves_unknown_stop_reason() {
     assert!(matches!(
         event.payload,
         EventPayload::ModelResponse {
-            conversation: None,
+            conversation,
             stop_reason: Some(ModelStopReason::Unknown(ref reason)),
             ..
-        } if reason == "provider_limit"
+        } if conversation == "main" && reason == "provider_limit"
     ));
 }
 
@@ -87,6 +88,7 @@ fn empty_stop_reason_is_treated_as_missing() {
     let event: StoredEvent = serde_json::from_value(serde_json::json!({
         "id": 1,
         "kind": "model.response",
+        "conversation": "main",
         "turn": 7,
         "ts": "t",
         "request_id": "req_1",

@@ -17,6 +17,7 @@ kuku events SESSION_ID --limit 20 --json
 | `session.created` | Session 元数据。 |
 | `runtime.operation` | 按 `record.operation` 区分的持久状态变更：`session_claimed`、`agent_created`、`agent_configured`、`input_delivered`、`inputs_accepted`、`input_withdrawal`、`turn_settled`、`execution_started`、`agent_stopped`、`agent_resumed`，以及待决请求与回复。 |
 | `turn.started`、`message.user`、`model.response`、`model.error` | Turn 输入与模型结果（带 `job_delivery: true` 的 `message.user` 表示后台 Job 反馈）。`turn.completed`、`turn.interrupted`、`turn.cancelled` 表示终态。 |
+| `context.skills` | 用内容摘要 `catalog_id` 标识当前 Turn 的 Skill 目录，同时记录启动时加载的 Skill 名称。 |
 | `runtime.context_segment`、`runtime.context_admitted`、`runtime.step_prepared` | 冻结的静态上下文、新接纳消息与确认边界的 Step 准备记录（`body_hash` 标识编码后的请求）。 |
 | `runtime.checkpoint_file_changes` | 压缩检查点新增的一批文件变动记录，通过 `segment` 关联检查点。模型收到有界预览。 |
 | `runtime.provider_report`、`runtime.model_usage`、`runtime.provider_replay` | Provider 元数据、token 计数及协议原生续接载荷（若可用）。 |
@@ -26,7 +27,7 @@ kuku events SESSION_ID --limit 20 --json
 | `permission.requested`、`permission.allow`、`permission.deny` | 单次工具调用的延后授权请求与决定；可恢复的等待与回复记在 `runtime.operation` 中。 |
 | `handoff` | 用于开启后继上下文段的压缩摘要边界。 |
 
-字段位置说明：执行事件可能用 `conversation` 表示 Agent 地址，Step 准备与供应商回报用 `agent`，Session 操作把目标放在 `record` 里。查询当前状态建议直接读 Agent 快照，不必手工折叠事件。[Session 记录定义](../../../crates/kuku/src/session/runtime/record.rs) · [Session SDK](sdk.md)
+模型响应和错误在 `conversation` 中记录 Agent 地址。Step 准备与供应商回报用 `agent`，Session 操作把目标放在 `record` 中。读取 Agent 快照可查询当前状态。 [Session 记录定义](../../../crates/kuku/src/session/runtime/record.rs) · [Session SDK](sdk.md)
 
 ## `runtime.model_retry` 载荷
 

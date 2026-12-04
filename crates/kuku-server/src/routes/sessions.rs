@@ -277,6 +277,13 @@ fn session_snapshot(
             Err(error) => value["pending_selection_error"] = ApiError::from(error).value(),
         }
     }
+    let context = match &open {
+        Some(session) => session.context_status(&view),
+        None => kuku::adapter::inspect_context(&state.config.load(), &view),
+    };
+    if let Ok(context) = context {
+        value["context"] = json!(context);
+    }
     if let Some(session) = &open {
         value["cleaning_up"] = json!(
             view.snapshot.status == AgentStatus::Stopped
@@ -497,7 +504,7 @@ mod retry_progress_tests {
 
     fn response() -> EventPayload {
         EventPayload::ModelResponse {
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn: 3,
             ts: "2025-01-01T00:00:00Z".into(),
             request_id: "request-3".into(),
@@ -511,7 +518,7 @@ mod retry_progress_tests {
 
     fn error() -> EventPayload {
         EventPayload::ModelError {
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn: 3,
             ts: "2025-01-01T00:00:00Z".into(),
             request_id: "request-3".into(),

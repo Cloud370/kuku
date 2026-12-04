@@ -3,6 +3,7 @@
 pub mod agents;
 mod auth;
 pub mod config;
+mod context;
 pub mod delete;
 pub mod events;
 pub mod list;
@@ -35,6 +36,7 @@ pub async fn dispatch(command: Command, target: &ConnectionArgs) -> CliResult {
         Command::List(args) => list::run(args, target).await,
         Command::Delete(args) => delete::run(args, target).await,
         Command::Pending(args) => pending::run(args, target).await,
+        Command::Context(args) => context::run(args, target).await,
         Command::Config(args) => {
             require_local(target)?;
             config::run(args, target).await

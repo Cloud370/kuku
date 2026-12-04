@@ -17,6 +17,7 @@ Outputs one JSON record per line to `stdout` and prints the next-page flag/curso
 | `session.created` | Session metadata. |
 | `runtime.operation` | Durable state transitions keyed by `record.operation`: `session_claimed`, `agent_created`, `agent_configured`, `input_delivered`, `inputs_accepted`, `input_withdrawal`, `turn_settled`, `execution_started`, `agent_stopped`, `agent_resumed`, plus pending requests and replies. |
 | `turn.started`, `message.user`, `model.response`, `model.error` | Turn inputs and provider outcomes (`job_delivery: true` on `message.user` marks background Job feedback). `turn.completed`, `turn.interrupted`, and `turn.cancelled` mark terminal states. |
+| `context.skills` | The content-addressed Skill catalog for a Turn, identified by `catalog_id`, with any bootstrap Skill names. |
 | `runtime.context_segment`, `runtime.context_admitted`, `runtime.step_prepared` | Frozen static context, newly admitted messages, and prepared Step bounds (`body_hash` identifies the encoded request). |
 | `runtime.checkpoint_file_changes` | A batch of recorded file changes added by a checkpoint, linked by `segment`. The model receives a bounded preview. |
 | `runtime.provider_report`, `runtime.model_usage`, `runtime.provider_replay` | Provider metadata, token counters, and protocol-native continuation payloads when available. |
@@ -26,7 +27,7 @@ Outputs one JSON record per line to `stdout` and prints the next-page flag/curso
 | `permission.requested`, `permission.allow`, `permission.deny` | Deferred authorization request and decision for a tool call; resumable wait/reply state lives in `runtime.operation`. |
 | `handoff` | Compaction summary boundary used to open a successor context segment. |
 
-Field naming note: execution events may put the Agent address in `conversation`, prepared Steps and provider reports use `agent`, and Session operations place the target inside `record`. For current state, read an Agent snapshot instead of folding events manually. [Session records](../../../crates/kuku/src/session/runtime/record.rs) · [Session SDK](sdk.md)
+Model responses and errors record the Agent address in `conversation`. Prepared Steps and provider reports use `agent`, and Session operations place the target inside `record`. Read an Agent snapshot for current state. [Session records](../../../crates/kuku/src/session/runtime/record.rs) · [Session SDK](sdk.md)
 
 ## `runtime.model_retry` payload
 

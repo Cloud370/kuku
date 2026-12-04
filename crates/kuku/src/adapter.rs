@@ -234,8 +234,8 @@ pub struct AgentSelection {
     pub protocol: ProviderFormat,
     /// Selected model identifier.
     pub model: String,
-    /// Configured context window; serialized request bytes have an additional hard limit.
-    pub context_window_tokens: u32,
+    /// Total context window configured or declared for the route, if known.
+    pub context_window_tokens: Option<u32>,
     /// Configured output limit sent with the request, if any.
     pub max_output_tokens: Option<u32>,
     /// Requested and effective reasoning/service settings.
@@ -283,8 +283,8 @@ pub struct ModelSelection {
     pub protocol: ProviderFormat,
     /// Selected model identifier.
     pub model: String,
-    /// Configured context window; requests have a separate serialized byte limit.
-    pub context_window_tokens: u32,
+    /// Total context window configured or declared for the route, if known.
+    pub context_window_tokens: Option<u32>,
     /// Configured output limit sent with the request, if any.
     pub max_output_tokens: Option<u32>,
     /// Requested and effective reasoning and service settings.
@@ -294,6 +294,64 @@ pub struct ModelSelection {
     /// Media requested by the Agent or inherited from the route.
     #[serde(default)]
     pub output: RequestedOutput,
+}
+
+/// Context capacity and policy for the Agent's next new request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextStatus {
+    /// Exact route selection used to compute the limit.
+    pub route: crate::config::ModelRef,
+    /// Explicit Session default, if set.
+    pub session_limit_tokens: Option<u32>,
+    /// Explicit Agent override, if set.
+    pub agent_limit_tokens: Option<u32>,
+    /// Input limit requested before applying route constraints.
+    pub requested_limit_tokens: u32,
+    /// Known total window for this route, including any explicit route cap.
+    pub route_context_window_tokens: Option<u32>,
+    /// Independently declared maximum input length for this route.
+    pub route_max_input_tokens: Option<u32>,
+    /// Max input for a new request after reserving room for output and reasoning.
+    pub effective_input_limit_tokens: u32,
+}
+
+impl ContextStatus {
+    pub(crate) fn resolve(
+        mut resolved: crate::provider::types::ResolvedProvider,
+        session_limit: Option<std::num::NonZeroU32>,
+        agent_limit: Option<std::num::NonZeroU32>,
+    ) -> Self {
+        let session_limit_tokens = session_limit.map(std::num::NonZeroU32::get);
+        let agent_limit_tokens = agent_limit.map(std::num::NonZeroU32::get);
+        if let Some(tokens) = agent_limit_tokens.or(session_limit_tokens) {
+            resolved.max_context_tokens = tokens;
+        }
+        let headroom =
+            resolved.context_headroom(resolved.max_output_tokens, resolved.think_level, None);
+        Self {
+            route: crate::config::ModelRef::new(resolved.connection_name, resolved.model),
+            session_limit_tokens,
+            agent_limit_tokens,
+            requested_limit_tokens: resolved.max_context_tokens,
+            route_context_window_tokens: resolved.route_context_window,
+            route_max_input_tokens: resolved.route_max_input_tokens,
+            effective_input_limit_tokens: headroom.input_budget(),
+        }
+    }
+}
+
+/// Inspect context capacity for an Agent snapshot without starting the Agent.
+pub fn inspect_context(
+    config: &crate::config::Config,
+    view: &crate::session::AgentView,
+) -> Result<ContextStatus> {
+    let resolved =
+        crate::session::runtime::resolve_agent_model(config, &view.snapshot.config, None)?;
+    Ok(ContextStatus::resolve(
+        resolved,
+        view.session_context_limit,
+        view.agent_context_limit,
+    ))
 }
 
 /// Inspect a draft connection's model capabilities without resolving its credential or sending a request.
@@ -326,7 +384,7 @@ pub fn inspect_model(
         connection: resolved.connection_name,
         protocol: protocol(resolved.kind),
         model: resolved.model,
-        context_window_tokens: resolved.max_context_tokens,
+        context_window_tokens: resolved.route_context_window,
         max_output_tokens: resolved.max_output_tokens,
         settings: resolved.settings,
         capabilities: resolved.capabilities,

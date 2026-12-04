@@ -33,6 +33,7 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 | `kuku pending ...` | 核对丢失回执的提交 |
 | `kuku delete <session-id>` | 删除 Session |
 | `kuku config ...` | 查看、验证或修改配置 |
+| `kuku context ...` | 查询或调整 Session 或 Agent 的输入上限 |
 | `kuku prompts ...` | 查看或导出 Prompt 资产 |
 | `kuku agents ...` | 列出或查看 Agent 预设 |
 | `kuku skills ...` | 列出或查看 Skill |
@@ -310,6 +311,19 @@ default_model = { connection = "work", model = "another-model-id" }
 ```
 
 用 `provider.NAME` 删除连接时，在同一补丁中一并删除或替换依赖它的模型注册。补丁合并嵌套表，并整体替换 `default_model`。命令校验完整结果后才写入。补丁无效或并发写入冲突时返回非零退出码和诊断。[最小配置](config.md#最小配置) · [从 shell 配置](../guides/run-a-task.md#从-shell-配置)
+
+## `kuku context`
+
+```bash
+kuku context show --session SESSION --agent reviewer --json
+kuku context set --session SESSION --limit 384k
+kuku context set --session SESSION --agent reviewer --limit 512k
+kuku context set --session SESSION --agent reviewer --limit auto
+```
+
+`show` 显示下一次新请求的设定值、已知路由容量和生效输入上限。省略 Agent 时查看主 Agent 或第一个 Agent。`set` 省略 Agent 时修改 Session 默认值，已经创建且没有单独设置的子 Agent 也会跟随。用 `auto` 恢复所选范围的默认行为。调整从下一次新请求生效，可用空间仍受当前路由约束。[配置与压缩](config.md#handoff)
+
+如果任务需要同时保留更多材料，可以调高该 Agent 的上限。更大的请求可能更慢、更耗用量。日常工作可以靠自动压缩旧历史继续。
 
 ## `kuku prompts`
 

@@ -143,14 +143,24 @@ pub(super) async fn prepare(
     let mut messages = cursor.history(&pending.conversation);
     let mut segment = match previous.as_ref() {
         Some(segment) => segment.clone(),
-        None => initial_segment(pending, &catalog, &tools, &behavior, &resolved)?,
+        None => initial_segment(
+            pending,
+            &catalog,
+            &tools,
+            &behavior,
+            &resolved,
+            &route_selectors,
+        )?,
     };
-    let missing_modalities = new_segment
-        && previous.as_ref().is_some_and(|segment| {
-            super::provider::model_modalities_slot(&segment.prelude).is_none()
-        });
-    if route_changed || workspace_changed || tool_names_changed || missing_modalities {
-        segment = initial_segment(pending, &catalog, &tools, &behavior, &resolved)?;
+    if route_changed || workspace_changed || tool_names_changed {
+        segment = initial_segment(
+            pending,
+            &catalog,
+            &tools,
+            &behavior,
+            &resolved,
+            &route_selectors,
+        )?;
         // The new prelude either starts its own catalog or does not expose Skill tools.
         // Notices tied to the previous prelude are no longer applicable in either case.
         messages.retain(|entry| {
@@ -208,8 +218,8 @@ pub(super) async fn prepare(
         segment.protocol = resolved.kind.format().as_str().into();
         segment.model = resolved.model.clone();
         segment.endpoint = resolved.base_url.clone();
-        segment.capabilities = Some(resolved.capabilities.clone());
-        segment.route_selectors = Some(route_selectors.clone());
+        segment.capabilities = resolved.capabilities.clone();
+        segment.route_selectors = route_selectors.clone();
         super::provider::set_model_modalities(
             &mut segment.prelude,
             &tools,
@@ -430,6 +440,8 @@ pub(super) fn record_prepared(
     prepared: &PreparedProviderRequest,
     context: ContextCommit,
     request_prepare_us: u64,
+    input_limit_tokens: u32,
+    route_context_window: Option<u32>,
 ) -> Result<()> {
     let body = prepared.body.as_json();
     let wire = prepared.body.as_bytes();
@@ -444,7 +456,8 @@ pub(super) fn record_prepared(
         "segment":context.segment.id,"context_head":context.messages.len(),"current_input":context.current_input,"source_head":context.source_head,
         "connection":prepared.connection_name,"protocol":context.segment.protocol,"model":prepared.model,"url":prepared.url,"settings":prepared.settings,"correlation_id":prepared.correlation_id,
         "max_output_tokens":body.get("max_output_tokens").or_else(|| body.get("max_tokens")).or_else(|| body.get("max_completion_tokens")),"temperature":body.get("temperature"),
-        "context_window_tokens":pending.resolved.as_ref().map(|runtime| runtime.config.max_context_tokens),"max_request_bytes":pending.query.runtime_limits.max_request_bytes,"request_bytes":wire.len(),
+        "context_window_tokens":route_context_window,
+        "input_limit_tokens":input_limit_tokens,"max_request_bytes":pending.query.runtime_limits.max_request_bytes,"request_bytes":wire.len(),
         "body_hash":body_hash,"prefix_context_head":context.prefix_context_head,"prefix_hash":prefix_hash,"history_prefix_hash":history_prefix_hash,
         "context_prepare_us":context.context_prepare_us,"request_prepare_us":request_prepare_us,"context_events_read":context.events_read,
         "input_skills":context.input_skills});
@@ -490,6 +503,7 @@ fn initial_segment(
     tools: &[crate::context::ToolSchema],
     behavior: &str,
     resolved: &crate::provider::types::ResolvedProvider,
+    route_selectors: &RouteSelectors,
 ) -> Result<FrozenSegment> {
     let max_bytes = pending.query.runtime_limits.workspace_io.context_file_bytes;
     let project_instructions = load_project_instruction_sources(&pending.workspace, max_bytes)?;
@@ -554,8 +568,8 @@ fn initial_segment(
         model: String::new(),
         endpoint: String::new(),
         last_request_url: None,
-        capabilities: None,
-        route_selectors: None,
+        capabilities: resolved.capabilities.clone(),
+        route_selectors: route_selectors.clone(),
         behavior: behavior.into(),
         project_instruction_sources: assembly
             .project_instruction_sources
@@ -597,7 +611,6 @@ fn signature(
             ),
             route_selectors,
             &resolved.settings,
-            resolved.max_context_tokens,
             resolved.max_output_tokens,
             pending.query.temperature,
             &pending.workspace,
@@ -655,21 +668,11 @@ fn check_route_snapshot(
     let endpoint_changed = segment.endpoint != resolved.base_url;
     let effective_route_changed =
         connection_changed || protocol_changed || model_changed || endpoint_changed;
-    let (capabilities, recorded_selectors) = match (
-        segment.capabilities.as_ref(),
-        segment.route_selectors.as_ref(),
-    ) {
-        (Some(capabilities), Some(recorded_selectors)) => (capabilities, recorded_selectors),
-        _ => {
-            return Err(Error::MissingProviderConfig(format!(
-                "agent '{agent}' has no complete provider route snapshot; start a new Session"
-            )));
-        }
-    };
-    let selectors_changed = recorded_selectors != selectors;
+    let capabilities = &segment.capabilities;
+    let selectors_changed = &segment.route_selectors != selectors;
     let route_changed = effective_route_changed || selectors_changed;
     let capabilities_changed = capabilities != &resolved.capabilities
-        && !image_input_provenance_changed(capabilities, &resolved.capabilities);
+        && !input_modality_metadata_changed(capabilities, &resolved.capabilities);
     let media_upgraded = !route_changed
         && builtin_media_adapter_upgraded(capabilities, resolved)
         && segment.last_request_url.as_ref().map_or_else(
@@ -687,11 +690,19 @@ fn check_route_snapshot(
     Ok(route_changed)
 }
 
-fn image_input_provenance_changed(old: &ProviderCapabilities, new: &ProviderCapabilities) -> bool {
-    let (Some(previous), Some(current)) = (&old.input_modalities, &new.input_modalities) else {
+fn input_modality_metadata_changed(old: &ProviderCapabilities, new: &ProviderCapabilities) -> bool {
+    let Some(current) = &new.input_modalities else {
         return false;
     };
-    previous.value == current.value
+    let unchanged_input = match &old.input_modalities {
+        Some(previous) => previous.value == current.value,
+        None => {
+            new.subscription_channel == Some(crate::config::SubscriptionChannel::ChatGpt)
+                && current.source == crate::CapabilitySource::ModelList
+                && current.value == ["text"]
+        }
+    };
+    unchanged_input
         && (ProviderCapabilities {
             input_modalities: new.input_modalities.clone(),
             ..old.clone()
@@ -924,8 +935,8 @@ mod snapshot_tests {
             model: resolved.model.clone(),
             endpoint: resolved.base_url.clone(),
             last_request_url: None,
-            capabilities: Some(resolved.capabilities.clone()),
-            route_selectors: Some(selectors.clone()),
+            capabilities: resolved.capabilities.clone(),
+            route_selectors: selectors.clone(),
             behavior: String::new(),
             identity_slot: 1,
             project_instruction_sources: Vec::new(),
@@ -1016,10 +1027,28 @@ mod snapshot_tests {
             value: vec!["text".into(), "image".into()],
             source: crate::CapabilitySource::ImageProbe,
         });
-        segment.capabilities = Some(route.capabilities.clone());
+        segment.capabilities = route.capabilities.clone();
         route.capabilities.input_modalities.as_mut().unwrap().source =
             crate::CapabilitySource::ModelList;
         assert!(!check_route_snapshot("main", &segment, 5, &route, &selectors).unwrap());
+        route.capabilities.tool_calls = Some(false);
+        assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
+    }
+
+    #[test]
+    fn subscription_catalog_can_confirm_text_only_on_a_frozen_route() {
+        let (mut segment, mut route, selectors) = snapshot_fixture();
+        route.kind = ProviderKind::OpenAiResponses;
+        segment.protocol = route.kind.format().as_str().into();
+        route.capabilities.subscription_channel = Some(crate::config::SubscriptionChannel::ChatGpt);
+        route.capabilities.input_modalities = None;
+        segment.capabilities = route.capabilities.clone();
+        route.capabilities.input_modalities = Some(crate::DeclaredCapability {
+            value: vec!["text".into()],
+            source: crate::CapabilitySource::ModelList,
+        });
+        assert!(!check_route_snapshot("main", &segment, 5, &route, &selectors).unwrap());
+
         route.capabilities.tool_calls = Some(false);
         assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
     }
@@ -1061,7 +1090,7 @@ mod snapshot_tests {
             assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
             route.base_url.clone_from(&segment.endpoint);
 
-            segment.capabilities = Some(route.capabilities.clone());
+            segment.capabilities = route.capabilities.clone();
             route.capabilities.media_adapter = MediaAdapterSupport::TextOnly;
             assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
         }
@@ -1100,13 +1129,17 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn provider_route_snapshot_requires_capabilities_and_selectors() {
-        let (mut segment, route, selectors) = snapshot_fixture();
-        segment.capabilities = None;
-        segment.route_selectors = None;
-        let error = check_route_snapshot("main", &segment, 0, &route, &selectors)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("no complete provider route snapshot"));
+    fn provider_route_snapshot_rejects_missing_capabilities() {
+        let mut value = serde_json::json!({
+            "signature":"fixture", "configuration":0, "handoff":0, "system_prompt":"",
+            "prelude":[], "tools":[], "catalog":crate::prompt::builtin_prompt_catalog(),
+            "connection":"fixture", "protocol":"openai-chat", "model":"fixture", "endpoint":"https://example.test",
+            "capabilities":ProviderCapabilities::default(), "route_selectors":{}, "behavior":"",
+            "identity_slot":0, "workspace":"", "project_instruction_sources":[],
+            "checkpoint_files": CheckpointFileChanges::default(), "checkpoint_files_omitted":false,
+        });
+        assert!(serde_json::from_value::<FrozenSegment>(value.clone()).is_ok());
+        value.as_object_mut().unwrap().remove("capabilities");
+        assert!(serde_json::from_value::<FrozenSegment>(value).is_err());
     }
 }

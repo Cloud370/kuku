@@ -54,7 +54,7 @@ max_output_tokens = 4096
 | `think` | `provider-default`\|`off`\|`low`\|`medium`\|`high` | 可移植思考偏好，默认 `provider-default` |
 | `reasoning_effort` | string | 协议原生推理值，覆盖 `think` |
 | `service_tier` | string | 协议原生服务档位，独立于思考设置 |
-| `context_window` | integer | 最大输入 token 数，默认 200,000 |
+| `context_window` | 正整数（可选） | 显式设置此路由的总窗口。供应商有声明时取两者中较小的值。 |
 | `max_output_tokens` | 正整数（可选） | 生成上限（若 Provider 计入输出，也含思考 token） |
 | `purpose` | string | 展示给用户和子 Agent 的路由用途说明 |
 | `output` | `text`\|`image` | 期望输出类型，默认 `text` |
@@ -119,7 +119,7 @@ cache_read = 0.1
 
 ### 模型能力、Profile 与路由
 
-保存模型配置时，成功的图像输入测试只对测试时使用的端点、协议和精确模型有效。显式手工声明仍然优先。Responses 路由通过图像输入验证，或在 `manual.protocols.responses.input_modalities` 中显式声明支持图像后，可接收用户附件，但这不会启用工具结果中的图像。CLI 的 `config test` 只报告探测证据，不改动配置。
+保存模型配置时，成功的图像输入测试只对测试时使用的端点、协议和精确模型有效。显式手工声明仍然优先。ChatGPT 订阅路由按账号目录中的 `input_modalities` 启用用户图片附件。其他 Responses 路由可通过图像输入测试，或在 `manual.protocols.responses.input_modalities` 中显式声明支持图像，启用用户图片附件。Responses 附件适配器处理用户提交的图片。CLI 的 `config test` 只报告探测证据，不改动配置。
 
 每个模型能力条目也可以包含 `custom_service_tiers` 表。键为原生档位名，值为 `unverified`（由用户声明）或 `confirmed`（探测回报了请求的档位）。这些值会补充模型目录或手动覆盖中的档位列表。例如 `provider.gateway.model_capabilities."example/model".custom_service_tiers.turbo = "unverified"` 为该连接和指定模型添加 `turbo`。
 
@@ -191,6 +191,8 @@ Anthropic 默认缓存 5 分钟。Haiku 5.5 的 5 分钟缓存写入价为普通
 `auto_discover` 扫描常见用户级与项目级点目录下的 `skills`、`agents` 和 `agent` 子目录。
 
 ## `handoff`
+
+默认输入上限为 256,000 tokens，可为 Session 或 Agent 显式设置。kuku 按当前路由的输入容量收紧所有上限，并在已知总窗口内给回复和推理预留空间。模型发现保存目录为该连接和模型声明的容量。[上下文 CLI](cli.md#kuku-context)
 
 | 字段 | 类型 | 默认值 |
 |---|---|---|

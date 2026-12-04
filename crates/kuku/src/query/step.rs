@@ -102,7 +102,7 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
         }
     }
     let response = EventPayload::ModelResponse {
-        conversation: Some(pending.conversation.as_str().to_string()),
+        conversation: pending.conversation.as_str().to_string(),
         turn: pending.turn,
         ts: now_timestamp()?,
         request_id: request_id.clone(),

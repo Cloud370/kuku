@@ -275,7 +275,7 @@ impl ConfigFile {
                         think,
                         reasoning_effort: entry.reasoning_effort.clone(),
                         service_tier: entry.service_tier.clone(),
-                        context_window: entry.context_window.unwrap_or(defaults.context_window),
+                        context_window: entry.context_window,
                         max_output_tokens: entry.max_output_tokens,
                         purpose: entry.purpose.clone().unwrap_or_default(),
                         output: entry.output.unwrap_or_default(),

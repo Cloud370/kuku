@@ -389,26 +389,15 @@ impl Field {
                 )
             }),
             Self::Cost => {
-                let session_costs = app
-                    .pane()
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.session_costs.as_ref());
-                let (reported, estimated, unknown) = if let Some(costs) = session_costs {
-                    (
+                let costs = app.pane().snapshot.as_ref().map(|snapshot| {
+                    let costs = &snapshot.session_costs;
+                    compact_cost(
                         costs.reported_nanodollars,
                         costs.estimated_nanodollars,
                         costs.unknown_requests,
                     )
-                } else {
-                    let usage = usage?;
-                    (
-                        usage.costs.reported_nanodollars,
-                        usage.costs.estimated_nanodollars,
-                        usage.unknown_cost_requests(),
-                    )
-                };
-                Segment::metric(compact_cost(reported, estimated, unknown), "—")
+                });
+                Segment::metric(costs.flatten(), "—")
             }
             Self::Throughput => Segment::measurement(
                 usage.and_then(UsageTotals::average_output_tokens_per_second),
@@ -426,7 +415,7 @@ fn context(usage: Option<&UsageTotals>, compact: bool, custom: bool) -> Segment 
         Some((
             usage.context_percent()?,
             request.input_tokens?,
-            request.context_window_tokens?,
+            request.input_limit_tokens?,
         ))
     });
     let Some((percent, input, window)) = measure else {

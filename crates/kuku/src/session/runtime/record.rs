@@ -71,6 +71,12 @@ pub(super) enum Record {
         address: String,
         config: AgentConfig,
     },
+    ContextLimitChanged {
+        command: Command,
+        address: String,
+        session: bool,
+        tokens: Option<std::num::NonZeroU32>,
+    },
     InputDelivered {
         fingerprint: String,
         input: Input,
@@ -189,11 +195,8 @@ pub(super) enum Record {
         address: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<Command>,
-        #[serde(default)]
         cleanup_pending: bool,
-        #[serde(default)]
         continue_queued: bool,
-        #[serde(default)]
         discard_cancelled_turn: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interruption: Option<InterruptedExecution>,
@@ -202,7 +205,6 @@ pub(super) enum Record {
         address: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<Command>,
-        #[serde(default = "restore_on_resume")]
         restore: bool,
     },
     PermissionWaiting {
@@ -318,10 +320,7 @@ pub(super) struct AgentState {
     #[serde(skip)]
     pub(super) active_epoch: Option<u64>,
     pub(super) stopped_at: Option<u64>,
-    #[serde(default)]
     pub(super) continue_queued: bool,
-    // Required in a checkpoint: older projections may already have lost an
-    // interrupt disposition when a later Stop revoked the queue wake.
     discard_cancelled_turn: bool,
     pub(super) model_usage: AgentUsage,
     pub(super) manual_compaction: Option<ManualCompaction>,
@@ -410,6 +409,8 @@ pub(super) struct State {
     pub(super) withdrawals: HashMap<String, InputStatus>,
     pub(super) creation: Option<CreationClaim>,
     pub(super) default_model: Option<crate::config::ModelRef>,
+    pub(super) context_limit: Option<std::num::NonZeroU32>,
+    pub(super) agent_context_limits: BTreeMap<String, std::num::NonZeroU32>,
     pub(super) closing: bool,
     pub(super) closed: bool,
     pub(super) closed_cursor: u64,
@@ -426,6 +427,14 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn context_limit_for(&self, address: &str) -> Option<u32> {
+        self.agent_context_limits
+            .get(address)
+            .copied()
+            .or(self.context_limit)
+            .map(std::num::NonZeroU32::get)
+    }
+
     pub(super) fn acknowledge_job_result(&mut self, agent: &str, job_id: &str) -> Result<()> {
         let command_id = format!("{JOB_DELIVERY_PREFIX}{job_id}");
         let agent = self.agent_mut(agent)?;
@@ -444,6 +453,23 @@ impl State {
     pub(super) fn reduce(&mut self, event_id: u64, record: Record) -> Result<()> {
         match record {
             Record::SessionClaimed { claim } => self.creation = Some(claim),
+            Record::ContextLimitChanged {
+                command,
+                address,
+                session,
+                tokens,
+            } => {
+                self.remember_command(command, event_id, address.clone());
+                match (session, tokens) {
+                    (false, Some(tokens)) => {
+                        self.agent_context_limits.insert(address, tokens);
+                    }
+                    (false, None) => {
+                        self.agent_context_limits.remove(&address);
+                    }
+                    (true, tokens) => self.context_limit = tokens,
+                }
+            }
             Record::AgentCreated {
                 command_id,
                 fingerprint,
@@ -870,10 +896,8 @@ impl State {
                 agent.snapshot.permission = None;
                 agent.permission_reply = None;
                 // A later Stop can revoke the queue wake without undoing the
-                // interruption's cancellation of the accepted Turn. The old
-                // continue_queued field also identifies legacy interruptions.
-                agent.discard_cancelled_turn =
-                    agent.discard_on_resume() || discard_cancelled_turn || continue_queued;
+                // interruption's cancellation of the accepted Turn.
+                agent.discard_cancelled_turn = agent.discard_on_resume() || discard_cancelled_turn;
                 agent.stopped_at = Some(event_id);
                 agent.continue_queued = continue_queued;
             }
@@ -1081,6 +1105,8 @@ impl State {
     pub(super) fn view(&self, address: &str, cursor: u64) -> Result<AgentView> {
         Ok(AgentView {
             session_default_model: self.default_model.clone(),
+            session_context_limit: self.context_limit,
+            agent_context_limit: self.agent_context_limits.get(address).copied(),
             snapshot: self.snapshot(address)?,
             agents: self.snapshots(),
             cursor,
@@ -1224,10 +1250,6 @@ fn task_preview(text: &str) -> Option<String> {
     let text = text.trim();
     (!text.is_empty())
         .then(|| text[..text.floor_char_boundary(text.len().min(TASK_PREVIEW_BYTES))].to_owned())
-}
-
-fn restore_on_resume() -> bool {
-    true
 }
 
 pub(super) fn fingerprint(value: &impl Serialize) -> Result<String> {

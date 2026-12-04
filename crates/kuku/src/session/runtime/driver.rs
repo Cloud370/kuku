@@ -371,6 +371,7 @@ impl Session {
         query.runtime_execution = Some(work.execution);
         query.turn_override = Some(work.turn);
         query.skip_user_message = work.skip_user_message;
+        query.input_delivery = work.delivery;
         query.input_images = work.images;
         query.resume_input_turn = work.resume_input_turn;
         Ok(query)
@@ -679,7 +680,7 @@ mod tests {
                 think: ThinkLevel::Off,
                 reasoning_effort: None,
                 service_tier: None,
-                context_window: 8192,
+                context_window: Some(32_000),
                 max_output_tokens: Some(128),
                 purpose: String::new(),
                 output: Default::default(),

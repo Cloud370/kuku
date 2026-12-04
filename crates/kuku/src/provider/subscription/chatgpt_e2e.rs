@@ -17,9 +17,13 @@ use tokio_boring2::SslStream;
 use wreq::tls::CertStore;
 
 use crate::adapter::{
-    ModelTrial, SubscriptionStatus, discover_models, sign_out_subscription, trial_model,
+    ModelTrial, SubscriptionStatus, discover_models, inspect_connection_model,
+    sign_out_subscription, trial_model,
 };
-use crate::config::{ApiKey, ProviderConfig, ProviderFormat, ProviderOptions, ProviderProxy};
+use crate::config::{
+    ApiKey, ImageInputSupport, ModelCapabilityDeclaration, ModelCapabilityEntry, ProviderConfig,
+    ProviderFormat, ProviderOptions, ProviderProxy,
+};
 use crate::provider::http_client::TEST_TRUST;
 
 use super::{
@@ -132,6 +136,46 @@ async fn subscription_login_refresh_catalog_tools_and_revocation_share_the_proxy
                     Some(vec!["fast".into(), "ultrafast".into()]),
                     catalog[0].capabilities.service_tiers
                 );
+                let mut configured = connection.clone();
+                let model = &catalog[0].id;
+                configured.options.model_capabilities.insert(
+                    model.clone(),
+                    ModelCapabilityEntry {
+                        discovered: Some(catalog[0].capabilities.clone()),
+                        ..ModelCapabilityEntry::default()
+                    },
+                );
+                let capabilities = inspect_connection_model(&configured, model).unwrap();
+                assert_eq!(
+                    ImageInputSupport::Supported,
+                    capabilities.image_input_support(true)
+                );
+                assert!(!capabilities.media_adapter.supports_tool_images());
+
+                let mut direct = configured.clone();
+                direct.options.subscription = None;
+                assert_eq!(
+                    ImageInputSupport::UnsupportedOnRoute,
+                    inspect_connection_model(&direct, model)
+                        .unwrap()
+                        .image_input_support(true)
+                );
+
+                configured
+                    .options
+                    .model_capabilities
+                    .get_mut(model)
+                    .unwrap()
+                    .manual = Some(ModelCapabilityDeclaration {
+                    input_modalities: Some(vec!["text".into()]),
+                    ..ModelCapabilityDeclaration::default()
+                });
+                assert_eq!(
+                    ImageInputSupport::UnsupportedByModel,
+                    inspect_connection_model(&configured, model)
+                        .unwrap()
+                        .image_input_support(true)
+                );
                 let trial = trial.unwrap();
                 assert_eq!(Some(true), trial.tool_round_trip);
                 assert!(trial.usage.is_some());
@@ -220,7 +264,7 @@ impl FixtureProxy {
                 reply_json(
                     &mut stream,
                     json!({"models":[
-                    {"slug":"fixture-model","display_name":"Fixture Model","visibility":"list","service_tiers":["fast","ultrafast"]},
+                    {"slug":"fixture-model","display_name":"Fixture Model","visibility":"list","service_tiers":["fast","ultrafast"],"input_modalities":["text","image"]},
                         {"slug":"hidden","visibility":"hidden"}
                     ]}),
                 )

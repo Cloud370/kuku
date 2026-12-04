@@ -177,20 +177,7 @@ impl SetupState {
     }
 
     pub(super) fn update_model_declarations(&self, connection: &mut ProviderConfig) {
-        if self
-            .models
-            .discovered_from
-            .as_ref()
-            .is_some_and(|original| {
-                original.format == connection.format
-                    && original.base_url == connection.base_url
-                    && original.api_key == connection.api_key
-                    && original.options.subscription == connection.options.subscription
-                    && original.options.endpoint_url == connection.options.endpoint_url
-                    && original.options.models_url == connection.options.models_url
-                    && original.options.proxy == connection.options.proxy
-            })
-        {
+        if let Some(original) = &self.models.discovered_from {
             for model in &self.models.found {
                 if !self.models.selected.contains(&model.id)
                     && !connection
@@ -201,12 +188,15 @@ impl SetupState {
                 {
                     continue;
                 }
+                let Some(mut declaration) = model.declaration_for_route(original, connection)
+                else {
+                    continue;
+                };
                 let entry = connection
                     .options
                     .model_capabilities
                     .entry(model.id.clone())
                     .or_default();
-                let mut declaration = model.capabilities.clone();
                 if declaration.service_tiers.is_none() {
                     declaration.service_tiers = entry
                         .discovered

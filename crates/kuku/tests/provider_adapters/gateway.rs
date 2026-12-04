@@ -909,7 +909,7 @@ async fn responses_done_without_terminal_event_does_not_dispatch_tools() {
     let turn = snapshot.turn.unwrap();
     assert_interrupted_without_tools(&events, turn, "invalid_request");
     assert!(events.iter().any(|event| matches!(&event.payload,
-        EventPayload::ModelError { conversation: Some(agent), turn: requested, kind, message, .. }
+        EventPayload::ModelError { conversation: agent, turn: requested, kind, message, .. }
             if agent == "main" && *requested == turn && kind == "invalid_request" && message.contains(expected_error)
     )));
     first.assert_hits_async(1).await;
@@ -954,7 +954,7 @@ async fn chat_conflicting_finish_reason_does_not_dispatch_tools() {
     let turn = snapshot.turn.unwrap();
     assert_interrupted_without_tools(&events, turn, "invalid_response");
     assert!(events.iter().any(|event| matches!(&event.payload,
-        EventPayload::ModelResponse { conversation: Some(agent), turn: requested, stop_reason: Some(ModelStopReason::InvalidResponse), .. }
+        EventPayload::ModelResponse { conversation: agent, turn: requested, stop_reason: Some(ModelStopReason::InvalidResponse), .. }
             if agent == "main" && *requested == turn
     )));
     first.assert_hits_async(1).await;

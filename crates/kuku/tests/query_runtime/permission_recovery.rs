@@ -91,10 +91,8 @@ async fn interrupted_open_tool_blocks_resume_without_fake_result() {
     store
         .append(EventPayload::SessionCreated {
             ts: "2026-06-06T00:00:00Z".to_string(),
-            schema_version: 2,
             session_id: session_id.to_string(),
             created_at: "2026-06-06T00:00:00Z".to_string(),
-            kuku_version: env!("CARGO_PKG_VERSION").to_string(),
             default_model: None,
         })
         .unwrap();
@@ -119,7 +117,7 @@ async fn interrupted_open_tool_blocks_resume_without_fake_result() {
         .unwrap();
     store
         .append(EventPayload::ModelResponse {
-            conversation: None,
+            conversation: "main".into(),
             turn: 1,
             ts: "2026-06-06T00:00:03Z".to_string(),
             request_id: "req_1".to_string(),

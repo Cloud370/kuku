@@ -6,7 +6,7 @@ The terminal and script clients use the same HTTP Session contract. The server o
 
 Authenticated clients send `Authorization: Bearer TOKEN`, including on loopback. An explicitly started service uses its configured access token. The default server tool policy trusts the authenticated user and permits file and command tools.
 
-`GET /health` is public and reports `version`, `protocol_version` and `management_version`. The current Session HTTP API reports `protocol_version: 4`. Managed service status and restart use `management_version`. Missing or rejected credentials return `401` with `auth_required`. A managed server also checks its loopback host and any supplied origin.
+`GET /health` is public and reports `version`, `protocol_version` and `management_version`. The current Session HTTP API reports `protocol_version: 5`. Managed service status and restart use `management_version`. Missing or rejected credentials return `401` with `auth_required`. A managed server also checks its loopback host and any supplied origin.
 
 ## Endpoints
 
@@ -52,6 +52,8 @@ Pass `workspace` as a query parameter for both permission endpoints. Workspace m
 Choose a unique Session ID and command ID before the initial send. The body includes the absolute path to the workspace on the server, the target Agent address and the command identity. Include `create` with initial Agent configuration when sending to a new Session.
 
 Each entry in the optional `images` array on `send` contains `label`, `offset`, and `data`. The label must match `text` at the given UTF-8 byte offset. `data` contains base64-encoded PNG or JPEG bytes. Send at most four images of 1 MiB each before base64 encoding. Images are stored under the recipient in the Session and admitted only by an image-capable route. The command identity covers the image contents as well as the text.
+
+`set_context_limit` uses the same command and receipt endpoint. A positive `tokens` value sets the limit. A null value resets it. Set `session: true` to change the shared setting for Agents that inherit it. The `agent` field still addresses an existing Agent for the receipt.
 
 ```json
 {
@@ -110,7 +112,7 @@ Use `/history?user_only=true` for a picker of active user messages. This mode re
 
 Committed observations set `live_commit` for events beyond the journal head captured when the stream attached. Use it to distinguish new events from catch-up when triggering notifications.
 
-The selected Agent’s `agent.usage` contains cumulative token counts and counts of requests that reported input or output. `cache_measured_input_tokens` and `cache_measured_read_tokens` sum input and cache reads over the same requests with valid paired counts. When available, `latest_request` carries `input_tokens`, `output_tokens`, `context_window_tokens` and `elapsed_us` for one request. Optional measurements may be absent on older records. [Terminal usage fields](cli.md#terminal-interface)
+The selected Agent’s `agent.usage` contains cumulative token counts and counts of requests that reported input or output. `cache_measured_input_tokens` and `cache_measured_read_tokens` sum input and cache reads over the same requests with valid paired counts. When available, `latest_request` carries input and output usage, the known context window, the effective input limit (`input_limit_tokens`), and elapsed time for one request. The snapshot's `context` field projects settings and limits for the next new request. [Terminal usage fields](cli.md#terminal-interface)
 
 The snapshot’s `session_costs` sums all retained Agents at this cursor. `reported_nanodollars` and `estimated_nanodollars` are billionths of a US dollar. `unknown_requests` counts attempts with no known amount.
 
@@ -126,7 +128,7 @@ When present, a committed frame's `delivery` associates queue changes with comma
 
 A snapshot requested with `progress=true` may include `reply_preview` for the selected Agent. It carries `execution_id`, `turn`, optional `turn_number`, `phase`, `text` and `truncated`. The phase is `thinking`, `streaming` or `tool_arguments`. The text is a UTF-8 prefix of the active request's visible reply capped at 64 KiB. `truncated` means the reply has already exceeded the retained prefix. An optional `reasoning_preview` carries a bounded prefix of provider-visible reasoning text or a published summary for the selected Agent. Responses can supply this through typed reasoning or summary text in the stream or final output. Opaque reasoning state contributes activity and stays in provider replay. Live `reasoning_preview` events append to the text. Committed assistant entries can carry the same field.
 
-Retry progress comes from durable `runtime.model_retry` and `model.recovery` records. The `will_retry` field indicates whether another request will be sent. For older records, an omitted `phase` means `started`, and an omitted `will_retry` follows started-event semantics. The `delay_ms` value applies only to `phase:"waiting"`. Clients can derive time remaining from that event’s `ts`.
+Retry progress comes from durable `runtime.model_retry` and `model.recovery` records. The `will_retry` field indicates whether another request will be sent. Provider retry records carry `phase` and `will_retry`. A `model.recovery` record projects as `started`. The `delay_ms` value applies only to `phase:"waiting"`. Clients can derive time remaining from that event’s `ts`.
 
 At the same snapshot cursor, other Agents can also have `progress.phase` in their entries in `agents`. A `streaming` entry includes `progress.preview`, up to 512 UTF-8 bytes from the start of that Agent's active reply. Phases `thinking` and `tool_arguments` carry activity only.
 

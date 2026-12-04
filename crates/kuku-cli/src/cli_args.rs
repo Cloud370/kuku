@@ -115,6 +115,8 @@ pub enum Command {
     Delete(DeleteArgs),
     /// Recover an unconfirmed command
     Pending(PendingArgs),
+    /// Inspect or set the context input limit for a Session or Agent
+    Context(ContextArgs),
     /// Show or manage configuration
     Config(ConfigArgs),
     /// Sign in to or manage model subscription accounts
@@ -130,6 +132,36 @@ pub enum Command {
     /// Internal entry point used to launch the managed service.
     #[command(name = "__managed-server", hide = true)]
     ManagedServer(ServerCommandArgs),
+}
+
+#[derive(Args)]
+pub struct ContextArgs {
+    /// Existing Session to inspect or change.
+    #[arg(short, long, global = true)]
+    pub session: Option<String>,
+    /// Exact Agent address. Omit it when changing the Session default.
+    #[arg(long, global = true)]
+    pub agent: Option<String>,
+    #[command(subcommand)]
+    pub command: ContextSubcommand,
+}
+
+#[derive(Subcommand)]
+pub enum ContextSubcommand {
+    /// Show the selected Agent's requested and effective limits.
+    Show {
+        /// Emit machine-readable context status.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set an explicit limit in tokens, such as 384k, or reset it with auto.
+    Set {
+        #[arg(long, value_name = "TOKENS|auto")]
+        limit: String,
+        /// Caller command identity for a safe retry.
+        #[arg(long)]
+        command_id: Option<String>,
+    },
 }
 
 /// Subscription account operations.

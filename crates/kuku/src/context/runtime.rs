@@ -32,46 +32,27 @@ pub(crate) struct FrozenSegment {
     pub(crate) prelude: Vec<CanonicalMessage>,
     pub(crate) tools: Vec<ToolSchema>,
     pub(crate) catalog: PromptCatalog,
-    #[serde(default)]
     pub(crate) connection: String,
-    #[serde(default)]
     pub(crate) protocol: String,
-    #[serde(default)]
     pub(crate) model: String,
-    #[serde(default)]
     pub(crate) endpoint: String,
     /// Exact URL from the latest confirmed request in this segment, when recorded.
     #[serde(skip)]
     pub(crate) last_request_url: Option<String>,
-    #[serde(default)]
-    pub(crate) capabilities: Option<ProviderCapabilities>,
-    #[serde(default)]
-    pub(crate) route_selectors: Option<RouteSelectors>,
-    #[serde(default)]
+    pub(crate) capabilities: ProviderCapabilities,
+    pub(crate) route_selectors: RouteSelectors,
     pub(crate) behavior: String,
-    #[serde(default = "identity_slot")]
     pub(crate) identity_slot: usize,
-    #[serde(default)]
     pub(crate) handoff_prelude: Option<usize>,
-    #[serde(default)]
     pub(crate) workspace: String,
-    #[serde(default)]
     pub(crate) project_instruction_sources: Vec<crate::context::FileSource>,
-    #[serde(default)]
     pub(crate) checkpoint_files: CheckpointFileChanges,
-    #[serde(default)]
     pub(crate) checkpoint_files_omitted: bool,
 }
 
 fn route_selectors_changed(segment: Option<&FrozenSegment>, config: &serde_json::Value) -> bool {
-    let Some(recorded) = segment.and_then(|segment| segment.route_selectors.as_ref()) else {
-        return false;
-    };
-    recorded != &RouteSelectors::from_agent_config(config)
-}
-
-fn identity_slot() -> usize {
-    1
+    segment
+        .is_some_and(|segment| segment.route_selectors != RouteSelectors::from_agent_config(config))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -178,12 +159,11 @@ impl ContextCursor {
             .map(|(event_id, _)| *event_id);
         if let Some(event_id) = matching {
             self.configuration = event_id;
-            if self.segment.as_ref().is_some_and(|segment| {
-                segment
-                    .route_selectors
-                    .as_ref()
-                    .is_some_and(|recorded| recorded != selectors)
-            }) {
+            if self
+                .segment
+                .as_ref()
+                .is_some_and(|segment| &segment.route_selectors != selectors)
+            {
                 self.configured = self.configured.max(event_id);
             }
         }
@@ -351,8 +331,12 @@ impl ContextCursor {
                             }
                             return Ok(());
                         }
-                        let source_head = value["source_head"].as_u64();
-                        if source_head != self.pending_source_head
+                        let source_head = value["source_head"].as_u64().ok_or_else(|| {
+                            Error::InvalidEventStream(
+                                "context admission has no source boundary".into(),
+                            )
+                        })?;
+                        if Some(source_head) != self.pending_source_head
                             || self.pending_admissions.first().is_some_and(|event| {
                                 matches!(&event.payload, EventPayload::Unknown(value)
                                     if value["ordinal"].as_u64().is_some_and(|first| ordinal as u64 <= first))
@@ -360,7 +344,7 @@ impl ContextCursor {
                         {
                             self.pending_admissions.clear();
                             self.pending_bytes = 0;
-                            self.pending_source_head = source_head;
+                            self.pending_source_head = Some(source_head);
                         }
                         self.pending_bytes += self.charge_event(&event, max_bytes)?;
                         self.pending_admissions.push(event);
@@ -369,13 +353,17 @@ impl ContextCursor {
                     _ if context_confirmation(value)
                         && value["segment"] == self.approved_segment =>
                     {
-                        self.confirm_admissions(value)?;
+                        let source_head = value["source_head"].as_u64().ok_or_else(|| {
+                            Error::InvalidEventStream(
+                                "prepared context has no source boundary".into(),
+                            )
+                        })?;
+                        self.confirm_admissions(value, source_head)?;
                         if let (Some(segment), Some(url)) =
                             (&mut self.segment, value["url"].as_str())
                         {
                             segment.last_request_url = Some(url.to_owned());
                         }
-                        let source_head = value["source_head"].as_u64().unwrap_or(event.id);
                         self.drop_consumed_tail(source_head)?;
                         return Ok(());
                     }
@@ -390,12 +378,11 @@ impl ContextCursor {
         }
         if let EventPayload::ModelResponse {
             conversation,
-            turn,
             input_tokens_total,
             ..
         } = &event.payload
         {
-            if belongs(conversation.as_deref(), *turn, agent, self.latest_turn) {
+            if conversation == agent {
                 self.measured_input = input_tokens_total
                     .map(|tokens| (self.admitted.len(), tokens.min(u64::from(u32::MAX)) as u32));
             }
@@ -443,7 +430,7 @@ impl ContextCursor {
         result
     }
 
-    fn confirm_admissions(&mut self, prepared: &serde_json::Value) -> Result<()> {
+    fn confirm_admissions(&mut self, prepared: &serde_json::Value, source_head: u64) -> Result<()> {
         let head = prepared["context_head"].as_u64().ok_or_else(|| {
             Error::InvalidEventStream("prepared context has no admission boundary".into())
         })? as usize;
@@ -454,10 +441,7 @@ impl ContextCursor {
         }
         let count = head - self.admitted.len();
         if count > 0 {
-            if self.pending_source_head.is_some()
-                && prepared["source_head"].as_u64().is_some()
-                && self.pending_source_head != prepared["source_head"].as_u64()
-            {
+            if self.pending_source_head != Some(source_head) {
                 return Err(Error::InvalidEventStream(
                     "prepared context does not reference its pending admission batch".into(),
                 ));
@@ -473,7 +457,6 @@ impl ContextCursor {
             .into_iter()
             .take(count)
         {
-            let admitted_at = event.id;
             let EventPayload::Unknown(value) = event.payload else {
                 unreachable!("pending context admissions are runtime facts")
             };
@@ -483,18 +466,19 @@ impl ContextCursor {
                 ));
             }
             let message: CanonicalMessage = serde_json::from_value(value["message"].clone())?;
-            let origin = value
-                .get("origin")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?
-                .unwrap_or_else(|| MessageOrigin::of(&message));
+            let origin = serde_json::from_value(value["origin"].clone())?;
+            let turn = value["turn"]
+                .as_u64()
+                .ok_or_else(|| Error::InvalidEventStream("context admission has no Turn".into()))?;
+            let admitted_at = value["admitted_at"].as_u64().ok_or_else(|| {
+                Error::InvalidEventStream("context admission has no provenance boundary".into())
+            })?;
             self.admitted_encoding.append(&message)?;
             self.admitted.push(AdmittedMessage {
-                turn: value["turn"].as_u64().or(self.latest_turn).unwrap_or(0),
+                turn,
                 origin,
                 message,
-                admitted_at: value["admitted_at"].as_u64().unwrap_or(admitted_at),
+                admitted_at,
             });
         }
         self.pending_source_head = None;
@@ -636,11 +620,9 @@ fn project_source(
 ) -> Option<StoredEvent> {
     let selected = match &event.payload {
         EventPayload::MessageUser { conversation, .. }
-        | EventPayload::MessageAssistant { conversation, .. } => conversation == agent,
-        EventPayload::ModelResponse {
-            conversation, turn, ..
-        }
-        | EventPayload::ToolCall {
+        | EventPayload::MessageAssistant { conversation, .. }
+        | EventPayload::ModelResponse { conversation, .. } => conversation == agent,
+        EventPayload::ToolCall {
             conversation, turn, ..
         }
         | EventPayload::ToolResult {
@@ -655,8 +637,7 @@ fn project_source(
         return None;
     }
     match &mut event.payload {
-        EventPayload::ModelResponse { conversation, .. }
-        | EventPayload::ToolCall { conversation, .. }
+        EventPayload::ToolCall { conversation, .. }
         | EventPayload::ToolResult { conversation, .. }
             if conversation.is_none() =>
         {

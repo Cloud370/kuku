@@ -204,8 +204,8 @@ pub(super) fn append_message_user_with_sender(
     conversation: &ConversationAddress,
     turn: u64,
     text: &str,
-    from: Option<&str>,
     source: &crate::session::InputSource,
+    delivery: Option<crate::event::types::MessageDelivery>,
     images: Vec<crate::execution::InputImage>,
 ) -> Result<()> {
     append_event(
@@ -215,9 +215,9 @@ pub(super) fn append_message_user_with_sender(
             ts: now_timestamp()?,
             conversation: conversation.as_str().to_string(),
             text: source.message_text(text.to_owned()),
-            from: from.map(str::to_owned),
+            from: source.agent_address().map(str::to_owned),
             job_delivery: source.is_job_delivery(),
-            delivery: None,
+            delivery,
             images,
         },
     )
@@ -264,7 +264,7 @@ pub(super) fn append_model_error(
     append_event(
         events_path,
         EventPayload::ModelError {
-            conversation: Some(conversation.as_str().to_string()),
+            conversation: conversation.as_str().to_string(),
             turn,
             ts: now_timestamp()?,
             request_id,
@@ -525,7 +525,7 @@ pub(super) fn last_input_tokens(
             input_tokens_total,
             conversation: response_conversation,
             ..
-        } if response_conversation.as_deref().unwrap_or("main") == conversation => {
+        } if response_conversation == conversation => {
             input_tokens_total.and_then(|value| u32::try_from(value).ok())
         }
         _ => None,

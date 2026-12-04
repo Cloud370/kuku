@@ -42,7 +42,7 @@ fn load_model(app: &mut App, applied: Option<&str>, next: Option<&str>) {
         "workspace": app.workspace,
         "cursor": 52,
         "pending": [],
-        "agents": [],
+        "session_costs":kuku_client::SessionCostSummary::default(), "agents": [],
         "selection": selection(applied.filter(|effort| *effort != "provider-default")),
         "pending_selection": next.map(|effort| selection(Some(effort))),
         "agent": {

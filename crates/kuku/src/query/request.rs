@@ -245,21 +245,11 @@ impl OwnedRequestBase {
         self.max_output_tokens
     }
 
-    pub(super) fn context_limit(&self, resolved: &crate::provider::types::ResolvedProvider) -> u32 {
-        resolved
-            .max_context_tokens
-            .saturating_sub(self.think_level.overhead_tokens())
-    }
-
     pub(super) fn context_headroom(
         &self,
         resolved: &crate::provider::types::ResolvedProvider,
     ) -> crate::notice::ContextHeadroom {
-        crate::notice::compute_context_headroom(
-            self.context_limit(resolved),
-            self.max_output_tokens,
-            None,
-        )
+        resolved.context_headroom(self.max_output_tokens, self.think_level, None)
     }
 }
 
@@ -381,13 +371,14 @@ mod tests {
             base_url: "https://example.test".to_string(),
             api_key: SecretString::new("test-key"),
             max_context_tokens: 10_000,
+            route_context_window: Some(10_000),
             max_output_tokens: Some(1000),
             think_level: crate::config::ThinkLevel::Medium,
             thinking: crate::config::ResolvedThinking::default(),
             ..Default::default()
         };
 
-        assert_eq!(5904, base.context_limit(&resolved));
+        assert_eq!(3428, base.context_headroom(&resolved).input_budget());
     }
 
     #[test]

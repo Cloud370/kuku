@@ -470,7 +470,7 @@ mod tests {
             "session_id":app.active.session,"workspace":app.workspace,"cursor":cursor,"pending":[],
             "agent":{"address":app.active.agent,"creation_event_id":1,"status":"idle","config":{},"pending_inputs":0,
                 "usage":{"model_requests":0,"unreported_requests":0}},
-            "agents":[{"address":"reviewer","creation_event_id":2,"status":status,"execution_id":execution,"pending_inputs":0,
+            "session_costs":kuku_client::SessionCostSummary::default(), "agents":[{"address":"reviewer","creation_event_id":2,"status":status,"execution_id":execution,"pending_inputs":0,
                 "turn":preview.map(|_| 7),"last_output_preview":preview}],
         })).unwrap())
     }

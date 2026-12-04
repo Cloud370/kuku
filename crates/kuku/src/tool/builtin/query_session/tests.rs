@@ -41,7 +41,7 @@ fn query_session_filters_by_kind() {
         &[
             message_user(1, "hello"),
             EventPayload::ModelResponse {
-                conversation: None,
+                conversation: "main".into(),
                 turn: 1,
                 ts: ts("t"),
                 request_id: "r1".into(),
@@ -85,10 +85,7 @@ fn query_session_default_results_exclude_context_skills() {
                 conversation: "main".into(),
                 turn: 1,
                 ts: ts("t"),
-                registry: serde_json::to_value(
-                    crate::skill::registry::SkillRegistry::builder().build(),
-                )
-                .unwrap(),
+                catalog_id: "fixture".into(),
                 bootstrap_loaded: vec!["bootstrap-alpha".into()],
             },
             message_user(1, "hello"),
@@ -374,7 +371,7 @@ fn query_session_main_conversation_includes_main_model_response() {
         &[
             message_user(1, "hello"),
             EventPayload::ModelResponse {
-                conversation: None,
+                conversation: "main".into(),
                 turn: 1,
                 ts: ts("t"),
                 request_id: "r1".into(),

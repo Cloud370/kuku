@@ -92,6 +92,16 @@ pub(super) fn validate_initial_model(
 }
 
 impl Session {
+    /// Inspect context settings for the next request using the current host limits.
+    pub fn context_status(&self, view: &super::AgentView) -> Result<crate::adapter::ContextStatus> {
+        let resolved = self.resolve_model(&view.snapshot.config)?;
+        Ok(crate::adapter::ContextStatus::resolve(
+            resolved,
+            view.session_context_limit,
+            view.agent_context_limit,
+        ))
+    }
+
     pub(crate) fn workspace_for<'a>(&'a self, config: &'a AgentConfig) -> &'a std::path::Path {
         config
             .workspace
@@ -120,7 +130,7 @@ impl Session {
             connection: resolved.connection_name,
             protocol: crate::adapter::protocol(resolved.kind),
             model: resolved.model,
-            context_window_tokens: resolved.max_context_tokens,
+            context_window_tokens: resolved.route_context_window,
             max_output_tokens: resolved.max_output_tokens,
             settings: resolved.settings,
             image_input: resolved

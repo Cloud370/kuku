@@ -33,6 +33,7 @@ For `kuku run`, place all options before the prompt — remaining words are trea
 | `kuku pending ...` | Reconcile submissions with missing receipts |
 | `kuku delete <session-id>` | Delete a Session |
 | `kuku config ...` | Show, validate, or edit config |
+| `kuku context ...` | Inspect or change a Session or Agent input limit |
 | `kuku auth ...` | Sign in to and manage model subscriptions on the service host |
 | `kuku prompts ...` | Inspect or export Prompt assets |
 | `kuku agents ...` | List or inspect Agent presets |
@@ -311,6 +312,19 @@ default_model = { connection = "work", model = "another-model-id" }
 ```
 
 Use `provider.NAME` to delete a connection and remove its dependent model registrations or replace them in the same patch. A patch merges nested tables and replaces `default_model` as a complete pair. The command validates the whole resulting file before publishing it. An invalid patch or a conflicting write returns a nonzero exit status and a diagnostic. [Minimal config](config.md#minimal-config) · [Headless setup](../guides/run-a-task.md#set-up-from-a-shell)
+
+## `kuku context`
+
+```bash
+kuku context show --session SESSION --agent reviewer --json
+kuku context set --session SESSION --limit 384k
+kuku context set --session SESSION --agent reviewer --limit 512k
+kuku context set --session SESSION --agent reviewer --limit auto
+```
+
+`show` reports the requested limit, known route capacity, and effective input limit for the next new request. Omitting the Agent selects the main or first Agent for inspection. `set` changes the Session default when the Agent is omitted. All Agents without an override follow that default, including previously created subagents. Use `auto` to reset the selected setting. A change applies at the next new request, with the current route still limiting available space. [Configuration and compaction](config.md#handoff)
+
+Consider raising an Agent's limit when a task needs more material together. Larger requests can take longer and use more quota. Most work can continue with automatic compaction of older history.
 
 ## `kuku prompts`
 

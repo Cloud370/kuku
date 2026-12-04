@@ -555,119 +555,6 @@ async fn chat_completions_sends_attachments_and_preserves_image_tool_batches() {
 }
 
 #[tokio::test]
-#[cfg(feature = "test_support")]
-async fn an_alpha5_session_can_keep_its_history_and_add_an_image_on_the_same_route() {
-    let first_text = "A retained instruction from the old Session";
-    for (format, path, adapter) in [
-        (
-            ProviderFormat::OpenAiChat,
-            CHAT_ENDPOINT,
-            "chat_completions_image_parts",
-        ),
-        (
-            ProviderFormat::Anthropic,
-            "/legacy-override/messages",
-            "anthropic_messages_image_blocks",
-        ),
-    ] {
-        let server = MockServer::start_async().await;
-        let work = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
-        let done = match format {
-            ProviderFormat::Anthropic => common::anthropic_sse_response(json!({
-                "content":[{"type":"text","text":"image check complete"}],
-                "stop_reason":"end_turn",
-            })),
-            _ => chat_done(),
-        };
-        let initial = server
-            .mock_async(|when, then| {
-                when.method(POST)
-                    .path(path)
-                    .body_contains(first_text)
-                    .matches(|request| !body(request).to_string().contains(PNG));
-                then.status(200)
-                    .header("content-type", "text/event-stream")
-                    .body(&done);
-            })
-            .await;
-        let followup = server
-            .mock_async(|when, then| {
-                when.method(POST)
-                    .path(path)
-                    .body_contains(first_text)
-                    .body_contains("image check complete")
-                    .body_contains("New image in the same Session")
-                    .body_contains(PNG);
-                then.status(200)
-                    .header("content-type", "text/event-stream")
-                    .body(&done);
-            })
-            .await;
-        let mut config = chat_fixture(&server);
-        let provider = config.providers.get_mut("openai").unwrap();
-        provider.format = format;
-        provider.options.endpoint_url = Some(server.url(path));
-        let mut options = SessionOptions::new(work.path(), data.path(), config);
-        let session = Session::open(options.clone()).await.unwrap();
-        session
-            .create_agent("create", "main", tool_free_agent())
-            .unwrap();
-        run(&session, "before-upgrade", first_text).await;
-        options.session_id = Some(session.id().into());
-        session.close().await.unwrap();
-
-        // Simulate the facts in a pre-upgrade journal, not an Agent reconfiguration.
-        let events_path = session.events_path().to_owned();
-        drop(session);
-        let journal = std::fs::read_to_string(&events_path).unwrap();
-        let mut old_id = None;
-        let mut legacy = String::new();
-        for line in journal.lines() {
-            let mut event: Value = serde_json::from_str(line).unwrap();
-            if event["kind"] == "runtime.context_segment" {
-                assert_eq!(event["capabilities"]["media_adapter"], adapter);
-                old_id = event["id"].as_u64();
-                event["signature"] = json!("alpha5-segment");
-                event["capabilities"]["media_adapter"] = json!("text_only");
-                event["catalog"]["runtime"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("chat-tool-image-continuation");
-                legacy.push_str(&event.to_string());
-            } else {
-                legacy.push_str(line);
-            }
-            legacy.push('\n');
-        }
-        let old_id = old_id.unwrap();
-        std::fs::write(&events_path, legacy).unwrap();
-
-        let reopened = Session::open(options).await.unwrap();
-        let mut input = Input::new("after-upgrade", "main", "New image in the same Session");
-        input.images.push(
-            reopened
-                .save_input_image("main", &STANDARD.decode(PNG).unwrap())
-                .await
-                .unwrap(),
-        );
-        reopened.send(input).unwrap();
-        let state = reopened.wait_for_agent("main").await.unwrap();
-        assert_eq!(state.last_error, None, "{format:?}");
-        assert_eq!(state.last_output.as_deref(), Some("image check complete"));
-        assert!(reopened.events(old_id, 100).unwrap().iter().any(|event| {
-            matches!(&event.payload, EventPayload::Unknown(value)
-                if value["kind"] == "runtime.context_segment"
-                    && value["predecessor"] == old_id
-                    && value["capabilities"]["media_adapter"] == adapter)
-        }));
-        reopened.close().await.unwrap();
-        initial.assert_hits_async(1).await;
-        followup.assert_hits_async(1).await;
-    }
-}
-
-#[tokio::test]
 async fn image_only_chat_route_does_not_offer_view_image_but_sends_input_images() {
     let server = MockServer::start_async().await;
     let work = tempfile::tempdir().unwrap();
@@ -1636,7 +1523,7 @@ async fn current_images_can_trigger_compaction_before_inference() {
     let mut config = media_config(&server, "/image-compaction");
     let model_settings = config.models.get_mut(&config.default_model).unwrap();
     model_settings.think = kuku::config::ThinkLevel::Off;
-    model_settings.context_window = 24_000;
+    model_settings.context_window = Some(32_000);
     model_settings.max_output_tokens = None;
     config.handoff.enabled = true;
     config.handoff.threshold = 0.45;

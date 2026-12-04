@@ -38,7 +38,7 @@ fn snapshot() -> Snapshot {
         "session_id":"session", "workspace":std::env::current_dir().unwrap(), "cursor":20,
         "agent":{"address":"main", "creation_event_id":1, "status":"interrupted", "turn":7, "config":{},
             "pending_inputs":0, "usage":{"model_requests":1,"unreported_requests":0}},
-        "agents":[], "pending":[],
+        "session_costs":kuku_client::SessionCostSummary::default(), "agents":[], "pending":[],
     }))
     .unwrap();
     snapshot.progress = Some(AgentProgress::RetryStopped {
@@ -55,7 +55,7 @@ fn snapshot() -> Snapshot {
         connection: "actual-failed-provider".into(),
         model: "actual-model".into(),
         protocol: kuku::config::ProviderFormat::Anthropic,
-        context_window_tokens: 16_000,
+        context_window_tokens: Some(16_000),
         max_output_tokens: None,
         settings: Default::default(),
         image_input: Default::default(),
@@ -205,7 +205,7 @@ async fn remote_and_token_connections_read_the_failed_route_without_writing_loca
                 .query_param("progress", "true");
             then.status(200).json_body(json!({
                 "session_id":state.session_id,"workspace":state.workspace,"cursor":state.cursor,
-                "agent":state.agent,"agents":[],"pending":[],"selection":state.selection,
+                "agent":state.agent,"session_costs":kuku_client::SessionCostSummary::default(), "agents":[],"pending":[],"selection":state.selection,
                 "progress":state.progress,
             }));
         })

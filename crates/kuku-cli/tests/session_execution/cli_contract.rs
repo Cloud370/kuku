@@ -25,6 +25,136 @@ fn request_has_scoped_text(request: &httpmock::prelude::HttpMockRequest, text: &
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_limit_follows_the_session_and_clamps_to_the_next_route() {
+    let mock = MockServer::start_async().await;
+    let provider = mock.mock(|when, then| {
+        when.method(Method::POST).path("/v1/messages");
+        then.status(200)
+            .body(kuku::test_support::anthropic_sse_response(json!({
+                "id": "fixture", "type": "message", "role": "assistant",
+                "content": [{"type":"text","text":"done"}],
+                "stop_reason": "end_turn", "usage": {"input_tokens": 8, "output_tokens": 4}
+            })));
+    });
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = config_file(home.path(), mock.port(), mock.port());
+    let configured = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace(
+            "[model.primary.fixture-model]",
+            "[model.primary.fixture-model]\ncontext_window = 1000000",
+        )
+        .replace(
+            "[model.secondary.fixture-model]",
+            "[model.secondary.fixture-model]\ncontext_window = 128000",
+        );
+    std::fs::write(&config, configured).unwrap();
+    let run = |args: &[&str]| {
+        run_cli(workspace.path(), home.path(), &config)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let context = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
+            .current_dir(workspace.path())
+            .env("KUKU_HOME", home.path())
+            .args(["--config", config.to_str().unwrap(), "context"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let initial = result(&run(&["--agent", "writer", "--json", "initial request"]));
+    let session = initial["session_id"].as_str().unwrap();
+    assert_eq!("completed", initial["status"]);
+    let show = |agent: &str| {
+        result(&context(&[
+            "show",
+            "--session",
+            session,
+            "--agent",
+            agent,
+            "--json",
+        ]))
+    };
+    assert_eq!(256_000, show("writer")["effective_input_limit_tokens"]);
+    assert_eq!(
+        "completed",
+        result(&run(&[
+            "--session",
+            session,
+            "--agent",
+            "reviewer",
+            "--json",
+            "review first"
+        ]))["status"]
+    );
+    assert!(
+        context(&["set", "--session", session, "--limit", "320k"])
+            .status
+            .success()
+    );
+    assert_eq!(320_000, show("reviewer")["effective_input_limit_tokens"]);
+    let set = |limit: &str| {
+        let change = context(&[
+            "set",
+            "--session",
+            session,
+            "--agent",
+            "reviewer",
+            "--limit",
+            limit,
+        ]);
+        assert!(
+            change.status.success(),
+            "{}",
+            String::from_utf8_lossy(&change.stderr)
+        );
+    };
+    set("384k");
+    stop_managed(home.path()).await;
+    assert_eq!(384_000, show("reviewer")["effective_input_limit_tokens"]);
+    assert_eq!(
+        "completed",
+        result(&run(&[
+            "--session",
+            session,
+            "--agent",
+            "reviewer",
+            "--connection",
+            "secondary",
+            "--model",
+            "fixture-model",
+            "--json",
+            "review again"
+        ]))["status"]
+    );
+    let switched = show("reviewer");
+    assert_eq!(384_000, switched["requested_limit_tokens"]);
+    assert_eq!(128_000, switched["route_context_window_tokens"]);
+    assert_eq!(125_440, switched["effective_input_limit_tokens"]);
+    set("auto");
+    assert_eq!(320_000, show("reviewer")["requested_limit_tokens"]);
+    set("1");
+    let blocked = run(&[
+        "--session",
+        session,
+        "--agent",
+        "reviewer",
+        "--json",
+        "too long",
+    ]);
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stdout).contains("the current limit is 1")
+            || String::from_utf8_lossy(&blocked.stderr).contains("the current limit is 1")
+    );
+    provider.assert_hits(3);
+    stop_managed(home.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_tty_file_and_stdin_send_the_same_prompt_and_resume_the_session() {
     const FIRST: &str = "/literal not a skill\n\n  第二行  \n";
     const SECOND: &str = "Continue after the multiline prompt.\n";

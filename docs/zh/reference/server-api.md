@@ -6,7 +6,7 @@
 
 客户端访问接口时发送 `Authorization: Bearer TOKEN`，回环连接也需要认证。显式启动的服务使用其配置的访问令牌。服务的默认工具策略信任已认证用户，允许文件和命令工具。
 
-公开的 `GET /health` 返回 `version`、`protocol_version` 和 `management_version`。当前 Session HTTP API 报告 `protocol_version: 4`。受管服务的状态和重启接口使用 `management_version`。缺少令牌或令牌无效时返回 `401` 和 `auth_required`。受管服务还会检查回环主机和请求提供的来源。
+公开的 `GET /health` 返回 `version`、`protocol_version` 和 `management_version`。当前 Session HTTP API 报告 `protocol_version: 5`。受管服务的状态和重启接口使用 `management_version`。缺少令牌或令牌无效时返回 `401` 和 `auth_required`。受管服务还会检查回环主机和请求提供的来源。
 
 ## 接口一览
 
@@ -52,6 +52,8 @@
 首次发送前选定唯一的 Session ID 和命令 ID。请求体包含服务端工作区的绝对路径、目标 Agent 地址和命令标识。向新 Session 发送时，在 `create` 中写入 Agent 初始配置。
 
 `send` 可携带 `images` 数组。每个元素包含 `label`、`offset` 和 `data`。`label` 必须出现在 `text` 的指定 UTF-8 字节偏移处，`data` 是 PNG 或 JPEG 的 Base64 数据。每条消息最多四张，编码前每张最多 1 MiB。图片保存在 Session 下，归接收 Agent 所有，只允许有图像输入能力的路由接纳。命令身份校验同时覆盖文本和图片内容。
+
+`set_context_limit` 使用同一个命令与回执接口。`tokens` 为正整数时设置上限，为 null 时恢复默认。`session: true` 修改跟随会话的 Agent 共用的设置。`agent` 仍应指向已有 Agent，用来关联回执。
 
 ```json
 {
@@ -110,7 +112,7 @@
 
 观察流接入时记录日志头。之后提交的事件会标记 `live_commit`，客户端可用它区分新事件和追赶回放，再决定是否提醒。
 
-所选 Agent 的 `agent.usage` 包含累计 token 数，以及报告输入或输出量的请求数。`cache_measured_input_tokens` 和 `cache_measured_read_tokens` 分别汇总同一批提供有效成对计数的请求中的输入与缓存读取量。有测量时，`latest_request` 提供同一次请求的 `input_tokens`、`output_tokens`、`context_window_tokens` 和 `elapsed_us`。旧记录可能缺少可选测量字段。[终端用量字段](cli.md#终端界面)
+所选 Agent 的 `agent.usage` 包含累计 token 数，以及报告输入或输出量的请求数。`cache_measured_input_tokens` 和 `cache_measured_read_tokens` 分别汇总同一批提供有效成对计数的请求中的输入与缓存读取量。有测量时，`latest_request` 提供同一次请求的输入输出用量、已知总窗口、生效输入上限（`input_limit_tokens`）和耗时。快照的 `context` 字段显示下一次新请求的上下文设置和上限。[终端用量字段](cli.md#终端界面)
 
 快照的 `session_costs` 汇总同一游标下所有保留的 Agent。`reported_nanodollars` 和 `estimated_nanodollars` 的单位是十亿分之一美元。`unknown_requests` 是金额未知的请求尝试数。
 
@@ -126,7 +128,7 @@
 
 带 `progress=true` 的快照可以包含所选 Agent 的 `reply_preview`，其中有 `execution_id`、`turn`、可选的 `turn_number`、`phase`、`text` 和 `truncated`。阶段为 `thinking`、`streaming` 或 `tool_arguments`。文本是活动请求的可见回复 UTF-8 前缀，最多 64 KiB。`truncated` 表示回复已经超过保留前缀的上限。所选 Agent 的可选字段 `reasoning_preview` 保存服务方公开的思考文字或摘要的有界前缀。Responses 可通过流或最终输出中带类型的思考和摘要文本提供这些内容。不透明思考状态仅用于报告活动，并留在 provider 重放记录中。实时 `reasoning_preview` 事件追加文本，已提交的助手条目也可包含此字段。
 
-重试进度来自持久化的 `runtime.model_retry` 和 `model.recovery` 记录。`will_retry` 指明是否还会发送下一次请求。旧记录省略 `phase` 时按 `started` 处理，省略 `will_retry` 时沿用 `started` 的含义。`delay_ms` 只在 `phase:"waiting"` 时表示等待时长。客户端可以根据该事件的 `ts` 计算剩余时间。
+重试进度来自持久化的 `runtime.model_retry` 和 `model.recovery` 记录。`will_retry` 指明是否还会发送下一次请求。供应商重试记录包含 `phase` 和 `will_retry`。`model.recovery` 的阶段为 `started`。`delay_ms` 只在 `phase:"waiting"` 时表示等待时长。客户端可以根据该事件的 `ts` 计算剩余时间。
 
 在同一快照游标处，`agents` 中其他 Agent 的条目也可包含 `progress.phase`。`streaming` 条目的 `progress.preview` 包含该 Agent 当前回复开头的 UTF-8 文本，最多 512 字节。`thinking` 与 `tool_arguments` 仅报告活动。
 

@@ -50,7 +50,7 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
             conversation,
             turn,
             ts,
-            registry,
+            catalog_id,
             bootstrap_loaded
         },
         ModelResponse {
@@ -151,10 +151,8 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
         },
         SessionCreated {
             ts,
-            schema_version,
             session_id,
             created_at,
-            kuku_version,
             default_model
         },
         PromptSnapshot {

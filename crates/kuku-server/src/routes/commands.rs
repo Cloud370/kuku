@@ -6,7 +6,6 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use kuku::session::{AgentConfig, Session};
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use super::Params;
 use super::{SessionTarget, WorkspaceQuery, manager, session_options};
@@ -49,7 +48,7 @@ pub(super) async fn receipt(
     State(state): State<Arc<AppState>>,
     Path((id, command_id)): Path<(String, String)>,
     Params(query): Params<WorkspaceQuery>,
-) -> Result<Json<Value>> {
+) -> Result<Json<CommandResult>> {
     validate_command_id(&command_id)?;
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     if !target.path.is_file() {
@@ -64,11 +63,7 @@ pub(super) async fn receipt(
         Session::read_receipt(&target.path, &command_id)?
     };
     let (receipt, status) = found.ok_or_else(ApiError::receipt_not_found)?;
-    let mut value = json!({"ok":true,"receipt":receipt});
-    if let Some(status) = status {
-        value["status"] = json!(status);
-    }
-    Ok(Json(value))
+    Ok(Json(CommandResult::new(receipt, false, status)))
 }
 
 fn validate_command_id(id: &str) -> Result<()> {
@@ -162,6 +157,7 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
         | Command::Withdraw { .. }
         | Command::RewindMessage { .. }
         | Command::HistoryJump { .. }
+        | Command::SetContextLimit { .. }
         | Command::Compact
         | Command::RestoreContext
         | Command::ReviewJobCleanup { .. }

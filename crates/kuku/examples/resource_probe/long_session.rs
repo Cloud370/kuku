@@ -246,7 +246,7 @@ fn options(
     config.providers.get_mut("openai").unwrap().base_url = "http://127.0.0.1:1".into();
     let model_settings = common::set_test_model(&mut config, "openai", "long-session-fixture");
     model_settings.think = ThinkLevel::Off;
-    model_settings.context_window = 131_072;
+    model_settings.context_window = Some(131_072);
     model_settings.max_output_tokens = Some(8192);
     config.discovery.auto_discover = false;
     config.plugin.enabled = false;

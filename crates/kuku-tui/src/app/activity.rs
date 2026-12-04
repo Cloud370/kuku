@@ -973,7 +973,7 @@ impl Pane {
         self.progress.output = Some(reply.phase);
         self.progress.preparing_file_contents = reply.preparing_file_contents;
         self.progress.output_meter = OutputMeter::preview(
-            reply.output_bytes,
+            Some(reply.output_bytes),
             reply.output_tokens,
             &reply.text,
             reply.truncated,

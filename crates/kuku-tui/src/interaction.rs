@@ -929,6 +929,7 @@ fn pending_label(item: &PendingItem) -> String {
         }
         Action::CreateAgent { .. } => "Create Agent".to_owned(),
         Action::Configure { .. } => "Change settings".to_owned(),
+        Action::SetContextLimit { .. } => "Change context input limit".to_owned(),
         Action::ReplyQuestion { .. } => "Answer question".to_owned(),
         Action::ReplyPermission { .. } => "Respond to authorization".to_owned(),
         Action::Withdraw { .. } => "Remove input from queue".to_owned(),

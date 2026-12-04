@@ -123,6 +123,87 @@ pub struct DiscoveredModel {
     pub capabilities: ModelCapabilityDeclaration,
 }
 
+impl DiscoveredModel {
+    /// Prepare this catalog entry for a route chosen during setup.
+    /// Chat Completions and Responses can share the same authenticated model list.
+    pub fn declaration_for_route(
+        &self,
+        source: &ProviderConfig,
+        target: &ProviderConfig,
+    ) -> Option<ModelCapabilityDeclaration> {
+        let before = &source.options;
+        let after = &target.options;
+        if source.api_key != target.api_key
+            || before.subscription != after.subscription
+            || before.routing != after.routing
+            || before.proxy != after.proxy
+            || before.auth != after.auth
+            || before.profile != after.profile
+        {
+            return None;
+        }
+        let endpoints = |connection: &ProviderConfig| {
+            let format = connection.format;
+            let base = &connection.base_url;
+            let options = &connection.options;
+            Some((
+                resolve_request_url(format, base, options.endpoint_url.as_deref()).ok()?,
+                resolve_models_url(format, base, options).ok()?,
+            ))
+        };
+        let (source_endpoint, source_catalog) = endpoints(source)?;
+        let (target_endpoint, target_catalog) = endpoints(target)?;
+        if source_catalog != target_catalog {
+            return None;
+        }
+        let mut declaration = self.capabilities.clone();
+        if source.format == target.format {
+            return (source_endpoint == target_endpoint).then_some(declaration);
+        }
+        let gateway = |endpoint: &str, format: ProviderFormat| {
+            let mut url = Url::parse(endpoint).ok()?;
+            let prefix = url
+                .path()
+                .trim_end_matches('/')
+                .strip_suffix(format.request_suffix())?
+                .to_owned();
+            url.set_path(&prefix);
+            Some(url)
+        };
+        if gateway(&source_endpoint, source.format)? != gateway(&target_endpoint, target.format)? {
+            return None;
+        }
+        if source.format == ProviderFormat::Anthropic || target.format == ProviderFormat::Anthropic
+        {
+            declaration.context_window = None;
+            declaration.max_input_tokens = None;
+            declaration.context_catalog_scope = None;
+            return Some(declaration);
+        }
+        if declaration
+            .context_catalog_scope
+            .as_ref()
+            .is_some_and(|scope| {
+                *scope
+                    == super::config::context_catalog_scope(
+                        &source_endpoint,
+                        &source_catalog,
+                        source.format,
+                        before,
+                    )
+            })
+        {
+            declaration.context_catalog_scope = Some(super::config::context_catalog_scope(
+                &target_endpoint,
+                &target_catalog,
+                target.format,
+                after,
+            ));
+        }
+        Some(declaration)
+    }
+}
+
 /// Read a standard provider model list after the caller has confirmed its destination.
 pub async fn discover_models(connection: &ProviderConfig) -> Result<Vec<DiscoveredModel>> {
     let format = connection.format;
@@ -143,6 +224,7 @@ pub async fn discover_models(connection: &ProviderConfig) -> Result<Vec<Discover
         None => connection.api_key.resolve()?,
     };
     let slot = cached_slot(connection, &destination, &key);
+    let scope = super::config::context_catalog_scope(&endpoint, &destination, format, options);
     let mut cache = if let Some(slot) = &slot {
         Some(slot.lock().await)
     } else {
@@ -150,7 +232,9 @@ pub async fn discover_models(connection: &ProviderConfig) -> Result<Vec<Discover
     };
     if let Some((at, models)) = cache.as_ref().and_then(|entry| entry.latest.as_ref()) {
         if at.elapsed() <= CATALOG_FRESH {
-            return Ok(models.to_vec());
+            let mut models = models.to_vec();
+            set_context_scope(&mut models, &scope);
+            return Ok(models);
         }
     }
     let (header, value) = match authentication_for(format, profile, options) {
@@ -181,11 +265,23 @@ pub async fn discover_models(connection: &ProviderConfig) -> Result<Vec<Discover
             response.status().as_u16()
         )));
     }
-    let models = read_model_list(response, subscription.map(|account| account.channel())).await?;
+    let mut models =
+        read_model_list(response, subscription.map(|account| account.channel())).await?;
     if let Some(cache) = &mut cache {
         cache.latest = Some((Instant::now(), Arc::from(models.clone())));
     }
+    set_context_scope(&mut models, &scope);
     Ok(models)
+}
+
+fn set_context_scope(models: &mut [DiscoveredModel], scope: &str) {
+    for model in models {
+        if model.capabilities.context_window.is_some()
+            || model.capabilities.max_input_tokens.is_some()
+        {
+            model.capabilities.context_catalog_scope = Some(scope.to_owned());
+        }
+    }
 }
 
 fn cached_slot(
@@ -215,7 +311,25 @@ pub(super) fn cached_models(target: &ModelListTarget) -> Option<Arc<[DiscoveredM
     let slot = cached_slot(&target.connection, &target.url, &key)?;
     let cache = slot.try_lock().ok()?;
     let (at, models) = cache.latest.as_ref()?;
-    (at.elapsed() <= CATALOG_STALE).then(|| Arc::clone(models))
+    if at.elapsed() > CATALOG_STALE {
+        return None;
+    }
+    let connection = &target.connection;
+    let endpoint = resolve_request_url(
+        connection.format,
+        &connection.base_url,
+        connection.options.endpoint_url.as_deref(),
+    )
+    .ok()?;
+    let scope = super::config::context_catalog_scope(
+        &endpoint,
+        &target.url,
+        connection.format,
+        &connection.options,
+    );
+    let mut models = models.to_vec();
+    set_context_scope(&mut models, &scope);
+    Some(models.into())
 }
 
 async fn read_model_list(
@@ -251,6 +365,10 @@ fn parse_chatgpt_models(bytes: &[u8]) -> Result<Vec<DiscoveredModel>> {
         service_tiers: Option<Vec<CatalogValue>>,
         supported_reasoning_levels: Option<Vec<CatalogValue>>,
         default_reasoning_level: Option<String>,
+        input_modalities: Option<Vec<String>>,
+        context_window: Option<serde_json::Value>,
+        max_context_window: Option<serde_json::Value>,
+        max_input_tokens: Option<serde_json::Value>,
     }
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -293,6 +411,10 @@ fn parse_chatgpt_models(bytes: &[u8]) -> Result<Vec<DiscoveredModel>> {
                 service_tiers: declared_values(model.service_tiers),
                 reasoning_efforts: declared_values(model.supported_reasoning_levels),
                 reasoning_default: model.default_reasoning_level,
+                input_modalities: model.input_modalities,
+                context_window: positive_token_count(model.max_context_window.as_ref())
+                    .or_else(|| positive_token_count(model.context_window.as_ref())),
+                max_input_tokens: positive_token_count(model.max_input_tokens.as_ref()),
                 ..ModelCapabilityDeclaration::default()
             },
         })
@@ -317,6 +439,9 @@ struct ListModel {
     service_tiers: Option<Vec<String>>,
     input_modalities: Option<Vec<String>>,
     output_modalities: Option<Vec<String>>,
+    context_length: Option<serde_json::Value>,
+    max_prompt_tokens: Option<serde_json::Value>,
+    max_input_tokens: Option<serde_json::Value>,
     architecture: Option<Architecture>,
     model_spec: Option<serde_json::Value>,
     endpoints: Option<Vec<String>>,
@@ -399,12 +524,24 @@ fn parse_model_list(bytes: &[u8]) -> Result<Vec<DiscoveredModel>> {
                     .or(architecture.input_modalities)
                     .or_else(vision_modalities),
                 output_modalities: model.output_modalities.or(architecture.output_modalities),
+                context_window: positive_token_count(model.context_length.as_ref()),
+                max_input_tokens: positive_token_count(model.max_prompt_tokens.as_ref())
+                    .into_iter()
+                    .chain(positive_token_count(model.max_input_tokens.as_ref()))
+                    .min(),
+                context_catalog_scope: None,
                 interfaces: (!interfaces.is_empty()).then_some(interfaces),
                 protocols: model.api_capabilities.unwrap_or_default(),
             },
         });
     }
     Ok(models)
+}
+
+fn positive_token_count(value: Option<&serde_json::Value>) -> Option<u32> {
+    u32::try_from(value?.as_u64()?)
+        .ok()
+        .filter(|count| *count > 0)
 }
 
 fn valid_model_id(id: &str) -> bool {
@@ -421,7 +558,73 @@ fn discovery_error(message: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_chatgpt_models, parse_model_list};
+    use super::{
+        ProviderConfig, ProviderFormat, parse_chatgpt_models, parse_model_list, set_context_scope,
+    };
+
+    #[test]
+    fn setup_preserves_capacity_when_openai_protocols_share_the_catalog() {
+        let chat = ProviderConfig {
+            format: ProviderFormat::OpenAiChat,
+            base_url: String::new(),
+            api_key: crate::config::ApiKey::Plaintext("fixture".into()),
+            options: crate::config::ProviderOptions {
+                endpoint_url: Some(
+                    "https://gateway.example/v1/chat/completions?project=test".into(),
+                ),
+                ..Default::default()
+            },
+        };
+        let mut responses = ProviderConfig {
+            format: ProviderFormat::OpenAiResponses,
+            options: crate::config::ProviderOptions {
+                endpoint_url: Some("https://gateway.example/v1/responses?project=test".into()),
+                ..chat.options.clone()
+            },
+            ..chat.clone()
+        };
+        let mut models = parse_model_list(
+            br#"{"data":[{"id":"fixture","context_length":64000,"max_prompt_tokens":60000,"input_modalities":["text"]}]}"#,
+        )
+        .unwrap();
+        let scope = |endpoint, catalog, format| {
+            crate::provider::config::context_catalog_scope(endpoint, catalog, format, &chat.options)
+        };
+        let catalog = "https://gateway.example/v1/models";
+        let chat_scope = scope(
+            "https://gateway.example/v1/chat/completions?project=test",
+            catalog,
+            chat.format,
+        );
+        set_context_scope(&mut models, &chat_scope);
+        let adopted = models[0].declaration_for_route(&chat, &responses).unwrap();
+        assert_eq!(Some(64_000), adopted.context_window);
+        assert_eq!(Some(60_000), adopted.max_input_tokens);
+        assert_eq!(
+            Some(scope(
+                "https://gateway.example/v1/responses?project=test",
+                catalog,
+                responses.format
+            )),
+            adopted.context_catalog_scope
+        );
+
+        responses.options.models_url = Some("https://gateway.example/other/models".into());
+        assert!(models[0].declaration_for_route(&chat, &responses).is_none());
+
+        let anthropic = ProviderConfig {
+            format: ProviderFormat::Anthropic,
+            options: crate::config::ProviderOptions {
+                endpoint_url: Some("https://gateway.example/v1/messages?project=test".into()),
+                ..chat.options.clone()
+            },
+            ..chat.clone()
+        };
+        let adopted = models[0].declaration_for_route(&chat, &anthropic).unwrap();
+        assert_eq!(Some(vec!["text".into()]), adopted.input_modalities);
+        assert_eq!(None, adopted.context_window);
+        assert_eq!(None, adopted.max_input_tokens);
+    }
 
     #[test]
     fn chatgpt_models_follow_the_accounts_order_and_visibility() {
@@ -433,15 +636,21 @@ mod tests {
                 {"name":"Unrecognized"}, "default"
             ], "supported_reasoning_levels":[{"effort":"low","description":"Low"},
                 {"effort":"high","description":"High"},{"name":"Unrecognized"}],
-               "default_reasoning_level":"low"},
+               "default_reasoning_level":"low","input_modalities":["text","image"],
+               "context_window":500000,"max_context_window":872000},
             {"slug":"hidden","visibility":"private"},
-            {"slug":"first","display_name":"First","visibility":"list"},
-            {"slug":"first","display_name":"Ignore duplicate","visibility":"list"}
+            {"slug":"first","display_name":"First","visibility":"list","max_context_window":"unknown"},
+            {"slug":"first","display_name":"Ignore duplicate","visibility":"list"},
+            {"slug":"text","visibility":"list","input_modalities":["text"],"context_window":32000}
         ]}"#,
         )
         .unwrap();
         assert_eq!(
-            vec![("second", Some("Second")), ("first", Some("First"))],
+            vec![
+                ("second", Some("Second")),
+                ("first", Some("First")),
+                ("text", None),
+            ],
             models
                 .iter()
                 .map(|model| (model.id.as_str(), model.name.as_deref()))
@@ -465,6 +674,18 @@ mod tests {
             models[0].capabilities.reasoning_default.as_deref()
         );
         assert_eq!(None, models[1].capabilities.reasoning_efforts);
+        assert_eq!(
+            Some(vec!["text".into(), "image".into()]),
+            models[0].capabilities.input_modalities
+        );
+        assert_eq!(None, models[1].capabilities.input_modalities);
+        assert_eq!(Some(872_000), models[0].capabilities.context_window);
+        assert_eq!(None, models[1].capabilities.context_window);
+        assert_eq!(Some(32_000), models[2].capabilities.context_window);
+        assert_eq!(
+            Some(vec!["text".into()]),
+            models[2].capabilities.input_modalities
+        );
     }
 
     #[test]

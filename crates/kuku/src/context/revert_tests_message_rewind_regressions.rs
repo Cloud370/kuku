@@ -373,11 +373,11 @@ fn assert_real_created_file_deletion(workspace_alias: &Path, session_dir: &Path)
 }
 
 #[test]
-fn message_rewind_projects_unowned_answers_and_runtime_facts_to_their_agent() {
-    let response = |id, turn, request_id: &str, text: &str| StoredEvent {
+fn message_rewind_preserves_other_agents_answers_and_runtime_facts() {
+    let response = |id, agent: &str, turn, request_id: &str, text: &str| StoredEvent {
         id,
         payload: EventPayload::ModelResponse {
-            conversation: None,
+            conversation: agent.into(),
             turn,
             ts: "t".into(),
             request_id: request_id.into(),
@@ -405,11 +405,11 @@ fn message_rewind_projects_unowned_answers_and_runtime_facts_to_their_agent() {
                 conversation: "review".into(),
             },
         },
-        response(3, 2, "review-before", "review answer before"),
-        response(4, 1, "main-before", "main answer before"),
+        response(3, "review", 2, "review-before", "review answer before"),
+        response(4, "main", 1, "main-before", "main answer before"),
         ui(5, 1, "selected main input"),
-        response(6, 1, "main-after", "main answer after"),
-        response(7, 2, "review-after", "review answer after"),
+        response(6, "main", 1, "main-after", "main answer after"),
+        response(7, "review", 2, "review-after", "review answer after"),
         runtime_fact(8, "review", "agent_created"),
         runtime_fact(9, "main", "agent_created"),
         runtime_fact(10, "review", "question_replied"),

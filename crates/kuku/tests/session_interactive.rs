@@ -1027,30 +1027,16 @@ async fn explicit_stop_during_interrupt_cleanup_retains_queue_for_original_recei
 
 #[tokio::test]
 async fn interrupted_cleanup_recovery_closes_old_permission_or_blocks_unknown_dispatched_work() {
-    interrupted_cleanup_recovery(StopRecords::LegacyInterrupt, true).await;
+    interrupted_cleanup_recovery(false, true).await;
 }
 
 #[tokio::test]
 async fn mixed_stop_cleanup_recovery_keeps_cancelled_turn_out_of_the_queue() {
-    // Test both journal records produced by current commands and earlier
-    // records containing only the queue wake flag.
-    for stops in [
-        StopRecords::InterruptThenStop,
-        StopRecords::LegacyInterruptThenStop,
-    ] {
-        interrupted_cleanup_recovery(stops, true).await;
-        interrupted_cleanup_recovery(stops, false).await;
-    }
+    interrupted_cleanup_recovery(true, true).await;
+    interrupted_cleanup_recovery(true, false).await;
 }
 
-#[derive(Clone, Copy)]
-enum StopRecords {
-    LegacyInterrupt,
-    LegacyInterruptThenStop,
-    InterruptThenStop,
-}
-
-async fn interrupted_cleanup_recovery(stops: StopRecords, retain_queue: bool) {
+async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: bool) {
     for dispatch in [None, Some("run_command"), Some("list_agents")] {
         let tool = dispatch.unwrap_or("run_command");
         let root = tempfile::tempdir().unwrap();
@@ -1159,24 +1145,23 @@ async fn interrupted_cleanup_recovery(stops: StopRecords, retain_queue: bool) {
                 })))
                 .unwrap();
         }
-        let mut interruption = serde_json::json!({
+        let stopped = operation(
+            &mut writer,
+            serde_json::json!({
                 "operation":"agent_stopped","address":"main","cleanup_pending":true,
-                "continue_queued":true,"command":{"command_id":"escape","fingerprint":"fixture"},
+                "continue_queued":true,"discard_cancelled_turn":true,
+                "command":{"command_id":"escape","fingerprint":"fixture"},
                 "interruption":{"execution_id":execution,"turn":turn,"usage":kuku::UsageTotals::default()},
-        });
-        if matches!(stops, StopRecords::InterruptThenStop) {
-            interruption["discard_cancelled_turn"] = serde_json::json!(true);
-        }
-        let stopped = operation(&mut writer, interruption);
-        if !matches!(stops, StopRecords::LegacyInterrupt) {
-            let mut stop = serde_json::json!({
-                "operation":"agent_stopped","address":"main","cleanup_pending":true,
-                "continue_queued":false,
-            });
-            if matches!(stops, StopRecords::InterruptThenStop) {
-                stop["discard_cancelled_turn"] = serde_json::json!(true);
-            }
-            operation(&mut writer, stop);
+            }),
+        );
+        if stop_after_interrupt {
+            operation(
+                &mut writer,
+                serde_json::json!({
+                    "operation":"agent_stopped","address":"main","cleanup_pending":true,
+                    "continue_queued":false,"discard_cancelled_turn":true,
+                }),
+            );
         }
         drop(writer);
 

@@ -52,6 +52,7 @@ pub(super) struct AgentUsage {
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct ModelAttempt {
     context_window_tokens: Option<u32>,
+    input_limit_tokens: Option<u32>,
     retry: Option<u64>,
     finished: bool,
 }
@@ -77,6 +78,7 @@ impl AgentUsage {
         &mut self,
         request: &str,
         context_window_tokens: Option<u32>,
+        input_limit_tokens: Option<u32>,
         usage: &mut UsageTotals,
     ) -> Result<()> {
         if self.attempts.contains_key(request) {
@@ -86,6 +88,7 @@ impl AgentUsage {
             request.into(),
             ModelAttempt {
                 context_window_tokens,
+                input_limit_tokens,
                 ..ModelAttempt::default()
             },
         );
@@ -116,7 +119,7 @@ impl AgentUsage {
         usage: &mut UsageTotals,
     ) -> Result<()> {
         if !self.attempts.contains_key(request) {
-            self.prepare(request, None, usage)?;
+            self.prepare(request, None, None, usage)?;
         }
         let attempt = self.attempts.get_mut(request).expect("prepared request");
         if attempt.finished {
@@ -128,6 +131,7 @@ impl AgentUsage {
                 input_tokens: report.input_tokens,
                 output_tokens: report.output_tokens,
                 context_window_tokens: attempt.context_window_tokens,
+                input_limit_tokens: attempt.input_limit_tokens,
                 elapsed_us,
             };
             usage.latest_request = Some(latest.clone());
@@ -337,6 +341,9 @@ pub(super) fn reduce_model_fact(state: &mut State, payload: &EventPayload) -> Re
             value["context_window_tokens"]
                 .as_u64()
                 .and_then(|window| u32::try_from(window).ok()),
+            value["input_limit_tokens"]
+                .as_u64()
+                .and_then(|limit| u32::try_from(limit).ok()),
             usage,
         ),
         "runtime.model_retry" => match value.get("phase").and_then(Value::as_str) {
@@ -532,7 +539,7 @@ mod tests {
         create_agent(&mut store, "main");
         let turn = begin_turn(&mut store, "main");
         let model_facts = [
-            json!({"kind":"runtime.step_prepared","context_window_tokens":100}),
+            json!({"kind":"runtime.step_prepared","context_window_tokens":128,"input_limit_tokens":100}),
             json!({"kind":"runtime.model_retry","phase":"started","attempt":2}),
             json!({"kind":"runtime.model_usage","usage":{"input_tokens":8,"cache_read_input_tokens":3}}),
         ];
@@ -693,7 +700,7 @@ mod tests {
             "main",
             turn,
             "req_1",
-            json!({"kind": "runtime.step_prepared", "context_window_tokens": 100}),
+            json!({"kind": "runtime.step_prepared", "context_window_tokens": 128, "input_limit_tokens": 100}),
         );
         let running = Session::read_view(&path, "main").unwrap().snapshot.usage;
         assert_eq!(None, running.output_tokens_per_second());
@@ -740,6 +747,7 @@ mod tests {
                 input_tokens: Some(0),
                 output_tokens: Some(0),
                 context_window_tokens: Some(0),
+                input_limit_tokens: None,
                 elapsed_us: Some(0),
             }),
             ..UsageTotals::default()

@@ -319,7 +319,8 @@ pub struct ModelConfig {
     pub think: ThinkLevel,
     pub reasoning_effort: Option<String>,
     pub service_tier: Option<String>,
-    pub context_window: u32,
+    /// Explicit context window for this route.
+    pub context_window: Option<u32>,
     /// Optional ceiling for one model response.
     pub max_output_tokens: Option<u32>,
     pub purpose: String,
@@ -334,7 +335,7 @@ impl Default for ModelConfig {
             think: ThinkLevel::ProviderDefault,
             reasoning_effort: None,
             service_tier: None,
-            context_window: 200_000,
+            context_window: None,
             max_output_tokens: None,
             purpose: String::new(),
             output: super::RequestedOutput::default(),
@@ -526,7 +527,9 @@ impl Config {
             if config.output == super::RequestedOutput::Image {
                 out.push_str("output = \"image\"\n");
             }
-            out.push_str(&format!("context_window = {}\n", config.context_window));
+            if let Some(window) = config.context_window {
+                out.push_str(&format!("context_window = {window}\n"));
+            }
             if let Some(max_output_tokens) = config.max_output_tokens {
                 out.push_str(&format!("max_output_tokens = {max_output_tokens}\n"));
             }

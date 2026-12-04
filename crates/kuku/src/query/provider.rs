@@ -19,9 +19,9 @@ use crate::error::Result;
 use crate::event::{EventPayload, EventStore};
 use crate::log::{LogLevel, LogRecord, LogScope};
 use crate::notice::{
-    NoticeAssemblyInput, build_runtime_notices, compute_context_headroom, render_notice_body,
-    types::ContextHeadroom,
+    NoticeAssemblyInput, build_runtime_notices, render_notice_body, types::ContextHeadroom,
 };
+use crate::provider::types::ResolvedProvider;
 use crate::tool;
 
 use super::helpers::{
@@ -34,7 +34,7 @@ use super::types::{PendingRun, PendingStep, UiEvent};
 pub(super) async fn call_provider_step(mut pending: PendingRun) -> Result<PendingStep> {
     pending.request_num += 1;
 
-    apply_runtime_boundary(&mut pending)?;
+    let context = apply_runtime_boundary(&mut pending)?;
     ensure_resolved(&mut pending)?;
     let bundled = crate::skill::bundle::NAME;
     if pending
@@ -51,7 +51,8 @@ pub(super) async fn call_provider_step(mut pending: PendingRun) -> Result<Pendin
         pending.verify_bundled_skill().await?;
     }
     let resolved = pending.resolved.as_ref().expect("resolved runtime exists");
-    let resolved_config = resolved.config.clone();
+    let mut resolved_config = resolved.config.clone();
+    context.apply(&mut resolved_config);
     let registry = resolved.registry.clone();
     if pending.query.runtime.is_some() {
         let context = super::frozen::prepare(&mut pending, false).await?;
@@ -215,12 +216,9 @@ pub(super) async fn call_provider_step(mut pending: PendingRun) -> Result<Pendin
         &existing_events,
         pending.conversation.as_str(),
     );
-    let thinking_overhead = resolved_config.think_level.overhead_tokens();
-    let headroom = compute_context_headroom(
-        resolved_config
-            .max_context_tokens
-            .saturating_sub(thinking_overhead),
+    let headroom = resolved_config.context_headroom(
         resolved_config.max_output_tokens,
+        resolved_config.think_level,
         estimated_input,
     );
 
@@ -453,14 +451,28 @@ pub(super) fn request_correlation(
     }
 }
 
+fn apply_request_context_limit(
+    pending: &PendingRun,
+    resolved: &mut ResolvedProvider,
+) -> Result<()> {
+    if let Some(execution) = pending.query.runtime_execution
+        && let Some(tokens) = runtime_session(pending, execution)?
+            .request_context_limit(pending.conversation.as_str())
+    {
+        resolved.max_context_tokens = tokens;
+    }
+    Ok(())
+}
+
 pub(super) async fn compact_context(mut pending: PendingRun, closed_turn: bool) -> Result<()> {
     ensure_resolved(&mut pending)?;
-    let resolved = pending
+    let mut resolved = pending
         .resolved
         .as_ref()
         .expect("resolved runtime exists")
         .config
         .clone();
+    apply_request_context_limit(&pending, &mut resolved)?;
     let capacity = pending
         .query
         .model_capacity
@@ -510,9 +522,26 @@ pub(super) fn require_runtime_execution(pending: &PendingRun) -> Result<()> {
     Ok(())
 }
 
-fn apply_runtime_boundary(pending: &mut PendingRun) -> Result<()> {
+#[derive(Default)]
+struct RequestContext {
+    limit: Option<u32>,
+    routes: Option<std::sync::Arc<crate::config::Config>>,
+}
+
+impl RequestContext {
+    fn apply(self, resolved: &mut ResolvedProvider) {
+        if let Some(tokens) = self.limit {
+            resolved.max_context_tokens = tokens;
+        }
+        if let Some(routes) = self.routes {
+            crate::provider::config::refresh_context_capacity(resolved, &routes);
+        }
+    }
+}
+
+fn apply_runtime_boundary(pending: &mut PendingRun) -> Result<RequestContext> {
     let Some(execution) = pending.query.runtime_execution else {
-        return Ok(());
+        return Ok(RequestContext::default());
     };
     let session = runtime_session(pending, execution)?;
     let boundary = session.prepare_step_boundary(
@@ -542,7 +571,10 @@ fn apply_runtime_boundary(pending: &mut PendingRun) -> Result<()> {
     }
     #[cfg(feature = "test_support")]
     crate::test_support::wait_after_runtime_boundary(&pending.events_path);
-    Ok(())
+    Ok(RequestContext {
+        limit: boundary.context_limit,
+        routes: boundary.route_config,
+    })
 }
 
 pub(super) fn runtime_session(pending: &PendingRun, execution: u64) -> Result<crate::Session> {
@@ -593,10 +625,7 @@ pub(super) fn should_trigger_handoff(headroom: &ContextHeadroom, threshold: f64)
     let Some(remaining) = headroom.remaining_input_tokens else {
         return false;
     };
-    let budget = headroom
-        .max_context_tokens
-        .saturating_sub(headroom.reserved_output_tokens)
-        .saturating_sub(headroom.reserved_margin_tokens);
+    let budget = headroom.input_budget();
     if budget == 0 {
         return false;
     }
@@ -621,12 +650,9 @@ fn build_runtime_blocks(
     catalog: &crate::prompt::PromptCatalog,
 ) -> Result<(Option<String>, Option<String>)> {
     let estimated_input = last_input_tokens(&resolved_config.kind, existing_events, conversation);
-    let thinking_overhead = resolved_config.think_level.overhead_tokens();
-    let context_headroom = compute_context_headroom(
-        resolved_config
-            .max_context_tokens
-            .saturating_sub(thinking_overhead),
+    let context_headroom = resolved_config.context_headroom(
         resolved_config.max_output_tokens,
+        resolved_config.think_level,
         estimated_input,
     );
 

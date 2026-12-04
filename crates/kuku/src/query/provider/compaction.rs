@@ -103,7 +103,7 @@ pub(super) async fn compact(
     let context_limit = headroom.total_budget();
     let budget = headroom.input_budget();
     let before_tokens = task.estimated_input_tokens();
-    let pressure = matches!(trigger, Trigger::Pressure);
+    let pressure = matches!(trigger, Trigger::Pressure) && context.estimated_input_tokens <= budget;
     let mut minimum_savings = 1;
     let material_tokens = if pressure {
         let tokens = context.new_checkpoint_material_tokens(&retained);
@@ -154,7 +154,8 @@ pub(super) async fn compact(
     candidate.record_checkpoint_files(pending, &retained)?;
     let empty_checkpoint = task.render_checkpoint(&candidate.summary_with_files(&running_jobs))?;
     candidate.apply_checkpoint(&mut next, pending.turn, empty_checkpoint, &retained);
-    if before_tokens.saturating_sub(next.estimated_input_tokens()) < minimum_savings {
+    let minimum_input = next.estimated_input_tokens();
+    if minimum_input > budget || before_tokens.saturating_sub(minimum_input) < minimum_savings {
         return Ok(Outcome::Keep);
     }
 
@@ -167,7 +168,7 @@ pub(super) async fn compact(
         };
         let prepare_summary = |mut checkpoint: OwnedRequestBase| {
             let estimated_input = checkpoint.estimated_input_tokens();
-            if estimated_input >= max_summary_input {
+            if estimated_input > budget || estimated_input >= max_summary_input {
                 return None;
             }
             checkpoint.limit_checkpoint_output(context_limit - estimated_input);
@@ -220,7 +221,8 @@ pub(super) async fn compact(
             Trigger::ProviderOverflow { .. } => "provider_overflow",
             Trigger::Manual { .. } => "manual",
         },
-        "estimated_input_tokens":context.estimated_input_tokens, "input_token_budget":budget,
+        "estimated_input_tokens":context.estimated_input_tokens,
+        "context_window_tokens":resolved.route_context_window,"input_limit_tokens":budget,
         "rejected_request_id":rejected_request,
         "request_hash":format!("{:x}", Sha256::digest(prepared.body.as_bytes())),
     }))])?;
@@ -287,6 +289,7 @@ pub(super) async fn compact(
                     .unwrap_or(u64::MAX)
                     .into();
                 confirmation["status"] = "completed".into();
+                confirmation["url"] = json!(prepared.url);
                 confirmation["after_bytes"] = bytes.into();
                 confirmation["estimated_input_tokens_after"] = after_tokens.into();
                 if let Some(tokens) = summary.usage.as_ref().and_then(|usage| usage.output_tokens) {
@@ -296,6 +299,7 @@ pub(super) async fn compact(
                 confirmation["summary"] = summary_with_files.into();
                 match candidate.record_checkpoint(pending, confirmation) {
                     Ok(true) => {
+                        candidate.estimated_input_tokens = after_tokens;
                         *context = candidate;
                         pending.failed_compaction = None;
                         pending.request_base = Some(next);
@@ -342,6 +346,7 @@ pub(super) async fn compact(
             pending.failed_compaction = Some(context.failed_compaction(material_tokens));
         }
         finish["continues_with_previous_context"] = (matches!(trigger, Trigger::Pressure)
+            && context.estimated_input_tokens <= budget
             && wire_limit.is_none_or(|limit| before_bytes.is_some_and(|bytes| bytes <= limit)))
         .into();
     }

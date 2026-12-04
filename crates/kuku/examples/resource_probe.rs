@@ -134,7 +134,7 @@ async fn probe(args: &BTreeMap<String, String>) -> Result<Value, AnyError> {
     }
     let default_settings = common::set_test_model(&mut config, "context", "resource-fixture");
     default_settings.think = kuku::config::ThinkLevel::Off;
-    default_settings.context_window = 131_072;
+    default_settings.context_window = Some(131_072);
     default_settings.max_output_tokens = Some(32_768);
     let settings = default_settings.clone();
     for connection in ["output", "concurrent"]

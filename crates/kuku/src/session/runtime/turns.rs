@@ -254,7 +254,7 @@ impl TurnIndex {
                     EventPayload::ModelResponse {
                         conversation, turn, ..
                     } => {
-                        self.promote_route(conversation.as_deref().unwrap_or("main"), *turn);
+                        self.promote_route(conversation, *turn);
                     }
                     _ => {}
                 }
@@ -426,7 +426,7 @@ mod tests {
                 .unwrap();
             store
                 .append(EventPayload::ModelResponse {
-                    conversation: Some(agent.into()),
+                    conversation: agent.into(),
                     turn,
                     ts: "2026-10-01T01:30:02Z".into(),
                     request_id: "req_1".into(),

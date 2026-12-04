@@ -602,14 +602,14 @@ async fn thousand_plus_skills_are_discovered_on_demand_and_revision_reuse_surviv
     let refs: Vec<_> = records
         .iter()
         .filter_map(|event| match &event.payload {
-            EventPayload::ContextSkills { registry, .. } => Some(registry),
+            EventPayload::ContextSkills { catalog_id, .. } => Some(catalog_id),
             _ => None,
         })
         .collect();
     assert_eq!(refs.len(), 3);
-    assert!(refs.iter().all(|value| value.to_string().len() < 128));
-    assert_ne!(refs[0]["snapshot"], refs[1]["snapshot"]);
-    assert_ne!(refs[1]["snapshot"], refs[2]["snapshot"]);
+    assert!(refs.iter().all(|value| value.len() == 64));
+    assert_ne!(refs[0], refs[1]);
+    assert_ne!(refs[1], refs[2]);
     session.close().await.unwrap();
 }
 

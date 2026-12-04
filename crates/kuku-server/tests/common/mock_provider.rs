@@ -178,7 +178,7 @@ pub fn make_test_config(mock_port: u16) -> kuku::config::Config {
             reasoning_effort: None,
             service_tier: None,
             think: ThinkLevel::Off,
-            context_window: 200_000,
+            context_window: Some(200_000),
             max_output_tokens: Some(48_000),
             purpose: String::new(),
             output: Default::default(),

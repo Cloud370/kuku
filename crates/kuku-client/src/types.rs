@@ -119,6 +119,13 @@ pub enum Action {
         /// Full Agent-local configuration.
         config: Box<AgentConfig>,
     },
+    /// Change the input limit for this Session or the target Agent.
+    SetContextLimit {
+        /// When true, update the shared limit inherited by Agents.
+        session: bool,
+        /// Omit the value to reset the setting at the selected scope.
+        tokens: Option<std::num::NonZeroU32>,
+    },
     /// Answer one exact durable question.
     ReplyQuestion {
         /// The question being answered.
@@ -214,7 +221,6 @@ pub struct Acknowledgement {
     /// Stable receipt committed by the service.
     pub receipt: Receipt,
     /// Whether this response was returned for an exact previously committed command.
-    #[serde(default)]
     pub replayed: bool,
     /// Current input status when applicable.
     #[serde(default)]
@@ -450,13 +456,14 @@ pub struct Snapshot {
     pub agent: AgentSnapshot,
     /// Brief state for every Agent in the Session.
     pub agents: Vec<AgentSummary>,
-    /// Session-wide USD totals at this cursor, when supported by the service.
-    #[serde(default)]
-    pub session_costs: Option<SessionCostSummary>,
+    /// Session-wide USD totals at this cursor.
+    pub session_costs: SessionCostSummary,
     /// Current queue for the selected Agent.
     pub pending: Vec<QueuedInput>,
     /// Effective model, settings, and tool selection.
     pub selection: Option<AgentSelection>,
+    /// Context capacity and limits for the next new request, when resolvable.
+    pub context: Option<kuku::adapter::ContextStatus>,
     /// Any error resolving the Agent's configuration on the service host.
     pub selection_error: Option<ApiError>,
     /// Selected model and tools queued for the Agent's next safe boundary.
@@ -499,13 +506,11 @@ pub struct ReplyPreview {
     #[serde(default)]
     pub reasoning_preview: String,
     /// Additional summary text exists beyond this prefix.
-    #[serde(default)]
     pub reasoning_preview_truncated: bool,
     /// Further text already exists past the preview limit.
     pub truncated: bool,
     /// Observed visible output bytes, including the part beyond the preview limit.
-    #[serde(default)]
-    pub output_bytes: Option<u64>,
+    pub output_bytes: u64,
     /// Latest provider-reported output count for this request.
     #[serde(default)]
     pub output_tokens: Option<u64>,

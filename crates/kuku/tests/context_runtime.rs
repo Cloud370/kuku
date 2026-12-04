@@ -25,7 +25,7 @@ fn options(server: &MockServer, workspace: &Path, data: &Path) -> (SessionOption
     let model_settings = common::set_test_model(&mut config, "openai", "context-fixture");
     model_settings.think = kuku::config::ThinkLevel::Off;
     model_settings.max_output_tokens = Some(128);
-    model_settings.context_window = 16_384;
+    model_settings.context_window = Some(16_384);
     config.handoff.enabled = false;
     config.plugin.enabled = false;
     config.discovery.auto_discover = false;
@@ -757,7 +757,7 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
             ),
         ] {
             writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted", "agent":"main", "segment":segment,
-                "ordinal":ordinal, "origin":origin, "turn":turn, "source_head":source_head, "message":message}))).unwrap();
+                "ordinal":ordinal, "origin":origin, "turn":turn, "source_head":source_head, "admitted_at":source_head, "message":message}))).unwrap();
         }
         source_head
     };
