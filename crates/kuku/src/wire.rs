@@ -54,6 +54,7 @@ pub fn to_wire(event: &UiEvent) -> Option<serde_json::Value> {
             "id": id,
             "event": tool_event_to_wire(event),
         })),
+        UiEvent::ToolIo { id, phase } => Some(json!({"type":"tool_io", "id":id, "phase":phase})),
         UiEvent::ToolEnd {
             id,
             status,

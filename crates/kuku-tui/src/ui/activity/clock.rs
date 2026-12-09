@@ -143,7 +143,8 @@ impl ToolClock {
             self.candidate = Some((id.to_owned(), now));
             self.shown = None;
         }
-        if tool.waiting_job
+        if tool.immediate()
+            || self.shown.is_some()
             || self
                 .candidate
                 .as_ref()

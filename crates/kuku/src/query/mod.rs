@@ -24,7 +24,7 @@ pub(crate) use runtime_tools::{
 
 pub use types::{
     ModelPhase, ModelRecoveryInfo, PermissionChoice, PermissionRequest, Query, Run, RunOutput,
-    ToolEvent, ToolKind, ToolSummary, UiEvent,
+    ToolEvent, ToolIoPhase, ToolKind, ToolSummary, UiEvent,
 };
 
 /// Start building a new query for the given prompt.

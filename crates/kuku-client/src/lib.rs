@@ -19,7 +19,7 @@ pub use kuku::execution::{
     TestReportFormat,
 };
 pub use kuku::permission::PermissionMode;
-pub use kuku::query::ModelPhase;
+pub use kuku::query::{ModelPhase, ToolIoPhase};
 pub use kuku::session::runtime::SessionCostSummary;
 pub use kuku::session::{FileRewindChange, FileRewindPreview};
 pub use kuku::{

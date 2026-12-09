@@ -303,6 +303,7 @@ pub(super) async fn dispatch(
     };
     dispatch_or_block!(pending, queued);
     let (slot, _) = super::slots::dispatch_tool_slot(super::slots::SlotDispatchArgs {
+        io_observer: tool_io_observer(&pending, &queued.tool_call.id),
         capacity: runtime_session(&pending)?.workspace_execution_host(),
         workspace_access: workspace_access(&pending, &queued.tool_call.name),
         limits: pending.query.runtime_limits.clone(),
@@ -399,6 +400,7 @@ async fn dispatch_standalone(
         return finish_inline_event(pending, queued, result);
     }
     let (slot, _) = super::slots::dispatch_tool_slot(super::slots::SlotDispatchArgs {
+        io_observer: None,
         capacity: crate::WorkspaceExecutionHost::default(),
         workspace_access: workspace_access(&pending, &queued.tool_call.name),
         limits: pending.query.runtime_limits.clone(),
@@ -714,7 +716,22 @@ pub(super) async fn execute(
     );
     let value = match call.name.as_str() {
         "read_output" | "search_output" => {
-            return output::execute_tool(session, agent, call).await;
+            let timeout = std::time::Duration::from_millis(
+                pending
+                    .query
+                    .runtime_limits
+                    .workspace_io
+                    .output_timeout_ms
+                    .get(),
+            );
+            return output::execute_tool(
+                session,
+                agent,
+                call,
+                tool_io_observer(pending, &call.id),
+                timeout,
+            )
+            .await;
         }
         "save_value" => return values::save(&session, agent, &call.args).await,
         "list_values" => return values::list(&session, agent, &call.args),
@@ -839,6 +856,19 @@ pub(super) async fn execute(
         "session operation committed",
         serde_json::to_string(&value)?,
         value,
+    ))
+}
+
+fn tool_io_observer(
+    pending: &PendingRun,
+    id: &str,
+) -> Option<std::sync::Arc<crate::session::runtime::ToolIoObserver>> {
+    Some(crate::session::runtime::ToolIoObserver::new(
+        pending.query.runtime.as_ref()?.clone(),
+        pending.conversation.as_str().to_owned(),
+        pending.query.runtime_execution?,
+        pending.turn,
+        id.to_owned(),
     ))
 }
 

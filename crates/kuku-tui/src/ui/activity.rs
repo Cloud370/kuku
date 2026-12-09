@@ -2,6 +2,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use kuku::config::ThinkLevel;
+use kuku_client::ToolIoPhase;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -171,6 +172,7 @@ struct ToolActivity {
     label: &'static str,
     target: String,
     waiting_job: bool,
+    waiting_io: bool,
 }
 
 impl ToolActivity {
@@ -183,13 +185,31 @@ impl ToolActivity {
             Activity::RunningTools => app.pane().running_tool()?,
             _ => return None,
         };
-        let (label, waiting_job) = match name {
-            "wait_job" => ("Waiting for", true),
-            "write_file" => ("Writing file", false),
-            "edit_file" => ("Editing file", false),
-            "read_file" => ("Reading file", false),
-            "run_command" => ("Running command", false),
-            "run_js" => ("Running script", false),
+        let phase = app.pane().tool_io(id);
+        let waiting_io = matches!(
+            phase,
+            Some(
+                ToolIoPhase::WaitingForCapacity
+                    | ToolIoPhase::WaitingForWorker
+                    | ToolIoPhase::ConfirmingAfterTimeout
+            )
+        );
+        let label = match (phase, name) {
+            (Some(ToolIoPhase::WaitingForCapacity), _) => "Waiting for tool slot",
+            (Some(ToolIoPhase::WaitingForWorker), _) => "Waiting for I/O worker",
+            (Some(ToolIoPhase::ConfirmingAfterTimeout), _) => "I/O timed out · confirming",
+            (_, "wait_job") => "Waiting for",
+            (Some(ToolIoPhase::Executing), "write_file") => "Writing file",
+            (Some(ToolIoPhase::Executing), "edit_file") => "Editing file",
+            (Some(ToolIoPhase::Executing), "read_file") => "Reading file",
+            (Some(ToolIoPhase::Executing), "read_output") => "Reading saved output",
+            (Some(ToolIoPhase::Executing), "search_output") => "Searching saved output",
+            (Some(ToolIoPhase::Executing), _) => "Working on files",
+            (_, "write_file") => "Starting write",
+            (_, "edit_file") => "Starting edit",
+            (_, "read_file" | "read_output" | "search_output") => "Starting read",
+            (_, "run_command") => "Running command",
+            (_, "run_js") => "Running script",
             _ => return None,
         };
         Some((
@@ -197,9 +217,14 @@ impl ToolActivity {
             Self {
                 label,
                 target: shorten_middle(&single_line(target), 72),
-                waiting_job,
+                waiting_job: name == "wait_job",
+                waiting_io,
             },
         ))
+    }
+
+    fn immediate(&self) -> bool {
+        self.waiting_io || self.waiting_job
     }
 
     fn label(&self, room: usize) -> String {
@@ -436,7 +461,7 @@ pub(super) fn render_heading(
         (width / 3)
             .clamp(MIN_RECIPIENT_SLOT, RECIPIENT_SLOT)
             .min(core_room.saturating_sub(
-                if next_action.is_some() || frame.tool.as_ref().is_some_and(|tool| tool.waiting_job)
+                if next_action.is_some() || frame.tool.as_ref().is_some_and(ToolActivity::immediate)
                 {
                     phase_desired
                 } else {

@@ -1,6 +1,8 @@
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use std::time::Duration;
 
-use crate::session::runtime::OutputSelector;
+use crate::session::runtime::{OutputSelector, ToolIoObserver};
 use crate::tool::builtin::run_command::output::search::{
     DEFAULT_MATCHES, MAX_LITERAL_BYTES, MAX_MATCHES, OutputSearch,
 };
@@ -70,27 +72,75 @@ pub(super) async fn execute_tool(
     session: Session,
     agent: &str,
     call: &crate::provider::types::ProviderToolCall,
+    observer: Option<Arc<ToolIoObserver>>,
+    timeout: Duration,
 ) -> Result<ToolResultEnvelope> {
     // A live command can hold a host permit for its entire lifetime.
     // Its retained output must remain readable while those permits are occupied.
     let permits = session.workspace_execution_host().output_reads();
-    let permit = permits
-        .acquire_owned()
-        .await
-        .map_err(|_| Error::InvalidArgument("workspace capacity closed".into()))?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let permit = match tokio::time::timeout_at(
+        deadline,
+        ToolIoObserver::acquire(observer.as_deref(), permits),
+    )
+    .await
+    {
+        Ok(Some(permit)) => permit,
+        Ok(None) => {
+            return Err(Error::InvalidArgument(
+                "output lookup capacity closed".into(),
+            ));
+        }
+        Err(_) => return Ok(lookup_timeout()),
+    };
     let agent = agent.to_owned();
     let args = call.args.clone();
     let search = call.name == "search_output";
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    read_on_worker(observer, permit, deadline, move || {
         if search {
-            execute_search(&session, &agent, &args, MAX_SEARCH_RESULT_BYTES, || false)
+            execute_search(&session, &agent, &args, MAX_SEARCH_RESULT_BYTES, || {
+                tokio::time::Instant::now() >= deadline
+            })
         } else {
             execute(&session, &agent, &args)
         }
     })
     .await
-    .map_err(|error| Error::InvalidEventStream(error.to_string()))?
+}
+
+pub(crate) async fn read_on_worker(
+    observer: Option<Arc<ToolIoObserver>>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
+    read: impl FnOnce() -> Result<ToolResultEnvelope> + Send + 'static,
+) -> Result<ToolResultEnvelope> {
+    let mut worker = ToolIoObserver::spawn(observer.clone(), permit, move |observer| {
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(lookup_timeout());
+        }
+        if let Some(observer) = observer {
+            observer.executing();
+        }
+        read()
+    });
+    let result = tokio::time::timeout_at(deadline, &mut worker).await;
+    if let Some(observer) = observer {
+        observer.finish();
+    }
+    match result {
+        Ok(result) => result.map_err(|error| Error::InvalidEventStream(error.to_string()))?,
+        Err(_) => {
+            worker.abort();
+            Ok(lookup_timeout())
+        }
+    }
+}
+
+pub(crate) fn lookup_timeout() -> ToolResultEnvelope {
+    ToolResultEnvelope::error(
+        "retained output lookup timed out",
+        "No output page was returned before the read deadline.",
+    )
 }
 
 pub(crate) fn execute(session: &Session, agent: &str, args: &Value) -> Result<ToolResultEnvelope> {
@@ -379,7 +429,13 @@ mod tests {
         };
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            super::execute_tool(session.clone(), "main", &call),
+            super::execute_tool(
+                session.clone(),
+                "main",
+                &call,
+                None,
+                std::time::Duration::from_secs(1),
+            ),
         )
         .await
         .expect("the lookup waited on a command permit");
@@ -389,6 +445,35 @@ mod tests {
                 .to_string()
                 .contains("absent_fixture_output")
         );
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_output_lookup_times_out_while_its_own_capacity_is_occupied() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut options =
+            crate::SessionOptions::new(workspace.path(), data.path(), crate::config::test_config());
+        let host = crate::WorkspaceExecutionHost::new(1, 1).unwrap();
+        let _reader = host.output_reads().acquire_owned().await.unwrap();
+        options.workspace_host = host;
+        let session = crate::Session::open(options).await.unwrap();
+        let call = crate::provider::types::ProviderToolCall {
+            id: "lookup".into(),
+            name: "read_output".into(),
+            args: json!({"id":"absent_fixture_output"}),
+            index: 0,
+        };
+        let result = super::execute_tool(
+            session.clone(),
+            "main",
+            &call,
+            None,
+            std::time::Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.summary, "retained output lookup timed out");
         session.close().await.unwrap();
     }
 

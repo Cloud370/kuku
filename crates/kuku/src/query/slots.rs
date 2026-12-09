@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::event::StoredEvent;
-use crate::session::runtime::JobControl;
+use crate::session::runtime::{JobControl, ToolIoObserver};
 use crate::tool::ToolResultEnvelope;
 
 use super::job_slots::ForegroundJob;
@@ -50,6 +50,7 @@ pub(crate) fn spawn_simple_slot(
     capacity: crate::WorkspaceExecutionHost,
     workspace_access: WorkspaceAccess,
     limits: crate::RuntimeLimits,
+    io_observer: Option<Arc<ToolIoObserver>>,
 ) -> ExecSlot {
     let cancel = Arc::new(Notify::new());
     let cancel_clone = cancel.clone();
@@ -63,54 +64,37 @@ pub(crate) fn spawn_simple_slot(
         let result = if crate::tool::dispatch::is_workspace_file(&tool_name)
             || tool_name == "query_session"
         {
-            let operations = capacity.operations();
-            let permit = tokio::select! {
-                biased;
-                _ = cancel_clone.notified() => None,
-                permit = operations.acquire_owned() => permit.ok(),
-            };
-            if let Some(permit) = permit {
-                use std::sync::atomic::{AtomicBool, Ordering};
-                let stopped = Arc::new(AtomicBool::new(false));
-                let check = stopped.clone();
-                let mut work = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    let cancelled = || check.load(Ordering::Acquire);
-                    if tool_name == "query_session" {
-                        return crate::tool::builtin::query_session(
+            SlotEvent::Done(
+                run_workspace_io(
+                    capacity.workspace_io(),
+                    io_observer,
+                    &cancel_clone,
+                    limits.workspace_io,
+                    move |cancelled| {
+                        if tool_name == "query_session" {
+                            return crate::tool::builtin::query_session(
+                                &args,
+                                &events_path,
+                                limits.workspace_io,
+                                cancelled,
+                            );
+                        }
+                        crate::tool::dispatch::dispatch_workspace_file(
+                            &tool_name,
                             &args,
-                            &events_path,
-                            limits.workspace_io,
-                            &cancelled,
-                        );
-                    }
-                    crate::tool::dispatch::dispatch_workspace_file(
-                        &tool_name,
-                        &args,
-                        crate::tool::builtin::common::FileScope::Prepared(&workspace),
-                        &dispatch_conversation,
-                        &prior_events,
-                        0,
-                        Some(&dispatch_tool_call_id),
-                        &limits,
-                        &cancelled,
-                    )
-                    .expect("a known workspace file operation")
-                });
-                let outcome = tokio::select! {
-                    biased;
-                    _ = cancel_clone.notified() => {
-                        stopped.store(true,Ordering::Release);
-                        work.await
-                    }
-                    result = &mut work => result,
-                };
-                SlotEvent::Done(outcome.unwrap_or_else(|err| {
-                    ToolResultEnvelope::error("workspace file worker failed", err.to_string())
-                }))
-            } else {
-                cancelled_slot("workspace operation cancelled before dispatch")
-            }
+                            crate::tool::builtin::common::FileScope::Prepared(&workspace),
+                            &dispatch_conversation,
+                            &prior_events,
+                            0,
+                            Some(&dispatch_tool_call_id),
+                            &limits,
+                            cancelled,
+                        )
+                        .expect("a known workspace file operation")
+                    },
+                )
+                .await,
+            )
         } else {
             tokio::select! {
                 biased;
@@ -133,6 +117,103 @@ pub(crate) fn spawn_simple_slot(
         cancel,
         job: None,
     }
+}
+
+// Claiming this gate is the last step before entering filesystem code. Once
+// claimed by the worker, its actual result settles the operation.
+async fn run_workspace_io(
+    capacity: Arc<tokio::sync::Semaphore>,
+    observer: Option<Arc<ToolIoObserver>>,
+    cancel: &Notify,
+    limits: crate::WorkspaceIoLimits,
+    operation: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> ToolResultEnvelope + Send + 'static,
+) -> ToolResultEnvelope {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    let deadline = Instant::now() + Duration::from_millis(limits.queue_timeout_ms.get());
+    let cancellation = cancel.notified();
+    tokio::pin!(cancellation);
+    let permit = tokio::select! {
+        biased;
+        _ = &mut cancellation => return ToolResultEnvelope::cancelled("workspace I/O cancelled before it started"),
+        permit = timeout_at(deadline, ToolIoObserver::acquire(observer.as_deref(), capacity)) => match permit {
+            Ok(Some(permit)) => permit,
+            Ok(None) => return ToolResultEnvelope::error("workspace I/O capacity closed", "The operation did not start."),
+            Err(_) => return workspace_queue_timeout(),
+        }
+    };
+    let claimed = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (claim, check) = (claimed.clone(), stopped.clone());
+    let (started, mut worker_started) = oneshot::channel();
+    let mut work = ToolIoObserver::spawn(observer.clone(), permit, move |observer| {
+        if Instant::now() >= deadline || claim.swap(true, Ordering::AcqRel) {
+            return workspace_queue_timeout();
+        }
+        if let Some(observer) = observer {
+            observer.executing();
+        }
+        let finish_by = Instant::now() + Duration::from_millis(limits.file_timeout_ms.get());
+        let _ = started.send(finish_by);
+        let result = operation(&|| check.load(Ordering::Acquire) || Instant::now() >= finish_by);
+        if result.status == "cancelled"
+            && Instant::now() >= finish_by
+            && !check.load(Ordering::Acquire)
+        {
+            return ToolResultEnvelope::error(
+                "workspace I/O timed out",
+                "The worker confirmed cancellation.",
+            );
+        }
+        result
+    });
+    let mut waiting_for_start = true;
+    let mut observed_start = false;
+    let mut finish_by = None;
+    let result = loop {
+        tokio::select! {
+            biased;
+            outcome = &mut work => break outcome,
+            _ = &mut cancellation => {
+                stopped.store(true, Ordering::Release);
+                if !claimed.swap(true, Ordering::AcqRel) {
+                    work.abort();
+                    return ToolResultEnvelope::cancelled("workspace I/O cancelled before it started");
+                }
+                break work.await;
+            }
+            _ = sleep_until(deadline), if waiting_for_start => {
+                waiting_for_start = false;
+                if !claimed.swap(true, Ordering::AcqRel) {
+                    work.abort();
+                    return workspace_queue_timeout();
+                }
+            }
+            started = &mut worker_started, if !observed_start => {
+                observed_start = true;
+                waiting_for_start = false;
+                finish_by = started.ok();
+            }
+            _ = async { sleep_until(finish_by.expect("operation has a deadline")).await }, if finish_by.is_some() => {
+                finish_by = None;
+                if let Some(observer) = &observer {
+                    observer.confirming_after_timeout();
+                }
+            }
+        }
+    };
+    result.unwrap_or_else(|error| {
+        ToolResultEnvelope::error("workspace I/O worker failed", error.to_string())
+    })
+}
+
+fn workspace_queue_timeout() -> ToolResultEnvelope {
+    ToolResultEnvelope::error(
+        "workspace I/O queue timed out",
+        "The operation did not start.",
+    )
 }
 
 #[allow(
@@ -258,6 +339,7 @@ pub(super) fn spawn_command_slot(
 }
 
 pub(crate) struct SlotDispatchArgs {
+    pub(crate) io_observer: Option<Arc<ToolIoObserver>>,
     pub(crate) capacity: crate::WorkspaceExecutionHost,
     pub(crate) workspace_access: WorkspaceAccess,
     pub(crate) limits: crate::RuntimeLimits,
@@ -351,6 +433,7 @@ pub(crate) fn dispatch_tool_slot(args: SlotDispatchArgs) -> (ExecSlot, ToolKind)
             args.capacity,
             args.workspace_access,
             args.limits,
+            args.io_observer,
         );
         (slot, ToolKind::Simple)
     }
@@ -422,6 +505,76 @@ fn cancelled_slot(summary: impl Into<String>) -> SlotEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workspace_io_uses_its_own_capacity_and_returns_a_safe_queue_timeout() {
+        let host = crate::WorkspaceExecutionHost::new(1, 1).unwrap();
+        let _command = host.operations().acquire_owned().await.unwrap();
+        let cancel = Notify::new();
+        let outcome = run_workspace_io(
+            host.workspace_io(),
+            None,
+            &cancel,
+            crate::WorkspaceIoLimits::default(),
+            |_| ToolResultEnvelope::ok("fixture I/O ran", "", serde_json::Value::Null),
+        )
+        .await;
+        assert_eq!(outcome.status, "ok");
+
+        let _io = host.workspace_io().acquire_owned().await.unwrap();
+        let outcome = run_workspace_io(
+            host.workspace_io(),
+            None,
+            &cancel,
+            crate::WorkspaceIoLimits {
+                queue_timeout_ms: std::num::NonZeroU64::new(20).unwrap(),
+                ..Default::default()
+            },
+            |_| panic!("an expired write must not enter the filesystem"),
+        )
+        .await;
+        assert_eq!(outcome.summary, "workspace I/O queue timed out");
+    }
+
+    #[test]
+    fn queued_file_worker_cannot_start_after_its_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, held) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || held.recv().unwrap());
+            let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+            let ran = Arc::new(AtomicBool::new(false));
+            let entered = ran.clone();
+            let outcome = run_workspace_io(
+                capacity.clone(),
+                None,
+                &Notify::new(),
+                crate::WorkspaceIoLimits {
+                    queue_timeout_ms: std::num::NonZeroU64::new(20).unwrap(),
+                    ..Default::default()
+                },
+                move |_| {
+                    entered.store(true, Ordering::Release);
+                    ToolResultEnvelope::ok("unexpected I/O", "", serde_json::Value::Null)
+                },
+            )
+            .await;
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            let _permit = tokio::time::timeout(Duration::from_secs(2), capacity.acquire_owned())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.summary, "workspace I/O queue timed out");
+            assert!(!ran.load(Ordering::Acquire));
+        });
+    }
 
     fn read_event(
         id: u64,
@@ -534,6 +687,7 @@ mod tests {
             crate::WorkspaceExecutionHost::default(),
             WorkspaceAccess::Exclusive,
             crate::RuntimeLimits::default(),
+            None,
         );
         let (_, denied) = event_rx.recv().await.unwrap();
         let SlotEvent::Done(result) = denied else {
@@ -558,6 +712,7 @@ mod tests {
             crate::WorkspaceExecutionHost::default(),
             WorkspaceAccess::Exclusive,
             crate::RuntimeLimits::default(),
+            None,
         );
         let (_, allowed) = event_rx.recv().await.unwrap();
         let SlotEvent::Done(result) = allowed else {

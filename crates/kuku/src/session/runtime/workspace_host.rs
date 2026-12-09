@@ -15,6 +15,7 @@ struct Capacity {
     admission: Arc<Semaphore>,
     operations: Arc<Semaphore>,
     output_reads: Arc<Semaphore>,
+    workspace_io: Arc<Semaphore>,
     active: AtomicUsize,
     peak: AtomicUsize,
     starts: AtomicUsize,
@@ -45,6 +46,7 @@ impl WorkspaceExecutionHost {
             admission: Arc::new(Semaphore::new(max_workers * 8)),
             operations: Arc::new(Semaphore::new(max_host_operations)),
             output_reads: Arc::new(Semaphore::new(max_host_operations)),
+            workspace_io: Arc::new(Semaphore::new(max_host_operations)),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             starts: AtomicUsize::new(0),
@@ -66,6 +68,10 @@ impl WorkspaceExecutionHost {
 
     pub(crate) fn output_reads(&self) -> Arc<Semaphore> {
         self.0.output_reads.clone()
+    }
+
+    pub(crate) fn workspace_io(&self) -> Arc<Semaphore> {
+        self.0.workspace_io.clone()
     }
 
     pub(crate) async fn acquire_worker(&self) -> Result<WorkspaceWorkerPermit> {

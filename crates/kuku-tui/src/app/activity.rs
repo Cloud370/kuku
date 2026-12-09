@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use kuku_client::local::LocalError;
 use kuku_client::{
     Action, AgentProgress, AgentStatus, Error, HistoryEntry, HistoryKind, InputStatus, ModelPhase,
-    Observation, ReplyPreview, RetryMetadata, RetryStopReason,
+    Observation, ReplyPreview, RetryMetadata, RetryStopReason, ToolIoPhase,
 };
 use serde_json::Value;
 
@@ -124,6 +124,7 @@ pub(super) struct ExecutionProgress {
     request: ModelRequest,
     output: Option<ModelPhase>,
     tools: HashSet<String>,
+    tool_io: HashMap<String, ToolIoPhase>,
     waiting_job: Option<String>,
     terminal_error: bool,
     model_failed: bool,
@@ -244,6 +245,16 @@ impl ExecutionProgress {
         // Only the transient preview is invalidated by a disconnection.
         self.clear_stream();
         self.output_meter = OutputMeter::default();
+        self.tool_io.clear();
+    }
+
+    pub(super) fn observe_tool_io(&mut self, id: &str, phase: ToolIoPhase) {
+        if self.tools.contains(id) {
+            self.tool_io
+                .entry(id.into())
+                .and_modify(|prior| *prior = (*prior).max(phase))
+                .or_insert(phase);
+        }
     }
 
     pub(super) fn reconcile_snapshot(
@@ -256,6 +267,7 @@ impl ExecutionProgress {
             // This is the durable set of unfinished calls. A reply preview at
             // the same cursor can be newer than the HTTP response, however.
             self.tools = std::mem::take(&mut projected.tools);
+            self.tool_io.retain(|id, _| self.tools.contains(id));
             self.script_waits
                 .retain(|_, (_, call)| self.tools.contains(call));
             if self.tools.is_empty() {
@@ -346,6 +358,7 @@ impl ExecutionProgress {
                     .or(tool_call_id.as_deref())
                 {
                     self.tools.remove(id);
+                    self.tool_io.remove(id);
                     self.script_waits.retain(|_, (_, call)| call != id);
                     if self.tools.is_empty() {
                         self.settled_script_waits.clear();
@@ -358,6 +371,13 @@ impl ExecutionProgress {
 
     pub(super) fn live(&mut self, event: &Value) {
         match event["type"].as_str() {
+            Some("tool_io") => {
+                if let Some(id) = event["id"].as_str()
+                    && let Ok(phase) = serde_json::from_value(event["phase"].clone())
+                {
+                    self.observe_tool_io(id, phase);
+                }
+            }
             Some("model_request") => {
                 self.model_failed = false;
                 self.waiting_job = None;
@@ -493,6 +513,7 @@ impl ExecutionProgress {
         } else {
             self.output = None;
             self.tools.clear();
+            self.tool_io.clear();
             self.script_waits.clear();
             self.settled_script_waits.clear();
         }
@@ -1101,6 +1122,10 @@ impl Pane {
         let id = self.progress.tools.iter().next()?;
         let (name, target) = self.transcript.tool_activity(id)?;
         Some((id, name, target))
+    }
+
+    pub(crate) fn tool_io(&self, id: &str) -> Option<ToolIoPhase> {
+        self.progress.tool_io.get(id).copied()
     }
 
     pub(crate) fn preparing_file_contents(&self) -> bool {

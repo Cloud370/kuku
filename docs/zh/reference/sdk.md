@@ -152,6 +152,8 @@ cargo run -p kuku --example session_task -- \
 
 `RuntimeLimits.workspace_io` 配置直接工具和 `run_js` 宿主动作共用的文件额度。每次操作获得自己的额度。需要共用 worker 和宿主动作容量的 Session 可使用同一 `WorkspaceExecutionHost` 的克隆。宿主容量独立于 Session 或 Agent 数量配置。
 
+原生文件 I/O 须在 30 秒内开始。开始后有独立的 30 秒协作取消期限，超过期限后仍需等待工作线程确认结果。保留输出读取或搜索的 10 秒期限包含排队。两类操作各有独立于命令的有界容量。
+
 | 工作区 I/O 额度 | 默认值 | 适用范围 |
 | --- | ---: | --- |
 | `scan_bytes` | 2 GiB | 一次搜索或文件扫描读取的源字节 |

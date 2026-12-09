@@ -85,6 +85,7 @@ fn snapshot(selection: AgentSelection, pending_selection: Option<AgentSelection>
         progress: None,
     };
     Snapshot {
+        tool_io: Default::default(),
         session_id: "session".into(),
         session_default_model: Some(ModelRef::new("openai", "model-a")),
         workspace: PathBuf::from("workspace"),

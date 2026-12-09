@@ -152,6 +152,8 @@ Registered `ToolAdapter` calls share the host operation capacity. Override `Tool
 
 `RuntimeLimits.workspace_io` configures the file budgets used by direct tools and `run_js` host actions. Each operation gets its own budget. Clone a `WorkspaceExecutionHost` into the Sessions that should share worker and host operation capacity. Set that capacity for the execution host independently of its Session or Agent count.
 
+Native file I/O has a 30-second deadline to start. A started file operation has a separate 30-second cooperative deadline, after which its result still needs confirmation from the worker. A retained output read or search has a 10-second deadline which includes admission. Both operations have bounded capacity independent of commands.
+
 | Workspace I/O limit | Default | Applies to |
 | --- | ---: | --- |
 | `scan_bytes` | 2 GiB | Source bytes read by a search or file scan |

@@ -151,6 +151,22 @@ pub enum ModelPhase {
     ToolArguments,
 }
 
+/// Observed progress of a workspace or retained-output I/O operation.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolIoPhase {
+    /// The operation does not hold a permit for its I/O capacity yet.
+    WaitingForCapacity,
+    /// The operation has a permit and is queued for a blocking worker.
+    WaitingForWorker,
+    /// A worker has entered the I/O operation.
+    Executing,
+    /// The operation passed its deadline and the worker has not confirmed the outcome yet.
+    ConfirmingAfterTimeout,
+}
+
 /// Host-facing runtime event stream.
 ///
 /// This enum is non-exhaustive; hosts must keep a fallback arm when matching it.
@@ -179,6 +195,10 @@ pub enum UiEvent {
     ToolOutput {
         id: String,
         event: ToolEvent,
+    },
+    ToolIo {
+        id: String,
+        phase: ToolIoPhase,
     },
     ToolEnd {
         id: String,

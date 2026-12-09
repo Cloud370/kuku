@@ -131,6 +131,8 @@ A snapshot requested with `progress=true` may include `reply_preview` for the se
 
 Retry progress comes from durable `runtime.model_retry` and `model.recovery` records. The `will_retry` field indicates whether another request will be sent. Provider retry records carry `phase` and `will_retry`. A `model.recovery` record projects as `started`. The `delay_ms` value applies only to `phase:"waiting"`. Clients can derive time remaining from that event’s `ts`.
 
+For live native file and retained-output I/O, the snapshot may include `tool_io`, a map keyed by tool-call ID. Its phases are `waiting_for_capacity`, `waiting_for_worker`, `executing` and `confirming_after_timeout`. Live `tool_io` events carry the same phase and the call’s `id`. A recorded dispatch alone does not establish that a worker started.
+
 At the same snapshot cursor, other Agents can also have `progress.phase` in their entries in `agents`. A `streaming` entry includes `progress.preview`, up to 512 UTF-8 bytes from the start of that Agent's active reply. Phases `thinking` and `tool_arguments` carry activity only.
 
 The selected reply preview and matching `reply_preview` event include `output_bytes`, the visible reply bytes observed even beyond the retained prefix. `output_tokens`, when present, is the latest cumulative output count from the provider for that request. Live `model_output_usage` events update the same count for the selected Agent. A new request or retry starts its own counter.

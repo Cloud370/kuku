@@ -134,6 +134,9 @@ struct WorkspaceHost {
 }
 
 impl ScriptHost for WorkspaceHost {
+    fn output_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.actions.io_limits.output_timeout_ms.get())
+    }
     fn methods(&self) -> Vec<ToolDefinition> {
         self.methods.clone()
     }
@@ -359,13 +362,12 @@ impl WorkspaceHost {
                 }
             }
         }
-        let _permit = permit;
         let supplied_full_write = call.op == ScriptOperation::WriteFile
             && call.args["content"]
                 .as_str()
                 .is_some_and(|content| args["content"].as_str() == Some(content));
         let mut result = self
-            .execute_authorized(&call.id, call.op, args, execution.clone(), mutating)
+            .execute_authorized(&call, args, execution.clone(), mutating, permit)
             .await?;
         if supplied_full_write {
             if let Some(observation) = ExecutorObservation::committed_write(&result) {
@@ -421,12 +423,14 @@ impl WorkspaceHost {
 
     async fn execute_authorized(
         &self,
-        local_id: &str,
-        operation: ScriptOperation,
+        call: &ScriptCall,
         args: Value,
         execution: Arc<ScriptExecution>,
         mutating: bool,
+        permit: OwnedSemaphorePermit,
     ) -> Result<ToolResultEnvelope> {
+        let local_id = &call.id;
+        let operation = call.op;
         let id = format!("{}/{local_id}", self.call_id);
         let name = operation.name();
         let target = args
@@ -482,27 +486,31 @@ impl WorkspaceHost {
                 let session = self.actions.session.clone();
                 let agent = self.actions.agent.clone();
                 let limit = self.host_result_limit;
-                tokio::task::spawn_blocking(move || {
-                    super::runtime_tools::output::execute_local(&session, &agent, &args, limit)
-                })
+                super::runtime_tools::output::read_on_worker(
+                    None,
+                    permit,
+                    call.output_deadline.expect("output lookup deadline"),
+                    move || {
+                        super::runtime_tools::output::execute_local(&session, &agent, &args, limit)
+                    },
+                )
                 .await
-                .map_err(|err| Error::InvalidEventStream(err.to_string()))?
             }
             ScriptOperation::SearchOutput => {
                 let session = self.actions.session.clone();
                 let agent = self.actions.agent.clone();
                 let limit = self.host_result_limit;
-                tokio::task::spawn_blocking(move || {
+                let deadline = call.output_deadline.expect("output lookup deadline");
+                super::runtime_tools::output::read_on_worker(None, permit, deadline, move || {
                     super::runtime_tools::output::execute_search(
                         &session,
                         &agent,
                         &args,
                         limit,
-                        || execution.is_cancelled(),
+                        || execution.is_cancelled() || tokio::time::Instant::now() >= deadline,
                     )
                 })
                 .await
-                .map_err(|err| Error::InvalidEventStream(err.to_string()))?
             }
             ScriptOperation::SaveValue => {
                 Box::pin(super::runtime_tools::values::save(

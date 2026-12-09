@@ -103,6 +103,9 @@
 ## 快照、历史与观察
 
 1. 请求 `/snapshot?workspace=...&agent=...`。JSON 响应包含 `session_id`、`workspace`、已提交 `cursor`、所选 `agent` 快照、`agents` 摘要、`pending` 输入和模型 `selection`。模型设置解析失败时返回 `selection_error`。Agent 快照可包含从已记录请求得到的 `last_model_route`。其中的端点以摘要表示。请求的服务档位已知时，`service_tier` 包含档位名称，由供应商使用默认档位时为 null。Agent 状态包含相应的执行标识以及待决问题或授权。每个 Agent 快照及摘要均包含持久 `creation_event_id`，客户端可以据此按创建顺序展示，不受名称和当前活动影响。每个待接纳条目都含有 `receipt` 和 `input`。Agent 不存在时返回 `404` 和 `agent_not_found`。`/agents?workspace=...` 可直接取得所有 Agent 摘要及游标。加上 `progress=true` 可请求快照游标处已观察到的执行阶段。`progress.phase` 可以是 `waiting_for_model`、`thinking`、`streaming`、`tool_arguments`、`running_tools`、`waiting_for_job`、`retrying_model`、`retry_stopped` 或 `retry_decision_unknown`。`waiting_for_job` 阶段带有 `job_id`，标明自动转入后台并影响下一次模型请求的前台工具。快照的 `reply_preview` 以及实时 `tool_arguments` 或 `reply_preview` 事件中的可选 `preparing_file_contents: true` 表示 provider 已识别文件写入工具，并不代表写入已开始。重试阶段会带有 `retry` 对象，包含持久化的尝试编号、失败类型或恢复原因、请求标识和可用策略元数据。停止重试时 `will_retry` 为 `false`。
+
+对于原生文件 I/O 和保留输出读取，快照可带有以工具调用 ID 为键的 `tool_io`。阶段包括 `waiting_for_capacity`、`waiting_for_worker`、`executing` 和 `confirming_after_timeout`。实时 `tool_io` 事件携带同样的阶段及调用 `id`。派发记录本身只表明调用已经交给执行器。
+
 2. 请求 `/history?workspace=...&agent=...&before=CURSOR_PLUS_ONE&limit=...`，取得截至该快照、按升序排列的最新一页。用返回的 `next_before` 读取上一页。`before` 为排他游标。`entries` 只包含活动对话历史；单独的 `rewind_groups` 默认是空数组，包含 `rewind_event_id`、原始时间线位置 `target_event_id`、`agent`、以及可选的显示轮次 `turn_number`。组标题按目标消息的原始位置与活动条目共同分页，并计入页面条目数与字节上限。重试决定和模型恢复会以 `type:"retry"` 条目及结构化 `retry` 对象呈现；历史记录不代表重试仍在进行。 事件提供记录时间时，`ts` 为 RFC 3339 时间戳。
 3. 展开某组时按需请求 `/history/rewinds/{rewind_event_id}?workspace=...&agent=...&before=...&limit=...`。必须提供与该组匹配的 `agent`。`before` 是可选的排他游标，`limit` 与 `/history` 一样有界。响应包含 `entries` 和 `next_before`，并复用普通历史条目的显示投影。重叠范围中的每个条目只归属于同一 Agent 的第一个适用回退。只读分页不会把隐藏条目放回活动历史或模型上下文；后续回退也不会使早期回退组无法查看。
 

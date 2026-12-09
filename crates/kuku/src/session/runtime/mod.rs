@@ -25,6 +25,7 @@ pub(crate) use workspace_host::WorkspaceWorkerPermit;
 pub use workspace_host::{WorkspaceExecutionHost, WorkspaceExecutionMetrics};
 
 pub(crate) use jobs::{JobControl, JobRequest};
+pub(crate) use observe::ToolIoObserver;
 pub(crate) use retention::OutputReservation;
 pub(crate) use script_permissions::ScriptOwner;
 pub(crate) use selection::resolve_agent_model;

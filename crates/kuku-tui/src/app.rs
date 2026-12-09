@@ -364,6 +364,9 @@ impl Pane {
                 self.progress
                     .reconcile_snapshot(progress, snapshot.cursor == self.latest_reply_cursor);
             }
+            for (id, phase) in &snapshot.tool_io {
+                self.progress.observe_tool_io(id, *phase);
+            }
             if let Some(execution) = execution {
                 self.latest_execution_started = Some(
                     self.latest_execution_started
@@ -1041,7 +1044,10 @@ impl App {
         pane.exists = true;
         pane.opening = false;
         pane.request_state_unconfirmed = false;
-        let progress = ExecutionProgress::from_snapshot(snapshot.progress.as_ref());
+        let mut progress = ExecutionProgress::from_snapshot(snapshot.progress.as_ref());
+        for (id, phase) in &snapshot.tool_io {
+            progress.observe_tool_io(id, *phase);
+        }
         let previous_cursor = pane.last_event;
         pane.last_event = snapshot.cursor;
         pane.live_floor = snapshot.cursor;

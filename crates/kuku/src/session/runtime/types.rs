@@ -184,6 +184,12 @@ impl SessionOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceIoLimits {
+    /// Maximum time to acquire capacity and start a blocking workspace I/O operation.
+    pub queue_timeout_ms: std::num::NonZeroU64,
+    /// When a started native file operation is asked to stop at its next safe boundary.
+    pub file_timeout_ms: std::num::NonZeroU64,
+    /// Maximum time for a retained output read or search, including capacity admission.
+    pub output_timeout_ms: std::num::NonZeroU64,
     /// Total source bytes read by one workspace scan.
     pub scan_bytes: u64,
     /// Directory entries examined by one traversal, including filtered entries.
@@ -203,6 +209,9 @@ pub struct WorkspaceIoLimits {
 impl Default for WorkspaceIoLimits {
     fn default() -> Self {
         Self {
+            queue_timeout_ms: std::num::NonZeroU64::new(30_000).unwrap(),
+            file_timeout_ms: std::num::NonZeroU64::new(30_000).unwrap(),
+            output_timeout_ms: std::num::NonZeroU64::new(10_000).unwrap(),
             scan_bytes: 2 * 1024 * 1024 * 1024,
             scan_entries: 1_000_000,
             scan_timeout_ms: std::num::NonZeroU64::new(30_000),

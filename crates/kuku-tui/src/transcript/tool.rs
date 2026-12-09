@@ -68,6 +68,7 @@ pub(super) struct Tool {
     command_subject: String,
     start_summary: String,
     progress: String,
+    io_phase: Option<kuku_client::ToolIoPhase>,
     state: State,
     agent_request: Option<AgentRequest>,
     question_id: Option<String>,
@@ -195,6 +196,7 @@ impl Tool {
         }
         if let State::Recorded(outcome) = incoming.state {
             self.progress.clear();
+            self.io_phase = None;
             self.state = State::Recorded(outcome);
         }
     }
@@ -204,6 +206,16 @@ impl Tool {
             return false;
         }
         match event["type"].as_str() {
+            Some("tool_io") => {
+                if let Ok(phase) = serde_json::from_value(event["phase"].clone())
+                    && self.io_phase.is_none_or(|previous| phase > previous)
+                {
+                    self.io_phase = Some(phase);
+                    self.state = State::Running;
+                    return true;
+                }
+                return false;
+            }
             Some("tool_start") => {
                 if let Some(name) = event["tool"].as_str() {
                     self.name = capped(Some(name), MAX_LABEL_BYTES);
@@ -241,6 +253,7 @@ impl Tool {
                     self.progress.clear();
                 }
                 self.state = State::Reported(outcome);
+                self.io_phase = None;
             }
             Some(_) | None => return false,
         }
@@ -251,6 +264,7 @@ impl Tool {
         if matches!(self.state, State::Running | State::Reported(_)) {
             self.state = State::Requested;
             self.progress.clear();
+            self.io_phase = None;
             true
         } else {
             false
@@ -809,7 +823,14 @@ impl Tool {
     }
 
     fn status_line(&self) -> (Line<'static>, Color) {
+        use kuku_client::ToolIoPhase;
         let (status, color) = self.state.label();
+        let (status, color) = match self.io_phase {
+            Some(ToolIoPhase::WaitingForCapacity) => ("waiting for tool slot", WARNING),
+            Some(ToolIoPhase::WaitingForWorker) => ("waiting for I/O worker", WARNING),
+            Some(ToolIoPhase::ConfirmingAfterTimeout) => ("timed out · confirming", WARNING),
+            _ => (status, color),
+        };
         let mut status = Line::from(Span::styled(
             shorten(&single_line(status), 24),
             tool_status(color),
@@ -1044,6 +1065,9 @@ fn invocation(tool: &str, args: &Value) -> String {
             (Some(value), None) | (None, Some(value)) => capped(Some(value), MAX_DETAIL_BYTES),
             (None, None) => String::new(),
         };
+    }
+    if matches!(tool, "read_output" | "search_output") {
+        return capped(get("id").or_else(|| get("name")), MAX_DETAIL_BYTES);
     }
     let key = match tool {
         "list_agents" => Some("wait_for"),

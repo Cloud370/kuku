@@ -210,10 +210,24 @@ fn session_snapshot(
     } else {
         HashMap::new()
     };
-    let projected_progress = progress.remove(address);
-    let selected_progress = if projected_progress
-        .as_ref()
-        .is_some_and(|progress| progress["retry"]["will_retry"] == false)
+    let mut projected_progress = progress.remove(address);
+    if !replies.tool_io.is_empty() {
+        let mut ids = projected_progress
+            .as_ref()
+            .and_then(|progress| progress["tool_call_ids"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .chain(replies.tool_io.keys().map(String::as_str))
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        projected_progress = Some(json!({"phase":"running_tools", "tool_call_ids":ids}));
+    }
+    let selected_progress = if !replies.tool_io.is_empty()
+        || projected_progress
+            .as_ref()
+            .is_some_and(|progress| progress["retry"]["will_retry"] == false)
     {
         projected_progress
     } else {
@@ -255,6 +269,9 @@ fn session_snapshot(
     });
     if let Some(progress) = selected_progress {
         value["progress"] = progress;
+    }
+    if !replies.tool_io.is_empty() {
+        value["tool_io"] = json!(replies.tool_io);
     }
     if let (Some(session), Some(reply)) = (&open, replies.selected) {
         value["reply_preview"] = serde_json::to_value(&reply).map_err(kuku::Error::from)?;

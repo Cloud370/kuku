@@ -3,6 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -29,10 +30,14 @@ pub(crate) struct ScriptCall {
     pub(crate) id: String,
     pub(crate) op: ScriptOperation,
     pub(crate) args: Value,
+    pub(crate) output_deadline: Option<tokio::time::Instant>,
 }
 
 pub(crate) trait ScriptHost: Send + Sync {
     fn methods(&self) -> Vec<ToolDefinition>;
+    fn output_timeout(&self) -> Duration {
+        Duration::from_millis(crate::WorkspaceIoLimits::default().output_timeout_ms.get())
+    }
     fn retain_return(
         &self,
         _json: String,
@@ -135,13 +140,42 @@ impl ScriptExecution {
         op: ScriptOperation,
         args: Value,
     ) -> ToolResultEnvelope {
-        let Some(permit) = self.operation_permit(op).await else {
+        let output_deadline = matches!(
+            op,
+            ScriptOperation::ReadOutput | ScriptOperation::SearchOutput
+        )
+        .then(|| tokio::time::Instant::now() + host.output_timeout());
+        let Some(permit) = (match output_deadline {
+            Some(deadline) => {
+                match tokio::time::timeout_at(deadline, self.operation_permit(op)).await {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return ToolResultEnvelope::error(
+                            "retained output lookup timed out",
+                            "No output page was returned before the read deadline.",
+                        );
+                    }
+                }
+            }
+            None => self.operation_permit(op).await,
+        }) else {
             return not_dispatched();
         };
         if self.is_cancelled() {
             return not_dispatched();
         }
-        self.dispatch(host, ordinal, op, args, permit).await
+        self.dispatch(
+            host,
+            ordinal,
+            ScriptCall {
+                id: action_id(ordinal),
+                op,
+                args,
+                output_deadline,
+            },
+            permit,
+        )
+        .await
     }
 
     pub(crate) async fn operation_permit(
@@ -151,6 +185,9 @@ impl ScriptExecution {
         let permits = match op {
             ScriptOperation::ReadOutput | ScriptOperation::SearchOutput => {
                 self.host_capacity.output_reads()
+            }
+            operation if crate::tool::dispatch::is_workspace_file(operation.name()) => {
+                self.host_capacity.workspace_io()
             }
             _ => self.host_capacity.operations(),
         };
@@ -222,14 +259,13 @@ impl ScriptExecution {
         self: &Arc<Self>,
         host: &dyn ScriptHost,
         ordinal: usize,
-        op: ScriptOperation,
-        args: Value,
+        call: ScriptCall,
         permit: OwnedSemaphorePermit,
     ) -> ToolResultEnvelope {
         use WorkspaceScriptActionStatus::{Blocked, Cancelled, Error, Ok, Unknown};
 
-        let written = (op == ScriptOperation::WriteFile)
-            .then(|| args["content"].as_str())
+        let written = (call.op == ScriptOperation::WriteFile)
+            .then(|| call.args["content"].as_str())
             .flatten()
             .map(|text| {
                 (
@@ -237,11 +273,6 @@ impl ScriptExecution {
                     cap_str(text, MAX_WRITTEN_PREVIEW_BYTES).to_owned(),
                 )
             });
-        let call = ScriptCall {
-            id: action_id(ordinal),
-            op,
-            args,
-        };
         let mut fact = WorkspaceScriptActionFacts {
             id: call.id.clone(),
             tool: call.op,

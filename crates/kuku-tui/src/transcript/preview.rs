@@ -79,7 +79,7 @@ impl Transcript {
                 self.reply_position = None;
                 self.clear_reply_preview();
             }
-            Some("tool_start" | "tool_output" | "tool_end") => {
+            Some("tool_start" | "tool_io" | "tool_output" | "tool_end") => {
                 if let Some(id) = event["id"].as_str() {
                     let key = Key::Tool {
                         turn,

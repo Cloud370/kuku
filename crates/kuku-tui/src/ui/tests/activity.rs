@@ -738,6 +738,27 @@ fn activity_uses_dispatched_call_identity_and_clears_targets_on_attention_and_co
     assert!(!heading(&app, &mut clock, 4, 80).contains("Writing file"));
     dispatch(&mut app, 56, "write-1");
     assert!(heading(&app, &mut clock, 5, 80).contains("Using tools"));
+    live(
+        &mut app,
+        json!({"type":"tool_io","id":"write-1","phase":"waiting_for_capacity"}),
+        56,
+    );
+    let queued = heading(&app, &mut clock, 6, 80);
+    assert!(
+        queued.contains("Waiting for tool slot") && queued.contains("notes.md"),
+        "{queued}"
+    );
+    live(
+        &mut app,
+        json!({"type":"tool_io","id":"write-1","phase":"waiting_for_worker"}),
+        56,
+    );
+    assert!(heading(&app, &mut clock, 7, 80).contains("Waiting for I/O worker"));
+    live(
+        &mut app,
+        json!({"type":"tool_io","id":"write-1","phase":"executing"}),
+        56,
+    );
     let writing = heading(&app, &mut clock, 300, 80);
     assert!(
         writing.contains("Writing file")

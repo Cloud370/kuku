@@ -316,6 +316,8 @@ pub(super) struct AgentState {
     question_replies: HashSet<String>,
     #[serde(skip)]
     pub(super) reply_preview: Option<ReplyPreview>,
+    #[serde(skip)]
+    pub(super) tool_io: HashMap<String, crate::query::ToolIoPhase>,
     pub(super) permission_reply: Option<(String, bool)>,
     #[serde(skip)]
     pub(super) active_epoch: Option<u64>,
@@ -511,6 +513,7 @@ impl State {
                         last_question_turn: None,
                         question_replies: HashSet::new(),
                         reply_preview: None,
+                        tool_io: HashMap::new(),
                         permission_reply: None,
                         active_epoch: None,
                         stopped_at: None,
@@ -722,6 +725,7 @@ impl State {
             Record::ExecutionStarted { address } => {
                 let agent = self.agent_mut(&address)?;
                 agent.reply_preview = None;
+                agent.tool_io.clear();
                 if agent.permission_reply.is_none() || agent.snapshot.active_config.is_none() {
                     agent.set_active_config(Some(agent.snapshot.config.clone()));
                 }

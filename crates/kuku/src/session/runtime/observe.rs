@@ -1,18 +1,21 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use serde::Serialize;
-use tokio::sync::broadcast;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, broadcast};
+use tokio::task::JoinHandle;
 
 use crate::Result;
 use crate::event::{EventStore, StoredEvent};
-use crate::query::{ModelPhase, UiEvent};
+use crate::query::{ModelPhase, ToolIoPhase, UiEvent};
 
 use super::receipts::validate_key;
 use super::record::{Record, State};
 use super::{
     AgentSnapshot, AgentStatus, AgentView, InputStatus, PendingInput, Receipt, Session,
-    TurnSummary, load_state,
+    SessionInner, TurnSummary, load_state,
 };
 
 use crate::event::REPLY_PREFIX_BYTES as REPLY_PREVIEW_BYTES;
@@ -97,6 +100,119 @@ pub struct ReplyPreviews {
     pub selected: Option<ReplyPreview>,
     /// Phases and shorter excerpts for peer Agents, indexed by address.
     pub peers: HashMap<String, ReplyPreview>,
+    /// Workspace I/O currently observed for the selected Agent, by tool call ID.
+    pub tool_io: HashMap<String, ToolIoPhase>,
+}
+
+/// Observes the actual admission and worker boundaries of one tool call.
+pub(crate) struct ToolIoObserver {
+    runtime: Weak<SessionInner>,
+    address: String,
+    execution: u64,
+    turn: u64,
+    id: String,
+    finished: AtomicBool,
+}
+
+impl ToolIoObserver {
+    pub(crate) fn new(
+        runtime: Weak<SessionInner>,
+        address: String,
+        execution: u64,
+        turn: u64,
+        id: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            runtime,
+            address,
+            execution,
+            turn,
+            id,
+            finished: AtomicBool::new(false),
+        })
+    }
+
+    fn publish(&self, phase: ToolIoPhase) {
+        if let Some(inner) = self.runtime.upgrade() {
+            let session = Session { inner };
+            let mut state = session.inner.state.lock().unwrap();
+            if !self.finished.load(Ordering::Acquire)
+                && let Some(agent) = state.agents.get_mut(&self.address)
+                && agent.snapshot.status == AgentStatus::Running
+                && agent.snapshot.execution_id == Some(self.execution)
+                && agent.snapshot.turn == Some(self.turn)
+            {
+                agent.tool_io.insert(self.id.clone(), phase);
+                session.publish_locked(
+                    &mut state,
+                    &self.address,
+                    self.execution,
+                    self.turn,
+                    UiEvent::ToolIo {
+                        id: self.id.clone(),
+                        phase,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn executing(&self) {
+        self.publish(ToolIoPhase::Executing);
+    }
+
+    pub(crate) fn confirming_after_timeout(&self) {
+        self.publish(ToolIoPhase::ConfirmingAfterTimeout);
+    }
+
+    pub(crate) async fn acquire(
+        observer: Option<&Self>,
+        capacity: Arc<Semaphore>,
+    ) -> Option<OwnedSemaphorePermit> {
+        match capacity.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(TryAcquireError::Closed) => None,
+            Err(TryAcquireError::NoPermits) => {
+                if let Some(observer) = observer {
+                    observer.publish(ToolIoPhase::WaitingForCapacity);
+                }
+                capacity.acquire_owned().await.ok()
+            }
+        }
+    }
+
+    pub(crate) fn spawn<T: Send + 'static>(
+        observer: Option<Arc<Self>>,
+        permit: OwnedSemaphorePermit,
+        operation: impl FnOnce(Option<&Self>) -> T + Send + 'static,
+    ) -> JoinHandle<T> {
+        if let Some(observer) = &observer {
+            observer.publish(ToolIoPhase::WaitingForWorker);
+        }
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let result = operation(observer.as_deref());
+            drop(observer);
+            result
+        })
+    }
+
+    pub(crate) fn finish(&self) {
+        if !self.finished.swap(true, Ordering::AcqRel)
+            && let Some(runtime) = self.runtime.upgrade()
+            && let Ok(mut state) = runtime.state.lock()
+            && let Some(agent) = state.agents.get_mut(&self.address)
+            && agent.snapshot.execution_id == Some(self.execution)
+        {
+            agent.tool_io.remove(&self.id);
+        }
+    }
+}
+
+impl Drop for ToolIoObserver {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +368,11 @@ impl Session {
                     Some((peer.clone(), reply_preview(&state, peer)?.excerpt()))
                 })
                 .collect(),
+            tool_io: if view.snapshot.status == AgentStatus::Running {
+                state.agent(address)?.tool_io.clone()
+            } else {
+                HashMap::new()
+            },
         };
         Ok((view, previews))
     }
@@ -641,6 +762,22 @@ impl SessionObserver {
                 after,
                 reply: Box::new(reply.clone()),
             });
+        }
+        if let Some(agent) = state.agents.get(address)
+            && agent.snapshot.status == AgentStatus::Running
+            && let Some(execution_id) = agent.snapshot.execution_id
+            && let Some(turn) = agent.snapshot.turn
+        {
+            previews.extend(agent.tool_io.iter().map(|(id, phase)| Observation::Live {
+                agent: address.clone(),
+                execution_id,
+                turn,
+                after,
+                event: Box::new(UiEvent::ToolIo {
+                    id: id.clone(),
+                    phase: *phase,
+                }),
+            }));
         }
         if include_peers {
             previews.extend(

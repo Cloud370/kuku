@@ -309,6 +309,7 @@ impl Session {
                     | UiEvent::ModelOutputUsage { .. }
                     | UiEvent::ToolStart { .. }
                     | UiEvent::ToolOutput { .. }
+                    | UiEvent::ToolIo { .. }
                     | UiEvent::ToolEnd { .. }
                     | UiEvent::Error { .. }
                     | UiEvent::ModelRequest { .. }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -6,7 +7,7 @@ use serde_json::Value;
 use crate::{
     AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, InputStatus, ModelPhase,
     OutputReference, PermissionRequest, QuestionRequest, QueuedInput, Receipt, SessionCostSummary,
-    StoredEvent,
+    StoredEvent, ToolIoPhase,
 };
 
 /// The exact server-side workspace, Session, and Agent selected by a caller.
@@ -483,6 +484,9 @@ pub struct Snapshot {
     pub progress: Option<AgentProgress>,
     /// Selected Agent's observed provider progress at this snapshot cursor.
     pub reply_preview: Option<ReplyPreview>,
+    /// The selected Agent's active I/O phases keyed by tool call ID.
+    #[serde(default)]
+    pub tool_io: HashMap<String, ToolIoPhase>,
 }
 
 impl Snapshot {
