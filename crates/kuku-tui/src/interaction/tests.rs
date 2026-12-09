@@ -512,7 +512,7 @@ fn queued_input_edit_waits_for_complete_text_in_the_receipt_snapshot() {
             .text
             .contains("complete queued input")
     );
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('e'));
     assert!(app.modal.is_none());
     assert!(app.effects.iter().any(|job| matches!(job, Job::Refresh(_))));
     app.update(Update::Refreshed(app.selection(), Ok(snapshot)));
@@ -541,7 +541,7 @@ fn deferred_queued_input_actions_do_not_survive_cancel_draft_edits_or_target_cha
         let (mut app, mut snapshot) = queued_receipt_before_snapshot("queued text");
         let mut selection = app.selection();
         app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('e'));
         app.effects.clear();
         match invalidation {
             Invalidation::Escape => press(&mut app, KeyCode::Esc),

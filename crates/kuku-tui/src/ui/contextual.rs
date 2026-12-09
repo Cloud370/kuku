@@ -113,7 +113,6 @@ pub(super) fn label(control: &ContextControl) -> String {
     match control {
         ContextControl::Request { .. } => "F2 Request".into(),
         ContextControl::RepairCredentials { .. } => "F2 Repair credentials · Enter".into(),
-        ContextControl::Continue { .. } => "F2 Continue · Enter".into(),
         ContextControl::Interrupt { .. } => "F2 Stop · Enter".into(),
         ContextControl::ReviewJobCleanup { .. }
         | ContextControl::ReviewBlocked { .. }
@@ -133,10 +132,9 @@ pub(super) fn action_label(control: &ContextControl) -> &'static str {
     match control {
         ContextControl::Request { .. } => "Request",
         ContextControl::RepairCredentials { .. } => "Repair credentials",
-        ContextControl::Continue { .. } => "Continue",
         ContextControl::Interrupt { .. } => "Stop",
         ContextControl::ReviewJobCleanup { .. } => "Review job cleanup",
-        ContextControl::ReviewBlocked { .. } => "Review unconfirmed tool",
+        ContextControl::ReviewBlocked { .. } => "View blocked tool",
         ContextControl::PendingRecovery { .. } if control.is_send_recovery() => "Unconfirmed send",
         ContextControl::PendingRecovery { .. } if control.is_interrupt_recovery() => {
             "Check interrupt receipt"

@@ -4,7 +4,7 @@ use kuku::config::ModelRef;
 use crate::app::speed::SpeedAction;
 use crate::app::{App, Modal};
 use crate::keys::Shortcut;
-use crate::menu::{ChoiceKind, MessageAction, PickerKind, PromptKind};
+use crate::menu::{ChoiceKind, MessageAction, PickerKind};
 
 impl App {
     pub(super) fn picker_key(&mut self, key: KeyEvent) {
@@ -19,6 +19,19 @@ impl App {
         let Some(Modal::Picker(picker)) = &mut self.modal else {
             return;
         };
+        if picker.kind == PickerKind::HistoryJump
+            && key.code == KeyCode::Char(' ')
+            && key.modifiers.is_empty()
+            && key.kind == KeyEventKind::Press
+        {
+            let ticket = picker.ticket.id;
+            if let Some(ChoiceKind::HistoryJumpReview(destination)) = picker.selected_choice()
+                && self.rewind_picker_current(ticket)
+            {
+                self.review_history_jump(destination);
+            }
+            return;
+        }
         if matches!(picker.kind, PickerKind::MessageActions | PickerKind::Images) {
             let offset = match key.code {
                 KeyCode::Left if key.modifiers.is_empty() => Some(-1),
@@ -46,12 +59,7 @@ impl App {
                         }
                     );
                     self.choose(kind, choice, ticket);
-                    if recalled
-                        || editing && self.pane().loading_message_edit()
-                        || branches
-                            && matches!(&self.modal, Some(Modal::Prompt(prompt))
-                            if matches!(prompt.kind, PromptKind::HistoryJump(_)))
-                    {
+                    if recalled || editing && self.pane().loading_message_edit() || branches {
                         self.wait_for_enter_release = true;
                     }
                 }

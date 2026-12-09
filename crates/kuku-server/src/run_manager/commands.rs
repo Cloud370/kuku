@@ -131,25 +131,32 @@ impl RunManager {
                 text,
                 restore_files,
             } => {
-                let (receipt, warnings) = open.session.rewind_message(
-                    command_id,
-                    address,
-                    target_event_id,
-                    &text,
-                    restore_files,
-                )?;
+                let (receipt, warnings) = open
+                    .session
+                    .rewind_message_command(
+                        command_id,
+                        address,
+                        target_event_id,
+                        text.as_deref(),
+                        restore_files,
+                    )
+                    .await?;
                 return Ok(CommandResult::new(receipt, replayed, None).with_warnings(warnings));
             }
             Command::Compact => open.session.compact_command(command_id, address),
             Command::HistoryJump {
                 target_event_id,
                 file_restore,
-            } => open.session.jump_history_with_file_restore(
-                command_id,
-                address,
-                target_event_id,
-                file_restore.as_deref(),
-            ),
+            } => {
+                open.session
+                    .jump_history_command(
+                        command_id,
+                        address,
+                        target_event_id,
+                        file_restore.as_deref(),
+                    )
+                    .await
+            }
             Command::RestoreContext => open.session.restore_context_command(command_id, address),
             Command::Advance => open.session.advance_command(command_id, address),
             Command::ReviewJobCleanup { job_id } => open
@@ -201,7 +208,8 @@ fn activating(command: &Command, session: &Session, address: &str) -> bool {
         } => agent.as_ref().is_none_or(|agent| {
             agent.job_needing_review().is_none()
                 && (matches!(agent.status, AgentStatus::Idle | AgentStatus::Stopped)
-                    || original_message.is_some() && agent.status == AgentStatus::Interrupted)
+                    || agent.status == AgentStatus::Interrupted
+                        && (!agent.resume_blocked || original_message.is_some()))
         }),
         Command::ReplyPermission { request_id, .. } => agent.is_some_and(|agent| {
             agent.status == AgentStatus::Waiting

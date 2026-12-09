@@ -509,7 +509,7 @@ impl Session {
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(&input.command_id, &digest)? {
             if wake {
-                self.activate_delivery(&mut state, &target, &receipt)?;
+                self.activate_delivery(&mut state, &target, &receipt, false)?;
             }
             return Ok(receipt);
         }
@@ -582,26 +582,52 @@ impl Session {
         };
         self.commit(&mut state, record)?;
         let receipt = state.commands[&key].1.clone();
+        if original_message.is_some() {
+            controls::refresh_cancelled_turn_blocker(
+                self.events_path(),
+                &target,
+                state.agent_mut(&target)?,
+                u64::MAX,
+            )?;
+        }
         if wake {
-            self.activate_delivery(&mut state, &target, &receipt)?;
+            self.activate_delivery(&mut state, &target, &receipt, true)?;
         }
         Ok(receipt)
     }
 
-    fn activate_delivery(&self, state: &mut State, address: &str, receipt: &Receipt) -> Result<()> {
+    fn activate_delivery(
+        &self,
+        state: &mut State,
+        address: &str,
+        receipt: &Receipt,
+        new_input: bool,
+    ) -> Result<()> {
         if state.input_status(address, &receipt.command_id)? != InputStatus::Queued {
             return Ok(());
         }
         let agent = state.agent(address)?;
-        if agent.snapshot.status == AgentStatus::Stopped
+        if (agent.snapshot.status == AgentStatus::Stopped
+            || new_input && agent.snapshot.status == AgentStatus::Interrupted)
             && agent.active_epoch.is_none()
+            && !agent.snapshot.resume_blocked
+            && agent.snapshot.job_needing_review().is_none()
             && agent.stopped_at.is_none_or(|stop| receipt.event_id > stop)
             && agent.inbox.iter().any(|entry| {
                 entry.receipt.event_id == receipt.event_id
                     && matches!(entry.input.source, InputSource::Host(_))
             })
         {
-            self.resume(state, address, None)?;
+            if let Err(error) = self.resume(state, address, None) {
+                if matches!(error, Error::InterruptedOpenTool(_)) {
+                    // The input already has a durable receipt. Leave it queued.
+                    let snapshot = &mut state.agent_mut(address)?.snapshot;
+                    snapshot.resume_blocked = true;
+                    snapshot.last_error = Some(error.to_string());
+                    return Ok(());
+                }
+                return Err(error);
+            }
         }
         self.schedule_locked(state, address)
     }
@@ -882,7 +908,7 @@ impl Session {
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(command_id, &digest)? {
-            self.activate_delivery(&mut state, address, &receipt)?;
+            self.activate_delivery(&mut state, address, &receipt, false)?;
             return Ok(receipt);
         }
         let agent = state.agent(address)?;

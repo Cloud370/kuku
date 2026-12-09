@@ -38,7 +38,9 @@ impl App {
                     if let Some(choice) = picker.click(hit) {
                         let kind = picker.kind.clone();
                         let ticket = picker.ticket.id;
-                        self.choose(kind, choice, ticket);
+                        if kind != crate::menu::PickerKind::HistoryJump {
+                            self.choose(kind, choice, ticket);
+                        }
                     }
                 }
             }

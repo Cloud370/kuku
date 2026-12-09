@@ -216,8 +216,8 @@ def restart_pending_script(client, workspace, *, approved):
         if pending:
             assert any(record.get("operation") == "script_permission_ended"
                        and record.get("request_id") == pending["id"] for record in records)
-        terminal.expect("F2 Continue")
-        terminal.press(F2 + "\r")
+        terminal.expect("Enter continue")
+        terminal.press("\r")
         resumed = client.provider.next("interrupted-script")
         result = resumed.tool_result("interrupted-script", error=True)["content"]
         assert "Restart the remaining script steps" in result and prefix in result, result

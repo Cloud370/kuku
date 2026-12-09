@@ -324,7 +324,10 @@ impl App {
             return;
         }
         if matches!(prompt.kind, PromptKind::HistoryJump(_)) {
-            if Shortcut::ENTER.matches(key) && !self.wait_for_enter_release {
+            if Shortcut::ENTER.matches(key)
+                && key.kind == KeyEventKind::Press
+                && !self.wait_for_enter_release
+            {
                 self.confirm_history_jump();
             } else if Shortcut::TAB.matches(key) && key.kind == KeyEventKind::Press {
                 self.wait_for_enter_release = false;
@@ -543,7 +546,7 @@ impl App {
             return;
         }
         if let ChoiceKind::HistoryJumpReview(destination) = choice {
-            self.review_history_jump(destination);
+            self.switch_history(destination);
             return;
         }
         if let ChoiceKind::Command(command) = choice {
@@ -924,9 +927,10 @@ fn pending_label(item: &PendingItem) -> String {
         Action::ReplaceQueued { text, .. } => {
             format!("Queued edit · {}", shorten(&single_line(text), 110))
         }
-        Action::RewindMessage { text, .. } => {
-            format!("Rewind · {}", shorten(&single_line(text), 110))
-        }
+        Action::RewindMessage { text, .. } => text.as_deref().map_or_else(
+            || "Rewind conversation".to_owned(),
+            |text| format!("Rewind · {}", shorten(&single_line(text), 110)),
+        ),
         Action::CreateAgent { .. } => "Create Agent".to_owned(),
         Action::Configure { .. } => "Change settings".to_owned(),
         Action::SetContextLimit { .. } => "Change context input limit".to_owned(),

@@ -379,12 +379,10 @@ pub(super) fn render_heading(
     let next_action =
         if terminal_status && !delivery_visible && !run_control_visible && app.available() {
             match app.run_control() {
-                Some(crate::contextual::ContextControl::Continue { .. }) => {
-                    Some("F2 Continue".to_owned())
-                }
                 Some(crate::contextual::ContextControl::ReviewBlocked { .. }) => {
-                    Some("Review unconfirmed tool".to_owned())
+                    Some("View blocked tool".to_owned())
                 }
+                _ if app.can_continue() => Some("Enter continue".to_owned()),
                 _ if matches!(
                     app.pane().activity(),
                     Activity::Stopped | Activity::Interrupted | Activity::Failed
@@ -479,8 +477,6 @@ pub(super) fn render_heading(
         let normal = format!("{label} · {action}");
         let short_action = if action == "Send a new message" {
             "Send message"
-        } else if action.ends_with("F2 Continue") {
-            "F2 Continue"
         } else {
             action
         };

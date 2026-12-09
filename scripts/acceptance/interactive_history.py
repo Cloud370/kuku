@@ -65,10 +65,7 @@ def paginated_rewind(client):
         assert history() == before, "Browsing and cancelling rewind changed durable history"
         client.provider.assert_idle()
         confirmed_steps, selected = oldest_message(terminal)
-        terminal.press("\r\r")
-        confirmation = terminal.expect("Switch to Turn 1", also=(prompts[0], "Tab then Enter Switch"))["screen"]
-        assert history() == before, "Repeated Enter crossed the branch preview"
-        terminal.press("\t\r")
+        terminal.press("\r")
         terminal.expect(replies[0], state="Finished", also=("Enter send",), absent=(replies[-1], "Draft"))
         rewound = history()
         assert [entry["id"] for entry in rewound["entries"] if entry["type"] == "user"] == [first_id]
@@ -87,7 +84,6 @@ def paginated_rewind(client):
         "initial_next_before": before["next_before"], "target_event_id": first_id,
         "cancelled_page_steps": cancelled_steps, "confirmed_page_steps": confirmed_steps,
         "cancelled_selection_screen": cancelled, "confirmed_selection_screen": selected,
-        "confirmation_screen": confirmation,
         "discarded_content_in_next_request": any(text in context for text in prompts[1:] + replies[1:]),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     print("Rewind loaded beyond 48 committed messages, cancelled safely and confirmed the exact earliest event.")
@@ -108,9 +104,9 @@ def rewind_failed_input(client):
 
             terminal.submit(failed)
             client.provider.next(failed).fail()
-            retry_banner = "F2 Continue"
+            retry_banner = "Enter continue"
             terminal.expect(retry_banner, state="Model request failed",
-                            also=("Reply interrupted", "HTTP 400", "Enter queue only"))
+                            also=("Reply interrupted", "HTTP 400"))
             terminal.press("/rewind\r")
             terminal.expect("Enter Edit · Esc Back", also=(failed,))
             terminal.press("\r")
@@ -144,14 +140,12 @@ def rewind_files(client):
     command_only = workspace / "command-only.txt"
     first, second = "Set up the original workspace notes", "Change the workspace for the next report"
 
-    def switch_to(terminal, turn, *, steps=()):
+    def select_turn(terminal, turn, *, steps=()):
         open_branches(terminal)
         terminal.expect("Conversation history", also=("Preview  ·  Turn 2",))
         for step in steps:
             terminal.press(step)
-        terminal.expect(f"Preview  ·  Turn {turn}")
-        terminal.press("\r")
-        return terminal.expect(f"Switch to Turn {turn}", also=("Enter Switch",))["screen"]
+        return terminal.expect(f"Preview  ·  Turn {turn}", also=("Enter Switch",))["screen"]
 
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
@@ -181,36 +175,33 @@ def rewind_files(client):
         assert script_only.read_bytes() == b"script\n"
         assert command_only.read_bytes() == b"command\n"
 
-        switch_to(terminal, 2)
+        select_turn(terminal, 2)
         terminal.press(" ")
         empty_preview = terminal.expect("No files to restore.", also=(
             "[ ] Restore files", "Enter Switch",
         ))["screen"]
-        terminal.press("\t\r")
+        terminal.press("\r")
         terminal.expect("The next report is ready.", state="Finished", also=("Enter send",), absent=("Switch to Turn 2", "Draft"))
         assert notes.read_bytes() == b"updated\nextra\n" and created.is_file()
 
-        default_screen = switch_to(terminal, 1, steps=("\x1b[A",))
-        assert "[ ] Restore files" in default_screen
-        terminal.press("\t\r")
+        default_screen = select_turn(terminal, 1, steps=("\x1b[A",))
+        terminal.press("\r")
         terminal.expect("Original workspace note recorded.", state="Finished", also=("Enter send",), absent=("The next report is ready.", "Draft"))
         assert notes.read_bytes() == b"updated\nextra\n" and created.is_file()
         draft = "Keep my independent draft across branch changes"
         terminal.type(draft)
-        saved = switch_to(terminal, 2)
-        assert "Keep current files" in saved and "Your draft stays" in saved
-        terminal.press("\t\r")
+        saved = select_turn(terminal, 2)
+        terminal.press("\r")
         expect_draft(terminal, draft, "The next report is ready.", "Switch to Turn 2")
 
-        switch_to(terminal, 1, steps=("\x1b[A",))
+        select_turn(terminal, 1, steps=("\x1b[A",))
         terminal.press(" ")
         preview = terminal.expect("[x] Restore files", also=(
             "notes.txt", "Restore   +1 −2", "created.txt", "Remove   +0 −2",
             "Script and shell changes stay as they are.", "Enter Switch",
         ))["screen"]
-        terminal.press("\r\r")
         assert notes.read_bytes() == b"updated\nextra\n" and created.is_file()
-        terminal.press("\t\r")
+        terminal.press("\r")
         expect_draft(terminal, draft, "Original workspace note recorded.", "The next report is ready.")
         assert notes.read_bytes() == b"original\n" and not created.exists()
         assert script_only.read_bytes() == b"script\n"

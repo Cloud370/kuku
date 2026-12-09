@@ -10,7 +10,7 @@ use crate::{Error, Result};
 
 use super::controls::{command, commit_with_file_revert, rewind_blocked};
 use super::record::Record;
-use super::{Receipt, Session, TurnIndex};
+use super::{AgentStatus, Receipt, Session, TurnIndex};
 
 pub use crate::context::revert::{FileRewindChange, FileRewindPreview};
 pub use crate::event::store::{MessageRewind, UserMessagePreview};
@@ -27,6 +27,66 @@ impl Session {
         target_event_id: u64,
     ) -> Result<Receipt> {
         self.jump_history_with_file_restore(command_id, address, target_event_id, None)
+    }
+
+    /// Switch conversation history, pausing the selected execution if necessary.
+    ///
+    /// Existing queued inputs and running background Jobs stay with the Agent.
+    /// File restoration requires an already settled workspace and a verified plan.
+    pub async fn jump_history_command(
+        &self,
+        command_id: &str,
+        address: &str,
+        target_event_id: u64,
+        file_restore: Option<&str>,
+    ) -> Result<Receipt> {
+        if file_restore.is_none() {
+            let command = command(
+                command_id,
+                address,
+                &("history_jump", address, target_event_id, file_restore),
+            )?;
+            let execution = {
+                let state = self.inner.state.lock().unwrap();
+                super::ensure_open(&state)?;
+                if let Some(receipt) = state.retry(command_id, &command.fingerprint)? {
+                    return Ok(receipt);
+                }
+                state
+                    .turns
+                    .can_continue_after(address, target_event_id)
+                    .ok_or_else(|| {
+                        Error::InvalidArgument(
+                            "select a finished Turn belonging to this Agent".into(),
+                        )
+                    })?;
+                let agent = state.agent(address)?;
+                agent.snapshot.execution_id.filter(|_| {
+                    matches!(
+                        agent.snapshot.status,
+                        AgentStatus::Running | AgentStatus::Waiting
+                    )
+                })
+            };
+            self.pause_for_history_switch(address, execution).await?;
+        }
+        self.jump_history_with_file_restore(command_id, address, target_event_id, file_restore)
+    }
+
+    pub(super) async fn pause_for_history_switch(
+        &self,
+        address: &str,
+        execution: Option<u64>,
+    ) -> Result<()> {
+        let Some(execution) = execution else {
+            return Ok(());
+        };
+        match self.stop(address, Some((None, execution)), false).await {
+            // The old branch retains the unresolved tool and its evidence.
+            Ok(_) | Err(Error::InterruptedOpenTool(_) | Error::ExecutionNotActive(_)) => Ok(()),
+            Err(Error::InvalidEventStream(_)) if self.agent(address)?.resume_blocked => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Read the effects of restoring recorded files after a settled point on the current branch.
@@ -73,9 +133,15 @@ impl Session {
         if let Some(receipt) = state.retry(command_id, &command.fingerprint)? {
             return Ok(receipt);
         }
-        if rewind_blocked(state.agent(address)?) {
+        let agent = state.agent(address)?;
+        if agent.active_epoch.is_some()
+            || matches!(
+                agent.snapshot.status,
+                AgentStatus::Running | AgentStatus::Waiting
+            )
+        {
             return Err(Error::InvalidArgument(
-                "cannot switch history while this Agent is executing or has pending input".into(),
+                "cannot switch history while this Agent is executing or stopping".into(),
             ));
         }
         let target_turn = state

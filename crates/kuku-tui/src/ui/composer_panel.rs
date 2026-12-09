@@ -148,7 +148,7 @@ pub(super) fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
         Line::raw("Esc         Back, or interrupt active work"),
         Line::raw("↑ / ↓       Move in draft or recall input"),
         Line::raw(format!(
-            "{:<12}Queue · Enter edit, Delete remove",
+            "{:<12}Queue · E edit, Delete remove",
             Shortcut::QUEUE.label
         )),
         Line::raw("Panels      ↑↓ / Tab select, Enter apply"),

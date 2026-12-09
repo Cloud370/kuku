@@ -98,7 +98,7 @@ fn all_turns_opens_at_the_bottom_and_loads_older_turns_above_the_selection() {
     assert_eq!(99, visible(&app)[picker(&app).selected]);
     press(&mut app, KeyCode::Down);
     assert_eq!(100, visible(&app)[picker(&app).selected]);
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char(' '));
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
         if matches!(&prompt.kind, PromptKind::HistoryJump(review)
             if review.destination.point.number == 100)));
@@ -106,8 +106,9 @@ fn all_turns_opens_at_the_bottom_and_loads_older_turns_above_the_selection() {
     press(&mut app, KeyCode::Esc);
     assert_eq!(100, visible(&app)[picker(&app).selected]);
     app.effects.clear();
-    press(&mut app, KeyCode::Enter);
+    app.wait_for_enter_release = true;
     press(&mut app, KeyCode::Char(' '));
+    assert!(!app.wait_for_enter_release);
     let ticket = app
         .effects
         .iter()
@@ -138,8 +139,10 @@ fn all_turns_opens_at_the_bottom_and_loads_older_turns_above_the_selection() {
     });
     assert!(matches!(&app.modal, Some(Modal::Prompt(_))));
     assert!(!app.effects.iter().any(|job| matches!(job, Job::Save(_))));
-    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Esc);
+    app.effects.clear();
     press(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
     let command = app
         .effects
         .iter()

@@ -26,11 +26,6 @@ pub(crate) enum ContextControl {
     RepairCredentials {
         request: crate::setup::CredentialRepairRequest,
     },
-    Continue {
-        target: Target,
-        execution_id: Option<u64>,
-        inputs: Vec<String>,
-    },
     Interrupt {
         target: Target,
         execution_id: u64,

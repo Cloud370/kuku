@@ -1020,14 +1020,13 @@ def runtime_credential_repair(binary, bridge, directory):
             assert attempts == ["original"], "Repair or restart sent a model request"
             assert client.session(workspace) == session
             terminal.press("\r")
-            terminal.expect(draft, also=("Continue",))
-            focus_action(terminal, "Continue")
+            terminal.expect(draft)
             terminal.press("\r")
             retried = client.provider.next(prompt)
             context = json.dumps(retried.request["messages"])
-            assert context.count(prompt) == 1
+            assert context.count(prompt) == 1 and context.count(draft) == 1
             retried.text("The repaired credential retried the retained input once.")
-            terminal.expect("The repaired credential retried the retained input once.", state="Finished", also=(draft,))
+            terminal.expect("The repaired credential retried the retained input once.", state="Finished")
             assert attempts == ["original", "repaired"], attempts
             query = urlencode({"workspace": workspace, "agent": "main", "limit": 64})
             entries = client.request("GET", f"/sessions/{session}/history?{query}").as_json()["entries"]
@@ -1057,4 +1056,4 @@ def runtime_credential_repair(binary, bridge, directory):
             "retained_user_messages": len(retained), "retry_input_occurrences": context.count(prompt),
             "private_credential_files": len(credential_files),
         }, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("Authentication repair saved a private credential, safely restarted and retried the same input only after Continue.")
+    print("Authentication repair saved a private credential, safely restarted and retried the same input only after Enter submitted the draft.")

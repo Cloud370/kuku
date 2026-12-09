@@ -135,6 +135,7 @@ impl ChoiceKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MessageAction {
     Edit,
+    Rewind,
     Copy,
     Source,
     Thinking,
@@ -146,6 +147,7 @@ impl MessageAction {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Edit => "Edit message",
+            Self::Rewind => "Rewind before message",
             Self::Copy => "Copy",
             Self::Source => "Source",
             Self::Thinking => "Thinking",

@@ -165,8 +165,9 @@ pub enum Action {
     RewindMessage {
         /// Exact durable event identity of the selected user message.
         target_event_id: u64,
-        /// Original text shown by the client, validated against the durable target.
-        text: String,
+        /// Original text to verify when the caller has the full durable message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
         /// Images retained in the durable client command for draft recovery.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         draft_images: Vec<ImageAttachment>,

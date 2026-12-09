@@ -559,7 +559,7 @@ def interrupt_with_queue(client, *, explicit_stop):
                 focus_action(terminal, "Stop")
                 terminal.press("\r")
                 terminal.expect(draft, state="Turn stopped",
-                                also=("Continue session", "1 saved", "Queued · next Turn", queued), absent=(late, "1 queued"))
+                                also=("Paused", "1 saved", "Queued · next Turn", queued), absent=(late, "1 queued"))
                 assert_delivery(client, workspace, session, receipt, "queued")
                 assert client.snapshot(workspace, session)["pending_inputs"] == 1
                 client.provider.assert_idle(duration=0.2)
@@ -573,7 +573,8 @@ def interrupt_with_queue(client, *, explicit_stop):
         # finish. A late streaming chunk must not be applied to either Turn.
         if explicit_stop:
             client.provider.assert_idle(duration=0.2)
-            focus_action(terminal, "Continue")
+            terminal.press("\x1b[1;3A")
+            terminal.expect("Enter send queue")
             terminal.press("\r")
             continued = client.provider.next(queued)
         messages = json.dumps(continued.request["messages"], ensure_ascii=False)
@@ -708,36 +709,20 @@ def recover_from_provider_failure(client):
     with client.terminal(workspace) as terminal:
         terminal.resume(prompt)
         terminal.expect(
-            "Paused · F2 Continue",
+            "Enter continue",
             state="Model request failed",
-            also=("Reply interrupted", "No automatic retry", "HTTP 400", "Enter queue only"),
+            also=("Reply interrupted", "No automatic retry", "HTTP 400"),
         )
+        client.provider.assert_idle(duration=0.2)
         terminal.submit(recovery)
-        try:
-            eventually("recovery input to queue before explicit continuation",
-                       lambda: client.snapshot(workspace, session)["pending_inputs"] == 1)
-        except AssertionError as error:
-            agent = client.snapshot(workspace, session)
-            screen = terminal.request("screen")["screen"]
-            raise AssertionError(
-                f"{error}\nSession status: {agent['status']}; queued inputs: {agent['pending_inputs']}"
-                f"\nLast terminal screen:\n{screen}"
-            ) from error
-        terminal.expect("Continue session", also=("1 saved", recovery),
-                        absent=("1 queued", "Unconfirmed action"))
-        client.provider.assert_idle(duration=0.2)
-        terminal.exit_cleanly()
-    with client.terminal(workspace) as terminal:
-        terminal.resume(prompt)
-        terminal.expect("Continue session", also=("1 saved", recovery),
-                        absent=("1 queued", "Unconfirmed action"))
-        client.provider.assert_idle(duration=0.2)
-        terminal.press("\x1bOQ\r")
-        client.provider.next(recovery).text("provider recovered")
-        terminal.expect("provider recovered")
+        call = client.provider.next(recovery)
+        assert json.dumps(call.request["messages"]).count(recovery) == 1
+        call.text("provider recovered")
+        terminal.expect("provider recovered", state="Finished")
+        assert client.snapshot(workspace, session)["pending_inputs"] == 0
         terminal.exit_cleanly()
     client.provider.assert_idle()
-    print("The failed script returned an error and the terminal continued only after an explicit recovery action.")
+    print("Normal Enter sent fresh input once after a provider failure.")
 
 
 def lost_first_receipt(client):
@@ -880,7 +865,7 @@ def send_status_and_recovery(client):
             terminal.type(queued)
             terminal.press("\x1b\r")
             terminal.expect(queued, state="Queued · next Turn",
-                            also=("Pending inputs", "Enter edit", "Del remove"),
+                            also=("Pending inputs", "E edit", "Del remove"),
                             absent=("Unconfirmed send",))
             queue_receipt = queued_receipt(client, workspace, session, queued)
             assert_delivery(client, workspace, session, queue_receipt, "queued")

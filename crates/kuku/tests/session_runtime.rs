@@ -499,11 +499,14 @@ async fn retry_interrupted_input(
 
     if queue_new_input {
         session
-            .send(Input::new(
-                "queued-during-interruption",
-                "main",
-                "queued during interruption",
-            ))
+            .send(Input {
+                activation: Activation::Enqueue,
+                ..Input::new(
+                    "queued-during-interruption",
+                    "main",
+                    "queued during interruption",
+                )
+            })
             .unwrap();
         assert_eq!(1, session.agent("main").unwrap().pending_inputs);
     }

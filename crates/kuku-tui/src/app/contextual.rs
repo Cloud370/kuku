@@ -91,24 +91,55 @@ impl App {
                 turn: snapshot.agent.turn,
             });
         }
-        let can_continue = match snapshot.agent.status {
+        None
+    }
+
+    pub(crate) fn can_continue(&self) -> bool {
+        let pane = self.pane();
+        let Some(snapshot) = pane.snapshot.as_ref() else {
+            return false;
+        };
+        if !self.available()
+            || pane.busy_or_waiting()
+            || snapshot.cleaning_up
+            || snapshot.agent.resume_blocked
+            || snapshot.agent.job_needing_review().is_some()
+            || self.continuation_pending()
+        {
+            return false;
+        }
+        match snapshot.agent.status {
             AgentStatus::Interrupted => true,
             AgentStatus::Idle | AgentStatus::Stopped => {
                 snapshot.agent.pending_inputs > 0 && !snapshot.pending.is_empty()
             }
             AgentStatus::Running | AgentStatus::Waiting => false,
-        };
-        if !can_continue {
-            return None;
         }
-        Some(ContextControl::Continue {
-            target,
-            execution_id: snapshot.execution_id(),
-            inputs: snapshot
-                .pending
-                .iter()
-                .map(|input| input.receipt.command_id.clone())
-                .collect(),
+    }
+
+    pub(crate) fn continue_paused(&mut self) -> bool {
+        if !self.can_continue() {
+            return false;
+        }
+        self.focus_composer();
+        self.issue(self.active.clone(), kuku_client::Action::Advance);
+        true
+    }
+
+    fn continuation_pending(&self) -> bool {
+        let target = self.selection().target;
+        self.pending.values().any(|item| {
+            item.command.target == target
+                && !matches!(item.stage, crate::app::PendingStage::Rejected(_))
+                && matches!(
+                    item.command.action,
+                    kuku_client::Action::Advance
+                        | kuku_client::Action::Send { .. }
+                        | kuku_client::Action::Interrupt { .. }
+                        | kuku_client::Action::Cancel { .. }
+                        | kuku_client::Action::RewindMessage { .. }
+                        | kuku_client::Action::HistoryJump { .. }
+                )
         })
     }
 

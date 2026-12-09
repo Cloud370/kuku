@@ -18,7 +18,13 @@ impl App {
         }
         let empty =
             self.pane().draft.text().trim().is_empty() && self.pane().value_attachments.is_empty();
-        if empty || !self.require_service() {
+        if empty {
+            if confirmed.is_none() && timing == Timing::Steer {
+                self.continue_paused();
+            }
+            return;
+        }
+        if !self.require_service() {
             return;
         }
         if !self.permission_mode_ready() {

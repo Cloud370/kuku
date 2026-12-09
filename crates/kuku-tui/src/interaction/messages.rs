@@ -137,6 +137,14 @@ impl App {
                     action: MessageAction::Edit,
                 },
             ));
+            choices.push(Choice::new(
+                MessageAction::Rewind.label(),
+                "Keep earlier conversation and queued inputs",
+                ChoiceKind::MessageAction {
+                    message: message.clone(),
+                    action: MessageAction::Rewind,
+                },
+            ));
         }
         if !info.copy_text.is_empty() {
             choices.push(Choice::new(
@@ -204,6 +212,21 @@ impl App {
             MessageAction::Edit => {
                 if let Some(event_id) = info.editable_event {
                     self.browse_message_edits(Some(event_id));
+                }
+            }
+            MessageAction::Rewind => {
+                if let Some(target_event_id) = info.editable_event {
+                    self.close_picker();
+                    self.wait_for_enter_release = true;
+                    self.issue(
+                        self.active.clone(),
+                        kuku_client::Action::RewindMessage {
+                            target_event_id,
+                            text: None,
+                            draft_images: Vec::new(),
+                            restore_files: false,
+                        },
+                    );
                 }
             }
             MessageAction::Copy if !info.copy_text.is_empty() => {

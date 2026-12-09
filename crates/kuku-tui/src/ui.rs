@@ -330,8 +330,7 @@ pub(crate) fn render_at(
                     || delivery_height == 0
                         && matches!(
                             control,
-                            crate::contextual::ContextControl::Continue { .. }
-                                | crate::contextual::ContextControl::ReviewBlocked { .. }
+                            crate::contextual::ContextControl::ReviewBlocked { .. }
                         ))
         });
         let (area, control) = if let Some(control) = run_control.filter(|_| heading.width >= 48) {
@@ -376,12 +375,14 @@ pub(crate) fn render_at(
                 return shorten("Ctrl+L or /model to set up a model", content_width);
             }
             let paused = pane.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot.agent.status == AgentStatus::Interrupted
+                snapshot.agent.resume_blocked
                     || snapshot.agent.job_needing_review().is_some()
+                    || snapshot.cleaning_up
             });
             let send = match (paused, pane.value_attachments.is_empty()) {
                 (true, true) => "Enter queue only",
                 (true, false) => "Enter queue with values",
+                (false, true) if app.can_continue() => "Enter continue",
                 (false, true) => "Enter send",
                 (false, false) => "Enter send with values",
             };
@@ -565,13 +566,10 @@ fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                 .as_ref()
                 .filter(|snapshot| snapshot.agent.status == AgentStatus::Interrupted)
             {
-                let action = if app.service_status() == crate::app::ServiceStatus::Connected
-                    && app.contextual_controls().iter().any(|control| {
-                        matches!(control, crate::contextual::ContextControl::Continue { .. })
-                    }) {
-                    format!(" · {} Continue", Shortcut::REPLY.label)
+                let action = if app.can_continue() {
+                    " · Enter continue"
                 } else {
-                    String::new()
+                    ""
                 };
                 let reason = snapshot
                     .agent

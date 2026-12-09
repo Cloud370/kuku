@@ -1037,7 +1037,13 @@ async fn mixed_stop_cleanup_recovery_keeps_cancelled_turn_out_of_the_queue() {
 }
 
 async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: bool) {
-    for dispatch in [None, Some("run_command"), Some("list_agents")] {
+    for dispatch in [
+        None,
+        Some("run_command"),
+        Some("list_agents"),
+        Some("read_output"),
+        Some("search_output"),
+    ] {
         let tool = dispatch.unwrap_or("run_command");
         let root = tempfile::tempdir().unwrap();
         let (model, mut calls) = mpsc::unbounded_channel();

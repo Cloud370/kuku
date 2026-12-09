@@ -173,6 +173,12 @@ impl Query {
         let is_new_session = existing_events.is_empty();
         let lifecycle = if is_new_session {
             None
+        } else if runtime.is_some() {
+            Some(session_tool_lifecycle(
+                &events_path,
+                self.conversation.as_str(),
+                &existing_events,
+            )?)
         } else {
             Some(super::lifecycle::reduce_lifecycle(&existing_events))
         };
@@ -735,6 +741,21 @@ fn reject_interrupted_open_tools(
         "session {session_id} has unresolved tool call {} from turn {}; review the session before resuming",
         open_tool.tool_call.id, open_tool.turn
     )))
+}
+
+fn session_tool_lifecycle(
+    events_path: &std::path::Path,
+    address: &str,
+    events: &[crate::event::StoredEvent],
+) -> Result<super::lifecycle::LifecycleState> {
+    // The bounded startup projection retains the latest execution, while the
+    // journal index owns branch visibility, including cuts after that execution.
+    let hidden = EventStore::agent_rewind_ranges(events_path, address, u64::MAX)?;
+    Ok(super::lifecycle::reduce_lifecycle_events(
+        events
+            .iter()
+            .filter(|event| crate::event::history::hidden_range(&hidden, event.id).is_none()),
+    ))
 }
 
 fn is_undispatched_batch_call(

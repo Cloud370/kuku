@@ -427,7 +427,7 @@ fn clicking_the_queue_focuses_its_inline_editor_and_saves_the_exact_replacement(
     assert!(app.modal.is_none());
     assert_eq!(KeyboardFocus::Queue, app.pane().keyboard_focus);
     assert_eq!(Some("original"), app.pane().selected_queue_input.as_deref());
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
     assert!(
         matches!(&app.modal, Some(Modal::Prompt(prompt)) if prompt.editor.text() == "old queued text\n次の行")
     );

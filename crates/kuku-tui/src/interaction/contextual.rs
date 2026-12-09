@@ -1,10 +1,8 @@
-use crossterm::event::KeyEvent;
-use kuku_client::Action;
-
 use crate::app::{App, KeyboardFocus};
 use crate::contextual::ContextControl;
 use crate::keys::Shortcut;
 use crate::menu::{Choice, ChoiceKind, PickerKind};
+use crossterm::event::KeyEvent;
 
 impl App {
     pub(super) fn contextual_key(&mut self, key: KeyEvent) -> bool {
@@ -103,9 +101,6 @@ impl App {
                 self.focus_request_id(target, request_id);
             }
             ContextControl::RepairCredentials { request } => self.open_credential_repair(request),
-            ContextControl::Continue { .. } => {
-                self.issue(self.active.clone(), Action::Advance);
-            }
             ContextControl::Interrupt { .. } => self.interrupt(),
             ContextControl::ReviewJobCleanup { job_id, .. } => self.inspect_background_job(job_id),
             ContextControl::ReviewBlocked { .. } => {
@@ -124,7 +119,7 @@ impl App {
                     )],
                 )
                 .header = format!(
-                    "{reason}\nCheck the tool's effects before resuming. Reviewing does not send or change queued messages."
+                    "{reason}\nCheck the tool's effects. In Messages, choose Rewind before message or open Conversation branches."
                 );
             }
             ContextControl::PendingRecovery { ref commands }

@@ -47,9 +47,7 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
     let run = controls.iter().find(|control| {
         matches!(
             control,
-            ContextControl::ReviewJobCleanup { .. }
-                | ContextControl::ReviewBlocked { .. }
-                | ContextControl::Continue { .. }
+            ContextControl::ReviewJobCleanup { .. } | ContextControl::ReviewBlocked { .. }
         )
     });
     let target = app.selection().target;
@@ -111,7 +109,7 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
         .is_some_and(|snapshot| snapshot.cleaning_up)
     {
         "Stopping"
-    } else if matches!(run, Some(ContextControl::Continue { .. })) {
+    } else if app.can_continue() {
         "Paused"
     } else {
         ""
@@ -165,7 +163,8 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
             action: None,
         };
     }
-    let separate_hints = action_control.is_some() && limit >= 3 && app.has_queued_input();
+    let separate_hints =
+        (action_control.is_some() || app.can_continue()) && limit >= 3 && app.has_queued_input();
     let message_rows = limit - 1 - usize::from(separate_hints);
     let visible = rows.len().min(message_rows);
     let selected = selected_id.and_then(|id| rows.iter().position(|row| row.id == id));
@@ -188,6 +187,13 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
     }
     let mut hints = String::new();
     if app.has_queued_input() {
+        if app.can_continue()
+            && (selection_active
+                || app.pane().draft.text().trim().is_empty()
+                    && app.pane().value_attachments.is_empty())
+        {
+            hints.push_str("Enter send queue · ");
+        }
         if selection_active {
             hints.push_str("↑↓ select");
         } else {
@@ -203,10 +209,10 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
             },
             |id| app.queue_input_editable(id),
         ) {
-            hints.push_str(" · Enter edit");
+            hints.push_str(" · E edit");
         }
         hints.push_str(" · Del remove");
-        if action_control.is_none() {
+        if action_control.is_none() && !separate_hints {
             title.push_str(" · ");
             title.push_str(&hints);
         }
@@ -250,9 +256,7 @@ fn action_title(
             job_action = format!("Review {job_id}");
             &job_action
         }
-        ContextControl::Continue { .. } if app.is_subagent() => "Continue agent",
-        ContextControl::Continue { .. } => "Continue session",
-        ContextControl::ReviewBlocked { .. } if width < 42 => "Review tool result",
+        ContextControl::ReviewBlocked { .. } if width < 42 => "View tool",
         other => super::contextual::action_label(other),
     };
     let separator = " · ";

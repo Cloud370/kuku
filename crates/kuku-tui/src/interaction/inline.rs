@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use kuku_client::{Action, Error, InputSource, MessageDraft, Target};
 use ratatui::style::Style;
 
@@ -121,12 +121,19 @@ impl App {
             }
             return true;
         }
-        if Shortcut::ENTER.matches(key) || key.code == KeyCode::Delete {
+        if Shortcut::ENTER.matches(key) {
+            if key.kind == KeyEventKind::Press {
+                self.continue_paused();
+            }
+            return true;
+        }
+        let edit = matches!(key.code, KeyCode::Char('e' | 'E')) && super::is_text(key);
+        if edit || key.code == KeyCode::Delete {
             let Some(id) = self.pane().selected_queue_input.clone() else {
                 self.pane_mut().keyboard_focus = KeyboardFocus::Composer;
                 return true;
             };
-            let action = if Shortcut::ENTER.matches(key) {
+            let action = if edit {
                 QueueAction::Edit
             } else {
                 QueueAction::Withdraw

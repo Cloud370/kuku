@@ -70,7 +70,7 @@ pub(crate) enum Command {
     },
     RewindMessage {
         target_event_id: u64,
-        text: String,
+        text: Option<String>,
         #[serde(default)]
         restore_files: bool,
     },

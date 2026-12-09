@@ -294,7 +294,7 @@ fn shared_protocol_preserves_the_command_id_for_each_queue_transition() {
 fn message_rewind_protocol_preserves_exact_event_text_and_restore_opt_in() {
     let action = Action::RewindMessage {
         target_event_id: 41,
-        text: "keep this as an unsent draft".into(),
+        text: Some("keep this as an unsent draft".into()),
         draft_images: vec![],
         restore_files: false,
     };

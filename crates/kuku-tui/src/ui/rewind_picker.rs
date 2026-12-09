@@ -371,14 +371,16 @@ fn file_row(path: &str, status: &str, width: usize, color: ratatui::style::Color
 fn controls(width: usize, has_previous: bool) -> Line<'static> {
     let keys = emphasis(ACCENT);
     let muted = Style::new().fg(MUTED);
-    if width < "↑↓ Select   Enter Review   Esc Close".width() {
-        return Line::styled(shorten("↑↓  Enter Review  Esc", width), muted);
+    if width < "↑↓ Select   Enter Switch   Space Files   Esc Close".width() {
+        return Line::styled(shorten("Enter Switch · Space Files · Esc", width), muted);
     }
     Line::from(vec![
         Span::styled("↑↓", keys),
         Span::styled(" Select   ", muted),
         Span::styled("Enter", keys),
-        Span::styled(" Review   ", muted),
+        Span::styled(" Switch   ", muted),
+        Span::styled("Space", keys),
+        Span::styled(" Files   ", muted),
         Span::styled("Esc", keys),
         Span::styled(if has_previous { " Back" } else { " Close" }, muted),
     ])

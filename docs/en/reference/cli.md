@@ -73,13 +73,13 @@ An image stays in the draft until you send it. When the selected model cannot ac
 
 ### Editing messages and switching branches
 
-When the Agent is idle, open **Messages → Conversation branches** to choose a finished Turn or saved branch. Active Turns and saved branches appear in chronological order with the latest Turn selected; scroll up to load older Turns.
+Open **Messages → Conversation branches** to choose a finished Turn or saved branch. Active Turns and saved branches appear in chronological order with the latest Turn selected; scroll up to load older Turns.
 
-Select a completed Turn and press `Enter` to review it. Release and press `Enter` again to switch back to that point, preserving its reply and tool results. If the preview says **Tab then Enter Switch**, press `Tab` first. The composer keeps the current draft. Select any **Saved** entry in the same list to return to a prior branch.
+Highlight a finished Turn and press `Enter` to switch to the end of that Turn, including its reply and tool results. The switch pauses the current execution if needed and keeps the draft and queued inputs. Select a **Saved** entry to return to an earlier branch.
 
-Workspace files stay unchanged by default. When rewinding to an earlier Turn on the current branch, press `Space` on the confirmation screen to preview restorable files and line diffs; `Enter` switches the conversation and applies those file changes. [How rewind works](../how-it-works/sessions.md#message-rewind)
+Workspace files stay unchanged by default. When rewinding to an earlier Turn on the current branch, press `Space` in the list to preview restorable files and line diffs. Press `Enter` to switch the conversation and apply those file changes. [How rewind works](../how-it-works/sessions.md#message-rewind)
 
-Open **Messages**, select one of your messages and choose **Edit message** to load its text and attachments into the draft. The selected card stays in view. To select directly in the transcript, double tap `Esc` from an idle, empty composer. Use Up and Down to select a card, the wheel or Page Up / Page Down to scroll, and `Enter` to load the draft. `Esc` restores the prior draft and reading position. Sending the edit starts a branch immediately before the selected message and shows where to find the saved branch.
+Open **Messages** and select one of your messages. Choose **Rewind before message** to move directly to the conversation before it. Choose **Edit message** to load its text and attachments into the draft. The selected card stays in view. To select directly in the transcript, double tap `Esc` from an idle, empty composer. Use Up and Down to select a card, the wheel or Page Up / Page Down to scroll, and `Enter` to load the draft. `Esc` restores the prior draft and reading position. Sending the edit starts a branch immediately before the selected message and shows where to find the saved branch.
 
 When `Enter` loads a past message or a result from **Input history**, release it before sending. On a terminal that only reports key presses, the draft shows **Tab then Enter to send**. Press `Tab` or edit the draft, then press `Enter`. The same hint protects the prior draft if you cancel before releasing `Enter`.
 
@@ -94,6 +94,8 @@ When `Enter` loads a past message or a result from **Input history**, release it
 | `/` (on empty draft) or `Ctrl+P` then `/` | Search slash commands and Skills above the composer. Picking a Skill inserts an editable `/skill:NAME` prefix. |
 | `@` or `Tab` | Complete workspace-relative file paths into the draft. |
 | `Alt+←` / `Alt+→` | Cycle between Agents (`main` first, others sorted by address, wrapping at ends). |
+| `Enter` when paused | Continue a recoverable Session from an empty composer or the selected queue. With new text, submit it through the usual send flow. |
+| `Alt+↑` in composer | Focus pending inputs. Use `E` to edit a queued message or `Delete` to withdraw it. |
 | `F2` | Open tool approvals when any are waiting. Otherwise use the contextual control for questions, recovery, and other actions. |
 | `F3` | Open workspace permission modes. |
 | `Ctrl+T` | Cycle supported thinking levels for the active model (applies on the next safe request boundary). |

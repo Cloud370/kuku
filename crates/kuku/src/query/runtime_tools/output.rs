@@ -71,7 +71,9 @@ pub(super) async fn execute_tool(
     agent: &str,
     call: &crate::provider::types::ProviderToolCall,
 ) -> Result<ToolResultEnvelope> {
-    let permits = session.workspace_execution_host().operations();
+    // A live command can hold a host permit for its entire lifetime.
+    // Its retained output must remain readable while those permits are occupied.
+    let permits = session.workspace_execution_host().output_reads();
     let permit = permits
         .acquire_owned()
         .await
@@ -355,6 +357,40 @@ mod tests {
         MAX_READ_BYTES, MAX_READ_RESULT_BYTES, MODEL_BOUNDS, definition, definition_local, request,
     };
     use crate::session::runtime::OutputSelector;
+
+    #[tokio::test]
+    async fn retained_output_lookup_runs_while_all_command_permits_are_held() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut options =
+            crate::SessionOptions::new(workspace.path(), data.path(), crate::config::test_config());
+        let host = crate::WorkspaceExecutionHost::new(1, 1).unwrap();
+        let _command = host.operations().acquire_owned().await.unwrap();
+        options.workspace_host = host;
+        let session = crate::Session::open(options).await.unwrap();
+        session
+            .create_agent("create", "main", Default::default())
+            .unwrap();
+        let call = crate::provider::types::ProviderToolCall {
+            id: "lookup".into(),
+            name: "read_output".into(),
+            args: json!({"id":"absent_fixture_output"}),
+            index: 0,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::execute_tool(session.clone(), "main", &call),
+        )
+        .await
+        .expect("the lookup waited on a command permit");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("absent_fixture_output")
+        );
+        session.close().await.unwrap();
+    }
 
     #[test]
     fn output_definition_is_read_only_with_a_bounded_result() {

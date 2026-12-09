@@ -948,6 +948,126 @@ async fn interrupt_receipt_stays_acknowledged_when_a_dispatched_tool_blocks_clea
 }
 
 #[tokio::test]
+async fn history_switch_pauses_the_turn_and_keeps_the_queue_when_a_tool_outcome_is_unknown() {
+    history_switch_with_unknown_tool(false).await;
+    history_switch_with_unknown_tool(true).await;
+}
+
+async fn history_switch_with_unknown_tool(before_message: bool) {
+    let mut provider = ControlledProvider::start().await;
+    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    let id = "history-switch-with-unknown-tool";
+    server
+        .submit(
+            id,
+            json!({"type":"send","command_id":"first","text":"keep first","create":{}}),
+        )
+        .await;
+    provider.next().await.reply(text_response("kept reply"));
+    server
+        .wait_for_snapshot(id, "main", |snapshot| snapshot["agent"]["status"] == "idle")
+        .await;
+    let point = EventStore::replay(server.events_path(id)).unwrap().into_iter().find(|event| {
+        matches!(&event.payload, EventPayload::Unknown(value)
+            if value["record"]["operation"] == "turn_settled" && value["record"]["status"] == "idle")
+    }).unwrap().id;
+
+    server
+        .submit(
+            id,
+            json!({"type":"send","command_id":"discard","text":"discard second"}),
+        )
+        .await;
+    let abandoned = provider.next().await;
+    let turn = server.snapshot(id, "main").await["agent"]["turn"]
+        .as_u64()
+        .unwrap();
+    let queued = server
+        .submit(
+            id,
+            json!({"type":"send","command_id":"queued","text":"keep queued","timing":"next_turn"}),
+        )
+        .await;
+    assert_eq!("queued", queued["status"]);
+    let ts = "2026-11-25T00:00:00Z";
+    let mut writer = EventStore::open(server.events_path(id)).unwrap();
+    writer
+        .append(EventPayload::ToolCall {
+            ts: ts.into(),
+            conversation: Some("main".into()),
+            turn,
+            tool_call_id: "unconfirmed-effect".into(),
+            request_id: "held".into(),
+            index: 0,
+            tool: "run_command".into(),
+            args: json!({}),
+        })
+        .unwrap();
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.tool_dispatched","ts":ts,"agent":"main","turn":turn,
+            "tool_call_id":"unconfirmed-effect","tool":"run_command",
+        })))
+        .unwrap();
+    drop(writer);
+
+    let (operation, switch) = if before_message {
+        let message = EventStore::replay(server.events_path(id))
+            .unwrap()
+            .into_iter()
+            .find(|event| matches!(&event.payload, EventPayload::MessageUser { text, .. } if text == "discard second"))
+            .unwrap()
+            .id;
+        (
+            "message_rewind",
+            json!({"type":"rewind_message","command_id":"rewind","target_event_id":message}),
+        )
+    } else {
+        (
+            "history_jump",
+            json!({"type":"history_jump","command_id":"rewind","target_event_id":point}),
+        )
+    };
+    let switched = server.submit(id, switch.clone()).await;
+    drop(abandoned);
+    let snapshot = server.snapshot(id, "main").await;
+    assert_eq!(false, snapshot["agent"]["resume_blocked"]);
+    assert_eq!(1, snapshot["agent"]["pending_inputs"]);
+    assert_eq!(queued["receipt"], snapshot["pending"][0]["receipt"]);
+    assert_eq!(
+        switched["receipt"],
+        server.submit(id, switch).await["receipt"]
+    );
+    assert_eq!(1, operations(&server, id, operation));
+    provider.assert_idle();
+
+    server
+        .submit(
+            id,
+            json!({"type":"send","command_id":"new","text":"new after rewind"}),
+        )
+        .await;
+    let next = provider.next().await;
+    let messages = next.request["messages"].to_string();
+    assert!(messages.contains("kept reply"), "{messages}");
+    assert!(
+        messages.contains("keep queued") && messages.contains("new after rewind"),
+        "{messages}"
+    );
+    assert!(
+        !messages.contains("discard second") && !messages.contains("unconfirmed-effect"),
+        "{messages}"
+    );
+    next.reply(text_response("done"));
+    server
+        .wait_for_snapshot(id, "main", |snapshot| snapshot["agent"]["status"] == "idle")
+        .await;
+    let events = EventStore::replay(server.events_path(id)).unwrap();
+    assert_eq!(1, events.iter().filter(|event| matches!(&event.payload, EventPayload::Unknown(value)
+        if value["kind"] == "runtime.tool_dispatched" && value["tool_call_id"] == "unconfirmed-effect")).count());
+}
+
+#[tokio::test]
 async fn server_rejects_relative_workspaces_and_missing_sessions() {
     let mock = mock_provider::start_mock_provider().await;
     let server = TestServer::start(mock_provider::make_test_config(mock.port())).await;

@@ -597,22 +597,18 @@ fn interrupted_retry_explains_the_pause_and_the_composer_only_queues() {
     app.update(Update::WatchConnected(selection));
 
     let rendered = screen(&mut app, 80, 24);
-    assert!(
-        rendered.contains("1 saved · Paused · Continue session"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("1 saved · Paused"), "{rendered}");
     assert!(rendered.contains("provider error: SAFETY"), "{rendered}");
     assert!(!rendered.contains("1 queued"), "{rendered}");
     assert_eq!(
-        rendered.matches("Continue session").count(),
+        rendered.matches("Enter send queue").count(),
         1,
         "{rendered}"
     );
     assert!(rendered.contains("Waiting to send"), "{rendered}");
-    assert!(rendered.contains("Enter queue only"), "{rendered}");
-    assert!(!rendered.contains("Enter send"), "{rendered}");
+    assert!(rendered.contains("Enter continue"), "{rendered}");
     let narrow = screen(&mut app, 34, 20);
-    assert!(narrow.contains("Continue session"), "{narrow}");
+    assert!(narrow.contains("Enter send queue"), "{narrow}");
     assert!(narrow.contains("1 saved"), "{narrow}");
 
     let advancing = |app: &App| {
@@ -621,7 +617,6 @@ fn interrupted_retry_explains_the_pause_and_the_composer_only_queues() {
         )
     };
     assert!(!advancing(&app));
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(advancing(&app));
 }
@@ -870,7 +865,7 @@ fn terminal_heading_reports_confirmed_failure_and_an_available_next_step() {
             let action = if status == "stopped" {
                 "Send"
             } else {
-                "F2 Continue"
+                "Enter continue"
             };
             assert!(line.contains(action), "{line}");
             if width == 100 {
@@ -914,13 +909,13 @@ fn stopped_queue_guidance_uses_the_existing_receipt_and_preserves_continue_on_na
     assert!(
         wide.contains("Turn stopped")
             && wide.contains("1 saved")
-            && wide.contains("Continue session"),
+            && wide.contains("Enter send queue"),
         "{wide}"
     );
     assert!(!wide.contains("1 queued"), "{wide}");
     let narrow = screen(&mut app, 34, 20);
     assert!(
-        narrow.contains("1 saved") && narrow.contains("Continue session"),
+        narrow.contains("1 saved") && narrow.contains("Enter send queue"),
         "{narrow}"
     );
     assert!(!narrow.contains("Send message"));

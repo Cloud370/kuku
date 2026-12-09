@@ -78,6 +78,7 @@ Use `create: {}` for the Session default. For an explicit selection, pass both `
 | `reply_permission` | `request_id`, `allow` | Decide the exact pending authorization. |
 | `withdraw` | `input_command_id` | Withdraw a queued input or return its current status. |
 | `replace_queued` | `input_command_id`, `text`, optional `image_markers` | Replace queued text and attachments while preserving the queue position and timing. |
+| `rewind_message` | `target_event_id`, optional `text` and `restore_files` | Switch to the conversation before the specified user message. Any supplied text must match the stored message. |
 | `history_jump` | `target_event_id`, optional `file_restore` | Continue the selected Agent's conversation from the finished Turn at this settlement cursor. |
 | `compact` | | Compact earlier context for the selected idle or interrupted Agent. Follow `compaction` history entries for progress and outcome. Use a new command ID to retry a failed attempt. |
 | `restore_context` | | Undo the selected Agent's latest active compaction while keeping its visible messages. |
@@ -120,7 +121,7 @@ When available, `agent.turn_started_at_ms` is the latest Turn's first admission 
 
 `committed` lines contain `id` and `kind`, plus an Agent address, conversation entry or state-change indicator when applicable. `live` lines carry `agent`, `execution_id`, `turn`, `cursor` and a transient `event`. Match those identities to the current view and replace previews when committed results arrive. A `lagged` line carries `skipped` transient observations. The stream can also emit `heartbeat` or `error` lines. Durable state remains readable after lag.
 
-`GET /sessions/{id}/history/destinations` accepts `workspace`, `agent`, and optional `before` and `limit`. It returns `points` newest first and an exclusive `next_before`. Each point gives its `event_id`, durable `turn`, display `number`, input `preview` when available, and `current_branch`. If `can_continue` is true, use `event_id` as the `history_jump` target. `prompt_event_id` identifies the original user message when available. Use the message draft endpoint with that event ID to retrieve the full text and images, including for saved Turns. A `history_jump` requires a settled Agent with no pending input.
+`GET /sessions/{id}/history/destinations` accepts `workspace`, `agent`, and optional `before` and `limit`. It returns `points` newest first and an exclusive `next_before`. Each point gives its `event_id`, durable `turn`, display `number`, input `preview` when available, and `current_branch`. If `can_continue` is true, use `event_id` as the `history_jump` target. `prompt_event_id` identifies the original user message when available. Use the message draft endpoint with that event ID to retrieve the full text and images, including for saved Turns. A conversation-only switch pauses active execution if needed and preserves queued inputs.
 
 `GET /sessions/{id}/history/destinations/{event_id}/files` accepts `workspace` and `agent`. It returns `changes`, `skipped` and the plan `fingerprint`. Each change includes `path`, `remove` and `lines` (added and removed, or null). Pass the approved fingerprint as `history_jump.file_restore` to apply the preview. Omitting it keeps the files.
 

@@ -145,7 +145,9 @@ impl CredentialRepair {
     pub(crate) fn reconnect_failed(&mut self) {
         if self.stage == Stage::Reconnecting {
             self.stage = Stage::ReconnectFailed;
-            self.problem = Some("The service restarted, but reconnecting failed. Reconnect before choosing Continue; no request was retried.".into());
+            self.problem = Some(
+                "The service restarted, but reconnecting failed. Reconnect before retrying.".into(),
+            );
         }
     }
 
@@ -325,10 +327,10 @@ impl CredentialRepair {
                 "Local service restarted; reconnect before retrying.\n\nEnter reconnects. Esc returns without sending a request."
             }
             Stage::Ready => {
-                "Credentials saved and local service restarted.\n\nReturn to the Session, then choose Continue to retry the existing input once. No retry has been sent."
+                "Credentials saved and local service restarted.\n\nReturn to the Session. Press Enter in the empty composer to retry the retained input. No retry has been sent."
             }
             Stage::Guidance => {
-                "Correct credentials on the service host.\n\n1. Open `kuku` and use `/model`, or run `kuku config set` there.\n   For an environment reference, update the service's environment.\n2. Run `kuku server restart` there when idle.\n3. Reconnect here, then choose Continue."
+                "Correct credentials on the service host.\n\n1. Open `kuku` and use `/model`, or run `kuku config set` there.\n   For an environment reference, update the service's environment.\n2. Run `kuku server restart` there when idle.\n3. Reconnect here and press Enter in the empty composer to retry."
             }
             Stage::Failed => {
                 "Credential repair is unavailable for this view. No request was retried."
@@ -361,7 +363,7 @@ impl CredentialRepair {
             Stage::Saving | Stage::Restarting | Stage::Reconnecting => {
                 "Waiting for the local service · No retry sent"
             }
-            Stage::Ready => "Enter returns to Session · Continue is a separate action",
+            Stage::Ready => "Enter returns to Session",
             Stage::ReconnectFailed => "Enter reconnects · Esc returns without retrying",
             Stage::Preparing => "Esc cancels without saving",
             Stage::Guidance | Stage::Failed => "Enter / Esc returns to Session",

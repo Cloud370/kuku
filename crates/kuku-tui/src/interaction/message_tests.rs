@@ -681,7 +681,7 @@ fn message_and_rewind_picker_footers_name_their_distinct_modes() {
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
         if matches!(picker.kind, PickerKind::HistoryJump)));
     let screen = draw(&mut app, &mut terminal);
-    let _ = screen_position(&screen, "Enter Review");
+    let _ = screen_position(&screen, "Enter Switch");
 }
 
 #[test]

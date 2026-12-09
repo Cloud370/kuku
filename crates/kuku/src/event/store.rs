@@ -658,6 +658,20 @@ impl EventStore {
         Self::with_index(path, |facts, _| facts.context_marks(address))
     }
 
+    pub(crate) fn agent_rewind_ranges(
+        path: &Path,
+        address: &str,
+        through: u64,
+    ) -> Result<Vec<std::ops::Range<u64>>> {
+        Self::with_index(path, |facts, _| {
+            Ok(facts.agent_rewind_ranges(address, through))
+        })
+    }
+
+    pub(crate) fn latest_agent_turn(path: &Path, address: &str) -> Result<Option<u64>> {
+        Self::with_index(path, |facts, _| Ok(facts.latest_agent_turn(address)))
+    }
+
     pub(crate) fn history_marks(path: &Path, include_owners: bool) -> Result<HistoryMarks> {
         Self::with_index(path, |facts, cursor| {
             Ok(facts.history_marks(include_owners, true, cursor))

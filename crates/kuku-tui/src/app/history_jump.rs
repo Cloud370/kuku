@@ -1,6 +1,4 @@
-use kuku_client::{
-    Action, AgentStatus, Error, FileRewindPreview, HistoryDestination, HistoryDestinations,
-};
+use kuku_client::{Action, Error, FileRewindPreview, HistoryDestination, HistoryDestinations};
 
 use super::{App, Modal};
 use crate::jobs::{Job, Selection};
@@ -17,28 +15,6 @@ impl App {
         }
         if !pane.exists {
             self.problem("Open a Session before switching conversation history");
-            return;
-        }
-        if pane.snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.cleaning_up
-                || matches!(
-                    snapshot.agent.status,
-                    AgentStatus::Running | AgentStatus::Waiting
-                )
-        }) {
-            self.problem("Wait for the Agent to finish, or stop it before switching");
-            return;
-        }
-        if pane
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.agent.pending_inputs > 0)
-        {
-            self.problem(if self.has_queued_input() {
-                "Queued input blocks switching · select it in Pending inputs and press Delete"
-            } else {
-                "Pending runtime input blocks switching · use Continue to process it"
-            });
             return;
         }
         if !self.require_service() {
@@ -99,7 +75,8 @@ impl App {
     }
 
     pub(crate) fn review_history_jump(&mut self, destination: HistoryDestination) {
-        if !destination.point.can_continue
+        if !destination.current_branch
+            || !destination.point.can_continue
             || matches!(&self.modal, Some(Modal::Picker(picker)) if picker.loading)
         {
             return;
@@ -113,6 +90,7 @@ impl App {
             _ => None,
         };
         self.modal_selection.clear();
+        self.wait_for_enter_release = false;
         self.effects.push(Job::ClosePicker);
         self.prompt(
             PromptKind::HistoryJump(Box::new(HistoryJumpPrompt {
@@ -125,6 +103,20 @@ impl App {
             title,
             "",
         );
+        self.toggle_history_jump_files();
+    }
+
+    pub(crate) fn switch_history(&mut self, destination: HistoryDestination) {
+        if destination.point.can_continue && self.require_service() {
+            self.close_picker();
+            self.issue(
+                self.active.clone(),
+                Action::HistoryJump {
+                    target_event_id: destination.point.event_id,
+                    file_restore: None,
+                },
+            );
+        }
     }
 
     pub(crate) fn back_from_history_jump(&mut self) -> bool {
@@ -205,6 +197,7 @@ impl App {
                 file_restore,
             },
         );
+        self.wait_for_enter_release = true;
     }
 
     fn history_jump_prompt(&mut self) -> Option<&mut HistoryJumpPrompt> {

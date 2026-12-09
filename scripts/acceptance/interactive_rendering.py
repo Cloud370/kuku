@@ -1088,7 +1088,7 @@ def check_agent_reading_position(client, terminal):
         terminal.press("\x1b\r")
         terminal.expect(original, state="Queued · next Turn")
         terminal.press("\x1b[1;3A")
-        terminal.press("\r")
+        terminal.press("e")
         terminal.expect("Edit queued input", also=(original,))
         terminal.press("\x03")
         terminal.type(queued)

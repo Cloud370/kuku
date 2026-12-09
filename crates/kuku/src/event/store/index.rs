@@ -302,6 +302,15 @@ impl JournalIndex {
         self.rewinds.clone()
     }
 
+    pub(super) fn agent_rewind_ranges(&self, address: &str, through: u64) -> Vec<Range<u64>> {
+        let end = self.rewinds.partition_point(|event| event.id <= through);
+        hidden_history(self.rewinds[..end].iter(), address)
+    }
+
+    pub(super) fn latest_agent_turn(&self, address: &str) -> Option<u64> {
+        self.agents.get(address)?.turn
+    }
+
     pub(super) fn turn_terminal(&self, address: &str, turn: u64) -> (bool, Option<u64>) {
         self.agents
             .get(address)

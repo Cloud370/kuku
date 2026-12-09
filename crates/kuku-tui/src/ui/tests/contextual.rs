@@ -166,13 +166,11 @@ fn history_confirmation_previews_only_verified_file_effects() {
     for (width, height) in [(100, 32), (60, 15)] {
         let rendered = screen(&mut app, width, height);
         assert!(rendered.contains("Switch to Turn 42"));
-        assert!(rendered.contains("[ ] Restore files changed after this turn"));
+        assert!(rendered.contains("Checking file versions"));
         assert!(rendered.contains("write_file and edit_file"));
         assert!(rendered.contains("Script and shell changes"));
-        assert!(rendered.contains("Enter Switch"));
         assert_eq!(1, rendered.matches("Inspect the import").count());
     }
-    key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
     let ticket = app
         .effects
         .iter()
@@ -215,7 +213,6 @@ fn history_confirmation_with_no_restorable_files_still_switches() {
         }))
         .unwrap(),
     );
-    key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
     let (selection, ticket) = app
         .effects
         .iter()
@@ -406,32 +403,15 @@ fn clicking_reconnect_only_focuses_it_and_enter_preserves_the_draft() {
 }
 
 #[test]
-fn clicking_stopped_continue_focuses_it_until_enter_advances() {
+fn enter_from_queue_focus_advances_without_opening_the_editor() {
     let mut app = app();
     load_snapshot(&mut app, "stopped", true);
-    let mut terminal = Terminal::new(TestBackend::new(82, 20)).unwrap();
-    let buffer = terminal
-        .draw(|frame| render(frame, &mut app))
-        .unwrap()
-        .buffer;
-    let hit = app
-        .contextual_hits
-        .iter()
-        .find(|hit| matches!(hit.control, ContextControl::Continue { .. }))
-        .unwrap()
-        .area;
-
-    click(&mut app, buffer, (hit.x, hit.y));
-    assert!(matches!(
-        app.pane().contextual_focus.cursor,
-        Some(ContextControl::Continue { .. })
-    ));
-    assert!(app.pane().contextual_focus.active);
-    assert!(!app.effects.iter().any(|effect| matches!(effect,
-        Job::Save(command) if matches!(command.action, Action::Advance)
-    )));
-
+    app.pane_mut().draft.insert("independent draft");
+    key(&mut app, KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(KeyboardFocus::Queue, app.pane().keyboard_focus);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert_eq!("independent draft", app.pane().draft.text());
     assert!(app.effects.iter().any(|effect| matches!(effect,
         Job::Save(command) if matches!(command.action, Action::Advance)
     )));
@@ -580,213 +560,67 @@ fn focused_control_hints_render_with_default_and_custom_statuslines() {
 }
 
 #[test]
-fn continue_requires_pending_inputs_for_idle_and_stopped_but_not_interrupted_work() {
-    let mut idle = app();
-    load_snapshot(&mut idle, "idle", true);
-    assert!(
-        idle.contextual_controls()
-            .iter()
-            .any(|control| matches!(control, ContextControl::Continue { .. }))
-    );
-
-    let mut idle_empty = app();
-    load_snapshot(&mut idle_empty, "idle", false);
-    assert!(
-        !idle_empty
-            .contextual_controls()
-            .iter()
-            .any(|control| matches!(control, ContextControl::Continue { .. }))
-    );
-
-    let mut idle_without_count = app();
-    load_snapshot(&mut idle_without_count, "idle", true);
-    idle_without_count
-        .pane_mut()
-        .snapshot
-        .as_mut()
-        .unwrap()
-        .agent
-        .pending_inputs = 0;
-    assert!(
-        !idle_without_count
-            .contextual_controls()
-            .iter()
-            .any(|control| matches!(control, ContextControl::Continue { .. }))
-    );
-
-    let mut idle_without_queue = app();
-    load_snapshot(&mut idle_without_queue, "idle", false);
-    idle_without_queue
-        .pane_mut()
-        .snapshot
-        .as_mut()
-        .unwrap()
-        .agent
-        .pending_inputs = 1;
-    assert!(
-        !idle_without_queue
-            .contextual_controls()
-            .iter()
-            .any(|control| matches!(control, ContextControl::Continue { .. }))
-    );
-
-    let mut stopped = app();
-    load_snapshot(&mut stopped, "stopped", true);
-    assert!(
-        stopped
-            .contextual_controls()
-            .iter()
-            .any(|control| matches!(control, ContextControl::Continue { .. }))
-    );
-
-    let mut no_input = app();
-    load_snapshot(&mut no_input, "stopped", false);
-    assert!(
-        !no_input
-            .contextual_controls()
-            .iter()
-            .any(|control| matches!(control, ContextControl::Continue { .. }))
-    );
-
-    let mut interrupted = app();
-    load_snapshot(&mut interrupted, "interrupted", false);
-    interrupted
-        .pane_mut()
-        .snapshot
-        .as_mut()
-        .unwrap()
-        .agent
-        .last_error = Some("provider returned HTTP 400".into());
-    assert!(
-        interrupted
-            .contextual_controls()
-            .iter()
-            .any(|control| matches!(control, ContextControl::Continue { .. }))
-    );
-
-    let mut running = app();
-    load_snapshot(&mut running, "running", true);
-    assert!(
-        !running
-            .contextual_controls()
-            .iter()
-            .any(|control| matches!(control, ContextControl::Continue { .. }))
-    );
-    assert!(
-        running
-            .contextual_controls()
-            .iter()
-            .any(|control| matches!(control, ContextControl::Interrupt { .. }))
-    );
+fn enter_can_continue_only_an_eligible_agent() {
+    for (status, queued, eligible) in [
+        ("idle", true, true),
+        ("idle", false, false),
+        ("stopped", true, true),
+        ("stopped", false, false),
+        ("interrupted", false, true),
+        ("running", true, false),
+    ] {
+        let mut app = app();
+        load_snapshot(&mut app, status, queued);
+        assert_eq!(eligible, app.can_continue(), "{status} with queue {queued}");
+    }
 
     let mut cleaning = app();
     load_snapshot(&mut cleaning, "interrupted", true);
-    cleaning
-        .pane_mut()
-        .snapshot
-        .as_mut()
-        .unwrap()
-        .agent
-        .last_error = Some("provider returned HTTP 400".into());
     cleaning.pane_mut().snapshot.as_mut().unwrap().cleaning_up = true;
-    assert!(
-        !cleaning
-            .contextual_controls()
+    assert!(!cleaning.can_continue());
+}
+
+#[test]
+fn empty_composer_enter_advances_interrupted_work_once() {
+    let mut app = app();
+    load_snapshot(&mut app, "interrupted", false);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        1,
+        app.effects
             .iter()
-            .any(|control| matches!(control, ContextControl::Continue { .. }))
+            .filter(|job| matches!(job,
+                Job::Save(command) if matches!(command.action, Action::Advance)
+            ))
+            .count()
     );
 }
 
 #[test]
-fn interrupted_continue_with_empty_queue_advances() {
-    let mut interrupted = app();
-    load_snapshot(&mut interrupted, "interrupted", false);
-    interrupted
-        .pane_mut()
-        .snapshot
-        .as_mut()
-        .unwrap()
-        .agent
-        .last_error = Some("provider returned HTTP 400".into());
-
-    key(&mut interrupted, KeyCode::F(2), KeyModifiers::NONE);
-    assert!(matches!(
-        interrupted.pane().contextual_focus.cursor.as_ref(),
-        Some(ContextControl::Continue { inputs, .. }) if inputs.is_empty()
-    ));
-    key(&mut interrupted, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(interrupted.effects.iter().any(|job| matches!(job,
+fn enter_with_new_text_sends_on_a_paused_session() {
+    let mut app = app();
+    load_snapshot(&mut app, "interrupted", true);
+    app.pane_mut().draft.set_text("new work".into());
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.effects.iter().any(|job| matches!(job,
+        Job::Save(command) if matches!(&command.action, Action::Send { text, .. } if text == "new work")
+    )));
+    assert!(!app.effects.iter().any(|job| matches!(job,
         Job::Save(command) if matches!(command.action, Action::Advance)
     )));
 }
 
 #[test]
-fn idle_continue_focuses_advances_and_revalidates_queued_identity() {
-    let mut idle = app();
-    load_snapshot(&mut idle, "idle", true);
-    idle.pane_mut()
-        .draft
-        .set_text("unsent composer draft".into());
-    key(&mut idle, KeyCode::F(2), KeyModifiers::NONE);
+fn f2_focuses_other_controls_instead_of_continuing_a_paused_queue() {
+    let mut app = app();
+    load_snapshot(&mut app, "stopped", true);
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(matches!(
-        idle.pane().contextual_focus.cursor.as_ref(),
-        Some(ContextControl::Continue { inputs, .. })
-            if inputs.len() == 1 && inputs[0] == "queued-command"
+        app.pane().contextual_focus.cursor,
+        Some(ContextControl::Messages)
     ));
-    key(&mut idle, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!("unsent composer draft", idle.pane().draft.text());
-    assert!(idle.effects.iter().any(|job| matches!(job,
-        Job::Save(command) if matches!(command.action, Action::Advance)
-    )));
-
-    let mut cleaning = app();
-    load_snapshot(&mut cleaning, "idle", true);
-    cleaning.pane_mut().snapshot.as_mut().unwrap().cleaning_up = true;
-    assert!(
-        !cleaning
-            .contextual_controls()
-            .iter()
-            .any(|control| matches!(control, ContextControl::Continue { .. }))
-    );
-
-    let mut stale = app();
-    load_snapshot(&mut stale, "idle", true);
-    key(&mut stale, KeyCode::F(2), KeyModifiers::NONE);
-    stale.pane_mut().snapshot.as_mut().unwrap().pending[0]
-        .receipt
-        .command_id = "replacement-command".into();
-    key(&mut stale, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(!stale.effects.iter().any(|job| matches!(job,
-        Job::Save(command) if matches!(command.action, Action::Advance)
-    )));
-}
-
-#[test]
-fn continue_enter_preserves_composer_draft_and_revalidates_input_identity() {
-    let mut current = app();
-    load_snapshot(&mut current, "stopped", true);
-    current
-        .pane_mut()
-        .draft
-        .set_text("unsent composer draft".into());
-    key(&mut current, KeyCode::F(2), KeyModifiers::NONE);
-    assert!(current.pane().contextual_focus.active);
-    key(&mut current, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!("unsent composer draft", current.pane().draft.text());
-    assert!(current.effects.iter().any(|job| matches!(job,
-        Job::Save(command) if matches!(command.action, Action::Advance)
-    )));
-
-    let mut stale = app();
-    load_snapshot(&mut stale, "stopped", true);
-    key(&mut stale, KeyCode::F(2), KeyModifiers::NONE);
-    stale.pane_mut().snapshot.as_mut().unwrap().pending[0]
-        .receipt
-        .command_id = "replacement-command".into();
-    key(&mut stale, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(!stale.effects.iter().any(|job| matches!(job,
-        Job::Save(command) if matches!(command.action, Action::Advance)
-    )));
+    assert!(app.effects.is_empty());
 }
 
 #[test]
@@ -834,12 +668,12 @@ fn blocked_queue_shows_read_only_review_instead_of_continue() {
     }
     let wide = screen(&mut app, 86, 24);
     assert!(
-        wide.contains("1 saved · Tool result unknown · Review unconfirmed tool"),
+        wide.contains("1 saved · Tool result unknown · View blocked tool"),
         "{wide}"
     );
-    assert!(!wide.contains("Continue session"), "{wide}");
+    assert!(!wide.contains("Enter send queue"), "{wide}");
     let compact = screen(&mut app, 34, 20);
-    assert!(compact.contains("Review tool result"), "{compact}");
+    assert!(compact.contains("View tool"), "{compact}");
     assert!(compact.contains("1 saved"), "{compact}");
 
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
@@ -868,7 +702,7 @@ fn interrupt_with_unknown_receipt_checks_once_without_resubmitting_the_command()
     load_snapshot(&mut app, "interrupted", true);
     let pending = screen(&mut app, 86, 24);
     assert!(pending.contains("Check interrupt receipt"), "{pending}");
-    assert!(!pending.contains("Continue session"), "{pending}");
+    assert!(!pending.contains("Enter send queue"), "{pending}");
     app.effects.clear();
     app.pane_mut().contextual_focus.cursor = None;
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
@@ -889,7 +723,7 @@ fn interrupt_with_unknown_receipt_checks_once_without_resubmitting_the_command()
         })),
     ));
     let settled = screen(&mut app, 86, 24);
-    assert!(settled.contains("Continue session"), "{settled}");
+    assert!(settled.contains("Enter send queue"), "{settled}");
     assert!(!settled.contains("Check interrupt receipt"), "{settled}");
     assert_eq!(1, app.pane().deliveries.rows().len());
     assert!(

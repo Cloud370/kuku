@@ -706,7 +706,11 @@ impl State {
                 target_turn,
                 ..
             } => {
-                let snapshot = &mut self.agent_mut(&address)?.snapshot;
+                let turn = self.agent(&address)?.snapshot.turn;
+                self.values.release_turn(&address, turn);
+                let agent = self.agent_mut(&address)?;
+                agent.accepted.clear();
+                let snapshot = &mut agent.snapshot;
                 snapshot.turn = Some(target_turn);
                 snapshot.last_output = None;
                 snapshot.usage.latest_context = None;

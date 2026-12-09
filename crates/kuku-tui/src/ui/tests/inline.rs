@@ -86,17 +86,17 @@ fn interrupted_agent_can_show_and_confirm_withdrawal_of_a_blocking_agent_message
     load(&mut app, state.clone());
     app.effects.clear();
     app.open_history_jump();
-    assert!(app.modal.is_none());
+    assert!(
+        matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::HistoryJump)
+    );
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     let rendered = screen(&mut app, 112, 28);
     assert!(rendered.contains("Agent worker") && rendered.contains("A queued update"));
-    assert!(rendered.contains("Queued input blocks switching"));
     key(&mut app, KeyCode::Up, KeyModifiers::ALT);
     assert_eq!(
         Some("queued-agent-message"),
         app.pane().selected_queue_input.as_deref()
     );
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(app.modal.is_none());
     key(&mut app, KeyCode::Delete, KeyModifiers::NONE);
     let rendered = screen(&mut app, 60, 20);
     assert!(rendered.contains("Withdraw queued Agent message?"));
@@ -139,8 +139,8 @@ fn full_agent_queue_offers_removal_and_only_user_input_offers_editing() {
         entry.input.source = InputSource::Agent("worker".into());
     }
     load(&mut app, state.clone());
-    let title = super::super::delivery::lines(&app, 112, 6).lines[0].to_string();
-    assert!(title.contains("Del remove") && !title.contains("Enter edit"));
+    let title = screen(&mut app, 112, 28);
+    assert!(title.contains("Del remove") && !title.contains("E edit"));
     assert_eq!(app.queue_input_ids().count(), 128);
 
     let mut user = queued_state(&app, 129).pending.pop().unwrap();
@@ -149,11 +149,11 @@ fn full_agent_queue_offers_removal_and_only_user_input_offers_editing() {
     state.agent.pending_inputs += 1;
     state.pending.push(user);
     load(&mut app, state);
-    let title = super::super::delivery::lines(&app, 112, 6).lines[0].to_string();
-    assert!(title.contains("Enter edit"));
+    let title = screen(&mut app, 112, 28);
+    assert!(title.contains("E edit"));
     app.focus_queue_input("queue-0".into());
-    let title = super::super::delivery::lines(&app, 112, 6).lines[0].to_string();
-    assert!(!title.contains("Enter edit"), "{title}");
+    let title = screen(&mut app, 112, 28);
+    assert!(!title.contains("E edit"), "{title}");
 }
 
 #[test]
@@ -255,7 +255,7 @@ fn inline_queue_click_scroll_and_edit_keep_the_selected_identity() {
             .iter()
             .any(|(_, input_id)| input_id == "queue-2")
     );
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
         if matches!(&prompt.kind, PromptKind::QueuedInput { input_command_id, .. } if input_command_id == "queue-2")
             && prompt.editor.text() == "queued text 2"));

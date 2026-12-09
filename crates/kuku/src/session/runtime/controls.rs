@@ -13,8 +13,8 @@ use super::record::{
 use super::{AgentStatus, InputStatus, Receipt, Session, Withdrawal, ensure_open};
 
 struct CancelledTurn {
-    cancellable: Vec<(String, bool)>,
-    blocked: Option<String>,
+    cancellable: Vec<(String, &'static str)>,
+    blocked: Option<(String, String)>,
     started: bool,
     terminal: bool,
     stop_event_id: Option<u64>,
@@ -22,9 +22,9 @@ struct CancelledTurn {
 
 impl CancelledTurn {
     fn check_blocked(&self, address: &str, turn: u64) -> Result<()> {
-        if let Some(id) = &self.blocked {
+        if let Some((id, tool)) = &self.blocked {
             return Err(Error::InterruptedOpenTool(format!(
-                "agent '{address}' tool call '{id}' from turn {turn} has no confirmed result after cancellation"
+                "agent '{address}' tool {tool} ({id}) from turn {turn} has no confirmed result after cancellation"
             )));
         }
         Ok(())
@@ -37,14 +37,14 @@ pub(super) fn refresh_cancelled_turn_blocker(
     agent: &mut AgentState,
     through: u64,
 ) -> Result<()> {
-    if agent.snapshot.status == AgentStatus::Interrupted
-        && agent.discard_on_resume()
-        && !agent.accepted.is_empty()
-        && let Some(turn) = agent.snapshot.turn
-    {
-        let blocker = Session::cancelled_turn(events_path, address, turn, through)?
-            .check_blocked(address, turn)
-            .err();
+    if agent.snapshot.status == AgentStatus::Interrupted && agent.permission_reply.is_none() {
+        let turn = EventStore::latest_agent_turn(events_path, address)?;
+        let blocker = match turn.filter(|turn| *turn <= through) {
+            Some(turn) => Session::cancelled_turn(events_path, address, turn, through)?
+                .check_blocked(address, turn)
+                .err(),
+            None => None,
+        };
         if let Some(error) = blocker {
             agent.snapshot.resume_blocked = true;
             agent.snapshot.last_error = Some(error.to_string());
@@ -68,6 +68,87 @@ impl Session {
         address: &str,
         target_event_id: u64,
         expected_text: &str,
+        restore_files: bool,
+    ) -> Result<(Receipt, Vec<String>)> {
+        self.rewind_message_inner(
+            command_id,
+            address,
+            target_event_id,
+            Some(expected_text),
+            restore_files,
+        )
+    }
+
+    /// Rewind from a durable user message, pausing the selected execution if needed.
+    /// The receipt identifies the branch change. A supplied message must match
+    /// the stored text. File restoration requires a settled workspace.
+    pub async fn rewind_message_command(
+        &self,
+        command_id: &str,
+        address: &str,
+        target_event_id: u64,
+        expected_text: Option<&str>,
+        restore_files: bool,
+    ) -> Result<(Receipt, Vec<String>)> {
+        if !restore_files {
+            let command = command(
+                command_id,
+                address,
+                &(
+                    "rewind_message",
+                    address,
+                    target_event_id,
+                    expected_text,
+                    restore_files,
+                ),
+            )?;
+            let execution = {
+                let state = self.inner.state.lock().unwrap();
+                ensure_open(&state)?;
+                if let Some(receipt) = state.retry(command_id, &command.fingerprint)? {
+                    return Ok((
+                        receipt,
+                        state
+                            .message_rewind_warnings
+                            .get(command_id)
+                            .cloned()
+                            .unwrap_or_default(),
+                    ));
+                }
+                let store = EventStore::open(self.events_path())?;
+                let (_, controls) = store.rewind_facts(address, target_event_id)?;
+                rewind_target(
+                    &store,
+                    address,
+                    target_event_id,
+                    expected_text,
+                    &RewindVisibility::new(&controls),
+                )?;
+                let agent = state.agent(address)?;
+                agent.snapshot.execution_id.filter(|_| {
+                    matches!(
+                        agent.snapshot.status,
+                        AgentStatus::Running | AgentStatus::Waiting
+                    )
+                })
+            };
+            self.pause_for_history_switch(address, execution).await?;
+        }
+        self.rewind_message_inner(
+            command_id,
+            address,
+            target_event_id,
+            expected_text,
+            restore_files,
+        )
+    }
+
+    fn rewind_message_inner(
+        &self,
+        command_id: &str,
+        address: &str,
+        target_event_id: u64,
+        expected_text: Option<&str>,
         restore_files: bool,
     ) -> Result<(Receipt, Vec<String>)> {
         let command = command(
@@ -96,13 +177,7 @@ impl Session {
         let store = EventStore::open(self.events_path())?;
         let (after, controls) = store.rewind_facts(address, target_event_id)?;
         let visibility = RewindVisibility::new(&controls);
-        let turn = rewind_target(
-            &store,
-            address,
-            target_event_id,
-            Some(expected_text),
-            &visibility,
-        )?;
+        let turn = rewind_target(&store, address, target_event_id, expected_text, &visibility)?;
 
         let (removed_input_ids, abandoned_turn) =
             self.validate_message_rewind(&state, address, after, target_event_id, &visibility)?;
@@ -164,6 +239,12 @@ impl Session {
                 },
             )
         })?;
+        refresh_cancelled_turn_blocker(
+            self.events_path(),
+            address,
+            state.agent_mut(address)?,
+            u64::MAX,
+        )?;
         Ok((state.commands[command_id].1.clone(), warnings))
     }
 
@@ -183,16 +264,21 @@ impl Session {
                 Ok(())
             })?;
         }
-        let removed_input_ids = agent
+        let removed_input_ids: BTreeSet<_> = agent
             .accepted
             .iter()
             .map(|entry| &entry.input.command_id)
             .filter(|id| inputs.removed.contains(*id))
             .cloned()
             .collect();
-        if rewind_blocked_except(agent, &removed_input_ids) {
+        if agent.active_epoch.is_some()
+            || matches!(
+                agent.snapshot.status,
+                AgentStatus::Running | AgentStatus::Waiting
+            )
+        {
             return Err(Error::InvalidArgument(
-                "cannot rewind while this Agent is executing or has pending input".into(),
+                "cannot rewind while this Agent is executing or stopping".into(),
             ));
         }
         let abandoned_turn = agent.snapshot.turn.filter(|_| {
@@ -237,7 +323,7 @@ impl Session {
             &("cancel_execution", address, execution_id),
         )?;
         let receipt = self
-            .stop(address, Some((command, execution_id)), false)
+            .stop(address, Some((Some(command), execution_id)), false)
             .await?;
         Ok(receipt.expect("execution cancellation commits its caller-selected command"))
     }
@@ -259,7 +345,7 @@ impl Session {
             &("interrupt_execution", address, execution_id),
         )?;
         let receipt = self
-            .stop(address, Some((command, execution_id)), true)
+            .stop(address, Some((Some(command), execution_id)), true)
             .await?;
         Ok(receipt.expect("execution interruption commits its caller-selected command"))
     }
@@ -435,16 +521,23 @@ impl Session {
                 "agent '{address}' cleanup is still in progress"
             )));
         }
-        if paused
-            && agent.discard_on_resume()
-            && !agent.accepted.is_empty()
-            && let Some(turn) = agent.snapshot.turn
-        {
-            // A crash or cleanup failure may leave the cancelled Turn's
-            // permission requests and tool calls open in the log.
-            // Close them before admitting another input. An unresolved
-            // dispatched effect must block recovery without consuming the queue.
-            self.settle_cancelled_turn(address, turn)?;
+        if paused && agent.permission_reply.is_none() {
+            let latest = EventStore::latest_agent_turn(self.events_path(), address)?;
+            let discarded = agent
+                .snapshot
+                .turn
+                .filter(|_| agent.discard_on_resume() && !agent.accepted.is_empty());
+            if let Some(turn) = discarded {
+                self.settle_cancelled_turn(address, turn)?;
+            }
+            if let Some(turn) = latest.filter(|turn| Some(*turn) != discarded) {
+                // Check the same visible execution that query startup will use,
+                // before consuming an input or publishing an advance receipt.
+                let cancellation =
+                    Self::cancelled_turn(self.events_path(), address, turn, u64::MAX)?;
+                cancellation.check_blocked(address, turn)?;
+                self.settle_cancelled_calls(address, turn, &cancellation)?;
+            }
         }
         if paused || command.is_some() {
             self.commit(
@@ -461,25 +554,32 @@ impl Session {
 
     pub(super) fn settle_cancelled_turn(&self, address: &str, turn: u64) -> Result<()> {
         let cancellation = Self::cancelled_turn(self.events_path(), address, turn, u64::MAX)?;
-        let mut writer = EventStore::open(self.events_path())?;
-        for (id, dispatched) in &cancellation.cancellable {
-            let reason = if *dispatched {
-                "read-only agent wait cancelled after dispatch"
-            } else {
-                "pending action cancelled before dispatch"
-            };
-            let result = crate::tool::ToolResultEnvelope::cancelled(reason);
-            writer.append(cancelled_tool_result(address, turn, id, result)?)?;
-        }
+        self.settle_cancelled_calls(address, turn, &cancellation)?;
         cancellation.check_blocked(address, turn)?;
         if cancellation.started && !cancellation.terminal {
-            writer.append(EventPayload::TurnCancelled {
+            EventStore::open(self.events_path())?.append(EventPayload::TurnCancelled {
                 turn,
                 ts: timestamp()?,
                 conversation: address.into(),
                 reason: "user_cancelled".into(),
                 stop_event_id: cancellation.stop_event_id,
             })?;
+        }
+        Ok(())
+    }
+
+    fn settle_cancelled_calls(
+        &self,
+        address: &str,
+        turn: u64,
+        cancellation: &CancelledTurn,
+    ) -> Result<()> {
+        if !cancellation.cancellable.is_empty() {
+            let mut writer = EventStore::open(self.events_path())?;
+            for (id, reason) in &cancellation.cancellable {
+                let result = crate::tool::ToolResultEnvelope::cancelled(*reason);
+                writer.append(cancelled_tool_result(address, turn, id, result)?)?;
+            }
         }
         Ok(())
     }
@@ -492,10 +592,11 @@ impl Session {
     ) -> Result<CancelledTurn> {
         let mut cursor = turn;
         let mut open = BTreeMap::new();
-        let mut dispatched = BTreeMap::new();
+        let mut dispatched = BTreeMap::<String, String>::new();
         let mut started = false;
         let mut terminal = false;
         let mut stop_event_id = None;
+        let hidden = EventStore::agent_rewind_ranges(events_path, address, through)?;
         'scan: loop {
             let page = EventStore::read_page(events_path, cursor, 128)?;
             if page.is_empty() {
@@ -518,12 +619,19 @@ impl Session {
                         args,
                         ..
                     } if target == turn
+                        && crate::event::history::hidden_range(&hidden, event.id).is_none()
                         && conversation.as_deref().is_none_or(|agent| agent == address) =>
                     {
-                        open.insert(
-                            tool_call_id,
-                            tool == "list_agents" && args.get("wait_for").is_some(),
-                        );
+                        let reason = match tool.as_str() {
+                            "list_agents" if args.get("wait_for").is_some() => {
+                                Some("read-only agent wait cancelled after dispatch")
+                            }
+                            "read_output" | "search_output" => {
+                                Some("retained output lookup cancelled after dispatch")
+                            }
+                            _ => None,
+                        };
+                        open.insert(tool_call_id, (tool, reason));
                     }
                     EventPayload::ToolResult {
                         turn: target,
@@ -541,11 +649,15 @@ impl Session {
                             && value["agent"] == address =>
                     {
                         if let Some(id) = value["tool_call_id"].as_str() {
-                            let native_wait = value["tool"] == "list_agents";
+                            let tool = value["tool"].as_str().unwrap_or_default();
                             dispatched
                                 .entry(id.to_owned())
-                                .and_modify(|known| *known &= native_wait)
-                                .or_insert(native_wait);
+                                .and_modify(|known| {
+                                    if known != tool {
+                                        known.clear();
+                                    }
+                                })
+                                .or_insert_with(|| tool.to_owned());
                         }
                     }
                     EventPayload::TurnStarted {
@@ -574,15 +686,15 @@ impl Session {
         }
         let mut cancellable = Vec::new();
         let mut blocked = None;
-        for (id, native_wait) in open {
+        for (id, (tool, harmless)) in open {
             match dispatched.get(&id) {
-                None => cancellable.push((id, false)),
-                // This built-in is dispatched inline before adapters. Its wait
-                // only observes another agent; cancelling it cannot stop that agent.
-                Some(true) if native_wait => cancellable.push((id, true)),
-                Some(_) => {
-                    blocked.get_or_insert(id);
-                }
+                None => cancellable.push((id, "pending action cancelled before dispatch")),
+                Some(dispatched) => match harmless.filter(|_| dispatched == &tool) {
+                    Some(reason) => cancellable.push((id, reason)),
+                    None => {
+                        blocked.get_or_insert((id, tool));
+                    }
+                },
             }
         }
         Ok(CancelledTurn {
@@ -612,17 +724,19 @@ impl Session {
         Ok(key.map(|key| state.commands[&key].1.clone()))
     }
 
-    async fn stop(
+    pub(super) async fn stop(
         &self,
         address: &str,
-        expected: Option<(Command, u64)>,
+        expected: Option<(Option<Command>, u64)>,
         continue_queued: bool,
     ) -> Result<Option<Receipt>> {
         let (done, jobs, failure, receipt) = {
             let mut state = self.inner.state.lock().unwrap();
             ensure_open(&state)?;
             if let Some((command, execution)) = &expected {
-                if let Some(receipt) = state.retry(&command.command_id, &command.fingerprint)? {
+                if let Some(command) = command
+                    && let Some(receipt) = state.retry(&command.command_id, &command.fingerprint)?
+                {
                     return Ok(Some(receipt));
                 }
                 let agent = state.agent(address)?;
@@ -659,7 +773,8 @@ impl Session {
                         usage: agent.pending_usage(),
                     }
                 });
-            let command = expected.map(|(command, _)| command);
+            let stop_jobs = expected.is_none();
+            let command = expected.and_then(|(command, _)| command);
             let key = command.as_ref().map(|command| command.command_id.clone());
             let stopped = self
                 .commit(
@@ -680,7 +795,7 @@ impl Session {
             let failed_cleanup =
                 waiting_turn.and_then(|turn| self.settle_cancelled_turn(address, turn).err());
             let failure = stopped.or(failed_cleanup);
-            let jobs = if key.is_none() {
+            let jobs = if stop_jobs {
                 self.cancel_owned_jobs(address)
             } else {
                 Vec::new()

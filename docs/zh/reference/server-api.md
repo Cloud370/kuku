@@ -78,6 +78,7 @@
 | `reply_permission` | `request_id`、`allow` | 决定精确的待决授权。 |
 | `withdraw` | `input_command_id` | 撤回排队输入或返回其当前状态。 |
 | `replace_queued` | `input_command_id`、`text`、可选 `image_markers` | 替换排队消息的文本和附件，保留队列位置和投递时机。 |
+| `rewind_message` | `target_event_id`，可选 `text` 和 `restore_files` | 回到指定用户消息之前。传入的原文须与记录一致。 |
 | `history_jump` | `target_event_id`，可选 `file_restore` | 从该结算游标对应的已结束 Turn 续接所选 Agent 的对话。 |
 | `compact` | | 压缩所选空闲或已中断的 Agent 的较早上下文。通过 `compaction` 历史条目观察进度和结果。重试失败的压缩时使用新的命令 ID。 |
 | `restore_context` | | 撤销所选 Agent 最近一次仍生效的压缩，保留可见消息。 |
@@ -120,7 +121,7 @@
 
 `committed` 行包含 `id` 和 `kind`，适用时还包含 Agent 地址、对话条目或状态变更标记。`live` 行包含 `agent`、`execution_id`、`turn`、`cursor` 和临时 `event`。核对它们与当前视图的标识，收到正式结果后替换临时预览。`lagged` 行包含跳过的临时观察数 `skipped`。观察流还可以发送 `heartbeat` 或 `error` 行。观察落后后仍可读取持久状态。
 
-`GET /sessions/{id}/history/destinations` 接受 `workspace`、`agent` 和可选的 `before`、`limit`。响应包含从新到旧排序的 `points` 和排他的 `next_before` 游标。每个位置包含 `event_id`、持久 `turn`、显示轮次 `number`、可用的输入 `preview` 以及 `current_branch`。`can_continue` 为真时，可用 `event_id` 作为 `history_jump` 的目标。可用时，`prompt_event_id` 指向原始用户消息。用该事件 ID 调用草稿接口，可读取完整文本和图片，包括已保存的轮次。执行 `history_jump` 时，Agent 必须已结算且没有待处理输入。
+`GET /sessions/{id}/history/destinations` 接受 `workspace`、`agent` 和可选的 `before`、`limit`。响应包含从新到旧排序的 `points` 和排他的 `next_before` 游标。每个位置包含 `event_id`、持久 `turn`、显示轮次 `number`、可用的输入 `preview` 以及 `current_branch`。`can_continue` 为真时，可用 `event_id` 作为 `history_jump` 的目标。可用时，`prompt_event_id` 指向原始用户消息。用该事件 ID 调用草稿接口，可读取完整文本和图片，包括已保存的轮次。只切换对话时会按需暂停当前执行，并保留排队输入。
 
 `GET /sessions/{id}/history/destinations/{event_id}/files` 接受 `workspace` 和 `agent`，返回 `changes`、`skipped` 和方案 `fingerprint`。每项改动包含 `path`、`remove` 和 `lines`（增加、删除的行数，或 null）。将确认过的指纹传给 `history_jump.file_restore` 即可应用预览，省略该字段则保留文件。
 

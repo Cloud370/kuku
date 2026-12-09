@@ -160,16 +160,6 @@ fn rewinding_after_worker_loss_stays_sendable_after_reopen() {
                 AgentStatus::Interrupted,
                 session.agent("main").unwrap().status
             );
-            let older = session
-                .history_points("main", u64::MAX, 2)
-                .into_iter()
-                .find(|point| point.can_continue)
-                .unwrap();
-            assert!(
-                session
-                    .jump_history("older-while-pending", "main", older.event_id)
-                    .is_err()
-            );
             assert_eq!(
                 InputStatus::Accepted,
                 session.input_status("main", &original.command_id).unwrap()

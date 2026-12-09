@@ -55,9 +55,15 @@ struct ToolKey {
 }
 
 pub(super) fn reduce_lifecycle(events: &[StoredEvent]) -> LifecycleState {
+    reduce_lifecycle_events(filter_rolled_back_events(events))
+}
+
+pub(super) fn reduce_lifecycle_events<'a>(
+    events: impl IntoIterator<Item = &'a StoredEvent>,
+) -> LifecycleState {
     let mut tools = HashMap::<ToolKey, ToolLifecycle>::new();
 
-    for event in filter_rolled_back_events(events) {
+    for event in events {
         match &event.payload {
             EventPayload::ToolCall {
                 turn,
