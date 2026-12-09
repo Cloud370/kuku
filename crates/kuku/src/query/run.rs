@@ -66,6 +66,10 @@ impl Run {
     /// Cancel the current run, abort streaming, and close pending permissions.
     pub fn cancel(&mut self) {
         for slot in self.slots.values() {
+            if let Some(job) = &slot.job {
+                job.cancelling_flag()
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             slot.cancel.notify_one();
         }
         let (events_path, turn) = match std::mem::replace(&mut self.state, RunState::Done(None)) {

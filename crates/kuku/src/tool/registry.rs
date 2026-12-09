@@ -256,6 +256,7 @@ pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> 
         "properties": {
             "program": {"type": "string", "description": "Executable name or path. Prefix a path relative to cwd with './'."},
             "args": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Literal arguments to program."},
+            "timeout": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Optional deadline in seconds. The Session budget includes time spent waiting to start."},
             "cwd": {"type": "string", "default": ".", "description": "Optional absolute or workspace-relative working directory."}
         },
         "required": ["program"]
@@ -263,12 +264,12 @@ pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> 
     if session {
         schema["properties"]["background"] = serde_json::json!({
             "type":"boolean",
-            "description":"Return a Job handle if the command is still running after one second."
+            "description":"After the command starts, return a Job handle if it is still running after one second."
         });
         schema["properties"]["title"] = action_title_schema();
         return tool(
             "run_command",
-            r#"Run a program, for example {"program":"git","args":["status"]}. To run a shell script, pass its interpreter as program. The host controls process deadlines. A Job means the command is still running. Check the exit code when it finishes. Use read_output for more output."#,
+            r#"Run a program, for example {"program":"git","args":["status"]}. To run a shell script, pass its interpreter as program. The default deadline is 300 seconds including admission. Set timeout for a different budget within the host limit. Check the terminal outcome and exit code. Use read_output for more output."#,
             schema,
             false,
             80_000,
@@ -383,12 +384,13 @@ mod tests {
         );
         let session = run_command_definition(&[], true);
         assert!(prepare_command_args(&mut background, workspace.path(), &session).is_ok());
+        let mut bounded = json!({"program":"git","timeout":1});
+        assert!(prepare_command_args(&mut bounded, workspace.path(), &session).is_ok());
         background["background"] = json!("yes");
         assert!(prepare_command_args(&mut background, workspace.path(), &session).is_err());
         for (field, value) in [
             ("command", json!("git status")),
             ("shell", json!("sh")),
-            ("timeout", json!(1)),
             ("brief", json!("Git status")),
         ] {
             let mut args = minimal.clone();
@@ -399,13 +401,6 @@ mod tests {
                     .model_content
                     .contains(&format!("does not accept {field:?}"))
             );
-            if field == "timeout" {
-                assert!(
-                    result
-                        .model_content
-                        .contains("The host controls process deadlines.")
-                );
-            }
         }
     }
 

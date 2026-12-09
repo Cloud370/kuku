@@ -79,7 +79,7 @@ pub(super) fn make_test_pending(
         tool_registry_override: None,
         pending_events: std::collections::VecDeque::new(),
         pending_error: None,
-        waiting_for_job_input: false,
+        waiting_for_job_input: None,
         catalog: crate::prompt::builtin_prompt_catalog(),
         cancel_token,
         handoff_triggered: false,

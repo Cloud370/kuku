@@ -19,9 +19,9 @@ Creation, configuration, input delivery, replies, and targeted cancellation all 
 
 ## Background Jobs
 
-Long-running commands or workspace scripts can detach into a **Session Job**. A Job belongs to the Agent that started it, keeps running after the Turn finishes or clients disconnect (still using host resources), and honors any explicit process deadline. The foreground observation window decides when a tool returns a Job handle instead of blocking. [Tool arguments and Job handles](../reference/tools.md#session-jobs)
+Long-running commands or workspace scripts can detach into a **Session Job** after the process or script worker starts. The Job belongs to the initiating Agent and keeps the original execution deadline after a Turn finishes or a client disconnects. The foreground observation window decides when to return its handle. [Tool arguments and Job handles](../reference/tools.md#session-jobs)
 
-Hitting the observation window does not trigger a model request by itself. When the Job ends, the Session records its terminal state (non-zero exit or signal = failed) and delivers a bounded completion receipt plus any retained output ID to the owning Agent's inbox. The Agent picks it up at the next safe boundary without polling; clients render it as runtime feedback (not as a human rewind target) and can inspect or cancel live Jobs while the Session is open. [Terminal controls](../reference/cli.md#terminal-interface) · [SDK methods](../reference/sdk.md#workspace-execution)
+Hitting the observation window does not trigger a model request by itself. When the Job ends, the Session records its terminal state and delivers a bounded result plus any retained output ID to the owning Agent's inbox. An explicit `wait_job` or `cancel_job` can deliver that result instead. Deadline expiry cancels the owned work and records a timeout when cleanup is confirmed. The Agent picks it up at the next safe boundary without polling; clients render it as runtime feedback (not as a human rewind target) and can inspect or cancel live Jobs while the Session is open. [Terminal controls](../reference/cli.md#terminal-interface) · [SDK methods](../reference/sdk.md#workspace-execution)
 
 - A targeted stop of an Agent's current execution leaves detached Jobs running.
 - `Session::cancel(agent)` stops that Agent **and** cancels its Jobs.

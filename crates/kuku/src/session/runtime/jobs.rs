@@ -67,6 +67,7 @@ pub(crate) struct JobRequest {
     pub(crate) output_id: Option<String>,
     pub(crate) summary: String,
     pub(crate) started: Instant,
+    pub(crate) lifetime_ms: u64,
     pub(crate) cancelling: Arc<AtomicBool>,
     pub(crate) wait_tool_available: bool,
     pub(crate) blocks_next_step: bool,
@@ -362,27 +363,45 @@ impl Session {
         agent: &str,
         job_id: &str,
     ) -> Result<JobObservation> {
-        let changed = self
+        if let Some(done) = self.job_settlement(agent, job_id)?
+            && let Err(error) = await_job_cleanup(done).await
+        {
+            return self.wait_outcome(agent, job_id)?.ok_or(error);
+        }
+        if let Some(outcome) = self.wait_outcome(agent, job_id)? {
+            return Ok(outcome);
+        }
+        // Shutdown owns the workers after removing them from the live map.
+        let closing = self.inner.close_result.lock().unwrap().clone();
+        if let Some(mut closing) = closing {
+            let _ = closing.wait_for(Option::is_some).await;
+        }
+        self.wait_outcome(agent, job_id)?
+            .ok_or_else(|| interrupted_job(job_id))
+    }
+
+    fn job_settlement(
+        &self,
+        agent: &str,
+        job_id: &str,
+    ) -> Result<Option<watch::Receiver<CleanupOutcome>>> {
+        let state = self.inner.state.lock().unwrap();
+        state.agent(agent)?;
+        if state.jobs.get(agent, job_id)?.status != JobStatus::Running {
+            return Ok(None);
+        }
+        let worker = self
             .inner
-            .writer
+            .job_workers
             .lock()
             .unwrap()
-            .as_ref()
-            .map(|writer| writer.changed());
-        let Some(changed) = changed else {
-            return self
-                .wait_outcome(agent, job_id)?
-                .ok_or_else(|| interrupted_job(job_id));
-        };
-        loop {
-            let notified = changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(snapshot) = self.wait_outcome(agent, job_id)? {
-                return Ok(snapshot);
-            }
-            notified.await;
+            .get(job_id)
+            .map(|worker| worker.done.clone());
+        if worker.is_none() && !state.closing {
+            self.ensure_journal_healthy()?;
+            return Err(interrupted_job(job_id));
         }
+        Ok(worker)
     }
 
     /// Request cancellation of one owned Job and await its terminal cleanup.
@@ -516,6 +535,7 @@ impl Session {
         agent: &str,
         execution_id: u64,
         turn: u64,
+        job_id: &str,
     ) -> Result<()> {
         let changed = self
             .inner
@@ -525,6 +545,17 @@ impl Session {
             .as_ref()
             .map(|writer| writer.changed())
             .ok_or(Error::ExecutionNotActive(execution_id))?;
+        let done = self.job_settlement(agent, job_id)?;
+        let settled = async {
+            if let Some(done) = done
+                && let Err(error) = await_job_cleanup(done).await
+                && self.wait_outcome(agent, job_id)?.is_none()
+            {
+                return Err(error);
+            }
+            Ok(())
+        };
+        tokio::pin!(settled);
         loop {
             let notified = changed.notified();
             tokio::pin!(notified);
@@ -543,7 +574,10 @@ impl Session {
                     return Ok(());
                 }
             }
-            notified.await;
+            tokio::select! {
+                _ = &mut notified => {},
+                result = &mut settled => return result,
+            }
         }
     }
 
@@ -552,7 +586,7 @@ impl Session {
         request: JobRequest,
         cancel: Arc<Notify>,
         completion: impl FnOnce() -> F,
-    ) -> Result<ToolResultEnvelope>
+    ) -> Result<(String, ToolResultEnvelope)>
     where
         F: Future<Output = ToolResultEnvelope> + Send + 'static,
     {
@@ -586,7 +620,7 @@ impl Session {
         let mut workers = self.inner.job_workers.lock().unwrap();
         workers.retain(|_, worker| !worker.join.is_finished());
         workers.insert(
-            id,
+            id.clone(),
             JobWorker {
                 agent: request.agent,
                 cancel,
@@ -595,7 +629,7 @@ impl Session {
                 join,
             },
         );
-        Ok(envelope)
+        Ok((id, envelope))
     }
 
     pub(super) fn recover_jobs(&self) -> Result<()> {
@@ -658,14 +692,13 @@ impl Session {
             "tool": request.tool,
             "title": title,
             "elapsed_ms": elapsed_ms(request.started),
+            "timeout_ms": request.lifetime_ms,
             "output_id": request.output_id,
         });
         let mut model_view = facts.clone();
+        model_view["completion_delivery"] = json!("automatic");
         if request.wait_tool_available {
-            let args = json!({"job_id": id});
-            model_view["guidance"] = json!(format!(
-                "Call wait_job({args}) when the next step needs this Job's finished result."
-            ));
+            model_view["wait_tool"] = json!({"name":"wait_job","arguments":{"job_id":id}});
         }
         if request.blocks_next_step {
             facts["blocks_next_step"] = json!(true);
@@ -867,6 +900,7 @@ impl JobIndex {
                 .into(),
                 summary: bounded(summary, MAX_JOB_SUMMARY_BYTES).into(),
                 elapsed_ms: None,
+                timeout_ms: data["timeout_ms"].as_u64(),
                 output_id: data["output_id"].as_str().map(str::to_owned),
                 started_at: event.id,
                 finished_at: None,
@@ -997,9 +1031,7 @@ fn missing_job_result(id: &str) -> Error {
 }
 
 fn interrupted_job(id: &str) -> Error {
-    Error::InterruptedOpenTool(format!(
-        "job '{id}' has no confirmed result after the Session writer closed"
-    ))
+    Error::InterruptedOpenTool(format!("job '{id}' has no confirmed terminal result"))
 }
 
 fn hydrate_job(events_path: &Path, mut snapshot: JobSnapshot) -> Result<JobObservation> {

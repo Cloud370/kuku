@@ -34,6 +34,143 @@ const STDERR: &str = concat!(
     "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
 );
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn commands_queued_past_the_admission_budget_do_not_become_jobs() {
+    let server = MockServer::start_async().await;
+    let capacity = kuku::WorkspaceExecutionHost::new(1, 1).unwrap();
+    let mut holder = Fixture::new(&server, "/admission-holder", 20_000);
+    holder.options.workspace_host = capacity.clone();
+    let (_start, _end) = model_fixture(
+        &server,
+        "/admission-holder",
+        "run_command",
+        command_args(false),
+    )
+    .await;
+    let holder_session = holder.open().await;
+    submit(&holder_session);
+    wait_until(|| holder.workspace.join("attempts.txt").is_file()).await;
+
+    let mut queued = Fixture::new(&server, "/admission-queued", 20);
+    queued.options.workspace_host = capacity;
+    queued.options.limits.job_admission_timeout_ms = std::num::NonZeroU64::new(150).unwrap();
+    let (request, reply) = model_fixture(
+        &server,
+        "/admission-queued",
+        "run_command",
+        command_args(false),
+    )
+    .await;
+    let queued_session = queued.open().await;
+    let mut observer = queued_session.observe(0);
+    submit(&queued_session);
+    let result = committed(&mut observer, |payload| {
+        matches!(payload, EventPayload::ToolResult { tool_call_id, .. } if tool_call_id == CALL)
+    }).await;
+    let EventPayload::ToolResult {
+        status,
+        summary,
+        structured: Some(facts),
+        ..
+    } = result.payload
+    else {
+        panic!("missing command admission result");
+    };
+    assert_eq!("error", status);
+    assert!(summary.contains("before execution started"), "{summary}");
+    assert_eq!(true, facts["timed_out"]);
+    assert!(queued_session.jobs(AGENT).unwrap().is_empty());
+    assert!(!queued.workspace.join("attempts.txt").exists());
+    wait_until(|| queued_session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    request.assert_hits_async(1).await;
+    reply.assert_hits_async(1).await;
+    queued_session.close().await.unwrap();
+    holder.release();
+    holder_session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn promoted_commands_and_scripts_expire_and_deliver_once_without_polling() {
+    let server = MockServer::start_async().await;
+    for (route, tool, mut args) in [
+        ("/expires-command", "run_command", command_args(false)),
+        ("/expires-script", "run_js", script_args(false)),
+    ] {
+        let fixture = Fixture::new(&server, route, 180);
+        args["timeout"] = json!(2);
+        let (marker, partial) = if cfg!(windows) {
+            (
+                ">>attempts.txt echo started\r\n",
+                "echo partial fixture output\r\n",
+            )
+        } else {
+            (
+                "printf '%s\\n' started >> attempts.txt\n",
+                "printf '%s\\n' 'partial fixture output'\n",
+            )
+        };
+        fs::write(
+            fixture.workspace.join(GATE_FILE),
+            GATE_SCRIPT.replacen(marker, &format!("{marker}{partial}"), 1),
+        )
+        .unwrap();
+        let (request, reply) = model_fixture(&server, route, tool, args).await;
+        let session = fixture.open().await;
+        let mut observer = session.observe(0);
+        submit(&session);
+        let (_, running) = first_result(&mut observer).await;
+        let id = job_id(&running);
+        assert_eq!(running["timeout_ms"], 2000);
+        assert!(running["blocks_next_step"] == true);
+        let terminal = tokio::time::timeout(TEST_WAIT, session.wait_job(AGENT, id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal.status, JobStatus::TimedOut, "{terminal:?}");
+        let result = terminal.result.unwrap();
+        assert!(!result.cleanup_incomplete, "{result:?}");
+        let facts = result.structured.unwrap();
+        assert_eq!(true, facts["timed_out"]);
+        if tool == "run_command" {
+            assert_eq!("timed_out", facts["termination"]);
+            let output = session
+                .read_output(
+                    terminal.output_id.as_deref().unwrap(),
+                    &OutputRead::default(),
+                )
+                .unwrap();
+            assert!(
+                output
+                    .segments
+                    .iter()
+                    .any(|part| part.text.contains("partial fixture output"))
+            );
+        }
+        wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+        reply.assert_hits_async(1).await;
+        request.assert_hits_async(1).await;
+        let requests = wire_requests(route);
+        assert_eq!(2, requests.len());
+        assert_eq!(
+            requests[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with("<kuku_job_result>"))
+                })
+                .count(),
+            1
+        );
+        assert_one_completion(&session, id);
+        fixture.assert_launch_with_timeout((tool == "run_command").then_some(2));
+        session.close().await.unwrap();
+    }
+}
+
 #[cfg(windows)]
 const GATE_FILE: &str = "fixture.cmd";
 #[cfg(windows)]
@@ -135,6 +272,10 @@ impl Fixture {
     }
 
     fn assert_launch(&self) {
+        self.assert_launch_with_timeout(None);
+    }
+
+    fn assert_launch_with_timeout(&self, timeout: Option<u64>) {
         let attempts = fs::read_to_string(self.workspace.join("attempts.txt")).unwrap();
         assert_eq!(vec!["started"], attempts.lines().collect::<Vec<_>>());
         let recorded = self.authorizer.0.lock().unwrap();
@@ -149,7 +290,10 @@ impl Fixture {
         let expected = command_args(false);
         assert_eq!(expected["program"], authorization.args["program"]);
         assert_eq!(expected["args"], authorization.args["args"]);
-        assert!(authorization.args.get("timeout").is_none());
+        assert_eq!(
+            timeout,
+            authorization.args.get("timeout").and_then(Value::as_u64)
+        );
     }
 }
 
@@ -828,12 +972,10 @@ async fn explicit_background_returns_before_foreground_deadline_and_can_be_cance
         let facts: Value = serde_json::from_str(tool_result["content"].as_str().unwrap()).unwrap();
         assert_eq!(id, facts["job_id"]);
         assert_eq!("cancel", facts["on_session_close"]);
+        assert_eq!(facts["completion_delivery"], "automatic");
         assert_eq!(
-            facts["guidance"],
-            format!(
-                "Call wait_job({}) when the next step needs this Job's finished result.",
-                json!({"job_id": id}),
-            )
+            facts["wait_tool"],
+            json!({"name":"wait_job","arguments":{"job_id":id}})
         );
     }
 }
@@ -934,7 +1076,7 @@ fn check_first_request(body: &Value) {
         command["description"]
             .as_str()
             .unwrap()
-            .contains("The host controls process deadlines.")
+            .contains("The default deadline is 300 seconds including admission.")
     );
     assert_eq!(
         "boolean",
@@ -952,6 +1094,7 @@ fn check_first_request(body: &Value) {
         "background",
         "cwd",
         "program",
+        "timeout",
         "title"
     ]));
     let script = tool("run_js");
@@ -973,7 +1116,7 @@ fn check_first_request(body: &Value) {
         "tools.run_command(",
         "Set background:true on the outer run_js call",
         "Set title on the outer run_js call",
-        "The host controls process deadlines.",
+        "Set timeout in seconds within the host limit",
         "exit_code",
         "stdout",
         "stderr",

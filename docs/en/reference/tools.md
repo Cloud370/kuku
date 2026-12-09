@@ -19,8 +19,8 @@ This page describes the default public Session tool surface used by CLI and serv
 | `edit_file` | `path`, `old_text`, `new_text` | `replace_all`, `expected_version`, `brief` | `edit` |
 | `write_file` | `path`, `content` | `expected_version`, `brief` | `edit` |
 | `remove_file` | `path` | `expected_version`, `brief` | `edit` |
-| `run_command` | `program` | `args`, `cwd`, `background`, `title` | `command` |
-| `run_js` | `code` | `background`, `title` | `execute` |
+| `run_command` | `program` | `args`, `cwd`, `background`, `timeout`, `title` | `command` |
+| `run_js` | `code` | `background`, `timeout`, `title` | `execute` |
 | `list_jobs` | none | `before` | `session` |
 | `wait_job` | `job_id` | none | `session` |
 | `cancel_job` | `job_id` | none | `session` |
@@ -108,7 +108,7 @@ The default Session preview is bounded to 8 KiB, including its summary and retai
 
 ## Session Jobs
 
-A top-level `run_command` or `run_js` returns its outcome when it settles within the observation window. The default foreground window is 10 seconds. Use `background: true` for a one-second window and continue independent work if the call returns a Job. If execution is still running at the boundary, the tool returns a handle with `structured.kind: "job"` and `structured.job_id`. The handle includes `on_session_close: "cancel"` in both the model result and the structured facts.
+A top-level `run_command` or `run_js` returns its outcome when it settles within the observation window, which starts once the process or script worker starts. The default foreground window is 10 seconds. Use `background: true` for a one-second window and continue independent work if the call returns a Job. If execution is still running at the boundary, the tool returns a handle with `structured.kind: "job"` and `structured.job_id`. The handle includes `on_session_close: "cancel"` and the original budget in `timeout_ms`. Use `timeout` in seconds to request a different budget within the host limit. A deadline with confirmed cleanup produces `timed_out`.
 
 [Job lifetime and result delivery](../how-it-works/sessions.md#background-jobs) · [Permissions](../how-it-works/permissions.md)
 
@@ -128,7 +128,7 @@ Most host methods return `{status, result, truncated}`. Check for `status: "ok"`
 
 Return a small JSON value to give the model the evidence it needs. A script that finishes without a value can use `console.log(...values)` to return bounded text. An explicit value, including `null`, takes precedence. To process large captures, iterate `tools.output_lines({id, stream: "stdout"})` and keep only the state needed for the computation. The original bytes remain available through [retained output](#retained-tool-output). Each call owns its JavaScript variables until it finishes. Persist selected results as a [named value](#named-session-values) or write a requested deliverable to the workspace.
 
-`await tools.run_command({program, args?, cwd?})` waits for the command to settle. To detach the script, set `background: true` on the outer `run_js` call. A process exit with an integer code resolves to `{exit_code, duration_ms, capture_complete, output_ref, stdout, stderr}`, including on nonzero exit. Actions such as a denied dispatch, a launch failure, a timeout or cancellation reject with an error. The error includes `status` and carries `termination`, `signal`, or `output_ref` when available. A native launch failure also carries a bounded `program` label, which can appear with the termination in the script’s recovery evidence.
+`await tools.run_command({program, args?, cwd?, timeout?})` waits for the command to settle. To detach the script, set `background: true` on the outer `run_js` call. A process exit with an integer code resolves to `{exit_code, duration_ms, capture_complete, output_ref, stdout, stderr}`, including on nonzero exit. Actions such as a denied dispatch, a launch failure, a timeout or cancellation reject with an error. The error includes `status` and carries `termination`, `signal`, or `output_ref` when available. A native launch failure also carries a bounded `program` label, which can appear with the termination in the script’s recovery evidence.
 
 For either stream, `await run.stdout.text()` reads the complete decoded text up to 1 MiB, and `await run.stdout.json()` parses that text as JSON. Use `for await (const line of run.stderr.lines())` to stream decoded text without LF or CRLF terminators. Lines can contain up to 128 KiB each. The helpers reject incomplete or lossy output. Use `tools.output_chunks({id: run.output_ref.id})` to inspect retained partial output or raw bytes. Reads that page through retained output use the authorized `read_output` method.
 

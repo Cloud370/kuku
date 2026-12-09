@@ -865,7 +865,7 @@ def windows_diagnostic(client):
         request = client.provider.next(prompt)
         schema = next(tool["input_schema"] for tool in request.request["tools"] if tool["name"] == "run_command")
         assert schema["required"] == ["program"], schema
-        assert set(schema["properties"]) == {"program", "args", "cwd", "background", "title"}, schema
+        assert set(schema["properties"]) == {"program", "args", "cwd", "background", "timeout", "title"}, schema
         request.tool("run_command", "missing-example", program="cmd.exe", args=["/D", "/S", "/C", command])
         result = client.provider.next("missing-example")
         assert diagnostic in json.dumps(result.request, ensure_ascii=False)

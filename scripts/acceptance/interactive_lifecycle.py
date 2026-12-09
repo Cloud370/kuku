@@ -23,6 +23,7 @@ def lifecycle_checks(binary, bridge, directory):
     cases.extend((name, lambda name=name, operation=operation: configured(name, operation))
                  for name, operation in (
                      ("background-job", background_job_recovery),
+                     ("background-job-timeout", background_job_timeout),
                      ("defaults", persistent_model_default),
                      ("model-search", model_picker_search),
                      ("keyboard-queue", keyboard_queue_withdrawal),
@@ -97,6 +98,43 @@ def background_job_recovery(client, *, explicit=False):
         terminal.expect(final)
         verify_restored_tool(terminal, completed.completed_job, None)
         terminal.exit_cleanly()
+    client.provider.assert_idle()
+
+
+def background_job_timeout(client):
+    workspace = client.workspace("work-background-timeout")
+    prompt = "Run a background command with a deadline"
+    final = "The background command timed out once."
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        terminal.submit(prompt)
+        client.gated_tool(workspace, client.provider.next(prompt), "bounded-command", background=True, timeout=4)
+        pending = client.provider.next("bounded-command")
+        handle = json.loads(pending.tool_result("bounded-command")["content"])
+        assert handle["completion_delivery"] == "automatic" and handle["timeout_ms"] == 4000
+        job_id = handle["job_id"]
+        pending.tool("wait_job", "wait-bounded-command", job_id=job_id)
+        terminal.expect(f"Waiting for {job_id}")
+        finished = client.provider.next("wait-bounded-command")
+        assert "timed out" in finished.tool_result("wait-bounded-command")["content"].lower()
+        assert all("<kuku_job_result>" not in json.dumps(message["content"])
+                   for message in finished.request["messages"] if message["role"] == "user"), (
+            "Job outcome was delivered twice"
+        )
+        finished.text(final)
+        terminal.expect(final, state="Finished")
+        terminal.press("/jobs\r")
+        terminal.expect("Background jobs", also=("Timed out", job_id))
+        terminal.press("\x1b")
+        terminal.expect(final, absent=("Background jobs",))
+        terminal.exit_cleanly()
+    session = client.session(workspace)
+    query = urlencode({"workspace": workspace, "agent": "main"})
+    job = client.request("GET", f"/sessions/{session}/jobs/{job_id}?{query}").as_json()
+    assert job["status"] == "timed_out" and job["finished_at"] is not None
+    facts = job["result"]["structured"]
+    assert facts["termination"] == "timed_out" and facts["capture_complete"], facts
+    assert not (workspace / "tool-result.txt").exists()
     client.provider.assert_idle()
 
 

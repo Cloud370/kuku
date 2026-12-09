@@ -910,7 +910,7 @@ class InstalledClient:
         assert current["pid"] == connection["pid"], "Managed service PID changed"
         assert current["instance_id"] == connection["instance_id"], "Managed service identity changed"
 
-    def gated_tool(self, workspace, call, call_id, *, executable=None, background=False):
+    def gated_tool(self, workspace, call, call_id, *, executable=None, background=False, timeout=None):
         if executable is None:
             fixture = workspace / f"fixture-command{EXE}"
             shutil.copy2(self.bridge, fixture)
@@ -918,7 +918,8 @@ class InstalledClient:
         else:
             program = str(executable)
         self.tool_workspaces.append(workspace)
-        call.tool("run_command", call_id, program=program, args=["--gated-tool"], background=background)
+        limits = {} if timeout is None else {"timeout": timeout}
+        call.tool("run_command", call_id, program=program, args=["--gated-tool"], background=background, **limits)
         eventually("gated tool dispatch", lambda: (workspace / "tool-attempts.txt").exists())
 
     def completed_tool(self, workspace, call_id):

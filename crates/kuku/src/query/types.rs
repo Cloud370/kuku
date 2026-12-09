@@ -381,7 +381,7 @@ pub(super) struct PendingRun {
     pub(super) catalog: crate::prompt::PromptCatalog,
     pub(super) pending_events: std::collections::VecDeque<UiEvent>,
     pub(super) pending_error: Option<Error>,
-    pub(super) waiting_for_job_input: bool,
+    pub(super) waiting_for_job_input: Option<String>,
     pub(super) cancel_token: Arc<tokio::sync::Notify>,
     pub(super) handoff_triggered: bool,
     pub(super) handoff_keep_turns: usize,

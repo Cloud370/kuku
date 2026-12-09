@@ -161,6 +161,14 @@ impl ToolIoObserver {
         self.publish(ToolIoPhase::Executing);
     }
 
+    pub(crate) fn waiting_for_capacity(&self) {
+        self.publish(ToolIoPhase::WaitingForCapacity);
+    }
+
+    pub(crate) fn waiting_for_worker(&self) {
+        self.publish(ToolIoPhase::WaitingForWorker);
+    }
+
     pub(crate) fn confirming_after_timeout(&self) {
         self.publish(ToolIoPhase::ConfirmingAfterTimeout);
     }
@@ -174,7 +182,7 @@ impl ToolIoObserver {
             Err(TryAcquireError::Closed) => None,
             Err(TryAcquireError::NoPermits) => {
                 if let Some(observer) = observer {
-                    observer.publish(ToolIoPhase::WaitingForCapacity);
+                    observer.waiting_for_capacity();
                 }
                 capacity.acquire_owned().await.ok()
             }
@@ -187,7 +195,7 @@ impl ToolIoObserver {
         operation: impl FnOnce(Option<&Self>) -> T + Send + 'static,
     ) -> JoinHandle<T> {
         if let Some(observer) = &observer {
-            observer.publish(ToolIoPhase::WaitingForWorker);
+            observer.waiting_for_worker();
         }
         tokio::task::spawn_blocking(move || {
             let _permit = permit;

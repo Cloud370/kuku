@@ -47,6 +47,7 @@ pub(crate) async fn execute(
     let cancelling = cancellation.notified();
     tokio::pin!(cancelling);
     let execution = Arc::new(ScriptExecution::new(limits, host_capacity.clone()));
+    host.waiting_for_capacity();
     let admission = tokio::select! {
         biased;
         _ = &mut cancelling => return result(Finish::Cancelled, &execution, false),
@@ -61,6 +62,10 @@ pub(crate) async fn execute(
     let can_read_output = methods
         .iter()
         .any(|method| method.name == ScriptOperation::ReadOutput.name());
+    host.waiting_for_worker();
+    if !host.can_start() {
+        return ToolResultEnvelope::admission_timeout();
+    }
     let worker = match Worker::start(code, methods, execution.clone(), permit) {
         Ok(worker) => worker,
         Err(error) => {
@@ -71,6 +76,7 @@ pub(crate) async fn execute(
             );
         }
     };
+    host.started();
     let finish = worker
         .drive(host.clone(), execution.clone(), cancelling.as_mut())
         .await;

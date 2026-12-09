@@ -860,6 +860,7 @@ pub(crate) fn job_status_label(status: JobStatus) -> &'static str {
         JobStatus::Running => "Running",
         JobStatus::Completed => "Completed",
         JobStatus::Failed => "Failed",
+        JobStatus::TimedOut => "Timed out",
         JobStatus::Cancelled => "Cancelled",
         JobStatus::Interrupted => "Interrupted",
     }
@@ -917,6 +918,11 @@ pub(crate) fn job_detail(job: &JobSnapshot) -> String {
     );
     if let Some(ms) = job.elapsed_ms {
         detail.push_str(&format!(" · {}", format_duration_ms(ms)));
+    }
+    if job.status == JobStatus::Running
+        && let Some(ms) = job.timeout_ms
+    {
+        detail.push_str(&format!(" / {} deadline", format_duration_ms(ms)));
     }
     if let Some(result) = &job.result {
         if let Some(facts) = &result.structured {

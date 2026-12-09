@@ -35,7 +35,7 @@ impl JobNotice {
         let color = match status {
             Some(JobStatus::Completed) => SUCCESS,
             Some(JobStatus::Failed) => ERROR,
-            Some(JobStatus::Cancelled | JobStatus::Interrupted) => WARNING,
+            Some(JobStatus::TimedOut | JobStatus::Cancelled | JobStatus::Interrupted) => WARNING,
             _ => MUTED,
         };
         let command = entry.details.get("command");

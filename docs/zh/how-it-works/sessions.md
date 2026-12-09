@@ -19,9 +19,9 @@ Agent 在 Session 内使用扁平、稳定的地址（如 `main`、`reviewer`、
 
 ## 后台 Job
 
-耗时较长的命令或工作区脚本可以转成 **Session Job**。Job 归发起它的 Agent 所有，在当前 Turn 结束或客户端断开后仍会继续运行（并占用宿主资源），显式设置的进程截止时间照常生效。前台观察窗口决定了工具何时返回 Job 句柄而不继续阻塞。[工具参数与 Job 句柄](../reference/tools.md#session-job)
+耗时较长的命令或工作区脚本在进程或脚本 worker 启动后可以转成 **Session Job**。Job 归发起它的 Agent 所有，当前 Turn 结束或客户端断开后仍沿用原执行的截止时间。前台观察窗口决定何时返回 Job 句柄。[工具参数与 Job 句柄](../reference/tools.md#session-job)
 
-单单到了观察时限不会触发模型请求。Job 结束时，Session 记下终态（非零退出码或被信号杀死即标为失败），并把有界结果和保留输出 ID 投递进所属 Agent 的收件箱。Agent 在下一个安全边界就能接纳结果，无需轮询；客户端把它渲染为运行时反馈（不作为消息回退目标），Session 打开期间随时可以查看或取消指定 Job。[终端界面](../reference/cli.md#终端界面) · [SDK 方法](../reference/sdk.md#工作区执行)
+单单到了观察时限不会触发模型请求。Job 结束时，Session 记下终态，并把有界结果和保留输出 ID 投递进所属 Agent 的收件箱。显式 `wait_job` 或 `cancel_job` 也可以完成这次结果交付。到期会取消所拥有的工作，清理确认后记录超时。Agent 在下一个安全边界就能接纳结果，无需轮询；客户端把它渲染为运行时反馈（不作为消息回退目标），Session 打开期间随时可以查看或取消指定 Job。[终端界面](../reference/cli.md#终端界面) · [SDK 方法](../reference/sdk.md#工作区执行)
 
 - 定向停止当前 Agent 执行，不会杀死已经分离的 Job。
 - `Session::cancel(agent)` 会停止该 Agent **并**取消其名下所有 Job。

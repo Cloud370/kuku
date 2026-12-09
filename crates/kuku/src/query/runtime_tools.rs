@@ -859,7 +859,7 @@ pub(super) async fn execute(
     ))
 }
 
-fn tool_io_observer(
+pub(super) fn tool_io_observer(
     pending: &PendingRun,
     id: &str,
 ) -> Option<std::sync::Arc<crate::session::runtime::ToolIoObserver>> {
@@ -1017,6 +1017,17 @@ async fn prepare(
     {
         return Err(Error::InvalidArgument(
             "background must be a boolean".into(),
+        ));
+    }
+    if queued.tool_call.name == "run_js"
+        && queued.tool_call.args.get("timeout").is_some_and(|value| {
+            !value
+                .as_u64()
+                .is_some_and(|seconds| (1..=u64::from(u32::MAX)).contains(&seconds))
+        })
+    {
+        return Err(Error::InvalidArgument(
+            "timeout must be a positive 32-bit integer in seconds".into(),
         ));
     }
     let agent = pending.conversation.as_str();

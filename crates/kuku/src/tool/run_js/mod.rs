@@ -115,7 +115,8 @@ pub(crate) fn definition() -> ToolDefinition {
             "type":"object",
             "properties":{
                 "code":{"type":"string","minLength":1,"description":"JavaScript async function body with a JSON return value."},
-                "background":{"type":"boolean","default":false,"description":"Return a Job handle if the script is still running after one second."},
+                "background":{"type":"boolean","default":false,"description":"After the script worker starts, return a Job handle if it is still running after one second."},
+                "timeout":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Optional total lifetime in seconds including time waiting for the worker or host operations. Defaults to 300 within the host limit."},
                 "title":crate::tool::registry::action_title_schema()
             },
             "required":["code"],

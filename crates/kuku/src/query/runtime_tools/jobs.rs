@@ -25,7 +25,7 @@ pub(super) fn list_definition() -> ToolDefinition {
 pub(super) fn wait_definition() -> ToolDefinition {
     let mut tool = super::definition(
         "wait_job",
-        "Wait for one of your Session Jobs when your next action needs its result. Returns the final status and a bounded completion receipt with retained output references when available.",
+        "Subscribe to the terminal result of one Session Job when your next action needs that result. Other Jobs deliver their completion automatically. Returns the final status and a bounded completion receipt with retained output references when available.",
         job_schema(),
     );
     tool.read_only = true;

@@ -17,7 +17,7 @@ use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Error, Result, Session};
 
 use super::helpers::{display_summary, now_timestamp, permission_candidate};
-use super::job_slots::ForegroundJob;
+use super::job_slots::{ForegroundJob, JobExecution};
 use super::types::{
     ExecSlot, PendingRun, PermissionRequest, QueuedToolCall, SlotEvent, ToolKind, WorkspaceAccess,
 };
@@ -39,7 +39,9 @@ pub(super) fn spawn(
     };
     let limits = pending.query.runtime_limits.workspace_script.clone();
     let host_capacity = session.workspace_execution_host();
+    let job_execution = job.execution();
     let host = Arc::new(WorkspaceHost {
+        job: job_execution.clone(),
         owner: ScriptOwner {
             detached: job.detached_flag(),
             cancelling: job.cancelling_flag(),
@@ -81,12 +83,20 @@ pub(super) fn spawn(
     let stop = cancel.clone();
     tokio::spawn(async move {
         let outcome = match code {
-            Some(code) => run_js::execute(code, host, limits, host_capacity, stop).await,
+            Some(code) => {
+                job_execution
+                    .run(
+                        &stop,
+                        run_js::execute(code, host, limits, host_capacity, stop.clone()),
+                    )
+                    .await
+            }
             None => ToolResultEnvelope::error(
                 "missing script code",
                 "run_js requires a JavaScript function body in code",
             ),
         };
+        job_execution.finish_observation();
         let _ = completion.send(SlotEvent::Done(outcome));
     });
     Ok(ExecSlot {
@@ -120,6 +130,7 @@ fn selected_methods(pending: &PendingRun) -> Vec<ToolDefinition> {
 }
 
 struct WorkspaceHost {
+    job: JobExecution,
     owner: ScriptOwner,
     actions: WorkspaceActions,
     host_result_limit: usize,
@@ -134,6 +145,20 @@ struct WorkspaceHost {
 }
 
 impl ScriptHost for WorkspaceHost {
+    fn waiting_for_capacity(&self) {
+        self.job.waiting_for_capacity();
+    }
+
+    fn waiting_for_worker(&self) {
+        self.job.waiting_for_worker();
+    }
+    fn can_start(&self) -> bool {
+        self.job.can_start()
+    }
+
+    fn started(&self) {
+        self.job.admitted();
+    }
     fn output_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.actions.io_limits.output_timeout_ms.get())
     }

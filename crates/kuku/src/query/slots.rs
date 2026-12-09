@@ -237,23 +237,35 @@ pub(super) fn spawn_command_slot(
     let (job, completion) = job.unzip();
     let detached = job.as_ref().map(|job| job.detached_flag());
 
+    let execution = job.as_ref().map(|job| job.execution());
+    let worker_execution = execution.clone();
+    let fwd_tc_id = tc_id.clone();
+    let fwd_event_tx = event_tx.clone();
+
     tokio::spawn(async move {
-        let result = async {
+        let monitor_cancel = cancel_cmd.clone();
+        let work = async move {
             let operations = capacity.operations();
             let _permit = tokio::select! {
                 biased;
-                _=cancel_cmd.notified()=>return cancelled_slot("command cancelled before dispatch"),
-                permit=operations.acquire_owned()=>permit.expect("host capacity remains open"),
+                _=cancel_cmd.notified()=>return ToolResultEnvelope::cancelled("command cancelled before dispatch"),
+                permit=async {
+                    match &worker_execution {
+                        Some(execution) => execution.command_capacity(operations).await,
+                        None => operations.acquire_owned().await.ok(),
+                    }
+                }=>permit.expect("host capacity remains open"),
             };
+            if let Some(execution) = &worker_execution {
+                execution.waiting_for_worker();
+            }
             if let Some(blocked) =
                 crate::tool::builtin::run_command::changed_command_directory(&args)
             {
-                return SlotEvent::Done(blocked);
+                return blocked;
             }
             let (tool_tx, mut tool_rx) = mpsc::channel::<crate::tool::builtin::CommandEvent>(64);
 
-            let fwd_tc_id = tc_id.clone();
-            let fwd_event_tx = event_tx.clone();
             let forward_handle = tokio::spawn(async move {
                 while let Some(ce) = tool_rx.recv().await {
                     if detached
@@ -280,21 +292,35 @@ pub(super) fn spawn_command_slot(
                         CommandCapture, CommandCwd, run_command_to,
                     };
 
+                    let notify_started = || {
+                        if let Some(execution) = &worker_execution {
+                            execution.admitted();
+                        }
+                    };
+                    let capture = CommandCapture::model(
+                        &output.dir,
+                        &output.id,
+                        output.limits,
+                        output.access,
+                    )
+                    .with_process_limits(
+                        output.max_command_seconds,
+                        output.max_command_memory_bytes,
+                    );
+                    let capture = if let Some(execution) = &worker_execution {
+                        if !execution.can_start() {
+                            return ToolResultEnvelope::admission_timeout();
+                        }
+                        capture.with_admission(execution.admission_deadline(), &notify_started)
+                    } else {
+                        capture
+                    };
                     let result = run_command_to(
                         &args,
                         CommandCwd::prepared(&workspace),
                         Some(tool_tx),
                         Some(cancel_cmd),
-                        CommandCapture::model(
-                            &output.dir,
-                            &output.id,
-                            output.limits,
-                            output.access,
-                        )
-                        .with_process_limits(
-                            output.max_command_seconds,
-                            output.max_command_memory_bytes,
-                        ),
+                        capture,
                     )
                     .await;
                     if result
@@ -317,9 +343,16 @@ pub(super) fn spawn_command_slot(
                 }
             };
             let _ = forward_handle.await;
-            SlotEvent::Done(r)
-        }
-        .await;
+            r
+        };
+        let result = SlotEvent::Done(match execution {
+            Some(execution) => {
+                let result = execution.run(&monitor_cancel, work).await;
+                execution.finish_observation();
+                result
+            }
+            None => work.await,
+        });
         if let Some(completion) = completion {
             let _ = completion.send(result);
         } else {

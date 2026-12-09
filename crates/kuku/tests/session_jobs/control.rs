@@ -26,6 +26,8 @@ return {{proof:"file checks completed"}};"#,
         r#"const command = await tools.run_command({command});
 return (await command.stdout.text()).repeat(2000);"#,
     );
+    let mut expiring = command_args(true);
+    expiring["timeout"] = json!(3);
 
     for (route, tool, args, control, status, text) in [
         (
@@ -59,6 +61,14 @@ return (await command.stdout.text()).repeat(2000);"#,
             "cancel_job",
             JobStatus::Cancelled,
             "command cancelled",
+        ),
+        (
+            "/bounded-timeout-command",
+            "run_command",
+            expiring,
+            "wait_job",
+            JobStatus::TimedOut,
+            "timed out",
         ),
     ] {
         let mut fixture = Fixture::new(&server, route, 20_000);
@@ -98,7 +108,7 @@ return (await command.stdout.text()).repeat(2000);"#,
             matches!(event, EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched"
                 && value["tool_call_id"] == CONTROL)
         }).await;
-        if control == "wait_job" {
+        if control == "wait_job" && status != JobStatus::TimedOut {
             fixture.release();
         }
         let terminal = committed(&mut observer, |event| job_completed_event(event, "job-1")).await;

@@ -589,7 +589,7 @@ mod tests {
             catalog: crate::prompt::builtin_prompt_catalog(),
             pending_events: std::collections::VecDeque::new(),
             pending_error: None,
-            waiting_for_job_input: false,
+            waiting_for_job_input: None,
             cancel_token: Arc::new(tokio::sync::Notify::new()),
             handoff_triggered: false,
             handoff_keep_turns: test_config().handoff().keep_turns,

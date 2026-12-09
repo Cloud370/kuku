@@ -98,7 +98,9 @@ impl RunResult {
             JobStatus::Running => AgentStatus::Waiting,
             JobStatus::Completed => AgentStatus::Idle,
             JobStatus::Cancelled => AgentStatus::Stopped,
-            JobStatus::Failed | JobStatus::Interrupted => AgentStatus::Interrupted,
+            JobStatus::Failed | JobStatus::TimedOut | JobStatus::Interrupted => {
+                AgentStatus::Interrupted
+            }
         };
         Self {
             agent_status: status,

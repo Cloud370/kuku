@@ -11,11 +11,11 @@ use crate::tool::builtin::run_command::output::{MAX_FRAME_BYTES, OutputLimits, O
 use crate::{Error, OutputStream, Result};
 
 const COMMAND_SIGNATURE: &str = concat!(
-    "tools.run_command({program,args?,cwd?}) ",
+    "tools.run_command({program,args?,cwd?,timeout?}) ",
     "returns {exit_code,duration_ms,capture_complete,output_ref,stdout,stderr}. ",
     "It waits for the process inside the script. Set background:true on the outer run_js call to detach it. ",
     "Set title on the outer run_js call to label the script. ",
-    "The host controls process deadlines. ",
+    "Set timeout in seconds within the host limit and the enclosing script deadline. ",
     "A process exit resolves with its code. Launch errors, denial, timeout and cancellation throw. "
 );
 

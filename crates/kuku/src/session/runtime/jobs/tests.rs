@@ -157,6 +157,7 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
                     started: Instant::now(),
                     cancelling: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     wait_tool_available: false,
+                    lifetime_ms: 300_000,
                     blocks_next_step: false,
                 },
             )
@@ -164,20 +165,12 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
         assert!(!receipt.model_content.contains("wait_job"));
     }
     assert!(session.job("main", "job-1").unwrap().output_id.is_some());
-    {
-        let waiting = session.wait_job("main", "job-1");
-        tokio::pin!(waiting);
-        tokio::select! {
-            biased;
-            result = &mut waiting => panic!("unconfirmed job settled before close: {result:?}"),
-            _ = tokio::task::yield_now() => {}
-        }
-        session.close().await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .unwrap();
-        assert!(matches!(result, Err(Error::InterruptedOpenTool(_))));
-    }
+    let waiting = tokio::time::timeout(Duration::from_secs(1), session.wait_job("main", "job-1"));
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(Error::InterruptedOpenTool(_))
+    ));
+    session.close().await.unwrap();
     assert!(matches!(
         session.wait_job("main", "job-1").await,
         Err(Error::InterruptedOpenTool(_))
@@ -249,6 +242,23 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
     use crate::tool::ToolResultEnvelope;
     use crate::{Activation, Input, InputStatus};
 
+    fn job_request(turn: u64, call: &str) -> JobRequest {
+        JobRequest {
+            agent: "main".into(),
+            execution_id: turn,
+            turn,
+            tool_call_id: call.into(),
+            tool: "run_command".into(),
+            output_id: None,
+            summary: call.into(),
+            started: Instant::now(),
+            cancelling: Default::default(),
+            wait_tool_available: false,
+            lifetime_ms: 300_000,
+            blocks_next_step: false,
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let mut options = session_options(dir.path());
     options.session_id = Some("isolated-job-error".into());
@@ -281,29 +291,22 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
             executions.push(execution);
         }
         let main_execution = executions[0];
-        for id in ["a", "b"] {
-            dispatch_recorded_call(&path, "run_command", id, main_execution);
-            session
-                .register_job(
-                    &mut state,
-                    &JobRequest {
-                        agent: "main".into(),
-                        execution_id: main_execution,
-                        turn: main_execution,
-                        tool_call_id: id.into(),
-                        tool: "run_command".into(),
-                        output_id: None,
-                        summary: id.into(),
-                        started: Instant::now(),
-                        cancelling: Default::default(),
-                        wait_tool_available: false,
-                        blocks_next_step: false,
-                    },
-                )
-                .unwrap();
-        }
+        dispatch_recorded_call(&path, "run_command", "a", main_execution);
+        session
+            .register_job(&mut state, &job_request(main_execution, "a"))
+            .unwrap();
+        dispatch_recorded_call(&path, "run_command", "b", main_execution);
         (executions[0], executions[1])
     };
+
+    let (settle_b, outcome_b) = tokio::sync::oneshot::channel();
+    session
+        .detach_job(
+            job_request(main_execution, "b"),
+            Default::default(),
+            || async { outcome_b.await.unwrap() },
+        )
+        .unwrap();
 
     session
         .finish_job(
@@ -331,9 +334,7 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
             "error",
             false,
         );
-        session
-            .finish_job("main", "job-2", output_failure, 50)
-            .unwrap();
+        settle_b.send(output_failure).unwrap();
         tokio::time::timeout(Duration::from_secs(1), wait)
             .await
             .unwrap()

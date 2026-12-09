@@ -204,12 +204,14 @@ impl ToolActivity {
             (Some(ToolIoPhase::Executing), "read_file") => "Reading file",
             (Some(ToolIoPhase::Executing), "read_output") => "Reading saved output",
             (Some(ToolIoPhase::Executing), "search_output") => "Searching saved output",
+            (Some(ToolIoPhase::Executing), "run_command") => "Running command",
+            (Some(ToolIoPhase::Executing), "run_js") => "Running script",
             (Some(ToolIoPhase::Executing), _) => "Working on files",
             (_, "write_file") => "Starting write",
             (_, "edit_file") => "Starting edit",
             (_, "read_file" | "read_output" | "search_output") => "Starting read",
-            (_, "run_command") => "Running command",
-            (_, "run_js") => "Running script",
+            (_, "run_command") => "Starting command",
+            (_, "run_js") => "Starting script",
             _ => return None,
         };
         Some((

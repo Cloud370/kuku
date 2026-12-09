@@ -778,6 +778,11 @@ fn activity_uses_dispatched_call_identity_and_clears_targets_on_attention_and_co
     );
     dispatch(&mut app, 59, "command-1");
     assert!(heading(&app, &mut clock, 302, 80).contains("Using tools"));
+    live(
+        &mut app,
+        json!({"type":"tool_io","id":"command-1","phase":"executing"}),
+        59,
+    );
     assert!(heading(&app, &mut clock, 600, 80).contains("Running command"));
     result(&mut app, 60, "command-1");
 

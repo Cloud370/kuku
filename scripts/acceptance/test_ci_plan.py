@@ -63,11 +63,13 @@ class CiPlanTests(TestCase):
                      "crates/kuku-tui/src/app/background_jobs.rs",
                      "crates/kuku-tui/src/transcript/job.rs",
                      "crates/kuku/src/session/runtime/jobs.rs",
+                     "crates/kuku/src/query/job_slots.rs",
                      "crates/kuku-server/src/routes/jobs.rs",
                      "scripts/acceptance/interactive_lifecycle.py"):
             with self.subTest(path=path):
                 jobs, _, _ = plan("pull_request", paths=(path,))
                 self.assertIn("background-job", jobs[0]["cases"].split(","))
+                self.assertIn("background-job-timeout", jobs[0]["cases"].split(","))
 
     def test_cli_configuration_pr_exercises_the_installed_headless_contract(self):
         jobs, _, verify_web = plan("pull_request", paths=("crates/kuku-cli/src/commands/config.rs",))

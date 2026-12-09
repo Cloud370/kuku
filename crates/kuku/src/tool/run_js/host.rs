@@ -35,6 +35,12 @@ pub(crate) struct ScriptCall {
 
 pub(crate) trait ScriptHost: Send + Sync {
     fn methods(&self) -> Vec<ToolDefinition>;
+    fn waiting_for_capacity(&self) {}
+    fn waiting_for_worker(&self) {}
+    fn can_start(&self) -> bool {
+        true
+    }
+    fn started(&self) {}
     fn output_timeout(&self) -> Duration {
         Duration::from_millis(crate::WorkspaceIoLimits::default().output_timeout_ms.get())
     }

@@ -426,7 +426,7 @@ fn managed_cli_prefix_survives_direct_and_script_command_descriptions() {
     assert!(
         managed[1]
             .description
-            .contains("tools.run_command({program,args?,cwd?})")
+            .contains("tools.run_command({program,args?,cwd?,timeout?})")
     );
     assert!(!managed[1].description.contains("Command example:"));
     let methods = super::super::method_definitions(|op| {

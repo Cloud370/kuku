@@ -898,7 +898,9 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
             let color = match job.status {
                 kuku_client::JobStatus::Running => ACCENT,
                 kuku_client::JobStatus::Failed => ERROR,
-                kuku_client::JobStatus::Cancelled | kuku_client::JobStatus::Interrupted => WARNING,
+                kuku_client::JobStatus::TimedOut
+                | kuku_client::JobStatus::Cancelled
+                | kuku_client::JobStatus::Interrupted => WARNING,
                 kuku_client::JobStatus::Completed => MUTED,
             };
             let status = crate::jobs::job_status_label(job.status);

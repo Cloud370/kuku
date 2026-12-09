@@ -546,7 +546,7 @@ impl Query {
             resumed_permission_requests: resumed_state.resumed_permission_requests,
             pending_events: std::collections::VecDeque::new(),
             pending_error: None,
-            waiting_for_job_input: false,
+            waiting_for_job_input: None,
             config,
             prompts_dir,
             bootstrap_skill,

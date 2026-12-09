@@ -1,3 +1,4 @@
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,6 +21,8 @@ pub enum JobStatus {
     Completed,
     /// The execution reported a terminal failure or could not proceed.
     Failed,
+    /// The execution exceeded its deadline and cleanup was confirmed.
+    TimedOut,
     /// The execution acknowledged cancellation and cleanup.
     Cancelled,
     /// A terminal outcome or cleanup could not be confirmed.
@@ -30,6 +33,13 @@ impl JobStatus {
     pub(super) fn for_result(outcome: &ToolResultEnvelope) -> Self {
         if outcome.faults.cleanup_incomplete {
             return Self::Interrupted;
+        }
+        if outcome
+            .structured
+            .as_ref()
+            .is_some_and(|facts| facts["timed_out"] == true)
+        {
+            return Self::TimedOut;
         }
         match outcome.status.as_str() {
             "ok" => {
@@ -100,6 +110,9 @@ pub struct JobSnapshot {
     /// Monotonic time since dispatch when queried live, or measured time through settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    /// Total lifetime assigned to the original execution, including admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     /// Short description of the running Job or its terminal result.
     pub summary: String,
     /// Retained output identity for a native command, available after capture is finalized.
@@ -255,6 +268,12 @@ pub struct RuntimeLimits {
     /// Foreground wait in milliseconds before a top-level command or script becomes a Job.
     #[serde(default = "default_job_foreground_wait_ms")]
     pub job_foreground_wait_ms: u64,
+    /// Maximum admission time for a command process or script worker.
+    #[serde(default = "default_job_admission_timeout_ms")]
+    pub job_admission_timeout_ms: NonZeroU64,
+    /// Upper bound for the total lifetime requested for one command or script.
+    #[serde(default = "default_max_job_seconds")]
+    pub max_job_seconds: NonZeroU32,
     /// Optional process deadline in seconds for direct commands and commands run by scripts.
     pub max_command_seconds: Option<std::num::NonZeroU32>,
     /// Optional OS memory limit for commands and their descendants.
@@ -360,6 +379,8 @@ impl Default for RuntimeLimits {
             max_output_tokens_per_request: None,
             max_tools_per_agent: 8,
             job_foreground_wait_ms: default_job_foreground_wait_ms(),
+            job_admission_timeout_ms: default_job_admission_timeout_ms(),
+            max_job_seconds: default_max_job_seconds(),
             max_command_seconds: None,
             max_command_memory_bytes: None,
             max_output_bytes: 8 * 1024 * 1024,
@@ -383,6 +404,14 @@ fn default_provider_retry() -> bool {
 
 fn default_job_foreground_wait_ms() -> u64 {
     10_000
+}
+
+fn default_job_admission_timeout_ms() -> NonZeroU64 {
+    NonZeroU64::new(30_000).unwrap()
+}
+
+fn default_max_job_seconds() -> NonZeroU32 {
+    NonZeroU32::new(3600).unwrap()
 }
 
 fn default_retained_output_bytes() -> u64 {

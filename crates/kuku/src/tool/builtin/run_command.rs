@@ -88,6 +88,8 @@ pub(crate) struct CommandCapture<'a> {
     view: CommandView,
     max_seconds: Option<NonZeroU32>,
     memory_bytes: Option<NonZeroU64>,
+    on_started: Option<&'a (dyn Fn() + Sync)>,
+    start_by: Option<TokioInstant>,
 }
 
 impl<'a> CommandCapture<'a> {
@@ -104,6 +106,8 @@ impl<'a> CommandCapture<'a> {
             view: CommandView::Model(access),
             max_seconds: None,
             memory_bytes: None,
+            on_started: None,
+            start_by: None,
         }
     }
 
@@ -120,6 +124,8 @@ impl<'a> CommandCapture<'a> {
             view: CommandView::Script { host_bytes },
             max_seconds: None,
             memory_bytes: None,
+            on_started: None,
+            start_by: None,
         }
     }
 
@@ -130,6 +136,16 @@ impl<'a> CommandCapture<'a> {
     ) -> Self {
         self.max_seconds = max_seconds;
         self.memory_bytes = memory_bytes;
+        self
+    }
+
+    pub(crate) fn with_admission(
+        mut self,
+        start_by: TokioInstant,
+        on_started: &'a (dyn Fn() + Sync),
+    ) -> Self {
+        self.start_by = Some(start_by);
+        self.on_started = Some(on_started);
         self
     }
 }
@@ -289,12 +305,20 @@ pub(crate) async fn run_command_to(
             ..CommandOutcome::default()
         }
     } else {
+        if output
+            .start_by
+            .is_some_and(|deadline| TokioInstant::now() >= deadline)
+        {
+            return ToolResultEnvelope::admission_timeout();
+        }
         match execute_command(
             &request,
             &mut writer,
             event_tx,
             cancelled.as_mut(),
             output.memory_bytes,
+            output.on_started,
+            output.start_by,
         )
         .await
         {
@@ -334,6 +358,8 @@ async fn execute_command(
     event_tx: Option<mpsc::Sender<CommandEvent>>,
     cancelled: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
     memory_bytes: Option<NonZeroU64>,
+    on_started: Option<&(dyn Fn() + Sync)>,
+    start_by: Option<TokioInstant>,
 ) -> Result<CommandOutcome, ToolResultEnvelope> {
     let directory = BoundDirectory::open(&request.cwd).map_err(|error| {
         ToolResultEnvelope::blocked(
@@ -362,6 +388,9 @@ async fn execute_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if start_by.is_some_and(|deadline| TokioInstant::now() >= deadline) {
+        return Err(ToolResultEnvelope::admission_timeout());
+    }
     let (mut child, mut tree) = match ProcessTree::spawn(&mut prepared.command, memory_bytes) {
         Ok(process) => process,
         Err(error) => {
@@ -379,6 +408,9 @@ async fn execute_command(
             });
         }
     };
+    if let Some(on_started) = on_started {
+        on_started();
+    }
     drop(directory);
     let mut outcome = CommandOutcome {
         started: true,

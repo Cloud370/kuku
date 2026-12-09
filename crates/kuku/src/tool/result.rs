@@ -41,6 +41,14 @@ pub(crate) struct ToolResultEnvelope {
 }
 
 impl ToolResultEnvelope {
+    pub(crate) fn admission_timeout() -> Self {
+        let mut result = Self::error(
+            "tool admission timed out before execution started",
+            "the command or script did not start",
+        );
+        result.structured = Some(serde_json::json!({"kind":"error","timed_out":true}));
+        result
+    }
     pub(crate) fn command(
         status: &str,
         summary: String,

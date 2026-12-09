@@ -21,6 +21,18 @@ Use tools when the task needs information or an action outside the conversation.
 - Use `run_js` to chain operations or filter results with a rule you know in advance. If a single action has a matching direct tool, call it directly.
 {% endif %}
 {% if "run_command" in tools or "run_js" in tools %}
+- Give scripts and commands a concrete completion condition. Emit useful milestones and a final result. Choose a `timeout` suited to the work when the default is too short or too long. After a timeout, use the observed results and change the approach before retrying.
+{% endif %}
+{% if "list_jobs" in tools or "wait_job" in tools %}
+- The Session delivers each background Job's outcome automatically. Continue independent steps while it runs.
+{% endif %}
+{% if "wait_job" in tools %}
+- Use `wait_job` only when the next step needs that specific result or the user asked you to wait for it.
+{% endif %}
+{% if "read_output" in tools %}
+- Check the read status and the capture's `complete` field. An empty page from a capture that is still open only tells you that no bytes were available at that offset.
+{% endif %}
+{% if "run_command" in tools or "run_js" in tools %}
 - Use a shell, including from a script, only when the task needs shell syntax or the user explicitly requests one. Choose an interpreter available on the current platform.
 {% endif %}
 {% if "edit_file" in tools %}

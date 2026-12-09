@@ -19,8 +19,8 @@
 | `edit_file` | `path`, `old_text`, `new_text` | `replace_all`, `expected_version`, `brief` | `edit` |
 | `write_file` | `path`, `content` | `expected_version`, `brief` | `edit` |
 | `remove_file` | `path` | `expected_version`, `brief` | `edit` |
-| `run_command` | `program` | `args`、`cwd`、`background`、`title` | `command` |
-| `run_js` | `code` | `background`、`title` | `execute` |
+| `run_command` | `program` | `args`、`cwd`、`background`、`timeout`、`title` | `command` |
+| `run_js` | `code` | `background`、`timeout`、`title` | `execute` |
 | `list_jobs` | 无 | `before` | `session` |
 | `wait_job` | `job_id` | 无 | `session` |
 | `cancel_job` | `job_id` | 无 | `session` |
@@ -108,7 +108,7 @@ Session 的默认预览上限为 8 KiB，包含摘要和保留输出引用。即
 
 ## Session Job
 
-顶层 `run_command` 或 `run_js` 在观察窗口内结束时直接返回结果。前台窗口默认为 10 秒，设置 `background: true` 时改为 1 秒。窗口结束时若仍在运行，工具返回 Job 句柄，其中 `structured.kind` 为 `"job"`，`structured.job_id` 是 Job 标识。模型结果和结构化事实均包含 `on_session_close: "cancel"`。Agent 可以继续独立工作。
+顶层 `run_command` 或 `run_js` 在观察窗口内结束时直接返回结果。观察窗口从进程或脚本 worker 启动时开始。前台窗口默认为 10 秒，设置 `background: true` 时改为 1 秒。窗口结束时若仍在运行，工具返回 Job 句柄，其中 `structured.kind` 为 `"job"`，`structured.job_id` 是 Job 标识。回执包含 `on_session_close: "cancel"` 和原执行的 `timeout_ms`。可用以秒为单位的 `timeout` 在宿主限制内指定期限。超时且确认清理后记录为 `timed_out`。Agent 可以继续独立工作。
 
 [Job 生命周期与结果投递](../how-it-works/sessions.md#后台-job) · [权限](../how-it-works/permissions.md)
 
@@ -128,7 +128,7 @@ Session 的默认预览上限为 8 KiB，包含摘要和保留输出引用。即
 
 脚本可以返回较小的 JSON 值，为模型提供所需的证据。脚本结束时若没有返回值，`console.log(...values)` 可交付有界文本。显式返回值优先，包括 `null`。处理大输出时，用 `tools.output_lines({id, stream: "stdout"})` 逐行遍历，只保留计算所需的状态。原始字节可以通过[保留输出](#保留的工具输出)读取。JavaScript 变量只在当次调用中存在。可以把选中的结果存为[命名值](#命名会话值)，也可以按用户要求把交付物写入工作区。
 
-`await tools.run_command({program, args?, cwd?})` 等待命令结束。要让脚本在后台运行，在外层 `run_js` 调用上设置 `background: true`。进程退出时，只要有整数退出码，就返回 `{exit_code, duration_ms, capture_complete, output_ref, stdout, stderr}`，包括非零退出码。拒绝派发、启动失败、超时或取消等情况会抛出错误。错误提供 `status`，并在可用时附带 `termination`、`signal` 或 `output_ref`。原生程序启动失败时还会附带长度受限的 `program`，它可以与结束原因一起出现在脚本的恢复信息中。
+`await tools.run_command({program, args?, cwd?, timeout?})` 等待命令结束。要让脚本在后台运行，在外层 `run_js` 调用上设置 `background: true`。进程退出时，只要有整数退出码，就返回 `{exit_code, duration_ms, capture_complete, output_ref, stdout, stderr}`，包括非零退出码。拒绝派发、启动失败、超时或取消等情况会抛出错误。错误提供 `status`，并在可用时附带 `termination`、`signal` 或 `output_ref`。原生程序启动失败时还会附带长度受限的 `program`，它可以与结束原因一起出现在脚本的恢复信息中。
 
 两个流的方法相同。`await run.stdout.text()` 读取完整的解码文本，上限为 1 MiB，`await run.stdout.json()` 将同一文本解析为 JSON。用 `for await (const line of run.stderr.lines())` 逐行读取去掉 LF 或 CRLF 的解码文本，单行上限为 128 KiB。遇到捕获不完整或有损解码时，这些方法会报错。需要查看已保留的部分输出或原始字节时，使用 `tools.output_chunks({id: run.output_ref.id})`。保留输出的分页读取经过 `read_output` 授权。
 
