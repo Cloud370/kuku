@@ -74,10 +74,17 @@ def background_job_recovery(client, *, explicit=False):
         client.gated_tool(workspace, client.provider.next(prompt), "background-proof", background=explicit)
         session = client.session(workspace)
         query = urlencode({"workspace": workspace, "agent": "main"})
-        eventually("durable background Job registration", lambda: client.request(
+        jobs = eventually("durable background Job registration", lambda: client.request(
             "GET", f"/sessions/{session}/jobs?{query}").as_json()["jobs"])
-        terminal.expect("started in background")
+        job_id = jobs[0]["id"]
+        waiting = f"Waiting for {job_id}"
+        terminal.expect("started in background", also=() if explicit else (waiting,))
         terminal.exit_cleanly()
+    if not explicit:
+        with client.terminal(workspace) as terminal:
+            terminal.resume(prompt)
+            terminal.expect(waiting)
+            terminal.exit_cleanly()
     client.release_tool(workspace)
     completed = client.completed_tool(workspace, "background-proof")
     assert completed.completed_job is not None

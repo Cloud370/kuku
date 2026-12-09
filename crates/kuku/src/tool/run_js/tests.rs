@@ -58,6 +58,27 @@ where
 }
 
 #[tokio::test]
+async fn script_reads_retained_output_while_command_capacity_is_occupied() {
+    let capacity = WorkspaceExecutionHost::new(1, 1).unwrap();
+    let _command = capacity.operations().acquire_owned().await.unwrap();
+    let script = execute(
+        r#"return (await tools.read_output({id:"capture"})).result;"#.to_owned(),
+        Arc::new(TestHost {
+            operations: vec![ScriptOperation::ReadOutput],
+            callback: |_, _| async { ToolResultEnvelope::ok("read", "", json!({"found":true})) },
+        }),
+        WorkspaceScriptLimits::default(),
+        capacity,
+        Arc::new(Notify::new()),
+    );
+    let output = tokio::time::timeout(Duration::from_secs(5), script)
+        .await
+        .expect("retained output has independent capacity");
+    assert_eq!("ok", output.status, "{}", output.model_content);
+    assert_eq!(1, facts(&output).actions.len());
+}
+
+#[tokio::test]
 async fn script_syntax_errors_locate_user_code_before_any_host_action() {
     for (code, location) in [
         (

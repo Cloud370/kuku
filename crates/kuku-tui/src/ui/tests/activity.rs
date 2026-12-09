@@ -820,6 +820,75 @@ fn activity_uses_dispatched_call_identity_and_clears_targets_on_attention_and_co
 }
 
 #[test]
+fn automatic_job_wait_shows_the_exact_job_through_reconnect() {
+    use super::super::activity::render_heading;
+
+    let mut app = app();
+    let mut state = snapshot(&app, "running", json!(null), json!(null));
+    state.agent.turn = Some(40);
+    state.agent.running_jobs = 2;
+    state.progress = Some(AgentProgress::WaitingForJob {
+        job_id: "job-139".into(),
+    });
+    app.update(Update::Loaded(
+        app.selection(),
+        state,
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        },
+    ));
+    app.update(Update::WatchConnected(app.selection()));
+    let start = Instant::now();
+    let mut clock = ActivityClock::default();
+    let heading = |app: &App, clock: &mut ActivityClock, ms: u64, width| {
+        let duration = Duration::from_millis(ms);
+        let frame = clock.sample(app, start + duration, UNIX_EPOCH + duration);
+        render_heading(app, width, frame, false, false)
+            .0
+            .to_string()
+    };
+    assert!(heading(&app, &mut clock, 0, 80).contains("Waiting for job-139"));
+    assert!(heading(&app, &mut clock, 1, 19).contains("job-139"));
+    let commit = |app: &mut App, payload: serde_json::Value| {
+        let event = serde_json::from_value(payload).unwrap();
+        app.update(Update::Observation(app.selection(), event));
+    };
+    commit(
+        &mut app,
+        json!({"type":"committed","agent":"main","id":61,
+        "kind":"runtime.operation","operation":"job_finished", "entry": {
+            "id":61,"agent":"main","turn":39,"type":"job_finished","job_id":"job-137"
+        }}),
+    );
+    assert!(heading(&app, &mut clock, 2, 80).contains("Waiting for job-139"));
+    commit(
+        &mut app,
+        json!({"type":"committed","agent":"main","id":62,
+        "kind":"runtime.operation","operation":"job_finished", "entry": {
+            "id":62,"agent":"main","turn":40,"type":"job_finished","job_id":"job-139"
+        }}),
+    );
+    assert!(!heading(&app, &mut clock, 3, 80).contains("job-139"));
+    commit(
+        &mut app,
+        json!({"type":"committed","agent":"main","id":63,
+        "kind":"tool.result","entry":{"id":63,"agent":"main","turn":40,
+            "type":"tool_result","tool_call_id":"script-1","status":"ok",
+            "structured":{"kind":"job","job_id":"job-140","blocks_next_step":true}
+        }}),
+    );
+    assert!(heading(&app, &mut clock, 4, 80).contains("Waiting for job-140"));
+    commit(
+        &mut app,
+        json!({"type":"committed","agent":"main","id":64,
+        "kind":"runtime.step_prepared"}),
+    );
+    assert!(heading(&app, &mut clock, 5, 80).contains("Waiting for model"));
+}
+
+#[test]
 fn terminal_heading_reports_confirmed_failure_and_an_available_next_step() {
     use super::super::activity::{ActivityFrame, render_heading};
     use kuku_client::HistoryEntry;

@@ -157,6 +157,7 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
                     started: Instant::now(),
                     cancelling: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     wait_tool_available: false,
+                    blocks_next_step: false,
                 },
             )
             .unwrap();
@@ -296,6 +297,7 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
                         started: Instant::now(),
                         cancelling: Default::default(),
                         wait_tool_available: false,
+                        blocks_next_step: false,
                     },
                 )
                 .unwrap();

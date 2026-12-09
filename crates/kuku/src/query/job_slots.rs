@@ -215,6 +215,7 @@ impl Run {
                 started: job.started,
                 cancelling: job.cancelling_flag(),
                 wait_tool_available: super::helpers::resolved_tool_available(pending, "wait_job"),
+                blocks_next_step: !job.background,
             },
             slot.cancel.clone(),
             || {

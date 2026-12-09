@@ -142,6 +142,7 @@ impl ObservedActivity {
             Self::Agent(
                 activity @ (Activity::Running
                 | Activity::WaitingForModel
+                | Activity::WaitingForJob
                 | Activity::RetryingModel
                 | Activity::Thinking
                 | Activity::Streaming
@@ -174,7 +175,14 @@ struct ToolActivity {
 
 impl ToolActivity {
     fn current(app: &App) -> Option<(&str, Self)> {
-        let (id, name, target) = app.pane().running_tool()?;
+        let (id, name, target) = match app.pane().composer_activity() {
+            Activity::WaitingForJob => {
+                let id = app.pane().waiting_job()?;
+                (id, "wait_job", id)
+            }
+            Activity::RunningTools => app.pane().running_tool()?,
+            _ => return None,
+        };
         let (label, waiting_job) = match name {
             "wait_job" => ("Waiting for", true),
             "write_file" => ("Writing file", false),
@@ -253,7 +261,7 @@ impl ActivityFrame {
             .turn_timing()
             .and_then(|timing| timing.elapsed_ms);
         let mut frame = Self::new(ObservedActivity::of(app), step, elapsed.map(|ms| ms / 1000));
-        if frame.status == ObservedActivity::Agent(Activity::RunningTools) {
+        if matches!(frame.status, ObservedActivity::Agent(_)) {
             frame.tool = ToolActivity::current(app).map(|(_, tool)| tool);
         }
         frame

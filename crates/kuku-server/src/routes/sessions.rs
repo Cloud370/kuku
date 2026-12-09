@@ -359,6 +359,9 @@ struct ProgressScan {
     prepared: bool,
     settled: HashSet<String>,
     running: Vec<String>,
+    waiting_job: Option<String>,
+    finished_jobs: HashSet<String>,
+    admitted_input: bool,
     retry: Option<Value>,
     preserve_stopped_retry: bool,
     stopped_retry_only: bool,
@@ -371,8 +374,36 @@ impl ProgressScan {
             return;
         }
         match payload {
-            EventPayload::ToolResult { tool_call_id, .. } => {
+            EventPayload::ToolResult {
+                tool_call_id,
+                structured,
+                ..
+            } => {
                 self.settled.insert(tool_call_id.clone());
+                if !self.admitted_input
+                    && self.waiting_job.is_none()
+                    && let Some(job) = structured
+                        .as_ref()
+                        .filter(|facts| facts["kind"] == "job" && facts["blocks_next_step"] == true)
+                {
+                    self.waiting_job = job["job_id"]
+                        .as_str()
+                        .filter(|id| !self.finished_jobs.contains(*id))
+                        .map(str::to_owned);
+                }
+            }
+            EventPayload::Unknown(record) if record["kind"] == "runtime.operation" => {
+                let operation = &record["record"];
+                match operation["operation"].as_str() {
+                    Some("job_finished") => {
+                        if let Some(id) = operation["job_id"].as_str() {
+                            self.finished_jobs.insert(id.to_owned());
+                        }
+                    }
+                    Some("inputs_accepted") => self.admitted_input = true,
+                    Some("execution_started" | "agent_stopped") => self.complete = true,
+                    _ => {}
+                }
             }
             EventPayload::Unknown(record) if record["kind"] == "runtime.tool_dispatched" => {
                 if let Some(id) = record["tool_call_id"].as_str() {
@@ -388,19 +419,7 @@ impl ProgressScan {
                 self.complete = true;
             }
             EventPayload::TurnStarted { .. } => self.complete = true,
-            EventPayload::Unknown(record)
-                if record["kind"] == "runtime.operation"
-                    && record["record"]["operation"] == "execution_started" =>
-            {
-                self.complete = true;
-            }
             EventPayload::TurnCancelled { .. } => self.complete = true,
-            EventPayload::Unknown(record)
-                if record["kind"] == "runtime.operation"
-                    && record["record"]["operation"] == "agent_stopped" =>
-            {
-                self.complete = true;
-            }
             EventPayload::ModelResponse { .. } => self.complete = true,
             EventPayload::ModelError { .. }
                 if self.preserve_stopped_retry && !self.terminal_error =>
@@ -450,6 +469,8 @@ impl ProgressScan {
             }
         } else if !self.running.is_empty() {
             Some(json!({"phase":"running_tools","tool_call_ids":self.running}))
+        } else if let Some(job_id) = self.waiting_job {
+            Some(json!({"phase":"waiting_for_job","job_id":job_id}))
         } else if self.prepared {
             Some(json!({"phase":"waiting_for_model"}))
         } else {
@@ -639,6 +660,49 @@ mod retry_progress_tests {
             ),
         );
         assert_eq!(None, newer_execution.projection());
+    }
+
+    #[test]
+    fn snapshot_projects_only_jobs_that_still_hold_the_current_step() {
+        let promoted = |blocks_next_step| EventPayload::ToolResult {
+            turn: 1,
+            tool_call_id: "script-1".into(),
+            status: "ok".into(),
+            summary: "script promoted".into(),
+            model_content: String::new(),
+            truncated: false,
+            ts: "2025-01-01T00:00:00Z".into(),
+            conversation: Some("main".into()),
+            files_read: Vec::new(),
+            files_changed: Vec::new(),
+            commands_run: Vec::new(),
+            memory_changed: None,
+            structured: Some(
+                json!({"kind":"job","job_id":"job-139","blocks_next_step":blocks_next_step}),
+            ),
+        };
+        for (operation, blocks_next_step, expected) in [
+            (None, true, Some("job-139")),
+            (None, false, None),
+            (Some("job_finished"), true, None),
+            (Some("inputs_accepted"), true, None),
+        ] {
+            let mut scan = ProgressScan {
+                execution: 1,
+                ..ProgressScan::default()
+            };
+            if let Some(operation) = operation {
+                scan.observe(4, &EventPayload::Unknown(json!({
+                    "kind":"runtime.operation","record":{"operation":operation,"job_id":"job-139"}
+                })));
+            }
+            scan.observe(3, &promoted(blocks_next_step));
+            scan.observe(2, &response());
+            assert_eq!(
+                scan.projection(),
+                expected.map(|job_id| json!({"phase":"waiting_for_job","job_id":job_id}))
+            );
+        }
     }
 
     #[test]

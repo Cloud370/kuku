@@ -564,6 +564,7 @@ async fn same_script_keeps_one_command_capture_across_foreground_and_automatic_j
     submit(&slow_session);
     let (start_cursor, receipt) = first_result(&mut observer).await;
     let id = job_id(&receipt);
+    assert_eq!(true, receipt["blocks_next_step"]);
     let started = slow_session.job(AGENT, id).unwrap();
     assert_eq!(JobStatus::Running, started.status);
     assert_eq!(1, slow_session.agent(AGENT).unwrap().running_jobs);

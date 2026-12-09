@@ -331,7 +331,7 @@ impl WorkspaceHost {
                 if self.has_step_input()? {
                     execution.stop_for_new_input();
                 }
-                let Some(resumed_permit) = execution.operation_permit().await else {
+                let Some(resumed_permit) = execution.operation_permit(call.op).await else {
                     return Ok(ToolResultEnvelope::cancelled(
                         "run_js stopped before dispatch",
                     ));

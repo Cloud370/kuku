@@ -770,6 +770,7 @@ fn execution(app: &App, activity: Activity) -> Option<Segment> {
         Activity::Opening
         | Activity::Running
         | Activity::WaitingForModel
+        | Activity::WaitingForJob
         | Activity::RetryingModel
         | Activity::Thinking
         | Activity::Streaming

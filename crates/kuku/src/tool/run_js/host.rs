@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
+use crate::WorkspaceExecutionHost;
 use crate::tool::builtin::common::ExecutorObservation;
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 
@@ -53,7 +54,7 @@ pub(crate) struct ScriptExecution {
     pub(super) accepted: AtomicUsize,
     stopped: OnceLock<StopReason>,
     cancelling: Arc<Notify>,
-    host_operations: Arc<Semaphore>,
+    host_capacity: WorkspaceExecutionHost,
     facts: Mutex<BTreeMap<usize, WorkspaceScriptActionFacts>>,
     staged_observations: Mutex<BTreeMap<String, ExecutorObservation>>,
     observations: Mutex<Vec<ExecutorObservation>>,
@@ -89,7 +90,10 @@ impl ScriptExecution {
         }
     }
 
-    pub(crate) fn new(limits: WorkspaceScriptLimits, host_operations: Arc<Semaphore>) -> Self {
+    pub(crate) fn new(
+        limits: WorkspaceScriptLimits,
+        host_capacity: WorkspaceExecutionHost,
+    ) -> Self {
         Self {
             outputs: super::outputs::DerivedOutputs::new(limits.clone()),
             limits,
@@ -98,7 +102,7 @@ impl ScriptExecution {
             cleanup_incomplete: AtomicBool::new(false),
             accepted: AtomicUsize::new(0),
             cancelling: Arc::new(Notify::new()),
-            host_operations,
+            host_capacity,
             facts: Mutex::new(BTreeMap::new()),
             staged_observations: Mutex::new(BTreeMap::new()),
             observations: Mutex::new(Vec::new()),
@@ -131,7 +135,7 @@ impl ScriptExecution {
         op: ScriptOperation,
         args: Value,
     ) -> ToolResultEnvelope {
-        let Some(permit) = self.operation_permit().await else {
+        let Some(permit) = self.operation_permit(op).await else {
             return not_dispatched();
         };
         if self.is_cancelled() {
@@ -140,11 +144,20 @@ impl ScriptExecution {
         self.dispatch(host, ordinal, op, args, permit).await
     }
 
-    pub(crate) async fn operation_permit(&self) -> Option<OwnedSemaphorePermit> {
+    pub(crate) async fn operation_permit(
+        &self,
+        op: ScriptOperation,
+    ) -> Option<OwnedSemaphorePermit> {
+        let permits = match op {
+            ScriptOperation::ReadOutput | ScriptOperation::SearchOutput => {
+                self.host_capacity.output_reads()
+            }
+            _ => self.host_capacity.operations(),
+        };
         tokio::select! {
             biased;
             _ = self.cancelled() => None,
-            permit = self.host_operations.clone().acquire_owned() => permit.ok(),
+            permit = permits.acquire_owned() => permit.ok(),
         }
     }
 

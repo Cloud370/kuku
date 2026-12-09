@@ -306,6 +306,11 @@ pub enum AgentProgress {
         /// Identities of the unfinished calls found within the history window.
         tool_call_ids: Vec<String>,
     },
+    /// The next model step is held after a foreground tool became a Job.
+    WaitingForJob {
+        /// The Job that was promoted from the foreground.
+        job_id: String,
+    },
     /// A provider retry is scheduled or has started.
     RetryingModel {
         /// The durable retry decision and request identity.

@@ -69,6 +69,7 @@ pub(crate) struct JobRequest {
     pub(crate) started: Instant,
     pub(crate) cancelling: Arc<AtomicBool>,
     pub(crate) wait_tool_available: bool,
+    pub(crate) blocks_next_step: bool,
 }
 
 pub(super) struct JobWorker {
@@ -649,7 +650,7 @@ impl Session {
         let id = job_id(sequence);
         let title = bounded(&request.summary, MAX_JOB_SUMMARY_BYTES);
         let summary = format!("{id} running: {title}");
-        let facts = json!({
+        let mut facts = json!({
             "kind": "job",
             "job_id": id,
             "status": JobStatus::Running,
@@ -665,6 +666,9 @@ impl Session {
             model_view["guidance"] = json!(format!(
                 "Call wait_job({args}) when the next step needs this Job's finished result."
             ));
+        }
+        if request.blocks_next_step {
+            facts["blocks_next_step"] = json!(true);
         }
         let envelope = ToolResultEnvelope::ok(&summary, serde_json::to_string(&model_view)?, facts);
         let mut writer = self.inner.writer.lock().unwrap();

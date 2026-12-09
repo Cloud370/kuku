@@ -60,6 +60,7 @@ pub(crate) enum Activity {
     Configuration,
     Running,
     WaitingForModel,
+    WaitingForJob,
     RetryingModel,
     Thinking,
     Streaming,
@@ -81,6 +82,7 @@ impl Activity {
             Self::Configuration => "Configuration",
             Self::Running => "Running",
             Self::WaitingForModel => "Waiting for model",
+            Self::WaitingForJob => "Waiting for job",
             Self::RetryingModel => "Retrying model",
             Self::Thinking => "Thinking",
             Self::Streaming => "Streaming reply",
@@ -107,6 +109,7 @@ impl Activity {
             self,
             Self::Running
                 | Self::WaitingForModel
+                | Self::WaitingForJob
                 | Self::RetryingModel
                 | Self::Thinking
                 | Self::Streaming
@@ -121,6 +124,7 @@ pub(super) struct ExecutionProgress {
     request: ModelRequest,
     output: Option<ModelPhase>,
     tools: HashSet<String>,
+    waiting_job: Option<String>,
     terminal_error: bool,
     model_failed: bool,
     preparing_file_contents: bool,
@@ -221,6 +225,10 @@ impl ExecutionProgress {
                 tools: tool_call_ids.iter().cloned().collect(),
                 ..Self::default()
             },
+            Some(AgentProgress::WaitingForJob { job_id }) => Self {
+                waiting_job: Some(job_id.clone()),
+                ..Self::default()
+            },
             None => Self::default(),
         }
     }
@@ -258,6 +266,7 @@ impl ExecutionProgress {
             return;
         }
         self.request = projected.request;
+        self.waiting_job = projected.waiting_job;
         if self.output != projected.output {
             self.output_meter = OutputMeter::default();
             self.preparing_file_contents = false;
@@ -326,6 +335,12 @@ impl ExecutionProgress {
                 }
             }
             "tool.result" => {
+                if let Some(facts) = entry.and_then(|entry| entry.details.get("structured"))
+                    && facts["kind"] == "job"
+                    && facts["blocks_next_step"] == true
+                {
+                    self.waiting_job = facts["job_id"].as_str().map(str::to_owned);
+                }
                 if let Some(id) = entry
                     .and_then(|entry| entry.details["tool_call_id"].as_str())
                     .or(tool_call_id.as_deref())
@@ -345,6 +360,7 @@ impl ExecutionProgress {
         match event["type"].as_str() {
             Some("model_request") => {
                 self.model_failed = false;
+                self.waiting_job = None;
                 self.permission_wait = None;
                 self.question_wait = None;
                 if !matches!(&self.request, ModelRequest::Retrying(_)) {
@@ -423,6 +439,9 @@ impl ExecutionProgress {
     pub(super) fn activity(&self) -> Activity {
         if !self.tools.is_empty() {
             return Activity::RunningTools;
+        }
+        if self.waiting_job.is_some() {
+            return Activity::WaitingForJob;
         }
         match (self.output, &self.request) {
             (Some(ModelPhase::Streaming), _) => Activity::Streaming,
@@ -852,6 +871,14 @@ impl Pane {
                     self.retired_execution_floor = self.retired_execution_floor.max(id);
                 }
             }
+            Some("inputs_accepted") => self.progress.waiting_job = None,
+            Some("job_finished") => {
+                if entry.and_then(|entry| entry.details["job_id"].as_str())
+                    == self.progress.waiting_job.as_deref()
+                {
+                    self.progress.waiting_job = None;
+                }
+            }
             Some("permission_waiting") => {
                 if let Some(request_id) = entry.and_then(|entry| {
                     entry
@@ -1078,6 +1105,10 @@ impl Pane {
 
     pub(crate) fn preparing_file_contents(&self) -> bool {
         self.progress.preparing_file_contents
+    }
+
+    pub(crate) fn waiting_job(&self) -> Option<&str> {
+        self.progress.waiting_job.as_deref()
     }
 
     fn foreground_script_call(&self, turn: u64, id: &str) -> bool {

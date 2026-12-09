@@ -67,9 +67,14 @@ impl ActivityClock {
         let observed = ObservedActivity::of(app);
         let shown = self.phase.sample(observed, now);
         self.tool.sample(
-            (observed == ObservedActivity::Agent(crate::app::Activity::RunningTools))
-                .then(|| ToolActivity::current(app))
-                .flatten(),
+            matches!(
+                observed,
+                ObservedActivity::Agent(
+                    crate::app::Activity::RunningTools | crate::app::Activity::WaitingForJob
+                )
+            )
+            .then(|| ToolActivity::current(app))
+            .flatten(),
             now,
         );
         (observed, shown)
