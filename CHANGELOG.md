@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Version injection at build time (`kuku --version`)
 - Makefile with build-web, build, build-all targets
 
-## [0.1.0-alpha.12]
+## [0.1.0-alpha.13]
 
 命令和 QuickJS 脚本现在共用一套 Job 流程。短操作直接返回；长任务运行时，你可以查看输出、取消任务，或插话问一个已有答案的问题。
 
@@ -29,11 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Bug 修复
 
 - 命令执行槽位占满时，仍可读取已保存的输出。任务转入后台后继续使用原来的执行期限。
+- 脚本运行期间服务重启，重新接入时会提示脚本已中断。按 Enter 继续后，模型可查看已完成的动作，再决定剩余步骤。
 - 有待发消息时也可回退对话。暂停的会话可按 Enter 继续，重连后能看到当前正在等待的 Job。
 
 ### 升级说明
 
-Session HTTP 协议从 4 升至 5。使用独立服务或远程连接时，请同步升级服务端、终端和 Web 客户端。安装程序保留 Session 文件，本版按当前 Session 格式读取历史。[升级指南](https://github.com/Cloud370/kuku/blob/v0.1.0-alpha.12/docs/zh/guides/upgrade-kuku.md)
+Session HTTP 协议从 4 升至 5。使用独立服务或远程连接时，请同步升级服务端、终端和 Web 客户端。安装程序保留 Session 文件，本版按当前 Session 格式读取历史。[升级指南](https://github.com/Cloud370/kuku/blob/v0.1.0-alpha.13/docs/zh/guides/upgrade-kuku.md)
 
 ## [0.1.0-alpha.11]
 
