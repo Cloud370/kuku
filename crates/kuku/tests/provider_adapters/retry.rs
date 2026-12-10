@@ -10,7 +10,7 @@ use kuku::config::{ProviderFormat, ProviderProfile, ThinkLevel};
 use kuku::event::{EventPayload, EventStore};
 use kuku::{
     AdapterFuture, AgentConfig, AgentStatus, Error, Input, ModelAdapter, ModelRequest, ModelStream,
-    ProviderFailureKind, Session, SessionOptions,
+    Observation, ProviderFailureKind, Session, SessionOptions,
 };
 
 type AttemptRecord = (String, Vec<u8>);
@@ -68,14 +68,22 @@ fn anthropic_options(server: &MockServer, workspace: &Path, data: &Path) -> Sess
 
 async fn open_session(options: SessionOptions) -> Session {
     let session = Session::open(options).await.unwrap();
+    // These fixtures exercise provider attempts without loading workspace Skills.
     session
-        .create_agent("create", "main", AgentConfig::default())
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                no_skills: true,
+                ..AgentConfig::default()
+            },
+        )
         .unwrap();
     session
 }
 
 async fn settle(session: &Session) -> kuku::AgentSnapshot {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(common::SESSION_EVENT_TIMEOUT, async {
         loop {
             let snapshot = session.agent("main").unwrap();
             if snapshot.status != AgentStatus::Running {
@@ -89,27 +97,30 @@ async fn settle(session: &Session) -> kuku::AgentSnapshot {
 }
 
 async fn wait_for_retry_phase(session: &Session, phase: &str) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let mut observer = session.observe(0);
+    tokio::time::timeout(common::SESSION_EVENT_TIMEOUT, async {
         loop {
-            if let Some(value) = EventStore::replay(session.events_path())
+            let update = observer
+                .next()
+                .await
                 .unwrap()
-                .iter()
-                .find_map(|event| match &event.payload {
-                    EventPayload::Unknown(value)
-                        if value["kind"] == "runtime.model_retry" && value["phase"] == phase =>
-                    {
-                        Some(value.clone())
-                    }
-                    _ => None,
-                })
+                .expect("Session closed during retry");
+            if let Observation::Committed(event) = update
+                && let EventPayload::Unknown(value) = event.payload
+                && value["kind"] == "runtime.model_retry"
+                && value["phase"] == phase
             {
                 return value;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("retry phase was not persisted")
+    .unwrap_or_else(|_| {
+        panic!(
+            "retry phase {phase} missing through event {}",
+            observer.cursor()
+        )
+    })
 }
 
 fn retry_events(session: &Session) -> Vec<Value> {
@@ -161,18 +172,7 @@ async fn actual_provider_retries_stop_after_six_total_attempts() {
     let mut options = SessionOptions::new(workspace.path(), data.path(), common::test_config());
     options.model_adapter = Some(Arc::new(AlwaysTransientModel(attempts.clone())));
     options.limits.max_requests_per_open = Some(7);
-    let session = Session::open(options).await.unwrap();
-    // This paused-clock fixture controls retry sleeps, not on-disk Skill extraction.
-    session
-        .create_agent(
-            "create",
-            "main",
-            AgentConfig {
-                no_skills: true,
-                ..AgentConfig::default()
-            },
-        )
-        .unwrap();
+    let session = open_session(options).await;
     session
         .send(Input::new("six-attempts", "main", "keep request unchanged"))
         .unwrap();
