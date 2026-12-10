@@ -260,6 +260,7 @@ impl Session {
                     address,
                     agent,
                     u64::MAX,
+                    None,
                 )?;
             }
         }
@@ -589,6 +590,7 @@ impl Session {
                 &target,
                 state.agent_mut(&target)?,
                 u64::MAX,
+                None,
             )?;
         }
         if wake {

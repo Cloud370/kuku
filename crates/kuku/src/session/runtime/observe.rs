@@ -410,11 +410,13 @@ impl Session {
     /// Read a closed session's selected snapshot and pending inputs without opening runtime resources.
     pub fn read_view(events_path: &Path, address: &str) -> Result<AgentView> {
         let (mut state, cursor) = load_state(events_path)?;
+        let recovering_scripts = std::mem::take(&mut state.recoverable_scripts);
         super::controls::refresh_cancelled_turn_blocker(
             events_path,
             address,
             state.agent_mut(address)?,
             cursor,
+            Some(&recovering_scripts),
         )?;
         state.view(address, cursor)
     }

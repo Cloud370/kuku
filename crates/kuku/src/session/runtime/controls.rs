@@ -36,13 +36,16 @@ pub(super) fn refresh_cancelled_turn_blocker(
     address: &str,
     agent: &mut AgentState,
     through: u64,
+    recovering_scripts: Option<&BTreeSet<(u64, String, String)>>,
 ) -> Result<()> {
     if agent.snapshot.status == AgentStatus::Interrupted && agent.permission_reply.is_none() {
         let turn = EventStore::latest_agent_turn(events_path, address)?;
         let blocker = match turn.filter(|turn| *turn <= through) {
-            Some(turn) => Session::cancelled_turn(events_path, address, turn, through)?
-                .check_blocked(address, turn)
-                .err(),
+            Some(turn) => {
+                Session::cancelled_turn(events_path, address, turn, through, recovering_scripts)?
+                    .check_blocked(address, turn)
+                    .err()
+            }
             None => None,
         };
         if let Some(error) = blocker {
@@ -244,6 +247,7 @@ impl Session {
             address,
             state.agent_mut(address)?,
             u64::MAX,
+            None,
         )?;
         Ok((state.commands[command_id].1.clone(), warnings))
     }
@@ -534,7 +538,7 @@ impl Session {
                 // Check the same visible execution that query startup will use,
                 // before consuming an input or publishing an advance receipt.
                 let cancellation =
-                    Self::cancelled_turn(self.events_path(), address, turn, u64::MAX)?;
+                    Self::cancelled_turn(self.events_path(), address, turn, u64::MAX, None)?;
                 cancellation.check_blocked(address, turn)?;
                 self.settle_cancelled_calls(address, turn, &cancellation)?;
             }
@@ -553,7 +557,7 @@ impl Session {
     }
 
     pub(super) fn settle_cancelled_turn(&self, address: &str, turn: u64) -> Result<()> {
-        let cancellation = Self::cancelled_turn(self.events_path(), address, turn, u64::MAX)?;
+        let cancellation = Self::cancelled_turn(self.events_path(), address, turn, u64::MAX, None)?;
         self.settle_cancelled_calls(address, turn, &cancellation)?;
         cancellation.check_blocked(address, turn)?;
         if cancellation.started && !cancellation.terminal {
@@ -589,6 +593,7 @@ impl Session {
         address: &str,
         turn: u64,
         through: u64,
+        recovering_scripts: Option<&BTreeSet<(u64, String, String)>>,
     ) -> Result<CancelledTurn> {
         let mut cursor = turn;
         let mut open = BTreeMap::new();
@@ -689,6 +694,14 @@ impl Session {
         for (id, (tool, harmless)) in open {
             match dispatched.get(&id) {
                 None => cancellable.push((id, "pending action cancelled before dispatch")),
+                // A read-only view precedes writable reopen, which settles these scripts
+                // from durable action receipts before advance checks this turn again.
+                Some(dispatched)
+                    if tool == "run_js"
+                        && dispatched == &tool
+                        && recovering_scripts.is_some_and(|scripts| {
+                            scripts.contains(&(turn, address.to_owned(), id.clone()))
+                        }) => {}
                 Some(dispatched) => match harmless.filter(|_| dispatched == &tool) {
                     Some(reason) => cancellable.push((id, reason)),
                     None => {
