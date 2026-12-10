@@ -382,6 +382,8 @@ pub(super) struct PendingRun {
     pub(super) pending_events: std::collections::VecDeque<UiEvent>,
     pub(super) pending_error: Option<Error>,
     pub(super) waiting_for_job_input: Option<String>,
+    /// Offer a status snapshot on the first silent wait after host steering.
+    pub(super) feedback_before_wait: bool,
     pub(super) cancel_token: Arc<tokio::sync::Notify>,
     pub(super) handoff_triggered: bool,
     pub(super) handoff_keep_turns: usize,

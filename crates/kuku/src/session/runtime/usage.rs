@@ -436,7 +436,7 @@ pub(super) fn recover_compaction(writer: &mut EventStore, state: &mut State) -> 
                 error: (!finished).then(|| reason.into()),
             };
             let event = writer.append(record.payload()?)?;
-            state.reduce(event.id, record)?;
+            state.reduce_stored(&event, record)?;
         }
     }
     Ok(())

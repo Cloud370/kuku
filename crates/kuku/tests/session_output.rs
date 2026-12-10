@@ -62,7 +62,12 @@ fn latest_input_contains(request: &HttpMockRequest, marker: &str) -> bool {
         .unwrap()
         .iter()
         .rev()
-        .find(|item| item["role"] == "user")
+        .find(|item| {
+            item["role"] == "user"
+                && !item["content"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("<kuku_system_notice>"))
+        })
         .is_some_and(|item| {
             item["content"]
                 .as_str()

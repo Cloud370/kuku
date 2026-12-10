@@ -21,6 +21,8 @@ Creation, configuration, input delivery, replies, and targeted cancellation all 
 
 Long-running commands or workspace scripts can detach into a **Session Job** after the process or script worker starts. The Job belongs to the initiating Agent and keeps the original execution deadline after a Turn finishes or a client disconnects. The foreground observation window decides when to return its handle. [Tool arguments and Job handles](../reference/tools.md#session-jobs)
 
+Eligible next-step messages can expose an already-started foreground command or script before its observation window expires. An Agent observing a Job or a delegated result can handle incoming work at the next safe boundary. Elapsed Job time, the age of the latest available output frame and its byte count are sampled when a model request is already needed. Console output and command output use the same retained range reader.
+
 Hitting the observation window does not trigger a model request by itself. When the Job ends, the Session records its terminal state and delivers a bounded result plus any retained output ID to the owning Agent's inbox. An explicit `wait_job` or `cancel_job` can deliver that result instead. Deadline expiry cancels the owned work and records a timeout when cleanup is confirmed. The Agent picks it up at the next safe boundary without polling; clients render it as runtime feedback (not as a human rewind target) and can inspect or cancel live Jobs while the Session is open. [Terminal controls](../reference/cli.md#terminal-interface) · [SDK methods](../reference/sdk.md#workspace-execution)
 
 - A targeted stop of an Agent's current execution leaves detached Jobs running.

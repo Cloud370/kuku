@@ -184,8 +184,8 @@ impl Session {
                 }
             }
         }
-        let mut reservation =
-            self.reserve_retained_output(agent, Some(framed_bytes(bytes.len() as u64)), None)?;
+        let size = framed_bytes(bytes.len() as u64);
+        let mut reservation = self.reserve_retained_output(agent, size..=size, None)?;
         let mut writer = OutputWriter::create(
             &output_dir(self.events_path())?,
             reservation.id(),

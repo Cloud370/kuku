@@ -83,9 +83,11 @@ pub struct JobResult {
 
 impl JobResult {
     pub(super) fn output_id(&self) -> Option<&str> {
-        self.structured
-            .as_ref()
-            .and_then(|value| value["output_ref"]["id"].as_str())
+        self.structured.as_ref().and_then(|value| {
+            value["output_ref"]["id"]
+                .as_str()
+                .or_else(|| value["console_output_ref"]["id"].as_str())
+        })
     }
 }
 
@@ -110,12 +112,18 @@ pub struct JobSnapshot {
     /// Monotonic time since dispatch when queried live, or measured time through settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    /// Age of the last observed output frame while running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output_age_ms: Option<u64>,
+    /// Captured bytes observed at that frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
     /// Total lifetime assigned to the original execution, including admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Short description of the running Job or its terminal result.
     pub summary: String,
-    /// Retained output identity for a native command, available after capture is finalized.
+    /// Retained output available for this Job, including command or script console output while running.
     pub output_id: Option<String>,
     /// Durable cursor of the original tool result that registered the Job.
     pub started_at: u64,

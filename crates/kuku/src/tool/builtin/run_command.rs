@@ -82,6 +82,7 @@ enum CommandView {
 }
 
 pub(crate) struct CommandCapture<'a> {
+    activity: Option<Arc<output::OutputActivity>>,
     dir: &'a Path,
     id: &'a str,
     limits: OutputLimits,
@@ -106,6 +107,7 @@ impl<'a> CommandCapture<'a> {
             view: CommandView::Model(access),
             max_seconds: None,
             memory_bytes: None,
+            activity: None,
             on_started: None,
             start_by: None,
         }
@@ -124,6 +126,7 @@ impl<'a> CommandCapture<'a> {
             view: CommandView::Script { host_bytes },
             max_seconds: None,
             memory_bytes: None,
+            activity: None,
             on_started: None,
             start_by: None,
         }
@@ -143,7 +146,9 @@ impl<'a> CommandCapture<'a> {
         mut self,
         start_by: TokioInstant,
         on_started: &'a (dyn Fn() + Sync),
+        activity: Arc<output::OutputActivity>,
     ) -> Self {
+        self.activity = Some(activity);
         self.start_by = Some(start_by);
         self.on_started = Some(on_started);
         self
@@ -294,6 +299,7 @@ pub(crate) async fn run_command_to(
             );
         }
     };
+    writer.activity.clone_from(&output.activity);
     let already_cancelled = tokio::select! {
         biased;
         _ = cancelled.as_mut() => true,

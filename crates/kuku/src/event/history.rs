@@ -95,7 +95,10 @@ impl EventPayload {
         match self {
             Self::Unknown(value)
                 if value["kind"] == "runtime.operation"
-                    && value["record"]["operation"] == "job_finished" =>
+                    && matches!(
+                        value["record"]["operation"].as_str(),
+                        Some("job_finished" | "job_output_published")
+                    ) =>
             {
                 value["record"]["agent"].as_str()
             }

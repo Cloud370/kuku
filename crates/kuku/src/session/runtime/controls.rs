@@ -1106,6 +1106,7 @@ mod rewind_guard_tests {
             .unwrap();
         let make_delivery = |id: &str, text: &str, accepted_turn: Option<u64>| QueuedDelivery {
             queued_at: 1,
+            received_ms: None,
             receipt: Receipt {
                 command_id: id.into(),
                 event_id: 1,
@@ -1260,6 +1261,7 @@ mod rewind_guard_tests {
 
         let make_delivery = |id: &str, accepted_turn: Option<u64>| QueuedDelivery {
             queued_at: 3,
+            received_ms: None,
             receipt: Receipt {
                 command_id: id.into(),
                 event_id: 3,

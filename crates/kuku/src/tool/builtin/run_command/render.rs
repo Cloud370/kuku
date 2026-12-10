@@ -351,11 +351,10 @@ fn failure_tail_limits(metadata: &CaptureMetadata, budget: usize) -> (usize, usi
 }
 
 fn append_read_guidance(body: &mut String, access: ModelOutputAccess) {
-    body.push_str("\nRead the relevant range with read_output({id, offset, limit}) using the Output ID below.");
     if access == ModelOutputAccess::Script {
-        body.push_str(
-            "\nTo locate a known literal first, call tools.search_output({id, text}) in run_js.",
-        );
+        body.push_str("\nFor an exact label or literal, use tools.search_output({id, text}) in run_js first. matches contains byte offsets; has_more:false ends the search. In the same script, use tools.read_output({id, offset, limit}) for a small window around each hit and return the requested fields. Continue from next_offset only when needed.");
+    } else {
+        body.push_str("\nRead the relevant range with read_output({id, offset, limit}) using the Output ID below.");
     }
 }
 
@@ -417,7 +416,7 @@ fn append_output_shape(
             body.push_str(". ");
             body.push_str(&description);
             if let (ModelOutputAccess::Script, Some(format)) = (access, format) {
-                body.push_str(&format!("\nFor {label} records in run_js, iterate tools.output_lines({{id, stream:{label:?}}}). Check line.truncated and line.lossy_utf8 before "));
+                body.push_str(&format!("\nFor totals across the whole stream, scan {label} once in run_js with tools.output_lines({{id, stream:{label:?}}}). Check line.truncated and line.lossy_utf8 before "));
                 match format {
                     LineFormat::JsonObject => body.push_str("JSON.parse(line.text)."),
                     LineFormat::Delimited { separator, columns } => {

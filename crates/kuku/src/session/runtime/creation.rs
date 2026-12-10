@@ -66,7 +66,7 @@ pub(super) fn prepare_journal(
                 },
             };
             let event = writer.append(record.payload()?)?;
-            state.reduce(event.id, record)?;
+            state.reduce_stored(&event, record)?;
         } else {
             verify_claim(state, id, &command)?;
         }

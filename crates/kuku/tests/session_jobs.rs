@@ -973,10 +973,7 @@ async fn explicit_background_returns_before_foreground_deadline_and_can_be_cance
         assert_eq!(id, facts["job_id"]);
         assert_eq!("cancel", facts["on_session_close"]);
         assert_eq!(facts["completion_delivery"], "automatic");
-        assert_eq!(
-            facts["wait_tool"],
-            json!({"name":"wait_job","arguments":{"job_id":id}})
-        );
+        assert!(facts.get("wait_tool").is_none());
     }
 }
 
@@ -1320,4 +1317,106 @@ await tools.write_file({{path:"later.txt",content:"resumed"}});
     session.close().await.unwrap();
     start.assert_hits_async(1).await;
     wire_requests(route);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn steering_during_the_foreground_window_returns_the_running_command_or_script() {
+    let server = MockServer::start_async().await;
+    for (route, tool, args) in [
+        ("/early-steer-command", "run_command", command_args(false)),
+        ("/early-steer-script", "run_js", script_args(false)),
+    ] {
+        let fixture = Fixture::new(&server, route, 60_000);
+        let (_start, reply) = model_fixture(&server, route, tool, args).await;
+        let session = fixture.open().await;
+        submit(&session);
+        wait_until(|| fixture.workspace.join("attempts.txt").is_file()).await;
+        session
+            .send(Input::new("steering", AGENT, STEERING))
+            .unwrap();
+        wait_until(|| session.agent(AGENT).unwrap().last_output.as_deref() == Some(ACKNOWLEDGED))
+            .await;
+        reply.assert_hits_async(1).await;
+        assert_eq!(
+            JobStatus::Running,
+            session.job(AGENT, "job-1").unwrap().status
+        );
+        let requests = wire_requests(route);
+        let messages = &requests[1]["messages"];
+        assert!(messages.to_string().contains("latest_user_input_age_ms"));
+        assert!(messages.to_string().contains(STEERING));
+        fixture.release();
+        session.wait_job(AGENT, "job-1").await.unwrap();
+        fixture.assert_launch();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn script_console_can_be_read_incrementally_across_job_promotion_and_reopen() {
+    let server = MockServer::start_async().await;
+    for (route, late) in [("/job-console", false), ("/late-console", true)] {
+        let fixture = Fixture::new(&server, route, 80);
+        let command = command_args(false);
+        let before = if late {
+            let warmup = format!("warmup-{GATE_FILE}");
+            fs::write(
+                fixture.workspace.join(&warmup),
+                GATE_SCRIPT.replace("release.txt", "warmup.txt"),
+            )
+            .unwrap();
+            format!(
+                "await tools.run_command({});",
+                command.to_string().replace(GATE_FILE, &warmup)
+            )
+        } else {
+            String::new()
+        };
+        let code = format!(
+            r#"{before}console.log("phase one"); await tools.run_command({command});
+console.log("phase two"); return {{count:2}};"#
+        );
+        let (_start, _finish) = model_fixture(&server, route, "run_js", json!({"code":code})).await;
+        let session = fixture.open().await;
+        let mut observer = session.observe(0);
+        submit(&session);
+        let (_, receipt) = first_result(&mut observer).await;
+        let job = job_id(&receipt);
+        if late {
+            assert!(session.job(AGENT, job).unwrap().output_id.is_none());
+            fs::write(fixture.workspace.join("warmup.txt"), []).unwrap();
+        }
+        wait_until(|| session.job(AGENT, job).unwrap().output_id.is_some()).await;
+        let id = session.job(AGENT, job).unwrap().output_id.unwrap();
+        let part = session.read_output(&id, &OutputRead::default()).unwrap();
+        assert!(!part.complete);
+        assert_eq!("phase one", part.segments[0].text);
+        fixture.release();
+        let terminal = session.wait_job(AGENT, job).await.unwrap();
+        let facts =
+            WorkspaceScriptFacts::from_structured(&terminal.result.unwrap().structured.unwrap())
+                .unwrap();
+        assert_eq!(2, facts.value["count"]);
+        assert_eq!(id, facts.console_output_ref.unwrap().id);
+        let mut options = fixture.options.clone();
+        options.session_id = Some(session.id().into());
+        session.close().await.unwrap();
+        let reopened = Session::open(options).await.unwrap();
+        assert_eq!(
+            Some(id.as_str()),
+            reopened.job(AGENT, job).unwrap().output_id.as_deref()
+        );
+        let rest = reopened
+            .read_output(
+                &id,
+                &OutputRead {
+                    offset: part.next_offset,
+                    ..OutputRead::default()
+                },
+            )
+            .unwrap();
+        assert!(rest.complete);
+        assert_eq!("\nphase two", rest.segments[0].text);
+        reopened.close().await.unwrap();
+    }
 }

@@ -66,7 +66,7 @@ pub(crate) async fn execute(
     if !host.can_start() {
         return ToolResultEnvelope::admission_timeout();
     }
-    let worker = match Worker::start(code, methods, execution.clone(), permit) {
+    let worker = match Worker::start(code, methods, execution.clone(), permit, host.clone()) {
         Ok(worker) => worker,
         Err(error) => {
             return result(
@@ -113,6 +113,7 @@ impl Worker {
         methods: Vec<ToolDefinition>,
         execution: Arc<ScriptExecution>,
         permit: WorkspaceWorkerPermit,
+        host: Arc<dyn ScriptHost>,
     ) -> std::io::Result<Self> {
         let (request_tx, requests) = mpsc::channel(execution.limits.queued_operations);
         let (replies, reply_rx) = thread_channel::channel();
@@ -122,7 +123,7 @@ impl Worker {
             .name("kuku-workspace-script".into())
             .stack_size(native_stack)
             .spawn(move || {
-                let outcome = vm::run(code, methods, execution, request_tx, reply_rx);
+                let outcome = vm::run(code, methods, execution, request_tx, reply_rx, host);
                 drop(permit);
                 let _ = finish_tx.send(outcome);
             })?;
@@ -452,6 +453,8 @@ fn result(
         kind: WorkspaceScriptResultKind::WorkspaceScriptResult,
         value,
         output_ref,
+        console_output_ref: None,
+        console_capture_truncated: false,
         actions,
         timed_out,
         cleanup_incomplete: faults.cleanup_incomplete,

@@ -30,6 +30,7 @@ pub(crate) use history::LoadedHistory;
 mod observe;
 mod search;
 use search::find;
+pub(crate) use search::job_actions;
 pub(crate) use search::subscription_labels;
 
 const UPDATE_CAPACITY: usize = 64;
@@ -48,6 +49,11 @@ pub(crate) enum Search {
     Models(Option<ModelRef>),
     Values(Target),
     Jobs(Target),
+    JobDetail {
+        target: Target,
+        id: String,
+        review: bool,
+    },
     Server,
 }
 
@@ -923,6 +929,14 @@ pub(crate) fn job_detail(job: &JobSnapshot) -> String {
         && let Some(ms) = job.timeout_ms
     {
         detail.push_str(&format!(" / {} deadline", format_duration_ms(ms)));
+    }
+    if let (Some(age), Some(bytes)) = (job.last_output_age_ms, job.output_bytes) {
+        detail.push_str(&format!(
+            "\nOutput · {bytes} bytes · last output {} ago",
+            format_duration_ms(age)
+        ));
+    } else if job.output_bytes == Some(0) {
+        detail.push_str("\nNo output captured yet");
     }
     if let Some(result) = &job.result {
         if let Some(facts) = &result.structured {

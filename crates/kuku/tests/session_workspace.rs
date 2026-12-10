@@ -166,6 +166,18 @@ fn script_facts(session: &Session) -> Option<WorkspaceScriptFacts> {
             EventPayload::ToolResult {
                 tool_call_id,
                 structured: Some(value),
+                ..
+            } if tool_call_id == "script" && value["kind"] == "job" => {
+                let job = session
+                    .job("main", value["job_id"].as_str().unwrap())
+                    .unwrap();
+                job.result
+                    .and_then(|result| result.structured)
+                    .map(|facts| WorkspaceScriptFacts::from_structured(&facts).unwrap())
+            }
+            EventPayload::ToolResult {
+                tool_call_id,
+                structured: Some(value),
                 summary,
                 ..
             } if tool_call_id == "script" => Some(

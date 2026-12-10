@@ -596,6 +596,10 @@ async fn jobs_are_scoped_cancellable_and_readable_after_server_restart() {
     let first_elapsed = job["elapsed_ms"].as_u64().unwrap();
     let latest_elapsed = observed["elapsed_ms"].as_u64().unwrap();
     assert!(latest_elapsed >= first_elapsed);
+    let first_age = job["last_output_age_ms"].as_u64().unwrap();
+    assert!(observed["last_output_age_ms"].as_u64().unwrap() >= first_age);
+    assert!(job["output_bytes"].as_u64().unwrap() > 0);
+    observed["last_output_age_ms"] = first_age.into();
     observed["elapsed_ms"] = first_elapsed.into();
     assert_eq!(job, observed);
     assert_eq!(
@@ -725,8 +729,18 @@ async fn a_later_steer_reaches_the_current_turn_after_a_real_tool_boundary() {
     let next = mock.mock(|when, then| {
         when.method(Method::POST)
             .path("/v1/messages")
-            .body_contains("next-turn-message");
+            .body_contains("next-turn-message")
+            .matches(|request| {
+                !String::from_utf8_lossy(request.body.as_deref().unwrap_or_default())
+                    .contains("Job job-1 (run_command): Completed")
+            });
         then.status(200).body(text_response("next turn ran"));
+    });
+    let completed_job = mock.mock(|when, then| {
+        when.method(Method::POST)
+            .path("/v1/messages")
+            .body_contains("Job job-1 (run_command): Completed");
+        then.status(200).body(text_response("gate completed"));
     });
     let id = "turn-boundary";
     server
@@ -760,15 +774,13 @@ async fn a_later_steer_reaches_the_current_turn_after_a_real_tool_boundary() {
         agent_summary(&peer, "main")["progress"]["tool_call_ids"]
     );
     let queued = server.submit(id, json!({"type":"send","command_id":"later-turn","text":"next-turn-message","timing":"next_turn"})).await;
-    let inserted = server.submit(id, json!({"type":"send","command_id":"steering","text":"steering-message","timing":"steer"})).await;
     assert_eq!("queued", queued["status"]);
-    assert_eq!("queued", inserted["status"]);
     let waiting = server.snapshot(id, "main").await;
-    assert_eq!(2, waiting["agent"]["pending_inputs"]);
+    assert_eq!(1, waiting["agent"]["pending_inputs"]);
     assert_eq!("running", waiting["agent"]["status"]);
     let tasks = agent_summary(&waiting, "main");
     assert_eq!("wait for test signal", tasks["admitted_task"]);
-    assert_eq!("steering-message", tasks["queued_task"]);
+    assert_eq!("next-turn-message", tasks["queued_task"]);
     let in_progress = usage(&waiting);
     assert_eq!(Some(100_000), in_progress.input_tokens);
     assert_eq!(Some(6), in_progress.output_tokens);
@@ -814,11 +826,12 @@ async fn a_later_steer_reaches_the_current_turn_after_a_real_tool_boundary() {
     .expect("the running tool dispatch was committed");
     assert_eq!("gated-tool", dispatch["tool_call_id"]);
     drop(observer);
+    let inserted = server.submit(id, json!({"type":"send","command_id":"steering","text":"steering-message","timing":"steer"})).await;
+    assert_eq!("queued", inserted["status"]);
     assert!(
         queued["receipt"]["event_id"].as_u64().unwrap()
             < inserted["receipt"]["event_id"].as_u64().unwrap()
     );
-    fs::write(server.workspace.path().join("release-tool"), b"run").unwrap();
     let completed = server
         .wait_for_snapshot(id, "main", |snapshot| {
             snapshot["agent"]["last_output"] == "next turn ran"
@@ -827,10 +840,19 @@ async fn a_later_steer_reaches_the_current_turn_after_a_real_tool_boundary() {
     let tasks = agent_summary(&completed, "main");
     assert_eq!("next-turn-message", tasks["admitted_task"]);
     assert!(tasks["queued_task"].is_null());
-    let cumulative = usage(&completed);
-    assert_eq!(Some(100_016), cumulative.input_tokens);
-    assert_eq!(Some(14), cumulative.output_tokens);
-    assert_eq!(3, cumulative.model_requests);
+    assert_eq!(3, usage(&completed).model_requests);
+    let (_, observed) = job_request(&server, wreq::Method::GET, id, "jobs/job-1", "main").await;
+    assert_eq!("running", observed["status"]);
+    fs::write(server.workspace.path().join("release-tool"), b"run").unwrap();
+    let settled = server
+        .wait_for_snapshot(id, "main", |snapshot| {
+            snapshot["agent"]["last_output"] == "gate completed"
+        })
+        .await;
+    let cumulative = usage(&settled);
+    assert_eq!(Some(100_024), cumulative.input_tokens);
+    assert_eq!(Some(18), cumulative.output_tokens);
+    assert_eq!(4, cumulative.model_requests);
     let turns = EventStore::replay(server.events_path(id))
         .unwrap()
         .into_iter()
@@ -842,7 +864,8 @@ async fn a_later_steer_reaches_the_current_turn_after_a_real_tool_boundary() {
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(3, turns.len());
+    assert_eq!(4, turns.len());
+    assert!(turns[3] > turns[2]);
     assert_eq!(
         turns[0], turns[1],
         "the steering message must stay in the same Turn"
@@ -854,11 +877,23 @@ async fn a_later_steer_reaches_the_current_turn_after_a_real_tool_boundary() {
     first.assert_hits(1);
     steer.assert_hits(1);
     next.assert_hits(1);
+    completed_job.assert_hits(1);
 
     server.restart().await;
     assert_eq!(cumulative, usage(&server.snapshot(id, "main").await));
+    // The later Job completion belongs to the launch Turn in history.
+    let (_, finished) = job_request(&server, wreq::Method::GET, id, "jobs/job-1", "main").await;
+    let before_completion = finished["finished_at"].as_u64().unwrap().to_string();
     let second_page: Value = server
-        .session_request(id, "history", &[("agent", "main"), ("limit", "1")])
+        .session_request(
+            id,
+            "history",
+            &[
+                ("agent", "main"),
+                ("limit", "1"),
+                ("before", &before_completion),
+            ],
+        )
         .send()
         .await
         .unwrap()
@@ -910,9 +945,9 @@ async fn a_later_steer_reaches_the_current_turn_after_a_real_tool_boundary() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["type"] == "tool_result" && entry["tool_call_id"] == "gated-tool")
+        .find(|entry| entry["type"] == "job_finished" && entry["job_id"] == "job-1")
         .unwrap();
-    assert_eq!(0, entry["structured"]["exit_code"]);
+    assert_eq!(0, entry["command"]["exit_code"]);
     let reference = entry["output_id"].as_str().unwrap();
     let first_bytes: Value = server
         .session_request(id, &format!("outputs/{reference}"), &[("max_bytes", "3")])

@@ -217,3 +217,170 @@ fn tool_response(id: &str, tool: &str, args: Value) -> String {
         }]},"finish_reason":"tool_calls"}]
     }))
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn explicit_wait_yields_to_steering_before_the_job_is_released() {
+    let server = MockServer::start_async().await;
+    let route = "/steer-explicit-wait";
+    let fixture = Fixture::new(&server, route, 20_000);
+    let path = format!("{route}/chat/completions");
+    for (matcher, response) in [
+        (
+            first as fn(&HttpMockRequest) -> bool,
+            tool_response(CALL, "run_command", command_args(true)),
+        ),
+        (
+            |r| last_tool_is(r, CALL),
+            tool_response(CONTROL, "wait_job", json!({"job_id":"job-1"})),
+        ),
+        (
+            |r| last_tool_is(r, CONTROL),
+            tool_response("silent-rewait", "wait_job", json!({"job_id":"job-1"})),
+        ),
+        (
+            |r| last_tool_is(r, "silent-rewait"),
+            common::openai_sse_response(json!({
+                "choices":[{"message":{"content":ACKNOWLEDGED},"finish_reason":"stop"}]
+            })),
+        ),
+    ] {
+        server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path(&path)
+                    .matches(matcher)
+                    .matches(common::capture_http_request);
+                then.status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(response);
+            })
+            .await;
+    }
+    let session = fixture.open().await;
+    let mut observer = session.observe(0);
+    submit(&session);
+    committed(&mut observer, |event| {
+        matches!(event, EventPayload::Unknown(v)
+        if v["kind"] == "runtime.tool_dispatched" && v["tool_call_id"] == CONTROL)
+    })
+    .await;
+    session
+        .send(kuku::Input::new("user-question", AGENT, super::STEERING))
+        .unwrap();
+    wait_until(|| session.agent(AGENT).unwrap().last_output.as_deref() == Some(ACKNOWLEDGED)).await;
+    assert_eq!(
+        JobStatus::Running,
+        session.job(AGENT, "job-1").unwrap().status
+    );
+    let requests = wire_requests(route);
+    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["content"].to_string().contains(super::STEERING))
+    );
+    assert!(messages.iter().any(|m| {
+        m["tool_call_id"] == "silent-rewait"
+            && m["content"]
+                .as_str()
+                .is_some_and(|body| body.contains("wait_snapshot"))
+    }));
+    let observed = messages
+        .iter()
+        .find(|m| m["tool_call_id"] == CONTROL)
+        .unwrap();
+    assert!(
+        observed["content"]
+            .as_str()
+            .unwrap()
+            .contains("wait_yielded")
+    );
+    fixture.release();
+    committed(&mut observer, |event| job_completed_event(event, "job-1")).await;
+    session.close().await.unwrap();
+}
+
+fn first(request: &HttpMockRequest) -> bool {
+    first_request(&wire_body(request))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn another_job_settling_yields_the_wait_without_acknowledging_its_target() {
+    let server = MockServer::start_async().await;
+    let route = "/second-job-wakes-wait";
+    let fixture = Fixture::new(&server, route, 20_000);
+    let other = format!("other-{}", super::GATE_FILE);
+    std::fs::write(
+        fixture.workspace.join(&other),
+        super::GATE_SCRIPT.replace("release.txt", "other-release.txt"),
+    )
+    .unwrap();
+    let first_args = command_args(true);
+    let second_args: Value =
+        serde_json::from_str(&first_args.to_string().replace(super::GATE_FILE, &other)).unwrap();
+    let calls: Vec<_> = [(CALL, first_args),("other", second_args)].into_iter().map(|(id,args)| json!({
+        "id":id,"type":"function","function":{"name":"run_command","arguments":args.to_string()}
+    })).collect();
+    let first_reply = common::openai_sse_response(
+        json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]}),
+    );
+    let path = format!("{route}/chat/completions");
+    for (matcher, response) in [
+        (first as fn(&HttpMockRequest) -> bool, first_reply),
+        (
+            |r| last_tool_is(r, "other"),
+            tool_response(CONTROL, "wait_job", json!({"job_id":"job-1"})),
+        ),
+        (
+            |r| last_tool_is(r, CONTROL),
+            common::openai_sse_response(
+                json!({"choices":[{"message":{"content":ACKNOWLEDGED},"finish_reason":"stop"}]}),
+            ),
+        ),
+    ] {
+        server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path(&path)
+                    .matches(matcher)
+                    .matches(common::capture_http_request);
+                then.status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(response);
+            })
+            .await;
+    }
+    let session = fixture.open().await;
+    let mut observer = session.observe(0);
+    submit(&session);
+    committed(&mut observer, |event| {
+        matches!(event, EventPayload::Unknown(v)
+        if v["kind"]=="runtime.tool_dispatched" && v["tool_call_id"]==CONTROL)
+    })
+    .await;
+    std::fs::write(fixture.workspace.join("other-release.txt"), []).unwrap();
+    wait_until(|| session.agent(AGENT).unwrap().last_output.as_deref() == Some(ACKNOWLEDGED)).await;
+    assert_eq!(
+        JobStatus::Running,
+        session.job(AGENT, "job-1").unwrap().status
+    );
+    let requests = wire_requests(route);
+    let msgs = requests.last().unwrap()["messages"].as_array().unwrap();
+    let receipt = msgs.iter().find(|m| m["tool_call_id"] == CONTROL).unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let facts: Value = serde_json::from_str(receipt).unwrap();
+    assert_eq!("job-2", facts["incoming_job"]);
+    assert_eq!("job-1", facts["target"]["job_id"]);
+    assert_eq!(
+        1,
+        msgs.iter()
+            .filter(|m| m["content"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("<kuku_job_result>")))
+            .count()
+    );
+    fixture.release();
+    committed(&mut observer, |e| job_completed_event(e, "job-1")).await;
+    session.close().await.unwrap();
+}

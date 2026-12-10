@@ -320,8 +320,8 @@ impl Session {
             }
             self.require_binding_slot(&state, agent, name, replace)?;
         }
-        let mut reservation =
-            self.reserve_retained_output(agent, Some(framed_bytes(bytes.len() as u64)), None)?;
+        let size = framed_bytes(bytes.len() as u64);
+        let mut reservation = self.reserve_retained_output(agent, size..=size, None)?;
         let id = reservation.id().to_owned();
         let mut writer = OutputWriter::create(
             &output_dir(self.events_path())?,

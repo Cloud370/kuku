@@ -82,9 +82,19 @@ impl Session {
         turn: u64,
         tool_call_id: &str,
     ) -> Result<OutputReservation> {
+        self.reserve_bounded_output(agent, turn, tool_call_id, u64::MAX)
+    }
+
+    pub(crate) fn reserve_bounded_output(
+        &self,
+        agent: &str,
+        turn: u64,
+        tool_call_id: &str,
+        ceiling: u64,
+    ) -> Result<OutputReservation> {
         self.reserve_retained_output(
             agent,
-            None,
+            0..=ceiling,
             Some(CaptureOrigin {
                 turn,
                 tool_call_id: tool_call_id.into(),
@@ -95,7 +105,7 @@ impl Session {
     pub(super) fn reserve_retained_output(
         &self,
         agent: &str,
-        exact_bytes: Option<u64>,
+        bytes: std::ops::RangeInclusive<u64>,
         origin: Option<CaptureOrigin>,
     ) -> Result<OutputReservation> {
         let dir = output_dir(self.events_path())?;
@@ -114,8 +124,8 @@ impl Session {
             .max_retained_output_bytes
             .saturating_sub(state.outputs.charged_bytes)
             .min(limits.max_output_bytes);
-        let max_bytes = exact_bytes.unwrap_or(available);
-        if max_bytes < framed_bytes(0) || max_bytes > available {
+        let max_bytes = available.min(*bytes.end());
+        if max_bytes < framed_bytes(0) || max_bytes < *bytes.start() {
             return Err(Error::OutputQuotaExceeded { available });
         }
         let record = Record::OutputReserved {
@@ -141,7 +151,7 @@ impl Session {
                 .expect("one reservation was committed")
         };
         state.turns.observe(&event, Some(&record));
-        state.reduce(event.id, record)?;
+        state.reduce_stored(&event, record)?;
         let id = output_id(event.id);
         state.outputs.begin(agent, &id, max_bytes, origin);
         Ok(OutputReservation {

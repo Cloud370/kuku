@@ -556,6 +556,7 @@ fn apply_runtime_boundary(pending: &mut PendingRun) -> Result<RequestContext> {
             pending.query.input_skills.push(name);
         }
     }
+    pending.feedback_before_wait |= boundary.host_steered;
     if let Some(source) = boundary.source {
         pending.query.input_source = source;
     }

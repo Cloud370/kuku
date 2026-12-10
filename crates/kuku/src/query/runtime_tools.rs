@@ -276,7 +276,8 @@ pub(super) async fn dispatch(
     if let Some(control) = JobControl::for_tool(&queued.tool_call.name) {
         let session = runtime_session(&pending)?;
         dispatch_or_block!(pending, queued);
-        let slot = super::slots::spawn_job_control(session, &pending, &queued, control, event_tx);
+        let slot =
+            super::slots::spawn_job_control(session, &mut pending, &queued, control, event_tx);
         return start_slot(pending, queued, slot);
     }
     if matches!(queued.tool_call.name.as_str(), "run_command" | "run_js") {
@@ -678,7 +679,7 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         ),
         definition(
             "list_agents",
-            "List compact Agent states. To retrieve a specific delegated result, set wait_for to the recipient address and receipt to the event_id returned by send_message. Waits up to 30 seconds while the recipient is running. Without receipt, wait_for returns the latest execution by address.",
+            "List compact Agent states. To retrieve a specific delegated result, set wait_for to the recipient address and receipt to the event_id returned by send_message. Waits up to 30 seconds while the recipient runs. Incoming messages or Job outcomes can end the wait early. Without receipt, wait_for returns the latest execution by address.",
             serde_json::json!({"type":"object","properties":{"wait_for":{"type":"string","minLength":1},"receipt":{"type":"integer","minimum":1,"description":"event_id from your send_message delivery receipt."}}}),
         ),
     ]
@@ -802,26 +803,54 @@ pub(super) async fn execute(
                         "an Agent cannot wait for itself".into(),
                     ));
                 }
-                if let Some(receipt) = call.args.get("receipt") {
-                    let event_id = receipt.as_u64().filter(|id| *id > 0).ok_or_else(|| {
-                        Error::InvalidArgument("receipt requires a positive event_id".into())
-                    })?;
-                    let result = session
-                        .wait_for_delivery(
-                            pending.conversation.as_str(),
-                            address,
-                            event_id,
-                            std::time::Duration::from_secs(30),
-                        )
-                        .await?;
-                    serde_json::json!([result])
-                } else {
-                    let waited = session.wait_for_agent(address).await;
-                    let snapshot = current_agent_after_wait(waited, || session.agent(address))?;
-                    serde_json::json!([agent_status::listing(
-                        snapshot,
-                        Some(session.events_path())
-                    )])
+                let skills = pending
+                    .skill_registry
+                    .as_ref()
+                    .map_or(&[][..], |registry| registry.names());
+                let receipt = call
+                    .args
+                    .get("receipt")
+                    .map(|value| {
+                        value.as_u64().filter(|id| *id > 0).ok_or_else(|| {
+                            Error::InvalidArgument("receipt requires a positive event_id".into())
+                        })
+                    })
+                    .transpose()?;
+                let feedback = std::mem::take(&mut pending.feedback_before_wait);
+                let started = std::time::Instant::now();
+                let observe = async {
+                    if let Some(id) = receipt {
+                        let outcome = session
+                            .wait_for_delivery(
+                                agent,
+                                address,
+                                id,
+                                std::time::Duration::from_secs(30),
+                            )
+                            .await?;
+                        Ok::<_, Error>(serde_json::json!([outcome]))
+                    } else {
+                        let waited = session.wait_for_agent(address).await;
+                        let snapshot = current_agent_after_wait(waited, || session.agent(address))?;
+                        Ok(serde_json::json!([agent_status::listing(
+                            snapshot,
+                            Some(session.events_path())
+                        )]))
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    result = observe => result?,
+                    _ = std::future::ready(()), if feedback => {
+                        let snapshot = session.agent(address)?;
+                        return Ok(jobs::wait_snapshot(serde_json::json!({"agent":address, "receipt":receipt, "status":snapshot.status})));
+                    }
+                    input = session.wait_for_step_input(agent, skills, None) => {
+                        let (source, job) = input?;
+                        let snapshot = session.agent(address)?;
+                        return Ok(jobs::wait_yielded(serde_json::json!({"agent":address,"receipt":receipt,
+                            "status":snapshot.status,"waited_ms":started.elapsed().as_millis() as u64}), source, job));
+                    }
                 }
             } else {
                 serde_json::Value::Array(

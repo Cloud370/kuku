@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::event::{EventPayload, EventStore, StoredEvent};
+use crate::tool::builtin::run_command::output::OutputActivity;
 use crate::tool::{ToolFaults, ToolResultEnvelope};
 use crate::{Error, Result};
 
@@ -64,12 +65,12 @@ pub(crate) struct JobRequest {
     pub(crate) turn: u64,
     pub(crate) tool_call_id: String,
     pub(crate) tool: String,
-    pub(crate) output_id: Option<String>,
+    pub(crate) output_id: Arc<std::sync::OnceLock<String>>,
+    pub(crate) output_activity: Arc<OutputActivity>,
     pub(crate) summary: String,
     pub(crate) started: Instant,
     pub(crate) lifetime_ms: u64,
     pub(crate) cancelling: Arc<AtomicBool>,
-    pub(crate) wait_tool_available: bool,
     pub(crate) blocks_next_step: bool,
 }
 
@@ -93,7 +94,7 @@ pub(super) struct JobIndex {
     sequence: u64,
     agents: HashMap<String, AgentJobs>,
     #[serde(skip)]
-    active_since: HashMap<u64, Instant>,
+    active_since: HashMap<u64, (Instant, Arc<OutputActivity>)>,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -353,6 +354,50 @@ impl Session {
         Ok(hydrate_job(events_path, offline_snapshot(snapshot))?.snapshot)
     }
 
+    /// A small as-of snapshot for a model request while other work is running.
+    pub(crate) fn work_timing(&self, agent: &str) -> Result<Option<serde_json::Value>> {
+        let state = self.inner.state.lock().unwrap();
+        let Some(jobs) = state
+            .jobs
+            .agents
+            .get(agent)
+            .filter(|jobs| !jobs.running.is_empty())
+        else {
+            return Ok(None);
+        };
+        let active = jobs
+            .running
+            .iter()
+            .rev()
+            .take(8)
+            .map(|sequence| {
+                let job = state.jobs.observe_snapshot(&jobs.jobs[sequence]);
+                serde_json::json!({"job_id":job.id, "tool":job.tool, "status":job.status,
+                "elapsed_ms":job.elapsed_ms, "last_output_age_ms":job.last_output_age_ms,
+                "output_bytes":job.output_bytes, "output_id":job.output_id})
+            })
+            .collect::<Vec<_>>();
+        let mut facts =
+            serde_json::json!({"running_jobs":active, "running_count":jobs.running.len()});
+        let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        let inputs = &state.agent(agent)?.accepted;
+        if let Some(received) = inputs
+            .iter()
+            .rev()
+            .find(|d| matches!(d.input.source, InputSource::Host(_)))
+            .and_then(|d| d.received_ms)
+        {
+            facts["latest_user_input_age_ms"] = now.saturating_sub(received).max(0).into();
+        }
+        if let Some(delivery) = inputs.last() {
+            facts["latest_input_source"] = serde_json::to_value(&delivery.input.source)?;
+            if let Some(received) = delivery.received_ms {
+                facts["latest_input_age_ms"] = now.saturating_sub(received).max(0).into();
+            }
+        }
+        Ok(Some(facts))
+    }
+
     /// Wait for a Job's terminal state without changing its lifetime.
     pub async fn wait_job(&self, agent: &str, job_id: &str) -> Result<JobSnapshot> {
         Ok(self.wait_job_observation(agent, job_id).await?.snapshot)
@@ -533,51 +578,21 @@ impl Session {
     pub(crate) async fn wait_for_job_input(
         &self,
         agent: &str,
-        execution_id: u64,
-        turn: u64,
+        skill_names: &[String],
         job_id: &str,
     ) -> Result<()> {
-        let changed = self
-            .inner
-            .writer
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|writer| writer.changed())
-            .ok_or(Error::ExecutionNotActive(execution_id))?;
-        let done = self.job_settlement(agent, job_id)?;
-        let settled = async {
-            if let Some(done) = done
-                && let Err(error) = await_job_cleanup(done).await
-                && self.wait_outcome(agent, job_id)?.is_none()
-            {
-                return Err(error);
-            }
-            Ok(())
+        let Some(done) = self.job_settlement(agent, job_id)? else {
+            return Ok(());
         };
-        tokio::pin!(settled);
-        loop {
-            let notified = changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let state = self.inner.state.lock().unwrap();
-                let target = self.executing_agent(&state, agent, execution_id)?;
-                if target.snapshot.turn != Some(turn) {
-                    return Err(Error::ExecutionNotActive(execution_id));
+        tokio::select! {
+            biased;
+            result = await_job_cleanup(done) => {
+                if let Err(error) = result && self.wait_outcome(agent, job_id)?.is_none() {
+                    return Err(error);
                 }
-                self.ensure_journal_healthy()?;
-                if target.inbox.iter().any(|delivery| {
-                    delivery.input.timing == InputTiming::NextStep
-                        && target.can_admit(&delivery.input)
-                }) {
-                    return Ok(());
-                }
-            }
-            tokio::select! {
-                _ = &mut notified => {},
-                result = &mut settled => return result,
-            }
+                Ok(())
+            },
+            input = self.wait_for_step_input(agent, skill_names, Some(job_id)) => input.map(|_| ()),
         }
     }
 
@@ -675,6 +690,37 @@ impl Session {
             .collect()
     }
 
+    pub(crate) fn publish_script_output(
+        &self,
+        agent: &str,
+        turn: u64,
+        call: &str,
+        output: &std::sync::OnceLock<String>,
+        id: &str,
+    ) -> Result<()> {
+        let mut state = self.inner.state.lock().unwrap();
+        // Publication and promotion use the same state lock so either the handle
+        // or a later attachment records the ID, even at the observation boundary.
+        if let Some(job_id) = state.jobs.agents.get(agent).and_then(|jobs| {
+            jobs.running
+                .iter()
+                .map(|seq| &jobs.jobs[seq])
+                .find(|job| job.turn == turn && job.tool_call_id == call)
+                .map(|job| job.id.clone())
+        }) {
+            self.commit(
+                &mut state,
+                Record::JobOutputPublished {
+                    agent: agent.into(),
+                    job_id,
+                    output_id: id.into(),
+                },
+            )?;
+        }
+        let _ = output.set(id.into());
+        Ok(())
+    }
+
     fn register_job(&self, state: &mut State, request: &JobRequest) -> Result<ToolResultEnvelope> {
         let sequence = state
             .jobs
@@ -693,13 +739,10 @@ impl Session {
             "title": title,
             "elapsed_ms": elapsed_ms(request.started),
             "timeout_ms": request.lifetime_ms,
-            "output_id": request.output_id,
+            "output_id": request.output_id.get(),
         });
         let mut model_view = facts.clone();
         model_view["completion_delivery"] = json!("automatic");
-        if request.wait_tool_available {
-            model_view["wait_tool"] = json!({"name":"wait_job","arguments":{"job_id":id}});
-        }
         if request.blocks_next_step {
             facts["blocks_next_step"] = json!(true);
         }
@@ -724,7 +767,10 @@ impl Session {
             structured: envelope.structured.clone(),
         })?;
         state.jobs.register(&event)?;
-        state.jobs.active_since.insert(sequence, request.started);
+        state
+            .jobs
+            .active_since
+            .insert(sequence, (request.started, request.output_activity.clone()));
         Ok(envelope)
     }
 
@@ -798,6 +844,13 @@ impl Session {
             text.push('\n');
             text.push_str(body);
         }
+        if let Some(console) = result
+            .structured
+            .as_ref()
+            .and_then(|value| value["console_output_ref"]["id"].as_str())
+        {
+            text.push_str(&format!("\nConsole output: {console}"));
+        }
         let limit = self
             .inner
             .options
@@ -854,6 +907,19 @@ impl Session {
 }
 
 impl JobIndex {
+    pub(super) fn attach_output(&mut self, agent: &str, id: &str, output: String) -> Result<()> {
+        let job = job_sequence(id)
+            .and_then(|seq| self.agents.get_mut(agent)?.jobs.get_mut(&seq))
+            .filter(|job| {
+                job.status == JobStatus::Running && job.tool == "run_js" && job.output_id.is_none()
+            })
+            .ok_or_else(|| {
+                Error::InvalidEventStream(format!("invalid Job output attachment for '{id}'"))
+            })?;
+        job.output_id = Some(output);
+        Ok(())
+    }
+
     pub(super) fn running_count(&self, agent: &str) -> usize {
         self.agents.get(agent).map_or(0, |jobs| jobs.running.len())
     }
@@ -900,6 +966,8 @@ impl JobIndex {
                 .into(),
                 summary: bounded(summary, MAX_JOB_SUMMARY_BYTES).into(),
                 elapsed_ms: None,
+                output_bytes: None,
+                last_output_age_ms: None,
                 timeout_ms: data["timeout_ms"].as_u64(),
                 output_id: data["output_id"].as_str().map(str::to_owned),
                 started_at: event.id,
@@ -971,10 +1039,16 @@ impl JobIndex {
 
     fn observe_snapshot(&self, snapshot: &JobSnapshot) -> JobSnapshot {
         let mut snapshot = snapshot.clone();
-        if let Some(started) =
+        if let Some((started, activity)) =
             job_sequence(&snapshot.id).and_then(|sequence| self.active_since.get(&sequence))
         {
             snapshot.elapsed_ms = Some(elapsed_ms(*started));
+            if let Some((at, bytes)) = activity.latest() {
+                snapshot.last_output_age_ms = Some(elapsed_ms(at));
+                snapshot.output_bytes = Some(bytes);
+            } else {
+                snapshot.output_bytes = Some(0);
+            }
         }
         snapshot
     }

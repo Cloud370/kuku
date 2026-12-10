@@ -715,6 +715,7 @@ fn output_id(structured: &Value) -> Option<&str> {
     structured["output_id"]
         .as_str()
         .or_else(|| structured["output_ref"]["id"].as_str())
+        .or_else(|| structured["console_output_ref"]["id"].as_str())
 }
 
 fn interaction_entry(record: &Value) -> Option<Value> {
@@ -860,6 +861,24 @@ mod retry_tests {
         assert_eq!(entry["command"]["exit_code"], 0);
         assert_eq!(entry["output_id"], "output-23");
         assert!(entry["command"].get("output_preview").is_none());
+    }
+
+    #[test]
+    fn late_script_console_publication_reaches_the_owning_agent() {
+        let event = StoredEvent {
+            id: 10,
+            payload: EventPayload::Unknown(json!({"kind":"runtime.operation", "record":{
+                "operation":"job_output_published","agent":"reviewer","job_id":"job-2","output_id":"out_8"
+            }})),
+        };
+        let frame = super::committed_frame(
+            &event,
+            Some("reviewer"),
+            false,
+            &TurnLookup::Closed(Arc::default()),
+        );
+        assert_eq!(frame["agent"], "reviewer");
+        assert_eq!(frame["operation"], "job_output_published");
     }
 
     #[test]

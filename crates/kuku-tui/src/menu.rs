@@ -399,7 +399,7 @@ impl Picker {
         self.invalidate_rows();
         self.loading = true;
         self.problem = None;
-        if self.kind != PickerKind::Jobs {
+        if !matches!(self.kind, PickerKind::Jobs | PickerKind::JobActions) {
             self.remote.clear();
             self.selected = 0;
         }

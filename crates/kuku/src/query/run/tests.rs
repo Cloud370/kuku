@@ -80,6 +80,7 @@ pub(super) fn make_test_pending(
         pending_events: std::collections::VecDeque::new(),
         pending_error: None,
         waiting_for_job_input: None,
+        feedback_before_wait: false,
         catalog: crate::prompt::builtin_prompt_catalog(),
         cancel_token,
         handoff_triggered: false,

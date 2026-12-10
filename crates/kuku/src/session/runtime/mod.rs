@@ -1186,7 +1186,7 @@ impl Session {
             .ok_or_else(|| Error::InvalidArgument("session resources are closed".into()))?;
         let event = writer.append(record.payload()?)?;
         state.turns.observe(&event, Some(&record));
-        state.reduce(event.id, record).map_err(|error| {
+        state.reduce_stored(&event, record).map_err(|error| {
             let failure = self.remember_journal_failure(error);
             writer.changed().notify_waiters();
             failure
@@ -1223,7 +1223,7 @@ fn reduce_event(
     let record = Record::from_event(&event)?;
     state.turns.observe(&event, record.as_ref());
     if let Some(record) = record {
-        state.reduce(event.id, record)?;
+        state.reduce_stored(&event, record)?;
     }
     state.observe_script_dispatch(&event.payload);
     job_replay.observe(state, &event)?;

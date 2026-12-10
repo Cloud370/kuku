@@ -1,3 +1,5 @@
+mod console;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -41,6 +43,11 @@ pub(super) fn spawn(
     let host_capacity = session.workspace_execution_host();
     let job_execution = job.execution();
     let host = Arc::new(WorkspaceHost {
+        console: console::ScriptConsole::new(
+            job.output_id.clone(),
+            job_execution.output_activity.clone(),
+            limits.result_bytes,
+        ),
         job: job_execution.clone(),
         owner: ScriptOwner {
             detached: job.detached_flag(),
@@ -84,11 +91,15 @@ pub(super) fn spawn(
     tokio::spawn(async move {
         let outcome = match code {
             Some(code) => {
+                let script_stop = stop.clone();
                 job_execution
-                    .run(
-                        &stop,
-                        run_js::execute(code, host, limits, host_capacity, stop.clone()),
-                    )
+                    .run(&stop, async move {
+                        let mut outcome =
+                            run_js::execute(code, host.clone(), limits, host_capacity, script_stop)
+                                .await;
+                        host.console.finish(&mut outcome).await;
+                        outcome
+                    })
                     .await
             }
             None => ToolResultEnvelope::error(
@@ -130,6 +141,7 @@ fn selected_methods(pending: &PendingRun) -> Vec<ToolDefinition> {
 }
 
 struct WorkspaceHost {
+    console: console::ScriptConsole,
     job: JobExecution,
     owner: ScriptOwner,
     actions: WorkspaceActions,
@@ -145,6 +157,10 @@ struct WorkspaceHost {
 }
 
 impl ScriptHost for WorkspaceHost {
+    fn console_write(&self, text: String, truncated: bool) -> Result<()> {
+        self.console.append(&self.actions, text, truncated)
+    }
+
     fn waiting_for_capacity(&self) {
         self.job.waiting_for_capacity();
     }
@@ -190,6 +206,9 @@ impl ScriptHost for WorkspaceHost {
 }
 impl WorkspaceHost {
     fn has_step_input(&self) -> Result<bool> {
+        if self.job.steered.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         if self.owner.detached.load(Ordering::Acquire) {
             return Ok(false);
         }

@@ -35,6 +35,11 @@ pub(crate) struct ScriptCall {
 
 pub(crate) trait ScriptHost: Send + Sync {
     fn methods(&self) -> Vec<ToolDefinition>;
+    /// Called from the dedicated VM thread with a bounded console delta.
+    fn console_write(&self, _text: String, _truncated: bool) -> crate::Result<()> {
+        Ok(())
+    }
+
     fn waiting_for_capacity(&self) {}
     fn waiting_for_worker(&self) {}
     fn can_start(&self) -> bool {

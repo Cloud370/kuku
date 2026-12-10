@@ -244,6 +244,11 @@ pub(super) enum Record {
         address: String,
         message: String,
     },
+    JobOutputPublished {
+        agent: String,
+        job_id: String,
+        output_id: String,
+    },
     JobCleanupReviewed {
         command: Command,
         address: String,
@@ -294,6 +299,8 @@ impl Record {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct QueuedDelivery {
     pub(super) queued_at: u64,
+    #[serde(default)]
+    pub(super) received_ms: Option<i64>,
     pub(super) receipt: Receipt,
     pub(super) input: Input,
     pub(super) values: Vec<OutputReference>,
@@ -454,7 +461,20 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn reduce_stored(&mut self, event: &StoredEvent, record: Record) -> Result<()> {
+        let ts = match &event.payload {
+            EventPayload::Unknown(data) => data["ts"].as_str(),
+            _ => None,
+        };
+        self.reduce_at(event.id, record, ts)
+    }
+
+    #[cfg(test)]
     pub(super) fn reduce(&mut self, event_id: u64, record: Record) -> Result<()> {
+        self.reduce_at(event_id, record, None)
+    }
+
+    fn reduce_at(&mut self, event_id: u64, record: Record, ts: Option<&str>) -> Result<()> {
         match record {
             Record::SessionClaimed { claim } => self.creation = Some(claim),
             Record::ContextLimitChanged {
@@ -543,7 +563,7 @@ impl State {
                 if let Some(config) = config {
                     self.agent_mut(&input.target)?.set_config(config);
                 }
-                self.deliver(event_id, fingerprint, input, values)?;
+                self.deliver(event_id, ts, fingerprint, input, values)?;
             }
             Record::OutputReserved { agent, origin } => {
                 let id = output_id(event_id);
@@ -695,6 +715,7 @@ impl State {
                 if let Some(replacement) = replacement {
                     self.deliver(
                         event_id,
+                        ts,
                         command.fingerprint,
                         replacement.input,
                         replacement.values,
@@ -1025,8 +1046,13 @@ impl State {
                     let owner = self.agent_mut(&agent)?;
                     owner.snapshot.job_cleanup_reviews.push(job_id);
                 }
-                self.deliver(event_id, String::new(), *delivery, Vec::new())?;
+                self.deliver(event_id, ts, String::new(), *delivery, Vec::new())?;
             }
+            Record::JobOutputPublished {
+                agent,
+                job_id,
+                output_id,
+            } => self.jobs.attach_output(&agent, &job_id, output_id)?,
             Record::JobCleanupReviewed {
                 command,
                 address,
@@ -1063,7 +1089,7 @@ impl State {
                 } else if agent.snapshot.status != AgentStatus::Running {
                     agent.snapshot.status = AgentStatus::Idle;
                 }
-                self.deliver(event_id, fingerprint, input, Vec::new())?;
+                self.deliver(event_id, ts, fingerprint, input, Vec::new())?;
             }
         }
         Ok(())
@@ -1197,6 +1223,7 @@ impl State {
     fn deliver(
         &mut self,
         event_id: u64,
+        ts: Option<&str>,
         fingerprint: String,
         input: Input,
         values: Vec<OutputReference>,
@@ -1231,6 +1258,12 @@ impl State {
         let agent = self.agent_mut(&input.target)?;
         agent.inbox.push_back(QueuedDelivery {
             queued_at: event_id,
+            received_ms: ts
+                .and_then(|ts| {
+                    time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                })
+                .map(|time| (time.unix_timestamp_nanos() / 1_000_000) as i64),
             receipt,
             input,
             values,

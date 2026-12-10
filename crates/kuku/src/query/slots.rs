@@ -311,7 +311,11 @@ pub(super) fn spawn_command_slot(
                         if !execution.can_start() {
                             return ToolResultEnvelope::admission_timeout();
                         }
-                        capture.with_admission(execution.admission_deadline(), &notify_started)
+                        capture.with_admission(
+                            execution.admission_deadline(),
+                            &notify_started,
+                            execution.output_activity.clone(),
+                        )
                     } else {
                         capture
                     };
@@ -393,7 +397,7 @@ pub(crate) struct SlotDispatchArgs {
 
 pub(super) fn spawn_job_control(
     session: crate::Session,
-    pending: &PendingRun,
+    pending: &mut PendingRun,
     queued: &QueuedToolCall,
     control: JobControl,
     event_tx: mpsc::Sender<(String, SlotEvent)>,
@@ -403,9 +407,22 @@ pub(super) fn spawn_job_control(
     let id = queued.tool_call.id.clone();
     let args = queued.tool_call.args.clone();
     let owner = pending.conversation.as_str().to_owned();
+    let feedback =
+        matches!(control, JobControl::Wait) && std::mem::take(&mut pending.feedback_before_wait);
+    let skills = pending
+        .skill_registry
+        .as_ref()
+        .map_or_else(Vec::new, |registry| registry.names().to_vec());
     tokio::spawn(async move {
-        let result = super::runtime_tools::jobs::control(session, owner, args, stop, control).await;
-        let event = if result.status == "ok" {
+        let result = super::runtime_tools::jobs::control(
+            session, owner, args, stop, control, skills, feedback,
+        )
+        .await;
+        let event = if result
+            .structured
+            .as_ref()
+            .is_some_and(JobControl::is_result)
+        {
             SlotEvent::JobControlDone(result)
         } else {
             SlotEvent::Done(result)

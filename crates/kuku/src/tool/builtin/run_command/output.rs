@@ -148,7 +148,18 @@ pub(crate) struct CaptureMetadata {
     pub summary: Vec<String>,
 }
 
+/// Shared only while a live Job owns its output. Updated per retained frame.
+#[derive(Debug, Default)]
+pub(crate) struct OutputActivity(std::sync::Mutex<Option<(tokio::time::Instant, u64)>>);
+
+impl OutputActivity {
+    pub(crate) fn latest(&self) -> Option<(tokio::time::Instant, u64)> {
+        *self.0.lock().unwrap()
+    }
+}
+
 pub(crate) struct OutputWriter {
+    pub(crate) activity: Option<std::sync::Arc<OutputActivity>>,
     file: tokio::fs::File,
     path: PathBuf,
     file_bytes: u64,
@@ -235,6 +246,10 @@ impl OutputWriter {
         }
         self.file_bytes += (FRAME_HEADER_BYTES + kept) as u64;
         self.metadata.stored_bytes += kept as u64;
+        if let Some(activity) = &self.activity {
+            *activity.0.lock().unwrap() =
+                Some((tokio::time::Instant::now(), self.metadata.stored_bytes));
+        }
         Ok(())
     }
 
@@ -316,6 +331,7 @@ impl OutputWriter {
         Ok(Self {
             file,
             path,
+            activity: None,
             file_bytes: HEADER_BYTES as u64,
             quota: limits.max_output_bytes,
             metadata,

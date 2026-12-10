@@ -774,6 +774,34 @@ fn append_dynamic(
             admitted_at,
         );
     }
+    if let Some(execution) = pending.query.runtime_execution
+        && let Some(facts) = super::provider::runtime_session(pending, execution)?
+            .work_timing(pending.conversation.as_str())?
+    {
+        let text = catalog.render(
+            "blocks/system-notice.md",
+            minijinja::context! {
+                notice_body => format!("Work timing at this request (milliseconds): {facts}")
+            },
+        )?;
+        let index = messages
+            .iter()
+            .rposition(|entry| entry.turn == pending.turn && entry.origin == MessageOrigin::Input)
+            .filter(|index| *index >= frozen_head)
+            .unwrap_or(messages.len());
+        let evidence_at = messages
+            .last()
+            .map_or(admitted_at, |entry| entry.admitted_at);
+        messages.insert(
+            index,
+            AdmittedMessage {
+                turn: pending.turn,
+                origin: MessageOrigin::Runtime,
+                message: CanonicalMessage::user_text(text),
+                admitted_at: evidence_at,
+            },
+        );
+    }
     if !pending.hook_context.is_empty() {
         let hook_text = std::mem::take(&mut pending.hook_context).join("\n");
         let text = catalog.render("blocks/hook-context.md", minijinja::context! { hook_text })?;

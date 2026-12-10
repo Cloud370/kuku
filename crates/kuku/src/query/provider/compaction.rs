@@ -144,7 +144,7 @@ pub(super) async fn compact(
         String::new()
     } else {
         format!(
-            "\n\n## Jobs running at the checkpoint\n\n{}. Use `wait_job` when the next action needs a Job's result.",
+            "\n\n## Jobs running at the checkpoint\n\n{}. Completion is delivered automatically.",
             jobs.join(", ")
         )
     };

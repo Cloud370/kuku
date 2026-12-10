@@ -164,6 +164,17 @@ pub(crate) fn describe_selected_tools(
     let Some(index) = tools.iter().position(|tool| tool.name == "run_js") else {
         return;
     };
+    if ["read_output", "search_output"]
+        .iter()
+        .all(|name| tools.iter().any(|tool| tool.name == *name))
+    {
+        for tool in tools
+            .iter_mut()
+            .filter(|tool| matches!(tool.name.as_str(), "read_output" | "search_output"))
+        {
+            tool.description.push_str(" For a lookup requiring both search and read, combine these operations in run_js and return only the matching evidence.");
+        }
+    }
     let methods =
         method_definitions(|op| tools.iter().find(|tool| tool.name == op.name()).cloned());
     let mut description = SCRIPT_DESCRIPTION.to_owned();

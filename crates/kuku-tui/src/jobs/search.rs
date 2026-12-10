@@ -3,11 +3,14 @@ use std::time::Duration;
 
 use kuku::config::ModelRef;
 use kuku_client::local::SESSION_PROTOCOL_VERSION;
-use kuku_client::{Connection, ConnectionOptions, Error, JobStatus, ModelCatalog, SessionStatus};
+use kuku_client::{
+    Connection, ConnectionOptions, Error, JobSnapshot, JobStatus, ModelCatalog, SessionStatus,
+};
 
 use crate::menu::{Choice, ChoiceKind};
 
-use super::{Search, busy, job_choice, value_choice};
+use super::{Search, busy, job_choice, job_detail, value_choice};
+use crate::transcript::ToolView;
 
 const SEARCH_DELAY: Duration = Duration::from_millis(70);
 
@@ -102,6 +105,9 @@ pub(super) async fn find(
                 String::new()
             };
             return Ok((choices, header));
+        }
+        Search::JobDetail { target, id, review } => {
+            return Ok(job_actions(client.job(&target, &id).await?, review));
         }
         Search::Jobs(target) => {
             let mut jobs = client.jobs(&target).await?;
@@ -260,6 +266,56 @@ async fn service_status(
         workspace.display(),
         service.data_dir().display()
     ))
+}
+
+pub(crate) fn job_actions(job: JobSnapshot, review: bool) -> (Vec<Choice>, String) {
+    let header = job_detail(&job);
+    let mut choices = Vec::new();
+    if job.status == JobStatus::Running {
+        choices.push(Choice::new(
+            "Cancel job",
+            &job.id,
+            ChoiceKind::CancelBackground(job.id.clone()),
+        ));
+    }
+    let console = job
+        .result
+        .as_ref()
+        .and_then(|result| result.structured.as_ref())
+        .and_then(|facts| facts["console_output_ref"]["id"].as_str());
+    let primary = if job.status == JobStatus::Running {
+        "Read output"
+    } else {
+        "Read saved output"
+    };
+    for (label, id) in [
+        (primary, job.output_id.as_deref()),
+        (
+            "Read console output",
+            console.filter(|id| Some(*id) != job.output_id.as_deref()),
+        ),
+    ] {
+        if let Some(id) = id {
+            choices.push(Choice::new(
+                label,
+                &job.id,
+                ChoiceKind::Tool(ToolView {
+                    name: job.id.clone(),
+                    summary: job.summary.clone(),
+                    output_id: Some(id.to_owned()),
+                    ..ToolView::default()
+                }),
+            ));
+        }
+    }
+    if review {
+        choices.push(Choice::new(
+            "Review cleanup",
+            "Confirm after checking the job's effects",
+            ChoiceKind::ReviewJobCleanup(job.id),
+        ));
+    }
+    (choices, header)
 }
 
 #[cfg(test)]

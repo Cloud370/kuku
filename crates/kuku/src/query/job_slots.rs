@@ -19,7 +19,7 @@ const CLEANUP_GRACE: Duration = Duration::from_secs(8);
 
 pub(super) struct ForegroundJob {
     tool: String,
-    output_id: Option<String>,
+    pub(super) output_id: Arc<std::sync::OnceLock<String>>,
     background: bool,
     started: Instant,
     observation: Duration,
@@ -35,6 +35,8 @@ pub(super) struct JobExecution {
     finish_by: Instant,
     cancelling: Arc<AtomicBool>,
     observer: Option<Arc<ToolIoObserver>>,
+    pub(super) steered: Arc<AtomicBool>,
+    pub(super) output_activity: Arc<crate::tool::builtin::run_command::output::OutputActivity>,
 }
 
 impl JobExecution {
@@ -186,7 +188,9 @@ impl ForegroundJob {
         let admission = Duration::from_millis(limits.job_admission_timeout_ms.get()).min(lifetime);
         let job = Self {
             tool: queued.tool_call.name.clone(),
-            output_id,
+            output_id: Arc::new(
+                output_id.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
+            ),
             background,
             started,
             observation,
@@ -195,6 +199,8 @@ impl ForegroundJob {
                 admit_by: started + admission,
                 finish_by: started + lifetime,
                 cancelling: Arc::new(AtomicBool::new(false)),
+                steered: Arc::new(AtomicBool::new(false)),
+                output_activity: Arc::default(),
                 observer: runtime_tools::tool_io_observer(pending, &queued.tool_call.id),
             },
             completion: Some(receiver),
@@ -296,26 +302,25 @@ impl Run {
                 .as_mut()
                 .map(|job| (slot.tool_call_id.clone(), job))
         });
-        let input_boundary = match &self.state {
-            RunState::Pending(pending) if wait_for_input => Some((
+        let boundary = match &self.state {
+            RunState::Pending(pending) if wait_for_input || foreground.is_some() => Some((
                 runtime_tools::runtime_session(pending)?,
                 pending.conversation.as_str(),
                 pending
-                    .query
-                    .runtime_execution
-                    .expect("Session query has execution identity"),
-                pending.turn,
-                pending
-                    .waiting_for_job_input
-                    .as_deref()
-                    .expect("a Job holds this step"),
+                    .skill_registry
+                    .as_ref()
+                    .map_or(&[][..], |registry| registry.names()),
+                pending.waiting_for_job_input.as_deref(),
             )),
             _ => None,
         };
-        let promotion = foreground
-            .as_ref()
-            .filter(|_| matches!(self.state, RunState::Pending(_)))
-            .map(|(_, job)| (job.execution.admitted.subscribe(), job.observation));
+        let promotion = foreground.as_ref().map(|(_, job)| {
+            (
+                job.execution.admitted.subscribe(),
+                job.observation,
+                (!job.background).then(|| job.execution.steered.clone()),
+            )
+        });
         let mut receiver = foreground.map(|(id, job)| {
             (
                 id,
@@ -326,20 +331,31 @@ impl Run {
             biased;
             _ = self.cancel_token.notified() => SlotProgress::Cancel,
             input = async {
-                let Some((session, agent, execution, turn, job_id)) = input_boundary else { return pending().await };
-                session.wait_for_job_input(agent, execution, turn, job_id).await
+                let Some((session, agent, skills, Some(job_id))) = &boundary else { return pending().await };
+                session.wait_for_job_input(agent, skills, job_id).await
             } => {
                 input?;
                 SlotProgress::Input
             }
-            _ = async {
-                if let Some((mut admitted, observation)) = promotion {
+            trigger = async {
+                if let Some((mut admitted, observation, steered)) = promotion {
                     let started = *admitted.wait_for(Option::is_some).await.expect("job owns admission");
-                    sleep_until(started.expect("job was admitted") + observation).await;
+                    let expires = started.expect("job was admitted") + observation;
+                    let Some((session, agent, skills, _)) = &boundary else { return pending().await };
+                    tokio::select! {
+                        _ = sleep_until(expires) => Ok::<(), crate::Error>(()),
+                        input = session.wait_for_step_input(agent, skills, None) => {
+                            input?;
+                            if let Some(steered) = steered {
+                                steered.store(true, Ordering::Release);
+                            }
+                            Ok(())
+                        }
+                    }
                 } else {
-                    pending::<()>().await;
+                    pending().await
                 }
-            } => ready_or_promote(receiver),
+            } => { trigger?; ready_or_promote(receiver) },
             event = self.slot_event_rx.recv(), if has_active_slot => match event {
                 Some((id, event)) => SlotProgress::Event(id, event),
                 None => SlotProgress::Cancel,
@@ -370,6 +386,7 @@ impl Run {
                 tool_call_id: id.to_owned(),
                 tool: job.tool.clone(),
                 output_id: job.output_id.clone(),
+                output_activity: job.execution.output_activity.clone(),
                 summary: slot.label.clone(),
                 started: job.started,
                 lifetime_ms: job
@@ -378,7 +395,6 @@ impl Run {
                     .duration_since(job.started)
                     .as_millis() as u64,
                 cancelling: job.cancelling_flag(),
-                wait_tool_available: super::helpers::resolved_tool_available(pending, "wait_job"),
                 blocks_next_step: !job.background,
             },
             slot.cancel.clone(),

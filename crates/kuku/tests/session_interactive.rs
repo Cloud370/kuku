@@ -1633,3 +1633,65 @@ async fn original_creation_intent_recovers_a_claim_only_journal() {
         Session::read_receipt(&path, "initial").unwrap()
     );
 }
+
+#[tokio::test]
+async fn a_directed_message_yields_an_agent_wait_without_stopping_the_worker() {
+    let (_root, session, mut calls, _tool) = open_model().await;
+    for address in ["worker", "reviewer"] {
+        session
+            .create_agent(
+                &format!("create-{address}"),
+                address,
+                AgentConfig::default(),
+            )
+            .unwrap();
+    }
+    let receipt = session
+        .send(Input {
+            source: InputSource::Agent("main".into()),
+            ..Input::new("handoff", "worker", "verify the change")
+        })
+        .unwrap();
+    let worker = next_call(&mut calls).await;
+    session
+        .send(Input::new("start", "main", "collect the result"))
+        .unwrap();
+    next_call(&mut calls)
+        .await
+        .response
+        .send(Reply::AgentWait(receipt.event_id))
+        .unwrap();
+    session
+        .send(next_turn("later", "defer this separate task"))
+        .unwrap();
+    session
+        .send(Input {
+            source: InputSource::Agent("reviewer".into()),
+            ..Input::new("finding", "main", "The parser drops the last column.")
+        })
+        .unwrap();
+    let next = next_call(&mut calls).await;
+    let body = next.request.body.to_string();
+    assert!(
+        body.contains("wait_yielded") && body.contains("The parser drops the last column."),
+        "{body}"
+    );
+    assert!(!body.contains("defer this separate task"));
+    assert_eq!(
+        AgentStatus::Running,
+        session.agent("worker").unwrap().status
+    );
+    next.response
+        .send(Reply::Text("the parser drops the last column"))
+        .unwrap();
+    next_call(&mut calls)
+        .await
+        .response
+        .send(Reply::Text("separate task completed"))
+        .unwrap();
+    worker
+        .response
+        .send(Reply::Text("verification complete"))
+        .unwrap();
+    session.close().await.unwrap();
+}

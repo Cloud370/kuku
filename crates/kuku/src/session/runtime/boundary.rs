@@ -28,6 +28,7 @@ pub(super) struct TurnWork {
 
 pub(crate) struct StepBoundary {
     pub(crate) source: Option<InputSource>,
+    pub(crate) host_steered: bool,
     pub(crate) config: Option<AgentConfig>,
     pub(crate) skills: Vec<String>,
     pub(crate) context_limit: Option<u32>,
@@ -113,6 +114,7 @@ impl Session {
         {
             return Ok(StepBoundary {
                 source: None,
+                host_steered: false,
                 config: None,
                 skills: Vec::new(),
                 context_limit,
@@ -143,6 +145,9 @@ impl Session {
         let source = self.accept_steering(&mut state, address, turn, &inputs)?;
         Ok(StepBoundary {
             source,
+            host_steered: inputs
+                .iter()
+                .any(|entry| matches!(entry.input.source, InputSource::Host(_))),
             config,
             skills: input_skills(&inputs),
             context_limit,
@@ -412,6 +417,56 @@ impl Session {
             execution,
             turn,
         }))
+    }
+
+    /// Observe eligible input without consuming it. Admission remains at the model boundary.
+    pub(crate) async fn wait_for_step_input(
+        &self,
+        address: &str,
+        skill_names: &[String],
+        except_job: Option<&str>,
+    ) -> Result<(InputSource, Option<String>)> {
+        let changed = self
+            .inner
+            .writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or_else(|| Error::InvalidArgument("Session is closed".into()))?
+            .changed();
+        loop {
+            let notified = changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.inner.state.lock().unwrap();
+                super::ensure_open(&state)?;
+                self.ensure_journal_healthy()?;
+                let agent = state.agent(address)?;
+                if let Some(input) =
+                    agent
+                        .inbox
+                        .iter()
+                        .map(|delivery| &delivery.input)
+                        .find(|input| {
+                            input.timing == InputTiming::NextStep
+                                && agent.can_admit(input)
+                                && skill_is_eligible(input, skill_names)
+                                && !(except_job.is_some()
+                                    && input.source.is_job_delivery()
+                                    && input.correlation.as_deref() == except_job)
+                        })
+                {
+                    let job = input
+                        .source
+                        .is_job_delivery()
+                        .then(|| input.correlation.clone())
+                        .flatten();
+                    return Ok((input.source.clone(), job));
+                }
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn has_admissible_step_input(

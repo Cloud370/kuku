@@ -673,9 +673,10 @@ impl App {
                         pane.record_submission(id, SubmissionStatus::Accepted);
                     }
                 }
-                let mut jobs_changed = false;
+                let mut jobs_changed =
+                    same_agent && operation.as_deref() == Some("job_output_published");
                 if let Some(entry) = entry.filter(|entry| entry.agent == active_agent) {
-                    jobs_changed = entry.kind == HistoryKind::JobFinished
+                    jobs_changed |= entry.kind == HistoryKind::JobFinished
                         || (entry.kind == HistoryKind::ToolResult
                             && entry
                                 .details

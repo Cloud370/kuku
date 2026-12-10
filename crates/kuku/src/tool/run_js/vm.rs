@@ -96,6 +96,7 @@ pub(super) fn run(
     execution: Arc<ScriptExecution>,
     requests: mpsc::Sender<Request>,
     replies: Receiver<Reply>,
+    host: Arc<dyn super::ScriptHost>,
 ) -> Result<Value, Failure> {
     let budget = Arc::new(JavaScriptBudget::new(Duration::from_millis(
         execution.limits.timeout_ms,
@@ -121,6 +122,7 @@ pub(super) fn run(
             pending: Rc::new(RefCell::new(Pending::default())),
             requests,
             replies,
+            host,
         }
         .run(&source, methods)
     })
@@ -146,6 +148,7 @@ struct Script<'js, 'source> {
 }
 
 struct Worker<'js> {
+    host: Arc<dyn super::ScriptHost>,
     ctx: Ctx<'js>,
     execution: Arc<ScriptExecution>,
     budget: Arc<JavaScriptBudget>,
@@ -178,7 +181,18 @@ impl<'js> Worker<'js> {
 
     fn console(&self) -> rquickjs::Result<Function<'js>> {
         let install: Function = self.ctx.eval(CONSOLE_INSTALLER)?;
-        install.call((self.execution.limits.result_bytes,))
+        let host = self.host.clone();
+        let budget = self.budget.clone();
+        let publish = Function::new(
+            self.ctx.clone(),
+            move |ctx: Ctx<'js>, text: String, truncated: bool| {
+                let started = Instant::now();
+                let result = host.console_write(text, truncated);
+                *budget.host_wait.lock().unwrap() += started.elapsed();
+                result.map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
+            },
+        )?;
+        install.call((self.execution.limits.result_bytes, publish))
     }
 
     fn start(&self, script: &Script<'js, '_>) -> Result<Promise<'js>, Failure> {

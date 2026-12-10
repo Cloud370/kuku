@@ -121,6 +121,12 @@ pub struct WorkspaceScriptFacts {
     /// Complete JSON return saved as retained output when it exceeded the inline limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_ref: Option<crate::OutputReference>,
+    /// Retained bounded console log, independently of the explicit JSON return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_output_ref: Option<crate::OutputReference>,
+    /// Whether the console preview limit or retained output quota truncated the log.
+    #[serde(default)]
+    pub console_capture_truncated: bool,
     /// Host actions that reached the host dispatch boundary.
     pub actions: Vec<WorkspaceScriptActionFacts>,
     /// Whether the JavaScript execution budget was exhausted.

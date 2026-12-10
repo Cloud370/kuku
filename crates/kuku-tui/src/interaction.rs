@@ -648,7 +648,9 @@ impl App {
             ChoiceKind::Detail { key, message } => self.toggle_detail_choice(key, message),
             ChoiceKind::Tool(tool) => self.show_output(tool),
             ChoiceKind::BackgroundJob(job) => {
-                if job.status == kuku_client::JobStatus::Interrupted {
+                if job.status == kuku_client::JobStatus::Interrupted
+                    || (job.tool == "run_js" && job.finished_at.is_some() && job.result.is_none())
+                {
                     self.inspect_background_job(job.id);
                 } else {
                     self.open_background_job(*job);

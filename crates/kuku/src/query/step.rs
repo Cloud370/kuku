@@ -177,6 +177,9 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
         return Ok(PendingStep::Failed(failure));
     }
 
+    if !accumulated_text.trim().is_empty() {
+        pending.feedback_before_wait = false;
+    }
     let has_tool_calls = !tool_calls.is_empty();
     if has_tool_calls {
         pending.tool_rounds += 1;

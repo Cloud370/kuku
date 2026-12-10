@@ -113,6 +113,8 @@ A deferred action retains its prepared arguments and request identity. While a s
 
 For long work, make elapsed execution and observed progress available at existing tool and Job boundaries. Keep process deadlines separate from observation windows and measure elapsed time using a monotonic clock. A quiet interval is evidence of silence. A stop decision can use a documented deadline, a definitive outcome or a concrete blocker. Deliver terminal outcomes promptly and let independent work continue. Coalesce progress with work the Agent is ready to handle. Inference should follow useful evidence or an explicit input.
 
+A wait for a Job or delegated Agent yields to eligible next-step input, including directed Agent messages and other Job outcomes. The wait receipt identifies what interrupted observation. The target continues until its own terminal condition or explicit cancellation. Keep next-turn inputs queued. Include observed timing when admitting work during a long operation. Answer a new question from available evidence before waiting or collecting more. Ordinary output traffic only updates the output view.
+
 ## Evidence needed for adoption
 
 The implementation choice remains a proposal. A standalone native Windows embed demonstrates that a small statically linked host can evaluate source without Node or Python. Its executable size is not the release-size delta or resident memory of kuku. Five one-shot DeepSeek Flash requests at explicit low effort with only one tool available explored script familiarity and host-interface mistakes. They cannot establish tool selection, general model superiority or end-to-end completion. The local evidence directory is `benchmarks/acceptance/windows-js-capability/` in the originating checkout.
