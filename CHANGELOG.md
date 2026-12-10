@@ -16,6 +16,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Version injection at build time (`kuku --version`)
 - Makefile with build-web, build, build-all targets
 
+## [0.1.0-alpha.12]
+
+命令和 QuickJS 脚本现在共用一套 Job 流程。短操作直接返回；长任务运行时，你可以查看输出、取消任务，或插话问一个已有答案的问题。
+
+### 体验改进
+
+- **等待中的 Agent 可以先回你。** 用户插话、发给当前 Agent 的消息，以及它负责的其他 Job 完成都可以唤醒等待。在两项 DeepSeek Flash high 实测中，任务在提问后继续运行至少 20 秒。询问之前的决定，首段答复从 25.0 秒缩短到 1.9 秒；询问哪些测试已通过，从 30.3 秒缩短到 2.8 秒。
+- **终端和模型可以查看同一份运行中输出。** Job 详情显示当前等的是哪个任务，以及可用的命令输出或脚本日志。模型可以用内置 QuickJS 按行筛选、搜索或按范围提取大日志，只把所需片段带回对话。
+- **状态栏保留最近一次上下文用量。** 生成速度按模型实际输出的时间计算。ChatGPT 订阅连接可根据模型目录识别支持图片输入的模型，并采用对应路由的上下文容量。
+
+### Bug 修复
+
+- 命令执行槽位占满时，仍可读取已保存的输出。任务转入后台后继续使用原来的执行期限。
+- 有待发消息时也可回退对话。暂停的会话可按 Enter 继续，重连后能看到当前正在等待的 Job。
+
+### 升级说明
+
+Session HTTP 协议从 4 升至 5。使用独立服务或远程连接时，请同步升级服务端、终端和 Web 客户端。安装程序保留 Session 文件，本版按当前 Session 格式读取历史。[升级指南](https://github.com/Cloud370/kuku/blob/v0.1.0-alpha.12/docs/zh/guides/upgrade-kuku.md)
+
 ## [0.1.0-alpha.11]
 
 这版让长任务从一份交接摘要继续，也带来了跨 Session 输入搜索、旧消息原位编辑和更直接的插话操作。
