@@ -35,6 +35,23 @@ pub(crate) struct StepBoundary {
     pub(crate) route_config: Option<std::sync::Arc<crate::config::Config>>,
 }
 
+impl AgentState {
+    pub(super) fn admissible_step_input(
+        &self,
+        skill_names: &[String],
+        except_job: Option<&str>,
+    ) -> Option<&Input> {
+        self.inbox.iter().map(|entry| &entry.input).find(|input| {
+            input.timing == InputTiming::NextStep
+                && self.can_admit(input)
+                && skill_is_eligible(input, skill_names)
+                && !(except_job.is_some()
+                    && input.source.is_job_delivery()
+                    && input.correlation.as_deref() == except_job)
+        })
+    }
+}
+
 fn skill_is_eligible(input: &Input, skill_names: &[String]) -> bool {
     input
         .bootstrap_skill
@@ -443,20 +460,7 @@ impl Session {
                 super::ensure_open(&state)?;
                 self.ensure_journal_healthy()?;
                 let agent = state.agent(address)?;
-                if let Some(input) =
-                    agent
-                        .inbox
-                        .iter()
-                        .map(|delivery| &delivery.input)
-                        .find(|input| {
-                            input.timing == InputTiming::NextStep
-                                && agent.can_admit(input)
-                                && skill_is_eligible(input, skill_names)
-                                && !(except_job.is_some()
-                                    && input.source.is_job_delivery()
-                                    && input.correlation.as_deref() == except_job)
-                        })
-                {
+                if let Some(input) = agent.admissible_step_input(skill_names, except_job) {
                     let job = input
                         .source
                         .is_job_delivery()
@@ -476,11 +480,7 @@ impl Session {
     ) -> Result<bool> {
         let state = self.inner.state.lock().unwrap();
         let agent = state.agent(address)?;
-        Ok(agent.inbox.iter().any(|entry| {
-            entry.input.timing == InputTiming::NextStep
-                && agent.can_admit(&entry.input)
-                && skill_is_eligible(&entry.input, skill_names)
-        }))
+        Ok(agent.admissible_step_input(skill_names, None).is_some())
     }
 
     pub(crate) fn accepted_input_turns(

@@ -51,6 +51,7 @@ pub(super) fn spawn(
         job: job_execution.clone(),
         owner: ScriptOwner {
             detached: job.detached_flag(),
+            steered: job_execution.steered.clone(),
             cancelling: job.cancelling_flag(),
             execution_id: pending
                 .query
@@ -206,15 +207,11 @@ impl ScriptHost for WorkspaceHost {
 }
 impl WorkspaceHost {
     fn has_step_input(&self) -> Result<bool> {
-        if self.job.steered.load(Ordering::Acquire) {
-            return Ok(true);
-        }
-        if self.owner.detached.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        self.actions
-            .session
-            .has_admissible_step_input(&self.actions.agent, &self.skill_names)
+        self.actions.session.script_has_step_input(
+            &self.actions.agent,
+            &self.owner,
+            &self.skill_names,
+        )
     }
 
     async fn perform(
@@ -511,10 +508,14 @@ impl WorkspaceHost {
             match self.actions.session.mark_script_action_dispatched(
                 &self.actions.agent,
                 &self.owner,
+                &self.skill_names,
                 payload,
             ) {
                 Ok(true) => {}
                 Ok(false) => {
+                    if self.owner.steered.load(Ordering::Acquire) {
+                        execution.stop_for_new_input();
+                    }
                     return Ok(ToolResultEnvelope::cancelled(
                         "stopped before prepared action dispatch",
                     ));

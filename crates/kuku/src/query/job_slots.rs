@@ -398,7 +398,14 @@ impl Run {
                 blocks_next_step: !job.background,
             },
             slot.cancel.clone(),
-            || {
+            pending
+                .skill_registry
+                .as_ref()
+                .map_or(&[], |registry| registry.names()),
+            |steered| {
+                if steered {
+                    job.execution.steered.store(true, Ordering::Release);
+                }
                 job.detached.store(true, Ordering::Release);
                 let receiver = job.completion.take().expect("foreground owns completion");
                 async move {

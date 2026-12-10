@@ -469,6 +469,17 @@ for (let i=1;i<=40;i++) await tools.write_file({path:`part-${i}`,content:String(
     );
     assert!(work.path().join("part-12").is_file());
     assert!(!work.path().join("part-13").exists());
+    let dispatched: Vec<_> = session
+        .events(0, 256)
+        .unwrap()
+        .iter()
+        .filter_map(|event| WorkspaceActionReceipt::from_event(event).unwrap())
+        .filter(|action| {
+            action.tool == WorkspaceScriptOperation::WriteFile
+                && action.status == WorkspaceActionState::Dispatched
+        })
+        .collect();
+    assert_eq!(12, dispatched.len(), "{dispatched:?}");
     session.close().await.unwrap();
 }
 

@@ -600,7 +600,8 @@ impl Session {
         &self,
         request: JobRequest,
         cancel: Arc<Notify>,
-        completion: impl FnOnce() -> F,
+        skills: &[String],
+        completion: impl FnOnce(bool) -> F,
     ) -> Result<(String, ToolResultEnvelope)>
     where
         F: Future<Output = ToolResultEnvelope> + Send + 'static,
@@ -610,6 +611,8 @@ impl Session {
         if agent.snapshot.turn != Some(request.turn) {
             return Err(Error::ExecutionNotActive(request.execution_id));
         }
+        let steered =
+            request.blocks_next_step && agent.admissible_step_input(skills, None).is_some();
         let envelope = self.register_job(&mut state, &request)?;
         let id = job_id(state.jobs.sequence);
         let worker_id = id.clone();
@@ -617,7 +620,7 @@ impl Session {
         let session = self.clone();
         let started = request.started;
         let (complete, done) = watch::channel(None);
-        let completion = completion();
+        let completion = completion(steered);
         let join = tokio::spawn(async move {
             let outcome = match tokio::spawn(completion).await {
                 Ok(outcome) => outcome,

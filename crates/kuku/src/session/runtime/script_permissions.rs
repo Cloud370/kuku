@@ -13,7 +13,7 @@ use crate::tool::run_js::append_recovery_evidence;
 use crate::{Error, Result};
 use crate::{WorkspaceScriptActionFacts, WorkspaceScriptActionStatus};
 
-use super::record::{Record, State};
+use super::record::{AgentState, Record, State};
 use super::{AgentStatus, Receipt, Session, ensure_open};
 
 const MAX_PENDING_SCRIPT_APPROVALS: usize = 64;
@@ -24,6 +24,7 @@ pub(super) const RESTARTED_SCRIPT: &str =
 pub(crate) struct ScriptOwner {
     pub(crate) execution_id: u64,
     pub(crate) detached: Arc<AtomicBool>,
+    pub(crate) steered: Arc<AtomicBool>,
     pub(crate) cancelling: Arc<AtomicBool>,
 }
 
@@ -33,6 +34,15 @@ pub(super) struct ScriptWaiter {
 }
 
 impl ScriptOwner {
+    fn should_yield(&self, agent: &AgentState, skills: &[String]) -> bool {
+        if !self.detached.load(Ordering::Acquire)
+            && agent.admissible_step_input(skills, None).is_some()
+        {
+            self.steered.store(true, Ordering::Release);
+        }
+        self.steered.load(Ordering::Acquire)
+    }
+
     fn can_dispatch(&self, state: &State, address: &str) -> Result<bool> {
         let agent = &state.agent(address)?.snapshot;
         Ok(!state.closing
@@ -45,10 +55,21 @@ impl ScriptOwner {
 }
 
 impl Session {
+    pub(crate) fn script_has_step_input(
+        &self,
+        agent: &str,
+        owner: &ScriptOwner,
+        skills: &[String],
+    ) -> Result<bool> {
+        let state = self.inner.state.lock().unwrap();
+        Ok(owner.should_yield(state.agent(agent)?, skills))
+    }
+
     pub(crate) fn mark_script_action_dispatched(
         &self,
         agent: &str,
         owner: &ScriptOwner,
+        skills: &[String],
         payload: EventPayload,
     ) -> Result<bool> {
         let state = self.inner.state.lock().unwrap();
@@ -56,7 +77,7 @@ impl Session {
         if let Some(job_id) = state.agent(agent)?.snapshot.job_needing_review() {
             return Err(Error::JobCleanupReviewRequired(job_id.to_owned()));
         }
-        if !owner.can_dispatch(&state, agent)? {
+        if !owner.can_dispatch(&state, agent)? || owner.should_yield(state.agent(agent)?, skills) {
             return Ok(false);
         }
         EventStore::open(self.events_path())?.append(payload)?;

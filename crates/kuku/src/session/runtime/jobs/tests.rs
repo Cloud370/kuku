@@ -53,6 +53,59 @@ fn session_options(root: &Path) -> SessionOptions {
 }
 
 #[tokio::test]
+async fn queued_input_wins_at_script_dispatch_and_stays_latched_after_transfer() {
+    use super::super::{Activation, Input, ScriptOwner};
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::open(session_options(dir.path())).await.unwrap();
+    session
+        .commit(
+            &mut session.inner.state.lock().unwrap(),
+            Record::AgentCreated {
+                command_id: "create".into(),
+                fingerprint: String::new(),
+                address: "main".into(),
+                config: AgentConfig::default(),
+            },
+        )
+        .unwrap();
+    let execution_id = session
+        .commit(
+            &mut session.inner.state.lock().unwrap(),
+            Record::ExecutionStarted {
+                address: "main".into(),
+            },
+        )
+        .unwrap();
+    let owner = ScriptOwner {
+        execution_id,
+        detached: Default::default(),
+        steered: Default::default(),
+        cancelling: Default::default(),
+    };
+    let mut input = Input::new("stop", "main", "stop writing");
+    input.activation = Activation::Enqueue;
+    session.send(input).unwrap();
+    let dispatch = || {
+        session
+            .mark_script_action_dispatched(
+                "main",
+                &owner,
+                &[],
+                EventPayload::Unknown(json!({"kind":"test.dispatch"})),
+            )
+            .unwrap()
+    };
+    assert!(!dispatch());
+    assert!(owner.steered.load(Ordering::Acquire));
+    owner.detached.store(true, Ordering::Release);
+    session.withdraw_input("withdraw", "main", "stop").unwrap();
+    assert!(!dispatch());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn reopening_settles_a_script_and_its_dispatched_sibling_before_the_first_approval() {
     let dir = tempfile::tempdir().unwrap();
     let mut options = session_options(dir.path());
@@ -306,7 +359,8 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
         .detach_job(
             job_request(main_execution, "b"),
             Default::default(),
-            || async { outcome_b.await.unwrap() },
+            &[],
+            |_| async { outcome_b.await.unwrap() },
         )
         .unwrap();
 
