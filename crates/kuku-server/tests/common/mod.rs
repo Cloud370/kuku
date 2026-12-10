@@ -17,6 +17,8 @@ use arc_swap::ArcSwap;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+const FIXTURE_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[allow(
     dead_code,
     reason = "integration binaries inspect different subsets of server state"
@@ -83,7 +85,7 @@ impl TestServer {
             workspace,
             home,
             state,
-            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            deadline: tokio::time::Instant::now() + FIXTURE_TIMEOUT,
             client: wreq::Client::builder().no_proxy().build().unwrap(),
             handle: Some(handle),
         }

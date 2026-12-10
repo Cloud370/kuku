@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -55,7 +53,7 @@ impl ControlledProvider {
     }
 
     pub(crate) async fn next(&mut self) -> ProviderCall {
-        tokio::time::timeout(Duration::from_secs(10), self.calls.recv())
+        tokio::time::timeout(super::FIXTURE_TIMEOUT, self.calls.recv())
             .await
             .expect("Provider request did not arrive")
             .expect("Provider request channel closed")

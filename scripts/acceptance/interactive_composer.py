@@ -155,12 +155,12 @@ def agent_setup(client):
 
 
 def composer_actions(client):
-    workspace = client.workspace("work-composer")
     config = client.home / "config.toml"
     old = config.read_text(encoding="utf-8")
     config.write_text(old.replace('reasoning_efforts = ["none"]',
                                   'reasoning_efforts = ["none", "low", "medium", "high"]'),
                       encoding="utf-8")
+    workspace = client.workspace("work-composer", permissions="full")
     model = "claude-sonnet-4-6"
     draft = "keep this composer draft"
     input_text = "Hold this request during composer checks"
@@ -185,7 +185,7 @@ def composer_actions(client):
 
     with client.terminal(workspace) as terminal:
         terminal.request("resize", rows=28, cols=60)
-        terminal.expect(f"{model} none")
+        terminal.expect("Enter sends your first prompt", state="Ready", also=(f"{model} none",))
         terminal.press("/")
         terminal.expect("›/new", also=("Actions and Skills",))
         eventually("the built-in Skill at the end of the action menu", lambda: reached_builtin_skill(terminal))

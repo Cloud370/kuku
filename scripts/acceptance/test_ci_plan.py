@@ -36,6 +36,12 @@ class CiPlanTests(TestCase):
         self.assertIn("provider-failure", cases)
         self.assertIn("lost-receipt", cases)
 
+    def test_script_recovery_changes_select_installed_permission_restart(self):
+        for module in ("controls", "observe", "script_permissions"):
+            with self.subTest(module=module):
+                jobs, _, _ = plan("pull_request", paths=(f"crates/kuku/src/session/runtime/{module}.rs",))
+                self.assertIn("permissions", jobs[0]["cases"].split(","))
+
     def test_transcript_changes_select_reading_activity_acceptance(self):
         jobs, _, _ = plan("pull_request", paths=("crates/kuku-tui/src/transcript/window.rs",))
         core, = jobs

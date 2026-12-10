@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::common::SESSION_EVENT_TIMEOUT;
 use kuku::event::{EventPayload, EventStore, ModelStopReason, StoredEvent};
 use kuku::{AgentSnapshot, Session};
 
@@ -13,7 +14,7 @@ pub(super) async fn settled_during(
     address: &str,
     stage: &'static str,
 ) -> AgentSnapshot {
-    settled_with_stage_timeout(session, address, stage, Duration::from_secs(10)).await
+    settled_with_stage_timeout(session, address, stage, SESSION_EVENT_TIMEOUT).await
 }
 
 pub(super) async fn settled_with_timeout(
@@ -46,7 +47,7 @@ pub(super) async fn wait_for_agent_during(
     address: &str,
     stage: &'static str,
 ) -> std::result::Result<AgentSnapshot, kuku::Error> {
-    wait_for_agent_with_timeout(session, address, stage, Duration::from_secs(10)).await
+    wait_for_agent_with_timeout(session, address, stage, SESSION_EVENT_TIMEOUT).await
 }
 
 async fn wait_for_agent_with_timeout(
@@ -220,7 +221,7 @@ pub(super) async fn settled_with_output(
     address: &str,
     output: &str,
 ) -> AgentSnapshot {
-    let snapshot = settled_with_timeout(session, address, Duration::from_secs(10)).await;
+    let snapshot = settled_with_timeout(session, address, SESSION_EVENT_TIMEOUT).await;
     assert_eq!(Some(output), snapshot.last_output.as_deref());
     snapshot
 }
@@ -241,6 +242,7 @@ mod tests {
         Duration, ModelStopReason, Session, error_kind, execution_wait_diagnostics,
         settled_with_stage_timeout,
     };
+    use crate::common::SESSION_EVENT_TIMEOUT;
 
     #[derive(Debug, Default)]
     struct GatedModel {
@@ -290,7 +292,7 @@ mod tests {
         session
             .send(Input::new("input", "main", "hold the provider"))
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), model.started.notified())
+        tokio::time::timeout(SESSION_EVENT_TIMEOUT, model.started.notified())
             .await
             .unwrap();
 
@@ -301,11 +303,10 @@ mod tests {
         })
         .await;
         model.release.notify_one();
-        let completed =
-            tokio::time::timeout(Duration::from_secs(2), session.wait_for_agent("main"))
-                .await
-                .unwrap()
-                .unwrap();
+        let completed = tokio::time::timeout(SESSION_EVENT_TIMEOUT, session.wait_for_agent("main"))
+            .await
+            .unwrap()
+            .unwrap();
         session.close().await.unwrap();
 
         let panic = wait
@@ -349,15 +350,14 @@ mod tests {
         session
             .send(Input::new("input", "main", "fail the provider"))
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), model.started.notified())
+        tokio::time::timeout(SESSION_EVENT_TIMEOUT, model.started.notified())
             .await
             .unwrap();
         model.release.notify_one();
-        let completed =
-            tokio::time::timeout(Duration::from_secs(2), session.wait_for_agent("main"))
-                .await
-                .unwrap()
-                .unwrap();
+        let completed = tokio::time::timeout(SESSION_EVENT_TIMEOUT, session.wait_for_agent("main"))
+            .await
+            .unwrap()
+            .unwrap();
         let diagnostics = execution_wait_diagnostics(&session, "main");
         session.close().await.unwrap();
 

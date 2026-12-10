@@ -6,6 +6,10 @@ use serde_json::Value;
 
 use kuku::session::session_events_path;
 
+/// Outer bound for fixture readiness and durable Session events.
+#[allow(dead_code, reason = "shared only by asynchronous Session fixtures")]
+pub const SESSION_EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[allow(
     dead_code,
     reason = "this shared fixture is used by a subset of integration binaries"

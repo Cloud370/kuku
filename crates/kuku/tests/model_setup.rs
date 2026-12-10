@@ -440,13 +440,11 @@ async fn sdk_routes_exact_pairs_and_keeps_the_session_default_after_reopen() {
 
 async fn send_and_wait(session: &Session, agent: &str, id: &str) {
     session.send(Input::new(id, agent, id)).unwrap();
-    let snapshot = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.wait_for_agent(agent),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let snapshot =
+        tokio::time::timeout(common::SESSION_EVENT_TIMEOUT, session.wait_for_agent(agent))
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(
         AgentStatus::Idle,
         snapshot.status,

@@ -46,6 +46,8 @@ Report what actually ran and whether it passed, failed, or was skipped. Separate
 
 [Advanced acceptance](testing-advanced.md) explains how to select benchmarks and resource measurements and how to run authorized live checks.
 
+When a test waits for a fixture provider, process, or journal event, give setup its own bounded wait. Verify product deadlines from the operation or its receipt.
+
 ## Documentation checks
 
 Read the changed pages back, verify local links and anchors, and check that the English and Chinese pages agree. Run `git diff --check`. For an entry or navigation change, also check the [README](../../../README.md), [docs portal](../../index.md), and [English](../index.md) and [Chinese](../../zh/index.md) indexes.

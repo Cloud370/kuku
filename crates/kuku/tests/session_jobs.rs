@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::SESSION_EVENT_TIMEOUT as TEST_WAIT;
 use httpmock::Mock;
 use httpmock::prelude::{HttpMockRequest, MockServer, POST};
 use serde_json::{Value, json};
@@ -27,7 +28,6 @@ const FIRST_TASK: &str = "Run the gated verification fixture.";
 const STEERING: &str = "Continue with my new request while the verification runs.";
 const ACKNOWLEDGED: &str = "Acknowledged by the model fixture.";
 const SHORT_FOREGROUND_MS: u64 = 1500;
-const TEST_WAIT: Duration = Duration::from_secs(10);
 const STDOUT: &str = "{\"checks\":2,\"fixture\":\"attempt\"}\n";
 const STDERR: &str = concat!(
     "test tests::fixture ... FAILED\r\n",
@@ -528,10 +528,12 @@ async fn committed(
     observer: &mut SessionObserver,
     mut predicate: impl FnMut(&EventPayload) -> bool,
 ) -> StoredEvent {
+    let mut last_event = None;
     tokio::time::timeout(TEST_WAIT, async {
         loop {
             let update = observer.next().await.unwrap().expect("SDK observer closed");
             if let Observation::Committed(event) = update {
+                last_event = Some((event.id, event.payload.kind_name().to_owned()));
                 if predicate(&event.payload) {
                     return *event;
                 }
@@ -539,7 +541,9 @@ async fn committed(
         }
     })
     .await
-    .expect("the Session did not publish its committed result")
+    .unwrap_or_else(|_| {
+        panic!("Session result timed out after {TEST_WAIT:?}, last event: {last_event:?}")
+    })
 }
 
 async fn wait_until(mut predicate: impl FnMut() -> bool) {
@@ -903,13 +907,16 @@ async fn explicit_background_returns_before_foreground_deadline_and_can_be_cance
         ("/explicit-script", "run_js", script_args(true)),
     ] {
         args["title"] = json!(title);
-        let fixture = Fixture::new(&server, route, 20_000);
+        let foreground_ms = 20_000;
+        let fixture = Fixture::new(&server, route, foreground_ms);
         let (model_start, model_end) = model_fixture(&server, route, tool, args).await;
         let session = fixture.open().await;
         let mut observer = session.observe(0);
         submit(&session);
         let (start_cursor, receipt) = first_result(&mut observer).await;
         let id = job_id(&receipt);
+        let promoted_ms = receipt["elapsed_ms"].as_u64().unwrap();
+        assert!(promoted_ms < foreground_ms, "{receipt}");
         assert_eq!("cancel", receipt["on_session_close"]);
         assert!(receipt.get("guidance").is_none());
         let job = session.job(AGENT, id).unwrap();

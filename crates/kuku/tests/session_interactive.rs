@@ -18,7 +18,7 @@ use kuku::{
     ToolOutput, ToolSpec,
 };
 
-const WAIT: Duration = Duration::from_secs(5);
+use common::SESSION_EVENT_TIMEOUT as WAIT;
 
 #[derive(Debug)]
 struct Model(mpsc::UnboundedSender<Call>);

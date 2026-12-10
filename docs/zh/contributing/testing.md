@@ -46,6 +46,8 @@ python3 scripts/acceptance/run.py interactive --binary PATH_TO_BINARY --cases st
 
 [专项验收](testing-advanced.md)说明如何选择 Benchmark 和资源测量场景，以及如何运行已授权的真实 Provider 验收。
 
+测试等待模拟供应商、进程或日志事件时，为准备阶段设置单独的有界等待。产品的执行期限通过操作本身或其回执验证。
+
 ## 文档检查
 
 回读改动，检查本地链接和锚点，并核对中英文含义一致。运行 `git diff --check`。如果调整入口或导航，同时检查 [README](../../../README.md)、[文档入口](../../index.md)、[英文首页](../../en/index.md)和[中文首页](../index.md)。
