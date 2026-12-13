@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - "apps/web/**"
+      - "crates/kuku-server/tests/common/fixtures/interactive-protocol.json"
       - ".github/workflows/web-ci.yml"
   workflow_call:
     inputs:

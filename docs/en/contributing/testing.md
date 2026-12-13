@@ -9,13 +9,15 @@ Use controlled provider fixtures for routine development and CI. Use [live provi
 | Change | Check |
 | --- | --- |
 | Documentation only | [Documentation checks](#documentation-checks) |
-| Rust behavior and public contracts | `python3 scripts/acceptance/run.py contract` |
+| Rust behavior and public contracts | `python3 scripts/acceptance/run.py contract --since HEAD` |
 | Provider encoding, streaming, replay, or settings | `python3 scripts/acceptance/run.py protocol` |
-| Rust changes ready for integration | `python3 scripts/acceptance/run.py integration` |
+| Rust changes ready for integration | `python3 scripts/acceptance/run.py integration --since origin/main` |
 | TUI input, Session navigation, service discovery, embedded browser, or packaging | [Installed client acceptance](#installed-client-acceptance) |
 | Acceptance runner or fixture tooling | `python3 -m unittest discover -s scripts/acceptance -p 'test_*.py'` |
 
-During editing, run the smallest check that exercises the changed behavior. For a runtime integration batch, run `integration` once after formatting the edited Rust files. It runs the read-only format check, workspace/all-target Clippy with warnings denied, and `contract`. The contract selection enables `kuku/test_support` and includes the gated runtime, client, and TUI suites. `protocol` runs controlled provider fixtures without paid calls.
+Use `--since BASE` to check changes from the merge base with `BASE`, including staged, unstaged and non-ignored untracked files. Use `HEAD` for local edits or your target branch for the whole change. The [CI plan](../../../scripts/acceptance/ci_plan.py) selects the TUI, CLI and app for terminal changes, all host crates for client or server changes, and the workspace for SDK, shared or unclassified inputs. Omit `--since` for a full workspace check.
+
+After formatting the edited Rust files, run `integration` once. It checks formatting, runs Clippy on all targets of the selected packages with warnings denied, and runs `contract` for those packages. Both enable `kuku/test_support`. The workspace check includes the gated runtime suites. `protocol` runs controlled provider fixtures without paid calls.
 
 To focus on the feature-gated provider and query integration suites, use the dedicated Cargo targets.
 
@@ -23,14 +25,14 @@ To focus on the feature-gated provider and query integration suites, use the ded
 cargo test -p kuku --features test_support --test provider_integration --test query_runtime
 ```
 
-Before merging, confirm the selected ready-PR checks pass for the intended revision. The [CI plan](../../../scripts/acceptance/ci_plan.py) selects native and installed scenarios from the PR change set. The [release workflow](release.md) runs its own contracts and archive acceptance for the candidate.
+Before merging, confirm the selected ready-PR checks pass for the intended revision. CI selects tooling, Web, native and installed scenarios from the changed paths. Weekly runs cover the full platform matrix. The [release workflow](release.md) runs its own contracts and archive acceptance for the candidate.
 
 ## Installed client acceptance
 
-Run the controlled scenarios against the current source build. Use a built binary to repeat a selected scenario.
+During development, select a relevant scenario. Omit `--cases` for the complete controlled terminal suite.
 
 ```bash
-python3 scripts/acceptance/run.py interactive
+python3 scripts/acceptance/run.py interactive --cases statusline
 python3 scripts/acceptance/run.py interactive --binary PATH_TO_BINARY --cases statusline
 ```
 

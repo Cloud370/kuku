@@ -17,7 +17,7 @@ jobs:
   test:
     name: >-
       ${{ matrix.installed == 'desktop' && 'Windows Terminal' || format('{0} ({1})',
-          matrix.contract == 'workspace' && 'Contract' || matrix.contract == 'sdk' && 'Native SDK' ||
+          matrix.contract == 'sdk' && 'Native SDK' || matrix.contract != 'none' && 'Contract' ||
           matrix.browser && 'Browser handoff' || 'Native smoke', matrix.terminal) }}
     env:
       INSTALLED_ACCEPTANCE: ${{ matrix.installed }}
@@ -61,10 +61,10 @@ jobs:
         with:
           name: installed-web-assets
           path: apps/web/dist
-      - name: Contract tests, including feature-gated runtime suites
+      - name: Contract tests (${{ matrix.contract }})
         id: contract
-        if: ${{ !cancelled() && matrix.contract == 'workspace' }}
-        run: python3 scripts/acceptance/run.py --run-id ci-contract contract
+        if: ${{ !cancelled() && matrix.contract != 'none' && matrix.contract != 'sdk' }}
+        run: python3 scripts/acceptance/run.py --run-id ci-contract contract --scope ${{ matrix.contract }}
       - name: Native SDK contracts
         id: native_contract
         if: ${{ !cancelled() && matrix.contract == 'sdk' }}

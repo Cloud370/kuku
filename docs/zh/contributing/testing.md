@@ -9,13 +9,15 @@
 | 改动 | 检查 |
 | --- | --- |
 | 仅文档 | [文档检查](#文档检查) |
-| Rust 行为和公开契约 | `python3 scripts/acceptance/run.py contract` |
+| Rust 行为和公开契约 | `python3 scripts/acceptance/run.py contract --since HEAD` |
 | Provider 编码、流式处理、回放或设置 | `python3 scripts/acceptance/run.py protocol` |
-| 准备集成的 Rust 改动 | `python3 scripts/acceptance/run.py integration` |
+| 准备集成的 Rust 改动 | `python3 scripts/acceptance/run.py integration --since origin/main` |
 | TUI 输入、Session 导航、服务发现、内嵌浏览器或打包 | [安装客户端验收](#安装客户端验收) |
 | 验收脚本或夹具工具 | `python3 -m unittest discover -s scripts/acceptance -p 'test_*.py'` |
 
-开发期间先跑能验证改动的最小检查。运行时改动集成前，格式化修改过的 Rust 文件，然后跑一次 `integration`。它依次做只读格式检查、全工作区所有目标的 Clippy 零警告检查和 `contract`。`contract` 启用 `kuku/test_support`，覆盖受该 feature 控制的运行时、客户端和 TUI 测试。`protocol` 使用可控 Provider 夹具，不产生付费调用。
+使用 `--since BASE` 检查从当前分支与 `BASE` 的共同祖先起的改动，包含已暂存、未暂存和未被忽略的未跟踪文件。检查本地修改用 `HEAD`，检查整批改动用目标分支。[CI 计划](../../../scripts/acceptance/ci_plan.py)对终端改动选择 TUI、CLI 和应用程序，对客户端库或服务端改动选择所有宿主 crate，对 SDK、共享文件和未分类的改动检查整个工作区。省略 `--since` 可做全工作区检查。
+
+格式化修改过的 Rust 文件后跑一次 `integration`。它依次做只读格式检查、所选包所有目标的 Clippy 零警告检查和同范围的 `contract`。Clippy 和测试都启用 `kuku/test_support`。全工作区检查包含受该 feature 控制的运行时测试。`protocol` 使用可控 Provider 夹具，不产生付费调用。
 
 只跑受 feature 控制的 Provider 和查询集成测试时，使用以下命令。
 
@@ -23,14 +25,14 @@
 cargo test -p kuku --features test_support --test provider_integration --test query_runtime
 ```
 
-合并前，确认待合版本通过就绪 PR 选定的检查。[CI 计划](../../../scripts/acceptance/ci_plan.py) 根据 PR 改动选择原生平台和安装验收场景。[发布流程](release.md)会为候选版本运行合约测试和安装包验收。
+合并前，确认待合版本通过就绪 PR 选定的检查。CI 根据改动路径选择工具、Web、原生平台和安装验收场景。每周检查覆盖完整平台矩阵。[发布流程](release.md)会为候选版本运行合约测试和安装包验收。
 
 ## 安装客户端验收
 
-可用当前源码构建运行可控场景，也可以用已构建的二进制复跑单个场景。
+开发时选择相关场景。省略 `--cases` 可运行完整的可控终端场景。
 
 ```bash
-python3 scripts/acceptance/run.py interactive
+python3 scripts/acceptance/run.py interactive --cases statusline
 python3 scripts/acceptance/run.py interactive --binary PATH_TO_BINARY --cases statusline
 ```
 
