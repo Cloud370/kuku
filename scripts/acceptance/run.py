@@ -693,8 +693,10 @@ def run_interactive(args, directory, record):
         return require_success(result)
 
     def build_bridge(app=None, features=()):
+        # Keep the contract's package set so Cargo reuses its unified dependency features.
+        packages = cargo_args(args.scope) if args.scope else ["-p", "kuku-app"]
         flags = ["--features", ",".join(features)] if features else []
-        compiled = checked(["cargo", "test", "--locked", "--timings", "-p", "kuku-app", *flags, "--test", "interactive_pty",
+        compiled = checked(["cargo", "test", "--locked", "--timings", *packages, *flags, "--test", "interactive_pty",
                             "--no-run", "--message-format=json"], "native-pty-build")
         # Cargo also emits the app binary for this integration test.
         if app:
@@ -722,10 +724,10 @@ def run_interactive(args, directory, record):
                 record["input"] = {"type": "installed_binary", **config_record(args.binary)}
                 shutil.copy2(args.binary, binary)
         else:
-            features = ["embedded-web-assets"] if record["browser"] else []
+            features = ["kuku-app/embedded-web-assets"] if record["browser"] or args.embedded_web_assets else []
             record["input"] = {"type": "source_install", "features": features,
                                "profile": "debug", "target_dir": str(ROOT / "target")}
-            if features:
+            if features and not args.embedded_web_assets:
                 web = ROOT / "apps" / "web"
                 npm = "npm.cmd" if os.name == "nt" else "npm"
                 checked([npm, "ci"], "web-dependencies", cwd=web)
@@ -738,23 +740,8 @@ def run_interactive(args, directory, record):
         record["binary"]["version"] = build_version
         if args.expected_revision or args.expected_version:
             verify_installed_build(build_version, args.expected_revision, args.expected_version)
-        bridge_cache = args.bridge_cache.resolve() if args.bridge_cache else None
-        if not bridge_source and bridge_cache and bridge_cache.is_file():
-            bridge_source = bridge_cache
-            record["bridge_build"] = {"cached": True}
-        else:
-            bridge_source = bridge_source or build_bridge()
-            if bridge_cache and not bridge_cache.is_file():
-                bridge_cache.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(dir=bridge_cache.parent, delete=False) as staged:
-                    staged_cache = Path(staged.name)
-                try:
-                    shutil.copy2(bridge_source, staged_cache)
-                    staged_cache.replace(bridge_cache)
-                finally:
-                    staged_cache.unlink(missing_ok=True)
         bridge = scratch_dir / f"interactive_pty{EXE}"
-        shutil.copy2(bridge_source, bridge)
+        shutil.copy2(bridge_source or build_bridge(), bridge)
         record["bridge"] = config_record(bridge)
         if args.desktop_only:
             run_desktop(args, binary, bridge, scratch_dir, directory, record, checked)
@@ -826,12 +813,13 @@ def parser():
     product = interactive.add_mutually_exclusive_group()
     product.add_argument("--binary", type=Path, help="copy a previously installed binary to the test prefix")
     product.add_argument("--archive", type=Path, help="extract the platform release .tar.gz or .zip")
+    product.add_argument("--embedded-web-assets", action="store_true", help="use prepared Web assets in the source build")
     interactive.add_argument("--upgrade-from", type=Path, help="replace a previous package during an active tool")
     interactive.add_argument("--scratch-base", type=Path, help="temporary installation and workspaces outside the checkout")
     interactive.add_argument("--browser", action="store_true", help="also exercise the embedded WebUI with Playwright Chromium")
     interactive.add_argument("--cases", help="run only the comma-separated installed scenarios")
     interactive.add_argument("--native-smoke", action="store_true", help="exercise composer actions, first run, model editing and paste on the native terminal")
-    interactive.add_argument("--bridge-cache", type=Path, help="reuse or populate the native PTY helper at this keyed cache path")
+    interactive.add_argument("--scope", choices=(*RUST_SCOPES, "sdk"), help="reuse the Cargo package selection of the preceding contract")
     interactive.add_argument("--expected-revision", help="require the installed binary to identify this source commit")
     interactive.add_argument("--expected-version", help="require the installed binary to report this version")
     scenario = interactive.add_mutually_exclusive_group()

@@ -66,14 +66,22 @@ WEB = ("apps/web/*", ".github/workflows/web-ci.yml",
 BROWSER = (*WEB, "apps/kuku/src/*", "apps/kuku/Cargo.toml", "crates/kuku-server/src/routes/*",
            "crates/kuku-server/src/service/access.rs", "crates/kuku-server/src/service/mod.rs",
            "crates/kuku-server/src/wire*", "scripts/acceptance/interactive_browser.py")
-NATIVE_SDK = ("Cargo.toml", "Cargo.lock", ".cargo/*", "crates/kuku/build.rs",
-              "crates/kuku/src/event/store.rs", "crates/kuku/src/event/store/archive.rs",
-              "crates/kuku/src/event/store/snapshot.rs", "crates/kuku/src/event/store/packing.rs",
-              "crates/kuku/src/util/fs_sync*", "crates/kuku/src/util/private_directory*",
-              "crates/kuku/src/tool/builtin/common/file_io.rs",
-              "crates/kuku/src/tool/builtin/run_command*", "crates/kuku/tests/event_store.rs")
-NATIVE_TERMINAL = ("crates/kuku-tui/src/terminal*", "crates/kuku-client/src/local*",
-                   "apps/kuku/*", "scripts/acceptance/desktop/*", ".github/workflows/release.yml")
+SHARED_BUILD = ("Cargo.toml", "Cargo.lock", ".cargo/*", "crates/kuku/Cargo.toml", "crates/kuku/build.rs")
+TERMINAL_BACKEND = ("crates/kuku-tui/Cargo.toml", "crates/kuku-tui/src/terminal*", "apps/kuku/Cargo.toml")
+NATIVE_SDK = {
+    "windows": (*SHARED_BUILD, "crates/kuku/src/event/store.rs", "crates/kuku/src/event/store/archive.rs",
+                "crates/kuku/src/event/store/snapshot.rs", "crates/kuku/src/event/store/packing.rs",
+                "crates/kuku/src/util/fs_sync*", "crates/kuku/src/util/private_directory*",
+                "crates/kuku/src/tool/builtin/common/file_io.rs",
+                "crates/kuku/src/tool/builtin/run_command*", "crates/kuku/tests/event_store.rs"),
+    "macos": (*SHARED_BUILD, "crates/kuku/src/util/bound_directory.rs",
+              "crates/kuku/src/tool/builtin/run_command/process.rs", "crates/kuku/src/*macos*"),
+}
+NATIVE_TERMINAL = {
+    "windows": (*TERMINAL_BACKEND, "crates/kuku-client/src/local*", "apps/kuku/*",
+                "scripts/acceptance/desktop/*windows*", ".github/workflows/release.yml"),
+    "macos": (*TERMINAL_BACKEND, "crates/kuku-tui/src/*macos*", "crates/kuku-client/src/*macos*"),
+}
 HARNESS = (".github/workflows/ci.yml", ".github/workflows/ci-platform.yml",
            "scripts/acceptance/run.py", "scripts/acceptance/interactive.py")
 SCRIPTS = ("scripts/acceptance/*", "scripts/install.*", "scripts/release_notes.py")
@@ -102,6 +110,8 @@ def rust_scope(paths):
 
 
 def cargo_args(scope):
+    if scope == "sdk":
+        return ["-p", "kuku", "-p", "kuku-app"]
     return (["--workspace"] if scope == "workspace" else
             [arg for package in RUST_SCOPES[scope] for arg in ("-p", package)])
 
@@ -114,8 +124,7 @@ def platform_paths(paths, platform):
 def job(platform, contract, installed="none", cases=(), browser=False, web=False):
     os, terminal = PLATFORMS[platform]
     return dict(os=os, terminal=terminal, contract=contract, installed=installed,
-                cases=",".join(cases), browser=browser, web=web,
-                artifact="browser-linux" if browser and contract == "none" else os)
+                cases=",".join(cases), browser=browser, web=web)
 
 
 def plan(event, draft=False, platform="all", paths=None):
@@ -140,17 +149,19 @@ def plan(event, draft=False, platform="all", paths=None):
     product = [path for path in paths if not matches((path,), TEST_ONLY)]
     cases = dict.fromkeys(case for patterns, names in CASE_RULES if matches(product, patterns)
                           for case in names)
+    browser = matches(product, BROWSER)
+    if browser:
+        cases["browser"] = None
     if not cases and matches(paths, HARNESS):
         cases["startup-info"] = None
     jobs = []
     if scope or cases:
-        jobs.append(job("linux", scope or "none", "selected" if cases else "none", cases=cases))
-    if matches(product, BROWSER):
-        jobs.append(job("linux", "none", "selected", cases=("browser",), browser=True, web=True))
+        jobs.append(job("linux", scope or "none", "selected" if cases else "none",
+                        cases=cases, browser=browser, web=browser))
     for name in ("macos", "windows"):
         relevant = platform_paths(paths, name)
-        sdk = matches(relevant, NATIVE_SDK)
-        terminal = matches(relevant, NATIVE_TERMINAL)
+        sdk = matches(relevant, NATIVE_SDK[name])
+        terminal = matches(relevant, NATIVE_TERMINAL[name])
         if sdk or terminal:
             jobs.append(job(name, "sdk" if sdk else "none", "selected" if terminal else "none",
                             cases=("startup-info", "paste") if terminal else ()))

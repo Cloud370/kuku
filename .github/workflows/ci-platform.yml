@@ -19,9 +19,6 @@ jobs:
       ${{ matrix.installed == 'desktop' && 'Windows Terminal' || format('{0} ({1})',
           matrix.contract == 'sdk' && 'Native SDK' || matrix.contract != 'none' && 'Contract' ||
           matrix.browser && 'Browser handoff' || 'Native smoke', matrix.terminal) }}
-    env:
-      INSTALLED_ACCEPTANCE: ${{ matrix.installed }}
-      EMBED_WEB: ${{ matrix.web }}
     strategy:
       fail-fast: false
       matrix:
@@ -44,13 +41,22 @@ jobs:
       - name: Contract tests (${{ matrix.contract }})
         id: contract
         if: matrix.contract != 'none' && matrix.contract != 'sdk'
-        run: python3 scripts/acceptance/run.py --run-id ci-contract contract --scope ${{ matrix.contract }}
+        run: >-
+          python3 scripts/acceptance/run.py --run-id ci-contract contract --scope ${{ matrix.contract }}
+          ${{ matrix.browser && matrix.installed == 'selected' && '--embedded-web-assets' || '' }}
+      - name: Native files, locks and command execution
+        if: matrix.contract == 'sdk'
+        run: >-
+          cargo test --locked --timings -p kuku ${{ matrix.installed == 'selected' && '-p kuku-app' || '' }}
+          --features kuku/test_support --lib --
+          ${{ runner.os == 'Windows' && '--test-threads=1' || '' }}
+          util:: event::store:: session::lock_tests:: tool::builtin::
       - name: Native SDK contracts
         if: matrix.contract == 'sdk'
         run: >-
           cargo test --locked --timings --no-fail-fast -p kuku
           ${{ matrix.installed == 'selected' && '-p kuku-app --test terminal_state' || '' }}
-          --features kuku/test_support --lib --test event_store
+          --features kuku/test_support --test event_store
           ${{ runner.os == 'Windows' && '-- --test-threads=1' || '' }}
       - name: Upload contract evidence immediately
         if: ${{ !cancelled() && (steps.contract.outcome == 'success' || steps.contract.outcome == 'failure') }}
@@ -60,17 +66,10 @@ jobs:
           name: contract-${{ matrix.os }}
           path: benchmarks/acceptance/ci-contract
           if-no-files-found: ignore
-      - name: Prepare application binary for acceptance
-        if: matrix.installed != 'none' && (matrix.installed == 'full' || matrix.contract == 'none')
+      - name: Install the full client
+        if: matrix.installed == 'full'
         shell: bash
-        run: |
-          if [[ "$INSTALLED_ACCEPTANCE" == full ]]; then
-            cargo install --locked --timings --path apps/kuku --features embedded-web-assets --root "$RUNNER_TEMP/kuku-ci-install"
-          elif [[ "$EMBED_WEB" == true ]]; then
-            cargo build --locked --timings -p kuku-app --features embedded-web-assets
-          else
-            cargo build --locked --timings -p kuku-app
-          fi
+        run: cargo install --locked --timings --path apps/kuku --features embedded-web-assets --root "$RUNNER_TEMP/kuku-ci-install"
       - name: Prepare isolated Windows Terminal desktop
         id: windows_desktop
         if: runner.os == 'Windows' && (matrix.installed == 'full' || matrix.installed == 'desktop')
@@ -91,30 +90,25 @@ jobs:
           else
             python3 -m playwright install --with-deps --only-shell chromium
           fi
-      - name: Cache native PTY helper
-        if: matrix.installed != 'none'
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/kuku-ci-pty
-          key: kuku-pty-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/kuku/tests/**', 'crates/kuku/src/test_support.rs', 'apps/kuku/Cargo.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/**') }}
       - name: Installed client on ${{ matrix.installed == 'desktop' && 'Windows Terminal' || matrix.terminal }}
         if: matrix.installed != 'none'
         env:
           KUKU_ACCEPTANCE_WINDOWS_TERMINAL: ${{ steps.windows_desktop.outputs.terminal }}
         run: >-
           python3 scripts/acceptance/run.py --run-id ci-interactive interactive
-          --binary "${{ matrix.installed == 'full' && format('{0}/kuku-ci-install/bin', runner.temp) || 'target/debug' }}/kuku${{ runner.os == 'Windows' && '.exe' || '' }}"
           --expected-revision ${{ inputs.revision || github.sha }}
-          --bridge-cache "${{ runner.temp }}/kuku-ci-pty/interactive_pty${{ runner.os == 'Windows' && '.exe' || '' }}"
+          ${{ matrix.contract != 'none' && format('--scope {0}', matrix.contract) || '' }}
+          ${{ matrix.installed == 'full' && format('--binary "{0}/kuku-ci-install/bin/kuku{1}"', runner.temp, runner.os == 'Windows' && '.exe' || '') || '' }}
+          ${{ matrix.browser && matrix.installed == 'selected' && '--embedded-web-assets' || '' }}
           ${{ matrix.cases != '' && format('--cases {0}', matrix.cases) || '' }}
           ${{ matrix.installed == 'desktop' && '--desktop-only' || (runner.os == 'Windows' && matrix.installed == 'full') && '--desktop' || '' }}
           ${{ runner.os == 'Windows' && (matrix.installed == 'full' || matrix.installed == 'desktop') && '--windows-terminal "$env:KUKU_ACCEPTANCE_WINDOWS_TERMINAL"' || '' }}
           ${{ matrix.installed == 'full' && matrix.browser && '--browser' || '' }}
       - name: Upload bounded acceptance evidence
-        if: ${{ always() && env.INSTALLED_ACCEPTANCE != 'none' }}
+        if: ${{ always() && matrix.installed != 'none' }}
         uses: actions/upload-artifact@v4
         with:
-          name: acceptance-${{ matrix.artifact }}
+          name: acceptance-${{ matrix.os }}
           path: |
             benchmarks/acceptance/ci-interactive
             benchmarks/acceptance/windows-terminal-preflight.json
@@ -123,6 +117,6 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: build-timings-${{ matrix.artifact }}
+          name: build-timings-${{ matrix.os }}
           path: target/cargo-timings/*.html
           if-no-files-found: ignore

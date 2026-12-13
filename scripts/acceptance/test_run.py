@@ -733,8 +733,14 @@ class AcceptanceTests(unittest.TestCase):
         version_log = self.directory / "version.log"
         version_log.write_text("kuku 0.1.0-alpha.6 (1234567)\n", encoding="utf-8")
 
-        def capture(_command, _directory, _label, **_options):
-            return {"log": str(version_log), "exit_code": 0, "timed_out": False}
+        cargo_log = self.directory / "cargo.log"
+        cargo_log.write_text(json.dumps({"reason": "compiler-artifact", "executable": str(bridge),
+                                         "target": {"name": "interactive_pty", "kind": ["test"]},
+                                         "profile": {}, "features": [], "fresh": True}))
+
+        def capture(_command, _directory, label, **_options):
+            log = cargo_log if label == "native-pty-build" else version_log
+            return {"log": str(log), "exit_code": 0, "timed_out": False}
 
         for selection, scenario, timeout in (
             ([], "full", 900),
@@ -743,7 +749,7 @@ class AcceptanceTests(unittest.TestCase):
         ):
             with self.subTest(scenario=scenario):
                 args = ACCEPTANCE.parser().parse_args([
-                    "interactive", "--binary", str(binary), "--bridge-cache", str(bridge),
+                    "interactive", "--binary", str(binary), "--scope", "workspace",
                     "--scratch-base", str(self.directory), *selection,
                 ])
                 record = {}
@@ -788,8 +794,14 @@ class AcceptanceTests(unittest.TestCase):
         log = self.directory / "cargo.log"
         log.write_text("\n".join(json.dumps(item) for item in (helper, application)))
         self.assertEqual(ACCEPTANCE.pty_artifact(log), bridge)
-        for case in ("statusline", "browser"):
-            args = ACCEPTANCE.parser().parse_args(["interactive", "--cases", case, "--scratch-base", str(self.directory)])
+        for case, options, packages in (
+            ("statusline", [], ["-p", "kuku-app"]),
+            ("browser", [], ["-p", "kuku-app"]),
+            ("paste", ["--scope", "sdk"], ["-p", "kuku", "-p", "kuku-app"]),
+            ("statusline", ["--scope", "terminal"], ACCEPTANCE.cargo_args("terminal")),
+            ("paste,browser", ["--scope", "workspace", "--embedded-web-assets"], ["--workspace"]),
+        ):
+            args = ACCEPTANCE.parser().parse_args(["interactive", "--cases", case, "--scratch-base", str(self.directory), *options])
             record = {}
             with mock.patch.object(ACCEPTANCE, "capture", return_value={
                 "log": str(log), "exit_code": 0, "timed_out": False,
@@ -797,8 +809,11 @@ class AcceptanceTests(unittest.TestCase):
                 ACCEPTANCE.run_interactive(args, self.directory, record)
             commands = [call.args[0] for call in capture.call_args_list]
             build, = [command for command in commands if command[0] == "cargo"]
+            start = build.index("--timings") + 1
+            self.assertEqual(packages, build[start:start + len(packages)])
             self.assertIn("interactive_pty", build)
-            self.assertEqual(case == "browser", "embedded-web-assets" in build)
+            self.assertEqual("browser" in case, "kuku-app/embedded-web-assets" in build)
+            self.assertEqual(case == "browser", any(command[0].startswith("npm") for command in commands))
             self.assertEqual("debug", record["input"]["profile"])
             self.assertEqual(ACCEPTANCE.config_record(app)["sha256"], record["binary"]["sha256"])
             self.assertEqual(ACCEPTANCE.config_record(bridge)["sha256"], record["bridge"]["sha256"])

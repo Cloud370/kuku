@@ -66,11 +66,11 @@ class CiPlanTests(TestCase):
 
         jobs, _, web = plan("pull_request", paths=("crates/kuku-server/src/routes/events.rs",
                                                   "crates/kuku/src/session/runtime/history.rs"))
-        core, browser = jobs
-        self.assertFalse(web or core["web"])
-        self.assertEqual("browser", browser["cases"])
-        self.assertNotEqual(core["artifact"], browser["artifact"])
-        self.assertCountEqual(("edit-message", "rewind-files"), core["cases"].split(","))
+        core, = jobs
+        self.assertFalse(web)
+        self.assertTrue(core["web"] and core["browser"])
+        self.assertEqual("workspace", core["contract"])
+        self.assertCountEqual(("edit-message", "rewind-files", "browser"), core["cases"].split(","))
 
     def test_harness_changes_exercise_one_installation_without_unrelated_platforms(self):
         for path in (".github/workflows/ci-platform.yml", "scripts/acceptance/run.py"):
@@ -81,11 +81,20 @@ class CiPlanTests(TestCase):
                 self.assertEqual([("ubuntu-latest", "startup-info")], [(job["os"], job["cases"]) for job in jobs])
 
     def test_native_checks_cover_only_affected_platforms_and_boundaries(self):
-        jobs, _, _ = plan("pull_request", paths=("crates/kuku/src/util/fs_sync.rs",))
-        self.assertEqual(["ubuntu-latest", "macos-latest", "windows-latest"], [job["os"] for job in jobs])
-        for native in jobs[1:]:
-            self.assertEqual(("sdk", "none"), (native["contract"], native["installed"]))
+        for path, expected in (
+            ("crates/kuku/src/util/fs_sync.rs", ["windows-latest"]),
+            ("crates/kuku/src/util/bound_directory.rs", ["macos-latest"]),
+            ("crates/kuku/src/tool/builtin/run_command/process.rs", ["macos-latest", "windows-latest"]),
+            ("Cargo.lock", ["macos-latest", "windows-latest"]),
+        ):
+            with self.subTest(path=path):
+                jobs, _, _ = plan("pull_request", paths=(path,))
+                self.assertEqual(["ubuntu-latest", *expected], [job["os"] for job in jobs])
+                for native in jobs[1:]:
+                    self.assertEqual(("sdk", "none"), (native["contract"], native["installed"]))
 
+        jobs, _, _ = plan("pull_request", paths=("crates/kuku-tui/src/terminal.rs",))
+        self.assertEqual(["ubuntu-latest", "macos-latest", "windows-latest"], [job["os"] for job in jobs])
         jobs, _, _ = plan("pull_request", paths=("crates/kuku-tui/src/terminal/windows.rs",))
         self.assertEqual(["ubuntu-latest", "windows-latest"], [job["os"] for job in jobs])
         self.assertEqual(("none", "startup-info,paste"), (jobs[1]["contract"], jobs[1]["cases"]))
