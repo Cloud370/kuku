@@ -25,7 +25,7 @@ To focus on the feature-gated provider and query integration suites, use the ded
 cargo test -p kuku --features test_support --test provider_integration --test query_runtime
 ```
 
-Before merging, confirm the selected ready-PR checks pass for the intended revision. CI selects tooling, Web, native and installed scenarios from the changed paths. Weekly runs cover the full platform matrix. The [release workflow](release.md) runs its own contracts and archive acceptance for the candidate.
+Before merging, confirm the selected ready-PR checks pass for the intended revision. Keep a PR check when it tests a distinct failure at a changed boundary. Use Rust tests for state and rendering variants. Exercise representative terminal interactions in a real PTY, including native startup and paste when terminal or service launch code changes. Run the browser handoff for the Web client and shared HTTP contract. Test portable acceptance scripts once on Linux and desktop-specific behavior on the affected platform. Weekly runs cover the full platform matrix. The [release workflow](release.md) runs its own contracts and archive acceptance for the candidate.
 
 ## Installed client acceptance
 

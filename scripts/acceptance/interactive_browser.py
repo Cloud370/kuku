@@ -1,6 +1,7 @@
 """Browser continuation against the installed binary's same-origin assets."""
 
 import contextlib
+import os
 import re
 from urllib.parse import urlencode
 
@@ -59,7 +60,7 @@ def browser_handoff(client):
     connection = client.connection()
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+        browser = playwright.chromium.launch(executable_path=os.environ.get("KUKU_ACCEPTANCE_CHROME"))
         try:
             with open_session(browser, client, workspace, session) as page:
                 expect(page.get_by_text(question, exact=True).first).to_be_visible()
