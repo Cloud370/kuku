@@ -12,7 +12,7 @@ Every input has a [trusted source](../reference/events.md#input-sources) and a r
 
 Creation, configuration, input delivery, replies, and targeted cancellation all take a caller-supplied `command_id`. Repeating the same ID and payload returns the original durable receipt; reusing an ID with different payload fails. Delivery, model admission, and Turn completion are recorded as separate facts.
 
-- **Activation**: `Activation::Wake` schedules advancement; `Activation::Enqueue` stores the input until the host advances explicitly.
+- **Activation**: `Activation::Wake` wakes an eligible idle Agent. `Activation::Enqueue` lets the host schedule advancement. A running Agent can still admit eligible input at the selected boundary.
 - **Timing**: Running Agents admit eligible inputs in receipt order at safe boundaries. `InputTiming::NextStep` can enter before the next model request in the current Turn (once the in-flight response and dispatched tools settle), or in the next Turn if the current Turn finishes first. `InputTiming::NextTurn` always waits for the next Turn, even if a later `NextStep` input gets admitted earlier.
 - **Retries**: Technical retries reuse the prepared request and apply only to recognized transient provider errors *before* stream output starts. Once output begins, no automatic retry happens.
 - **Turn progression**: By default a Turn runs tool Steps until the model finishes, pauses/stops, or hits a configured resource limit.
@@ -23,7 +23,7 @@ Creation, configuration, input delivery, replies, and targeted cancellation all 
 
 Each [`delegate`](../reference/tools.md#session-coordination-tools) call starts a separate request within the Session. The delegating Agent can keep working. If it finishes its own steps first, the runtime keeps that Turn open and waits without polling the model or holding a model slot. Ordinary messages and independent background Jobs add no such dependency.
 
-The recipient answers normally. The runtime delivers one terminal result per request to its delegating Agent, even when different Agents reuse the same recipient. It matches the request ID across nested work and reopen. Failure, cancellation and withdrawal have distinct outcomes. A pending question or approval leaves the request open.
+The recipient answers normally. The runtime delivers one terminal result per request to its delegating Agent, even when different Agents reuse the same recipient. It matches the request ID across nested work and reopen. Failure, cancellation and withdrawal have distinct outcomes. A pending question or approval leaves the request open. The matching answer has its own place even when the ordinary queue is full. Once committed, it cannot be withdrawn or replaced as a queued message. On recovery, the Agent resumes the admitted work before taking another assignment. Retrying a failed execution does not send another result for the settled request. Abandoning interrupted work by switching history cancels its assignment.
 
 The result enters the delegator's inbox for admission at a safe boundary and wakes an eligible idle Agent. An explicit stop, a pending decision or host-controlled scheduling still applies. Reopening restores saved results and leaves activation to the host.
 

@@ -144,7 +144,7 @@
 
 在 `user` 条目中，`agent` 标识接收者，`source` 记录[输入来源](events.md#输入来源)。`pending[].input` 与实时提交条目使用同一字段。只有 `source.kind: "user"` 表示用户本人输入。用 `source.identity.request` 关联两边对话中的委派任务和结果。
 
-若有 `agent.pending_delegations`，其中的请求 ID 映射到接收方地址，直到委派者接纳对应结果。等待委派结果期间，Turn 可以保持 `running`。提问和授权仍需分别答复。
+若有 `agent.pending_delegations`，其中的请求 ID 映射到接收方地址，直到委派者接纳对应结果。已接纳输入附带输出引用时，历史和实时观察条目的 `values` 保留这些引用。接收方的 `assignment` 标明当前正在处理的委派者 `sender` 和请求 `request`。查找阻塞本轮的提问或授权时，只跟踪匹配的委派。上一项结果被接纳前，接收方可能已经开始另一项任务。等待委派结果期间，Turn 可以保持 `running`。
 
 显式打断可以产生 `status` 为 `"interrupted"` 的 `status` 条目，包含 `execution_id`，也会提供已知的轮次标识和序号。`text` 保留最多 64 KiB 的中断回复，未保留可见正文时为 `null`。`truncated` 表示中断回复超过上限。原始日志可用 `stop_event_id` 将 `turn.cancelled` 对应到停止记录。
 

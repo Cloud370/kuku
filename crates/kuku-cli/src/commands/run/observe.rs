@@ -358,17 +358,27 @@ impl InputObservation {
             }
         } else if agent.status != AgentStatus::Waiting {
             // Only a delegated task can block the observed turn on another Agent.
-            let mut pending: Vec<_> = agent.pending_delegations.values().collect();
+            let mut pending: Vec<_> = agent
+                .pending_delegations
+                .iter()
+                .map(|(request, target)| (&agent.address, request, target))
+                .collect();
             let mut seen = std::collections::HashSet::new();
             loop {
-                let address = pending.pop()?;
+                let (sender, request, address) = pending.pop()?;
+                // The previous result can still be in the sender's inbox while the
+                // same worker has moved on to a different request.
+                let Some(worker) = snapshot.agents.iter().find(|item| {
+                    &item.address == address
+                        && item.assignment.as_ref().is_some_and(|assignment| {
+                            &assignment.sender == sender && &assignment.request == request
+                        })
+                }) else {
+                    continue;
+                };
                 if !seen.insert(address) {
                     continue;
                 }
-                let Some(worker) = snapshot.agents.iter().find(|item| &item.address == address)
-                else {
-                    continue;
-                };
                 result.question = worker.question.clone();
                 result.permission = worker.permission.clone().or_else(|| {
                     approvals
@@ -385,7 +395,12 @@ impl InputObservation {
                     result.current_agent_state = false;
                     break;
                 }
-                pending.extend(worker.pending_delegations.values());
+                pending.extend(
+                    worker
+                        .pending_delegations
+                        .iter()
+                        .map(|(request, target)| (&worker.address, request, target)),
+                );
             }
         }
         Some(result)

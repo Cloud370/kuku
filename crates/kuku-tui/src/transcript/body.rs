@@ -9,6 +9,7 @@ use super::tool::Tool;
 pub(super) enum Body {
     User {
         source: kuku_client::InputSource,
+        values: Vec<kuku_client::OutputReference>,
         steering: bool,
         text: String,
     },

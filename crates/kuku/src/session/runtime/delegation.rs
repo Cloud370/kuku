@@ -5,21 +5,15 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::record::{Record, State};
+use super::record::{Record, State, StopMode};
 use super::{
-    Activation, AgentStatus, DelegationStatus, Input, InputSource, InputStatus, InputTiming,
-    Receipt, Session,
+    Activation, AgentAssignment, AgentStatus, DelegationStatus, Input, InputSource, InputStatus,
+    InputTiming, Receipt, Session,
 };
 use crate::execution::OutputReference;
 use crate::{Error, Result};
 
 pub(super) const RESULT_PREFIX: &str = "delegation-result:";
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct Assignment {
-    pub(super) sender: String,
-    pub(super) request: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct DelegatedPreview {
@@ -136,7 +130,7 @@ impl Session {
         {
             let state = self.inner.state.lock().unwrap();
             let agent = state.agent(address)?;
-            if agent.assignment.is_none() || agent.snapshot.question.is_some() {
+            if agent.snapshot.assignment.is_none() || agent.snapshot.question.is_some() {
                 return Ok((None, None));
             }
         }
@@ -225,16 +219,24 @@ impl State {
                     *status == AgentStatus::Interrupted,
                 )
             }
-            Record::AgentStopped {
+            Record::HistoryJump { address, .. }
+            | Record::MessageRewind {
                 address,
-                continue_queued,
+                abandoned_turn: Some(_),
                 ..
             } => (
                 address,
                 DelegationStatus::Cancelled,
+                "Execution abandoned by a history change.",
+                None,
+                false,
+            ),
+            Record::AgentStopped { address, mode, .. } => (
+                address,
+                DelegationStatus::Cancelled,
                 "Execution cancelled.",
                 None,
-                !continue_queued,
+                *mode == StopMode::Cancel,
             ),
             Record::InputWithdrawal {
                 address,
@@ -249,7 +251,7 @@ impl State {
                     .find(|entry| &entry.input.command_id == input_command_id)
                     .map(|entry| &entry.input.source)
                 {
-                    let assignment = Assignment {
+                    let assignment = AgentAssignment {
                         sender: agent.clone(),
                         request: request.clone(),
                     };
@@ -269,15 +271,19 @@ impl State {
         if status != DelegationStatus::Completed {
             owner.snapshot.pending_delegations.clear();
         }
-        let assignment = owner.assignment.take();
+        let assignment = owner.snapshot.assignment.take();
         let mut cancelled = Vec::new();
         if cancel_queue {
             owner.inbox.retain(|entry| {
                 if let InputSource::Delegation { agent, request } = &entry.input.source {
-                    cancelled.push(Assignment {
-                        sender: agent.clone(),
-                        request: request.clone(),
-                    });
+                    // A retry stages previously admitted work in the inbox too.
+                    // Its assignment either settles above or already has a result.
+                    if entry.accepted_turn.is_none() {
+                        cancelled.push(AgentAssignment {
+                            sender: agent.clone(),
+                            request: request.clone(),
+                        });
+                    }
                     false
                 } else {
                     true
@@ -311,7 +317,7 @@ impl State {
     }
 }
 
-impl Assignment {
+impl AgentAssignment {
     fn result(self, address: &str, status: DelegationStatus, text: &str) -> Input {
         let mut input = Input::new(
             format!("{RESULT_PREFIX}{}", self.request),

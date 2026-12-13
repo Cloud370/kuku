@@ -112,9 +112,15 @@ fn queue_observation_and_reopen_share_trusted_input_labels_and_edit_permissions(
                     .any(|job| matches!(job, crate::jobs::Job::Save(_)))
             );
         }
-        let message: HistoryEntry = serde_json::from_value(json!({
+        let mut message: HistoryEntry = serde_json::from_value(json!({
             "type":"user","id":64,"turn":1,"turn_number":1,"agent":"main","source":source,"text":body
         })).unwrap();
+        if matches!(source, InputSource::Result { .. }) {
+            message.details.insert(
+                "values".into(),
+                json!([{"id":"first-report","offset":3,"bytes":42}]),
+            );
+        }
         for event in [
             json!({"type":"committed", "agent":"main", "id":63,"kind":"runtime.operation",
                 "operation":"inputs_accepted","delivery":{"status":"accepted","input_ids":["queue-0"]}}),
@@ -148,6 +154,15 @@ fn queue_observation_and_reopen_share_trusted_input_labels_and_edit_permissions(
                 source.is_user(),
                 !app.pane().transcript.rewind_messages("main").is_empty()
             );
+            if matches!(source, InputSource::Result { .. }) {
+                let info = app
+                    .pane()
+                    .transcript
+                    .message_info(&crate::transcript::MessageId::Event(64), "main")
+                    .unwrap();
+                assert_eq!(info.outputs[0].output_id.as_deref(), Some("first-report"));
+                assert_eq!(info.outputs[0].output_range, Some(3..45));
+            }
             app.pane_mut().draft.recall(-1, &[]);
             assert_eq!(source.is_user(), app.pane().draft.text() == body);
         }

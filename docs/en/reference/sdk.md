@@ -62,7 +62,7 @@ Run `cargo run` to print the model's reply. An Agent without an explicit selecti
 | `wait_for_agent(address).await` | Wait up to 30 seconds for an Agent's current execution and read its settled snapshot |
 | `receipt(command_id)` / `input_receipt(&Input)` | Query and verify an earlier acknowledgement without resuming work |
 | `input_status(address, input_command_id)` | Query whether an input is queued, accepted or withdrawn |
-| `withdraw_input(command_id, address, input_command_id)` | Withdraw an input if it remains queued and return its status |
+| `withdraw_input(command_id, address, input_command_id)` | Withdraw a queued message or delegation and return its status. Committed question replies and runtime results cannot be withdrawn |
 | `advance_command(command_id, address)` | Idempotent explicit advancement |
 | `reply_permission_receipt(...)` / `reply_question_receipt(...)` | Verify an earlier reply acknowledgement without resuming work |
 | `events(after, limit)` / `observe(after)` | Bounded pages and reconnectable observation |

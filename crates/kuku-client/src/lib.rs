@@ -23,12 +23,13 @@ pub use kuku::query::{ModelPhase, ToolIoPhase};
 pub use kuku::session::runtime::SessionCostSummary;
 pub use kuku::session::{FileRewindChange, FileRewindPreview};
 pub use kuku::{
-    AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, DelegationStatus, Input, InputSource,
-    InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES,
-    MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource, OutputChunk, OutputSegment,
-    OutputStream, PendingInput as QueuedInput, PermissionRequest, QuestionRequest, Receipt,
-    TurnSummary, UsageTotals, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus,
-    WorkspaceScriptFacts, WorkspaceScriptOperation, WorkspaceScriptResultKind,
+    AgentAssignment, AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, DelegationStatus,
+    Input, InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus,
+    MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource,
+    OutputChunk, OutputSegment, OutputStream, PendingInput as QueuedInput, PermissionRequest,
+    QuestionRequest, Receipt, TurnSummary, UsageTotals, WorkspaceScriptActionFacts,
+    WorkspaceScriptActionStatus, WorkspaceScriptFacts, WorkspaceScriptOperation,
+    WorkspaceScriptResultKind,
 };
 pub use pending::PendingStore;
 pub use subscription::{InputDelivery, Observation, Subscription, SubscriptionUpdate};

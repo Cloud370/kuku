@@ -8,7 +8,7 @@ use crate::{Error, Result};
 use super::jobs::await_job_cleanup;
 use super::receipts::{validate_address, validate_key};
 use super::record::{
-    AgentState, Command, InterruptedExecution, Record, State, fingerprint, timestamp,
+    AgentState, Command, InterruptedExecution, Record, State, StopMode, fingerprint, timestamp,
 };
 use super::{AgentStatus, InputStatus, Receipt, Session, Withdrawal, ensure_open};
 
@@ -309,9 +309,9 @@ impl Session {
         Ok(receipt.expect("advancement commits its caller-selected command"))
     }
 
-    /// Stop the selected agent, clean up its active work, and retain pending inputs.
+    /// Stop the selected agent. Cancel its incoming assignments and retain ordinary queued inputs.
     pub async fn cancel(&self, address: &str) -> Result<()> {
-        self.stop(address, None, false).await.map(|_| ())
+        self.stop(address, None, StopMode::Cancel).await.map(|_| ())
     }
 
     /// Stop only the observed execution and await cleanup of its owned work.
@@ -327,7 +327,11 @@ impl Session {
             &("cancel_execution", address, execution_id),
         )?;
         let receipt = self
-            .stop(address, Some((Some(command), execution_id)), false)
+            .stop(
+                address,
+                Some((Some(command), execution_id)),
+                StopMode::Cancel,
+            )
             .await?;
         Ok(receipt.expect("execution cancellation commits its caller-selected command"))
     }
@@ -349,7 +353,11 @@ impl Session {
             &("interrupt_execution", address, execution_id),
         )?;
         let receipt = self
-            .stop(address, Some((Some(command), execution_id)), true)
+            .stop(
+                address,
+                Some((Some(command), execution_id)),
+                StopMode::Interrupt,
+            )
             .await?;
         Ok(receipt.expect("execution interruption commits its caller-selected command"))
     }
@@ -375,15 +383,20 @@ impl Session {
                 status: state.withdrawals[command_id],
             });
         }
-        if state.agent(address)?.inbox.iter().any(|entry| {
-            entry.input.command_id == input_command_id && entry.input.source.is_outcome()
-        }) {
-            return Err(Error::InvalidArgument(
-                "runtime outcomes cannot be withdrawn".into(),
-            ));
-        }
         let status = match state.input_status(address, input_command_id)? {
-            InputStatus::Queued | InputStatus::Withdrawn => InputStatus::Withdrawn,
+            InputStatus::Queued => {
+                let agent = state.agent(address)?;
+                let index = agent
+                    .queued_message_position(input_command_id)
+                    .ok_or_else(|| Error::InputNotQueued(input_command_id.into()))?;
+                if agent.inbox[index].input.source.is_outcome() {
+                    return Err(Error::InvalidArgument(
+                        "runtime outcomes cannot be withdrawn".into(),
+                    ));
+                }
+                InputStatus::Withdrawn
+            }
+            InputStatus::Withdrawn => InputStatus::Withdrawn,
             InputStatus::Accepted => InputStatus::Accepted,
         };
         self.commit(
@@ -751,7 +764,7 @@ impl Session {
         &self,
         address: &str,
         expected: Option<(Option<Command>, u64)>,
-        continue_queued: bool,
+        mode: StopMode,
     ) -> Result<Option<Receipt>> {
         let (done, jobs, failure, receipt) = {
             let mut state = self.inner.state.lock().unwrap();
@@ -765,13 +778,12 @@ impl Session {
                 let agent = state.agent(address)?;
                 if agent.snapshot.execution_id != Some(*execution)
                     || agent.snapshot.status == AgentStatus::Stopped
-                    || continue_queued && agent.active_epoch.is_none()
+                    || mode == StopMode::Interrupt && agent.active_epoch.is_none()
                 {
                     return Err(Error::ExecutionNotActive(*execution));
                 }
             }
             let agent = state.agent(address)?;
-            let discard_cancelled_turn = continue_queued || agent.discard_on_resume();
             let epoch = agent.active_epoch;
             let waiting_turn = agent
                 .snapshot
@@ -806,8 +818,7 @@ impl Session {
                         address: address.into(),
                         command,
                         cleanup_pending: epoch.is_some(),
-                        continue_queued,
-                        discard_cancelled_turn,
+                        mode,
                         interruption,
                     },
                 )

@@ -236,6 +236,7 @@ pub(crate) fn agent_summary(agent: &AgentSnapshot) -> Value {
         "creation_event_id": agent.creation_event_id,
         "status": agent.status,
         "pending_inputs": agent.pending_inputs,
+        "assignment": agent.assignment,
         "pending_delegations": agent.pending_delegations,
         "admitted_task": agent.admitted_task,
         "queued_task": agent.queued_task,
@@ -269,6 +270,11 @@ pub(crate) fn history_entry_for_agent(
             ..
         } => {
             let mut entry = json!({"ts":ts,"type":"user","turn":turn,"text":text,"source":source});
+            if let Some(delivery) = delivery
+                && !delivery.values.is_empty()
+            {
+                entry["values"] = json!(delivery.values);
+            }
             if delivery.as_ref().is_some_and(|delivery| delivery.steering) && source.is_user() {
                 entry["steering"] = json!(true);
             }
@@ -827,6 +833,28 @@ mod retry_tests {
         assert_eq!(entry["source"], json!({"kind":"user"}));
         let job = history_entry(&message(kuku::InputSource::Job("job-7".into())), &turns).unwrap();
         assert_eq!(job["source"], json!({"kind":"job","identity":"job-7"}));
+        let mut result = message(kuku::InputSource::Result {
+            agent: "reviewer".into(),
+            request: "review".into(),
+            status: kuku::DelegationStatus::Completed,
+        });
+        let EventPayload::MessageUser { delivery, .. } = &mut result.payload else {
+            unreachable!()
+        };
+        *delivery = Some(kuku::event::types::MessageDelivery {
+            command_id: "result".into(),
+            steering: true,
+            values: vec![kuku::OutputReference {
+                id: "out-1".into(),
+                offset: 3,
+                bytes: 42,
+            }],
+        });
+        let entry = history_entry(&result, &turns).unwrap();
+        assert_eq!(
+            entry["values"],
+            json!([{"id":"out-1","offset":3,"bytes":42}])
+        );
     }
 
     #[test]

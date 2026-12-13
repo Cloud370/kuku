@@ -143,7 +143,7 @@ History entries carry a durable `id`, Agent address, optional Turn identity, its
 
 In a `user` entry, `agent` identifies the recipient and `source` carries the [input source](events.md#input-sources). Read the same field on `pending[].input` and on committed entries. Only `source.kind: "user"` denotes human input. For a delegated task and its result, match `source.identity.request` across the two conversations.
 
-When present, `agent.pending_delegations` maps request IDs to recipient addresses until the delegator admits each result. A Turn waiting for these results can remain `running`. A question or permission still requires its own reply.
+When present, `agent.pending_delegations` maps request IDs to recipient addresses until the delegator admits each result. History and observation entries for accepted inputs include `values` when the delivery grants output references. The recipient’s `assignment` identifies the `sender` and `request` it is currently handling. Follow only matching assignments to find a question or approval blocking this Turn. The recipient may already have started another task by the time its previous result is admitted. A Turn waiting for results can remain `running`.
 
 An explicit interruption can produce a `status` entry with `status: "interrupted"`, the `execution_id`, and the Turn identity and number when available. Its `text` holds up to 64 KiB of the interrupted reply, or is `null` if no visible text was retained. `truncated` indicates a longer partial reply. The raw journal can link its `turn.cancelled` event to the stop record with `stop_event_id`.
 

@@ -528,6 +528,7 @@ impl Session {
         let message = error.to_string();
         let delegated_preview = state
             .agent(address)?
+            .snapshot
             .assignment
             .as_ref()
             .and_then(|_| self.failure_preview(&message));

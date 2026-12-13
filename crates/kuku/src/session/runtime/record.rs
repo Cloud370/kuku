@@ -53,6 +53,14 @@ pub(super) struct InputWithValues {
     pub(super) values: Vec<OutputReference>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StopMode {
+    Cancel,
+    Interrupt,
+    SwitchHistory,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(super) enum Record {
@@ -200,8 +208,7 @@ pub(super) enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<Command>,
         cleanup_pending: bool,
-        continue_queued: bool,
-        discard_cancelled_turn: bool,
+        mode: StopMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interruption: Option<InterruptedExecution>,
     },
@@ -323,7 +330,6 @@ pub(super) struct AgentState {
     pub(super) snapshot: AgentSnapshot,
     pub(super) inbox: VecDeque<QueuedDelivery>,
     pub(super) accepted: Vec<QueuedDelivery>,
-    pub(super) assignment: Option<super::delegation::Assignment>,
     pub(super) last_question_turn: Option<u64>,
     question_replies: HashSet<String>,
     #[serde(skip)]
@@ -354,7 +360,10 @@ impl AgentState {
     pub(super) fn submitted_inputs(&self) -> usize {
         self.inbox
             .iter()
-            .filter(|entry| !entry.input.source.is_outcome())
+            .filter(|entry| {
+                !entry.input.source.is_outcome()
+                    && !self.question_replies.contains(&entry.input.command_id)
+            })
             .count()
     }
 
@@ -517,6 +526,7 @@ impl State {
                             active_config: None,
                             status: AgentStatus::Idle,
                             pending_inputs: 0,
+                            assignment: None,
                             pending_delegations: BTreeMap::new(),
                             running_jobs: 0,
                             admitted_task: None,
@@ -537,7 +547,6 @@ impl State {
                         },
                         inbox: VecDeque::new(),
                         accepted: Vec::new(),
-                        assignment: None,
                         last_question_turn: None,
                         question_replies: HashSet::new(),
                         reply_preview: None,
@@ -852,7 +861,7 @@ impl State {
                     } = &input.input.source
                         && first_admission
                     {
-                        agent.assignment = Some(super::delegation::Assignment {
+                        agent.snapshot.assignment = Some(super::AgentAssignment {
                             sender: sender.clone(),
                             request: request.clone(),
                         });
@@ -933,8 +942,7 @@ impl State {
                 address,
                 command,
                 cleanup_pending,
-                continue_queued,
-                discard_cancelled_turn,
+                mode,
                 ..
             } => {
                 if let Some(command) = command {
@@ -957,9 +965,10 @@ impl State {
                 agent.permission_reply = None;
                 // A later Stop can revoke the queue wake without undoing the
                 // interruption's cancellation of the accepted Turn.
-                agent.discard_cancelled_turn = agent.discard_on_resume() || discard_cancelled_turn;
+                agent.discard_cancelled_turn =
+                    agent.discard_on_resume() || mode != StopMode::Cancel;
                 agent.stopped_at = Some(event_id);
-                agent.continue_queued = continue_queued;
+                agent.continue_queued = mode == StopMode::Interrupt;
             }
             Record::AgentResumed {
                 address,
@@ -989,13 +998,13 @@ impl State {
                         if discarded_turn {
                             agent.accepted.clear();
                         } else {
-                            agent.inbox.extend(agent.accepted.drain(..));
+                            // Admission order wins over original arrival time. A reply can
+                            // continue the active assignment ahead of older queued work.
+                            for entry in agent.accepted.drain(..).rev() {
+                                agent.inbox.push_front(entry);
+                            }
                         }
-                        agent
-                            .inbox
-                            .make_contiguous()
-                            .sort_by_key(|delivery| delivery.queued_at);
-                        agent.snapshot.pending_inputs = agent.inbox.len();
+                        agent.update_inbox();
                     }
                 }
             }

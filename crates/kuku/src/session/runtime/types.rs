@@ -255,7 +255,7 @@ pub struct RuntimeLimits {
     pub workspace_io: WorkspaceIoLimits,
     /// Maximum agents retained by this session.
     pub max_agents: usize,
-    /// Maximum delivered inputs waiting for one agent.
+    /// Maximum queued submissions per Agent, excluding a matching answer and runtime outcomes.
     pub max_pending_inputs: usize,
     /// Maximum UTF-8 bytes in one input.
     pub max_input_bytes: usize,
@@ -928,6 +928,15 @@ impl ModelRequestRoute {
     }
 }
 
+/// The one delegated request currently assigned to a recipient.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAssignment {
+    /// Address that must receive the result.
+    pub sender: String,
+    /// Stable identifier of this request.
+    pub request: String,
+}
+
 /// Queryable state of an agent without consuming its output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSnapshot {
@@ -944,6 +953,9 @@ pub struct AgentSnapshot {
     pub status: AgentStatus,
     /// Number of delivered inputs awaiting acceptance.
     pub pending_inputs: usize,
+    /// Incoming delegation being handled, including waits for a decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<AgentAssignment>,
     /// Outstanding request IDs and their recipients, until each result is admitted.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_delegations: std::collections::BTreeMap<String, String>,

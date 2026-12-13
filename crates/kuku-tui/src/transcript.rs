@@ -634,7 +634,7 @@ impl Clone for Record {
 }
 
 impl Record {
-    fn from_entry(entry: HistoryEntry) -> Option<Self> {
+    fn from_entry(mut entry: HistoryEntry) -> Option<Self> {
         let mut key = Key::Event(entry.id);
         let mut text = capped(entry.text.as_deref(), MAX_BODY_BYTES);
         let reasoning_preview = capped(
@@ -667,6 +667,11 @@ impl Record {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 source: entry.source?,
+                values: entry
+                    .details
+                    .remove("values")
+                    .and_then(|values| serde_json::from_value(values).ok())
+                    .unwrap_or_default(),
                 text,
             },
             HistoryKind::Assistant if text.trim().is_empty() && reasoning_preview.is_empty() => {
@@ -922,6 +927,7 @@ impl Record {
                     source,
                     text,
                     steering,
+                    ..
                 } => {
                     let title = if *steering && source.is_user() {
                         self.turn_number.map_or_else(

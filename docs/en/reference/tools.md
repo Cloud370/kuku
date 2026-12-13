@@ -59,7 +59,7 @@ list_agents()
 
 - **New Agent** — Omit `to` to create an Agent with independent context and deliver its first `task`. Omit `name` for an automatic address. A name conflict fails without sending the task to the existing Agent.
 - **Existing Agent** — Supply its address in `to`. Include only `task` and optional `values` with that address. The Agent handles the task in a new Turn with its own context and settings.
-- **Ordinary message** — `send_message` returns a delivery receipt. It wakes an eligible idle recipient by default. Set `wake: false` to enqueue the input for explicit advancement. The runtime does not send the recipient's answer back automatically.
+- **Ordinary message** — `send_message` returns a delivery receipt. It wakes an eligible idle recipient by default. Set `wake: false` to queue the message for a later Turn without interrupting ongoing work or waking the recipient. The runtime does not send the recipient's answer back automatically.
 - **Status** — `list_agents()` returns a compact snapshot of the Agents in this Session.
 
 `delegate` acknowledges dispatch with the recipient and request ID. The runtime [delivers the matching result](../how-it-works/sessions.md#delegated-work) automatically. The recipient can finish with a normal answer. The result preview, including any notice, is limited to the smaller of `max_preview_bytes` and `max_input_bytes` (8,192 bytes by default). For longer answers, use [`read_output`](#retained-tool-output) with the supplied ID to read the full text. If retention fails, the result flags the truncation.

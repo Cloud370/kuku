@@ -59,7 +59,7 @@ list_agents()
 
 - **新建 Agent** — 省略 `to` 即可创建独立上下文的 Agent 并投递首个 `task`。省略 `name` 则自动分配地址。重名时调用失败，已有 Agent 不会收到该任务。
 - **复用 Agent** — 用 `to` 指定已有地址。此时仅能另传 `task` 和可选的 `values`。Agent 沿用自己的上下文和设置，在新 Turn 中处理任务。
-- **普通消息** — `send_message` 返回投递回执，接收方空闲且可运行时默认唤醒。设为 `wake: false` 时仅入箱，等待显式推进。运行时不会自动回传对方的回答。
+- **普通消息** — `send_message` 返回投递回执，接收方空闲且可运行时默认唤醒。设为 `wake: false` 时只排到后续 Turn，不打断当前工作，也不唤醒接收方。运行时不会自动回传对方的回答。
 - **查看状态** — `list_agents()` 返回当前 Session 内各 Agent 的精简状态快照。
 
 `delegate` 的派发回执包含接收方和请求 ID。运行时会自动[交付匹配的结果](../how-it-works/sessions.md#委派的工作)。接收方正常回答即可。结果预览连同提示的总长度上限取 `max_preview_bytes` 与 `max_input_bytes` 中较小的值，默认为 8,192 字节。回答较长时，用返回的 ID 调用 [`read_output`](#保留的工具输出) 读取全文。若无法保留全文，结果会标明截断。

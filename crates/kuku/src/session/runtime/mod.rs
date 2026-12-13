@@ -54,11 +54,11 @@ pub use history::{
 pub use observe::{Observation, ReplyPreview, ReplyPreviews, SessionObserver};
 pub use turns::{HistoryPoint, TurnIndex};
 pub use types::{
-    Activation, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning, ContextUsage,
-    CostTotals, DelegationStatus, Input, InputSource, InputStatus, InputTiming, JobResult,
-    JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample, PendingInput, QuestionRequest,
-    Receipt, RuntimeLimits, SessionCostSummary, SessionOptions, TurnSummary, UsageTotals,
-    Withdrawal, WorkspaceIoLimits,
+    Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning,
+    ContextUsage, CostTotals, DelegationStatus, Input, InputSource, InputStatus, InputTiming,
+    JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample, PendingInput,
+    QuestionRequest, Receipt, RuntimeLimits, SessionCostSummary, SessionOptions, TurnSummary,
+    UsageTotals, Withdrawal, WorkspaceIoLimits,
 };
 pub use values::{
     MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource,
@@ -953,11 +953,8 @@ impl Session {
         {
             return Err(Error::QuestionRequestNotPending(request_id.into()));
         }
-        if agent.submitted_inputs() >= self.inner.options.limits.max_pending_inputs {
-            return Err(Error::InvalidArgument(format!(
-                "agent '{address}' inbox limit reached"
-            )));
-        }
+        // A single outstanding question reserves its own reply. Queued work
+        // cannot make the answer required to resume this assignment impossible.
         let mut input = Input::new(command_id, address, text);
         input.correlation = Some(request_id.into());
         input.timing = InputTiming::NextTurn;

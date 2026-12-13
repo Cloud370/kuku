@@ -62,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `wait_for_agent(address).await` | 最多等待当前 Agent 执行 30 秒，返回结算后的快照 |
 | `receipt(command_id)` / `input_receipt(&Input)` | 查询和校验既有回执，不恢复执行 |
 | `input_status(address, input_command_id)` | 查询输入已排队、已接纳或已撤回 |
-| `withdraw_input(command_id, address, input_command_id)` | 撤回仍在排队的输入并返回其状态 |
+| `withdraw_input(command_id, address, input_command_id)` | 撤回排队中的消息或委派并返回其状态。已提交的问题回复和运行时结果不能撤回 |
 | `advance_command(command_id, address)` | 幂等的显式推进 |
 | `reply_permission_receipt(...)` / `reply_question_receipt(...)` | 校验既有回复回执，不恢复执行 |
 | `events(after, limit)` / `observe(after)` | 有界分页与可续接观察 |

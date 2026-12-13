@@ -55,7 +55,24 @@ def delegated_json(client):
     client.provider.assert_idle(0.15)
     main = client.snapshot(workspace, session)
     assert main["status"] == "idle" and main["pending_inputs"] == 0 and main["last_output"] == "Notified."
-    print("CLI waited through progress for one review in the original Turn. An ordinary message required no reply.")
+    # Hold the parent request open after delivery. A later question from the same
+    # worker must not make the original CLI exit with somebody else's decision.
+    with client.command(workspace, "run", "--json", "--session", session, "Check the archive.") as process:
+        parent, worker, request = client.provider.delegate(client.provider.next("Check the archive."), "archivist", "Check archive.")
+        worker.text("Archive verified.")
+        eventually("result queued", lambda: client.snapshot(workspace, session)["pending_inputs"] == 1)
+        response = client.request("POST", f"/sessions/{session}/commands", payload={
+            "workspace": str(workspace), "agent": "archivist", "command_id": "later",
+            "type": "send", "text": "Start a different task.",
+        })
+        assert response.status == 200
+        client.provider.next("Start a different task.").tool("ask_user", "later-question", question="Archive another file?")
+        eventually("unrelated question", lambda: client.snapshot(workspace, session, "archivist")["status"] == "waiting")
+        parent.text("Checking.")
+        client.provider.delegation_result("archivist", request, "Archive verified.").text("Complete.")
+        stdout, _ = client.finish(process)
+        assert json.loads(stdout)["response"] == "Complete."
+    print("CLI waited for the matching review only. Ordinary messages and unrelated questions did not block it.")
 
 
 def remote_authorization_and_script_json(client, workspace):

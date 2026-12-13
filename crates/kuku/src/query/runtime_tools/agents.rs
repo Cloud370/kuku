@@ -46,7 +46,7 @@ pub(super) fn message_definition() -> ToolDefinition {
             "properties":{
                 "to":{"type":"string"},
                 "message":{"type":"string"},
-                "wake":{"type":"boolean","description":"Defaults true and wakes an idle recipient. False only enqueues the message."},
+                "wake":{"type":"boolean","description":"Defaults true and wakes an idle recipient. False queues the message for a later turn without interrupting work."},
                 "values":values::handoff_schema()
             },
             "required":["to","message"]
@@ -275,13 +275,15 @@ pub(super) fn send_message(
     call: &ProviderToolCall,
 ) -> Result<Value> {
     let args = Message::deserialize(&call.args)?;
+    let (activation, timing) = if args.wake == Some(false) {
+        (Activation::Enqueue, InputTiming::NextTurn)
+    } else {
+        (Activation::Wake, InputTiming::NextStep)
+    };
     let input = Input {
         source: InputSource::Agent(agent.into()),
-        activation: if args.wake == Some(false) {
-            Activation::Enqueue
-        } else {
-            Activation::Wake
-        },
+        activation,
+        timing,
         correlation: Some(call.id.clone()),
         ..Input::new(
             format!("tool:{agent}:{turn}:{}", call.id),

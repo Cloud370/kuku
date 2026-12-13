@@ -9,7 +9,7 @@ use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::{Error, Result};
 
 use super::controls::{command, commit_with_file_revert, rewind_blocked};
-use super::record::Record;
+use super::record::{Record, StopMode};
 use super::{AgentStatus, Receipt, Session, TurnIndex};
 
 pub use crate::context::revert::{FileRewindChange, FileRewindPreview};
@@ -81,7 +81,10 @@ impl Session {
         let Some(execution) = execution else {
             return Ok(());
         };
-        match self.stop(address, Some((None, execution)), false).await {
+        match self
+            .stop(address, Some((None, execution)), StopMode::SwitchHistory)
+            .await
+        {
             // The old branch retains the unresolved tool and its evidence.
             Ok(_) | Err(Error::InterruptedOpenTool(_) | Error::ExecutionNotActive(_)) => Ok(()),
             Err(Error::InvalidEventStream(_)) if self.agent(address)?.resume_blocked => Ok(()),

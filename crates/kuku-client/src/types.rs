@@ -279,6 +279,8 @@ pub struct AgentSummary {
     pub execution_id: Option<u64>,
     /// Number of inputs awaiting acceptance.
     pub pending_inputs: usize,
+    /// The incoming request this Agent is handling.
+    pub assignment: Option<crate::AgentAssignment>,
     /// Outstanding delegation request IDs and their recipients.
     #[serde(default)]
     pub pending_delegations: BTreeMap<String, String>,
