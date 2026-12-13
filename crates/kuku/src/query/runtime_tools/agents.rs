@@ -1,0 +1,397 @@
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::provider::types::ProviderToolCall;
+use crate::tool::{ToolDefinition, ToolResultEnvelope};
+use crate::{
+    Activation, AgentConfig, AgentSnapshot, AgentStatus, Error, Input, InputSource, InputTiming,
+    OutputReference, Result, Session,
+};
+
+use super::{definition, values};
+
+pub(super) fn delegate_definition() -> ToolDefinition {
+    definition(
+        "delegate",
+        "Assign a task in one call. Omit `to` for a new Agent. Use `to` for follow-ups. Results resume you automatically. To wait, reply in plain text without calling tools.",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "task": {"type": "string", "minLength": 1, "description": "Goal, necessary context and constraints for the recipient."},
+                "to": {"type": "string", "minLength": 1, "description": "Existing Agent address. With to, supply only task and optional values."},
+                "values": values::handoff_schema(),
+                "name": {"type": "string", "minLength": 1, "description": "Optional new Agent address. Omit for an automatic name. An occupied name fails."},
+                "instructions": {"type": "string", "description": "Standing role or constraints for a new Agent."},
+                "tools": {"type": "array", "items": {"type":"string"}, "description":"Omit for the preset's tools or all available tools by default. An explicit list grants exactly those tools. [] allows a plain reply without tools."},
+                "preset": {"type": "string", "description": "Configured Agent preset name. Omit to use the Session defaults."},
+                "connection": {"type": "string", "description": "Exact configured connection. Set together with model, or omit both for the preset or Session default."},
+                "model": {"type": "string", "description": "Exact model ID on that connection. When uncertain, use list_models if available."},
+                "reasoning_effort": {"type": "string", "description": "Supported thinking value for the selected route."},
+                "service_tier": {"type": "string", "description": "Supported service tier. Omit to inherit. Set only at the user's explicit request."},
+                "workspace": {"type": "string", "description": "Working directory when different from the Session workspace."}
+            },
+            "required": ["task"]
+        }),
+    )
+}
+
+pub(super) fn message_definition() -> ToolDefinition {
+    definition(
+        "send_message",
+        "Send a one-way update or correction. No automatic reply. For any task or question needing an answer, use delegate({to, task}).",
+        json!({
+            "type":"object","additionalProperties":false,
+            "properties":{
+                "to":{"type":"string"},
+                "message":{"type":"string"},
+                "wake":{"type":"boolean","description":"Defaults true and wakes an idle recipient. False only enqueues the message."},
+                "values":values::handoff_schema()
+            },
+            "required":["to","message"]
+        }),
+    )
+}
+
+pub(super) fn list_definition() -> ToolDefinition {
+    definition(
+        "list_agents",
+        "Show Agent addresses and current states. Takes no arguments.",
+        json!({"type":"object","properties":{},"additionalProperties":false}),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delegation {
+    task: String,
+    to: Option<String>,
+    #[serde(default)]
+    values: Vec<OutputReference>,
+    name: Option<String>,
+    instructions: Option<String>,
+    tools: Option<Vec<String>>,
+    preset: Option<String>,
+    connection: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    service_tier: Option<String>,
+    workspace: Option<std::path::PathBuf>,
+}
+
+impl Delegation {
+    fn parse(args: &Value) -> Result<Self> {
+        let fields = args
+            .as_object()
+            .ok_or_else(|| Error::InvalidArgument("delegate arguments must be an object".into()))?;
+        let input = Self::deserialize(args)?;
+        if input.task.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "delegate requires a nonblank task".into(),
+            ));
+        }
+        if fields.contains_key("to") {
+            if input.to.as_deref().is_none_or(|to| to.trim().is_empty()) {
+                return Err(Error::InvalidArgument(
+                    "to requires an existing Agent address".into(),
+                ));
+            }
+            if fields
+                .keys()
+                .any(|key| !matches!(key.as_str(), "task" | "to" | "values"))
+            {
+                return Err(Error::InvalidArgument(
+                    "to reuses an existing Agent. Omit name and all creation settings.".into(),
+                ));
+            }
+        } else {
+            if input
+                .name
+                .as_deref()
+                .is_none_or(|name| name.trim().is_empty())
+            {
+                return Err(Error::InvalidArgument(
+                    "name requires a new Agent address".into(),
+                ));
+            }
+            if input.connection.is_some() != input.model.is_some() {
+                return Err(Error::InvalidArgument(
+                    "tool arguments 'connection' and 'model' must be set together or omitted together".into(),
+                ));
+            }
+        }
+        Ok(input)
+    }
+}
+
+pub(super) fn prepare_delegation(
+    session: &Session,
+    agent: &str,
+    turn: u64,
+    args: &mut Value,
+) -> Result<()> {
+    if let Some(fields) = args.as_object_mut()
+        && !fields.contains_key("to")
+    {
+        for field in ["preset", "workspace", "reasoning_effort", "service_tier"] {
+            if fields
+                .get(field)
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.trim().is_empty())
+            {
+                fields.remove(field);
+            }
+        }
+        if !fields.contains_key("name") {
+            // Turn IDs are Session-wide. Bind the address before authorization so
+            // a deferred action cannot silently change targets when it resumes.
+            let mut name = format!("agent-{turn}");
+            let mut suffix = 1;
+            while session.agent(&name).is_ok() {
+                suffix += 1;
+                name = format!("agent-{turn}-{suffix}");
+            }
+            fields.insert("name".into(), name.into());
+        }
+    }
+    values::prepare_handoff(session, agent, turn, args)?;
+    let input = Delegation::parse(args)?;
+    session.validate_input_size(&input.task, &input.values)
+}
+
+pub(super) fn delegate(
+    session: &Session,
+    agent: &str,
+    turn: u64,
+    call: &ProviderToolCall,
+) -> Result<ToolResultEnvelope> {
+    let input = Delegation::parse(&call.args)?;
+    let digest = Sha256::digest(format!("tool:{agent}:{turn}:{}", call.id));
+    let hash = format!("{digest:x}");
+    let key = format!("delegate:{turn}:{}", &hash[..16]);
+    let (address, create) = if let Some(to) = input.to {
+        (to, None)
+    } else {
+        let name = input
+            .name
+            .expect("prepared delegation has a new Agent name");
+        let config = AgentConfig {
+            instructions: input.instructions,
+            tools: input.tools,
+            preset: input.preset,
+            connection: input.connection,
+            model: input.model,
+            reasoning_effort: input.reasoning_effort,
+            service_tier: input.service_tier,
+            workspace: input.workspace,
+            ..Default::default()
+        };
+        (name, Some(config))
+    };
+    let created = create.is_some();
+    let delivery = Input {
+        source: InputSource::Delegation {
+            agent: agent.into(),
+            request: key.clone(),
+        },
+        timing: InputTiming::NextTurn,
+        activation: Activation::Wake,
+        ..Input::new(key, address, input.task)
+    };
+    let receipt = session.delegate_from_tool(delivery, &input.values, turn, create)?;
+    let config = session.agent(&receipt.agent)?.config;
+    let workspace = session
+        .workspace_for(&config)
+        .to_string_lossy()
+        .into_owned();
+    let preset = config.preset.clone();
+    let selection = session.selection_for_config(&receipt.agent, config).ok();
+    let mut summary = json!({
+        "agent": receipt.agent, "request": receipt.command_id,
+        "created": created, "result_delivery": "automatic",
+        "next": "Already assigned. Do independent work or reply with a short progress sentence and no tools. Each result resumes you. Do not reassign, poll, sleep or use wait_job.",
+    });
+    let mut result = summary.clone();
+    result["event_id"] = receipt.event_id.into();
+    result["workspace"] = workspace.into();
+    if let Some(selection) = selection {
+        result["effective_tools"] = json!(
+            selection
+                .tools
+                .iter()
+                .map(|tool| &tool.name)
+                .collect::<Vec<_>>()
+        );
+        let mut route = json!({
+            "preset": preset, "connection": selection.connection, "model": selection.model,
+            "reasoning_effort": selection.settings.reasoning_effort.or_else(|| selection.capabilities.reasoning_default.map(|level| level.value)),
+            "service_tier": selection.settings.service_tier,
+        });
+        summary["model_selection"] = route.clone();
+        summary["view_image"] = selection
+            .tools
+            .iter()
+            .any(|tool| tool.name == "view_image")
+            .into();
+        route["input_modalities"] = json!(
+            selection
+                .capabilities
+                .input_modalities
+                .map(|entry| entry.value)
+        );
+        route["output_modalities"] = json!(
+            selection
+                .capabilities
+                .output_modalities
+                .map(|entry| entry.value)
+        );
+        route["effective_input_modalities"] = json!(selection.image_input.modalities());
+        route["output"] = json!(selection.output);
+        route["image_input"] = json!(selection.image_input);
+        result["model_selection"] = route;
+    }
+    Ok(ToolResultEnvelope::ok(
+        "task delivered",
+        summary.to_string(),
+        result,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Message {
+    to: String,
+    message: String,
+    wake: Option<bool>,
+    #[serde(default)]
+    values: Vec<OutputReference>,
+}
+
+pub(super) fn send_message(
+    session: &Session,
+    agent: &str,
+    turn: u64,
+    call: &ProviderToolCall,
+) -> Result<Value> {
+    let args = Message::deserialize(&call.args)?;
+    let input = Input {
+        source: InputSource::Agent(agent.into()),
+        activation: if args.wake == Some(false) {
+            Activation::Enqueue
+        } else {
+            Activation::Wake
+        },
+        correlation: Some(call.id.clone()),
+        ..Input::new(
+            format!("tool:{agent}:{turn}:{}", call.id),
+            args.to,
+            args.message,
+        )
+    };
+    Ok(serde_json::to_value(
+        session.send_with_values(input, &args.values)?,
+    )?)
+}
+
+pub(super) fn list(session: &Session, args: &Value) -> Result<Value> {
+    if args.as_object().is_none_or(|args| !args.is_empty()) {
+        return Err(Error::InvalidArgument(
+            "list_agents takes no arguments".into(),
+        ));
+    }
+    Ok(Value::Array(
+        session.agents().into_iter().map(listing).collect(),
+    ))
+}
+
+fn listing(agent: AgentSnapshot) -> Value {
+    let mut item = json!({"address": agent.address, "status": agent.status});
+    if agent.pending_inputs > 0 {
+        item["pending_inputs"] = agent.pending_inputs.into();
+    }
+    if agent.permission.is_some() {
+        item["needs_approval"] = true.into();
+    }
+    if agent.question.is_some() {
+        item["needs_reply"] = true.into();
+    }
+    if let Some(error) = agent.last_error {
+        item["last_error"] = error.into();
+    } else if agent.status == AgentStatus::Idle && agent.last_output.is_some() {
+        item["reply_available"] = true.into();
+    }
+    item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preparation_binds_a_free_address_and_preserves_tool_choices() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut options =
+            crate::SessionOptions::new(workspace.path(), data.path(), crate::config::test_config());
+        options.limits.max_input_bytes = 16;
+        let session = Session::open(options).await.unwrap();
+        session
+            .create_agent("main", "main", AgentConfig::default())
+            .unwrap();
+        session
+            .create_agent("reserved", "agent-9", AgentConfig::default())
+            .unwrap();
+        let mut args =
+            json!({"task":"Review", "instructions":"", "tools":[], "preset":" ", "workspace":""});
+        prepare_delegation(&session, "main", 9, &mut args).unwrap();
+        let prepared = Delegation::parse(&args).unwrap();
+        assert_eq!(prepared.name.as_deref(), Some("agent-9-2"));
+        assert_eq!(prepared.instructions.as_deref(), Some(""));
+        assert_eq!(prepared.tools, Some(Vec::new()));
+        assert_eq!(prepared.preset, None);
+        assert_eq!(prepared.workspace, None);
+
+        // Another caller claims the address while authorization is pending.
+        session
+            .create_agent("claimed", "agent-9-2", AgentConfig::default())
+            .unwrap();
+        let call = ProviderToolCall {
+            id: "delayed".into(),
+            name: "delegate".into(),
+            args,
+            index: 0,
+        };
+        assert!(delegate(&session, "main", 9, &call).is_err());
+        assert_eq!(session.agent("agent-9-2").unwrap().pending_inputs, 0);
+        assert_eq!(session.agents().len(), 3);
+        let mut too_long = json!({"task": "a".repeat(17)});
+        assert!(prepare_delegation(&session, "main", 9, &mut too_long).is_err());
+        session.close().await.unwrap();
+    }
+
+    #[test]
+    fn existing_agents_only_accept_the_task_and_selected_values() {
+        let input =
+            Delegation::parse(&json!({"to":"reviewer","task":"Check the patch","values":[]}))
+                .unwrap();
+        assert_eq!(input.to.as_deref(), Some("reviewer"));
+        for invalid in [
+            json!({"name":"worker","to":"reviewer","task":"Review"}),
+            json!({"to":"reviewer","task":"Review","tools":[]}),
+            json!({"to":"reviewer","task":"Review","preset":""}),
+            json!({"to":"reviewer","task":"Review","instructions":"override"}),
+            json!({"to":"reviewer","task":"Review","connection":"route","model":"model"}),
+            json!({"to":null,"task":"Review"}),
+            json!({"to":" ","task":"Review"}),
+            json!({"name":" ","task":"Review"}),
+            json!({"name":"worker","task":" "}),
+            json!({"name":"worker","task":"Review","connection":"route"}),
+            json!({"name":"worker","task":"Review","model":"vendor/exact-model"}),
+            json!({"name":"worker","task":"Review","no_agents":true}),
+            json!({"name":"worker","task":"Review","wake":false}),
+        ] {
+            assert!(Delegation::parse(&invalid).is_err(), "{invalid}");
+        }
+    }
+}

@@ -18,8 +18,7 @@ use crate::{Error, Result};
 use super::record::{Record, State};
 use super::retention::{OutputStore, open_retained_output, output_dir};
 use super::{
-    Input, InputSource, OutputChunk, OutputRead, OutputStream, Session, ensure_open, load_state,
-    replay_state,
+    Input, OutputChunk, OutputRead, OutputStream, Session, ensure_open, load_state, replay_state,
 };
 
 /// Maximum number of exact output references on a single input.
@@ -257,10 +256,7 @@ impl Session {
         input: &Input,
         values: &[OutputReference],
     ) -> Result<()> {
-        let source = match &input.source {
-            InputSource::Agent(agent) => agent,
-            InputSource::Host(_) | InputSource::External(_) => &input.target,
-        };
+        let source = input.source.agent_address().unwrap_or(&input.target);
         let mut seen = HashSet::new();
         for reference in values {
             if !seen.insert(reference.id.as_str()) {
@@ -320,8 +316,21 @@ impl Session {
             }
             self.require_binding_slot(&state, agent, name, replace)?;
         }
+        let (mut reservation, reference) = self.capture_value_bytes(agent, bytes).await?;
+        let mut state = self.inner.state.lock().unwrap();
+        ensure_open(&state)?;
+        let value = self.commit_binding(&mut state, agent, kind, name, reference, Some(digest))?;
+        reservation.keep();
+        Ok(value)
+    }
+
+    pub(super) async fn capture_value_bytes(
+        &self,
+        agent: &str,
+        bytes: &[u8],
+    ) -> Result<(super::OutputReservation, OutputReference)> {
         let size = framed_bytes(bytes.len() as u64);
-        let mut reservation = self.reserve_retained_output(agent, size..=size, None)?;
+        let reservation = self.reserve_retained_output(agent, size..=size, None)?;
         let id = reservation.id().to_owned();
         let mut writer = OutputWriter::create(
             &output_dir(self.events_path())?,
@@ -336,16 +345,12 @@ impl Session {
             writer.write(OutputStream::Stdout, chunk).await?;
         }
         let metadata = writer.finish(false).await?;
-        let mut state = self.inner.state.lock().unwrap();
-        ensure_open(&state)?;
         let reference = OutputReference {
             id,
             offset: 0,
             bytes: metadata.stored_bytes,
         };
-        let value = self.commit_binding(&mut state, agent, kind, name, reference, Some(digest))?;
-        reservation.keep();
-        Ok(value)
+        Ok((reservation, reference))
     }
 
     fn output_reference(&self, state: &State, agent: &str, id: &str) -> Result<OutputReference> {

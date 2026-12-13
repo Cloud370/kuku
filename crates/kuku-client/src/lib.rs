@@ -23,12 +23,12 @@ pub use kuku::query::{ModelPhase, ToolIoPhase};
 pub use kuku::session::runtime::SessionCostSummary;
 pub use kuku::session::{FileRewindChange, FileRewindPreview};
 pub use kuku::{
-    AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, Input, InputSource, InputStatus,
-    InputTiming, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES,
-    NamedValue, NamedValueKind, NamedValueSource, OutputChunk, OutputSegment, OutputStream,
-    PendingInput as QueuedInput, PermissionRequest, QuestionRequest, Receipt, TurnSummary,
-    UsageTotals, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptFacts,
-    WorkspaceScriptOperation, WorkspaceScriptResultKind,
+    AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, DelegationStatus, Input, InputSource,
+    InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES,
+    MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource, OutputChunk, OutputSegment,
+    OutputStream, PendingInput as QueuedInput, PermissionRequest, QuestionRequest, Receipt,
+    TurnSummary, UsageTotals, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus,
+    WorkspaceScriptFacts, WorkspaceScriptOperation, WorkspaceScriptResultKind,
 };
 pub use pending::PendingStore;
 pub use subscription::{InputDelivery, Observation, Subscription, SubscriptionUpdate};
@@ -48,6 +48,15 @@ pub struct PendingApproval {
     pub request: PermissionRequest,
     /// Background Job waiting for the decision, when applicable.
     pub job_id: Option<String>,
+}
+
+/// Which queued inputs a person may remove from an interactive client.
+/// Agent messages and delegated tasks require an explicit confirmation in the UI.
+pub fn can_withdraw_input(source: &InputSource) -> bool {
+    matches!(
+        source,
+        InputSource::User | InputSource::Agent(_) | InputSource::Delegation { .. }
+    )
 }
 
 /// Generate a new independent Session or command identity.

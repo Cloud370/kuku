@@ -133,9 +133,7 @@ impl Transcript {
                 if record.owner.as_deref() != Some(agent) {
                     return None;
                 }
-                let Key::Event(id) = record.key else {
-                    return None;
-                };
+                let id = record.editable_user_event()?;
                 let Body::User { text, .. } = &record.body else {
                     return None;
                 };
@@ -155,7 +153,13 @@ fn edit_anchor(event_id: u64) -> Anchor {
 impl Record {
     pub(super) fn editable_user_event(&self) -> Option<u64> {
         match (&self.key, &self.body) {
-            (Key::Event(id), Body::User { sender: None, .. }) if self.visible() => Some(*id),
+            (
+                Key::Event(id),
+                Body::User {
+                    source: kuku_client::InputSource::User,
+                    ..
+                },
+            ) if self.visible() => Some(*id),
             _ => None,
         }
     }

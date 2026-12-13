@@ -29,6 +29,7 @@ fn open_thinking_notes(app: &mut App) -> crate::transcript::DetailKey {
             turn: Some(1),
             kind: HistoryKind::Assistant,
             text: Some("answer".into()),
+            source: None,
             turn_summary: None,
             details: [("reasoning_preview".into(), json!("published thought"))]
                 .into_iter()
@@ -79,10 +80,10 @@ fn history_metrics_dock_tracks_the_actual_visible_summary_row_across_scroll_and_
         .collect::<Vec<_>>()
         .join("\n\n");
     for value in [
-        json!({"id":1,"agent":"main","type":"user","turn":1,"turn_number":1,"text":"First task"}),
+        json!({"id":1,"agent":"main","type":"user","source":{"kind":"user"},"turn":1,"turn_number":1,"text":"First task"}),
         json!({"id":2,"agent":"main","type":"assistant","turn":1,"turn_number":1,"text":first}),
         json!({"id":3,"agent":"main","type":"turn_summary","turn":1,"turn_number":1,"turn_summary":{"tool_calls":17}}),
-        json!({"id":4,"agent":"main","type":"user","turn":2,"turn_number":2,"text":"Second task"}),
+        json!({"id":4,"agent":"main","type":"user","source":{"kind":"user"},"turn":2,"turn_number":2,"text":"Second task"}),
         json!({"id":5,"agent":"main","type":"assistant","turn":2,"turn_number":2,"text":"Second reply"}),
         json!({"id":6,"agent":"main","type":"turn_summary","turn":2,"turn_number":2,"turn_summary":{"tool_calls":29}}),
     ] {

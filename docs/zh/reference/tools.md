@@ -46,17 +46,31 @@
 | Tool | Required args | Optional args | Risk |
 |---|---|---|---|
 | `ask_user` | `question` | none | `session` |
-| `create_agent` | `address` | `instructions`, `tools`, `preset`, `connection`, `model`, `workspace` | `session` |
+| `delegate` | `task` | `to`, `values` 和下文的创建选项 | `session` |
 | `send_message` | `to`, `message` | `wake`, `values` | `session` |
-| `list_agents` | none | `wait_for` | `session` |
+| `list_agents` | none | none | `session` |
 
-`create_agent` 创建稳定、扁平的 Session 内地址及独立上下文，可选的 `preset` 提供联系卡。应传入接收方所需的完整指令和任务材料。`send_message` 向已有 Agent 投递，返回持久投递回执，不代表最终工作结果。`wake` 默认为 true；false 仅入箱，等待显式推进。`list_agents` 默认读取精简状态列表。传入目标地址 `wait_for` 可等待该 Agent 当前执行结束并读取已完成的回复，最多等待 30 秒，超时返回当前状态。已结束的回复可以附带 `last_request`，其中包含请求所用的模型、请求指定的服务档位和供应商回报的服务档位。缺少依据的字段省略。
+```js
+delegate({task: "Check PATH handling on Windows", name: "reviewer"})
+send_message({to: "reviewer", message: "Include Windows 10"})
+delegate({to: "reviewer", task: "Review the fix"})
+list_agents()
+```
 
-显式选择模型时同时提供 `connection` 和精确 `model` ID。都省略时使用预设选中的模型或 Session 默认值。模型不确定或配置刚变更时，调用 `list_models()`。它从当前运行配置列出已注册的路由、思考等级、服务档位、声明的模态和实际图像输入能力；不探测上游，也不更改 Session 默认值。不需要搜索条件或分页。极大目录超出输出预算时会标明省略数量，完整配置可用 `kuku config models` 查看。创建 Agent 时会再次校验精确的模型选择。通过此工具创建的 Agent 会在选定工具之外获得 `send_message` 和 `list_agents`。传入空的 `tools` 数组时只提供这两个工具。创建回执会列出实际可用的工具、输入和输出模态以及图像输入能力。宿主可通过 SDK 指定工具列表和供应商参数。
+- **新建 Agent** — 省略 `to` 即可创建独立上下文的 Agent 并投递首个 `task`。省略 `name` 则自动分配地址。重名时调用失败，已有 Agent 不会收到该任务。
+- **复用 Agent** — 用 `to` 指定已有地址。此时仅能另传 `task` 和可选的 `values`。Agent 沿用自己的上下文和设置，在新 Turn 中处理任务。
+- **普通消息** — `send_message` 返回投递回执，接收方空闲且可运行时默认唤醒。设为 `wake: false` 时仅入箱，等待显式推进。运行时不会自动回传对方的回答。
+- **查看状态** — `list_agents()` 返回当前 Session 内各 Agent 的精简状态快照。
+
+`delegate` 的派发回执包含接收方和请求 ID。运行时会自动[交付匹配的结果](../how-it-works/sessions.md#委派的工作)。接收方正常回答即可。结果预览连同提示的总长度上限取 `max_preview_bytes` 与 `max_input_bytes` 中较小的值，默认为 8,192 字节。回答较长时，用返回的 ID 调用 [`read_output`](#保留的工具输出) 读取全文。若无法保留全文，结果会标明截断。
+
+创建选项包括 `name`、`instructions`、`tools`、`preset`、`connection`、`model`、`reasoning_effort`、`service_tier` 和 `workspace`。用 `instructions` 表达长期指令，把本次任务及相关背景放入 `task`。[预设](agent-format.md)可以提供默认值。省略 `tools` 时使用预设工具，未选预设则使用全部可用工具。显式传入的工具列表与 [SDK](sdk.md#操作) 一样精确生效。传入 `tools: []` 时 Agent 无工具可用，普通回答仍会自动回传。
+
+显式选择模型时同时提供 `connection` 和精确 `model` ID。都省略时使用预设选中的模型或 Session 默认值。模型不确定或配置刚变更时，调用 `list_models()`。它从当前运行配置列出已注册的路由、思考等级、服务档位、声明的模态和实际图像输入能力；不探测上游，也不更改 Session 默认值。不需要搜索条件或分页。极大目录超出输出预算时会标明省略数量，完整配置可用 `kuku config models` 查看。创建 Agent 时会再次校验精确的模型选择。模型可见已知的模型选择和 `view_image` 支持情况。结构化回执还记录 `event_id`、`workspace` 及可用的 `effective_tools` 和模态信息。
 
 `ask_user` 持久化问题，并在当前工具批次边界让出执行。宿主通过 SDK、CLI `reply` 或 server 回复端点，使用精确请求标识作答。问题和授权的等待语义见 [Session](../how-it-works/sessions.md#等待与回复)。
 
-`--no-agents`（或 `AgentConfig.no_agents`）移除 `create_agent`、`send_message` 和 `list_agents`，保留 `ask_user`。宿主参数见 [CLI](cli.md#kuku-run)。
+`--no-agents`（或 `AgentConfig.no_agents`）移除 `delegate`、`send_message` 和 `list_agents`，保留 `ask_user`。宿主参数见 [CLI](cli.md#kuku-run)。
 
 ## Conversation and Ledger Inspection
 
@@ -118,7 +132,7 @@ Session 的默认预览上限为 8 KiB，包含摘要和保留输出引用。即
 - `wait_job({job_id})` 等待当前 Agent 的指定 Job 结束。下一步依赖这一结果时使用。
 - `cancel_job({job_id})` 请求取消当前 Agent 的指定 Job，并等待清理。
 
-目标结束时，两个控制工具都返回自动投递所用的有界完成回执，包含终态、已知耗时和可用的结果或失败细节。等待期间有下一步消息或所属的其他 Job 结果到达时，`wait_job` 或 `list_agents(wait_for=...)` 也可以返回 `kind: "wait_yielded"`，说明输入来源和目标当前状态。新输入在接下来可接纳的 Step 单独投递。用户插话后，若模型还没有给出文字答复就开始等待，第一次尚未就绪的等待会返回当前状态 `wait_snapshot`，此后仍可继续订阅结果。SDK 的 `Session::wait_job` 等待指定 Job 进入终态。使用保留输出引用查看捕获内容。SDK 的 Job 查询提供完整执行事实。[嵌入宿主的 Job API](sdk.md#工作区执行)
+目标结束时，两个控制工具都返回自动投递所用的有界完成回执，包含终态、已知耗时和可用的结果或失败细节。等待期间有下一步消息或所属的其他 Job 结果到达时，`wait_job` 也可以返回 `kind: "wait_yielded"`，说明输入来源和目标当前状态。新输入在接下来可接纳的 Step 单独投递。用户插话后，若模型还没有给出文字答复就开始等待，第一次尚未就绪的等待会返回当前状态 `wait_snapshot`，此后仍可继续订阅结果。SDK 的 `Session::wait_job` 等待指定 Job 进入终态。使用保留输出引用查看捕获内容。SDK 的 Job 查询提供完整执行事实。[嵌入宿主的 Job API](sdk.md#工作区执行)
 
 ## JavaScript 组合工具
 
@@ -196,7 +210,7 @@ return {exit_code, duration_ms, entries, output_ref};
 
 脚本可用这些工具时，通过 `await tools.save_value({name, value})` 保存计算结果，或传入 `output_id` 绑定保留输出。用 `await tools.list_values()` 查询当前 Agent 的名称。两种方法沿用对应直接工具的参数和授权。
 
-用 `send_message({to, message, values: ["build_log"]})` 在下达任务时向接收方分享固定的值引用。每条消息最多可分享八个准确名称或完整输出引用。以后替换 `build_log` 的绑定，已投递的引用仍然有效。接收方可以用共享的 ID 读取该引用。
+用 `delegate({to, task, values: ["build_log"]})` 或 `send_message({to, message, values: ["build_log"]})` 分享固定引用。每条消息最多可分享八个准确名称或完整输出引用。以后替换 `build_log` 的绑定，已投递的引用仍然有效。接收方可以用共享的 ID 读取该引用。
 
 ## Tool Result Envelope
 

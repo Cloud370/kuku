@@ -375,6 +375,13 @@ impl Session {
                 status: state.withdrawals[command_id],
             });
         }
+        if state.agent(address)?.inbox.iter().any(|entry| {
+            entry.input.command_id == input_command_id && entry.input.source.is_outcome()
+        }) {
+            return Err(Error::InvalidArgument(
+                "runtime outcomes cannot be withdrawn".into(),
+            ));
+        }
         let status = match state.input_status(address, input_command_id)? {
             InputStatus::Queued | InputStatus::Withdrawn => InputStatus::Withdrawn,
             InputStatus::Accepted => InputStatus::Accepted,
@@ -456,7 +463,11 @@ impl Session {
                     .map(|index| &agent.inbox[index])
             })
             .ok_or_else(|| Error::InputNotQueued(input_command_id.into()))?;
-        if &old.input.source != source {
+        if !matches!(
+            source,
+            crate::InputSource::User | crate::InputSource::Host(_)
+        ) || &old.input.source != source
+        {
             return Err(Error::InvalidArgument(format!(
                 "input '{input_command_id}' belongs to a different source"
             )));
@@ -621,15 +632,14 @@ impl Session {
                         conversation,
                         tool_call_id,
                         tool,
-                        args,
                         ..
                     } if target == turn
                         && crate::event::history::hidden_range(&hidden, event.id).is_none()
                         && conversation.as_deref().is_none_or(|agent| agent == address) =>
                     {
                         let reason = match tool.as_str() {
-                            "list_agents" if args.get("wait_for").is_some() => {
-                                Some("read-only agent wait cancelled after dispatch")
+                            "list_agents" => {
+                                Some("read-only agent listing cancelled after dispatch")
                             }
                             "read_output" | "search_output" => {
                                 Some("retained output lookup cancelled after dispatch")
@@ -882,7 +892,7 @@ pub(super) fn rewind_target(
         conversation,
         turn,
         text,
-        job_delivery: false,
+        source: crate::InputSource::User,
         ..
     } = &target.payload
     else {
@@ -1039,6 +1049,7 @@ mod rewind_guard_tests {
             .reduce(
                 1,
                 Record::AgentCreated {
+                    task: None,
                     command_id: "create".into(),
                     fingerprint: "fingerprint".into(),
                     address: "main".into(),
@@ -1110,6 +1121,7 @@ mod rewind_guard_tests {
             .reduce(
                 1,
                 Record::AgentCreated {
+                    task: None,
                     command_id: "create".into(),
                     fingerprint: "fp".into(),
                     address: "main".into(),
@@ -1222,9 +1234,8 @@ mod rewind_guard_tests {
                     conversation: "main".into(),
                     turn: 2,
                     text: "new text, earlier input is already in the journal".into(),
-                    from: None,
+                    source: crate::InputSource::User,
                     images: Vec::new(),
-                    job_delivery: false,
                     delivery: None,
                 },
             },
@@ -1257,8 +1268,7 @@ mod rewind_guard_tests {
                     conversation: "main".into(),
                     turn: 1,
                     text: "same prompt".into(),
-                    from: None,
-                    job_delivery: false,
+                    source: crate::InputSource::User,
                     delivery: None,
                     images: Vec::new(),
                 },

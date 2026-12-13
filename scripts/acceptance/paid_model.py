@@ -23,7 +23,7 @@ DEEPSEEK = {
 }
 KNOWN_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 REQUIRED_WORKSPACE_TOOLS = {"run_command", "run_js", "read_output", "save_value",
-                            "read_file", "edit_file", "create_agent"}
+                            "read_file", "edit_file", "delegate"}
 
 
 def upstream_json(host, path, key=None):
@@ -389,10 +389,10 @@ class RequestBoundary:
                                "model": route.model, "reasoning_effort_sent": route.effort,
                                "upstream_requested": route.upstream, "offered_tools": tools}
                     if route.router:
-                        create = next((tool for tool in payload.get("tools", []) if tool.get("name") == "create_agent"), None)
-                        if create is not None:
-                            attempt["create_agent_strict_disabled"] = create.get("strict") is False
-                            attempt["create_agent_required_fields"] = create.get("parameters", {}).get("required", [])
+                        delegate = next((tool for tool in payload.get("tools", []) if tool.get("name") == "delegate"), None)
+                        if delegate is not None:
+                            attempt["delegate_strict_disabled"] = delegate.get("strict") is False
+                            attempt["delegate_required_fields"] = delegate.get("parameters", {}).get("required", [])
                     boundary.attempts.append(attempt)
                 boundary.forward(self, attempt, body)
 

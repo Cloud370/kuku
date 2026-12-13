@@ -532,6 +532,7 @@ mod tests {
         store
             .append(
                 Record::AgentCreated {
+                    task: None,
                     command_id: format!("create-{address}"),
                     fingerprint: String::new(),
                     address: address.into(),

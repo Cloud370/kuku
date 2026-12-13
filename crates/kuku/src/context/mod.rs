@@ -16,7 +16,6 @@ pub use provenance::{
     ToolRegistryProvenance,
 };
 pub use replay::rebuild_history;
-pub(crate) use replay::rebuild_history_for_provider;
 
 pub(crate) fn estimate_text_tokens(text: &str) -> u32 {
     if text.is_ascii() {

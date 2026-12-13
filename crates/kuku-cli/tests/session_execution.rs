@@ -52,6 +52,7 @@ fn mock_round_delayed(
         1 => |request| tool_round(request) == 1,
         2 => |request| tool_round(request) == 2,
         3 => |request| tool_round(request) == 3,
+        usize::MAX => |request| tool_round(request) == usize::MAX,
         _ => panic!("unsupported fixture round"),
     };
     server.mock(move |when, then| {
@@ -194,6 +195,35 @@ fn json_lines(output: &Output) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+async fn expect_main_output(
+    home: &Path,
+    config: &Path,
+    workspace: &Path,
+    session_id: &str,
+    expected: &str,
+) {
+    let service = LocalService::resolve(home, Some(config)).unwrap();
+    let client = kuku_client::Client::local(&service).await.unwrap();
+    let target = kuku_client::Target {
+        workspace: workspace.canonicalize().unwrap(),
+        session_id: session_id.into(),
+        agent: "main".into(),
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let snapshot = client.snapshot(&target).await.unwrap();
+            if snapshot.agent.status == AgentStatus::Idle {
+                assert_eq!(Some(expected), snapshot.agent.last_output.as_deref());
+                break;
+            }
+            assert_eq!(AgentStatus::Running, snapshot.agent.status);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server must complete the original run after the CLI process exits");
 }
 
 async fn stop_managed(home: &Path) {
@@ -581,15 +611,110 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cli_main_turn_completion_waits_for_running_independent_agent() {
+async fn cli_reports_the_question_blocking_a_delegated_task() {
     let primary = MockServer::start_async().await;
     let secondary = MockServer::start_async().await;
     mock_round(
         &primary,
         0,
+        json!([{
+            "type":"tool_use","id":"delegate-worker","name":"delegate",
+            "input":{"name":"worker","connection":"secondary","model":"fixture-model","task":"confirm the color"}
+        }]),
+        "tool_use",
+    );
+    mock_round(
+        &primary,
+        1,
+        json!([{"type":"text","text":"Checking."}]),
+        "end_turn",
+    );
+    mock_round(
+        &secondary,
+        0,
+        json!([{
+            "type":"tool_use","id":"ask","name":"ask_user","input":{"question":"Which color?"}
+        }]),
+        "tool_use",
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = config_file(home.path(), primary.port(), secondary.port());
+    let waiting = result_with_code(
+        &invoke(
+            workspace.path(),
+            home.path(),
+            &config,
+            &["--json", "delegate color selection"],
+        ),
+        3,
+    );
+    assert_eq!("waiting", waiting["event"]);
+    assert_eq!("worker", waiting["question"]["agent"]);
+    assert_eq!("Which color?", waiting["question"]["text"]);
+    // Answer the worker directly. The original CLI has exited, so only the
+    // runtime can resume the parent and finish the delegated task.
+    mock_round(
+        &secondary,
+        usize::MAX,
+        json!([{"type":"text","text":"Blue confirmed."}]),
+        "end_turn",
+    );
+    mock_round(
+        &primary,
+        usize::MAX,
+        json!([{"type":"text","text":"Color recorded."}]),
+        "end_turn",
+    );
+    let id = waiting["session_id"].as_str().unwrap();
+    let reply = result(
+        &Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
+            .current_dir(workspace.path())
+            .env("KUKU_HOME", home.path())
+            .args([
+                "reply",
+                id,
+                waiting["question"]["id"].as_str().unwrap(),
+                "--config",
+            ])
+            .arg(&config)
+            .args(["--agent", "worker", "--answer", "blue"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!("Blue confirmed.", reply["last_output"]);
+    expect_main_output(
+        home.path(),
+        &config,
+        workspace.path(),
+        id,
+        "Color recorded.",
+    )
+    .await;
+    stop_managed(home.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_delegation_returns_the_answer_after_the_worker_result() {
+    let primary = MockServer::start_async().await;
+    let secondary = MockServer::start_async().await;
+    primary.mock(|when, then| {
+        when.method(Method::POST)
+            .path("/v1/messages")
+            .body_contains("Worker completed.");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(kuku::test_support::anthropic_sse_response(json!({
+                "id":"msg_verified","type":"message","role":"assistant",
+                "content":[{"type":"text","text":"Proof file confirmed."}],"stop_reason":"end_turn",
+                "usage":{"input_tokens":10,"output_tokens":5}
+            })));
+    });
+    mock_round(
+        &primary,
+        0,
         json!([
-            {"type":"tool_use","id":"create-worker","name":"create_agent","input":{"address":"worker","connection":"secondary","model":"fixture-model","instructions":"Write the delegated proof file."}},
-            {"type":"tool_use","id":"send-worker","name":"send_message","input":{"to":"worker","message":"write delegated-proof.txt with delegated\n"}}
+            {"type":"tool_use","id":"delegate-worker","name":"delegate","input":{"name":"worker","connection":"secondary","model":"fixture-model","task":"write delegated-proof.txt with delegated\n"}}
         ]),
         "tool_use",
     );
@@ -623,7 +748,7 @@ async fn cli_main_turn_completion_waits_for_running_independent_agent() {
         &config,
         &["--json", "delegate file creation"],
     ));
-    assert_eq!("Delegated.", completed["response"]);
+    assert_eq!("Proof file confirmed.", completed["response"]);
     assert_eq!(
         "delegated\n",
         std::fs::read_to_string(workspace.path().join("delegated-proof.txt")).unwrap()
@@ -708,29 +833,14 @@ async fn cli_disconnect_keeps_server_work_running_and_replay_does_not_restart_it
     ));
     assert_eq!("acknowledged", acknowledged["event"]);
     assert_eq!(true, acknowledged["replayed"]);
-    let service = LocalService::resolve(home.path(), Some(&config_path)).unwrap();
-    let client = kuku_client::Client::local(&service).await.unwrap();
-    let target = kuku_client::Target {
-        workspace: workspace.path().canonicalize().unwrap(),
-        session_id: "retry-interrupted".into(),
-        agent: "main".into(),
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let snapshot = client.snapshot(&target).await.unwrap();
-            if snapshot.agent.status == AgentStatus::Idle {
-                assert_eq!(
-                    Some("Completed after disconnect."),
-                    snapshot.agent.last_output.as_deref()
-                );
-                break;
-            }
-            assert_eq!(AgentStatus::Running, snapshot.agent.status);
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("server must complete the original run after the CLI process exits");
+    expect_main_output(
+        home.path(),
+        &config_path,
+        workspace.path(),
+        "retry-interrupted",
+        "Completed after disconnect.",
+    )
+    .await;
     model.assert_hits(1);
     let continued = result(&invoke(
         workspace.path(),

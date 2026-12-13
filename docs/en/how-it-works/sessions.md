@@ -6,6 +6,8 @@ A `Session` owns the persistent journal, Agents, shared writer, retained command
 
 Agents have flat, stable Session-local addresses (`main`, `reviewer`, `agent-3`). Once created, an address is never reassigned. Every new Agent starts with a clean context. A preset can supply its instructions, exact model pair, and tools. Explicit overrides apply only to that Agent.
 
+Every input has a [trusted source](../reference/events.md#input-sources) and a recipient. The Session uses that source in the queue, transcript and model context, including after reopen. A provider's `user` role can carry several kinds of input. Labels inside message text cannot change the author or grant permissions.
+
 ## Delivery, scheduling, and observation
 
 Creation, configuration, input delivery, replies, and targeted cancellation all take a caller-supplied `command_id`. Repeating the same ID and payload returns the original durable receipt; reusing an ID with different payload fails. Delivery, model admission, and Turn completion are recorded as separate facts.
@@ -14,14 +16,22 @@ Creation, configuration, input delivery, replies, and targeted cancellation all 
 - **Timing**: Running Agents admit eligible inputs in receipt order at safe boundaries. `InputTiming::NextStep` can enter before the next model request in the current Turn (once the in-flight response and dispatched tools settle), or in the next Turn if the current Turn finishes first. `InputTiming::NextTurn` always waits for the next Turn, even if a later `NextStep` input gets admitted earlier.
 - **Retries**: Technical retries reuse the prepared request and apply only to recognized transient provider errors *before* stream output starts. Once output begins, no automatic retry happens.
 - **Turn progression**: By default a Turn runs tool Steps until the model finishes, pauses/stops, or hits a configured resource limit.
-- **Concurrency & cancellation**: Each Agent has at most one active execution chain, while distinct Agents run concurrently. Targeted cancellation references the observed execution ID and pauses queued inputs (resume by advancing or sending a waking input). Targeted interruption instead requests continuation of the existing queue after successful cleanup, without retrying the interrupted Turn. Queued inputs can be withdrawn by receipt ID; if withdrawal races with admission, it reports what actually happened. Cancelling a native output lookup or `list_agents` wait records a cancelled result. An unresolved call that may have side effects blocks advancement on its active branch.
+- **Concurrency & cancellation**: Each Agent has at most one active execution chain, while distinct Agents run concurrently. Targeted cancellation references the observed execution ID and pauses queued inputs. Resume by advancing explicitly or sending a new waking input from the user or host. Targeted interruption instead requests continuation of the existing queue after successful cleanup, without retrying the interrupted Turn. Queued inputs can be withdrawn by receipt ID; if withdrawal races with admission, it reports what actually happened. Cancelling a native output lookup records a cancelled result. An unresolved call that may have side effects blocks advancement on its active branch.
 - **Observation**: Execution is decoupled from observers. `agent_view` returns a snapshot, queued inputs, and committed cursor; `events(after, limit)` pages through committed records; `observe(after)` combines a resumable durable cursor with bounded live deltas keyed by Agent and execution ID. Slow observers get a lag notice and can always fall back to durable reads.
+
+## Delegated work
+
+Each [`delegate`](../reference/tools.md#session-coordination-tools) call starts a separate request within the Session. The delegating Agent can keep working. If it finishes its own steps first, the runtime keeps that Turn open and waits without polling the model or holding a model slot. Ordinary messages and independent background Jobs add no such dependency.
+
+The recipient answers normally. The runtime delivers one terminal result per request to its delegating Agent, even when different Agents reuse the same recipient. It matches the request ID across nested work and reopen. Failure, cancellation and withdrawal have distinct outcomes. A pending question or approval leaves the request open.
+
+The result enters the delegator's inbox for admission at a safe boundary and wakes an eligible idle Agent. An explicit stop, a pending decision or host-controlled scheduling still applies. Reopening restores saved results and leaves activation to the host.
 
 ## Background Jobs
 
 Long-running commands or workspace scripts can detach into a **Session Job** after the process or script worker starts. The Job belongs to the initiating Agent and keeps the original execution deadline after a Turn finishes or a client disconnects. The foreground observation window decides when to return its handle. [Tool arguments and Job handles](../reference/tools.md#session-jobs)
 
-Eligible next-step messages can expose an already-started foreground command or script before its observation window expires. An Agent observing a Job or a delegated result can handle incoming work at the next safe boundary. Elapsed Job time, the age of the latest available output frame and its byte count are sampled when a model request is already needed. Console output and command output use the same retained range reader.
+Eligible next-step messages can expose an already-started foreground command or script before its observation window expires. An Agent observing a Job can handle incoming work at the next safe boundary. Elapsed Job time, the age of the latest available output frame and its byte count are sampled when a model request is already needed. Console output and command output use the same retained range reader.
 
 Hitting the observation window does not trigger a model request by itself. When the Job ends, the Session records its terminal state and delivers a bounded result plus any retained output ID to the owning Agent's inbox. An explicit `wait_job` or `cancel_job` can deliver that result instead. Deadline expiry cancels the owned work and records a timeout when cleanup is confirmed. The Agent picks it up at the next safe boundary without polling; clients render it as runtime feedback (not as a human rewind target) and can inspect or cancel live Jobs while the Session is open. [Terminal controls](../reference/cli.md#terminal-interface) · [SDK methods](../reference/sdk.md#workspace-execution)
 

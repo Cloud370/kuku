@@ -46,17 +46,31 @@ Use `list_skills` or `search_skills` for discovery and `use_skill` for instructi
 | Tool | Required args | Optional args | Risk |
 |---|---|---|---|
 | `ask_user` | `question` | none | `session` |
-| `create_agent` | `address` | `instructions`, `tools`, `preset`, `connection`, `model`, `workspace` | `session` |
+| `delegate` | `task` | `to`, `values`, creation options below | `session` |
 | `send_message` | `to`, `message` | `wake`, `values` | `session` |
-| `list_agents` | none | `wait_for` | `session` |
+| `list_agents` | none | none | `session` |
 
-`create_agent` creates a stable, flat Session-local address with independent context; an optional `preset` supplies the contact card. Supply the instructions and task material the recipient needs. `send_message` addresses an existing Agent and returns a durable delivery receipt, not its final work result. Its `wake` defaults to true; false queues the input for explicit advancement. `list_agents` returns a compact status list. Pass `wait_for` with one Agent address to wait up to 30 seconds for its current execution and retrieve its settled reply. A timeout returns the current state. A settled reply can include `last_request` with the model and the requested and provider-reported service tiers. Fields without available evidence are omitted.
+```js
+delegate({task: "Check PATH handling on Windows", name: "reviewer"})
+send_message({to: "reviewer", message: "Include Windows 10"})
+delegate({to: "reviewer", task: "Review the fix"})
+list_agents()
+```
 
-Supply `connection` and the exact `model` ID together for an explicit selection. Omit both to use the preset's selection or the Session default. Use `list_models()` if the route is uncertain or configuration changed. It lists registered routes from the current runtime configuration, with reasoning, service tiers, declared media and effective image input. It has no search or pagination parameters. If an exceptionally large catalog does not fit, it reports how many rows were omitted; `kuku config models` lists the configured pairs. It neither probes a provider nor changes the Session default. Creation validates the exact selection again. Agents created with this tool receive `send_message` and `list_agents` alongside their selected or preset tools. An empty `tools` array selects only those two tools. The creation receipt reports the effective tool list, input and output modalities, and image input support. Hosts use the SDK to set an exact tool list and provider settings.
+- **New Agent** — Omit `to` to create an Agent with independent context and deliver its first `task`. Omit `name` for an automatic address. A name conflict fails without sending the task to the existing Agent.
+- **Existing Agent** — Supply its address in `to`. Include only `task` and optional `values` with that address. The Agent handles the task in a new Turn with its own context and settings.
+- **Ordinary message** — `send_message` returns a delivery receipt. It wakes an eligible idle recipient by default. Set `wake: false` to enqueue the input for explicit advancement. The runtime does not send the recipient's answer back automatically.
+- **Status** — `list_agents()` returns a compact snapshot of the Agents in this Session.
+
+`delegate` acknowledges dispatch with the recipient and request ID. The runtime [delivers the matching result](../how-it-works/sessions.md#delegated-work) automatically. The recipient can finish with a normal answer. The result preview, including any notice, is limited to the smaller of `max_preview_bytes` and `max_input_bytes` (8,192 bytes by default). For longer answers, use [`read_output`](#retained-tool-output) with the supplied ID to read the full text. If retention fails, the result flags the truncation.
+
+Creation options are `name`, `instructions`, `tools`, `preset`, `connection`, `model`, `reasoning_effort`, `service_tier` and `workspace`. Use `instructions` for standing guidance. Put the immediate assignment and relevant context in `task`. A [preset](agent-format.md) can supply the defaults. Omit `tools` for the preset's tools or, without a preset, all available tools. An explicit list selects exactly those tools, as in the [SDK](sdk.md#operations). With `tools: []` the Agent can answer without tools and its result still returns automatically.
+
+Supply `connection` and the exact `model` ID together for an explicit selection. Omit both to use the preset's selection or the Session default. Use `list_models()` if the route is uncertain or configuration changed. It lists registered routes from the current runtime configuration, with reasoning, service tiers, declared media and effective image input. It has no search or pagination parameters. If an exceptionally large catalog does not fit, it reports how many rows were omitted; `kuku config models` lists the configured pairs. It neither probes a provider nor changes the Session default. Creation validates the exact selection again. The model sees the available model selection and `view_image` support. The structured receipt also records `event_id`, `workspace` and, when available, `effective_tools` and modalities.
 
 `ask_user` persists a question and yields at the current tool-batch boundary. The host replies to its exact request identity through the SDK, CLI `reply`, or server response endpoint. Question and authorization waiting semantics are defined in [Sessions](../how-it-works/sessions.md#waiting-and-replies).
 
-`--no-agents` (or `AgentConfig.no_agents`) removes `create_agent`, `send_message`, and `list_agents` while retaining `ask_user`. See [CLI](cli.md#kuku-run) for host flags.
+`--no-agents` (or `AgentConfig.no_agents`) removes `delegate`, `send_message`, and `list_agents` while retaining `ask_user`. See [CLI](cli.md#kuku-run) for host flags.
 
 ## Conversation and Ledger Inspection
 
@@ -118,7 +132,7 @@ A top-level `run_command` or `run_js` returns its outcome when it settles within
 - `wait_job({job_id})` waits for one of the current Agent's Jobs to settle. Use it when the next action needs that result.
 - `cancel_job({job_id})` requests cancellation of one of the current Agent's Jobs and waits for cleanup.
 
-When the target settles, both control tools return the bounded completion receipt used for automatic delivery, including terminal status, elapsed time when known and the available result or failure details. A pending `wait_job` or `list_agents(wait_for=...)` can also return `kind: "wait_yielded"` when a next-step message or another owned Job outcome arrives. Its receipt identifies the incoming source and the observed target. The new input arrives separately at the next eligible Step. If the model tries to wait before replying to host steering, the first pending wait returns a current `wait_snapshot`. A later wait can subscribe normally. SDK `Session::wait_job` waits for the specified terminal state. Use retained output references to inspect captures. The SDK Job lookup provides the full execution facts. [Job API for embedding hosts](sdk.md#workspace-execution)
+When the target settles, both control tools return the bounded completion receipt used for automatic delivery, including terminal status, elapsed time when known and the available result or failure details. A pending `wait_job` can also return `kind: "wait_yielded"` when a next-step message or another owned Job outcome arrives. Its receipt identifies the incoming source and the observed target. The new input arrives separately at the next eligible Step. If the model tries to wait before replying to user steering, the first pending wait returns a current `wait_snapshot`. A later wait can subscribe normally. SDK `Session::wait_job` waits for the specified terminal state. Use retained output references to inspect captures. The SDK Job lookup provides the full execution facts. [Job API for embedding hosts](sdk.md#workspace-execution)
 
 ## JavaScript tool composition
 
@@ -196,7 +210,7 @@ Use `list_values({prefix?, after?, limit?})` to discover names, kinds, and refer
 
 When these tools are available to a script, call `await tools.save_value({name, value})` to retain a computed value or pass `output_id` to bind a retained output. Use `await tools.list_values()` to discover the current Agent's names. Both methods use the same arguments and authorization as their direct tools.
 
-Use `send_message({to, message, values: ["build_log"]})` to give the recipient a fixed reference to the value along with its task. You can share up to eight exact names or whole-output references in one message. A later replacement of `build_log` leaves the delivered reference intact. The recipient can read that reference by its shared ID.
+Use `delegate({to, task, values: ["build_log"]})` or `send_message({to, message, values: ["build_log"]})` to share a fixed reference. You can share up to eight exact names or whole-output references in one message. A later replacement of `build_log` leaves the delivered reference intact. The recipient can read that reference by its shared ID.
 
 ## Tool Result Envelope
 

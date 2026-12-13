@@ -242,10 +242,18 @@ impl RunRenderer {
             let session_id = progress.session_id.as_deref().unwrap_or_default();
             eprintln!("session {session_id} agent {agent}: {}", outcome.as_str());
             if let Some(request) = &report.permission {
-                eprintln!("pending authorization {}: {}", request.id, request.summary);
+                eprintln!(
+                    "pending authorization {} for {}: {}",
+                    request.id,
+                    request.conversation.as_str(),
+                    request.summary
+                );
             }
             if let Some(request) = &report.question {
-                eprintln!("pending question {}: {}", request.id, request.text);
+                eprintln!(
+                    "pending question {} for {}: {}",
+                    request.id, request.agent, request.text
+                );
             }
             if self.verbose {
                 eprintln!(

@@ -182,6 +182,7 @@ pub(super) struct AgentRequest {
     kind: AgentAction,
     target: String,
     task: String,
+    instructions: String,
     preset: Option<String>,
 }
 
@@ -191,24 +192,28 @@ pub(super) use model::AgentModel;
 impl AgentRequest {
     pub(super) fn from_call(tool: &str, args: &Value) -> Option<Self> {
         let (kind, target, task) = match tool {
-            "create_agent" => (AgentAction::Create, "address", "instructions"),
-            "send_message" => (AgentAction::Send, "to", "message"),
+            "delegate" => (
+                AgentAction::Delegate,
+                args["to"]
+                    .as_str()
+                    .or_else(|| args["name"].as_str())
+                    .unwrap_or("(new)"),
+                "task",
+            ),
+            "send_message" => (AgentAction::Send, args["to"].as_str()?, "message"),
             _ => return None,
         };
-        let target = args[target].as_str()?.trim();
-        if target.is_empty() {
-            return None;
-        }
         Some(Self {
             kind,
             target: capped(Some(target), MAX_ACTIVITY_BYTES),
+            instructions: capped(args["instructions"].as_str(), MAX_BODY_BYTES),
             preset: args["preset"]
                 .as_str()
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned),
             task: capped(
                 args[task].as_str(),
-                if matches!(kind, AgentAction::Create) {
+                if matches!(kind, AgentAction::Delegate) {
                     MAX_BODY_BYTES
                 } else {
                     MAX_ACTIVITY_BYTES
@@ -233,6 +238,10 @@ impl AgentRequest {
             kind: self.kind,
             action,
             task: &self.task,
+            instructions: &self.instructions,
+            request: receipt
+                .filter(|_| matches!(self.kind, AgentAction::Delegate))
+                .map(|receipt| receipt.command_id.as_str()),
             task_label: self.kind.task_label(),
             error,
             receipt_cursor: receipt.map(|receipt| receipt.event_id),
@@ -244,22 +253,22 @@ impl AgentRequest {
 
 #[derive(Debug, Clone, Copy)]
 enum AgentAction {
-    Create,
+    Delegate,
     Send,
 }
 
 impl AgentAction {
     fn confirmed(self) -> &'static str {
         match self {
-            Self::Create => "Created",
-            Self::Send => "Input delivered",
+            Self::Delegate => "Delegated",
+            Self::Send => "Message delivered",
         }
     }
 
     fn task_label(self) -> &'static str {
         match self {
-            Self::Create => "Requested instructions",
-            Self::Send => "Requested task",
+            Self::Delegate => "Requested task",
+            Self::Send => "Sent message",
         }
     }
 }
@@ -270,6 +279,8 @@ pub(super) struct AgentCard<'a> {
     kind: AgentAction,
     action: &'a str,
     task: &'a str,
+    instructions: &'a str,
+    request: Option<&'a str>,
     task_label: &'static str,
     error: &'a str,
     model: Option<&'a AgentModel>,
@@ -277,12 +288,8 @@ pub(super) struct AgentCard<'a> {
 }
 
 impl AgentCard<'_> {
-    pub(super) fn created(&self) -> bool {
-        matches!(self.kind, AgentAction::Create) && self.receipt_cursor.is_some()
-    }
-
-    pub(super) fn delivered(&self) -> bool {
-        matches!(self.kind, AgentAction::Send) && self.receipt_cursor.is_some()
+    pub(super) fn delegated(&self) -> bool {
+        self.request.is_some()
     }
 
     pub(super) fn delegation_header(
@@ -291,47 +298,28 @@ impl AgentCard<'_> {
         open: bool,
         facts: Option<&AgentFacts>,
         checks: usize,
-        creation: Option<&AgentCard<'_>>,
     ) -> Vec<Row> {
         let frame = CardFrame::timeline(width);
         let title = format!("Agent {}", single_line(self.address));
         let mut rows = vec![Row::plain(
             frame.agent_title(&title, self.receipt_cursor.is_some()),
         )];
-        let (label, color) = facts.map_or(("Delivered", Style::new().fg(MUTED)), |facts| {
-            (facts.status.label(), activity_style(facts.status))
-        });
         let space = frame.content_width();
-        let mut status = Line::styled(shorten(label, space), color);
-        let excerpt = facts
-            .and_then(|facts| first_content_line(&facts.preview))
-            .or_else(|| {
-                facts
-                    .is_none_or(|facts| {
-                        !matches!(facts.status, Activity::Finished | Activity::Failed)
-                    })
-                    .then(|| first_content_line(self.task))
-                    .flatten()
-            });
-        if let Some(excerpt) = excerpt {
-            let remaining = space.saturating_sub(status.width() + 3);
-            if remaining > 3 {
-                status.push_span(Span::styled(" · ", Style::new().fg(MUTED)));
-                status.push_span(Span::raw(shorten(
-                    &single_line(excerpt.trim_start_matches('#').trim_start()),
-                    remaining.min(ACTIVITY_EXCERPT_CELLS),
-                )));
-            }
-        }
-        rows.push(Row::plain(frame.line(status)));
-        if let Some(line) = creation
-            .filter(|_| !open)
-            .and_then(|card| card.model_label(space))
-        {
+        for line in self.header(space, facts) {
             rows.push(Row::plain(frame.line(line)));
         }
+        if !open {
+            if let Some(excerpt) = first_content_line(self.task) {
+                rows.push(Row::plain(
+                    frame.line(Line::raw(shorten(&single_line(excerpt), space))),
+                ));
+            }
+            if let Some(line) = self.model_label(space) {
+                rows.push(Row::plain(frame.line(line)));
+            }
+        }
         let marker = if open { "▾" } else { "▸" };
-        let timeline = format!("{marker} Timeline · {} calls", checks + 2);
+        let timeline = format!("{marker} Timeline · {} calls", checks + 1);
         Row::pad_framed_body(&mut rows, &frame);
         if open {
             rows.push(Row::plain(frame.divider(&timeline)));
@@ -385,14 +373,18 @@ impl AgentCard<'_> {
         if let Some(line) = self.model_label(width.saturating_sub(usize::from(body_inset))) {
             rows.extend(render_rows(vec![line], width, 1, body_inset));
         }
-        let preview = facts.map_or("", |facts| facts.preview.as_str());
+        // Live agent activity is scoped to the address. The reply to a delegation
+        // arrives separately as a Result with the matching request identity.
+        let preview = facts
+            .filter(|_| matches!(self.kind, AgentAction::Send))
+            .map_or("", |facts| facts.preview.as_str());
         if !in_timeline {
-            if matches!(self.kind, AgentAction::Create)
+            if matches!(self.kind, AgentAction::Delegate)
                 && self.error.is_empty()
                 && !self.task.trim().is_empty()
             {
                 rows.extend(render_rows(
-                    vec![Line::styled("Instructions", emphasis(MUTED))],
+                    vec![Line::styled("Task", emphasis(MUTED))],
                     width,
                     1,
                     body_inset,
@@ -416,7 +408,7 @@ impl AgentCard<'_> {
                     };
                     (label, preview)
                 } else {
-                    ("Task", self.task)
+                    ("Message", self.task)
                 };
                 if let Some(excerpt) = first_content_line(text) {
                     let mut line = Line::from(Span::styled(format!("{label}  "), emphasis(MUTED)));
@@ -431,7 +423,7 @@ impl AgentCard<'_> {
         }
         let summary_rows = rows.len();
         if expanded {
-            let task_rows = if matches!(self.kind, AgentAction::Create) {
+            let task_rows = if matches!(self.kind, AgentAction::Delegate) {
                 MAX_VISUAL_ROWS
             } else {
                 MAX_SECTION_ROWS
@@ -444,7 +436,16 @@ impl AgentCard<'_> {
                 body_inset,
                 task_rows,
             );
-            if !in_timeline || matches!(self.kind, AgentAction::Send) {
+            if matches!(self.kind, AgentAction::Delegate) {
+                render_section(
+                    &mut rows,
+                    "Requested instructions",
+                    self.instructions,
+                    section_width,
+                    body_inset,
+                    MAX_VISUAL_ROWS,
+                );
+            } else {
                 let label = match facts.map(|facts| facts.status) {
                     Some(Activity::Streaming) => "Live Agent reply",
                     Some(Activity::Failed) => "Latest Agent error",
@@ -507,13 +508,16 @@ impl AgentCard<'_> {
     }
 
     fn header(&self, width: usize, facts: Option<&AgentFacts>) -> Vec<Line<'static>> {
-        let action = single_line(self.action);
+        let action = match self.request {
+            Some(request) => format!("{} · {}", self.action, single_line(request)),
+            None => single_line(self.action),
+        };
         let style = Style::new().fg(MUTED);
         let mut inline = Line::default();
         inline.push_span(Span::styled(action.clone(), style));
         if let Some(facts) = facts {
             inline.push_span(Span::styled(
-                format!(" · Now {}", facts.status.label()),
+                format!(" · Agent now {}", facts.status.label()),
                 activity_style(facts.status),
             ));
         }
@@ -592,8 +596,8 @@ mod tests {
             &mut transcript,
             1,
             json!({
-                "type": "tool_call", "tool": "create_agent", "tool_call_id": "create",
-                "args": {"address": "proposed", "instructions": "Inspect documentation\nUse precise citations"}
+                "type": "tool_call", "tool": "delegate", "tool_call_id": "create",
+                "args": {"name": "proposed", "task":"Verify the new CLI\nList failing cases", "instructions": "Inspect documentation\nUse precise citations"}
             }),
         );
         apply(
@@ -602,24 +606,24 @@ mod tests {
             json!({
                 "type": "tool_result", "tool_call_id": "create", "status": "ok",
                 "summary": "session operation committed",
-                "structured": {"agent": "reviewer", "command_id": "tool:main:7:create", "event_id": 1}
+                "structured": {"agent": "reviewer", "result_delivery":"automatic", "request": "delegation-1", "event_id": 1}
             }),
         );
         apply(
             &mut transcript,
             3,
             json!({
-                "type": "tool_call", "tool": "send_message", "tool_call_id": "send",
-                "args": {"to": "reviewer", "message": "Verify the new CLI\nList failing cases"}
+                "type": "tool_call", "tool": "list_agents", "tool_call_id": "check",
+                "args": {}
             }),
         );
         apply(
             &mut transcript,
             4,
             json!({
-                "type": "tool_result", "tool_call_id": "send", "status": "ok",
+                "type": "tool_result", "tool_call_id": "check", "status": "ok",
                 "summary": "session operation committed",
-                "structured": {"agent": "reviewer", "command_id": "tool:main:7:send", "event_id": 3}
+                "structured": [{"address": "reviewer", "status":"running"}]
             }),
         );
         transcript
@@ -734,8 +738,8 @@ mod tests {
             &mut transcript,
             3,
             json!({
-                "type":"tool_call","tool":"send_message","tool_call_id":"assign",
-                "args":{"to":"reviewer","message":"Review the code\nCheck for missing tests"}
+                "type":"tool_call","tool":"delegate","tool_call_id":"assign",
+                "args":{"to":"reviewer","task":"Review the code\nCheck for missing tests"}
             }),
         );
         apply(&mut transcript, 4, command("Second check"));
@@ -783,8 +787,8 @@ mod tests {
             &mut transcript,
             1,
             json!({
-                "type":"tool_call","tool":"create_agent","tool_call_id":"child",
-                "args":{"address":"reviewer","instructions":"Check the report"}
+                "type":"tool_call","tool":"delegate","tool_call_id":"child",
+                "args":{"name":"reviewer","task":"Check the report"}
             }),
         );
         assert!(
@@ -797,7 +801,7 @@ mod tests {
             2,
             json!({
                 "type":"tool_result","tool_call_id":"child","status":"ok",
-                "structured":{"agent":"reviewer","command_id":"tool:main:7:child","event_id":1}
+                "structured":{"agent":"reviewer","result_delivery":"automatic","request":"tool:main:7:child","event_id":1}
             }),
         );
         for (width, label) in [(38, "Open →"), (110, "Open agent →")] {
@@ -841,15 +845,15 @@ mod tests {
             &mut transcript,
             1,
             json!({
-                "type": "tool_call", "tool": "create_agent", "tool_call_id": "create",
-                "args": {"address": "writer", "instructions": instructions}
+                "type": "tool_call", "tool": "delegate", "tool_call_id": "create",
+                "args": {"name": "writer", "task": instructions}
             }),
         );
         let narrow = transcript.project(32, 20);
         let rows = lines(&narrow);
         let label = rows
             .iter()
-            .position(|row| row.trim_matches('│').trim() == "Instructions")
+            .position(|row| row.trim_matches('│').trim() == "Task")
             .unwrap();
         assert!(rows[label + 1].contains("第一段工作说明。"));
         assert!(rows[label + 2].contains(tail));
@@ -874,22 +878,20 @@ mod tests {
         assert_eq!(1, agent_choices(&transcript).len());
         assert!(transcript.toggle_detail(earlier));
         let rendered = lines(&transcript.project(82, 25)).join("\n");
-        assert!(rendered.contains("▸ Created") && rendered.contains("▸ Input delivered"));
+        assert!(
+            rendered.contains("▸ Delegated · delegation-1") && rendered.contains("Agent check")
+        );
         assert!(
             !rendered.contains("Requested instructions") && !rendered.contains("Requested task")
         );
     }
 
     #[test]
-    fn individual_card_hit_ranges_follow_the_rendered_rows_and_track_real_replies() {
+    fn delegation_cards_do_not_use_an_unrelated_latest_reply_as_the_result() {
         let mut transcript = settled_agent_calls();
         transcript.sync_agent_activity(
             5,
-            [(
-                "reviewer",
-                Activity::Streaming,
-                Some("# 检查\n\n| Item | Result |\n|---|---|\n| Build | 通过 |"),
-            )],
+            [("reviewer", Activity::Streaming, Some("Unrelated reply"))],
         );
         transcript.sync_agent_activity(
             5,
@@ -903,39 +905,41 @@ mod tests {
             .unwrap();
         assert!(view[header + 1].contains("Streaming reply"));
         assert!(toggle_row(&mut transcript, header + 1));
-        let opened = transcript.project(82, 27);
-        let rendered = lines(&opened).join("\n");
-        assert!(rendered.contains("▸ Created") && rendered.contains("▸ Input delivered"));
-        assert!(
-            !rendered.contains("Requested instructions") && !rendered.contains("Live Agent reply")
-        );
-        let second = lines(&opened)
+        let opened = lines(&transcript.project(82, 27));
+        let second = opened
             .iter()
-            .position(|line| line.contains("Input delivered"))
+            .position(|line| line.contains("▸ Delegated"))
             .unwrap();
         assert!(toggle_row(&mut transcript, second));
-        let expanded = transcript.project(60, 25);
-        let rendered = lines(&expanded).join("\n");
+        let expanded = transcript.project(60, 35);
         assert!(
-            rendered.contains("Live Agent reply") && rendered.contains("检查"),
-            "{rendered}"
+            lines(&expanded)
+                .join("\n")
+                .contains("Use precise citations")
         );
+        assert!(!lines(&expanded).join("\n").contains("Unrelated reply"));
         assert!(expanded.lines.iter().all(|line| line.width() <= 60));
         transcript.sync_agent_activity(
             6,
-            [("reviewer", Activity::Finished, Some("Completed checks"))],
+            [("reviewer", Activity::Finished, Some("Unrelated final"))],
         );
-        let settled = lines(&transcript.project(60, 25)).join("\n");
+        apply(
+            &mut transcript,
+            7,
+            json!({
+                "type":"user", "source":{"kind":"result","identity":{"agent":"reviewer","request":"delegation-1","status":"completed"}},
+                "text":"Correct final"
+            }),
+        );
+        let settled = lines(&transcript.project(82, 40)).join("\n");
         assert!(
-            settled.contains("Finished · Completed checks")
-                && settled.contains("Latest Agent reply")
-                && settled.contains("Completed checks")
-                && !settled.contains("Now Finished")
+            settled.contains("Agent reviewer · Result · completed · delegation-1"),
+            "{settled}"
         );
-        assert!(!settled.contains("通过"));
+        assert!(settled.contains("Correct final") && !settled.contains("Unrelated final"));
         transcript.sync_agent_activity(7, []);
-        let cleared = lines(&transcript.project(60, 25)).join("\n");
-        assert!(!cleared.contains("Completed checks") && !cleared.contains("Finished"));
+        let cleared = lines(&transcript.project(82, 40)).join("\n");
+        assert!(cleared.contains("Correct final") && !cleared.contains("Finished"));
         assert!(!toggle_row(&mut transcript, 99));
     }
 
@@ -976,7 +980,7 @@ mod tests {
         let view = lines(&transcript.project(84, 20));
         let sends: Vec<_> = view
             .iter()
-            .filter(|row| row.contains("Input delivered"))
+            .filter(|row| row.contains("Message delivered"))
             .collect();
         assert_eq!(2, sends.len());
         assert!(sends[0].contains("Streaming reply"));

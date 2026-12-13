@@ -57,23 +57,13 @@ pub(in crate::query) fn ensure_resolved(pending: &mut PendingRun) -> Result<()> 
     if pending.query.runtime.is_some() {
         registry.retain(|tool| tool.name != "fetch_web");
         if pending.query.tool_registry_override.is_none() {
-            registry.extend(
-                crate::query::runtime_tools::definitions()
-                    .into_iter()
-                    .filter(|tool| {
-                        !pending.query.disable_agents
-                            || !matches!(
-                                tool.name.as_str(),
-                                "create_agent" | "send_message" | "list_agents"
-                            )
-                    }),
-            );
+            registry.extend(crate::query::runtime_tools::definitions());
         }
         if pending.query.disable_agents {
             registry.retain(|tool| {
                 !matches!(
                     tool.name.as_str(),
-                    "create_agent" | "send_message" | "list_agents"
+                    "delegate" | "send_message" | "list_agents"
                 )
             });
         }

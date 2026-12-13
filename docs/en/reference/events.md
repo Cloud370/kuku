@@ -16,7 +16,7 @@ Outputs one JSON record per line to `stdout` and prints the next-page flag/curso
 |---|---|
 | `session.created` | Session metadata. |
 | `runtime.operation` | Durable state transitions keyed by `record.operation`: `session_claimed`, `agent_created`, `agent_configured`, `input_delivered`, `inputs_accepted`, `input_withdrawal`, `turn_settled`, `execution_started`, `agent_stopped`, `agent_resumed`, plus pending requests and replies. |
-| `turn.started`, `message.user`, `model.response`, `model.error` | Turn inputs and provider outcomes (`job_delivery: true` on `message.user` marks background Job feedback). `turn.completed`, `turn.interrupted`, and `turn.cancelled` mark terminal states. |
+| `turn.started`, `message.user`, `model.response`, `model.error` | Turn inputs and provider outcomes. The [input source](#input-sources) identifies who sent each message. `turn.completed`, `turn.interrupted`, and `turn.cancelled` mark terminal states. |
 | `context.skills` | The content-addressed Skill catalog for a Turn, identified by `catalog_id`, with any bootstrap Skill names. |
 | `runtime.context_segment`, `runtime.context_admitted`, `runtime.step_prepared` | Frozen static context, newly admitted messages, and prepared Step bounds (`body_hash` identifies the encoded request). |
 | `runtime.checkpoint_file_changes` | A batch of recorded file changes added by a checkpoint, linked by `segment`. The model receives a bounded preview. |
@@ -28,6 +28,21 @@ Outputs one JSON record per line to `stdout` and prints the next-page flag/curso
 | `handoff` | Compaction summary boundary used to open a successor context segment. |
 
 Model responses and errors record the Agent address in `conversation`. Prepared Steps and provider reports use `agent`, and Session operations place the target inside `record`. Read an Agent snapshot for current state. [Session records](../../../crates/kuku/src/session/runtime/record.rs) · [Session SDK](sdk.md)
+
+## Input sources
+
+On `message.user`, `conversation` identifies the recipient. When present, `delivery.command_id` links the message to its delivery. Read `source` to identify the author and purpose. `delivery.values` holds any granted output references separately from `text`. During context assembly the runtime renders them as `<kuku_output_refs>`. Pasting that tag in a message grants no access. The queue and [server history](server-api.md#snapshot-history-and-observation) use the same structure.
+
+| `source.kind` | `source.identity` |
+|---|---|
+| `user` | Omitted for human input |
+| `host`, `external` | Host or external source name |
+| `agent` | Sender's Session address for an ordinary message |
+| `job` | Background Job ID |
+| `delegation` | Object with the delegating `agent` and `request` ID |
+| `result` | Object with the responding `agent`, matching `request` ID and `status` (`completed`, `failed`, `cancelled` or `withdrawn`) |
+
+For example, `{"kind":"result","identity":{"agent":"reviewer","request":"r1","status":"completed"}}` identifies the answer to `r1`. A completed Turn still needs a check of the actual work.
 
 ## `runtime.model_retry` payload
 

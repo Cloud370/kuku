@@ -299,8 +299,14 @@ pub(super) async fn dispatch_provider_step(
                 .rev()
                 .find_map(|e| match &e.payload {
                     EventPayload::MessageUser {
-                        conversation, text, ..
-                    } if conversation == pending.conversation.as_str() => Some(text.clone()),
+                        conversation,
+                        text,
+                        source,
+                        delivery,
+                        ..
+                    } if conversation == pending.conversation.as_str() => Some(
+                        crate::context::replay::render_input(text, source, delivery.as_ref()),
+                    ),
                     _ => None,
                 })
                 .unwrap_or_else(|| pending.query.prompt.clone());

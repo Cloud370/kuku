@@ -139,7 +139,7 @@ fn template_source(name: &str, text: &str) -> String {
             source
         }
         "blocks/delegation.md" if !text.contains("{%") => format!(
-            "{{% if \"create_agent\" in tools and \"send_message\" in tools and \"list_agents\" in tools %}}{text}{{% endif %}}"
+            "{{% if \"delegate\" in tools and \"send_message\" in tools and \"list_agents\" in tools %}}{text}{{% endif %}}"
         ),
         "blocks/project-policy.md" if text.contains("{{models_rendered}}") => models_section()
             .replace_all(text, |captures: &regex::Captures<'_>| {
@@ -261,7 +261,17 @@ mod tests {
             .unwrap();
         assert!(messaging.contains("sharing a saved value"));
         assert!(messaging.contains("list_agents"));
-        assert!(!messaging.contains("Create an idle Agent"));
+        assert!(!messaging.contains("delegate("));
+        let delegation = renderer
+            .render(
+                "blocks/delegation.md",
+                minijinja::context! { tools => vec!["delegate"] },
+            )
+            .unwrap();
+        assert!(delegation.contains("delegate("));
+        assert!(delegation.contains("automatically"));
+        assert!(!delegation.contains("send_message"));
+        assert!(!delegation.contains("list_agents"));
 
         let permission = |mode| {
             renderer

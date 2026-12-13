@@ -296,17 +296,37 @@ fn format_event(event: &StoredEvent) -> (Value, usize) {
             }
         }
     }
+    if matches!(event.payload, EventPayload::MessageUser { .. }) {
+        // Never show an abbreviated input body without its author and recipient.
+        let mut message = preview.clone();
+        message["conversation"] = body["conversation"].take();
+        message["source"] = body["source"].take();
+        let bytes = message.to_string().len();
+        if bytes > MAX_EVENT_BYTES {
+            let bytes = preview.to_string().len();
+            return (preview, bytes);
+        }
+        preview = message;
+    }
     if let Some((field, content)) = ["text", "model_content", "summary", "content"]
         .into_iter()
         .find_map(|field| body[field].as_str().map(|text| (field, text)))
     {
-        let end = content.floor_char_boundary(400);
-        preview[field] = json!(&content[..end]);
-        if preview.to_string().len() > MAX_EVENT_BYTES {
-            preview
-                .as_object_mut()
-                .expect("event preview is an object")
-                .remove(field);
+        let mut end = content.floor_char_boundary(400);
+        loop {
+            preview[field] = json!(&content[..end]);
+            let bytes = preview.to_string().len();
+            if bytes <= MAX_EVENT_BYTES {
+                return (preview, bytes);
+            }
+            if end == 0 {
+                preview
+                    .as_object_mut()
+                    .expect("event preview is an object")
+                    .remove(field);
+                break;
+            }
+            end = content.floor_char_boundary(end.saturating_sub(bytes - MAX_EVENT_BYTES));
         }
     }
     let bytes = preview.to_string().len();

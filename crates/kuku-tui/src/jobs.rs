@@ -1042,6 +1042,7 @@ mod tests {
             turn: Some(1),
             kind: HistoryKind::User,
             text: Some(text.clone()),
+            source: Some(kuku_client::InputSource::User),
             turn_summary: None,
             details: Default::default(),
         };

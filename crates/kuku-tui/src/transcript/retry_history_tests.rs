@@ -16,6 +16,7 @@ fn retry_entry(
         turn: Some(turn),
         kind: HistoryKind::Retry,
         text: None,
+        source: None,
         turn_summary: None,
         details: [(
             "retry".into(),
@@ -44,6 +45,7 @@ fn error_entry(id: u64, turn: u64, request_id: &str, message: &str) -> HistoryEn
         turn: Some(turn),
         kind: HistoryKind::Error,
         text: Some(message.into()),
+        source: None,
         turn_summary: None,
         details: [
             ("code".into(), json!("transport")),
@@ -81,6 +83,7 @@ fn status_entry(id: u64) -> HistoryEntry {
         turn: Some(2),
         kind: HistoryKind::Status,
         text: Some("Quiet status".into()),
+        source: None,
         turn_summary: None,
         details: Default::default(),
     }
@@ -111,6 +114,7 @@ fn consecutive_retry_history_entries_share_one_heading_and_one_line_each() {
                 turn: Some(2),
                 kind: HistoryKind::Retry,
                 text: None,
+                source: None,
                 turn_summary: None,
                 details: [(
                     "retry".into(),

@@ -19,10 +19,7 @@ fn load_snapshot(app: &mut crate::app::App, status: &str, with_input: bool) {
     if with_input {
         snapshot.agent.pending_inputs = 1;
         snapshot.pending.push(QueuedInput {
-            input: Input {
-                source: kuku_client::InputSource::Host("http".into()),
-                ..Input::new("queued-command", app.active.agent.clone(), "waiting")
-            },
+            input: Input::new("queued-command", app.active.agent.clone(), "waiting"),
             receipt: Receipt {
                 command_id: "queued-command".into(),
                 event_id: 53,

@@ -4,7 +4,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use kuku::event::EventPayload;
 use kuku::session::runtime::ModelRequestRoute;
 use kuku_client::{
     Acknowledgement, Action, AgentConfig, AgentSettlement, AgentSnapshot, AgentStatus, Command,
@@ -358,7 +357,36 @@ impl InputObservation {
                 }
             }
         } else if agent.status != AgentStatus::Waiting {
-            return None;
+            // Only a delegated task can block the observed turn on another Agent.
+            let mut pending: Vec<_> = agent.pending_delegations.values().collect();
+            let mut seen = std::collections::HashSet::new();
+            loop {
+                let address = pending.pop()?;
+                if !seen.insert(address) {
+                    continue;
+                }
+                let Some(worker) = snapshot.agents.iter().find(|item| &item.address == address)
+                else {
+                    continue;
+                };
+                result.question = worker.question.clone();
+                result.permission = worker.permission.clone().or_else(|| {
+                    approvals
+                        .iter()
+                        .find(|approval| {
+                            approval.job_id.is_none()
+                                && approval.request.conversation.as_str() == address
+                                && Some(approval.request.turn) == worker.turn
+                                && approval.request.id.starts_with("script:")
+                        })
+                        .map(|approval| approval.request.clone())
+                });
+                if result.question.is_some() || result.permission.is_some() {
+                    result.current_agent_state = false;
+                    break;
+                }
+                pending.extend(worker.pending_delegations.values());
+            }
         }
         Some(result)
     }
@@ -446,8 +474,7 @@ pub(super) async fn observe_command(
             {
                 return Ok((blocked, snapshot.agent));
             }
-            if (interrupted || !super::running_peers(&snapshot, &approvals))
-                && !(observed.owns(snapshot.agent.turn) && snapshot.cleaning_up)
+            if !(observed.owns(snapshot.agent.turn) && snapshot.cleaning_up)
                 && observed.settlement.is_some()
             {
                 if let Some(renderer) = renderer.as_deref_mut().filter(|r| r.needs_preview()) {
@@ -491,7 +518,7 @@ pub(super) async fn observe_command(
             snapshot = connection.client.snapshot(target).await?;
             continue;
         }
-        let mut frame = tokio::select! {
+        let frame = tokio::select! {
             biased;
             () = &mut interrupt, if !interrupted => {
                 interrupted = true;
@@ -512,36 +539,6 @@ pub(super) async fn observe_command(
             }
             frame = observer.next() => frame?,
         };
-        // Earlier protocol-v2 services omit the Turn on steering admissions. Read just
-        // that committed event instead of guessing from a snapshot that may have advanced.
-        if let Observation::Committed {
-            id,
-            agent,
-            turn,
-            delivery,
-            ..
-        } = &mut frame
-            && turn.is_none()
-            && agent.as_deref() == Some(&target.agent)
-            && matches!(delivery.as_deref(), Some(InputDelivery::Accepted { input_ids }) if input_ids.iter().any(|key| key == input))
-        {
-            let page = connection
-                .client
-                .events(
-                    &target.workspace,
-                    &target.session_id,
-                    Some(&target.agent),
-                    id.saturating_sub(1),
-                    1,
-                )
-                .await?;
-            if let Some(event) = page.events.first().filter(|event| event.id == *id)
-                && let EventPayload::Unknown(payload) = &event.payload
-                && payload["record"]["operation"] == "inputs_accepted"
-            {
-                *turn = Some(payload["record"]["turn"].as_u64().unwrap_or(*id));
-            }
-        }
         match &frame {
             Observation::Committed {
                 id,

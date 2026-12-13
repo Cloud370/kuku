@@ -81,6 +81,7 @@ pub(super) fn make_test_pending(
         pending_error: None,
         waiting_for_job_input: None,
         feedback_before_wait: false,
+        waiting_for_delegation: false,
         catalog: crate::prompt::builtin_prompt_catalog(),
         cancel_token,
         handoff_triggered: false,
@@ -288,8 +289,7 @@ async fn assert_prepared_handoff_after_rewind(target_before_handoff: bool, expec
                     turn: 1,
                     ts: "t".into(),
                     text: "rewound target input".into(),
-                    from: None,
-                    job_delivery: false,
+                    source: crate::InputSource::User,
                     delivery: None,
                     images: Vec::new(),
                 })
@@ -323,8 +323,7 @@ async fn assert_prepared_handoff_after_rewind(target_before_handoff: bool, expec
                     turn: 2,
                     ts: "t".into(),
                     text: "rewound target input".into(),
-                    from: None,
-                    job_delivery: false,
+                    source: crate::InputSource::User,
                     delivery: None,
                     images: Vec::new(),
                 })
@@ -371,8 +370,7 @@ async fn assert_prepared_handoff_after_rewind(target_before_handoff: bool, expec
             turn: 3,
             ts: "t".into(),
             text: "new input after rewind".into(),
-            from: None,
-            job_delivery: false,
+            source: crate::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })

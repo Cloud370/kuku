@@ -591,6 +591,7 @@ mod tests {
             pending_error: None,
             waiting_for_job_input: None,
             feedback_before_wait: false,
+            waiting_for_delegation: false,
             cancel_token: Arc::new(tokio::sync::Notify::new()),
             handoff_triggered: false,
             handoff_keep_turns: test_config().handoff().keep_turns,

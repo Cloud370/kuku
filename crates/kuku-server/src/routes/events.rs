@@ -153,7 +153,7 @@ pub(super) async fn message_draft(
             conversation,
             text,
             images,
-            job_delivery: false,
+            source: kuku::InputSource::User,
             ..
         } = event.payload
         else {
@@ -187,10 +187,7 @@ pub(super) async fn queued_draft(
         };
         let input = pending
             .into_iter()
-            .find(|entry| {
-                entry.input.command_id == input_id
-                    && entry.input.source == crate::wire::http_input_source()
-            })
+            .find(|entry| entry.input.command_id == input_id && entry.input.source.is_user())
             .ok_or(kuku::Error::InputNotQueued(input_id))?
             .input;
         encode_draft(
@@ -285,7 +282,7 @@ pub(super) async fn history(
             let entries: Vec<_> = messages
                 .into_iter()
                 .filter_map(|event| {
-                    let EventPayload::MessageUser { turn, text, images, .. } = event.payload else {
+                    let EventPayload::MessageUser { turn, text, images, source, .. } = event.payload else {
                         return None;
                     };
                     let preview = text
@@ -293,7 +290,7 @@ pub(super) async fn history(
                         .nth(512)
                         .map_or(text.as_str(), |(end, _)| &text[..end]);
                     let mut entry = json!({
-                        "type":"user","id":event.id,"agent":agent,"turn":turn,
+                        "type":"user","source":source,"id":event.id,"agent":agent,"turn":turn,
                         "turn_number":turns.number(agent, turn),"text":preview
                     });
                     if !images.is_empty() {
@@ -914,8 +911,7 @@ mod tests {
                 conversation: agent.into(),
                 turn: id,
                 text: text.into(),
-                from: None,
-                job_delivery: false,
+                source: kuku::InputSource::User,
                 delivery: None,
                 images: Vec::new(),
             },

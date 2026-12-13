@@ -26,11 +26,11 @@ Identify one missing test case and explain the expected behavior.
 | `name` | Preset name (defaults to the filename stem) |
 | `description` | Optional catalog description |
 | `connection`, `model` | Optional pair of a configured connection name and exact model ID. Omit both to use the Session's default selection. |
-| `tools` | Explicit tool names (`[]` gives no tools) |
+| `tools` | Exact tool names. An empty list disables tools. The runtime delivers delegated replies automatically. |
 | `tool_profile` | Fallback tool set when `tools` is omitted: `read` (default), `read_write`, or `none` |
 
 The loader also parses `max_turns` (default `10`) as metadata. Execution budgets come from the Session's runtime limits. [Preset resolution](../../../crates/kuku/src/session/runtime/selection.rs) · [SDK limits](sdk.md#limits-and-accounting)
 
 ## Using a preset
 
-The model can call `create_agent` with `{"address":"reviewer","preset":"my-reviewer"}` and then `send_message` with `{"to":"reviewer","message":"Review the new tests"}`. Direct SDK callers set `AgentConfig.preset`. Explicit instructions, model pair, and tool selection override preset defaults. [Session coordination tools](tools.md#session-coordination-tools)
+The model can call `delegate` with `{"name":"reviewer","preset":"my-reviewer","task":"Review the new tests"}`. Direct SDK callers set `AgentConfig.preset` and can select an exact tool list, including `[]`. Explicit instructions, model pair and tool selection override preset defaults.

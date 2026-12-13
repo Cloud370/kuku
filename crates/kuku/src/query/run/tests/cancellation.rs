@@ -239,8 +239,7 @@ async fn resume_after_cancel_includes_turn_end_in_history() {
                 ts: "2026-05-20T00:00:01Z".to_string(),
                 conversation: "main".to_string(),
                 text: "hello".to_string(),
-                from: None,
-                job_delivery: false,
+                source: crate::InputSource::User,
                 delivery: None,
                 images: Vec::new(),
             })

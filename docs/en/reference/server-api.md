@@ -141,7 +141,9 @@ On an Agent-scoped attachment with `include_agent_activity=true`, the stream can
 
 History entries carry a durable `id`, Agent address, optional Turn identity, its per-Agent display ordinal (`turn_number`) when known, and a `type` such as `user`, `assistant`, `tool_call`, `tool_result`, `question`, `permission`, `question_reply`, `permission_reply`, `status` or `error`. A tool result can include a summary, structured details and a retained `output_id`. A committed frame can also carry the runtime `operation` or a `settlement` with the Turn result.
 
-For a `user` entry, `agent` identifies the recipient. When trusted runtime input records an Agent sender, `from` contains that sender's Session-local address, including on the input that opens a Turn.
+In a `user` entry, `agent` identifies the recipient and `source` carries the [input source](events.md#input-sources). Read the same field on `pending[].input` and on committed entries. Only `source.kind: "user"` denotes human input. For a delegated task and its result, match `source.identity.request` across the two conversations.
+
+When present, `agent.pending_delegations` maps request IDs to recipient addresses until the delegator admits each result. A Turn waiting for these results can remain `running`. A question or permission still requires its own reply.
 
 An explicit interruption can produce a `status` entry with `status: "interrupted"`, the `execution_id`, and the Turn identity and number when available. Its `text` holds up to 64 KiB of the interrupted reply, or is `null` if no visible text was retained. `truncated` indicates a longer partial reply. The raw journal can link its `turn.cancelled` event to the stop record with `stop_event_id`.
 

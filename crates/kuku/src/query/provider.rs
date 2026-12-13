@@ -13,7 +13,7 @@ pub(super) use retry::{
 use crate::context::{
     CanonicalMessage, ContextInput, EnvironmentSource, MessageBlock, PluginRegistryProvenance,
     PromptCapabilityMetadata, PromptRendererIdentity, Role, SkillRegistryProvenance,
-    ToolRegistryProvenance, rebuild_history_for_provider, restore_prompt_snapshot,
+    ToolRegistryProvenance, rebuild_history, restore_prompt_snapshot,
 };
 use crate::error::Result;
 use crate::event::{EventPayload, EventStore};
@@ -61,8 +61,7 @@ pub(super) async fn call_provider_step(mut pending: PendingRun) -> Result<Pendin
             .await;
     }
     let existing_events = EventStore::replay(&pending.events_path)?;
-    let (handoff_summary, history) =
-        rebuild_history_for_provider(&existing_events, &pending.conversation);
+    let (handoff_summary, history) = rebuild_history(&existing_events, &pending.conversation);
     let max_bytes = pending.query.runtime_limits.workspace_io.context_file_bytes;
     let project_instructions = load_project_instruction_sources(&pending.workspace, max_bytes)?;
     let (global_memory, project_memory) =
@@ -269,12 +268,15 @@ pub(super) async fn call_provider_step(mut pending: PendingRun) -> Result<Pendin
             .frozen_turn_prefix
             .replace(current_turn_prefix.clone());
     }
-    let current_input = build_current_user_message(current_turn_prefix, &pending.query.prompt);
-    let current_user_index = if let Some(index) = replace_latest_user_message(
-        &mut assembly.history,
+    let prompt = crate::context::replay::render_input(
         &pending.query.prompt,
-        current_input.clone(),
-    ) {
+        &pending.query.input_source,
+        None,
+    );
+    let current_input = build_current_user_message(current_turn_prefix, &prompt);
+    let current_user_index = if let Some(index) =
+        replace_latest_user_message(&mut assembly.history, &prompt, current_input.clone())
+    {
         index
     } else {
         assembly.history.push(current_input.clone());
@@ -556,7 +558,7 @@ fn apply_runtime_boundary(pending: &mut PendingRun) -> Result<RequestContext> {
             pending.query.input_skills.push(name);
         }
     }
-    pending.feedback_before_wait |= boundary.host_steered;
+    pending.feedback_before_wait |= boundary.user_or_host_steered;
     if let Some(source) = boundary.source {
         pending.query.input_source = source;
     }

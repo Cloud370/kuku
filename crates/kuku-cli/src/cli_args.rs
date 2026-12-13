@@ -406,7 +406,7 @@ pub struct RunArgs {
     #[arg(long = "prompts-dir")]
     pub prompts_dir: Option<PathBuf>,
 
-    /// Disable create_agent, send_message, and list_agents; keep ask_user
+    /// Disable delegate, send_message, and list_agents. Keep ask_user
     #[arg(long = "no-agents")]
     pub no_agents: bool,
 

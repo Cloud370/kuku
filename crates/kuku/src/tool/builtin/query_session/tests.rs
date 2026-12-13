@@ -26,8 +26,7 @@ fn message_user(turn: u64, text: &str) -> EventPayload {
         ts: ts("t"),
         conversation: "main".into(),
         text: text.into(),
-        from: None,
-        job_delivery: false,
+        source: crate::InputSource::User,
         delivery: None,
         images: Vec::new(),
     }
@@ -142,8 +141,7 @@ fn query_session_turn_filtering() {
                 ts: ts("t"),
                 conversation: "main".into(),
                 text: "first turn".into(),
-                from: None,
-                job_delivery: false,
+                source: crate::InputSource::User,
                 delivery: None,
                 images: Vec::new(),
             },
@@ -157,8 +155,7 @@ fn query_session_turn_filtering() {
                 ts: ts("t"),
                 conversation: "main".into(),
                 text: "second turn".into(),
-                from: None,
-                job_delivery: false,
+                source: crate::InputSource::User,
                 delivery: None,
                 images: Vec::new(),
             },
@@ -197,6 +194,34 @@ fn query_session_truncates_long_content() {
     assert_eq!(parsed["events"][0]["id"], 1);
     let full = "x".repeat(1000);
     assert!(!result.model_content.contains(&full));
+}
+
+#[test]
+fn long_input_previews_keep_the_author_recipient_and_request() {
+    let dir = tempdir().unwrap();
+    let source = crate::InputSource::Result {
+        agent: "reviewer".into(),
+        request: "request-123".into(),
+        status: crate::DelegationStatus::Completed,
+    };
+    let path = write_events(
+        dir.path(),
+        &[EventPayload::MessageUser {
+            ts: ts("t"),
+            conversation: "developer".into(),
+            turn: 1,
+            text: "review notes ".repeat(100),
+            source: source.clone(),
+            delivery: None,
+            images: Vec::new(),
+        }],
+    );
+    let result = query_session(&json!({}), &path);
+    let event = &result.structured.unwrap()["events"][0];
+    assert_eq!(event["conversation"], "developer");
+    assert_eq!(event["source"], json!(source));
+    assert!(event["text"].as_str().unwrap().starts_with("review notes"));
+    assert!(event.to_string().len() <= super::MAX_EVENT_BYTES);
 }
 
 #[test]
@@ -337,8 +362,7 @@ fn query_session_filters_single_conversation() {
                 conversation: "review".into(),
                 turn: 1,
                 text: "review text".into(),
-                from: Some("main".into()),
-                job_delivery: false,
+                source: crate::InputSource::Agent("main".into()),
                 delivery: None,
                 images: Vec::new(),
             },
@@ -347,8 +371,7 @@ fn query_session_filters_single_conversation() {
                 conversation: "explore".into(),
                 turn: 1,
                 text: "explore text".into(),
-                from: Some("main".into()),
-                job_delivery: false,
+                source: crate::InputSource::Agent("main".into()),
                 delivery: None,
                 images: Vec::new(),
             },

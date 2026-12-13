@@ -355,7 +355,7 @@ impl SessionHistory {
                     skip_to = (start > 1).then_some(start);
                     return Ok(false);
                 }
-                if matches!(&event.payload, EventPayload::MessageUser { conversation, job_delivery: false, .. } if conversation == agent)
+                if matches!(&event.payload, EventPayload::MessageUser { conversation, source: crate::InputSource::User, .. } if conversation == agent)
                     && self.includes(&event)
                 {
                     messages.push(event);

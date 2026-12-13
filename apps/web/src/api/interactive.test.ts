@@ -1,8 +1,11 @@
 import { readFileSync } from "node:fs";
 import { URL as FileURL } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ConversationTimeline } from "@/components/chat/ConversationTimeline";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { observe, sendCommand } from "./sessions";
-import type { CommandResult, HistoryPage, Intent, Observation } from "./sessions";
+import type { CommandResult, HistoryPage, InputSource, Intent, Observation } from "./sessions";
 import { applyObservation, emptyConversation } from "@/adapters/observation";
 
 interface ProtocolFixture {
@@ -45,6 +48,28 @@ function postBody(fetchMock: ReturnType<typeof vi.fn>, call: number): unknown {
 }
 
 describe("shared interactive protocol", () => {
+  it("distinguishes identical inputs by their recorded author and purpose", () => {
+    const render = (source: InputSource) =>
+      renderToStaticMarkup(
+        createElement(ConversationTimeline, {
+          target: intent,
+          view: {
+            ...emptyConversation,
+            entries: [{ id: 8, agent, type: "user", source, text: "Same message" }],
+          },
+        }),
+      );
+    expect(render({ kind: "user" })).not.toContain("Agent reviewer");
+    expect(render({ kind: "agent", identity: "reviewer" })).toContain("Agent reviewer · Message");
+    expect(render({ kind: "external", identity: "issues" })).toContain("External issues");
+    expect(
+      render({
+        kind: "result",
+        identity: { agent: "reviewer", request: "review-7", status: "completed" },
+      }),
+    ).toContain("Agent reviewer · Result · completed · review-7");
+  });
+
   it("posts the canonical first intent and preserves the server receipt and conflict error", async () => {
     const fetchMock = vi
       .fn()

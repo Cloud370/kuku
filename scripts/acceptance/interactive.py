@@ -15,7 +15,7 @@ from urllib.parse import urlencode, urlsplit
 from interactive_composer import agent_setup, composer_actions, startup_info
 from interactive_permissions import workspace_permissions
 from interactive_stream import profile_markdown_stream
-from interactive_script import remote_authorization_and_script_json
+from interactive_script import delegated_json, remote_authorization_and_script_json
 from interactive_review import dense_transcript, release_review, replay_release_review, write_renderings
 from interactive_lifecycle import first_run_credential_repair, focus_action, lifecycle_checks, shared_model_editor, verify_restored_tool
 from interactive_rendering import (
@@ -896,16 +896,17 @@ def delegated_agent_cards(client):
     initial = "Reviewer is checking the sample"
     conclusion = "Reviewer confirmed the totals"
     reply = f"{initial}\n\n{conclusion}"
-    parent_reply = "Parent finished and left the review running"
+    progress = "The reviewer is checking the totals."
+    final = "The review is complete. The totals match."
     card = "Agent reviewer"
-    delivery = "Input delivered"
+    delivery = "Delegated"
     screens = []
 
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
         terminal.request("resize", rows=32, cols=140)
         terminal.submit(prompt)
-        parent, child = delegate_reviewer(client.provider, prompt, instructions, task)
+        parent, child, request = delegate_reviewer(client.provider, prompt, instructions, task)
         session = client.session(workspace)
 
         def reviewer_snapshot():
@@ -913,7 +914,7 @@ def delegated_agent_cards(client):
 
         terminal.type("parent draft to keep")
         menu = open_reviewer(terminal)
-        terminal.expect("From main", state=task)
+        terminal.expect("Agent main · Task", state=task, also=(request,))
         assert task in menu, menu
         screens.append(("Switching to the active reviewer with a parent draft", menu))
         terminal.type("reviewer draft to keep")
@@ -928,49 +929,43 @@ def delegated_agent_cards(client):
         client.provider.assert_idle()
 
         with child.streaming_text(initial, f"\n\n{conclusion}"):
-            parent.text(parent_reply)
-            eventually("parent to settle while reviewer is streaming", lambda: (
-                (parent_state := client.snapshot(workspace, session))["status"] == "idle"
-                and parent_state["last_output"] == parent_reply
-                and reviewer_snapshot()["status"] == "running"
-            ))
-            terminal.expect(card, state="Streaming reply", also=(initial,))
+            parent.text(progress)
+            terminal.expect(card, state=progress)
+            client.provider.assert_idle()
             open_reviewer(terminal)
             attached = terminal.expect(initial, state="Reply")["screen"]
             assert attached.count(initial) == 1 and "reviewer draft to keep" in attached, attached
             screens.append(("Attaching to a reviewer mid-reply", attached))
             terminal.press("\x1b[1;3D")
-            terminal.expect(card, state="main ▾", also=(initial, "Streaming reply"))
+            terminal.expect(card, state="main ▾", also=(progress,))
             terminal.press("\x0f")
-            expanded = terminal.expect("Live Agent reply")["screen"]
-            assert "Requested instructions" in expanded and "Requested task" in expanded and task in expanded, expanded
-            assert initial in expanded and conclusion not in expanded, expanded
-            screens.append(("Expanded streaming Agent card", expanded))
-
-            def collapsed_card():
-                screen = terminal.request("screen")["screen"]
-                return screen if (card in screen or delivery in screen) and initial in screen and "Requested task" not in screen else None
-
+            expanded = terminal.expect("Requested task", also=(task, instructions))["screen"]
+            assert conclusion not in expanded, expanded
+            screens.append(("Expanded delegation while the reviewer is working", expanded))
             terminal.click_text(expanded, delivery)
-            collapsed = eventually("mouse to collapse the Agent reply", collapsed_card)
-            assert "Requested instructions" in collapsed and "Live Agent reply" not in collapsed, collapsed
-            screens.append(("Collapsed streaming Agent card", collapsed))
+            collapsed = terminal.expect(card, absent=("Requested task",))["screen"]
+            screens.append(("Collapsed delegation", collapsed))
             terminal.click_text(collapsed, delivery)
-            terminal.expect("Live Agent reply")
+            terminal.expect("Requested task")
             terminal.press("\x0f")
-            globally_collapsed = eventually("Ctrl+O to collapse Agent details", collapsed_card)
-            assert "Requested instructions" not in globally_collapsed, globally_collapsed
+            terminal.expect(card, absent=("Requested task",))
 
         eventually("reviewer to settle independently", lambda: (
             (reviewer := reviewer_snapshot())["status"] == "idle" and reviewer["last_output"] == reply
         ))
-        terminal.expect(card, state=initial, also=("Finished",))
+        result = client.provider.delegation_result("reviewer", request, reply)
+        heading = "Agent reviewer · Result · completed"
+        received = terminal.expect(heading, also=(request, conclusion))["screen"]
+        assert received.count(heading) == 1, received
+        screens.append(("Automatic result in the parent transcript", received))
+        result.expect(progress).text(final)
+        terminal.expect(final, state="Finished", also=(heading, conclusion))
         terminal.exit_cleanly()
 
     with client.terminal(workspace) as reopened:
-        reopened.request("resize", rows=32, cols=140)
+        reopened.request("resize", rows=44, cols=140)
         reopened.resume(prompt)
-        reopened.expect(card, state=initial, also=("Finished",))
+        reopened.expect(heading, state=final, also=(request, conclusion, "Finished"))
         reopened.press("/")
         reopened.expect("Actions and Skills")
         reopened.press("\x1b")
@@ -984,8 +979,8 @@ def delegated_agent_cards(client):
             ),
         )
         reopened.press("\x0f")
-        restored = reopened.expect("Latest Agent reply", state="Requested instructions")["screen"]
-        assert conclusion in restored and "Live Agent reply" not in restored, restored
+        restored = reopened.expect("Requested task", state=heading, also=(conclusion, final))["screen"]
+        assert restored.count(heading) == 1, restored
         screens.append(("Expanded completed Agent card", restored))
         check_agent_reading_position(client, reopened)
         reopened.exit_cleanly()
@@ -1191,6 +1186,7 @@ def main():
                  ("provider-failure", recover_from_provider_failure),
                  ("lost-receipt", lost_first_receipt),
                  ("send-status", send_status_and_recovery),
+                 ("delegated-json", delegated_json),
                  ("agent-cards", delegated_agent_cards),
                  ("dense-transcript", dense_transcript),
                  ("reading-activities", reading_activity_history),

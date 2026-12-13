@@ -1,4 +1,4 @@
-mod agent_status;
+mod agents;
 pub(super) mod jobs;
 mod media;
 pub(crate) mod output;
@@ -478,7 +478,7 @@ pub(super) fn workspace_access(pending: &PendingRun, name: &str) -> WorkspaceAcc
 pub(super) fn is_inline(name: &str) -> bool {
     matches!(
         name,
-        "create_agent"
+        "delegate"
             | "send_message"
             | "list_agents"
             | "list_models"
@@ -652,36 +652,9 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
             "Persist a question and yield after the current tool batch. Wait for the host to reply to the returned request identity before continuing.",
             serde_json::json!({"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}),
         ),
-        definition(
-            "create_agent",
-            "Create an idle Agent with a standing role and tool settings. Read its successful creation receipt before calling send_message in a later step to assign work. Resolve creation errors before dispatch.",
-            serde_json::json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "address": {"type": "string", "description": "Stable Session-local name."},
-                    "instructions": {"type": "string", "description": "Standing role or constraints for this Agent."},
-                    "tools": {"type": "array", "items": {"type":"string"}, "description":"Normally omit this field: the Agent gets its preset's tools or, without a preset, all tools available to it. List tool names only to override that set. send_message and list_agents are added; an empty array gives only the two messaging tools."},
-                    "preset": {"type": "string", "description": "Configured Agent preset name. Omit to use the Session defaults. An unknown name returns available examples."},
-                    "connection": {"type": "string", "description": "Exact configured connection. Set together with model, or omit both for the preset or Session default."},
-                    "model": {"type": "string", "description": "Exact model ID on that connection. When uncertain, or after a configuration change, use list_models if available."},
-                    "reasoning_effort": {"type": "string", "description": "Supported thinking value for the selected route."},
-                    "service_tier": {"type": "string", "description": "Supported service tier for the selected route. Omit to inherit. Set only at the user's explicit request."},
-                    "workspace": {"type": "string", "description": "Working directory when different from the Session workspace."}
-                },
-                "required": ["address"]
-            }),
-        ),
-        definition(
-            "send_message",
-            "Deliver a task or follow-up and any selected value references to an existing Agent. For a new Agent, first confirm its creation receipt. Delivery wakes an idle recipient by default. The receipt confirms delivery. Pass its event_id as receipt with wait_for in list_agents to retrieve the result for this delivery.",
-            serde_json::json!({"type":"object","properties":{"to":{"type":"string"},"message":{"type":"string"},"wake":{"type":"boolean","description":"Defaults true and wakes an idle recipient. False only enqueues the message."},"values":values::handoff_schema()},"required":["to","message"]}),
-        ),
-        definition(
-            "list_agents",
-            "List compact Agent states. To retrieve a specific delegated result, set wait_for to the recipient address and receipt to the event_id returned by send_message. Waits up to 30 seconds while the recipient runs. Incoming messages or Job outcomes can end the wait early. Without receipt, wait_for returns the latest execution by address.",
-            serde_json::json!({"type":"object","properties":{"wait_for":{"type":"string","minLength":1},"receipt":{"type":"integer","minimum":1,"description":"event_id from your send_message delivery receipt."}}}),
-        ),
+        agents::delegate_definition(),
+        agents::message_definition(),
+        agents::list_definition(),
     ]
 }
 
@@ -709,12 +682,6 @@ pub(super) async fn execute(
     }
     let session = runtime_session(pending)?;
     let agent = pending.conversation.as_str();
-    let key = format!(
-        "tool:{}:{}:{}",
-        pending.conversation.as_str(),
-        pending.turn,
-        call.id
-    );
     let value = match call.name.as_str() {
         "read_output" | "search_output" => {
             let timeout = std::time::Duration::from_millis(
@@ -737,131 +704,9 @@ pub(super) async fn execute(
         "save_value" => return values::save(&session, agent, &call.args).await,
         "list_values" => return values::list(&session, agent, &call.args),
         "list_jobs" => return jobs::list(&session, agent, &call.args),
-        "create_agent" => {
-            let (address, config) = create_agent_input(&call.args)?;
-            let preset = config.preset.clone();
-            let receipt = session.create_agent_from_tool(&key, &address, config)?;
-            let mut receipt = serde_json::to_value(receipt)?;
-            let config = session.agent(&address)?.config;
-            receipt["initial_status"] = serde_json::json!(crate::AgentStatus::Idle);
-            receipt["workspace"] =
-                serde_json::json!(session.workspace_for(&config).to_string_lossy());
-            if let Ok(selection) = session.selection_for_config(&address, config) {
-                receipt["effective_tools"] = serde_json::json!(
-                    selection
-                        .tools
-                        .iter()
-                        .map(|tool| &tool.name)
-                        .collect::<Vec<_>>()
-                );
-                receipt["model_selection"] = serde_json::json!({
-                    "preset": preset, "connection": selection.connection, "model": selection.model,
-                    "reasoning_effort": selection.settings.reasoning_effort.or_else(|| selection.capabilities.reasoning_default.map(|level| level.value)),
-                    "service_tier": selection.settings.service_tier,
-                    "input_modalities": selection.capabilities.input_modalities.map(|entry| entry.value),
-                    "output_modalities": selection.capabilities.output_modalities.map(|entry| entry.value),
-                    "effective_input_modalities": selection.image_input.modalities(),
-                    "output": selection.output,
-                    "image_input": selection.image_input,
-                });
-            }
-            receipt
-        }
-        "send_message" => {
-            let input = crate::Input {
-                command_id: key,
-                source: crate::InputSource::Agent(pending.conversation.as_str().into()),
-                target: required(&call.args, "to")?.into(),
-                text: required(&call.args, "message")?.into(),
-                activation: if call.args["wake"] == false {
-                    crate::Activation::Enqueue
-                } else {
-                    crate::Activation::Wake
-                },
-                correlation: Some(call.id.clone()),
-                timing: crate::InputTiming::NextStep,
-                bootstrap_skill: None,
-                images: Vec::new(),
-            };
-            serde_json::to_value(
-                session.send_with_values(input, &values::handoff_values(&call.args)?)?,
-            )?
-        }
-        "list_agents" => {
-            if call.args.get("receipt").is_some() && call.args.get("wait_for").is_none() {
-                return Err(Error::InvalidArgument("receipt requires wait_for".into()));
-            }
-            if let Some(target) = call.args.get("wait_for") {
-                let address = target
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| {
-                        Error::InvalidArgument("wait_for requires an Agent address".into())
-                    })?;
-                if address == pending.conversation.as_str() {
-                    return Err(Error::InvalidArgument(
-                        "an Agent cannot wait for itself".into(),
-                    ));
-                }
-                let skills = pending
-                    .skill_registry
-                    .as_ref()
-                    .map_or(&[][..], |registry| registry.names());
-                let receipt = call
-                    .args
-                    .get("receipt")
-                    .map(|value| {
-                        value.as_u64().filter(|id| *id > 0).ok_or_else(|| {
-                            Error::InvalidArgument("receipt requires a positive event_id".into())
-                        })
-                    })
-                    .transpose()?;
-                let feedback = std::mem::take(&mut pending.feedback_before_wait);
-                let started = std::time::Instant::now();
-                let observe = async {
-                    if let Some(id) = receipt {
-                        let outcome = session
-                            .wait_for_delivery(
-                                agent,
-                                address,
-                                id,
-                                std::time::Duration::from_secs(30),
-                            )
-                            .await?;
-                        Ok::<_, Error>(serde_json::json!([outcome]))
-                    } else {
-                        let waited = session.wait_for_agent(address).await;
-                        let snapshot = current_agent_after_wait(waited, || session.agent(address))?;
-                        Ok(serde_json::json!([agent_status::listing(
-                            snapshot,
-                            Some(session.events_path())
-                        )]))
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    result = observe => result?,
-                    _ = std::future::ready(()), if feedback => {
-                        let snapshot = session.agent(address)?;
-                        return Ok(jobs::wait_snapshot(serde_json::json!({"agent":address, "receipt":receipt, "status":snapshot.status})));
-                    }
-                    input = session.wait_for_step_input(agent, skills, None) => {
-                        let (source, job) = input?;
-                        let snapshot = session.agent(address)?;
-                        return Ok(jobs::wait_yielded(serde_json::json!({"agent":address,"receipt":receipt,
-                            "status":snapshot.status,"waited_ms":started.elapsed().as_millis() as u64}), source, job));
-                    }
-                }
-            } else {
-                serde_json::Value::Array(
-                    session
-                        .agents()
-                        .into_iter()
-                        .map(|agent| agent_status::listing(agent, None))
-                        .collect(),
-                )
-            }
-        }
+        "delegate" => return agents::delegate(&session, agent, pending.turn, call),
+        "send_message" => agents::send_message(&session, agent, pending.turn, call)?,
+        "list_agents" => agents::list(&session, &call.args)?,
         "ask_user" => serde_json::to_value(
             session.request_question(
                 pending.conversation.as_str(),
@@ -907,75 +752,6 @@ pub(super) fn runtime_session(pending: &PendingRun) -> Result<crate::Session> {
         .runtime_execution
         .expect("session runtime owns this execution");
     super::provider::runtime_session(pending, execution)
-}
-
-fn current_agent_after_wait<T>(
-    waited: Result<T>,
-    current: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    match waited {
-        Err(Error::AgentWaitTimeout) => current(),
-        result => result,
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateAgentInput {
-    address: String,
-    instructions: Option<String>,
-    tools: Option<Vec<String>>,
-    preset: Option<String>,
-    connection: Option<String>,
-    model: Option<String>,
-    reasoning_effort: Option<String>,
-    service_tier: Option<String>,
-    workspace: Option<std::path::PathBuf>,
-}
-
-fn create_agent_input(args: &serde_json::Value) -> Result<(String, crate::AgentConfig)> {
-    use serde::Deserialize;
-    let input = CreateAgentInput::deserialize(args)?;
-    if input.address.trim().is_empty() {
-        return Err(Error::InvalidArgument(
-            "tool argument 'address' must not be blank".into(),
-        ));
-    }
-    if input.connection.is_some() != input.model.is_some() {
-        return Err(Error::InvalidArgument(
-            "tool arguments 'connection' and 'model' must be set together or omitted together"
-                .into(),
-        ));
-    }
-    Ok((
-        input.address,
-        crate::AgentConfig {
-            instructions: input.instructions,
-            tools: input.tools,
-            preset: input.preset,
-            connection: input.connection,
-            model: input.model,
-            reasoning_effort: input.reasoning_effort,
-            service_tier: input.service_tier,
-            workspace: input.workspace,
-            ..Default::default()
-        },
-    ))
-}
-
-fn normalize_create_agent_args(args: &mut serde_json::Value) {
-    let Some(values) = args.as_object_mut() else {
-        return;
-    };
-    for field in ["preset", "workspace", "reasoning_effort", "service_tier"] {
-        if values
-            .get(field)
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            values.remove(field);
-        }
-    }
 }
 
 pub(super) fn validate_prepared(pending: &PendingRun, queued: &QueuedToolCall) -> Result<()> {
@@ -1026,9 +802,6 @@ async fn prepare(
         &pending.kuku_home,
     )
     .map_err(|result| Error::InvalidArgument(result.model_content))?;
-    if queued.tool_call.name == "create_agent" {
-        normalize_create_agent_args(&mut queued.tool_call.args);
-    }
     if queued.tool_call.name == "run_command" {
         crate::tool::builtin::run_command::prepare_command_args(
             &mut queued.tool_call.args,
@@ -1080,6 +853,12 @@ async fn prepare(
                 agent,
                 turn,
                 &queued.tool_call.args,
+            )?,
+            "delegate" => agents::prepare_delegation(
+                &runtime_session(pending)?,
+                agent,
+                turn,
+                &mut queued.tool_call.args,
             )?,
             "send_message" => values::prepare_handoff(
                 &runtime_session(pending)?,
@@ -1216,58 +995,4 @@ fn required<'a>(args: &'a serde_json::Value, field: &str) -> Result<&'a str> {
     args[field]
         .as_str()
         .ok_or_else(|| Error::InvalidArgument(format!("missing tool argument '{field}'")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{create_agent_input, current_agent_after_wait, normalize_create_agent_args};
-    use crate::Error;
-    use serde_json::json;
-
-    #[test]
-    fn list_agents_wait_falls_back_only_on_timeout() {
-        let mut fallback_called = false;
-        let current = current_agent_after_wait(Err(Error::AgentWaitTimeout), || {
-            fallback_called = true;
-            Ok("current state")
-        })
-        .unwrap();
-        assert_eq!("current state", current);
-        assert!(fallback_called);
-
-        let mut fallback_called = false;
-        let error = current_agent_after_wait::<&str>(
-            Err(Error::InvalidEventStream("worker failure".into())),
-            || {
-                fallback_called = true;
-                Ok("current state")
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, Error::InvalidEventStream(message) if message == "worker failure"));
-        assert!(!fallback_called);
-    }
-
-    #[test]
-    fn create_agent_preserves_values_outside_optional_identifiers() {
-        let mut args = json!({"address":"reviewer","preset":" ", "connection":"route", "model":"vendor/exact-model", "instructions":"", "tools":[]});
-        normalize_create_agent_args(&mut args);
-        let (address, config) = create_agent_input(&args).unwrap();
-        assert_eq!("reviewer", address);
-        assert_eq!(None, config.preset);
-        assert_eq!(Some("route"), config.connection.as_deref());
-        assert_eq!(Some("vendor/exact-model"), config.model.as_deref());
-        assert_eq!(Some(""), config.instructions.as_deref());
-        assert_eq!(Some(Vec::new()), config.tools);
-        for args in [
-            json!({"address":" "}),
-            json!({"address":"reviewer","connection":"route"}),
-            json!({"address":"reviewer","model":"vendor/exact-model"}),
-            json!({"address":"reviewer","tier":"legacy"}),
-            json!({"address":"reviewer","max_output_tokens":""}),
-            json!({"address":"reviewer","no_agents":""}),
-        ] {
-            assert!(create_agent_input(&args).is_err(), "{args}");
-        }
-    }
 }

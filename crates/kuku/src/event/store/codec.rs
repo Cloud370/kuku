@@ -180,8 +180,7 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
             conversation,
             turn,
             text,
-            from,
-            job_delivery,
+            source,
             delivery,
             images
         },

@@ -224,11 +224,11 @@ mod tests {
                 entry(2, 1, json!({"type":"question","text":"Confirm the release?"})),
                 entry(3, 1, json!({"type":"turn_summary","turn_summary":{"tool_calls":1}})),
                 serde_json::from_value(json!({"id":4,"agent":"main","type":"question_reply","text":"Release confirmed."})).unwrap(),
-                entry(5, 2, json!({"type":"user","text":"Prepare the release."})),
+                entry(5, 2, json!({"type":"user","source":{"kind":"user"},"text":"Prepare the release."})),
                 entry(6, 2, json!({"type":"assistant","text":"Ready for review."})),
                 entry(7, 2, json!({"type":"turn_summary","turn_summary":{"tool_calls":3}})),
                 entry(8, 2, json!({"type":"compaction","request_id":"summary","status":"completed","ts":"2026-11-23T01:02:00Z"})),
-                entry(9, 3, json!({"type":"user","text":"Next task."})),
+                entry(9, 3, json!({"type":"user","source":{"kind":"user"},"text":"Next task."})),
             ];
             for event in events {
                 transcript.apply(event, None);

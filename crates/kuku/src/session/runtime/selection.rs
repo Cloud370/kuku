@@ -173,7 +173,7 @@ impl Session {
         resolved: &ResolvedProvider,
     ) -> Result<Vec<ToolDefinition>> {
         let disabled_collaboration_tool = |name: &str| {
-            config.no_agents && matches!(name, "create_agent" | "send_message" | "list_agents")
+            config.no_agents && matches!(name, "delegate" | "send_message" | "list_agents")
         };
         let available = crate::tool::registry::session_registry(!config.no_skills)
             .into_iter()

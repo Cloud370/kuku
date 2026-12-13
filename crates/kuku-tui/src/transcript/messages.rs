@@ -82,8 +82,15 @@ impl Transcript {
                 }
                 let id = MessageId::from_key(&record.key)?;
                 let (label, detail) = match &record.body {
-                    Body::User { text, steering, .. } => (
-                        if *steering { "User · Steer" } else { "User" }.into(),
+                    Body::User {
+                        source,
+                        text,
+                        steering,
+                    } => (
+                        crate::text::input_label(
+                            source,
+                            if *steering { "User · Steer" } else { "User" },
+                        ),
                         text.clone(),
                     ),
                     Body::Interrupted(text) if text.trim().is_empty() => return None,

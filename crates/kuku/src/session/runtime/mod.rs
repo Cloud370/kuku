@@ -4,6 +4,7 @@ mod boundary;
 mod compaction;
 mod controls;
 mod creation;
+mod delegation;
 mod driver;
 mod history;
 mod jobs;
@@ -54,9 +55,10 @@ pub use observe::{Observation, ReplyPreview, ReplyPreviews, SessionObserver};
 pub use turns::{HistoryPoint, TurnIndex};
 pub use types::{
     Activation, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning, ContextUsage,
-    CostTotals, Input, InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus,
-    ModelRequestRoute, ModelUsageSample, PendingInput, QuestionRequest, Receipt, RuntimeLimits,
-    SessionCostSummary, SessionOptions, TurnSummary, UsageTotals, Withdrawal, WorkspaceIoLimits,
+    CostTotals, DelegationStatus, Input, InputSource, InputStatus, InputTiming, JobResult,
+    JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample, PendingInput, QuestionRequest,
+    Receipt, RuntimeLimits, SessionCostSummary, SessionOptions, TurnSummary, UsageTotals,
+    Withdrawal, WorkspaceIoLimits,
 };
 pub use values::{
     MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource,
@@ -322,25 +324,6 @@ impl Session {
         address: &str,
         config: AgentConfig,
     ) -> Result<Receipt> {
-        self.create_agent_with_defaults(command_id, address, config, false)
-    }
-
-    pub(crate) fn create_agent_from_tool(
-        &self,
-        command_id: &str,
-        address: &str,
-        config: AgentConfig,
-    ) -> Result<Receipt> {
-        self.create_agent_with_defaults(command_id, address, config, true)
-    }
-
-    fn create_agent_with_defaults(
-        &self,
-        command_id: &str,
-        address: &str,
-        config: AgentConfig,
-        include_messaging: bool,
-    ) -> Result<Receipt> {
         validate_key(command_id)?;
         validate_address(address)?;
         let digest = fingerprint(&("create_agent", address, &config))?;
@@ -349,6 +332,26 @@ impl Session {
         if let Some(receipt) = state.retry(command_id, &digest)? {
             return Ok(receipt);
         }
+        let config = self.prepare_agent(&state, address, config)?;
+        self.commit(
+            &mut state,
+            Record::AgentCreated {
+                task: None,
+                command_id: command_id.into(),
+                fingerprint: digest,
+                address: address.into(),
+                config,
+            },
+        )?;
+        Ok(state.commands[command_id].1.clone())
+    }
+
+    fn prepare_agent(
+        &self,
+        state: &State,
+        address: &str,
+        config: AgentConfig,
+    ) -> Result<AgentConfig> {
         if state.agents.contains_key(address) {
             return Err(Error::InvalidArgument(format!(
                 "agent address '{address}' is already retained by this session"
@@ -357,27 +360,9 @@ impl Session {
         if state.agents.len() >= self.inner.options.limits.max_agents {
             return Err(Error::InvalidArgument("session agent limit reached".into()));
         }
-        let mut config = self.resolve_agent_preset(address, config)?;
-        if include_messaging && !config.no_agents {
-            if let Some(tools) = &mut config.tools {
-                for name in ["send_message", "list_agents"] {
-                    if !tools.iter().any(|tool| tool == name) {
-                        tools.push(name.into());
-                    }
-                }
-            }
-        }
+        let config = self.resolve_agent_preset(address, config)?;
         self.validate_config(&config)?;
-        self.commit(
-            &mut state,
-            Record::AgentCreated {
-                command_id: command_id.into(),
-                fingerprint: digest,
-                address: address.into(),
-                config,
-            },
-        )?;
-        Ok(state.commands[command_id].1.clone())
+        Ok(config)
     }
 
     /// Change only the selected agent's defaults at its next safe boundary.
@@ -448,12 +433,12 @@ impl Session {
 
     /// Persist delivery before acknowledging it and optionally wake an idle recipient.
     pub fn send(&self, input: Input) -> Result<Receipt> {
-        self.send_input(input, None, &[], None)
+        self.send_input(input, None, &[], None, None)
     }
 
     /// Deliver exact retained references to the recipient with the input's durable receipt.
     pub fn send_with_values(&self, input: Input, values: &[OutputReference]) -> Result<Receipt> {
-        self.send_input(input, None, values, None)
+        self.send_input(input, None, values, None, None)
     }
 
     /// Commit a configuration and input together, using the input correlation to identify the configuration intent.
@@ -474,7 +459,7 @@ impl Session {
                     .into(),
             ));
         }
-        self.send_input(input, Some(config), values, None)
+        self.send_input(input, Some(config), values, None, None)
     }
 
     /// Rewind to a recorded user message and deliver its replacement in one durable operation.
@@ -484,7 +469,18 @@ impl Session {
         values: &[OutputReference],
         original_message: u64,
     ) -> Result<Receipt> {
-        self.send_input(input, None, values, Some(original_message))
+        self.send_input(input, None, values, Some(original_message), None)
+    }
+
+    pub(crate) fn validate_input_size(&self, text: &str, values: &[OutputReference]) -> Result<()> {
+        if boundary::input_model_text(text, values).len()
+            > self.inner.options.limits.max_input_bytes
+        {
+            return Err(Error::InvalidArgument(
+                "input exceeds the configured byte limit".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn send_input(
@@ -493,18 +489,25 @@ impl Session {
         config: Option<AgentConfig>,
         values: &[OutputReference],
         original_message: Option<u64>,
+        delegation_turn: Option<u64>,
     ) -> Result<Receipt> {
+        if input.source.is_outcome()
+            || matches!(input.source, InputSource::Delegation { .. }) != delegation_turn.is_some()
+        {
+            return Err(Error::InvalidArgument(
+                "this message source is reserved for runtime delivery".into(),
+            ));
+        }
         let digest = match original_message {
             Some(event_id) => receipts::edited_input_fingerprint(&input, values, event_id)?,
             None => receipts::input_fingerprint_with_values(&input, values)?,
         };
-        if boundary::input_model_text(&input.text, values).len()
-            > self.inner.options.limits.max_input_bytes
-        {
-            return Err(Error::InvalidArgument(
-                "input exceeds the configured byte limit".into(),
-            ));
-        }
+        let digest = if delegation_turn.is_some() {
+            fingerprint(&("delegate", &digest, &config))?
+        } else {
+            digest
+        };
+        self.validate_input_size(&input.text, values)?;
         let target = input.target.clone();
         let wake = input.activation == Activation::Wake;
         let mut state = self.inner.state.lock().unwrap();
@@ -514,6 +517,30 @@ impl Session {
                 self.activate_delivery(&mut state, &target, &receipt, false)?;
             }
             return Ok(receipt);
+        }
+        if let Some(turn) = delegation_turn {
+            self.validate_delegation(&state, &input, turn, config.is_some())?;
+            if let Some(config) = config {
+                self.validate_input_values(&state, &input, values)?;
+                let config = self.prepare_agent(&state, &target, config)?;
+                let command_id = input.command_id.clone();
+                self.commit(
+                    &mut state,
+                    Record::AgentCreated {
+                        command_id: command_id.clone(),
+                        fingerprint: digest,
+                        address: target.clone(),
+                        config,
+                        task: Some(Box::new(record::InputWithValues {
+                            input,
+                            values: values.to_vec(),
+                        })),
+                    },
+                )?;
+                let receipt = state.commands[&command_id].1.clone();
+                self.activate_delivery(&mut state, &target, &receipt, true)?;
+                return Ok(receipt);
+            }
         }
         if state.agent(&target)?.submitted_inputs() >= self.inner.options.limits.max_pending_inputs
         {
@@ -569,7 +596,7 @@ impl Session {
                 removed_input_ids: removed_input_ids.into_iter().collect(),
                 abandoned_turn,
                 warnings: Vec::new(),
-                replacement: Some(Box::new(record::RewindReplacement {
+                replacement: Some(Box::new(record::InputWithValues {
                     input,
                     values: values.to_vec(),
                 })),
@@ -618,7 +645,7 @@ impl Session {
             && agent.stopped_at.is_none_or(|stop| receipt.event_id > stop)
             && agent.inbox.iter().any(|entry| {
                 entry.receipt.event_id == receipt.event_id
-                    && matches!(entry.input.source, InputSource::Host(_))
+                    && matches!(entry.input.source, InputSource::User | InputSource::Host(_))
             })
         {
             if let Err(error) = self.resume(state, address, None) {
@@ -1182,17 +1209,23 @@ impl Session {
 
     fn commit(&self, state: &mut State, record: Record) -> Result<u64> {
         self.ensure_journal_healthy()?;
-        let mut writer = self.inner.writer.lock().unwrap();
-        let writer = writer
+        let mut guard = self.inner.writer.lock().unwrap();
+        let writer = guard
             .as_mut()
             .ok_or_else(|| Error::InvalidArgument("session resources are closed".into()))?;
         let event = writer.append(record.payload()?)?;
         state.turns.observe(&event, Some(&record));
-        state.reduce_stored(&event, record).map_err(|error| {
+        let wake = state.reduce_stored(&event, record).map_err(|error| {
             let failure = self.remember_journal_failure(error);
             writer.changed().notify_waiters();
             failure
         })?;
+        drop(guard);
+        if !state.closing && !state.closed {
+            for recipient in wake {
+                self.schedule_locked(state, &recipient)?;
+            }
+        }
         Ok(event.id)
     }
 }

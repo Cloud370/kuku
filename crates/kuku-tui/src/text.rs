@@ -33,6 +33,35 @@ pub(crate) fn single_line(text: &str) -> String {
     terminal_text(text).replace(['\n', '\t'], " ")
 }
 
+pub(crate) fn input_label(source: &kuku_client::InputSource, user: &str) -> String {
+    use kuku_client::InputSource;
+    match source {
+        InputSource::User => user.to_owned(),
+        InputSource::Host(name) => format!("Host {}", single_line(name)),
+        InputSource::External(name) => format!("External {}", single_line(name)),
+        InputSource::Job(id) => format!("Job {}", single_line(id)),
+        InputSource::Agent(agent) => format!("Agent {} · Message", single_line(agent)),
+        InputSource::Delegation { agent, request } => {
+            format!(
+                "Agent {} · Task · {}",
+                single_line(agent),
+                single_line(request)
+            )
+        }
+        InputSource::Result {
+            agent,
+            request,
+            status,
+        } => {
+            format!(
+                "Agent {} · Result · {status} · {}",
+                single_line(agent),
+                single_line(request)
+            )
+        }
+    }
+}
+
 pub(crate) fn single_line_path(path: &Path) -> String {
     #[cfg(windows)]
     let ordinary = ordinary_windows_path(path);

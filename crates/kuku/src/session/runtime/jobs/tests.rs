@@ -63,6 +63,7 @@ async fn queued_input_wins_at_script_dispatch_and_stays_latched_after_transfer()
         .commit(
             &mut session.inner.state.lock().unwrap(),
             Record::AgentCreated {
+                task: None,
                 command_id: "create".into(),
                 fingerprint: String::new(),
                 address: "main".into(),
@@ -118,6 +119,7 @@ async fn reopening_settles_a_script_and_its_dispatched_sibling_before_the_first_
             .commit(
                 &mut state,
                 Record::AgentCreated {
+                    task: None,
                     command_id: "fixture-agent".into(),
                     fingerprint: String::new(),
                     address: "main".into(),
@@ -170,6 +172,7 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
             .commit(
                 &mut state,
                 Record::AgentCreated {
+                    task: None,
                     command_id: "fixture-agent".into(),
                     fingerprint: String::new(),
                     address: "main".into(),
@@ -327,6 +330,7 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
                 .commit(
                     &mut state,
                     Record::AgentCreated {
+                        task: None,
                         command_id: format!("create-{address}"),
                         fingerprint: String::new(),
                         address: address.into(),

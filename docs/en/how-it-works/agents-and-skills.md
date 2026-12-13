@@ -7,7 +7,9 @@
 
 The CLI defaults to the `main` Agent. Create another Agent at any flat address such as `reviewer`, optionally from a preset for its instructions, model pair, and tools. Send it the context it needs. Reusing the same address continues that Agent's history. Multiple Agents can run concurrently in the same workspace.
 
-Inside a run, `create_agent` registers a recipient, `send_message` delivers input and returns a receipt, and `list_agents` inspects status and latest settled output. From the CLI, `kuku agents list` shows available presets, while `kuku list SESSION_ID` shows Agents that actually exist in that Session. [Use Agents](../guides/use-agents.md) · [Coordination tools](../reference/tools.md#session-coordination-tools)
+Use `delegate` for work that needs a result and `send_message` to share information. If `main` created `reviewer` and `developer` delegates a review to it, the answer goes to `developer`. The request determines who receives the result. [Use Agents](../guides/use-agents.md) · [Coordination tools](../reference/tools.md#session-coordination-tools)
+
+`list_agents()` shows the status of Agents in the Session. From the CLI, `kuku list SESSION_ID` lists those Agents and `kuku agents list` shows available presets.
 
 ## Loading a Skill
 

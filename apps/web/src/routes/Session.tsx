@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { SubmitEvent, ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { errorMessage } from "@/api/client";
+import { inputLabel } from "@/api/sessions";
 import type { AgentStatus, Command, ModelRef, SendTiming, Target } from "@/api/sessions";
 import { Composer } from "@/components/chat/Composer";
 import { ConversationTimeline } from "@/components/chat/ConversationTimeline";
@@ -363,21 +364,23 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
                   className="flex items-center justify-between gap-2 text-sm"
                 >
                   <span className="truncate" title={input.text}>
-                    {input.text}
+                    {inputLabel(input.source)} · {input.text}
                   </span>
                   <span className="text-xs text-[var(--color-text-muted)] ml-auto">
                     {input.timing === "next_turn" ? "Next turn" : "Next step"}
                   </span>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={!enabled || pendingAction("withdraw")}
-                    onClick={() => {
-                      void dispatch({ type: "withdraw", input_command_id: receipt.command_id });
-                    }}
-                  >
-                    Withdraw
-                  </Button>
+                  {input.source.kind === "user" && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={!enabled || pendingAction("withdraw")}
+                      onClick={() => {
+                        void dispatch({ type: "withdraw", input_command_id: receipt.command_id });
+                      }}
+                    >
+                      Withdraw
+                    </Button>
+                  )}
                 </li>
               ))}
             </ul>

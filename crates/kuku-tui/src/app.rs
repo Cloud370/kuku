@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kuku_client::{
-    Action, AgentConfig, AgentStatus, Error, HistoryKind, HistoryPage, ModelSelection, Observation,
+    Action, AgentConfig, AgentStatus, Error, HistoryPage, ModelSelection, Observation,
     OutputReference, Snapshot, Target, UsageTotals, new_id,
 };
 use ratatui::layout::Rect;
@@ -1056,17 +1056,15 @@ impl App {
             .execution_id()
             .map_or(snapshot.cursor, |execution| execution.saturating_sub(1));
         for entry in &page.entries {
-            if entry.id > previous_cursor
-                && entry.kind == HistoryKind::User
-                && entry.agent == active.agent
-            {
+            if entry.id > previous_cursor && entry.is_user_input() && entry.agent == active.agent {
                 pane.remember_history_entry(entry);
             }
         }
-        if let Some(entry) =
-            page.entries.iter().rev().find(|entry| {
-                entry.kind == HistoryKind::User && entry.agent == snapshot.agent.address
-            })
+        if let Some(entry) = page
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.is_user_input() && entry.agent == snapshot.agent.address)
         {
             pane.record_submission(entry.id, SubmissionStatus::Accepted);
         }

@@ -39,8 +39,7 @@ async fn ledger_events_decode_known_and_unknown_payloads_from_the_server_envelop
         Json(json!({"events":[
             {"id":9,"payload":EventPayload::MessageUser {
                 ts:"2026-11-20T00:00:00Z".into(),conversation:"main".into(),turn:7,
-                text:"retained input".into(),from:None,
-                job_delivery: false,
+                text:"retained input".into(),source: kuku::InputSource::User,
                 delivery: None,
                 images: Vec::new(),
             }},
@@ -171,6 +170,7 @@ fn shared_protocol_fixture_decodes_history_receipts_observation_and_errors() {
     assert_eq!("send-example", receipt.receipt.command_id);
     assert_eq!(Some(InputStatus::Queued), receipt.status);
     let history: HistoryPage = serde_json::from_value(fixture["history"].clone()).unwrap();
+    assert!(history.entries[0].is_user_input());
     assert_eq!(HistoryKind::ToolResult, history.entries[2].kind);
     assert_eq!("out-1", history.entries[2].details["output_id"]);
     let frames: Vec<Observation> = serde_json::from_value(fixture["observation"].clone()).unwrap();

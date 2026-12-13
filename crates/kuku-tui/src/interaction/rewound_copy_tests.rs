@@ -43,6 +43,7 @@ fn rewind_group_row_inset_preserves_multibyte_copy() {
                 turn: Some(1),
                 kind: HistoryKind::User,
                 text: Some("界面🙂 copied text".into()),
+                source: Some(kuku_client::InputSource::User),
                 turn_summary: None,
                 details: Default::default(),
             }],

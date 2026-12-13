@@ -69,7 +69,7 @@ fn tool_result_projection_keeps_the_wire_view_in_every_protocol() {
     let catalog = crate::prompt::builtin_prompt_catalog();
     let render = |events: &[StoredEvent]| {
         let (_, history) =
-            super::super::replay::rebuild_history_for_provider(events, &ConversationAddress::MAIN);
+            super::super::replay::rebuild_history(events, &ConversationAddress::MAIN);
         let request = crate::provider::types::ProviderRequest {
             assembly: crate::context::ContextAssembly {
                 system_prompt: String::new(),
@@ -247,8 +247,7 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
             turn: 1,
             ts: "t".into(),
             text: "steering input".into(),
-            from: None,
-            job_delivery: false,
+            source: crate::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })
@@ -402,7 +401,7 @@ fn reopened_cursor_drops_rewound_handoff_summary_and_frozen_prelude() {
     reopened.refresh(&path, "main", 1024 * 1024).unwrap();
     let events = EventStore::replay(&path).unwrap();
     let (handoff, history) =
-        super::super::replay::rebuild_history_for_provider(&events, &ConversationAddress::MAIN);
+        super::super::replay::rebuild_history(&events, &ConversationAddress::MAIN);
 
     assert!(reopened.segment.is_none());
     assert!(reopened.handoff.is_none());
@@ -484,8 +483,7 @@ fn reopened_cursor_preserves_handoff_summary_before_rewind_target() {
             turn: 2,
             ts: "t".into(),
             text: "rewound second-turn input".into(),
-            from: None,
-            job_delivery: false,
+            source: crate::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })
@@ -637,8 +635,7 @@ fn active_cursor_selects_one_prepared_segment_and_incrementally_reads_new_facts(
             conversation: "reviewer".into(),
             turn: 1,
             text: "input".into(),
-            from: None,
-            job_delivery: false,
+            source: crate::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })

@@ -245,17 +245,30 @@ impl App {
         if !self.require_service() {
             return;
         }
-        if let InputSource::Agent(sender) = &input.source {
-            let preview = shorten(&single_line(&input.text), 140);
-            self.prompt(
-                PromptKind::WithdrawAgentInput {
-                    selection: self.selection(),
-                    input_command_id: input_id,
-                },
-                "Withdraw queued Agent message?",
-                format!("The message from Agent {sender} will not be delivered.\n\n{preview}"),
-            );
-            return;
+        match &input.source {
+            InputSource::User => {}
+            source if kuku_client::can_withdraw_input(source) => {
+                let preview = shorten(&single_line(&input.text), 140);
+                let source = crate::text::input_label(&input.source, "You");
+                let impact = if matches!(input.source, InputSource::Delegation { .. }) {
+                    "The task will be removed and the sender notified."
+                } else {
+                    "The message will not be delivered."
+                };
+                self.prompt(
+                    PromptKind::WithdrawAgentInput {
+                        selection: self.selection(),
+                        input_command_id: input_id,
+                    },
+                    "Withdraw queued Agent message?",
+                    format!("{source}\n{impact}\n\n{preview}"),
+                );
+                return;
+            }
+            _ => {
+                self.problem("This input cannot be withdrawn");
+                return;
+            }
         }
         if self.pane().draft.text().is_empty() && !input.images.is_empty() {
             self.read_queued_draft(input_id, QueueAction::Withdraw);
@@ -274,9 +287,10 @@ impl App {
         input_id: String,
     ) {
         if selection != self.selection()
-            || !self
-                .listed_queued_input(&input_id)
-                .is_some_and(|entry| matches!(entry.input.source, InputSource::Agent(_)))
+            || !self.listed_queued_input(&input_id).is_some_and(|entry| {
+                !entry.input.source.is_user()
+                    && kuku_client::can_withdraw_input(&entry.input.source)
+            })
         {
             self.problem("Selected Agent message is no longer queued");
         } else if self.queue_mutation_pending(&input_id) {

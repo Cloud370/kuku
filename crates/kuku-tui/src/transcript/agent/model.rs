@@ -48,7 +48,11 @@ mod tests {
 
     #[test]
     fn cards_show_preset_or_thinking_and_only_specific_service_tiers() {
-        let call = AgentRequest::from_call("create_agent", &json!({"address":"reviewer"})).unwrap();
+        let call = AgentRequest::from_call(
+            "delegate",
+            &json!({"name":"reviewer","task":"Review the report"}),
+        )
+        .unwrap();
         let receipt = Receipt {
             command_id: "create".into(),
             event_id: 1,

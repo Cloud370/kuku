@@ -226,7 +226,7 @@ return {implementation: implementation.result.raw_text, notes: notes.result.raw_
         prompt = DELEGATE
         task = "请独立检查 billing/settlement.py、现有测试与发布说明，对照部分退款样本。"
         terminal.submit(prompt)
-        parent, child = delegate_reviewer(client.provider, prompt, "独立复核结算导出规则，确认退款符号与未入账状态。只读。", task)
+        parent, child, request = delegate_reviewer(client.provider, prompt, "独立复核结算导出规则，确认退款符号与未入账状态。只读。", task)
         parent.text("已发给 reviewer 独立复核。我会根据复核结果决定是否扩大改动。")
         stage(child, [
             ("review-code", "read_file", {"path": "billing/settlement.py"}),
@@ -239,7 +239,10 @@ return {implementation: implementation.result.raw_text, notes: notes.result.raw_
             "建议在发布前保留一份逐日、逐渠道的可复查校验输出。"
         )
         eventually("reviewer finish", lambda: client.snapshot(workspace, session, "reviewer")["status"] == "idle")
-        terminal.expect("Agent reviewer")
+        client.provider.delegation_result("reviewer", request, "复核通过。负数退款冲减净额").text(
+            "复核通过，建议保留逐日、逐渠道的校验输出。"
+        )
+        terminal.expect("Agent reviewer", also=("建议保留逐日、逐渠道",))
 
         stage(run(client, terminal, AUDIT), [
             ("audit-command", "run_command", {
@@ -267,7 +270,6 @@ return {checked: checks.length, checks};
         stage(call, [
             ("read-audit", "read_output", {"id": audit_output}),
             ("stat-workaround", "stat_file", {"path": "docs/refund-workaround.md", "version": True}),
-            ("collect-review", "list_agents", {}),
         ])
         call = client.provider.next("stat-workaround")
         call.expect_tool_output("read-audit", "net= 700")

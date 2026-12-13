@@ -61,7 +61,7 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 |---|---|
 | 立即发送 | 按 `Enter`。Agent 正在工作时，可能在当前 Turn 收到这条消息。 |
 | 排队到下一轮 | 按 `Alt+Enter` 放进 **Pending inputs** 队列。 |
-| 编辑排队消息 | 点击消息，或在输入框按 `Alt+↑` 选中最近一条，然后按 `E` 编辑。按 `Delete` 将所选消息移出队列。 |
+| 编辑自己排队中的消息 | 点击消息，或在输入框按 `Alt+↑` 选中最近一条，然后按 `E` 编辑。按 `Delete` 将所选消息移出队列。 |
 | 打断当前 Turn | Agent 运行时按 `Esc`，已显示的内容会保留；成功清理后，已排队输入按原顺序继续，未提交的草稿不会发送。需要暂停队列时使用明确的 Stop 控件。 |
 
 在输入框使用终端的常规粘贴快捷键。终端转发 `Ctrl+V` 或 `Ctrl+Shift+V` 按键时，kuku 会读取本地剪贴板。接收到空的括号粘贴事件时，kuku 也会尝试读取图片。如果终端自行处理快捷键且只转发非空文本，可以用 `Ctrl+Alt+V` 直接触发剪贴板读取。图片在草稿中显示为有颜色的 `[Image #1]`。光标会一次跨过整个标记，在标记旁按退格键或 Delete 可以移除整张附件。文本仍可使用终端的常规粘贴快捷键。粘贴一个可读取的 PNG 或 JPEG 文件路径也会添加图片附件。在 WSL 中，kuku 会将 Windows 盘符路径解析到已挂载的磁盘。输入框上方会显示图片张数，以及是否使用 PNG 保留透明度。
@@ -94,7 +94,7 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 | `@` 或 `Tab` | 补全工作区相对路径。 |
 | `Alt+←` / `Alt+→` | 在 Agent 间循环切换（`main` 排第一，其余按地址排序）。 |
 | 暂停时按 `Enter` | 在空输入框或选中的队列上继续可恢复的会话。输入了新消息时，按正常流程发送。 |
-| 输入框内按 `Alt+↑` | 选中排队输入。用 `E` 编辑，或用 `Delete` 撤回。 |
+| 输入框内按 `Alt+↑` | 选中排队输入。用 `E` 编辑自己的消息，或用 `Delete` 撤回。撤回 Agent 消息或委派任务需要确认。其他来源只读。 |
 | `F2` | 有待审批工具时打开审批面板，否则使用当前问题、恢复等可见交互控件。 |
 | `F3` | 打开工作区权限模式菜单。 |
 | `Ctrl+T` | 切换当前模型支持的思考等级，在下一个安全请求边界生效。 |
@@ -148,7 +148,7 @@ TUI 在客户端数据目录的 `input-history/` 保存已收到接收回执的�
 
 - **工具活动**：连续的工作区调用归在一组。概览显示读取和搜索次数、诊断及每项已记录的文件变更，有内容时附上简短预览。重复诊断只显示一次并附次数。选择组标题查看各项调用，也可以选择文件行原位展开。减号表示原文件中的行，加号表示新文件中的行。顶部的 **Messages** 可查看单次调用及其完整输出。脚本展开后依次显示 **Input**、**Actions** 和 **Output**。输入预览 Agent 提交的 JavaScript，操作区显示调用记录和完成计数。对象输出先显示字段总数和最多三个字段的名称与值摘要。选择 **Input** 或 **Output** 即可在对应位置展开。
 - **工具结果**：命令结果显示命令、可选标题、状态、退出码及识别出的测试统计。展开命令后，选择 **View output** 打开这条命令保存的输出，`run_js` 内的命令也一样。选择 **Read saved output** 可打开这次读取记录的字节范围。展开文件行可查看写入内容或 diff。展开 `run_js` 结果可查看已完成的宿主操作、已知的失败原因和保留输出。压缩标题显示已记录的耗时及摘要前后的估算输入 token。
-- **委派与队列**：其他 Agent 投递的消息标注发送者（如 `From main`）；同一 Agent 的创建与任务投递合并在委派卡内，带 **Open agent →** 快捷入口和可展开详情。已发未处理消息显示在 **Pending inputs**。
+- **委派与队列** — **Pending inputs**、实时消息和重开后的历史都标明来源。例如，`Agent main · Message` 表示普通消息。委派任务和结果显示相同的请求 ID，结果还会标明终态。宿主输入、外部事件和 Job 反馈各有标识。选择委派卡的 **Open agent →** 可跟进接收方的工作。
 - **流式与 Markdown**：边输出边排版（支持未闭合围栏、任务列表、嵌套引用/列表、行内 `<sup>`/`<sub>`/`<br>`、可点击 HTTP/HTTPS 链接以及默认渲染的 `md`/`markdown` 围栏）。打断流式输出时会在原 Turn 保留有界预览。
 - **思考过程**：模型思考时在回复顶部流式显示摘录。点击 **View thinking**（或在 **Messages** 里选 **Thinking**）可就地展开 5 行可滚动阅读区；工具调用前的思考也在 **Messages** 中查看。
 - **跳转与统计**：阅读历史时点 **Jump to latest** 恢复跟随；每轮回复末尾汇总耗时、token、缓存命中率与工具次数。
@@ -162,7 +162,7 @@ TUI 在客户端数据目录的 `input-history/` 保存已收到接收回执的�
 输入区上方显示收件人（`To <agent>`）、输入投递状态（`Draft`、`Awaiting receipt`、`Input queued`、`Input accepted`）、当前 Turn 实时耗时及执行状态：
 
 - `Waiting for model`、`Thinking`、`Streaming reply`、`Writing tool arguments`、`Running tools`
-- `Waiting`（等待答复或授权）、`Failed`（执行出错）
+- `Waiting for reviewer`（等待 `reviewer` 返回委派结果）、`Waiting for answer`（等待答复）、`Waiting for approval`（等待授权）、`Failed`（执行出错）
 - `Offline`（连接异常）、`Updates unavailable`（实时流订阅失败），此时以 `Last seen` 标明上次观察状态
 
 可用 `/statusline` 交互编辑字段（写入 `tui.toml`），或用 `KUKU_TUI_STATUSLINE` 做单次覆盖。[终端偏好](config.md#终端偏好)
@@ -205,7 +205,7 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 
 最终结果包含 `type: "session"`、表示结果的 `status` 和 `event`，以及可用的 `session_id` 和 `agent`。运行完成后返回最终 `response`，运行失败时返回 `error`。已知的实际连接、模型和用量分别见 `connection`、`model` 和 `usage`。等待时，`question` 或 `permission` 中的 `id` 标识待答复的请求。诊断写往 stderr。参数无效时可能在生成 Session 结果前退出。
 
-回执标识本次提交的输入。Agent 接纳输入后，即使另一客户端开启了后续 Turn，流式输出和最终结果也只来自接纳该输入的 Turn。结果会在用量信息可用时返回该 Turn 的用量。排队中的输入被撤回或替换后，本次运行结束，返回 `status: "cancelled"` 和 `input_status: "withdrawn"`。
+回执标识本次提交的输入。Agent 接纳输入后，即使另一客户端开启了后续 Turn，流式输出和最终结果也只来自接纳该输入的 Turn。[委派的工作](../how-it-works/sessions.md#委派的工作)还有结果未到时，进度回复不会结束本次运行。若委派任务需要你答复或授权，CLI 以状态码 `3` 退出。执行 `kuku reply` 时，将 `question.agent` 或 `permission.conversation` 作为 `--agent` 的值。委派者收到结果后会自动继续。结果会在用量信息可用时返回该 Turn 的用量。排队中的输入被撤回或替换后，本次运行结束，返回 `status: "cancelled"` 和 `input_status: "withdrawn"`。
 
 用已提交的 `--command-id` 重试时，返回原始 `receipt`、`replayed: true` 和已知的当前 `input_status`。用 `kuku show <SESSION_ID> --json` 查看 Agent 的当前状态。
 

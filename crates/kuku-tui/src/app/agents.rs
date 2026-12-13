@@ -144,6 +144,7 @@ impl AgentActivities {
                     turn: None,
                     execution_id: None,
                     pending_inputs: 0,
+                    pending_delegations: BTreeMap::new(),
                     admitted_task: None,
                     queued_task: None,
                     question: None,

@@ -132,6 +132,19 @@ impl Run {
                     break self.defer_runtime_log_if_needed(event);
                 }
             }
+            if let RunState::Pending(pending) = &mut self.state
+                && pending.waiting_for_delegation
+            {
+                let session = super::runtime_tools::runtime_session(pending)?;
+                let skills = pending
+                    .skill_registry
+                    .as_ref()
+                    .map_or(&[][..], |registry| registry.names());
+                session
+                    .wait_for_step_input(pending.conversation.as_str(), skills, None)
+                    .await?;
+                pending.waiting_for_delegation = false;
+            }
             let wait_for_job_input = self.job_wait_required()?;
             if wait_for_job_input || !self.slots.is_empty() {
                 if let Some((event, faults)) = self.poll_tool(wait_for_job_input).await? {

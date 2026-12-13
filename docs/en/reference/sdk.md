@@ -82,6 +82,8 @@ The lower-level `Query` `Run` exposes host events through the non-exhaustive `Ui
 
 `AgentConfig` can also set a preset, reasoning effort, service tier, output tokens, instructions, working directory, and Skill options. `AgentConfig.tools` overrides the preset's tool selection. The resolved preset instructions, model pair, and tools are stored when creating or configuring the Agent. Later file edits take effect when the preset is applied again. [Session lifecycle and receipts](../how-it-works/sessions.md)
 
+`Input::new` defaults to `InputSource::User`. Set `Input.source` to `Host(name)`, `External(name)` or `Agent(address)` for host input, an external event or an ordinary Agent message. The runtime reserves `Job`, `Delegation` and `Result` for its own deliveries. Hosts can create an Agent separately, send with `Activation::Enqueue` and choose when to advance it. [Input sources](events.md#input-sources) · [Delegated work](../how-it-works/sessions.md#delegated-work)
+
 `Input.timing` distinguishes `InputTiming::NextStep`, the default, from `InputTiming::NextTurn`. `AgentSnapshot.execution_id` identifies the current execution. `Observation::Live` carries its source Agent, execution identity, Turn and latest committed cursor when the update was published. Use `agent_view` to start observation at the cursor that matches the selected Agent state.
 
 `AgentSnapshot.config` is the requested configuration, and `active_config` records the configuration used by active or waiting execution. Model and reasoning settings can change at the next unprepared model request. Workspace, behavior and tool settings take effect on the next Turn.

@@ -432,51 +432,30 @@ def targeted_delegation(client):
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
         terminal.submit(prompt)
-        create = client.provider.next(prompt)
-        schema = next(tool["input_schema"] for tool in create.request["tools"]
-                      if tool["name"] == "create_agent")
-        assert set(schema["properties"]) == {"address", "instructions", "tools", "connection", "model", "preset", "workspace",
-                                            "reasoning_effort", "service_tier"}
-        create.tool("create_agent", "create-writer", address="writer", tools=[])
-        client.provider.next("create-writer").tool("send_message", "dispatch", to="writer", message=task)
-        first, second = client.provider.next(), client.provider.next()
-        parent, child = (first, second) if "dispatch" in json.dumps(first.request["messages"]) else (second, first)
-        child.expect(task)
-        child_tools = sorted(tool["name"] for tool in child.request.get("tools", []))
-        assert child_tools == ["list_agents", "send_message"], child_tools
+        call = client.provider.next(prompt)
+        schemas = {tool["name"]: tool["input_schema"] for tool in call.request["tools"]}
+        assert set(schemas["delegate"]["properties"]) == {
+            "task", "name", "to", "instructions", "tools", "connection", "model", "preset", "workspace",
+            "reasoning_effort", "service_tier", "values",
+        }
+        assert schemas["delegate"]["required"] == ["task"]
+        assert not schemas["list_agents"]["properties"]
+        parent, child, request = client.provider.delegate(call, "writer", task, tools=[])
+        assert not child.request.get("tools"), "Reply-only delegation exposed tools"
         child_context = json.dumps(child.request["messages"])
-        assert "When sharing a saved value" in child_context
-        assert "collect its reply with list_agents" in child_context
-        assert "Create an idle Agent" not in child_context
         assert "<kuku_memory_guidance>" not in child_context
-        parent.tool("list_agents", "collect", wait_for="writer")
-        waiting = terminal.expect("Agent check · writer · Waiting", also=("Agent writer", "Timeline", "Thinking · None"),
-                                  absent=("· Fast", "· Ultra Fast"))["screen"]
+        parent.text("Waiting for the writer.")
+        terminal.expect("Agent writer", also=("Waiting for the writer.", "Thinking · None"),
+                        absent=("· Fast", "· Ultra Fast"))
         client.provider.assert_idle(0.35)
         child.text(result)
-        collected = client.provider.next("collect")
-        tool = next(block for m in collected.request["messages"] for block in m["content"]
-                    if isinstance(block, dict) and block.get("tool_use_id") == "collect")
-        content = tool["content"]
-        reply, = json.loads(content if isinstance(content, str) else content[0]["text"])
-        assert reply == {"address": "writer", "status": "idle", "last_output": result,
-                         "last_request": {"connection": "test-anthropic", "model": child.request["model"]}}, reply
-        timeline = terminal.expect("Timeline · 3 calls", also=(
-            "Finished · Proof of delivery", "Agent check · writer (Idle, reply available)",
-        ))["screen"]
-        terminal.click_text(timeline, "Timeline")
-        folded = terminal.expect("Timeline · 3 calls", absent=("Agent check · writer (Idle, reply available)",))["screen"]
-        terminal.click_text(folded, "Timeline")
-        checked = terminal.expect("Agent check · writer (Idle, reply available)")["screen"]
-        def target_column(screen):
-            row = next(row for row in screen.splitlines() if "Agent check · writer" in row)
-            return row.index("writer") - row.index("Agent check")
-        assert target_column(waiting) == target_column(checked), checked
-        terminal.click_text(checked, "Timeline")
+        collected = client.provider.delegation_result("writer", request, result)
+        terminal.expect("Agent writer · Result · completed", also=("Proof of delivery",))
         collected.text("Received the delegated document.\n\n```python\nprint('Proof of delivery')\n```")
-        terminal.expect("Received the delegated document.", state="3 tools")
+        terminal.expect("Received the delegated document.", state="1 tool")
         for columns in (44, 100, 174):
-            terminal.request("resize", cols=columns, rows=34)
+            # Keep the delegation, progress, result and final answer visible together.
+            terminal.request("resize", cols=columns, rows=48)
             def aligned_cards():
                 screen = terminal.request("screen")["screen"]
                 agent = next((row for row in screen.splitlines()

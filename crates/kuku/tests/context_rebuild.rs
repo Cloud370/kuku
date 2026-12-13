@@ -59,8 +59,7 @@ fn rebuilds_and_assembles_context_from_events_and_explicit_sources() {
             ts: "2026-05-13T00:00:00Z".to_string(),
             conversation: "main".to_string(),
             text: "inspect".to_string(),
-            from: None,
-            job_delivery: false,
+            source: kuku::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })
@@ -339,8 +338,7 @@ fn rebuilds_multi_group_tool_history_at_crate_boundary() {
             ts: "2026-05-13T00:00:00Z".to_string(),
             conversation: "main".to_string(),
             text: "inspect".to_string(),
-            from: None,
-            job_delivery: false,
+            source: kuku::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })
@@ -488,8 +486,7 @@ fn restores_frozen_prelude_from_fact_event() {
                 ts: "2026-05-18T00:00:01Z".to_string(),
                 conversation: "main".to_string(),
                 text: "inspect".to_string(),
-                from: None,
-                job_delivery: false,
+                source: kuku::InputSource::User,
                 delivery: None,
                 images: Vec::new(),
             },
@@ -611,8 +608,7 @@ fn rebuild_history_replays_non_main_scoped_tool_result() {
                 conversation: "review".to_string(),
                 turn: 1,
                 text: "inspect".to_string(),
-                from: Some("main".to_string()),
-                job_delivery: false,
+                source: kuku::InputSource::Agent("main".to_string()),
                 delivery: None,
                 images: Vec::new(),
             },
@@ -656,7 +652,9 @@ fn rebuild_history_replays_non_main_scoped_tool_result() {
     assert_eq!(
         history,
         vec![
-            CanonicalMessage::user_text("inspect"),
+            CanonicalMessage::user_text(
+                "<kuku_agent_message from=\"main\">\ninspect\n</kuku_agent_message>"
+            ),
             CanonicalMessage::assistant(vec![MessageBlock::ToolUse(ToolUse {
                 id: "toolu_read".to_string(),
                 name: "read_file".to_string(),
@@ -697,8 +695,7 @@ fn rebuild_history_ignores_context_source_facts_and_respects_handoff_cutoff() {
                 ts: "2026-05-18T00:00:01Z".to_string(),
                 conversation: "main".to_string(),
                 text: "old".to_string(),
-                from: None,
-                job_delivery: false,
+                source: kuku::InputSource::User,
                 delivery: None,
                 images: Vec::new(),
             },
@@ -734,8 +731,7 @@ fn rebuild_history_ignores_context_source_facts_and_respects_handoff_cutoff() {
                 ts: "2026-05-18T00:00:04Z".to_string(),
                 conversation: "main".to_string(),
                 text: "new".to_string(),
-                from: None,
-                job_delivery: false,
+                source: kuku::InputSource::User,
                 delivery: None,
                 images: Vec::new(),
             },

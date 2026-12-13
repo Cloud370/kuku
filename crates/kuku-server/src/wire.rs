@@ -8,7 +8,7 @@ use kuku::event::{EventPayload, StoredEvent};
 use kuku::execution::OutputReference;
 use kuku::execution::{ImageMarker, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES};
 use kuku::session::{
-    AgentConfig, AgentSnapshot, Input, InputSource, InputStatus, InputTiming, Receipt, ReplyPreview,
+    AgentConfig, AgentSnapshot, Input, InputStatus, InputTiming, Receipt, ReplyPreview,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -169,7 +169,6 @@ impl Command {
             ));
         }
         let mut input = Input::new(command_id, address, text);
-        input.source = http_input_source();
         input.bootstrap_skill.clone_from(bootstrap_skill);
         input.timing = match timing {
             SendTiming::Steer => InputTiming::NextStep,
@@ -184,10 +183,6 @@ impl Command {
         }
         Ok(Some(input))
     }
-}
-
-pub(crate) fn http_input_source() -> InputSource {
-    InputSource::Host("http".into())
 }
 
 #[derive(Default, Deserialize)]
@@ -241,6 +236,7 @@ pub(crate) fn agent_summary(agent: &AgentSnapshot) -> Value {
         "creation_event_id": agent.creation_event_id,
         "status": agent.status,
         "pending_inputs": agent.pending_inputs,
+        "pending_delegations": agent.pending_delegations,
         "admitted_task": agent.admitted_task,
         "queued_task": agent.queued_task,
         "execution_id": agent.execution_id,
@@ -267,14 +263,13 @@ pub(crate) fn history_entry_for_agent(
             turn,
             ts,
             text,
-            from,
-            job_delivery: false,
+            source,
             delivery,
             images,
             ..
         } => {
-            let mut entry = json!({"ts":ts,"type":"user","turn":turn,"text":text,"from":from});
-            if delivery.as_ref().is_some_and(|delivery| delivery.steering) && from.is_none() {
+            let mut entry = json!({"ts":ts,"type":"user","turn":turn,"text":text,"source":source});
+            if delivery.as_ref().is_some_and(|delivery| delivery.steering) && source.is_user() {
                 entry["steering"] = json!(true);
             }
             if !images.is_empty() {
@@ -812,25 +807,26 @@ mod retry_tests {
     }
 
     #[test]
-    fn history_projects_human_input_and_omits_internal_job_wakes() {
+    fn history_preserves_author_and_purpose_including_job_notifications() {
         let turns = TurnLookup::Closed(Arc::default());
-        let message = |job_delivery| StoredEvent {
+        let message = |source| StoredEvent {
             id: 9,
             payload: EventPayload::MessageUser {
                 ts: "2026-01-01T00:00:00Z".into(),
                 conversation: "main".into(),
                 turn: 7,
                 text: "Input to the model".into(),
-                from: None,
-                job_delivery,
+                source,
                 delivery: None,
                 images: Vec::new(),
             },
         };
-        let entry = history_entry(&message(false), &turns).unwrap();
+        let entry = history_entry(&message(kuku::InputSource::User), &turns).unwrap();
         assert_eq!(entry["type"], "user");
         assert_eq!(entry["ts"], "2026-01-01T00:00:00Z");
-        assert!(history_entry(&message(true), &turns).is_none());
+        assert_eq!(entry["source"], json!({"kind":"user"}));
+        let job = history_entry(&message(kuku::InputSource::Job("job-7".into())), &turns).unwrap();
+        assert_eq!(job["source"], json!({"kind":"job","identity":"job-7"}));
     }
 
     #[test]

@@ -206,9 +206,17 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
                         .rev()
                         .find_map(|e| match &e.payload {
                             EventPayload::MessageUser {
-                                conversation, text, ..
+                                conversation,
+                                text,
+                                source,
+                                delivery,
+                                ..
                             } if conversation == pending.conversation.as_str() => {
-                                Some(text.clone())
+                                Some(crate::context::replay::render_input(
+                                    text,
+                                    source,
+                                    delivery.as_ref(),
+                                ))
                             }
                             _ => None,
                         })
@@ -277,6 +285,19 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
 
         if !has_tool_calls {
             drop(store);
+            // A text-only response can report progress before the requested work arrives.
+            // Keep the same turn and let Run wait with its cancellation state intact.
+            if let Some(execution) = pending.query.runtime_execution
+                && super::provider::runtime_session(&pending, execution)?
+                    .has_pending_delegations(conversation.as_str())?
+            {
+                pending.waiting_for_delegation = true;
+                return Ok(PendingStep::Pending {
+                    pending: Box::new(pending),
+                    slot: None,
+                    event: None,
+                });
+            }
             append_turn_completed(&pending.events_path, &conversation, pending.turn)?;
             pending.flush_runtime_logs();
             let total_usage = Some(crate::provider::types::ProviderUsage {

@@ -26,6 +26,38 @@ export interface AgentConfig {
   output?: RequestedOutput | null;
 }
 
+export type InputSource =
+  | { kind: "user" }
+  | { kind: "host" | "external" | "agent" | "job"; identity: string }
+  | { kind: "delegation"; identity: { agent: string; request: string } }
+  | {
+      kind: "result";
+      identity: {
+        agent: string;
+        request: string;
+        status: "completed" | "failed" | "cancelled" | "withdrawn";
+      };
+    };
+
+export function inputLabel(source: InputSource): string {
+  switch (source.kind) {
+    case "user":
+      return "You";
+    case "host":
+      return `Host ${source.identity}`;
+    case "external":
+      return `External ${source.identity}`;
+    case "agent":
+      return `Agent ${source.identity} · Message`;
+    case "job":
+      return `Job ${source.identity}`;
+    case "delegation":
+      return `Agent ${source.identity.agent} · Task · ${source.identity.request}`;
+    case "result":
+      return `Agent ${source.identity.agent} · Result · ${source.identity.status} · ${source.identity.request}`;
+  }
+}
+
 export type SendTiming = "steer" | "next_turn";
 
 export type Command =
@@ -73,6 +105,7 @@ export interface AgentSummary {
   turn: number | null;
   execution_id: number | null;
   pending_inputs: number;
+  pending_delegations: Record<string, string>;
 }
 
 type RequestedOutput = "text" | "image";
@@ -134,6 +167,7 @@ export interface Snapshot {
     config: AgentConfig;
     turn: number | null;
     job_cleanup_reviews?: string[];
+    pending_delegations?: Record<string, string>;
     last_error: string | null;
     permission: PermissionRequest | null;
     question: QuestionRequest | null;
@@ -141,7 +175,7 @@ export interface Snapshot {
   };
   pending: {
     receipt: Receipt;
-    input: { text: string; timing?: "next_step" | "next_turn" };
+    input: { text: string; source: InputSource; timing?: "next_step" | "next_turn" };
   }[];
   selection: ModelSelection | null;
   selection_error?: { code: string; message: string } | null;
@@ -168,7 +202,7 @@ export type ToolResult = {
 };
 export type Entry = EntryBase &
   (
-    | { type: "user"; text: string; command_id?: string }
+    | { type: "user"; text: string; source: InputSource; command_id?: string }
     | { type: "assistant"; text?: string | null; thinking?: string | null; request_id?: string }
     | ToolCall
     | ToolResult

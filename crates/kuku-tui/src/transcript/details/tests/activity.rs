@@ -189,7 +189,7 @@ fn oversized_inspections_show_the_latest_bounded_result_for_every_read_only_tool
                     "read_file" => journal.read(7, "main", &expected),
                     "list_agents" => journal.tool(tool, json!({}), json!({
                         "status":"ok", "summary":"session operation committed",
-                        "structured":[{"address":expected,"status":"idle","last_output":"raw-inspection-data"}]
+                        "structured":[{"address":expected,"status":"idle","reply_available":true}]
                     })),
                     "query_session" => {
                         expected = format!("{index} events matched");
@@ -362,7 +362,7 @@ fn reading_freezes_the_automatic_group_even_when_newer_history_arrives() {
     journal.push(
         7,
         "main",
-        json!({"type":"user","text":"Inspect the files."}),
+        json!({"type":"user","source":{"kind":"user"},"text":"Inspect the files."}),
     );
     for path in ["first.txt", "second.txt", "third.txt"] {
         journal.read(7, "main", path);
@@ -997,7 +997,11 @@ fn loading_older_history_keeps_a_visible_batch_and_the_card_after_it() {
         );
     }
     let recent = journal.0.len();
-    journal.push(7, "main", json!({"type":"user","text":"Review files."}));
+    journal.push(
+        7,
+        "main",
+        json!({"type":"user","source":{"kind":"user"},"text":"Review files."}),
+    );
     let count = MAX_RECORDS - HISTORY_PAGE / 2;
     for index in 0..count {
         journal.read(7, "main", &format!("sample-{index}.txt"));
@@ -1005,7 +1009,7 @@ fn loading_older_history_keeps_a_visible_batch_and_the_card_after_it() {
     journal.push(
         7,
         "main",
-        json!({"type":"user","text":"Show me the findings."}),
+        json!({"type":"user","source":{"kind":"user"},"text":"Show me the findings."}),
     );
     let latest = journal.0.split_off(recent);
     let cursor = latest[0].id;
@@ -1052,7 +1056,11 @@ fn loading_an_earlier_batch_prefix_keeps_the_reader_at_the_visible_calls() {
     let boundary = journal.0.len();
     journal.read(7, "main", "notes.txt");
     edit(&mut journal, "currently-visible.txt");
-    journal.push(8, "main", json!({"type":"user","text":"Show the results."}));
+    journal.push(
+        8,
+        "main",
+        json!({"type":"user","source":{"kind":"user"},"text":"Show the results."}),
+    );
     let recent = journal.0.split_off(boundary);
     let before = recent[0].id;
     let mut transcript = Transcript::default();
@@ -1100,7 +1108,11 @@ fn loading_earlier_actions_keeps_a_folded_read_batch_visible() {
     for index in 0..4 {
         journal.read(7, "main", &format!("reference-{index}.txt"));
     }
-    journal.push(8, "main", json!({"type":"user","text":"Show the results."}));
+    journal.push(
+        8,
+        "main",
+        json!({"type":"user","source":{"kind":"user"},"text":"Show the results."}),
+    );
     let recent = journal.0.split_off(boundary);
     let mut transcript = Transcript::default();
     transcript.replace_recent(HistoryPage {

@@ -109,8 +109,7 @@ async fn interrupted_open_tool_blocks_resume_without_fake_result() {
             ts: "2026-06-06T00:00:02Z".to_string(),
             conversation: "main".to_string(),
             text: "run interrupted command".to_string(),
-            from: None,
-            job_delivery: false,
+            source: kuku::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })

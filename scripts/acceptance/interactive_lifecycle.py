@@ -117,8 +117,7 @@ def background_job_timeout(client):
         terminal.expect(f"Waiting for {job_id}")
         finished = client.provider.next("wait-bounded-command")
         assert "timed out" in finished.tool_result("wait-bounded-command")["content"].lower()
-        assert all("<kuku_job_result>" not in json.dumps(message["content"])
-                   for message in finished.request["messages"] if message["role"] == "user"), (
+        assert all(f'<kuku_job_result id="{job_id}">' not in text for text in finished.user_texts()), (
             "Job outcome was delivered twice"
         )
         finished.text(final)

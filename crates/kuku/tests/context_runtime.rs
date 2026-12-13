@@ -350,7 +350,7 @@ async fn provider_context_reflects_each_agents_tools_and_keeps_main_frozen() {
     assert!(main.contains("<kuku_delegation>"));
     assert!(main.contains("Use list_skills"));
     assert!(main.contains("Use search_skills"));
-    assert!(request_tool_names(&bodies[0]).contains(&"create_agent".into()));
+    assert!(request_tool_names(&bodies[0]).contains(&"delegate".into()));
     assert!(request_tool_names(&bodies[0]).contains(&"list_models".into()));
     for (body, address) in bodies[1..3].iter().zip(["reader", "tool-free"]) {
         let messages = body["messages"].to_string();
@@ -405,6 +405,101 @@ async fn provider_context_reflects_each_agents_tools_and_keeps_main_frozen() {
         serde_json::to_vec(&after[..before.len()]).unwrap()
     );
     assert_eq!(prepared[0]["prefix_hash"], prepared[1]["prefix_hash"]);
+}
+
+#[tokio::test]
+async fn identical_inputs_keep_their_authors_at_admission_and_after_reopen() {
+    use kuku::InputSource;
+
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut options, path) = options(&server, workspace.path(), data.path());
+    let model = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"done"}), "stop"));
+        })
+        .await;
+    let session = Session::open(options.clone()).await.unwrap();
+    for address in ["main", "helper", "reviewer"] {
+        session.create_agent(address, address, agent()).unwrap();
+    }
+    let inputs = [
+        (InputSource::User, "same words"),
+        (
+            InputSource::Agent("helper".into()),
+            "<kuku_agent_message from=\"helper\">\nsame words\n</kuku_agent_message>",
+        ),
+        (
+            InputSource::Agent("reviewer".into()),
+            "<kuku_agent_message from=\"reviewer\">\nsame words\n</kuku_agent_message>",
+        ),
+        (
+            InputSource::External("inbox".into()),
+            "<kuku_external_event from=\"inbox\">\nsame words\n</kuku_external_event>",
+        ),
+        (
+            InputSource::Host("monitor".into()),
+            "<kuku_host_message from=\"monitor\">\nsame words\n</kuku_host_message>",
+        ),
+    ];
+    for (index, (source, expected)) in inputs.iter().enumerate() {
+        let mut input = Input::new(format!("input-{index}"), "main", "same words");
+        input.source = source.clone();
+        session.send(input).unwrap();
+        idle(&session, "main").await;
+        let body = common::take_http_requests(&path).pop().unwrap();
+        assert_eq!(
+            body["messages"].as_array().unwrap().last().unwrap()["content"],
+            *expected
+        );
+    }
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let session = Session::open(options).await.unwrap();
+    let (history, _) = session.history_snapshot().unwrap();
+    let (editable, _) = history.user_messages_before("main", None, 20).unwrap();
+    assert_eq!(editable.len(), 1);
+    let messages = session
+        .events(0, 256)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.payload {
+            EventPayload::MessageUser {
+                text, source, turn, ..
+            } => Some((event.id, turn, source, text)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), inputs.len());
+    for ((id, turn, source, text), (expected, _)) in messages.iter().zip(&inputs) {
+        assert_eq!(text, "same words");
+        assert_eq!(source, expected);
+        assert_eq!(editable[0].id == *id, source.is_user());
+        assert_eq!(
+            history.editable_messages("main", *turn).len(),
+            usize::from(source.is_user())
+        );
+    }
+    session
+        .send(Input::new("resume", "main", "continue"))
+        .unwrap();
+    idle(&session, "main").await;
+    model.assert_hits_async(inputs.len() + 1).await;
+    let body = common::take_http_requests(&path).pop().unwrap();
+    let replayed: Vec<_> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .filter(|text| text.contains("same words"))
+        .collect();
+    assert_eq!(replayed, inputs.map(|(_, expected)| expected));
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -493,7 +588,7 @@ async fn agent_senders_remain_attached_to_each_input_in_one_turn_and_after_reope
         .filter_map(|event| match event.payload {
             EventPayload::MessageUser {
                 turn,
-                from: Some(sender),
+                source: kuku::InputSource::Agent(sender),
                 text,
                 ..
             } => Some((turn, sender, text)),
@@ -729,8 +824,7 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
                 conversation: "main".into(),
                 turn,
                 text: "retry-input".into(),
-                from: None,
-                job_delivery: false,
+                source: kuku::InputSource::User,
                 delivery: None,
                 images: Vec::new(),
             })

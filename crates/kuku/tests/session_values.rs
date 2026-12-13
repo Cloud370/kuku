@@ -147,6 +147,17 @@ async fn original_value_survives_name_replacement_in_a_durable_child_input() {
     reopened.advance("child").unwrap();
     let settled = runtime_record(&reopened, "child", "turn_settled").await;
     assert_eq!("verified original reference", settled["output"]);
+    assert!(
+        reopened
+            .events(0, 128)
+            .unwrap()
+            .iter()
+            .any(|event| matches!(
+                &event.payload,
+                EventPayload::MessageUser { text, delivery: Some(delivery), .. }
+                    if text == READ_TASK && delivery.values == values
+            ))
+    );
     reopened.close().await.unwrap();
 }
 
@@ -325,6 +336,10 @@ impl ModelAdapter for ReferenceReader {
                     .find(|text| text.contains(READ_TASK))
                     .expect("model request contains the delivered input");
                 assert_eq!(self.name.is_none(), user.contains(&self.reference.id));
+                assert_eq!(
+                    usize::from(self.name.is_none()),
+                    user.matches("<kuku_output_refs>").count()
+                );
                 assert!(!user.contains(ORIGINAL));
                 assert!(!user.contains(REPLACEMENT));
                 let args = match self.name {

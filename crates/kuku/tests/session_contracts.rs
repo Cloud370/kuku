@@ -104,7 +104,10 @@ struct BatchPolicy;
 impl ToolAuthorizer for BatchPolicy {
     fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
         assert_eq!("main", action.agent);
-        assert_eq!(InputSource::Host("local".into()), action.source);
+        assert_eq!(InputSource::User, action.source);
+        if matches!(action.tool_call_id.as_str(), "first-auto" | "second-auto") {
+            assert!(action.args["name"].as_str().unwrap().starts_with("agent-"));
+        }
         Ok(if action.tool_call_id == "denied" {
             AuthorizationDecision::Deny
         } else {
@@ -387,7 +390,7 @@ async fn run_js_reports_the_real_native_program_when_launch_fails() {
 }
 
 #[tokio::test]
-async fn create_agent_uses_default_routing_and_rejects_invalid_tool_configuration() {
+async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -395,125 +398,107 @@ async fn create_agent_uses_default_routing_and_rejects_invalid_tool_configuratio
         &server,
         |request| {
             let body = request_body(request);
-            let create = body["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|tool| tool["function"]["name"] == "create_agent")
-                .expect("create_agent tool definition");
-            let schema = &create["function"]["parameters"];
+            if body["model"] != "parent-override" || tool_count(request) != 0 {
+                return false;
+            }
+            let tools = body["tools"].as_array().unwrap();
+            let definition = |name: &str| {
+                tools.iter().find(|tool| tool["function"]["name"] == name).unwrap()
+            };
+            let delegate = &definition("delegate")["function"];
+            let schema = &delegate["parameters"];
             let properties = &schema["properties"];
             let context = body["messages"].to_string();
-            tool_count(request) == 0
-                && schema["required"] == json!(["address"])
+            schema["required"] == json!(["task"])
+                && schema["additionalProperties"] == false
                 && properties["model"]["description"]
                     .as_str()
                     .is_some_and(|text| text.contains("list_models"))
-                && properties.as_object().unwrap().len() == 9
-                && properties["model"]["type"] == "string"
+                && properties["to"]["type"] == "string"
+                && properties["name"]["type"] == "string"
+                && properties["values"]["type"] == "array"
                 && properties["reasoning_effort"]["type"] == "string"
                 && properties["service_tier"]["type"] == "string"
-                && properties["tools"]["description"].as_str().is_some_and(|text| {
-                    text.starts_with("Normally omit this field")
-                        && text.contains("without a preset, all tools available to it")
-                        && text.contains("send_message and list_agents")
-                        && text.contains("empty array gives only the two messaging tools")
-                })
+                && properties["tools"]["description"].as_str()
+                    .is_some_and(|text| text.contains("exactly those tools"))
+                && definition("list_agents")["function"]["parameters"]["properties"] == json!({})
                 && !context.contains("<kuku_models>")
                 && context.contains("Omit both connection and model to use the preset or Session default")
                 && context.contains("For ordinary delegation, leave `tools` unset")
                 && context.contains("Set `preset` only when you want a specific Agent preset")
                 && context.contains("Image input is unsupported by the model. The view_image tool is unavailable.")
                 && context.contains("only when the user explicitly asks for that tier")
-                && context.contains("collect its reply with list_agents")
-                && create["function"]["description"].as_str().is_some_and(|text| {
-                    text.contains("idle Agent") && text.contains("successful creation receipt")
-                })
-                && context.contains("Handle a creation error before dispatch")
+                && context.contains("The result returns automatically")
+                && delegate["description"].as_str().is_some_and(|text| text.contains("one call"))
         },
         response(
             json!({"tool_calls":[
-                tool("default", "create_agent", json!({
-                    "address":"reviewer","instructions":"Review code for defects.",
-                    "preset":"","workspace":"","tools":[]
+                tool("default", "delegate", json!({
+                    "name":"reviewer","task":"Review the changes.","instructions":"Review code for defects.",
+                    "preset":"","workspace":"","tools":[],"values":["patch"]
                 })),
-                tool("wrong-route", "create_agent", json!({"address":"second-reviewer","connection":"invalid","model":"session-contract"})),
-                tool("conflicting-tools", "create_agent", json!({
-                    "address":"blocked-reviewer","no_agents":true,"tools":["read_file","send_message"]
+                tool("wrong-route", "delegate", json!({"name":"second-reviewer","task":"wrong route","connection":"invalid","model":"session-contract"})),
+                tool("conflicting-tools", "delegate", json!({
+                    "name":"blocked-reviewer","task":"bad config","no_agents":true,"tools":["read_file","send_message"]
                 })),
-                tool("denied", "create_agent", json!({"address":"unauthorized-reviewer"})),
-                tool("invalid-address", "create_agent", json!({"address":"review/team"})),
-                tool("unknown-preset", "create_agent", json!({"address":"no-preset","preset":"unknown"}))
+                tool("denied", "delegate", json!({"name":"unauthorized-reviewer","task":"denied"})),
+                tool("invalid-address", "delegate", json!({"name":"review/team","task":"bad address"})),
+                tool("unknown-preset", "delegate", json!({"name":"no-preset","task":"bad preset","preset":"unknown"})),
+                tool("correct-route", "delegate", json!({"name":"second-reviewer","task":"Review B.","connection":"openai","model":"session-contract","reasoning_effort":"high","service_tier":"flex"})),
+                tool("review-preset", "delegate", json!({"name":"preset-reviewer","task":"Review C.","preset":"review"})),
+                tool("first-auto", "delegate", json!({"task":"Review D."})),
+                tool("second-auto", "delegate", json!({"task":"Review E."})),
+                tool("duplicate", "delegate", json!({"name":"reviewer","task":"Do not deliver this."})),
+                tool("reuse", "delegate", json!({"to":"reviewer","task":"Review F."})),
+                tool("missing", "delegate", json!({"to":"missing-reviewer","task":"Do not create."})),
+                tool("bad-values", "delegate", json!({"name":"bad-values","task":"Do not create.","values":["patch","patch"]})),
+                tool("bad-list", "list_agents", json!({"to":"reviewer"})),
+                tool("overview", "list_agents", json!({}))
             ]}),
             "tool_calls",
         ),
     )
     .await;
-    let corrected = fixture(
+    let workers = fixture(
         &server,
         |request| {
             let body = request_body(request);
-            let messages = body["messages"].as_array().unwrap();
-            let content = |call_id: &str| {
-                messages
-                    .iter()
-                    .find(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
-                    .and_then(|message| message["content"].as_str())
-                    .unwrap_or_default()
-            };
-            let created = serde_json::from_str::<Value>(content("default")).unwrap_or_default();
-            tool_count(request) == 6
-                && created["initial_status"] == "idle"
-                && created["workspace"].is_string()
-                && created["effective_tools"] == json!(["send_message", "list_agents"])
-                && created["model_selection"]["input_modalities"] == json!(["text", "image"])
-                && created["model_selection"]["output_modalities"] == json!(["text"])
-                && created["model_selection"]["effective_input_modalities"] == json!(["text", "image"])
-                && created["model_selection"]["image_input"] == "supported"
-                && content("unknown-preset").contains("Available examples:")
-                && content("unknown-preset").contains("review")
-                && content("wrong-route").contains("is not configured")
-                && content("conflicting-tools").contains("unknown field `no_agents`")
-                && content("invalid-address").contains("must be flat")
-                && content("denied").contains("not dispatched")
+            body["model"] == "session-contract"
+                && body["messages"].as_array().unwrap().iter().any(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("kind=\"request\""))
+                })
         },
-        response(
-            json!({"tool_calls":[
-                tool("correct-route", "create_agent", json!({"address":"second-reviewer","connection":"openai","model":"session-contract","reasoning_effort":"high","service_tier":"flex"})),
-                tool("review-preset", "create_agent", json!({"address":"preset-reviewer","preset":"review"}))
-            ]}),
-            "tool_calls",
-        ),
+        response(json!({"content":"REVIEW_REPLY_OK"}), "stop"),
+    )
+    .await;
+    let _progress = fixture(
+        &server,
+        |request| {
+            let body = request_body(request);
+            body["model"] == "parent-override"
+                && tool_count(request) > 0
+                && body["messages"]
+                    .to_string()
+                    .matches("REVIEW_REPLY_OK")
+                    .count()
+                    < 6
+        },
+        response(json!({"content":"Review in progress."}), "stop"),
     )
     .await;
     let last = fixture(
         &server,
         |request| {
             let body = request_body(request);
-            let parsed = |id| {
-                body["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|item| item["tool_call_id"] == id)
-                    .and_then(|item| serde_json::from_str::<Value>(item["content"].as_str()?).ok())
-                    .unwrap_or_default()
-            };
-            let defaults = parsed("correct-route");
-            let preset = parsed("review-preset");
-            tool_count(request) == 8
-                && defaults["effective_tools"].as_array().is_some_and(|tools| {
-                    tools.contains(&json!("create_agent"))
-                        && tools.contains(&json!("read_file"))
-                        && tools.contains(&json!("run_command"))
-                })
-                && preset["model_selection"]["preset"] == "review"
-                && preset["effective_tools"].as_array().is_some_and(|tools| {
-                    tools.contains(&json!("read_file"))
-                        && tools.contains(&json!("send_message"))
-                        && tools.contains(&json!("list_agents"))
-                        && !tools.contains(&json!("run_command"))
-                })
+            body["model"] == "parent-override"
+                && body["messages"]
+                    .to_string()
+                    .matches("REVIEW_REPLY_OK")
+                    .count()
+                    == 6
         },
         response(json!({"content":"Reviewers configured."}), "stop"),
     )
@@ -574,15 +559,132 @@ async fn create_agent_uses_default_routing_and_rejects_invalid_tool_configuratio
         .unwrap_err();
     assert!(mistake.to_string().contains("preset 'flex' was not found"));
     assert!(session.agent("mistaken-reviewer").is_err());
+    let patch = session
+        .save_named_value(
+            "main",
+            "patch",
+            kuku::NamedValueSource::Text("diff".into()),
+            false,
+        )
+        .await
+        .unwrap();
     session
-        .send(Input::new("input", "main", "Configure two reviewers"))
+        .send(Input::new("input", "main", "Delegate the reviews"))
         .unwrap();
     let state = idle(&session).await;
+    let events = EventStore::replay(session.events_path()).unwrap();
+    let mut results = BTreeMap::new();
+    for event in &events {
+        if let EventPayload::ToolResult {
+            tool_call_id,
+            status,
+            model_content,
+            structured,
+            ..
+        } = &event.payload
+        {
+            results.insert(
+                tool_call_id.as_str(),
+                (status.as_str(), model_content.as_str(), structured.as_ref()),
+            );
+        }
+    }
+    let parsed = |id: &str| {
+        let (status, content, structured) = results[id];
+        assert_eq!("ok", status, "{id} failed: {content}");
+        let info = structured.unwrap();
+        if info.get("request").is_some() {
+            let summary: Value = serde_json::from_str(content).unwrap();
+            for key in ["agent", "request", "created", "result_delivery"] {
+                assert_eq!(info[key], summary[key]);
+            }
+            assert_eq!(
+                info["model_selection"]["model"],
+                summary["model_selection"]["model"]
+            );
+            assert!(summary.get("effective_tools").is_none());
+        }
+        info
+    };
+    let created = parsed("default");
+    assert_eq!("reviewer", created["agent"]);
+    assert_eq!(true, created["created"]);
+    assert_eq!("automatic", created["result_delivery"]);
+    assert!(created["workspace"].is_string());
+    assert_eq!(json!([]), created["effective_tools"]);
     assert_eq!(
-        Some("Reviewers configured."),
-        state.last_output.as_deref(),
-        "{:?}",
-        state.last_error
+        json!(["text", "image"]),
+        created["model_selection"]["input_modalities"]
+    );
+    assert_eq!(
+        json!(["text"]),
+        created["model_selection"]["output_modalities"]
+    );
+    assert_eq!(
+        json!(["text", "image"]),
+        created["model_selection"]["effective_input_modalities"]
+    );
+    assert_eq!("supported", created["model_selection"]["image_input"]);
+    let reused = parsed("reuse");
+    assert_eq!("reviewer", reused["agent"]);
+    assert_eq!(false, reused["created"]);
+    assert_ne!(created["request"], reused["request"]);
+    let auto = parsed("first-auto");
+    assert!(auto["agent"].as_str().unwrap().starts_with("agent-"));
+    assert_ne!(auto["agent"], parsed("second-auto")["agent"]);
+    let receipt = session
+        .receipt(auto["request"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.event_id, auto["event_id"]);
+    assert_eq!(receipt.agent, auto["agent"]);
+    let defaults = parsed("correct-route");
+    let tools = defaults["effective_tools"].as_array().unwrap();
+    for name in ["delegate", "read_file", "run_command"] {
+        assert!(tools.contains(&json!(name)), "{tools:?}");
+    }
+    let preset = parsed("review-preset");
+    assert_eq!("review", preset["model_selection"]["preset"]);
+    let tools = preset["effective_tools"].as_array().unwrap();
+    assert!(tools.contains(&json!("read_file")));
+    for name in ["send_message", "list_agents", "run_command"] {
+        assert!(!tools.contains(&json!(name)), "{tools:?}");
+    }
+    for (id, reason) in [
+        ("unknown-preset", "Available examples:"),
+        ("wrong-route", "is not configured"),
+        ("conflicting-tools", "unknown field `no_agents`"),
+        ("invalid-address", "must be flat"),
+        ("denied", "not dispatched"),
+        ("duplicate", "already retained"),
+        ("bad-values", "more than once"),
+        ("bad-list", "takes no arguments"),
+    ] {
+        assert!(results[id].1.contains(reason), "{id}: {:?}", results[id]);
+    }
+    assert_eq!("error", results["missing"].0);
+    assert_eq!(6, parsed("overview").as_array().unwrap().len());
+    assert!(session.agent("missing-reviewer").is_err());
+    assert!(session.agent("bad-values").is_err());
+    assert_eq!(state.last_output.as_deref(), Some("Reviewers configured."));
+    assert!(state.pending_delegations.is_empty());
+    assert!(
+        session
+            .read_agent_output(
+                "reviewer",
+                &patch.reference.id,
+                &kuku::OutputRead::default()
+            )
+            .is_ok()
+    );
+    assert!(
+        session
+            .read_agent_output(
+                "second-reviewer",
+                &patch.reference.id,
+                &kuku::OutputRead::default()
+            )
+            .is_err()
     );
     let parent = session.agent_selection("main").unwrap();
     assert_eq!("parent-override", parent.model);
@@ -608,16 +710,13 @@ async fn create_agent_uses_default_routing_and_rejects_invalid_tool_configuratio
     assert_eq!(Some("flex"), selected.settings.service_tier.as_deref());
     assert_eq!(None, reviewer.config.max_output_tokens);
     assert!(!reviewer.config.no_agents);
-    assert_eq!(
-        Some(vec!["send_message".into(), "list_agents".into()]),
-        reviewer.config.tools
-    );
+    assert_eq!(Some(vec![]), reviewer.config.tools);
     assert!(session.agent("blocked-reviewer").is_err());
     assert!(session.agent("unauthorized-reviewer").is_err());
     assert!(session.agent("review/team").is_err());
     session.close().await.unwrap();
     first.assert_hits_async(1).await;
-    corrected.assert_hits_async(1).await;
+    workers.assert_hits_async(6).await;
     last.assert_hits_async(1).await;
 }
 

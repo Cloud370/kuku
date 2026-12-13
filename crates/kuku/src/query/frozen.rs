@@ -282,61 +282,13 @@ pub(super) async fn prepare(
             .iter()
             .rposition(|entry| entry.origin == MessageOrigin::Input)
     } else if pending.query.skip_user_message {
-        let source_turn = pending.query.resume_input_turn.unwrap_or(pending.turn);
-        let input_is_present = messages.iter().any(|admitted| {
-            admitted.origin == MessageOrigin::Input
-                && (admitted.turn == pending.turn || admitted.turn == source_turn)
-        });
-        let mut source_sender = None;
-        let mut source_images = Vec::new();
-        let admitted_at = if input_is_present {
-            0
-        } else {
-            let mut admitted_at = None;
-            EventStore::visit_after_path(
-                &pending.events_path,
-                source_turn.saturating_sub(1),
-                |event| {
-                    if let EventPayload::MessageUser {
-                        turn,
-                        conversation,
-                        text,
-                        from,
-                        images,
-                        ..
-                    } = event.payload
-                    {
-                        if admitted_at.is_none()
-                            && turn == source_turn
-                            && conversation == pending.conversation.as_str()
-                            && text == pending.query.prompt
-                        {
-                            admitted_at = Some(event.id);
-                            source_sender = from;
-                            source_images = images;
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
-            admitted_at.unwrap_or(cursor.after)
-        };
-        let prompt = source_sender
-            .map(|from| crate::context::replay::render_agent_message(&pending.query.prompt, &from));
-        let index = resumed_current_input(
+        resumed_current_input(
             &mut messages,
             pending.turn,
             pending.query.resume_input_turn,
-            prompt.as_deref().unwrap_or(&pending.query.prompt),
-            admitted_at,
-        );
-        if let Some(index) = index {
-            messages[index]
-                .message
-                .blocks
-                .extend(source_images.into_iter().map(MessageBlock::InputImage));
-        }
-        index
+            &pending.events_path,
+            pending.conversation.as_str(),
+        )?
     } else {
         messages.iter().rposition(|admitted| {
             admitted.turn == pending.turn && admitted.origin == MessageOrigin::Input
@@ -885,29 +837,55 @@ fn resumed_current_input(
     messages: &mut Vec<AdmittedMessage>,
     current_turn: u64,
     source_turn: Option<u64>,
-    prompt: &str,
-    admitted_at: u64,
-) -> Option<usize> {
+    events_path: &std::path::Path,
+    agent: &str,
+) -> Result<Option<usize>> {
+    let source_turn = source_turn.unwrap_or(current_turn);
     if let Some(index) = messages.iter().rposition(|admitted| {
-        admitted.turn == current_turn && admitted.origin == MessageOrigin::Input
+        admitted.origin == MessageOrigin::Input
+            && (admitted.turn == current_turn || admitted.turn == source_turn)
     }) {
-        return Some(index);
+        return Ok(Some(index));
     }
-    if let Some(source_turn) = source_turn {
-        if let Some(index) = messages.iter().rposition(|admitted| {
-            admitted.turn == source_turn && admitted.origin == MessageOrigin::Input
-        }) {
-            return Some(index);
+
+    // A compaction may have removed this Turn. Recover the last admitted input
+    // by event order, since different senders can submit identical text.
+    let mut restored = None;
+    EventStore::visit_after_path(events_path, source_turn.saturating_sub(1), |event| {
+        if let EventPayload::MessageUser {
+            turn,
+            conversation,
+            text,
+            source,
+            delivery,
+            images,
+            ..
+        } = event.payload
+            && turn == source_turn
+            && conversation == agent
+        {
+            restored = Some((event.id, text, source, delivery, images));
         }
-    }
-    let turn = source_turn.unwrap_or(current_turn);
+        Ok(())
+    })?;
+    let Some((admitted_at, text, source, delivery, images)) = restored else {
+        return Ok(None);
+    };
+    let mut message = CanonicalMessage::user_text(crate::context::replay::render_input(
+        &text,
+        &source,
+        delivery.as_ref(),
+    ));
+    message
+        .blocks
+        .extend(images.into_iter().map(MessageBlock::InputImage));
     messages.push(AdmittedMessage {
-        turn,
+        turn: source_turn,
         origin: MessageOrigin::Input,
-        message: CanonicalMessage::user_text(prompt.to_owned()),
+        message,
         admitted_at,
     });
-    Some(messages.len() - 1)
+    Ok(Some(messages.len() - 1))
 }
 
 fn custom_project_policy_has_date(segment: &FrozenSegment, current_date: &str) -> bool {

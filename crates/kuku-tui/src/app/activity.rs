@@ -669,9 +669,6 @@ impl App {
                         entry.as_deref(),
                         tool_call_id,
                     );
-                    if operation.as_deref() == Some("inputs_accepted") {
-                        pane.record_submission(id, SubmissionStatus::Accepted);
-                    }
                 }
                 let mut jobs_changed =
                     same_agent && operation.as_deref() == Some("job_output_published");
@@ -682,7 +679,8 @@ impl App {
                                 .details
                                 .get("structured")
                                 .is_some_and(|facts| facts["kind"] == "job"));
-                    if entry.kind == HistoryKind::User {
+                    if entry.is_user_input() {
+                        pane.record_submission(id, SubmissionStatus::Accepted);
                         pane.remember_history_entry(&entry);
                     }
                     pane.transcript.apply(*entry, pane.execution);
@@ -809,10 +807,10 @@ impl App {
     pub(crate) fn input_status(&self) -> InputActivity {
         let pane = self.pane();
         let queued = pane.snapshot.as_ref().map_or(0, |snapshot| {
-            let job_notices = snapshot.pending.iter().filter(|entry|
-                matches!(&entry.input.source, kuku_client::InputSource::External(source) if source == "session_job")
-            ).count();
-            snapshot.agent.pending_inputs.saturating_sub(job_notices + pane.deliveries.hidden_queue_count(snapshot))
+            snapshot
+                .agent
+                .pending_inputs
+                .saturating_sub(pane.deliveries.hidden_queue_count(snapshot))
         });
         let mut rejected = false;
         let pending = self.pending.values().find_map(|item| {

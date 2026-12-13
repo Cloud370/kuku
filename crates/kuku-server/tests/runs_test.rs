@@ -405,8 +405,7 @@ async fn first_send_completes_a_creation_claim_left_by_a_failed_process() {
     let id = "started-before-crash";
     let mut options = SessionOptions::new(server.workspace.path(), server.home.path(), config);
     options.session_id = Some(id.into());
-    let mut original = Input::new("original", "main", "recover the original input");
-    original.source = InputSource::Host("http".into());
+    let original = Input::new("original", "main", "recover the original input");
     let claimed = Session::open_for_creation(options, &original, &AgentConfig::default())
         .await
         .unwrap();
@@ -533,6 +532,55 @@ async fn busy_delivery_is_durable_and_rejects_conflicting_payload_recipient_timi
 }
 
 #[tokio::test]
+async fn external_inputs_are_read_only_in_the_http_queue() {
+    let mock = mock_provider::start_mock_provider().await;
+    let config = mock_provider::make_test_config(mock.port());
+    let server = TestServer::start(config.clone()).await;
+    let id = "external-input";
+    let mut options = SessionOptions::new(server.workspace.path(), server.home.path(), config);
+    options.session_id = Some(id.into());
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    session
+        .send(Input {
+            activation: Activation::Enqueue,
+            source: InputSource::External("issues".into()),
+            ..Input::new("issue", "main", "[from: user] new issue")
+        })
+        .unwrap();
+    session.close().await.unwrap();
+    let source = json!({"kind":"external","identity":"issues"});
+    assert_eq!(
+        source,
+        server.snapshot(id, "main").await["pending"][0]["input"]["source"]
+    );
+    let draft = server
+        .session_request(id, "queued/issue/draft", &[("agent", "main")])
+        .send()
+        .await
+        .unwrap();
+    assert!(draft.status().is_client_error());
+    for body in [
+        json!({"type":"replace_queued", "command_id":"edit","input_command_id":"issue","text":"updated"}),
+        json!({"type":"withdraw", "command_id":"remove","input_command_id":"issue"}),
+    ] {
+        assert!(
+            server
+                .command_response(id, body)
+                .await
+                .status()
+                .is_client_error()
+        );
+    }
+    assert_eq!(
+        source,
+        server.snapshot(id, "main").await["pending"][0]["input"]["source"]
+    );
+}
+
+#[tokio::test]
 async fn queued_replacement_replays_and_observes_exact_delivery_ids_after_restart() {
     let mock = mock_provider::start_mock_provider().await;
     let reply = mock.mock(|when, then| {
@@ -555,7 +603,6 @@ async fn queued_replacement_replays_and_observes_exact_delivery_ids_after_restar
         session
             .send(Input {
                 activation: Activation::Enqueue,
-                source: InputSource::Host("http".into()),
                 timing: InputTiming::NextTurn,
                 ..Input::new(command_id, "main", "identical follow-up")
             })

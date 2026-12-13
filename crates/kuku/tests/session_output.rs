@@ -390,7 +390,7 @@ async fn model_reads_and_searches_retained_command_output_without_consuming_ui_r
     assert_eq!(3, actions.len());
     for (action, requested_limit) in actions.into_iter().zip([None, Some(u64::MAX), Some(8192)]) {
         assert_eq!("main", action.agent);
-        assert_eq!(InputSource::Host("local".into()), action.source);
+        assert_eq!(InputSource::User, action.source);
         assert_eq!(id, action.args["id"]);
         assert_eq!(requested_limit, action.args["limit"].as_u64());
         assert_eq!(
