@@ -102,6 +102,8 @@ pub struct MessageDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
+    /// Review or correct project learning without sending another model input.
+    Memory { action: kuku::memory::MemoryAction },
     /// Deliver one input and optionally establish the Session and its initial Agent.
     Send {
         /// Original user input.
@@ -156,6 +158,11 @@ pub enum Action {
         request_id: String,
         /// The user's answer.
         text: String,
+    },
+    /// Request the one typing extension for a timed question.
+    ExtendQuestion {
+        /// The question whose answer the user has begun editing.
+        request_id: String,
     },
     /// Decide one exact authorization request.
     ReplyPermission {
@@ -288,8 +295,9 @@ pub struct AgentSummary {
     pub admitted_task: Option<String>,
     /// Excerpt of the most recent task input still in the queue.
     pub queued_task: Option<String>,
-    /// Matching durable question if the Agent is awaiting an answer.
-    pub question: Option<QuestionRequest>,
+    /// Outstanding questions, including optional ones after delivery.
+    #[serde(default)]
+    pub questions: Vec<QuestionRequest>,
     /// Matching authorization if the Agent is awaiting a decision.
     pub permission: Option<PermissionRequest>,
     /// Short excerpt of the most recent durable reply, when available.
@@ -610,6 +618,8 @@ pub enum HistoryKind {
     Permission,
     /// A matching host answer to a retained question.
     QuestionReply,
+    /// The response window elapsed and the first option was assumed.
+    QuestionDefaulted,
     /// A matching host decision for a retained authorization.
     PermissionReply,
     /// Aggregate work measured for a settled Turn.

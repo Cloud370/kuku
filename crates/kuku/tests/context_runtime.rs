@@ -357,6 +357,7 @@ async fn provider_context_reflects_each_agents_tools_and_keeps_main_frozen() {
         assert!(messages.contains("PROJECT_POLICY_MARKER"));
         assert!(messages.contains(&format!("ROLE_{address}")));
         assert!(messages.contains(&format!("Your Session Agent address is {address}.")));
+        assert!(messages.contains("<kuku_memory_guidance>"), "{address}");
         assert!(body["messages"].as_array().unwrap().iter().any(|message| {
             message["content"]
                 .as_str()
@@ -366,7 +367,6 @@ async fn provider_context_reflects_each_agents_tools_and_keeps_main_frozen() {
             "<kuku_models>",
             "<kuku_skills>",
             "<kuku_delegation>",
-            "<kuku_memory_guidance>",
             "run_command",
             "edit_file",
         ] {

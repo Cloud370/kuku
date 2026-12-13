@@ -7,8 +7,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use kuku::adapter::inspect_model;
 use kuku::event::{EventPayload, EventStore};
+use kuku::memory::MemoryMode;
 use kuku::query::ModelPhase;
-use kuku::session::{AgentSnapshot, AgentStatus, ReplyPreviews, Session};
+use kuku::session::{AgentSnapshot, AgentStatus, AgentView, ReplyPreviews, Session};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -35,6 +36,11 @@ pub(super) struct SnapshotQuery {
     agent: Option<String>,
     #[serde(default)]
     progress: bool,
+}
+
+enum SnapshotSource {
+    Open(Session),
+    Closed(Box<AgentView>),
 }
 
 pub(super) async fn list(
@@ -134,7 +140,42 @@ pub(super) async fn snapshot(
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
     let manager = manager(&state).await;
-    journal_task(move || session_snapshot(&state, &manager, &target, &id, query)).await
+    let source = if let Some(session) = manager.open_session(&target.path) {
+        SnapshotSource::Open(session)
+    } else {
+        let path = target.path.clone();
+        let agent = query.agent.clone();
+        let read = journal_task(move || {
+            Session::read_view(&path, agent.as_deref().unwrap_or("main"))
+                .map(Box::new)
+                .map_err(agent_error)
+        })
+        .await;
+        // A command may have opened the writer during the journal read.
+        if let Some(session) = manager.open_session(&target.path) {
+            SnapshotSource::Open(session)
+        } else {
+            let view = read?;
+            if view.agents.iter().any(needs_recovery) {
+                let options = super::session_options(&state, target.workspace.clone(), id.clone());
+                SnapshotSource::Open(manager.restore_session(&target.path, options).await?)
+            } else {
+                SnapshotSource::Closed(view)
+            }
+        }
+    };
+    journal_task(move || session_snapshot(&state, &target, &id, query, source)).await
+}
+
+fn needs_recovery(agent: &AgentSnapshot) -> bool {
+    agent.memory.learning
+        || !matches!(
+            agent.status,
+            AgentStatus::Stopped | AgentStatus::Interrupted
+        ) && agent
+            .questions
+            .iter()
+            .any(|request| request.deadline_ms.is_some())
 }
 
 pub(super) async fn permissions(
@@ -179,32 +220,28 @@ pub(super) async fn permissions(
 
 fn session_snapshot(
     state: &AppState,
-    manager: &RunManager,
     target: &SessionTarget,
     id: &str,
     query: SnapshotQuery,
+    source: SnapshotSource,
 ) -> Result<Json<Value>> {
     let address = query.agent.as_deref().unwrap_or("main");
-    let mut open = manager.open_session(&target.path);
-    let read_open = |session: &Session| {
-        if query.progress {
-            session.agent_view_with_replies(address)
-        } else {
-            session
-                .agent_view(address)
-                .map(|view| (view, ReplyPreviews::default()))
+    let (open, view, mut replies) = match source {
+        SnapshotSource::Open(session) => {
+            let (view, replies) = if query.progress {
+                session
+                    .agent_view_with_replies(address)
+                    .map_err(agent_error)?
+            } else {
+                (
+                    session.agent_view(address).map_err(agent_error)?,
+                    ReplyPreviews::default(),
+                )
+            };
+            (Some(session), view, replies)
         }
+        SnapshotSource::Closed(view) => (None, *view, ReplyPreviews::default()),
     };
-    let (view, mut replies) = match &open {
-        Some(session) => read_open(session),
-        None => {
-            let read = Session::read_view(&target.path, address)
-                .map(|view| (view, ReplyPreviews::default()));
-            open = manager.open_session(&target.path);
-            open.as_ref().map_or(read, read_open)
-        }
-    }
-    .map_err(agent_error)?;
     let mut progress = if query.progress {
         execution_progress(&target.path, &view.agents, view.cursor)?
     } else {
@@ -267,6 +304,19 @@ fn session_snapshot(
         "pending":view.pending_inputs,
         "selection":null,
     });
+    // Refresh cross-Session policy at rest. Streaming snapshots reuse the
+    // current execution's view instead of reading policy files on progress.
+    if open.is_none() || view.snapshot.status != AgentStatus::Running {
+        let workspace = view
+            .snapshot
+            .config
+            .workspace
+            .as_deref()
+            .unwrap_or(&target.workspace);
+        let mode =
+            MemoryMode::for_workspace(&state.kuku_home, workspace).unwrap_or(MemoryMode::Off);
+        value["agent"]["memory"]["mode"] = json!(mode);
+    }
     if let Some(progress) = selected_progress {
         value["progress"] = progress;
     }
@@ -588,8 +638,9 @@ mod retry_progress_tests {
             last_error: Some("connection failed".into()),
             resume_blocked: false,
             job_cleanup_reviews: Vec::new(),
+            memory: Default::default(),
             permission: None,
-            question: None,
+            questions: Vec::new(),
             usage: UsageTotals::default(),
         }
     }
@@ -715,7 +766,6 @@ mod retry_progress_tests {
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: Some(
                 json!({"kind":"job","job_id":"job-139","blocks_next_step":blocks_next_step}),
             ),

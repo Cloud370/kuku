@@ -14,7 +14,8 @@ workspace = true
 [dependencies]
 arc-swap = { workspace = true }
 home = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
@@ -86,6 +87,5 @@ required-features = ["test_support"]
 [dev-dependencies]
 boring2 = "5.0.0-alpha.13"
 httpmock = "0.7"
-pulldown-cmark = { version = "0.13", default-features = false }
 tokio-boring2 = "5.0.0-alpha.13"
 tokio-test = "0.4"

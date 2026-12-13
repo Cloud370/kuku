@@ -140,27 +140,38 @@ pub(super) async fn prepare(
             .map(|tool| &tool.name)
             .eq(tools.iter().map(|tool| &tool.name))
     });
+    let rebuild = route_changed || workspace_changed || tool_names_changed;
+    // A new Turn may see committed corrections and source invalidations. Tool steps
+    // and retries already in progress keep their admitted request intact.
+    let notes = if previous.is_none() || rebuild {
+        Some(load_memory_sources(pending, None).await?)
+    } else if pending.request_base.is_none() {
+        Some(load_memory_sources(pending, previous.as_ref()).await?)
+    } else {
+        None
+    };
+    let memory_changed = previous
+        .as_ref()
+        .zip(notes.as_ref())
+        .is_some_and(|(segment, notes)| {
+            segment.memory.as_ref() != &notes.supplied
+                || segment.memory_unavailable != notes.unavailable
+        });
+    let new_segment = new_segment || memory_changed;
     let mut messages = cursor.history(&pending.conversation);
     let mut segment = match previous.as_ref() {
-        Some(segment) => segment.clone(),
-        None => initial_segment(
+        Some(segment) if !rebuild && !memory_changed => segment.clone(),
+        _ => initial_segment(
             pending,
             &catalog,
             &tools,
             &behavior,
             &resolved,
             &route_selectors,
+            notes.expect("new prelude sources were read"),
         )?,
     };
-    if route_changed || workspace_changed || tool_names_changed {
-        segment = initial_segment(
-            pending,
-            &catalog,
-            &tools,
-            &behavior,
-            &resolved,
-            &route_selectors,
-        )?;
+    if rebuild || memory_changed {
         // The new prelude either starts its own catalog or does not expose Skill tools.
         // Notices tied to the previous prelude are no longer applicable in either case.
         messages.retain(|entry| {
@@ -375,6 +386,8 @@ pub(super) async fn prepare(
             "initial"
         } else if handoff_changed {
             "handoff"
+        } else if memory_changed && !rebuild {
+            "memory"
         } else {
             "configuration"
         },
@@ -456,11 +469,16 @@ fn initial_segment(
     behavior: &str,
     resolved: &crate::provider::types::ResolvedProvider,
     route_selectors: &RouteSelectors,
+    notes: super::helpers::Notes,
 ) -> Result<FrozenSegment> {
     let max_bytes = pending.query.runtime_limits.workspace_io.context_file_bytes;
     let project_instructions = load_project_instruction_sources(&pending.workspace, max_bytes)?;
-    let (global_memory, project_memory) =
-        load_memory_sources(&pending.kuku_home, &pending.workspace, max_bytes)?;
+    let super::helpers::Notes {
+        global: global_memory,
+        project: project_memory,
+        supplied,
+        unavailable,
+    } = notes;
     let input = ContextInput {
         environment: EnvironmentSource {
             workspace_path: pending.workspace.display().to_string(),
@@ -523,6 +541,8 @@ fn initial_segment(
         capabilities: resolved.capabilities.clone(),
         route_selectors: route_selectors.clone(),
         behavior: behavior.into(),
+        memory: std::sync::Arc::new(supplied),
+        memory_unavailable: unavailable,
         project_instruction_sources: assembly
             .project_instruction_sources
             .into_iter()
@@ -928,6 +948,8 @@ mod snapshot_tests {
             query_model: Some("test-model".into()),
         };
         let segment = FrozenSegment {
+            memory: Default::default(),
+            memory_unavailable: Vec::new(),
             id: 1,
             signature: "fixture".into(),
             configuration: 5,
@@ -1141,7 +1163,7 @@ mod snapshot_tests {
             "prelude":[], "tools":[], "catalog":crate::prompt::builtin_prompt_catalog(),
             "connection":"fixture", "protocol":"openai-chat", "model":"fixture", "endpoint":"https://example.test",
             "capabilities":ProviderCapabilities::default(), "route_selectors":{}, "behavior":"",
-            "identity_slot":0, "workspace":"", "project_instruction_sources":[],
+            "identity_slot":0, "workspace":"", "project_instruction_sources":[], "memory":[], "memory_unavailable":[],
             "checkpoint_files": CheckpointFileChanges::default(), "checkpoint_files_omitted":false,
         });
         assert!(serde_json::from_value::<FrozenSegment>(value.clone()).is_ok());

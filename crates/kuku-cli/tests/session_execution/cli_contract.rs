@@ -25,6 +25,66 @@ fn request_has_scoped_text(request: &httpmock::prelude::HttpMockRequest, text: &
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memory_opt_in_preserves_run_metadata_and_exposes_the_review_in_events() {
+    let mock = MockServer::start_async().await;
+    let provider = mock.mock(|when, then| {
+        when.method(Method::POST).path("/v1/messages");
+        then.status(200)
+            .body(kuku::test_support::anthropic_sse_response(json!({
+                "id":"fixture","type":"message","role":"assistant",
+                "content":[{"type":"text","text":r#"{"edits":[]}"#}],
+                "stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":4}
+            })));
+    });
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = config_file(home.path(), mock.port(), mock.port());
+    let run = |args: &[&str]| result(&invoke(workspace.path(), home.path(), &config, args));
+    let normal = run(&["--json", "First report"]);
+    assert_eq!(false, normal["config"]["learn"]);
+    let learned = run(&["--json", "--learn", "Always include the median in reports."]);
+    assert_eq!("completed", learned["status"]);
+    assert_eq!(true, learned["config"]["learn"]);
+    let service = LocalService::resolve(home.path(), Some(&config)).unwrap();
+    let client = kuku_client::Client::local(&service).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !client.service_status().await.unwrap().busy.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop_managed(home.path()).await;
+    provider.assert_hits(3);
+    let events = Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
+        .current_dir(workspace.path())
+        .env("KUKU_HOME", home.path())
+        .args([
+            "events",
+            learned["session_id"].as_str().unwrap(),
+            "--kind",
+            "runtime.operation",
+            "--search",
+            "memory_",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(events.status.success());
+    let events = json_lines(&events);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["record"]["operation"] == "memory_learning")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["record"]["operation"] == "memory_updated")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn context_limit_follows_the_session_and_clamps_to_the_next_route() {
     let mock = MockServer::start_async().await;
     let provider = mock.mock(|when, then| {

@@ -254,8 +254,12 @@ fn agent_choice(
         label.push_str(" · Current");
     }
     let mut details = Vec::new();
-    if let Some(request) = &summary.question {
-        label.push_str(" · Question pending");
+    match summary.questions.len() {
+        0 => {}
+        1 => label.push_str(" · Question pending"),
+        count => label.push_str(&format!(" · {count} questions")),
+    }
+    if let Some(request) = summary.questions.first() {
         details.push(single_line(&request.text));
     }
     if let Some(request) = &summary.permission {
@@ -839,7 +843,7 @@ mod tests {
                     "address":"reviewer","creation_event_id":2,"status":"waiting","pending_inputs":1,
                     "admitted_task":"Inspect receipts",
                     "queued_task":"Check retry behavior",
-                    "question":{"id":"question","agent":"reviewer","turn":5,"tool_call_id":"ask","text":"Which branch?"}
+                    "questions":[{"id":"question","agent":"reviewer","turn":5,"tool_call_id":"ask","text":"Which branch?","options":["main"],"if_unanswered":"wait","extended":false}]
                 }
             ]),
         );

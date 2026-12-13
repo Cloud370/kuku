@@ -14,6 +14,7 @@ from urllib.parse import urlencode, urlsplit
 
 from interactive_composer import agent_setup, composer_actions, startup_info
 from interactive_permissions import workspace_permissions
+from interactive_questions import expect_decision, inline_questions, question_timeout
 from interactive_stream import profile_markdown_stream
 from interactive_script import delegated_json, remote_authorization_and_script_json
 from interactive_review import dense_transcript, release_review, replay_release_review, write_renderings
@@ -613,22 +614,22 @@ def wait_restart_and_recover_crash(client, workspace, session, title):
     with client.terminal(workspace) as terminal:
         terminal.resume(title)
         terminal.submit(question_prompt)
-        client.provider.next(question_prompt).tool("ask_user", "waiting-fixture", question=question)
+        client.provider.ask(client.provider.next(question_prompt), "waiting-fixture", question, ["First", "Second"])
         terminal.expect(question)
         terminal.exit_cleanly()
     waiting = eventually("the pending question to settle before restart", lambda: (
         snapshot if (snapshot := client.snapshot(workspace, session))["status"] == "waiting" else None
     ))
-    assert waiting["question"]["text"] == question
-    request_id = waiting["question"]["id"]
+    request, = waiting["questions"]
+    assert request["text"] == question and request["if_unanswered"] == "wait"
     original = client.connection()
     client.cli(workspace, "server", "restart")
     restarted = client.connection()
     assert restarted["instance_id"] != original["instance_id"]
-    assert client.snapshot(workspace, session)["question"]["id"] == request_id
+    assert client.snapshot(workspace, session)["questions"] == [request]
     client.provider.assert_idle(duration=0.2)
 
-    with client.command(workspace, "reply", session, request_id, "--answer", "answer after restart") as process:
+    with client.command(workspace, "reply", session, request["id"], "--answer", "answer after restart") as process:
         client.provider.next("answer after restart").text("durable answer restored")
         client.finish(process)
 
@@ -731,7 +732,30 @@ def lost_first_receipt(client):
         )
         client.verify_tool(workspace)
         client.provider.assert_idle(duration=0.2)
-    print("Relaunched client recovered its lost first receipt and ran the tool just once")
+        question_prompt = "Choose how to display the result"
+        with client.command(workspace, "run", "--json", "--session", session, question_prompt) as process:
+            client.provider.ask(client.provider.next(question_prompt), "display", "Which display?", ["Table", "List"])
+            stdout, _ = client.finish(process, success=False)
+            question, = json.loads(stdout)["questions"]
+        committed.clear()
+        partitioned = True
+        answer = "Compact view"
+        args = ("--remote", proxy, "--workspace", str(workspace), "reply", session, question["id"],
+                "--answer", answer, "--command-id", "display-answer")
+        with client.command(workspace, *args, token=connection["token"]) as process:
+            continued = client.provider.next(answer)
+            expect_decision(continued, question, answer)
+            continued.text("Displayed once.")
+            client.finish(process, success=False)
+        eventually("decision committed before relaunch",
+                   lambda: client.snapshot(workspace, session)["last_output"] == "Displayed once.")
+        partitioned = False
+        stdout, _ = client.cli(workspace, *args, token=connection["token"])
+        replayed = json.loads(stdout)
+        assert replayed["replayed"] and replayed["receipt"] == committed[0]["receipt"]
+        assert replayed["state"]["turn"] == question["turn"] and not replayed["state"]["questions"]
+        client.provider.assert_idle(duration=0.2)
+    print("Relaunched clients recovered a lost initial receipt and a lost reply receipt without repeating either.")
 
 
 def send_status_and_recovery(client):
@@ -1103,6 +1127,101 @@ def skill_real_path(client):
     print("The CLI loaded one Skill and read two real reference paths in one tool batch.")
 
 
+def project_memory(client):
+    workspace = client.workspace("work-memory")
+    provider = client.provider
+    policy = client.home / "memory.mode"
+    previous = policy.read_bytes()
+    f4 = "\x1bOS"
+    first = "Always include the median in build reports"
+    proposal = "Always include the build count"
+    replacement = "Always include p95 in build reports"
+
+    def review(note=None):
+        call = provider.next()
+        review = json.loads(call.user_texts()[-1])
+        assert review["agent"] == "main" and not call.request.get("tools")
+        edits = []
+        if note:
+            source = next(e for e in review["events"] if e["kind"] == "user" and note in e["text"])
+            edits.append({"event": source["event"], "scope": "project", "quote": note, "text": note})
+        call.text(json.dumps({"edits": edits}))
+
+    policy.unlink()
+    try:
+        with client.terminal(workspace) as terminal:
+            terminal.expect("New session", state="Ready")
+            prompt = first + ". Add the maximum today."
+            terminal.submit(prompt)
+            provider.next(prompt).text("Report complete.")
+            terminal.expect("Learning", also=("Report complete.",))
+            terminal.type("keep my draft")
+            review(first)
+            terminal.expect("Saved · Project · " + first, also=("F4", "keep my draft"))
+            saved, = client.snapshot(workspace, client.session(workspace))["memory"]["updates"]
+            origin = saved["change"]["origin"]
+            assert origin["agent"] == "main" and "maximum today" in origin["excerpt"]
+            terminal.press(f4)
+            terminal.expect("Evidence · main", also=("maximum today", "U Undo"))
+            terminal.press("m")
+            terminal.expect("Suggest only")
+            terminal.press("\x1b[B\r")
+            terminal.expect("F4 Memory", also=("keep my draft", "Suggest only"), absent=("Enter Apply",))
+            terminal.press("\x03")
+            terminal.expect("Report complete.", absent=("keep my draft",))
+            terminal.submit(proposal)
+            provider.next(proposal).text("Next report prepared.")
+            review(proposal)
+            terminal.expect("Suggested · Project · " + proposal)
+            terminal.press(f4 + "a")
+            terminal.expect("Save suggestion", also=("Enter Confirm", proposal))
+            terminal.press("\r")
+            terminal.expect("Saved · Project · " + proposal)
+            terminal.press(f4 + "u")
+            terminal.expect("Undo saved change", also=(proposal, "Enter Confirm"))
+            terminal.press("\r")
+            terminal.expect("Undone · Project · " + proposal)
+            terminal.exit_cleanly()
+
+        follow_up = "Compare these builds"
+        with client.terminal(workspace) as terminal:
+            terminal.expect("New session", state="Ready")
+            terminal.submit(follow_up)
+            call = provider.next(follow_up)
+            payload = json.dumps(call.request)
+            assert first in payload and proposal not in payload and "maximum today" not in payload
+            call.text("Compared the builds.")
+            review()
+            terminal.expect("1 supplied to main", absent=("Learning…",))
+            terminal.press(f4)
+            terminal.expect("Supplied to main (1)", also=(first, "Evidence · main", "maximum today", "Suggest only"))
+            terminal.press("e\x03")
+            terminal.submit(replacement)
+            terminal.expect("Correct memory", also=(first, replacement, "Enter Confirm"))
+            terminal.press("\r")
+            terminal.expect("Corrected · Project · " + replacement)
+            terminal.exit_cleanly()
+
+        client.cli(workspace, "server", "restart")
+        with client.terminal(workspace) as terminal:
+            terminal.resume(follow_up)
+            terminal.expect("Corrected · Project · " + replacement)
+            terminal.press("/new\r")
+            terminal.expect("New session", state="Ready")
+            terminal.submit("Read current report preferences")
+            call = provider.next("Read current report preferences")
+            payload = json.dumps(call.request)
+            assert replacement in payload and first not in payload and proposal not in payload
+            call.text("Current preference confirmed.")
+            review()
+            terminal.expect("Current preference confirmed.", also=("1 supplied to main",), absent=("Learning…",))
+            terminal.exit_cleanly()
+        provider.assert_idle()
+    finally:
+        policy.write_bytes(previous)
+    print("Memory kept the draft, exposed the source, accepted and undid a suggestion, and retained the correction after restart.")
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1174,6 +1293,8 @@ def main():
                  ("fast-stream", fast_markdown_stream),
                  ("statusline", configure_statusline),
                  ("permissions", workspace_permissions),
+                 ("memory", project_memory),
+                 ("questions", inline_questions),
                  ("startup-info", startup_info),
                  ("composer-actions", composer_actions),
                  ("agent-setup", agent_setup),
@@ -1205,6 +1326,8 @@ def main():
 
     if options.cases is not None:
         available = dict([*cases, *lifecycle, ("browser", browser)])
+        # The real 60-second deadline is a focused installed check, outside the default suite.
+        available["question-timeout"] = lambda: native("question-timeout", question_timeout)
         names = list(dict.fromkeys(options.cases.split(",")))
         unknown = [name for name in names if name not in available]
         if unknown:

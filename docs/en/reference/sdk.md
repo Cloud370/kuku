@@ -70,11 +70,20 @@ Run `cargo run` to print the model's reply. An Agent without an explicit selecti
 | `read_output(output_id, &OutputRead)` | Bounded range, literal search, or incremental output |
 | `reply_permission(command_id, address, request_id, allow)` | Exact pending-action reply |
 | `reply_question(command_id, address, request_id, text)` | Exact question reply delivered as correlated input |
+| `question_deadlines()` | Read host timers as (Agent address, request ID, Unix deadline in milliseconds) |
+| `extend_question(command_id, address, request_id, now_ms)` | Extend a pending timed question once before its deadline |
+| `expire_question(address, request_id, now_ms)` | Commit a due first-option assumption. Early or stale callbacks return `false` |
+| `manage_memory(command_id, address, action).await` | Submit a `kuku::memory::MemoryAction` and receive a durable receipt |
+| `is_learning()` | Check for outstanding reviews in this Session |
 | `cancel(address).await` / `close().await` | Await owned cleanup and durable settlement |
 | `cancel_execution(command_id, address, execution_id).await` | Stop the particular observed execution, await owned cleanup, and pause its queue |
 | `interrupt_execution(command_id, address, execution_id).await` | Interrupt the observed execution, then continue existing eligible queued inputs after successful cleanup; do not retry the interrupted Turn |
 | `Session::read_agents(events_path)` | Offline recovery snapshots without runtime resources |
 | `Session::read_view(events_path, address)` / `Session::read_receipt(events_path, command_id)` | Read the selected Agent view or command receipt from a closed Session |
+
+Use `AgentSnapshot.questions` to find open requests. An embedded host schedules [question timers](../how-it-works/sessions.md#waiting-and-replies), including after reopen. Read deadlines again after extensions and pass Unix milliseconds from the host clock. A reply uses the original Agent and request ID.
+
+Set `AgentConfig.learn = true` when creating `main` to opt the Session into [background learning](../how-it-works/memory.md). Read `AgentSnapshot.memory` for supplied documents, recent changes, project mode and activity. Read `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` for the current on-disk policy. Session close waits for outstanding reviews. Use the stable change ID for `Accept`, `Reject`, `Undo` or `Retry`, and the document version for `Edit`. [Wire fields](server-api.md)
 
 The lower-level `Query` `Run` exposes host events through the non-exhaustive `UiEvent` and `ToolEvent` enums; keep a fallback match arm for each. `UiEvent` includes `ModelRequest` and `ModelRecovery`. `ModelRequest` carries the request ID and ordinal, while `ModelRecovery` carries request IDs and bounded retry information. See [Agent loop](../how-it-works/agent-loop.md) for their behavior.
 

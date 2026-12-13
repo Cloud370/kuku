@@ -291,6 +291,36 @@ fn shared_protocol_preserves_the_command_id_for_each_queue_transition() {
 }
 
 #[test]
+fn optional_and_timed_questions_are_independent_of_agent_status() {
+    let summary: kuku_client::AgentSummary = serde_json::from_value(json!({
+        "address":"reviewer","creation_event_id":1,"status":"running","turn":9,
+        "pending_inputs":0,"questions":[
+            {"id":"old","agent":"reviewer","turn":2,"tool_call_id":"a","text":"Language?",
+             "options":["English","Chinese"],"if_unanswered":"skip","deadline_ms":null,"extended":false},
+            {"id":"new","agent":"reviewer","turn":9,"tool_call_id":"b","text":"Zone?",
+             "options":["UTC"],"if_unanswered":"use_first","deadline_ms":31000,"extended":false}
+        ]
+    })).unwrap();
+    assert_eq!(2, summary.questions.len());
+    assert_eq!(
+        kuku_client::IfUnanswered::Skip,
+        summary.questions[0].if_unanswered
+    );
+    let action = Action::ExtendQuestion {
+        request_id: summary.questions[1].id.clone(),
+    };
+    assert_eq!(
+        json!({"type":"extend_question","request_id":"new"}),
+        serde_json::to_value(action).unwrap()
+    );
+    let decision: kuku_client::HistoryEntry = serde_json::from_value(json!({
+        "id":20,"type":"question_defaulted","agent":"reviewer","request_id":"new","turn":9,"text":"UTC"
+    })).unwrap();
+    assert_eq!(HistoryKind::QuestionDefaulted, decision.kind);
+    assert!(!decision.is_user_input());
+}
+
+#[test]
 fn message_rewind_protocol_preserves_exact_event_text_and_restore_opt_in() {
     let action = Action::RewindMessage {
         target_event_id: 41,

@@ -236,7 +236,6 @@ fn tool_result(id: u64, turn: u64, tool_call_id: &str, model_content: &str) -> S
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: None,
         },
     )
@@ -633,7 +632,6 @@ fn main_history_keeps_agent_result_when_child_model_responses_interleave() {
                 files_read: Vec::new(),
                 files_changed: Vec::new(),
                 commands_run: Vec::new(),
-                memory_changed: None,
                 structured: None,
             },
         ),
@@ -670,7 +668,6 @@ fn main_history_keeps_agent_result_when_child_model_responses_interleave() {
                 files_read: Vec::new(),
                 files_changed: Vec::new(),
                 commands_run: Vec::new(),
-                memory_changed: None,
                 structured: None,
             },
         ),

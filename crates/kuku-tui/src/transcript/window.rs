@@ -9,7 +9,7 @@ use super::details::{
 };
 use super::{
     Anchor, AnchorLine, AssistantView, Body, CardTiming, Key, MAX_BODY_BYTES, MAX_LIVE_RECORDS,
-    MAX_RECORDS, Record, RewindGroupState, Row, ToolDetails,
+    MAX_RECORDS, QuestionLink, Record, RewindGroupState, Row, ToolDetails,
 };
 
 // Readable small activity batches open themselves. A long sequence of calls
@@ -415,6 +415,7 @@ impl Window {
             body: body(),
             question_id: None,
             question_tool_call_id: None,
+            question_origin: None,
             suppress_interruption: false,
             turn_summary: None,
             reasoning_preview: String::new(),
@@ -475,16 +476,20 @@ impl Window {
                 ))
             })
             .collect::<std::collections::HashSet<_>>();
-        let answered_questions = window_records
+        let resolutions = window_records
             .iter()
             .filter_map(|record| {
-                if matches!(&record.body, Body::Notice("Answer", ..)) {
-                    Some((record.owner.clone()?, record.question_id.clone()?))
-                } else {
-                    None
-                }
+                let outcome = match &record.body {
+                    Body::Notice("Answer", ..) => QuestionLink::Answered,
+                    Body::Notice("Assumed", ..) => QuestionLink::Defaulted,
+                    _ => return None,
+                };
+                Some((
+                    (record.owner.clone()?, record.question_id.clone()?),
+                    outcome,
+                ))
             })
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<std::collections::HashMap<_, _>>();
         let compact_files = compact_file_rows(window_records);
         let mut spans = groups(window_records)
             .into_iter()
@@ -567,6 +572,7 @@ impl Window {
                         .map_or(TurnHeading::Unnumbered, TurnHeading::Numbered)
                 });
             let gap = (heading.is_some() && previous_turn.is_some()).then_some(BlockGap::Turn);
+            let new_turn = record.turn != previous_turn;
             previous_turn = record.turn.or(previous_turn);
             if current
                 .as_ref()
@@ -641,24 +647,31 @@ impl Window {
                 } else {
                     layout.tools
                 };
-                let question_correlated = match (&record.body, &record.key) {
+                let question_link = match (&record.body, &record.key) {
                     (
                         Body::Tool(_),
                         Key::Tool {
                             turn: Some(turn),
                             id,
                         },
-                    ) => record.owner.as_ref().is_some_and(|owner| {
+                    ) if record.owner.as_ref().is_some_and(|owner| {
                         question_calls.contains(&(owner.clone(), *turn, id.clone()))
-                    }),
+                    }) =>
+                    {
+                        QuestionLink::Recorded
+                    }
+                    // A later assignment may have intervened since this question.
+                    (Body::Notice("Answer" | "Assumed", ..), _) if new_turn => {
+                        QuestionLink::Detached
+                    }
                     (Body::Notice("Question", ..), _) => record
                         .owner
                         .as_ref()
                         .zip(record.question_id.as_ref())
-                        .is_some_and(|(owner, id)| {
-                            answered_questions.contains(&(owner.clone(), id.clone()))
-                        }),
-                    _ => false,
+                        .and_then(|(owner, id)| resolutions.get(&(owner.clone(), id.clone())))
+                        .copied()
+                        .unwrap_or(QuestionLink::None),
+                    _ => QuestionLink::None,
                 };
                 let (key, rows, detail) = record.render(
                     Layout {
@@ -674,7 +687,7 @@ impl Window {
                     retry_end,
                     user_turn,
                     grouped,
-                    question_correlated,
+                    question_link,
                 );
                 (
                     key,

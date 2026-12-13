@@ -32,7 +32,6 @@ fn tool_result_event(
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: result.structured,
         },
     }

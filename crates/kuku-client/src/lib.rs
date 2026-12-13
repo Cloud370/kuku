@@ -18,13 +18,17 @@ pub use kuku::execution::{
     InputImage, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES, OutputReference, ReportedTests,
     TestReportFormat,
 };
+pub use kuku::memory::{
+    MemoryAction, MemoryChange, MemoryDocument, MemoryEdit, MemoryEntry, MemoryMode, MemoryOrigin,
+    MemoryReference, MemoryScope, MemorySnapshot, MemoryStatus, MemoryUpdate,
+};
 pub use kuku::permission::PermissionMode;
 pub use kuku::query::{ModelPhase, ToolIoPhase};
 pub use kuku::session::runtime::SessionCostSummary;
 pub use kuku::session::{FileRewindChange, FileRewindPreview};
 pub use kuku::{
     AgentAssignment, AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, DelegationStatus,
-    Input, InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus,
+    IfUnanswered, Input, InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus,
     MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource,
     OutputChunk, OutputSegment, OutputStream, PendingInput as QueuedInput, PermissionRequest,
     QuestionRequest, Receipt, TurnSummary, UsageTotals, WorkspaceScriptActionFacts,

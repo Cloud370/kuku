@@ -303,7 +303,7 @@ impl WorkspaceHost {
             }
             self.actions.workspace.clone()
         };
-        let candidate = permission_candidate(&self.home, &self.actions.workspace, name, &args);
+        let candidate = permission_candidate(name, &args);
         let schema = super::runtime_tools::schema(definition);
         let action = ToolAuthorization {
             session_id: self.actions.session.id().into(),

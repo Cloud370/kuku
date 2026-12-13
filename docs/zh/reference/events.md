@@ -36,6 +36,8 @@ kuku events SESSION_ID --limit 20 --json
 | `source.kind` | `source.identity` |
 |---|---|
 | `user` | 用户本人输入，省略该字段 |
+| `question_reply` | 用户答复，包含 `request`、原 `turn` 和 `question` 的对象 |
+| `question_default` | 到期后的运行时假设，带同样的关联字段 |
 | `host`、`external` | 宿主或外部来源名 |
 | `agent` | 普通消息发送者的 Session 内地址 |
 | `job` | 后台 Job ID |
@@ -43,6 +45,8 @@ kuku events SESSION_ID --limit 20 --json
 | `result` | 包含答复方 `agent`、匹配的请求 ID `request` 和 `status`（`completed`、`failed`、`cancelled` 或 `withdrawn`）的对象 |
 
 例如，`{"kind":"result","identity":{"agent":"reviewer","request":"r1","status":"completed"}}` 表示对 `r1` 的答复。Turn 完成后仍需核对实际工作。
+
+`runtime.operation` 中的提问操作包括 `question_requested`、`question_extended`、`question_waiting`、`question_replied` 和 `question_defaulted`。后续 `message.user` 接纳时保留来源。关联答复只展示一次。Memory 使用 `memory_learning`、`memory_updated` 和 `memory_mode`。检查更新内容可看到已保存的改动、建议和失败信息。
 
 ## `runtime.model_retry` 载荷
 

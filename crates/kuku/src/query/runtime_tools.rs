@@ -84,12 +84,7 @@ pub(super) async fn advance(
         Ok(None) => {}
     }
     let action = prepared_authorization(&pending, &queued, &definition);
-    let candidate = permission_candidate(
-        &pending.kuku_home,
-        &pending.workspace,
-        &action.tool.name,
-        &queued.tool_call.args,
-    );
+    let candidate = permission_candidate(&action.tool.name, &queued.tool_call.args);
     let decision = match authorize_prepared(&pending, &definition, &action) {
         Ok(decision) => decision,
         Err(error) => {
@@ -145,12 +140,7 @@ pub(super) async fn advance(
                 &queued.tool_call.id,
                 PermissionChoice::Deny,
                 source,
-                &permission_rule(
-                    &pending.kuku_home,
-                    &pending.workspace,
-                    &queued.tool_call.name,
-                    &queued.tool_call.args,
-                ),
+                &permission_rule(&queued.tool_call.name, &queued.tool_call.args),
             )?;
             pending.record_tool_denied();
             finish_inline(
@@ -169,12 +159,7 @@ pub(super) async fn advance(
                 &queued.tool_call.id,
                 PermissionChoice::Once,
                 "host",
-                &permission_rule(
-                    &pending.kuku_home,
-                    &pending.workspace,
-                    &queued.tool_call.name,
-                    &queued.tool_call.args,
-                ),
+                &permission_rule(&queued.tool_call.name, &queued.tool_call.args),
             )?;
             dispatch(pending, queued, event_tx, active).await
         }
@@ -236,8 +221,8 @@ pub(super) async fn dispatch(
     }
     if super::helpers::is_skill_tool(&queued.tool_call.name) || is_inline(&queued.tool_call.name) {
         dispatch_or_block!(pending, queued);
-        pending.record_tool_call(&queued.tool_call.name);
         let result = Box::pin(execute_tool_call(&mut pending, &queued.tool_call)).await?;
+        pending.record_inline_tool(&queued.tool_call.name, &result.status);
         return finish_inline_event(pending, queued, result);
     }
     if let Some(registered) = pending
@@ -315,7 +300,6 @@ pub(super) async fn dispatch(
         args: queued.tool_call.args.clone(),
         summary: queued.display_summary.clone(),
         workspace: pending.workspace.clone(),
-        kuku_home: pending.kuku_home.clone(),
         prior_events,
         event_tx,
         config: pending.config.clone(),
@@ -396,8 +380,8 @@ async fn dispatch_standalone(
     if super::helpers::is_skill_tool(&queued.tool_call.name)
         || queued.tool_call.name == "list_models"
     {
-        pending.record_tool_call(&queued.tool_call.name);
         let result = Box::pin(execute_tool_call(&mut pending, &queued.tool_call)).await?;
+        pending.record_inline_tool(&queued.tool_call.name, &result.status);
         return finish_inline_event(pending, queued, result);
     }
     let (slot, _) = super::slots::dispatch_tool_slot(super::slots::SlotDispatchArgs {
@@ -412,7 +396,6 @@ async fn dispatch_standalone(
         args: queued.tool_call.args.clone(),
         summary: queued.display_summary.clone(),
         workspace: pending.workspace.clone(),
-        kuku_home: pending.kuku_home.clone(),
         prior_events: EventStore::replay(&pending.events_path)?,
         event_tx,
         config: pending.config.clone(),
@@ -420,49 +403,6 @@ async fn dispatch_standalone(
         events_path: pending.events_path.clone(),
     });
     start_slot(pending, queued, slot)
-}
-
-pub(super) fn should_yield(pending: &PendingRun) -> Result<bool> {
-    runtime_session(pending)?
-        .question_requested_in_turn(pending.conversation.as_str(), pending.turn)
-}
-
-pub(super) fn yield_step(pending: PendingRun) -> Result<PendingStep> {
-    super::helpers::append_turn_completed(
-        &pending.events_path,
-        &pending.conversation,
-        pending.turn,
-    )?;
-    let usage = Some(crate::ProviderUsage {
-        input_tokens: pending.cumulative.input_tokens,
-        output_tokens: pending.cumulative.output_tokens,
-        cache_read_input_tokens: pending.cumulative.cache_read_input_tokens,
-        cache_creation_input_tokens: pending.cumulative.cache_creation_input_tokens,
-    });
-    let output = super::types::RunOutput {
-        session_id: pending.session_id.clone(),
-        conversation: pending.conversation.clone(),
-        text: String::new(),
-        usage: usage.clone(),
-        turn: pending.turn,
-        model_request_count: pending.model_request_count,
-        thinking_duration_ms: pending.thinking_duration_ms,
-        tool_summary: super::types::ToolSummary {
-            total_calls: pending.tool_calls,
-            names: pending.tool_names.clone(),
-            denied: pending.tool_denied,
-            errors: pending.tool_errors,
-            rounds: pending.tool_rounds,
-        },
-        plugin_registry: super::tool_exec::end_hook_registry(&pending)?,
-        session_dir: pending
-            .events_path
-            .parent()
-            .expect("events has session parent")
-            .to_path_buf(),
-        workspace: pending.workspace.clone(),
-    };
-    Ok(PendingStep::Done(output, usage, pending.turn))
 }
 
 pub(super) fn workspace_access(pending: &PendingRun, name: &str) -> WorkspaceAccess {
@@ -649,8 +589,17 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         jobs::cancel_definition(),
         definition(
             "ask_user",
-            "Persist a question and yield after the current tool batch. Wait for the host to reply to the returned request identity before continuing.",
-            serde_json::json!({"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}),
+            include_str!("../../prompts/tools/ask-user.md"),
+            serde_json::json!({
+                "type":"object",
+                "properties":{
+                    "question":{"type":"string","minLength":1},
+                    "options":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":4},
+                    "if_unanswered":{"type":"string","enum":["wait","use_first","skip"]}
+                },
+                "required":["question","options","if_unanswered"],
+                "additionalProperties":false
+            }),
         ),
         agents::delegate_definition(),
         agents::message_definition(),
@@ -707,18 +656,37 @@ pub(super) async fn execute(
         "delegate" => return agents::delegate(&session, agent, pending.turn, call),
         "send_message" => agents::send_message(&session, agent, pending.turn, call)?,
         "list_agents" => agents::list(&session, &call.args)?,
-        "ask_user" => serde_json::to_value(
-            session.request_question(
-                pending.conversation.as_str(),
+        "ask_user" => {
+            let args: crate::session::runtime::AskUser = serde_json::from_value(call.args.clone())
+                .map_err(|error| {
+                    Error::InvalidArgument(format!("invalid ask_user arguments: {error}"))
+                })?;
+            let guidance = pending.catalog.render(
+                "runtime/question-pending.md",
+                minijinja::context! { optional => args.if_unanswered == crate::IfUnanswered::Skip },
+            )?;
+            let request = session.request_question(
+                agent,
                 pending
                     .query
                     .runtime_execution
                     .expect("session runtime owns this execution"),
                 pending.turn,
                 &call.id,
-                required(&call.args, "question")?,
-            )?,
-        )?,
+                args,
+            )?;
+            let receipt = serde_json::json!({
+                "id": request.id, "status": "pending", "if_unanswered": request.if_unanswered,
+                "deadline_ms": request.deadline_ms, "guidance": guidance.trim(),
+            });
+            let mut structured = serde_json::to_value(request)?;
+            structured["status"] = "pending".into();
+            return Ok(ToolResultEnvelope::ok(
+                "question submitted",
+                serde_json::to_string(&receipt)?,
+                structured,
+            ));
+        }
         _ => {
             return Err(Error::InvalidArgument(format!(
                 "unknown session operation {}",
@@ -929,14 +897,9 @@ fn record_inline_result(
         files_read: Vec::new(),
         files_changed: Vec::new(),
         commands_run: Vec::new(),
-        memory_changed: None,
         structured: result.structured.clone(),
     })?;
-    if result.status == "error" {
-        pending.record_tool_error(&queued.tool_call.name);
-    } else {
-        pending.record_tool_call(&queued.tool_call.name);
-    }
+    pending.record_inline_tool(&queued.tool_call.name, &result.status);
     Ok(())
 }
 

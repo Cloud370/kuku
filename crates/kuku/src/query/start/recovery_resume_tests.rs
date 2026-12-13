@@ -1,4 +1,4 @@
-use super::{resumed_model_request_count, resumed_request_num, resumed_tools};
+use super::{ToolSummary, resumed_model_request_count, resumed_request_num, resumed_tools};
 use crate::conversation::address::ConversationAddress;
 use crate::event::{EventPayload, ModelStopReason, StoredEvent};
 
@@ -73,15 +73,81 @@ fn resumed_request_identity_is_scoped_to_conversation() {
     assert_eq!(1, resumed_model_request_count(&events, 4, &main));
     assert_eq!(9, resumed_request_num(&events, 4, &main));
     assert_eq!(
-        (["tool_4".into()].into_iter().collect(), 1),
+        (
+            ["tool_4".into()].into_iter().collect(),
+            ToolSummary {
+                rounds: 1,
+                ..Default::default()
+            }
+        ),
         resumed_tools(&events, 4, &main)
     );
 
     assert_eq!(2, resumed_model_request_count(&events, 4, &review));
     assert_eq!(2, resumed_request_num(&events, 4, &review));
     assert_eq!(
-        (["tool_5".into()].into_iter().collect(), 1),
+        (
+            ["tool_5".into()].into_iter().collect(),
+            ToolSummary {
+                rounds: 1,
+                ..Default::default()
+            }
+        ),
         resumed_tools(&events, 4, &review)
     );
-    assert_eq!((Default::default(), 0), resumed_tools(&events, 5, &main));
+    assert_eq!(
+        (Default::default(), ToolSummary::default()),
+        resumed_tools(&events, 5, &main)
+    );
+}
+
+#[test]
+fn resumed_tools_count_only_completed_calls_in_the_current_turn() {
+    let result = |id, call: &str, status: &str| StoredEvent {
+        id,
+        payload: EventPayload::ToolResult {
+            turn: 4,
+            ts: "t".into(),
+            conversation: Some("main".into()),
+            tool_call_id: call.into(),
+            status: status.into(),
+            summary: String::new(),
+            model_content: String::new(),
+            truncated: false,
+            files_read: vec![],
+            files_changed: vec![],
+            commands_run: vec![],
+            structured: None,
+        },
+    };
+    let events = [
+        tool_call(1, None, "req_1"),
+        tool_call(2, None, "req_1"),
+        StoredEvent {
+            id: 3,
+            payload: EventPayload::PermissionDeny {
+                turn: 4,
+                ts: "t".into(),
+                tool_call_id: "tool_2".into(),
+                tool: "read_file".into(),
+                reason: "denied".into(),
+                source: "host".into(),
+            },
+        },
+        result(4, "tool_2", "blocked"),
+        result(5, "tool_1", "error"),
+        tool_call(6, None, "req_2"),
+    ];
+    let (ids, summary) = resumed_tools(&events, 4, &ConversationAddress::MAIN);
+    assert_eq!(ids.len(), 3);
+    assert_eq!(
+        summary,
+        ToolSummary {
+            total_calls: 2,
+            names: vec!["read_file".into()],
+            denied: 1,
+            errors: 1,
+            rounds: 2,
+        }
+    );
 }

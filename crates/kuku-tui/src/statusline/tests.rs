@@ -43,7 +43,7 @@ fn load_agent(app: &mut App, status: &str, queued: usize, question: Value, usage
         "session_costs":json!({"reported_nanodollars":usage.costs.reported_nanodollars,"estimated_nanodollars":usage.costs.estimated_nanodollars,"unknown_requests":usage.unknown_cost_requests()}), "agents": [],
         "agent": {
             "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": status,
-            "pending_inputs": queued, "execution_id": 49, "question": question,
+            "pending_inputs": queued, "execution_id": 49, "questions": if question.is_null() { vec![] } else { vec![question] },
             "usage": usage,
         },
     }))
@@ -216,7 +216,7 @@ fn question_stays_visible_when_execution_is_hidden_or_the_service_is_offline() {
         0,
         json!({
             "id": "q-1", "agent": "main", "turn": 1, "tool_call_id": "tool-1",
-            "text": "Which test target?",
+            "text": "Which test target?", "if_unanswered":"wait", "options":["All"], "extended":false,
         }),
         UsageTotals::default(),
     );

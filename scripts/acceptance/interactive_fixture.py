@@ -272,6 +272,7 @@ def serve(handler):
 
 class ProviderCall:
     def __init__(self, body, bridge, index):
+        self.received_ms = time.time_ns() // 1_000_000
         self.request = json.loads(body)
         self.bridge = bridge
         self.id = f"msg_fixture_{index}"
@@ -390,6 +391,11 @@ def csv_review(client, workspace, call):
     reply = "读取结果\n\n| 测试 | 结果 |\n| --- | --- |\n| 基础记录 | 通过 |\n| 引号字段 | 失败 |"
     call.text(reply)
     return reply
+
+
+def history(client, workspace, session, agent="main"):
+    params = urlencode({"workspace": workspace, "agent": agent, "limit": 128})
+    return client.request("GET", f"/sessions/{session}/history?{params}").as_json()["entries"]
 
 
 def delegate_reviewer(provider, prompt, instructions, task):
@@ -624,12 +630,17 @@ class Provider:
         except queue.Empty:
             return json_response({}, 503)
 
-    def next(self, expected=None):
+    def next(self, expected=None, *, timeout=TIMEOUT):
         try:
-            call = self.calls.get(timeout=TIMEOUT)
+            call = self.calls.get(timeout=timeout)
         except queue.Empty as error:
             raise AssertionError(f"No provider call for {expected!r}") from error
         return call if expected is None else call.expect(expected)
+
+    def ask(self, call, call_id, question, options, *, if_unanswered="wait", response="Waiting for your decision."):
+        call.tool("ask_user", call_id, question=question, options=options, if_unanswered=if_unanswered)
+        # The tool returns immediately. Only the following text response reaches the dependency.
+        self.next(call_id).expect_tool_output(call_id, "pending").text(response)
 
     def after_dispatch(self, call_id):
         first, second = self.next(), self.next()
@@ -817,6 +828,8 @@ class InstalledClient:
     def __enter__(self):
         with contextlib.ExitStack() as startup:
             endpoint = startup.enter_context(http_fixture(self.provider.dispatch))
+            # Scripted foreground exchanges opt in to a separate learning request per case.
+            (self.home / "memory.mode").write_text("off\n", encoding="utf-8")
             config = CONFIG.read_text(encoding="utf-8").replace("MOCK_PORT", str(urlsplit(endpoint).port))
             (self.home / "config.toml").write_text(config, encoding="utf-8")
             self.fixture = startup.pop_all()

@@ -128,7 +128,9 @@ pub(super) fn input_fingerprint_with_values(
         ));
     }
     let identity = match &input.source {
-        InputSource::User => "",
+        InputSource::User
+        | InputSource::QuestionReply { .. }
+        | InputSource::QuestionDefault { .. } => "",
         InputSource::Host(identity)
         | InputSource::Agent(identity)
         | InputSource::Job(identity)
@@ -214,6 +216,11 @@ pub(super) fn validate_key(key: &str) -> Result<()> {
     if key.is_empty() || key.len() > 128 {
         return Err(Error::InvalidArgument(
             "command identity must contain 1..=128 bytes".into(),
+        ));
+    }
+    if key.starts_with(super::questions::DEFAULT_PREFIX) {
+        return Err(Error::InvalidArgument(
+            "command identity is reserved for question defaults".into(),
         ));
     }
     if key.starts_with(super::delegation::RESULT_PREFIX) {

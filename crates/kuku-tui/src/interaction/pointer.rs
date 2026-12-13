@@ -71,6 +71,13 @@ impl App {
                 }
             }
             Some(MouseAction::Click(ClickTarget::QueueInput(id))) => self.focus_queue_input(id),
+            Some(MouseAction::Click(ClickTarget::Memory)) => self.open_memory(),
+            Some(MouseAction::Click(ClickTarget::MemoryEntry(index))) => {
+                if let Some(Modal::Memory(panel)) = &mut self.modal {
+                    panel.selected = index;
+                    panel.top = 0;
+                }
+            }
             Some(MouseAction::Click(ClickTarget::Messages)) => self.open_messages_picker(),
             Some(MouseAction::Click(ClickTarget::Transcript)) => self.scroll(0),
             Some(MouseAction::Click(ClickTarget::Composer)) => {
@@ -99,6 +106,7 @@ impl App {
         let position = Position::new(mouse.column, mouse.row);
         match &self.modal {
             Some(Modal::Picker(picker)) => picker.hit(position).map(ClickTarget::Picker),
+            Some(Modal::Memory(panel)) => panel.hit(position).map(ClickTarget::MemoryEntry),
             Some(
                 Modal::Help
                 | Modal::Prompt(_)
@@ -123,6 +131,8 @@ impl App {
                     .is_some_and(|area| area.contains(position))
                 {
                     Some(ClickTarget::Messages)
+                } else if self.memory_area.contains(position) {
+                    Some(ClickTarget::Memory)
                 } else if self.reading_area.contains(position)
                     && self.pane().transcript.is_reading()
                 {

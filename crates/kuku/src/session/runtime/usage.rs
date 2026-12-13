@@ -47,6 +47,15 @@ pub(super) struct AgentUsage {
     attempts: HashMap<String, ModelAttempt>,
     latest_request: Option<String>,
     totals: UsageTotals,
+    #[serde(default)]
+    thinking_duration_ms: u64,
+}
+
+#[derive(Default)]
+struct RequestTiming {
+    elapsed_us: Option<u64>,
+    generation_us: Option<u64>,
+    thinking_duration_ms: u64,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -118,8 +127,7 @@ impl AgentUsage {
         &mut self,
         request: &str,
         report: ProviderUsage,
-        elapsed_us: Option<u64>,
-        generation_us: Option<u64>,
+        timing: RequestTiming,
         cost: RequestCost,
         usage: &mut UsageTotals,
     ) -> Result<()> {
@@ -131,6 +139,12 @@ impl AgentUsage {
             return Ok(());
         }
         attempt.finished = true;
+        let RequestTiming {
+            elapsed_us,
+            generation_us,
+            thinking_duration_ms,
+        } = timing;
+        self.thinking_duration_ms = checked_add(self.thinking_duration_ms, thinking_duration_ms)?;
         if self.latest_request.as_deref() == Some(request) {
             let latest = ModelUsageSample {
                 input_tokens: report.input_tokens,
@@ -222,6 +236,24 @@ impl AgentUsage {
 }
 
 impl Session {
+    pub(crate) fn resumed_usage(&self, address: &str, turn: u64) -> Result<(ProviderUsage, u64)> {
+        let state = self.inner.state.lock().unwrap();
+        let ledger = &state.agent(address)?.model_usage;
+        if !ledger.has_turn(Some(turn)) {
+            return Ok(Default::default());
+        }
+        let totals = &ledger.totals;
+        Ok((
+            ProviderUsage {
+                input_tokens: totals.input_tokens,
+                output_tokens: totals.output_tokens,
+                cache_read_input_tokens: totals.cache_read_input_tokens,
+                cache_creation_input_tokens: totals.cache_creation_input_tokens,
+            },
+            ledger.thinking_duration_ms,
+        ))
+    }
+
     pub(crate) fn commit_model_facts(
         &self,
         address: &str,
@@ -304,6 +336,11 @@ pub(super) fn reduce_model_fact(state: &mut State, payload: &EventPayload) -> Re
         {
             agent.snapshot.usage.latest_context = None;
             agent.model_usage.totals.latest_context = None;
+            if let Some(documents) = value.get("memory") {
+                let memory = std::sync::Arc::make_mut(&mut agent.snapshot.memory);
+                memory.supplied = serde_json::from_value(documents.clone())?;
+                memory.unavailable = serde_json::from_value(value["memory_unavailable"].clone())?;
+            }
         }
         return Ok(());
     }
@@ -394,8 +431,13 @@ pub(super) fn reduce_model_fact(state: &mut State, payload: &EventPayload) -> Re
             ledger.finish(
                 request,
                 report,
-                value["elapsed_us"].as_u64(),
-                value["generation_us"].as_u64(),
+                RequestTiming {
+                    elapsed_us: value["elapsed_us"].as_u64(),
+                    generation_us: value["generation_us"].as_u64(),
+                    thinking_duration_ms: value["thinking_duration_ms"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                },
                 cost,
                 usage,
             )
@@ -442,7 +484,25 @@ pub(super) fn recover_compaction(writer: &mut EventStore, state: &mut State) -> 
     Ok(())
 }
 
-fn add_totals(total: &mut UsageTotals, delta: &UsageTotals) -> Result<()> {
+pub(super) fn learning_totals(
+    usage: Option<ProviderUsage>,
+    cost: RequestCost,
+) -> Result<UsageTotals> {
+    let mut ledger = AgentUsage::default();
+    let mut totals = UsageTotals::default();
+    ledger.finish(
+        "review",
+        usage.unwrap_or_default(),
+        RequestTiming::default(),
+        cost,
+        &mut totals,
+    )?;
+    totals.latest_context = None;
+    totals.latest_request = None;
+    Ok(totals)
+}
+
+pub(super) fn add_totals(total: &mut UsageTotals, delta: &UsageTotals) -> Result<()> {
     for (tokens, add) in [
         (&mut total.input_tokens, delta.input_tokens),
         (&mut total.output_tokens, delta.output_tokens),
@@ -593,12 +653,15 @@ mod tests {
         let model_facts = [
             json!({"kind":"runtime.step_prepared","context_window_tokens":128,"input_limit_tokens":100}),
             json!({"kind":"runtime.model_retry","phase":"started","attempt":2}),
-            json!({"kind":"runtime.model_usage","usage":{"input_tokens":8,"cache_read_input_tokens":3}}),
+            json!({"kind":"runtime.model_usage","usage":{"input_tokens":8,"cache_read_input_tokens":3},"thinking_duration_ms":41}),
         ];
         for fact in model_facts {
             model_fact(&mut store, "main", turn, "req_1", fact.clone());
             model_fact(&mut store, "main", turn, "req_1", fact);
         }
+        let (state, _) =
+            crate::session::runtime::recovery::read_state(&path, State::default()).unwrap();
+        assert_eq!(state.agents["main"].model_usage.thinking_duration_ms, 41);
         let before = Session::read_view(&path, "main").unwrap().snapshot.usage;
         assert_eq!(2, before.model_requests);
         assert_eq!(2, before.unreported_requests);

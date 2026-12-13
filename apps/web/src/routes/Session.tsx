@@ -24,7 +24,7 @@ import { visibleOutput } from "@/lib/output";
 import { useConversation } from "@/queries/conversation";
 import { useAgents } from "@/queries/sessions";
 import { useCommands } from "@/stores/commands";
-import { targetKey, useDrafts } from "@/stores/drafts";
+import { answerKey, targetKey, useDrafts } from "@/stores/drafts";
 import { sessionHref, workspaceHref } from "./navigation";
 
 const statusLabels: Record<AgentStatus, string> = {
@@ -74,7 +74,16 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
   const agents = snapshot?.agents ?? fallback.data?.agents ?? [];
   const status = snapshot?.agent.status;
   const execution = agents.find(({ address }) => address === agent)?.execution_id;
-  const question = snapshot?.agent.question;
+  const questions = agents.flatMap((item) => item.questions)
+    .sort((a, b) => Number(a.if_unanswered === "skip") - Number(b.if_unanswered === "skip"));
+  const answers = useDrafts((state) => state.answers);
+  const closedDrafts = Object.values(answers).filter(({ target: owner, request }) =>
+    owner.session === session && owner.workspace === workspace &&
+    !questions.some((item) => item.agent === owner.agent && item.id === request.id),
+  );
+  const queued = snapshot?.pending.filter(({ input }) =>
+    input.source.kind !== "question_reply" && input.source.kind !== "question_default",
+  );
   const permission = snapshot?.agent.permission;
   const busy = status === "running" || status === "waiting";
   const cleaning = snapshot?.cleaning_up === true;
@@ -93,12 +102,12 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
       intent.command.create !== undefined,
   );
 
-  function pendingAction(type: Command["type"], requestId?: string) {
+  function pendingAction(type: Command["type"], requestId?: string, owner = agent) {
     return pending.some(
       ({ intent }) =>
         intent.session === session &&
         intent.workspace === workspace &&
-        intent.agent === agent &&
+        intent.agent === owner &&
         intent.command.type === type &&
         (requestId === undefined ||
           ("request_id" in intent.command && intent.command.request_id === requestId)),
@@ -258,7 +267,7 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
           )}
           {(status === "stopped" ||
             status === "interrupted" ||
-            (status === "idle" && !!snapshot?.pending.length)) && (
+            (status === "idle" && !!queued?.length)) && (
             <Button
               size="sm"
               variant="secondary"
@@ -354,11 +363,11 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
             <ErrorNotice type="server" message={executionError} />
           )}
         </div>
-        {!!snapshot?.pending.length && (
+        {!!queued?.length && (
           <div className="max-h-32 overflow-auto shrink-0 border-t border-[var(--color-border)] px-4 py-2">
             <p className="text-xs font-medium">Queued for {agent}</p>
             <ul>
-              {snapshot.pending.map(({ receipt, input }) => (
+              {queued.map(({ receipt, input }) => (
                 <li
                   key={receipt.command_id}
                   className="flex items-center justify-between gap-2 text-sm"
@@ -386,16 +395,30 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
             </ul>
           </div>
         )}
-        {question && (
-          <PendingQuestion
-            key={question.id}
-            request={question}
-            agent={agent}
-            disabled={!enabled || pendingAction("reply_question", question.id)}
-            onAnswer={(text) => {
-              void dispatch({ type: "reply_question", request_id: question.id, text });
-            }}
-          />
+        {snapshot && (questions.length > 0 || closedDrafts.length > 0) && (
+          <div className="max-h-[35vh] shrink-0 overflow-auto">
+            {questions.map((request) => {
+              const owner = { ...target, agent: request.agent };
+              return (
+                <PendingQuestion
+                  key={answerKey(owner, request.id)}
+                  target={owner}
+                  request={request}
+                  disabled={!enabled || pendingAction("reply_question", request.id, request.agent)}
+                  onExtend={() => {
+                    if (!pendingAction("extend_question", request.id, request.agent))
+                      void dispatch({ type: "extend_question", request_id: request.id }, owner);
+                  }}
+                  onAnswer={(text) => {
+                    void dispatch({ type: "reply_question", request_id: request.id, text }, owner);
+                  }}
+                />
+              );
+            })}
+            {closedDrafts.map(({ target, request }) => (
+              <PendingQuestion key={answerKey(target, request.id)} target={target} request={request} disabled closed />
+            ))}
+          </div>
         )}
         {permission && (
           <PermissionDock

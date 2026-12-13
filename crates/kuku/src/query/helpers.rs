@@ -33,38 +33,13 @@ pub(super) fn resolved_tool_available(pending: &PendingRun, name: &str) -> bool 
 
 // ---------- Permission helpers ----------
 
-pub(super) fn permission_rule(
-    kuku_home: &std::path::Path,
-    workspace: &std::path::Path,
-    name: &str,
-    args: &serde_json::Value,
-) -> String {
-    format!(
-        "{}({})",
-        name,
-        permission_candidate(kuku_home, workspace, name, args)
-    )
+pub(super) fn permission_rule(name: &str, args: &serde_json::Value) -> String {
+    format!("{}({})", name, permission_candidate(name, args))
 }
 
-pub(super) fn permission_candidate(
-    kuku_home: &std::path::Path,
-    workspace: &std::path::Path,
-    name: &str,
-    args: &serde_json::Value,
-) -> String {
+pub(super) fn permission_candidate(name: &str, args: &serde_json::Value) -> String {
     match name {
         "run_command" => crate::tool::builtin::run_command::command_permission_candidate(args),
-        "remember_memory" | "forget_memory" => match args
-            .get("scope")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-        {
-            Some("global") => global_memory_path(kuku_home).display().to_string(),
-            Some("project") => project_memory_path(kuku_home, workspace)
-                .map(|path| path.display().to_string())
-                .unwrap_or_default(),
-            _ => String::new(),
-        },
         _ => args
             .get("path")
             .and_then(serde_json::Value::as_str)
@@ -140,11 +115,6 @@ pub(super) fn display_summary(
             .and_then(|v| v.as_str())
             .unwrap_or("search skills")
             .to_string(),
-        "remember_memory" | "forget_memory" => args
-            .get("text")
-            .and_then(|v| v.as_str())
-            .map(|t| format!("{:?}", t))
-            .unwrap_or_else(|| tool.to_string()),
         _ => tool.to_string(),
     };
     match max_len {
@@ -478,26 +448,102 @@ pub(super) fn load_project_instruction_sources(
         .collect())
 }
 
+pub(super) struct Notes {
+    pub global: Option<MemorySource>,
+    pub project: Option<MemorySource>,
+    pub supplied: Vec<crate::memory::MemoryDocument>,
+    pub unavailable: Vec<crate::memory::MemoryScope>,
+}
+
 pub(super) fn load_memory_sources(
-    kuku_home: &std::path::Path,
-    workspace: &std::path::Path,
-    max_bytes: usize,
-) -> Result<(Option<MemorySource>, Option<MemorySource>)> {
-    let global_path = global_memory_path(kuku_home);
-    let global_memory = load_context_text(&global_path, max_bytes)?.map(|content| MemorySource {
-        path: global_path.display().to_string(),
-        hash: crate::tool::builtin::common::content_hash(content.as_bytes()),
-        content,
-    });
+    pending: &PendingRun,
+    previous: Option<&crate::context::runtime::FrozenSegment>,
+) -> impl Future<Output = Result<Notes>> + Send + use<> {
+    use crate::memory::MemoryScope;
 
-    let project_path = project_memory_path(kuku_home, workspace)?;
-    let project_memory = load_context_text(&project_path, max_bytes)?.map(|content| MemorySource {
-        path: project_path.display().to_string(),
-        hash: crate::tool::builtin::common::content_hash(content.as_bytes()),
-        content,
-    });
-
-    Ok((global_memory, project_memory))
+    let home = pending.kuku_home.to_path_buf();
+    let workspace = pending.workspace.to_path_buf();
+    let limit = pending.query.runtime_limits.workspace_io.context_file_bytes;
+    let main = pending.conversation.is_main();
+    let prior =
+        previous.map(|segment| (segment.memory.clone(), segment.memory_unavailable.clone()));
+    async move {
+        tokio::task::spawn_blocking(move || {
+            let store = crate::memory::store::MemoryStore::new(&home, &workspace, limit);
+            let mut supplied = Vec::new();
+            let mut unavailable = Vec::new();
+            let mut read = |scope, path: std::path::PathBuf| -> Result<Option<MemorySource>> {
+                // Keep unrelated, hand-written files frozen with their original prelude.
+                // A managed file must also recheck references when only the workspace changed.
+                let old = prior
+                    .as_ref()
+                    .and_then(|(docs, _)| docs.iter().find(|doc| doc.scope == scope));
+                let detached = prior
+                    .as_ref()
+                    .is_some_and(|(_, skipped)| !skipped.contains(&scope))
+                    && !old
+                        .is_some_and(|doc| doc.entries.iter().any(|entry| entry.origin.is_some()))
+                    && path
+                        .with_extension("json")
+                        .try_exists()
+                        .is_ok_and(|present| !present);
+                let mut document = if detached {
+                    let Some(doc) = old else { return Ok(None) };
+                    doc.clone()
+                } else {
+                    match store.read(scope) {
+                        Ok(document) => document,
+                        Err(_) => {
+                            // Unverified text may contain stale commands. Leave this scope out.
+                            unavailable.push(scope);
+                            return Ok(None);
+                        }
+                    }
+                };
+                if !main {
+                    // The human can inspect full source context on main. A subagent must
+                    // not receive other clauses of a message containing private requests.
+                    for item in &mut document.entries {
+                        if let Some(origin) = &mut item.origin {
+                            origin.excerpt = String::new();
+                        }
+                    }
+                }
+                if crate::util::json::write_bounded_json(&document, 160 * 1024, Vec::new()).is_err()
+                {
+                    unavailable.push(scope);
+                    return Ok(None);
+                }
+                if document.content.trim().is_empty() {
+                    return Ok(None);
+                }
+                let source = MemorySource {
+                    path: path.display().to_string(),
+                    hash: crate::tool::builtin::common::content_hash(document.content.as_bytes()),
+                    content: document.content.clone(),
+                };
+                supplied.push(document);
+                Ok(Some(source))
+            };
+            let global = if main {
+                read(MemoryScope::Global, global_memory_path(&home))?
+            } else {
+                None
+            };
+            let project = read(
+                MemoryScope::Project,
+                project_memory_path(&home, &workspace)?,
+            )?;
+            Ok(Notes {
+                global,
+                project,
+                supplied,
+                unavailable,
+            })
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
 }
 
 fn load_context_text(path: &std::path::Path, max_bytes: usize) -> Result<Option<String>> {
@@ -692,21 +738,6 @@ mod tests {
         let cjk_args = serde_json::json!({"program": "echo", "args": ["hi"], "cwd": ".", "timeout": 60, "brief": "构建项目/src/文件.txt"});
         let s2 = display_summary("run_command", &cjk_args, Some(5));
         assert!(s2.ends_with("..."), "CJK truncation should not panic: {s2}");
-    }
-
-    #[test]
-    fn display_summary_remember_memory() {
-        let args =
-            serde_json::json!({"scope": "global", "kind": "what_is_true", "text": "kuku is Rust"});
-        let s = display_summary("remember_memory", &args, None);
-        assert_eq!(s, "\"kuku is Rust\"");
-    }
-
-    #[test]
-    fn display_summary_forget_memory() {
-        let args = serde_json::json!({"scope": "project", "text": "kuku is Rust"});
-        let s = display_summary("forget_memory", &args, None);
-        assert_eq!(s, "\"kuku is Rust\"");
     }
 
     #[test]

@@ -21,11 +21,11 @@ function snapshot(selected: Target, cursor: number): Snapshot {
       turn: 1,
       last_error: null,
       permission: null,
-      question: null,
+      questions: [],
       usage: { input_tokens: null, output_tokens: null },
     },
     agents: [
-      { address: selected.agent, creation_event_id: 1, status: "running", turn: 1, execution_id: 5, pending_inputs: 0, pending_delegations: {} },
+      { address: selected.agent, creation_event_id: 1, status: "running", turn: 1, execution_id: 5, pending_inputs: 0, pending_delegations: {}, questions: [] },
     ],
     pending: [],
     selection: null,

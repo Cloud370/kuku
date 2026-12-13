@@ -74,7 +74,6 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
             files_read: vec!["README.md".into()],
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: None,
         })
         .unwrap();

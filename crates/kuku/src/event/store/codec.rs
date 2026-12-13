@@ -139,7 +139,6 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
             files_read,
             files_changed,
             commands_run,
-            memory_changed,
             structured
         },
         Handoff {

@@ -32,6 +32,8 @@ pub(crate) enum ClickTarget {
     Composer,
     Recipient,
     JumpLatest,
+    Memory,
+    MemoryEntry(usize),
     Messages,
 }
 

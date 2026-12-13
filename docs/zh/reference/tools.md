@@ -26,10 +26,8 @@
 | `cancel_job` | `job_id` | 无 | `session` |
 | `save_value` | `name`，再选 `output_id` 或 `value` | `replace` | `session` |
 | `list_values` | 无 | `prefix`、`after`、`limit` | `read` |
-| `remember_memory` | `scope`, `kind`, `text` | none | `edit` |
-| `forget_memory` | `scope`, `text` | none | `edit` |
 
-工具指引按 Agent 实际可用的能力组装。只回复的 Agent 不加载工具流程。委派和记忆写入指引只发给具备相应工具的 Agent。编辑和写入中的 `brief` 是可选的显示标签。
+工具指引按 Agent 实际可用的能力组装。只回复的 Agent 不加载工具流程。协作指引跟随可用工具。[Memory](../how-it-works/memory.md) 的管理独立于前台工具调用。编辑和写入中的 `brief` 是可选的显示标签。
 
 内置 Chat Completions、Messages 和 DeepSeek Responses 路由在所选模型声明支持图像输入时，提供 `view_image` 和用户图片附件。该工具读取工作区中最大 1 MiB 的 PNG 或 JPEG，沿用文件读取的路径授权。模型请求优先发送用户附件，再按时间从近到远附带最多四张不同的工具图像，以剩余请求字节预算为限。Chat Completions 的工具结果仍是文本，图片标注对应的工具调用后紧跟在该批工具结果之后。Messages 把工具图片作为图像块放进对应的工具结果。任务需要判断视觉细节时，优先直接查看已有图像。省略图像时，工具结果仍保留快照的文件信息。每个 Agent 的提示会说明当前输入和输出模态，以及能否使用 `view_image`。无法发送图像的路由只发送文本并说明原因，Agent 不得猜测画面内容。 [Chat Completions 图像输入](https://api-docs.deepseek.com/zh-cn/guides/vision/) · [DeepSeek Responses 图像输入](https://api-docs.deepseek.com/zh-cn/guides/responses_api/#image-input)
 
@@ -45,7 +43,7 @@
 
 | Tool | Required args | Optional args | Risk |
 |---|---|---|---|
-| `ask_user` | `question` | none | `session` |
+| `ask_user` | `question`, `options`, `if_unanswered` | none | `session` |
 | `delegate` | `task` | `to`, `values` 和下文的创建选项 | `session` |
 | `send_message` | `to`, `message` | `wake`, `values` | `session` |
 | `list_agents` | none | none | `session` |
@@ -68,7 +66,11 @@ list_agents()
 
 显式选择模型时同时提供 `connection` 和精确 `model` ID。都省略时使用预设选中的模型或 Session 默认值。模型不确定或配置刚变更时，调用 `list_models()`。它从当前运行配置列出已注册的路由、思考等级、服务档位、声明的模态和实际图像输入能力；不探测上游，也不更改 Session 默认值。不需要搜索条件或分页。极大目录超出输出预算时会标明省略数量，完整配置可用 `kuku config models` 查看。创建 Agent 时会再次校验精确的模型选择。模型可见已知的模型选择和 `view_image` 支持情况。结构化回执还记录 `event_id`、`workspace` 及可用的 `effective_tools` 和模态信息。
 
-`ask_user` 持久化问题，并在当前工具批次边界让出执行。宿主通过 SDK、CLI `reply` 或 server 回复端点，使用精确请求标识作答。问题和授权的等待语义见 [Session](../how-it-works/sessions.md#等待与回复)。
+`ask_user` 必须提供非空问题、1 至 4 个非空选项字符串（推荐项排第一）和 `if_unanswered`（`wait`、`use_first` 或 `skip`）。问题和选项的总长度受输入字节上限约束。返回内容包含 `id`、`status: "pending"`、未答策略、`deadline_ms` 和指引。用户始终可以自由输入。参见[等待与回复](../how-it-works/sessions.md#等待与回复)。
+
+```json
+{"question":"报表用哪个时区？","options":["当地时间","UTC"],"if_unanswered":"wait"}
+```
 
 `--no-agents`（或 `AgentConfig.no_agents`）移除 `delegate`、`send_message` 和 `list_agents`，保留 `ask_user`。宿主参数见 [CLI](cli.md#kuku-run)。
 
@@ -226,7 +228,7 @@ return {exit_code, duration_ms, entries, output_ref};
 
 文件变更中与快照有关的错误会保留 `structured.kind: "error"`，并增加用于恢复的 `reason_code`，例如 `snapshot_required`、`full_snapshot_required`、`snapshot_stale` 或 `old_text_not_visible`。
 
-在单个推进中的 Agent 内，kuku 会让 `read_file`、`stat_file`、`edit_file`、`write_file`、`remove_file`、`remember_memory`、`forget_memory`、`run_command` 和 `run_js` 槽位彼此串行。其他只读工具仍可并发。同一 Session 中不同 Agent 可并发推进。快照哈希检查能发现读写之间的变化，包括外部进程造成的变更。
+在单个推进中的 Agent 内，kuku 会让 `read_file`、`stat_file`、`edit_file`、`write_file`、`remove_file`、`run_command` 和 `run_js` 槽位彼此串行。其他只读工具仍可并发。同一 Session 中不同 Agent 可并发推进。快照哈希检查能发现读写之间的变化，包括外部进程造成的变更。
 
 ## Notes By Tool
 
@@ -244,15 +246,3 @@ return {exit_code, duration_ms, entries, output_ref};
 - `remove_file` 在 `expected_version` 与当前哈希一致时移除普通文件。省略该参数时，需要同一版本的整文件读取。移除二进制文件可用 `stat_file({path, version: true})` 获取哈希，再作为 `expected_version` 传入。末级路径为符号链接时会拒绝该请求。
 - 文件工具的 `expected_version` 可使用返回的 `sha256:` 版本串，也可使用同一完整的 64 位十六进制 SHA-256 摘要。内容检查比较全部摘要位。
 - `edit_file` 和 `write_file` 可传入先前读取或已确认写入的 `content_hash` 作为 `expected_version`，进行附加版本检查。如果观察之后文件任意位置发生变化都应拒绝操作，就传入该版本。
-- `remember_memory` 和 `forget_memory` 通过专用 API 写入 memory 文件。
-
-## Memory Tool Enums
-
-对 `remember_memory`：
-
-- `scope`: `global` 或 `project`
-- `kind`: `how_to_work`、`what_is_true` 或 `where_to_look`
-
-对 `forget_memory`：
-
-- `scope`: `global` 或 `project`

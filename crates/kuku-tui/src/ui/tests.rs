@@ -2,6 +2,7 @@ use std::path::PathBuf;
 mod activity;
 mod contextual;
 mod layout;
+mod memory;
 mod model_default;
 mod reading;
 use crossterm::event::{
@@ -163,6 +164,17 @@ fn snapshot(
     question: serde_json::Value,
     permission: serde_json::Value,
 ) -> Box<Snapshot> {
+    let questions = if question.is_null() {
+        Vec::new()
+    } else {
+        let mut request =
+            json!({"options":["Rust tests","All tests"], "if_unanswered":"wait","extended":false});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(question.as_object().unwrap().clone());
+        vec![request]
+    };
     Box::new(
         serde_json::from_value(json!({
             "session_id": app.active.session,
@@ -173,7 +185,7 @@ fn snapshot(
             "selection": null,
             "agent": {
                 "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": status, "pending_inputs": 0,
-                "execution_id": 49, "question": question, "permission": permission,
+                "execution_id": 49, "questions": questions, "permission": permission,
                 "usage": {"model_requests":0,"unreported_requests":0},
             }
         }))
@@ -793,7 +805,7 @@ fn waiting_request_is_explicit_and_escape_preserves_message_draft() {
     ));
     event(&mut app, Event::Paste("my independent draft".into()));
     let view = screen(&mut app, 82, 20);
-    assert!(view.contains("Waiting · main · F2 Reply"));
+    assert!(view.contains("main · Decision required · F2 Reply"));
     assert!(view.contains("Which test target?"));
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -803,10 +815,7 @@ fn waiting_request_is_explicit_and_escape_preserves_message_draft() {
             .iter()
             .any(|effect| matches!(effect, Job::Save(_)))
     );
-    let control_count = app.contextual_controls().len();
-    for _ in 0..control_count {
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-    }
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     event(&mut app, Event::Paste("workspace tests".into()));
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let action = app

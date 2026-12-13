@@ -26,6 +26,7 @@ fn context_batch(
             "system_prompt":context.segment.system_prompt,"prelude":context.segment.prelude,"tools":context.segment.tools,"catalog":context.segment.catalog,
             "behavior":context.segment.behavior,"identity_slot":context.segment.identity_slot,"handoff_prelude":context.segment.handoff_prelude,"workspace":context.segment.workspace,
             "project_instruction_sources":context.segment.project_instruction_sources,
+            "memory":context.segment.memory, "memory_unavailable":context.segment.memory_unavailable,
             "checkpoint_files":context.segment.checkpoint_files,
             "checkpoint_files_omitted":context.segment.checkpoint_files_omitted})));
         context.checkpoint_file_delta.append_events(

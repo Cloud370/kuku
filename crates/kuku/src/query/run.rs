@@ -141,11 +141,15 @@ impl Run {
                     .as_ref()
                     .map_or(&[][..], |registry| registry.names());
                 session
-                    .wait_for_step_input(pending.conversation.as_str(), skills, None)
+                    .wait_for_step_input(
+                        pending.conversation.as_str(),
+                        skills,
+                        crate::session::runtime::StepWait::Boundary,
+                    )
                     .await?;
                 pending.waiting_for_delegation = false;
             }
-            let wait_for_job_input = self.job_wait_required()?;
+            let wait_for_job_input = self.job_wait_required();
             if wait_for_job_input || !self.slots.is_empty() {
                 if let Some((event, faults)) = self.poll_tool(wait_for_job_input).await? {
                     return Ok(Some(project(event, faults)));
@@ -293,6 +297,10 @@ impl Run {
                 self.state = RunState::Pending(pending);
                 Ok(event)
             }
+            PendingStep::QuestionPaused => {
+                self.state = RunState::Done(None);
+                Ok(None)
+            }
             PendingStep::NeedPermission(waiting) => {
                 let request = waiting.request.clone();
                 self.state = RunState::WaitingForPermission(waiting);
@@ -343,30 +351,7 @@ impl Run {
             Ok(None) => {
                 self.persist_deferred_runtime_logs_for_pending(&mut streaming.pending);
                 let step = super::step::finish_streaming(*streaming).await?;
-                match step {
-                    PendingStep::Pending { pending, .. } => {
-                        self.state = RunState::Pending(pending);
-                        Ok(None)
-                    }
-                    PendingStep::Done(output, usage, turn) => {
-                        run_session_end_hooks(&output, turn).await;
-                        self.state = RunState::Done(None);
-                        Ok(Some(UiEvent::Done {
-                            output,
-                            usage,
-                            turn,
-                        }))
-                    }
-                    PendingStep::Failed(error) => {
-                        self.state = RunState::Done(None);
-                        Err(error)
-                    }
-                    PendingStep::NeedPermission(_) => unreachable!(),
-                    PendingStep::Streaming(streaming) => {
-                        self.state = RunState::Streaming(streaming);
-                        Ok(None)
-                    }
-                }
+                self.apply_pending_step(step).await
             }
         }
     }
@@ -737,7 +722,6 @@ impl Run {
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: result.structured.clone(),
         })?;
         Ok(result)

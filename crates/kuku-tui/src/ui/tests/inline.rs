@@ -566,7 +566,7 @@ fn request_card_is_visible_without_focus_and_question_answer_is_scoped_and_stale
     let point = (app.request_area.x, app.request_area.y);
     click(&mut app, buffer, point);
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
-        if matches!(&prompt.kind, PromptKind::Question { request_id, .. } if request_id == "q-1")));
+        if matches!(&prompt.kind, PromptKind::Question { request, .. } if request.id == "q-1")));
     if let Some(Modal::Prompt(prompt)) = &mut app.modal {
         prompt.editor.set_text("answer draft".into());
     }
@@ -575,34 +575,18 @@ fn request_card_is_visible_without_focus_and_question_answer_is_scoped_and_stale
     assert_eq!("my independent draft", app.pane().draft.text());
     app.effects.clear();
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
+        if matches!(&prompt.kind, PromptKind::Question { request, .. } if request.id == "q-1")
+            && prompt.editor.text() == "answer draft"));
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(app.modal.is_none());
     assert!(matches!(
         app.pane().contextual_focus.cursor,
         Some(crate::contextual::ContextControl::Messages)
     ));
-    for _ in 0..5 {
-        if matches!(&app.modal, Some(Modal::Prompt(prompt))
-            if matches!(&prompt.kind, PromptKind::Question { request_id, .. } if request_id == "q-1"))
-        {
-            break;
-        }
-        if matches!(&app.modal, Some(Modal::Picker(picker))
-            if matches!(picker.kind, PickerKind::Messages))
-        {
-            key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        } else {
-            key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-        }
-    }
-    assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
-        if matches!(&prompt.kind, PromptKind::Question { request_id, .. } if request_id == "q-1")
-            && prompt.editor.text() == "answer draft"));
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
         if prompt.editor.text() == "answer draft"));
-    if let Some(Modal::Prompt(prompt)) = &mut app.modal {
-        assert_eq!("answer draft", prompt.editor.text());
-    }
     let replacement_question = json!({
         "id":"q-2", "agent":"main", "turn":2,
         "tool_call_id":"tool-2", "text":"What should run instead?"
@@ -678,6 +662,58 @@ fn question_reply_restores_composer_after_request_clears() {
 }
 
 #[test]
+fn repeated_enter_after_question_reply_cannot_submit_the_main_draft() {
+    use crossterm::event::{KeyEvent, KeyEventKind};
+
+    for resume in [KeyCode::Tab, KeyCode::Char('!'), KeyCode::Enter] {
+        let mut app = app();
+        let waiting = snapshot(
+            &app,
+            "waiting",
+            json!({
+                "id":"q","agent":"main","turn":1,"tool_call_id":"ask","text":"Which target?"
+            }),
+            json!(null),
+        );
+        load(&mut app, waiting);
+        event(&mut app, Event::Paste("independent".into()));
+        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        event(&mut app, Event::Paste("workspace".into()));
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            saved_input(&app).action,
+            Action::ReplyQuestion { .. }
+        ));
+        app.effects.clear();
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert!(app.effects.is_empty());
+        assert_eq!(app.pane().draft.text(), "independent");
+        assert!(screen(&mut app, 80, 20).contains("Tab then Enter to send"));
+        if resume == KeyCode::Enter {
+            event(
+                &mut app,
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                    KeyEventKind::Release,
+                )),
+            );
+        } else {
+            key(&mut app, resume, KeyModifiers::NONE);
+        }
+        assert!(!app.wait_for_enter_release && app.effects.is_empty());
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let expected = if resume == KeyCode::Char('!') {
+            "independent!"
+        } else {
+            "independent"
+        };
+        assert!(matches!(saved_input(&app).action, Action::Send { text, .. } if text == expected));
+    }
+}
+
+#[test]
 fn question_reply_is_single_pending_action_and_acknowledgement_invalidates_snapshot() {
     let mut app = app();
     let question = json!({
@@ -719,17 +755,17 @@ fn question_reply_is_single_pending_action_and_acknowledgement_invalidates_snaps
         }),
     ));
     assert!(
-        app.pane()
+        !app.pane()
             .snapshot
             .as_ref()
             .unwrap()
             .agent
-            .question
-            .is_some()
+            .questions
+            .is_empty()
     );
-    assert!(app.pane().question().is_none());
+    assert!(app.open_questions().next().is_none());
     app.update(Update::Refreshed(app.selection(), Ok(waiting)));
-    assert!(app.pane().question().is_none());
+    assert!(app.open_questions().next().is_none());
     app.effects.clear();
     app.focus_request();
     assert!(app.modal.is_none() && app.effects.is_empty());
@@ -761,21 +797,23 @@ fn returning_to_cached_question_requires_a_fresh_snapshot_even_without_peer_comm
     // newly selected observer starts at its fresh snapshot's cursor.
     app.select(main, true, String::new());
     assert!(
-        app.pane()
+        !app.pane()
             .snapshot
             .as_ref()
             .unwrap()
             .agent
-            .question
-            .is_some()
+            .questions
+            .is_empty()
     );
-    assert!(app.pane().question().is_none());
+    assert!(app.open_questions().next().is_none());
     app.effects.clear();
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(app.modal.is_none() && app.effects.is_empty());
     assert_eq!(
         "unsent answer",
-        app.pane().question_drafts["q-cache"].text()
+        app.questions.drafts[&(app.selection().target, "q-cache".into())]
+            .editor
+            .text()
     );
     assert_eq!("independent draft", app.pane().draft.text());
 
@@ -940,12 +978,7 @@ fn peer_commit_invalidates_approval_and_deferred_full_reply_before_refresh() {
 
 #[test]
 fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
-    for operation in [
-        "question_replied",
-        "agent_stopped",
-        "question_requested",
-        "turn_settled",
-    ] {
+    for operation in ["question_replied", "agent_stopped", "question_defaulted"] {
         let mut app = app();
         let question = json!({
             "id":"q-1", "agent":"main", "turn":1,
@@ -957,7 +990,7 @@ fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
         app.pane_mut().draft.insert("main draft");
         app.focus_request();
         let Some(Modal::Prompt(prompt)) = &mut app.modal else {
-            panic!("question popup expected")
+            panic!("question editor expected")
         };
         prompt.editor.set_text("unsent answer".into());
 
@@ -969,21 +1002,16 @@ fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
             "question_replied" => {
                 json!({"id":53,"agent":"main","type":"question_reply","request_id":"q-1","text":"Answered elsewhere"})
             }
-            "question_requested" => {
-                json!({"id":53,"agent":"main","turn":2,"type":"question","request":replacement,"text":"What should run instead?"})
+            "question_defaulted" => {
+                json!({"id":53,"agent":"main","type":"question_defaulted","request_id":"q-1","text":"Rust tests"})
             }
             _ => json!(null),
-        };
-        let settlement = if operation == "turn_settled" {
-            json!({"status":"interrupted","turn":1})
-        } else {
-            json!(null)
         };
         app.update(Update::Observation(
             app.selection(),
             serde_json::from_value(json!({
                 "type":"committed","id":53,"agent":"main","kind":"runtime.operation",
-                "operation":operation,"state_changed":true,"entry":entry,"settlement":settlement,
+                "operation":operation,"state_changed":true,"entry":entry,
             }))
             .unwrap(),
         ));
@@ -993,16 +1021,20 @@ fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
                 .as_ref()
                 .unwrap()
                 .agent
-                .question
-                .as_ref()
+                .questions
+                .first()
                 .unwrap()
                 .id,
             "q-1"
         );
-        assert!(app.pane().question().is_none());
-        assert!(!app.contextual_controls().iter().any(|control| matches!(control,
-            crate::contextual::ContextControl::Request { request_id, .. } if request_id == "q-1"
-        )));
+        assert!(app.open_questions().next().is_none());
+        let closed = screen(&mut app, 80, 20);
+        assert!(closed.contains("Closed · draft kept"));
+        assert_eq!(
+            operation == "question_defaulted",
+            closed.contains("(assumed)"),
+            "{closed}"
+        );
         // Enter immediately, while the old snapshot is still installed.
         app.effects.clear();
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -1014,17 +1046,22 @@ fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
             if matches!(command.action, Action::ReplyQuestion { .. })))
         );
         assert_eq!(app.pane().draft.text(), "main draft");
-        assert_eq!(app.pane().question_drafts["q-1"].text(), "unsent answer");
+        assert_eq!(
+            app.questions.drafts[&(app.selection().target, "q-1".into())]
+                .editor
+                .text(),
+            "unsent answer"
+        );
 
         app.update(Update::Refreshed(app.selection(), Ok(state)));
-        assert!(app.pane().question().is_none());
+        assert!(app.open_questions().next().is_none());
         let mut fresh = snapshot(&app, "waiting", replacement, json!(null));
         fresh.cursor = 54;
         app.update(Update::Refreshed(app.selection(), Ok(fresh)));
-        assert_eq!(app.pane().question().unwrap().id, "q-2");
+        assert_eq!(app.open_questions().next().unwrap().id, "q-2");
         app.focus_request();
         assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
-            if matches!(&prompt.kind, PromptKind::Question { request_id, .. } if request_id == "q-2")
+            if matches!(&prompt.kind, PromptKind::Question { request, .. } if request.id == "q-2")
                 && prompt.editor.text().is_empty()));
     }
 }
@@ -1044,7 +1081,7 @@ fn unrelated_permission_and_peer_question_commits_do_not_invalidate_pending_answ
     load(&mut app, state);
     app.focus_request();
     let Some(Modal::Prompt(prompt)) = &mut app.modal else {
-        panic!("question popup expected")
+        panic!("question editor expected")
     };
     prompt.editor.set_text("use Rust".into());
     for (id, agent, operation) in [
@@ -1066,7 +1103,7 @@ fn unrelated_permission_and_peer_question_commits_do_not_invalidate_pending_answ
             .unwrap(),
         ));
     }
-    assert_eq!(app.pane().question().unwrap().id, "q-1");
+    assert_eq!(app.open_questions().next().unwrap().id, "q-1");
     app.effects.clear();
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(
@@ -1080,7 +1117,7 @@ fn unrelated_permission_and_peer_question_commits_do_not_invalidate_pending_answ
 
 #[test]
 fn retained_question_in_non_answerable_snapshot_never_submits() {
-    for status in ["idle", "interrupted", "stopped"] {
+    for status in ["interrupted", "stopped"] {
         let mut app = app();
         let question = json!({
             "id":"q-1","agent":"main","turn":1,"tool_call_id":"ask","text":"Which target?"
@@ -1095,7 +1132,7 @@ fn retained_question_in_non_answerable_snapshot_never_submits() {
         let mut settled = snapshot(&app, status, question, json!(null));
         settled.cursor = 53;
         app.update(Update::Refreshed(app.selection(), Ok(settled)));
-        assert!(app.pane().question().is_none());
+        assert!(app.open_questions().next().is_none());
         app.effects.clear();
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.modal.is_none());
@@ -1105,11 +1142,19 @@ fn retained_question_in_non_answerable_snapshot_never_submits() {
                 .any(|effect| matches!(effect, crate::jobs::Job::Save(command)
             if matches!(command.action, Action::ReplyQuestion { .. })))
         );
-        assert_eq!(app.pane().question_drafts["q-1"].text(), "pending answer");
+        assert_eq!(
+            app.questions.drafts[&(app.selection().target, "q-1".into())]
+                .editor
+                .text(),
+            "pending answer"
+        );
         app.focus_request();
+        assert!(screen(&mut app, 74, 18).contains("Closed · draft kept"));
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
-            app.modal.is_none(),
-            "{status} snapshot still activates a question"
+            !app.effects
+                .iter()
+                .any(|effect| matches!(effect, crate::jobs::Job::Save(_)))
         );
     }
 }
@@ -1150,15 +1195,15 @@ fn peer_question_settlement_invalidates_cached_pane_before_switch_back_refresh()
     ));
     app.select(main, true, "Main".into());
     assert!(
-        app.pane()
+        !app.pane()
             .snapshot
             .as_ref()
             .unwrap()
             .agent
-            .question
-            .is_some()
+            .questions
+            .is_empty()
     );
-    assert!(app.pane().question().is_none());
+    assert!(app.open_questions().next().is_none());
     app.effects.clear();
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(app.modal.is_none() && app.composer_focused());
@@ -1168,10 +1213,23 @@ fn peer_question_settlement_invalidates_cached_pane_before_switch_back_refresh()
             .any(|effect| matches!(effect, crate::jobs::Job::Save(command)
         if matches!(command.action, Action::ReplyQuestion { .. })))
     );
-    assert_eq!(app.pane().question_drafts["q-1"].text(), "pending answer");
+    assert_eq!(
+        app.questions.drafts[&(app.selection().target, "q-1".into())]
+            .editor
+            .text(),
+        "pending answer"
+    );
     assert_eq!(app.pane().draft.text(), "main draft");
     app.focus_request();
-    assert!(app.modal.is_none());
+    let checking = screen(&mut app, 74, 18);
+    assert!(
+        checking.contains("Checking status") && checking.contains("pending answer"),
+        "{checking}"
+    );
+    let mut fresh = snapshot(&app, "idle", json!(null), json!(null));
+    fresh.cursor = 54;
+    load(&mut app, fresh);
+    assert!(screen(&mut app, 74, 18).contains("Closed · draft kept"));
 }
 
 #[test]
@@ -1420,4 +1478,195 @@ fn a_deleted_queue_image_atom_is_absent_from_the_replacement() {
     assert!(matches!(&saved_input(&app).action,
         Action::ReplaceQueued { text, image_markers, draft_images, .. }
             if text == "literal [Image #1] actual " && image_markers.is_empty() && draft_images.is_empty()));
+}
+
+#[test]
+fn questions_switch_across_agents_and_preserve_both_cursors_without_redirecting_replies() {
+    let mut app = app();
+    let mut state = snapshot(
+        &app,
+        "idle",
+        json!({
+            "id":"old","agent":"main","turn":1,"tool_call_id":"later","text":"Old feedback?","if_unanswered":"skip"
+        }),
+        json!(null),
+    );
+    state.agents.push(serde_json::from_value(json!({
+        "address":"reviewer","creation_event_id":7,"status":"waiting","pending_inputs":0,
+        "questions":[{"id":"new","agent":"reviewer","turn":4,"tool_call_id":"now","text":"现在选哪个时区？",
+            "options":["客户端当地时间（自动调整夏令时）","UTC"],"if_unanswered":"wait","extended":false}]
+    })).unwrap());
+    load(&mut app, state);
+    event(&mut app, Event::Paste("abc".into()));
+    key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    app.effects.clear();
+    let view = screen(&mut app, 75, 20);
+    assert!(
+        view.contains("Question 1/2 · reviewer · Decision required") && view.contains("abc"),
+        "{view}"
+    );
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    let view = screen(&mut app, 28, 17);
+    assert!(
+        view.contains("reviewer") && view.replace(' ', "").contains("客户端"),
+        "{view}"
+    );
+    event(&mut app, Event::Paste("xy".into()));
+    key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    let view = screen(&mut app, 68, 21);
+    assert!(
+        view.contains("Old feedback?") && view.contains("Optional"),
+        "{view}"
+    );
+    assert!(app.effects.is_empty());
+    key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let command = saved_input(&app);
+    assert_eq!(command.target.agent, "main");
+    assert!(
+        matches!(command.action, Action::ReplyQuestion { request_id, text }
+        if request_id == "old" && text == "All tests")
+    );
+    app.effects.clear();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let command = saved_input(&app);
+    assert_eq!(command.target.agent, "reviewer");
+    assert!(
+        matches!(command.action, Action::ReplyQuestion { request_id, text }
+        if request_id == "new" && text == "x!y")
+    );
+    assert_eq!(app.active.agent, "main");
+    key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    assert_eq!(app.pane().draft.text(), "ab!c");
+}
+
+#[test]
+fn question_extension_is_once_on_edit_and_default_preserves_the_unsent_draft() {
+    let mut app = app();
+    let mut state = snapshot(
+        &app,
+        "waiting",
+        json!({
+            "id":"timer","agent":"main","turn":1,"tool_call_id":"now","text":"Which label?",
+            "options":["gamma","omega"],"if_unanswered":"use_first","deadline_ms":u64::MAX
+        }),
+        json!(null),
+    );
+    load(&mut app, state.clone());
+    app.effects.clear();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    assert!(screen(&mut app, 100, 20).contains("Option 1 in"));
+    assert!(app.next_deadline().is_some());
+    assert!(app.effects.is_empty());
+    event(&mut app, Event::Paste("late".into()));
+    key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+    assert_eq!(1, app.effects.iter().filter(|effect| matches!(effect,
+        crate::jobs::Job::Save(command) if matches!(&command.action, Action::ExtendQuestion { request_id } if request_id == "timer"))).count());
+    app.effects.clear();
+    state.cursor += 1;
+    state.agent.questions.clear();
+    app.update(Update::Refreshed(app.selection(), Ok(state)));
+    let closed = screen(&mut app, 74, 20);
+    assert!(
+        closed.contains("Closed · draft kept") && closed.contains("late!?"),
+        "{closed}"
+    );
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        !app.effects
+            .iter()
+            .any(|effect| matches!(effect, crate::jobs::Job::Save(_)))
+    );
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    assert!(screen(&mut app, 74, 20).contains("late!?"));
+}
+
+#[test]
+fn question_resolutions_never_duplicate_the_queue_or_hide_an_identical_user_message() {
+    let mut app = app();
+    let mut state = queued_state(&app, 3);
+    state.agent.pending_inputs = state.pending.len();
+    state.pending[0].input.source = InputSource::QuestionReply {
+        if_unanswered: kuku::IfUnanswered::Wait,
+        request: "q1".into(),
+        turn: 1,
+        question: "Which?".into(),
+    };
+    state.pending[1].input.source = InputSource::QuestionDefault {
+        request: "q2".into(),
+        turn: 1,
+        question: "Which?".into(),
+    };
+    for entry in &mut state.pending {
+        entry.input.text = "identical answer".to_owned();
+    }
+    load(&mut app, state);
+    assert_eq!(app.queue_input_ids().collect::<Vec<_>>(), ["queue-2"]);
+    assert_eq!(app.input_status().queued, 1);
+    let view = screen(&mut app, 80, 20);
+    assert_eq!(view.matches("identical answer").count(), 1, "{view}");
+}
+
+#[test]
+fn peer_question_commit_only_closes_that_request_and_approval_keeps_its_own_shortcut() {
+    let mut app = app();
+    let mut state = snapshot(
+        &app,
+        "waiting",
+        json!(null),
+        json!({
+            "id":"p-1","conversation":"main","turn":1,"tool_call_id":"write","tool":"write_file",
+            "risk":"high","summary":"Change app.rs","candidate":"diff","source":"tool"
+        }),
+    );
+    state.agents.push(
+        serde_json::from_value(json!({
+            "address":"reviewer","creation_event_id":7,"status":"waiting","pending_inputs":0,
+            "questions":[
+                {"id":"q1","agent":"reviewer","turn":1,"tool_call_id":"a","text":"First choice?",
+                "options":["A"],"if_unanswered":"wait","extended":false},
+                {"id":"q2","agent":"reviewer","turn":1,"tool_call_id":"b","text":"Second choice?",
+                "options":["B"],"if_unanswered":"wait","extended":false}
+            ]
+        }))
+        .unwrap(),
+    );
+    load(&mut app, state);
+    let view = screen(&mut app, 96, 24);
+    assert!(view.contains("Shift+F2 Reply"), "{view}");
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    assert_eq!(app.pane().keyboard_focus, KeyboardFocus::Request);
+    key(&mut app, KeyCode::F(2), KeyModifiers::SHIFT);
+    key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    event(&mut app, Event::Paste("separate choice".into()));
+    app.update(Update::Observation(
+        app.selection(),
+        serde_json::from_value(json!({
+            "type":"committed","id":53,"agent":"reviewer","kind":"runtime.operation",
+            "operation":"question_replied","state_changed":true,"request_id":"q1"
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(
+        app.open_questions()
+            .map(|request| request.id.as_str())
+            .collect::<Vec<_>>(),
+        ["q2"]
+    );
+    app.effects.clear();
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let command = saved_input(&app);
+    assert_eq!(command.target.agent, "reviewer");
+    assert!(
+        matches!(command.action, Action::ReplyQuestion { request_id, text }
+        if request_id == "q2" && text == "separate choice")
+    );
+    assert_eq!(app.pane().permission().unwrap().id, "p-1");
 }

@@ -151,9 +151,7 @@ impl JournalIndex {
         {
             if matches!(
                 value["kind"].as_str(),
-                Some(
-                    "file_content" | "file_edit" | "file_write" | "memory_write" | "forget_memory"
-                )
+                Some("file_content" | "file_edit" | "file_write")
             ) {
                 self.files.push(FileFact {
                     location: EventOffset {

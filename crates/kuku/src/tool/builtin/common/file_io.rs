@@ -770,10 +770,7 @@ fn stage_file(
     Ok(staged)
 }
 
-pub(crate) fn path_lock(
-    path: &Path,
-    cancelled: &FileCancellation<'_>,
-) -> io::Result<MutexGuard<'static, ()>> {
+fn path_lock(path: &Path, cancelled: &FileCancellation<'_>) -> io::Result<MutexGuard<'static, ()>> {
     let mut hash = DefaultHasher::new();
     path.hash(&mut hash);
     let lock = &MUTATIONS[(hash.finish() % MUTATION_LOCKS as u64) as usize];

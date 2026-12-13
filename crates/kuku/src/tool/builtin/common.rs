@@ -12,14 +12,14 @@ use crate::util::path::{is_blocked_relative_path, normalize_path_sep};
 mod file_io;
 mod snapshot;
 
-pub(super) use file_io::WorkspaceCommitError;
 pub(crate) use file_io::{
     FILE_BUFFER_BYTES, FILE_SCAN_BYTES, FileCancellation, IoLimit, LimitedReader, ScanDeadline,
     StableFile, Utf8Reader, WorkspaceFiles, append_text, charge_entry, content_hash, ensure_active,
     file_read_error, file_version, file_version_with_text, format_content_hash, invalid_utf8,
-    is_cancellation, is_io_limit, mutation_preview, path_lock, publish_file, read_context_file,
+    is_cancellation, is_io_limit, mutation_preview, publish_file, read_context_file,
     read_file_as_utf8_bounded, remove_observed_file, valid_utf8_prefix, write_atomically,
 };
+pub(crate) use file_io::{Publication, WorkspaceCommitError};
 #[cfg(test)]
 use snapshot::find_write_snapshot;
 pub(crate) use snapshot::{ExecutorObservation, ExecutorObservationSource};

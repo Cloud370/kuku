@@ -163,8 +163,6 @@ const WRITE_TOOLS: &[&str] = &[
     "write_file",
     "remove_file",
     "run_command",
-    "remember_memory",
-    "forget_memory",
 ];
 
 fn infer_profile_from_tools(tools: &Option<Vec<String>>) -> ToolProfile {

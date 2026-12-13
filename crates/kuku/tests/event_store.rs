@@ -16,7 +16,7 @@ fn current_event_lines() -> Vec<&'static str> {
         r#"{"id":5,"ts":"2026-06-09T00:00:04Z","kind":"message.user","source":{"kind":"user"},"conversation":"main","turn":1,"text":"Please inspect src/lib.rs and summarize changes."}"#,
         r#"{"id":6,"ts":"2026-06-09T00:00:05Z","kind":"message.assistant","conversation":"main","turn":1,"message_id":"msg_001","text":"I am checking the file now."}"#,
         r#"{"id":7,"ts":"2026-06-09T00:00:06Z","kind":"tool.call","conversation":"main","turn":1,"tool_call_id":"toolu_read_1","request_id":"req_1","index":0,"tool":"read_file","args":{"path":"src/lib.rs"}}"#,
-        r#"{"id":8,"ts":"2026-06-09T00:00:07Z","kind":"tool.result","conversation":"main","turn":1,"tool_call_id":"toolu_read_1","status":"ok","summary":"Read src/lib.rs","model_content":"Read complete","truncated":false,"files_read":["src/lib.rs"],"files_changed":["src/lib.rs"],"commands_run":["cargo check -p kuku"],"memory_changed":{"scope":"project","action":"remember","count":1},"structured":{"kind":"file_content","path":"src/lib.rs"}}"#,
+        r#"{"id":8,"ts":"2026-06-09T00:00:07Z","kind":"tool.result","conversation":"main","turn":1,"tool_call_id":"toolu_read_1","status":"ok","summary":"Read src/lib.rs","model_content":"Read complete","truncated":false,"files_read":["src/lib.rs"],"files_changed":["src/lib.rs"],"commands_run":["cargo check -p kuku"],"structured":{"kind":"file_content","path":"src/lib.rs"}}"#,
         r#"{"id":9,"ts":"2026-06-09T00:00:08Z","kind":"turn.started","conversation":"main","turn":1}"#,
         r#"{"id":10,"ts":"2026-06-09T00:00:09Z","kind":"turn.completed","conversation":"main","turn":1}"#,
         r#"{"id":11,"ts":"2026-06-09T00:00:10Z","kind":"turn.cancelled","conversation":"main","turn":2,"reason":"user_cancelled"}"#,
@@ -554,8 +554,7 @@ fn new_writes_use_kind_not_type_at_top_level() {
             "truncated": false,
             "files_read": ["src/lib.rs"],
             "files_changed": ["src/lib.rs"],
-            "commands_run": ["cargo check -p kuku"],
-            "memory_changed": {"scope": "project", "action": "remember", "count": 1}
+            "commands_run": ["cargo check -p kuku"]
         })),
     };
 

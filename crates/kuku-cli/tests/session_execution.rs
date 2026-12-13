@@ -540,11 +540,25 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     let mock = MockServer::start_async().await;
     let question = mock.mock(|when, then| {
         when.method(Method::POST).path("/v1/messages").matches(|request| {
-            !String::from_utf8_lossy(request.body.as_deref().unwrap_or_default()).contains("color=blue")
+            tool_round(request) == 0
         });
         then.status(200).body(kuku::test_support::anthropic_sse_response(json!({
-            "id":"ask","type":"message","role":"assistant","content":[{"type":"tool_use","id":"ask-color","name":"ask_user","input":{"question":"Which color?"}}],
+            "id":"ask","type":"message","role":"assistant","content":[{"type":"tool_use","id":"ask-color","name":"ask_user","input":{"question":"Which color?","options":["red","blue"],"if_unanswered":"wait"}}],
             "stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":6}
+        })));
+    });
+    mock_round(
+        &mock,
+        1,
+        json!([{"type":"text","text":"Waiting for your choice."}]),
+        "end_turn",
+    );
+    let independent = mock.mock(|when, then| {
+        when.method(Method::POST).path("/v1/messages").body_contains("check the build")
+            .matches(|request| !String::from_utf8_lossy(request.body.as_deref().unwrap_or_default()).contains("color=blue"));
+        then.status(200).body(kuku::test_support::anthropic_sse_response(json!({
+            "id":"independent","type":"message","role":"assistant","content":[{"type":"text","text":"Build 23."}],
+            "stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":4}
         })));
     });
     let answer = mock.mock(|when, then| {
@@ -568,7 +582,7 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     );
     assert_eq!("waiting", waiting["event"]);
     let session_id = waiting["session_id"].as_str().unwrap();
-    let request_id = waiting["question"]["id"].as_str().unwrap();
+    let request_id = waiting["questions"][0]["id"].as_str().unwrap();
     let duplicate = result(&invoke(
         workspace.path(),
         home.path(),
@@ -586,8 +600,21 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     assert_eq!(true, duplicate["replayed"]);
     assert_eq!(waiting["receipt"], duplicate["receipt"]);
     assert_eq!("accepted", duplicate["input_status"]);
-    assert!(duplicate["question"].is_null());
+    assert!(duplicate["questions"].is_null());
 
+    let interrupted = result_with_code(
+        &invoke(
+            workspace.path(),
+            home.path(),
+            &config,
+            &["--session", session_id, "--json", "check the build"],
+        ),
+        3,
+    );
+    assert_eq!(request_id, interrupted["questions"][0]["id"]);
+    assert_eq!(waiting["turns"], interrupted["turns"]);
+    assert!(interrupted["receipt"]["command_id"].is_string());
+    independent.assert_hits(1);
     let reply = |command_id: &str| {
         Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
             .current_dir(workspace.path())
@@ -600,6 +627,7 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     };
     let first = result(&reply("reply-color"));
     assert_eq!("Blue recorded.", first["last_output"]);
+    assert_eq!(waiting["turns"], first["turn"]);
     assert_eq!("idle", first["status"]);
     let retry = result(&reply("reply-color"));
     assert_eq!("acknowledged", retry["event"]);
@@ -607,6 +635,39 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     assert!(!reply("stale-new-command").status.success());
     question.assert_hits(1);
     answer.assert_hits(1);
+    stop_managed(home.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn optional_question_does_not_set_a_waiting_exit_status() {
+    let mock = MockServer::start_async().await;
+    mock_round(
+        &mock,
+        0,
+        json!([{
+            "type":"tool_use","id":"ask","name":"ask_user",
+            "input":{"question":"Language next time?", "options":["en","fr"], "if_unanswered":"skip"}
+        }]),
+        "tool_use",
+    );
+    mock_round(
+        &mock,
+        1,
+        json!([{"type":"text","text":"Build 132."}]),
+        "end_turn",
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = config_file(home.path(), mock.port(), mock.port());
+    let delivered = result(&invoke(
+        workspace.path(),
+        home.path(),
+        &config,
+        &["--json", "report the build"],
+    ));
+    assert_eq!("completed", delivered["event"]);
+    assert_eq!("Build 132.", delivered["response"]);
+    assert_eq!("skip", delivered["questions"][0]["if_unanswered"]);
     stop_managed(home.path()).await;
 }
 
@@ -633,9 +694,15 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
         &secondary,
         0,
         json!([{
-            "type":"tool_use","id":"ask","name":"ask_user","input":{"question":"Which color?"}
+            "type":"tool_use","id":"ask","name":"ask_user","input":{"question":"Which color?","options":["red","blue"],"if_unanswered":"wait"}
         }]),
         "tool_use",
+    );
+    mock_round(
+        &secondary,
+        1,
+        json!([{"type":"text","text":"Waiting for your choice."}]),
+        "end_turn",
     );
     let workspace = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
@@ -650,8 +717,8 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
         3,
     );
     assert_eq!("waiting", waiting["event"]);
-    assert_eq!("worker", waiting["question"]["agent"]);
-    assert_eq!("Which color?", waiting["question"]["text"]);
+    assert_eq!("worker", waiting["questions"][0]["agent"]);
+    assert_eq!("Which color?", waiting["questions"][0]["text"]);
     // Answer the worker directly. The original CLI has exited, so only the
     // runtime can resume the parent and finish the delegated task.
     mock_round(
@@ -674,7 +741,7 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
             .args([
                 "reply",
                 id,
-                waiting["question"]["id"].as_str().unwrap(),
+                waiting["questions"][0]["id"].as_str().unwrap(),
                 "--config",
             ])
             .arg(&config)

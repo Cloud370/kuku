@@ -31,7 +31,6 @@ fn snapshot_event(
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: Some(facts),
         },
     }

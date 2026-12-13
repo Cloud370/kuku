@@ -28,7 +28,7 @@ pub(super) struct RunResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) error: Option<String>,
     pub(super) permission: Option<PermissionRequest>,
-    pub(super) question: Option<QuestionRequest>,
+    pub(super) questions: Vec<QuestionRequest>,
     config: Option<AgentConfig>,
     pub(super) last_model_route: Option<ModelRequestRoute>,
     usage: Option<UsageTotals>,
@@ -38,12 +38,14 @@ pub(super) struct RunResult {
     job: Option<JobSnapshot>,
     #[serde(skip)]
     current_agent_state: bool,
+    #[serde(skip)]
+    blocked_by_worker: bool,
 }
 
 impl RunResult {
     pub(super) fn outcome(&self) -> RunOutcome {
         match self.agent_status {
-            _ if self.permission.is_some() || self.question.is_some() => RunOutcome::Waiting,
+            _ if self.permission.is_some() || self.blocked_by_worker => RunOutcome::Waiting,
             AgentStatus::Waiting => RunOutcome::Waiting,
             _ if self.error.is_some() => RunOutcome::Failed,
             AgentStatus::Idle => RunOutcome::Completed,
@@ -58,7 +60,7 @@ impl RunResult {
             turn: agent.turn,
             response: None,
             error: None,
-            question: agent.question.clone(),
+            questions: agent.questions.clone(),
             permission: agent.permission.clone(),
             config: None,
             last_model_route: None,
@@ -66,6 +68,7 @@ impl RunResult {
             input_status: None,
             job: None,
             current_agent_state: false,
+            blocked_by_worker: false,
         }
     }
 
@@ -80,7 +83,7 @@ impl RunResult {
         record["turn"] = json!(self.turn);
         record["last_output"] = json!(self.response);
         record["last_error"] = json!(self.error);
-        record["question"] = json!(self.question);
+        record["questions"] = json!(self.questions);
         record["permission"] = json!(self.permission);
         if let Some(job) = self.job {
             record["job"] = json!(job);
@@ -107,13 +110,14 @@ impl RunResult {
             response: None,
             error: (status == AgentStatus::Interrupted).then(|| job.summary.clone()),
             permission,
-            question: None,
+            questions: Vec::new(),
             config: None,
             last_model_route: None,
             usage: None,
             input_status: None,
             job: Some(job),
             current_agent_state: false,
+            blocked_by_worker: false,
         }
     }
 }
@@ -127,7 +131,6 @@ enum Boundary {
 struct InputObservation {
     /// (admission cursor, Turn). A steering admission can join an earlier Turn.
     admission: Option<(u64, u64)>,
-    question: Option<QuestionRequest>,
     settlement: Option<(u64, Boundary)>,
     later_agent_change: bool,
     config_changed: bool,
@@ -174,7 +177,12 @@ impl InputObservation {
                     _ => {}
                 }
                 if self.settlement.is_some() {
-                    self.later_agent_change |= state_changed;
+                    // Background review does not replace the settled Turn's model or questions.
+                    self.later_agent_change |= state_changed
+                        && !matches!(
+                            operation.as_deref(),
+                            Some("memory_learning" | "memory_updated" | "memory_mode")
+                        );
                     return Ok(());
                 }
                 if self.awaiting_permission_resume
@@ -197,20 +205,13 @@ impl InputObservation {
                     self.dispatched = true;
                 }
                 if let Some(entry) = entry.filter(|entry| self.owns(entry.turn)) {
-                    match entry.kind {
-                        HistoryKind::Question => {
-                            self.question =
-                                Some(serde_json::from_value(entry.details["request"].clone())?);
-                        }
-                        HistoryKind::Permission
-                            if operation.as_deref() == Some("permission_waiting") =>
-                        {
-                            // Native approval ends this execution. A reply can resume the same Turn
-                            // in a different execution before a delayed observer reaches this frame.
-                            let request = serde_json::from_value(entry.details["request"].clone())?;
-                            self.settlement = Some((id, Boundary::Permission(request)));
-                        }
-                        _ => {}
+                    if entry.kind == HistoryKind::Permission
+                        && operation.as_deref() == Some("permission_waiting")
+                    {
+                        // Native approval ends this execution. A reply can resume the same Turn
+                        // in a different execution before a delayed observer reaches this frame.
+                        let request = serde_json::from_value(entry.details["request"].clone())?;
+                        self.settlement = Some((id, Boundary::Permission(request)));
                     }
                     if let Some(renderer) = renderer {
                         renderer.committed(&entry)?;
@@ -263,7 +264,6 @@ impl InputObservation {
                 Some(request),
             ),
         };
-        let waiting = status == AgentStatus::Waiting;
         let mut result = RunResult {
             agent_status: status,
             turn,
@@ -273,11 +273,9 @@ impl InputObservation {
                 None
             },
             error,
-            question: if waiting {
-                self.question.take().or_else(|| metadata?.question.clone())
-            } else {
-                None
-            },
+            questions: metadata
+                .map(|agent| agent.questions.clone())
+                .unwrap_or_default(),
             permission,
             config: metadata.filter(|_| !self.config_changed).map(|agent| {
                 agent
@@ -292,6 +290,7 @@ impl InputObservation {
             usage,
             input_status: Some(InputStatus::Accepted),
             job: None,
+            blocked_by_worker: false,
             current_agent_state: metadata.is_some() && !self.config_changed && self.dispatched,
         };
         if result.outcome() == RunOutcome::Failed && result.error.is_none() {
@@ -356,16 +355,15 @@ impl InputObservation {
                     result.error = Some(RunOutcome::Failed.to_string());
                 }
             }
-        } else if agent.status != AgentStatus::Waiting {
-            // Only a delegated task can block the observed turn on another Agent.
+        } else {
+            // A delegated task can block this Turn without changing the sender's status.
             let mut pending: Vec<_> = agent
                 .pending_delegations
                 .iter()
                 .map(|(request, target)| (&agent.address, request, target))
                 .collect();
             let mut seen = std::collections::HashSet::new();
-            loop {
-                let (sender, request, address) = pending.pop()?;
+            while let Some((sender, request, address)) = pending.pop() {
                 // The previous result can still be in the sender's inbox while the
                 // same worker has moved on to a different request.
                 let Some(worker) = snapshot.agents.iter().find(|item| {
@@ -379,8 +377,7 @@ impl InputObservation {
                 if !seen.insert(address) {
                     continue;
                 }
-                result.question = worker.question.clone();
-                result.permission = worker.permission.clone().or_else(|| {
+                let permission = worker.permission.clone().or_else(|| {
                     approvals
                         .iter()
                         .find(|approval| {
@@ -391,9 +388,11 @@ impl InputObservation {
                         })
                         .map(|approval| approval.request.clone())
                 });
-                if result.question.is_some() || result.permission.is_some() {
+                if worker.status == AgentStatus::Waiting || permission.is_some() {
+                    result.questions.extend(worker.questions.iter().cloned());
+                    result.permission = result.permission.or(permission);
+                    result.blocked_by_worker = true;
                     result.current_agent_state = false;
-                    break;
                 }
                 pending.extend(
                     worker
@@ -402,6 +401,12 @@ impl InputObservation {
                         .map(|(request, target)| (&worker.address, request, target)),
                 );
             }
+            if !result.blocked_by_worker && agent.status != AgentStatus::Waiting {
+                return None;
+            }
+            result
+                .questions
+                .sort_by_key(|request| request.if_unanswered == kuku_client::IfUnanswered::Skip);
         }
         Some(result)
     }

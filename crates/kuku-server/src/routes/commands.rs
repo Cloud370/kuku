@@ -153,11 +153,13 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
             }
         }
         Command::ReplyQuestion { .. }
+        | Command::ExtendQuestion { .. }
         | Command::ReplyPermission { .. }
         | Command::Withdraw { .. }
         | Command::RewindMessage { .. }
         | Command::HistoryJump { .. }
         | Command::SetContextLimit { .. }
+        | Command::Memory { .. }
         | Command::Compact
         | Command::RestoreContext
         | Command::ReviewJobCleanup { .. }

@@ -26,10 +26,8 @@ This page describes the default public Session tool surface used by CLI and serv
 | `cancel_job` | `job_id` | none | `session` |
 | `save_value` | `name` and either `output_id` or `value` | `replace` | `session` |
 | `list_values` | none | `prefix`, `after`, `limit` | `read` |
-| `remember_memory` | `scope`, `kind`, `text` | none | `edit` |
-| `forget_memory` | `scope`, `text` | none | `edit` |
 
-Tool guidance follows the actual tool selection. Reply-only Agents receive no tool workflow. Collaboration and memory-writing instructions are included only for Agents with the corresponding capabilities. The optional `brief` on file edits and writes is a display label.
+Tool guidance follows the actual tool selection. Reply-only Agents receive no tool workflow. Collaboration instructions follow the available tools. [Memory](../how-it-works/memory.md) is managed separately from foreground tool calls. The optional `brief` on file edits and writes is a display label.
 
 `view_image` and user image attachments are available on built-in Chat Completions, Messages, and DeepSeek Responses routes when the selected model declares image input. The tool accepts a workspace PNG or JPEG up to 1 MiB and applies the same path authorization as file reads. Model requests include up to four distinct recent tool images that fit the remaining request byte budget after attachments, newest first. In Chat Completions, tool results remain text; the corresponding images are labeled with their tool call and sent directly after that batch of results. In Messages, a tool image is an image block inside the corresponding tool result. Prefer viewing available images directly when the task depends on visual details. A tool result whose image is omitted still names the snapshot and reports file metadata. Each Agent's prompt states its active input and output modalities and whether it can use `view_image`. A route without image support sends text and states why; the Agent must not guess the contents. [Chat Completions image input](https://api-docs.deepseek.com/guides/vision/) · [DeepSeek Responses image input](https://api-docs.deepseek.com/guides/responses_api/#image-input)
 
@@ -45,7 +43,7 @@ Use `list_skills` or `search_skills` for discovery and `use_skill` for instructi
 
 | Tool | Required args | Optional args | Risk |
 |---|---|---|---|
-| `ask_user` | `question` | none | `session` |
+| `ask_user` | `question`, `options`, `if_unanswered` | none | `session` |
 | `delegate` | `task` | `to`, `values`, creation options below | `session` |
 | `send_message` | `to`, `message` | `wake`, `values` | `session` |
 | `list_agents` | none | none | `session` |
@@ -68,7 +66,11 @@ Creation options are `name`, `instructions`, `tools`, `preset`, `connection`, `m
 
 Supply `connection` and the exact `model` ID together for an explicit selection. Omit both to use the preset's selection or the Session default. Use `list_models()` if the route is uncertain or configuration changed. It lists registered routes from the current runtime configuration, with reasoning, service tiers, declared media and effective image input. It has no search or pagination parameters. If an exceptionally large catalog does not fit, it reports how many rows were omitted; `kuku config models` lists the configured pairs. It neither probes a provider nor changes the Session default. Creation validates the exact selection again. The model sees the available model selection and `view_image` support. The structured receipt also records `event_id`, `workspace` and, when available, `effective_tools` and modalities.
 
-`ask_user` persists a question and yields at the current tool-batch boundary. The host replies to its exact request identity through the SDK, CLI `reply`, or server response endpoint. Question and authorization waiting semantics are defined in [Sessions](../how-it-works/sessions.md#waiting-and-replies).
+`ask_user` takes a nonempty question, one to four nonempty option strings (recommended first) and `if_unanswered` (`wait`, `use_first` or `skip`). The combined text must fit the input byte limit. It returns `id`, `status: "pending"`, the policy, `deadline_ms` and guidance. The user can answer in free text. See [Waiting and replies](../how-it-works/sessions.md#waiting-and-replies).
+
+```json
+{"question":"Which timezone should the report use?","options":["Local time","UTC"],"if_unanswered":"wait"}
+```
 
 `--no-agents` (or `AgentConfig.no_agents`) removes `delegate`, `send_message`, and `list_agents` while retaining `ask_user`. See [CLI](cli.md#kuku-run) for host flags.
 
@@ -226,7 +228,7 @@ Every tool returns the same top-level shape:
 
 Snapshot-related errors from file changes retain `structured.kind: "error"` and add a recovery-oriented `reason_code` such as `snapshot_required`, `full_snapshot_required`, `snapshot_stale`, or `old_text_not_visible`.
 
-Within one advancing Agent, kuku serializes the `read_file`, `stat_file`, `edit_file`, `write_file`, `remove_file`, `remember_memory`, `forget_memory`, `run_command`, and `run_js` slots. Other read-only tools can overlap them. Different Agents can advance concurrently in the same Session. Snapshot hash checks protect file operations against changes between reads and writes, including changes by external processes.
+Within one advancing Agent, kuku serializes the `read_file`, `stat_file`, `edit_file`, `write_file`, `remove_file`, `run_command`, and `run_js` slots. Other read-only tools can overlap them. Different Agents can advance concurrently in the same Session. Snapshot hash checks protect file operations against changes between reads and writes, including changes by external processes.
 
 ## Notes By Tool
 
@@ -244,15 +246,3 @@ Within one advancing Agent, kuku serializes the `read_file`, `stat_file`, `edit_
 - `remove_file` removes a regular file when `expected_version` matches the current hash or, if omitted, after a whole-file read of the same version. For a binary file, obtain the hash with `stat_file({path, version: true})` and pass it as `expected_version`. A final symlink is rejected.
 - File tools accept the returned `sha256:` version or the same full 64-digit SHA-256 digest as `expected_version`. The content check uses all digest bits.
 - `edit_file` and `write_file` accept `expected_version` with the `content_hash` of an earlier read or confirmed write as an additional version check. Use this when the operation must fail on any change to the whole file since that observation.
-- `remember_memory` and `forget_memory` write memory files through dedicated APIs.
-
-## Memory Tool Enums
-
-For `remember_memory`:
-
-- `scope`: `global` or `project`
-- `kind`: `how_to_work`, `what_is_true`, or `where_to_look`
-
-For `forget_memory`:
-
-- `scope`: `global` or `project`

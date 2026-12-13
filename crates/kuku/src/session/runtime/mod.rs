@@ -8,8 +8,11 @@ mod delegation;
 mod driver;
 mod history;
 mod jobs;
+mod learning;
 mod media;
+mod memory;
 mod observe;
+mod questions;
 mod receipts;
 mod record;
 mod recovery;
@@ -25,8 +28,10 @@ mod workspace_host;
 pub(crate) use workspace_host::WorkspaceWorkerPermit;
 pub use workspace_host::{WorkspaceExecutionHost, WorkspaceExecutionMetrics};
 
+pub(crate) use boundary::StepWait;
 pub(crate) use jobs::{JobControl, JobRequest};
 pub(crate) use observe::ToolIoObserver;
+pub(crate) use questions::{AskUser, TextBoundary};
 pub(crate) use retention::OutputReservation;
 pub(crate) use script_permissions::ScriptOwner;
 pub(crate) use selection::resolve_agent_model;
@@ -55,10 +60,10 @@ pub use observe::{Observation, ReplyPreview, ReplyPreviews, SessionObserver};
 pub use turns::{HistoryPoint, TurnIndex};
 pub use types::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning,
-    ContextUsage, CostTotals, DelegationStatus, Input, InputSource, InputStatus, InputTiming,
-    JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample, PendingInput,
-    QuestionRequest, Receipt, RuntimeLimits, SessionCostSummary, SessionOptions, TurnSummary,
-    UsageTotals, Withdrawal, WorkspaceIoLimits,
+    ContextUsage, CostTotals, DelegationStatus, IfUnanswered, Input, InputSource, InputStatus,
+    InputTiming, JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample,
+    PendingInput, QuestionRequest, Receipt, RuntimeLimits, SessionCostSummary, SessionOptions,
+    TurnSummary, UsageTotals, Withdrawal, WorkspaceIoLimits,
 };
 pub use values::{
     MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource,
@@ -87,6 +92,7 @@ pub(crate) struct SessionInner {
     state: Mutex<State>,
     startup: Mutex<crate::context::runtime::StartupCache>,
     last_durable_skill_catalog: Mutex<Option<String>>,
+    memory: memory::MemoryRuntime,
     value_writes: tokio::sync::Mutex<()>,
     workers: Mutex<HashMap<u64, Worker>>,
     worker_outcomes: Mutex<HashMap<String, (u64, WorkerOutcome)>>,
@@ -215,6 +221,7 @@ impl Session {
         }
         usage::recover_compaction(&mut writer, &mut state)?;
         state.mark_interrupted();
+        state.read_memory_modes(&options);
         state.outputs.collect(
             &output_dir,
             options.limits.output_retention_secs,
@@ -237,6 +244,7 @@ impl Session {
                 state: Mutex::new(state),
                 startup: Mutex::new(startup),
                 last_durable_skill_catalog: Mutex::new(None),
+                memory: memory::MemoryRuntime::default(),
                 value_writes: tokio::sync::Mutex::new(()),
                 workers: Mutex::new(HashMap::new()),
                 worker_outcomes: Mutex::new(HashMap::new()),
@@ -251,6 +259,7 @@ impl Session {
                 close_result: Mutex::new(None),
             }),
         };
+        session.recover_learning()?;
         session.recover_jobs()?;
         jobs.settle_unanswered_controls(&session)?;
         session.recover_script_permissions()?;
@@ -920,98 +929,6 @@ impl Session {
         Ok(state.commands[command_id].1.clone())
     }
 
-    /// Deliver a reply only to the matching still-pending question.
-    pub fn reply_question(
-        &self,
-        command_id: &str,
-        address: &str,
-        request_id: &str,
-        text: impl Into<String>,
-    ) -> Result<Receipt> {
-        let text = text.into();
-        if text.len() > self.inner.options.limits.max_input_bytes {
-            return Err(Error::InvalidArgument(
-                "question reply exceeds the configured input byte limit".into(),
-            ));
-        }
-        let digest = receipts::question_fingerprint(command_id, address, request_id, &text)?;
-        let mut state = self.inner.state.lock().unwrap();
-        ensure_open(&state)?;
-        if let Some(receipt) = state.retry(command_id, &digest)? {
-            self.activate_delivery(&mut state, address, &receipt, false)?;
-            return Ok(receipt);
-        }
-        let agent = state.agent(address)?;
-        if !matches!(
-            agent.snapshot.status,
-            AgentStatus::Running | AgentStatus::Waiting
-        ) || agent
-            .snapshot
-            .question
-            .as_ref()
-            .is_none_or(|question| question.id != request_id)
-        {
-            return Err(Error::QuestionRequestNotPending(request_id.into()));
-        }
-        // A single outstanding question reserves its own reply. Queued work
-        // cannot make the answer required to resume this assignment impossible.
-        let mut input = Input::new(command_id, address, text);
-        input.correlation = Some(request_id.into());
-        input.timing = InputTiming::NextTurn;
-        self.commit(
-            &mut state,
-            Record::QuestionReplied {
-                fingerprint: digest,
-                request_id: request_id.into(),
-                input,
-            },
-        )?;
-        self.schedule_locked(&mut state, address)?;
-        Ok(state.commands[command_id].1.clone())
-    }
-
-    pub(crate) fn request_question(
-        &self,
-        address: &str,
-        execution: u64,
-        turn: u64,
-        tool_call_id: &str,
-        text: &str,
-    ) -> Result<QuestionRequest> {
-        let mut state = self.inner.state.lock().unwrap();
-        let agent = self.executing_agent(&state, address, execution)?;
-        if text.is_empty() || text.len() > self.inner.options.limits.max_input_bytes {
-            return Err(Error::InvalidArgument(
-                "question must be nonempty and within the input byte limit".into(),
-            ));
-        }
-        if agent.snapshot.question.is_some() {
-            return Err(Error::InvalidArgument(format!(
-                "agent '{address}' already has a pending question"
-            )));
-        }
-        let request = QuestionRequest {
-            id: format!("question:{address}:{turn}:{tool_call_id}"),
-            agent: address.into(),
-            turn,
-            tool_call_id: tool_call_id.into(),
-            text: text.into(),
-        };
-        self.commit(
-            &mut state,
-            Record::QuestionRequested {
-                address: address.into(),
-                request: request.clone(),
-            },
-        )?;
-        Ok(request)
-    }
-
-    pub(crate) fn question_requested_in_turn(&self, address: &str, turn: u64) -> Result<bool> {
-        let state = self.inner.state.lock().unwrap();
-        Ok(state.agent(address)?.last_question_turn == Some(turn))
-    }
-
     /// Await all cleanup and durable writes before releasing the session writer.
     pub async fn close(&self) -> Result<()> {
         let mut result = {
@@ -1086,6 +1003,25 @@ impl Session {
                         "agent '{address}' close failed: {error}"
                     )));
                 }
+            }
+        }
+        // A cancelled client may still own a blocking publication. Closing stops
+        // new decisions and must let the outstanding one commit before the writer leaves.
+        let session = self.clone();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || drop(session.inner.memory.publish.lock().unwrap()))
+                .await
+        {
+            failure.get_or_insert(Error::InvalidEventStream(format!(
+                "memory decision stopped: {error}"
+            )));
+        }
+        let reviews = std::mem::take(&mut *self.inner.memory.workers.lock().unwrap());
+        for review in reviews {
+            if let Err(err) = review.await {
+                failure.get_or_insert(Error::InvalidEventStream(format!(
+                    "memory review stopped: {err}"
+                )));
             }
         }
         for (id, job) in jobs {

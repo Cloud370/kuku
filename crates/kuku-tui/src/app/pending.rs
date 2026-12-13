@@ -7,6 +7,15 @@ use super::{Address, App, SubmissionStatus};
 
 const MAX_CHECKING: usize = 4;
 
+impl super::Pane {
+    pub(super) fn session_creation_config(&self) -> Option<kuku_client::AgentConfig> {
+        (!self.exists).then(|| kuku_client::AgentConfig {
+            learn: true,
+            ..self.initial_config.clone()
+        })
+    }
+}
+
 impl App {
     pub(crate) fn send(&mut self, timing: Timing) {
         self.send_with_route(timing, None);
@@ -74,7 +83,7 @@ impl App {
             .and_then(|skill| skill.split(char::is_whitespace).next())
             .filter(|skill| !skill.is_empty())
             .map(str::to_owned);
-        let create = (!pane.exists).then(|| Box::new(pane.initial_config.clone()));
+        let create = pane.session_creation_config().map(Box::new);
         let values = pane.take_values();
         let images = std::mem::take(&mut pane.encoded_images);
         pane.clear_draft_images();
@@ -1028,24 +1037,23 @@ impl App {
                 if !request_id.starts_with("script:")
                     && let Some(pane) = self.panes.get_mut(&address)
                 {
-                    pane.note_request_state_change(
-                        ack.receipt.event_id,
-                        Some("permission_replied"),
-                        None,
-                    );
+                    pane.note_permission_change(ack.receipt.event_id, Some("permission_replied"));
                 }
                 self.invalidate_replied_approval(&address, &request_id);
                 self.confirmation("Reply received");
             }
-            Action::ReplyQuestion { .. } => {
-                if let Some(pane) = self.panes.get_mut(&address) {
-                    pane.note_request_state_change(
-                        ack.receipt.event_id,
-                        Some("question_replied"),
-                        None,
-                    );
+            Action::ReplyQuestion { request_id, .. } => {
+                self.questions.drafts.remove(&(target, request_id.clone()));
+                self.close_questions(&address, Some(&request_id), ack.receipt.event_id);
+                self.confirmation(format!("Reply received · {}", address.agent));
+                if !active && self.active.session == address.session {
+                    self.refresh();
                 }
-                self.confirmation("Reply received");
+            }
+            Action::ExtendQuestion { .. } => {
+                if !active && self.active.session == address.session {
+                    self.refresh();
+                }
             }
             Action::Withdraw {
                 input_command_id,
@@ -1112,6 +1120,18 @@ impl App {
                         self.confirmation("Conversation switched · Open Messages for branches");
                     } else {
                         self.problem(ack.warnings.join(" · "));
+                    }
+                }
+            }
+            Action::Memory { action } => {
+                if active {
+                    if !ack.warnings.is_empty() {
+                        self.problem(ack.warnings.join(" · "));
+                    } else if let kuku_client::MemoryAction::SetMode { mode } = action {
+                        self.confirmation(format!(
+                            "Project memory · {}",
+                            crate::interaction::memory::mode_label(mode)
+                        ));
                     }
                 }
             }

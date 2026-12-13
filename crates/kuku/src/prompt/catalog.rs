@@ -18,11 +18,11 @@ pub struct PromptCatalog {
     pub blocks: BTreeMap<String, PromptAsset>,
     /// agent identity files: "main", "review", "explore", + user-defined
     pub agents: BTreeMap<String, PromptAsset>,
-    /// memory data wrappers: "global", "project"
+    /// Memory data wrappers and background learning instructions.
     pub memory: BTreeMap<String, PromptAsset>,
     /// runtime templates: "context", "current-date", "handoff-context", "handoff-instruction", "notice-context-drift"
     pub runtime: BTreeMap<String, PromptAsset>,
-    /// tool templates: "fetch-web"
+    /// Tool descriptions, including "ask-user", "fetch-web" and "run-js".
     pub tools: BTreeMap<String, PromptAsset>,
 }
 
@@ -131,12 +131,14 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
             let mut m = BTreeMap::new();
             m.insert("global".into(), p!("memory", "global"));
             m.insert("project".into(), p!("memory", "project"));
+            m.insert("learn".into(), p!("memory", "learn"));
             m
         },
         runtime: {
             let mut m = BTreeMap::new();
             m.insert("context".into(), p!("runtime", "context"));
             m.insert("current-date".into(), p!("runtime", "current-date"));
+            m.insert("question-pending".into(), p!("runtime", "question-pending"));
             m.insert("permission-mode".into(), p!("runtime", "permission-mode"));
             m.insert("model-modalities".into(), p!("runtime", "model-modalities"));
             m.insert(
@@ -165,6 +167,7 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
         },
         tools: {
             let mut m = BTreeMap::new();
+            m.insert("ask-user".into(), p!("tools", "ask-user"));
             m.insert("fetch-web".into(), p!("tools", "fetch-web"));
             m.insert("run-js".into(), p!("tools", "run-js"));
             m

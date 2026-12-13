@@ -96,15 +96,6 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn has_pending_delegations(&self, address: &str) -> Result<bool> {
-        let state = self.inner.state.lock().unwrap();
-        Ok(!state
-            .agent(address)?
-            .snapshot
-            .pending_delegations
-            .is_empty())
-    }
-
     fn delegation_limit(&self) -> usize {
         let limits = &self.inner.options.limits;
         limits.max_input_bytes.min(limits.max_preview_bytes)
@@ -130,7 +121,7 @@ impl Session {
         {
             let state = self.inner.state.lock().unwrap();
             let agent = state.agent(address)?;
-            if agent.snapshot.assignment.is_none() || agent.snapshot.question.is_some() {
+            if agent.snapshot.assignment.is_none() {
                 return Ok((None, None));
             }
         }
@@ -189,10 +180,7 @@ impl State {
                 turn,
                 ..
             } => {
-                // A prompt answer may already be queued when the question's turn settles.
-                if *status == AgentStatus::Idle
-                    && (turn.is_none() || self.agent(address)?.last_question_turn == *turn)
-                {
+                if *status == AgentStatus::Idle && turn.is_none() {
                     return Ok(wake);
                 }
                 let (outcome, text) = match status {

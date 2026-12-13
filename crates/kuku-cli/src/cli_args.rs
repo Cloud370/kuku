@@ -354,6 +354,10 @@ pub struct RunArgs {
     #[arg(long, conflicts_with_all = ["session", "cont"])]
     pub preset: Option<String>,
 
+    /// Enable background memory learning for a new Session. Inspect changes with `kuku events`.
+    #[arg(long, conflicts_with_all = ["session", "cont"])]
+    pub learn: bool,
+
     /// Caller command identity, allowing safe input retries
     #[arg(long)]
     pub command_id: Option<String>,

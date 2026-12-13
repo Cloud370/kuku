@@ -19,6 +19,7 @@ pub(crate) enum CommandMenu {
     StatusLine,
     Notifications,
     Permissions,
+    Memory,
     Save,
     Values,
     Server,
@@ -46,6 +47,7 @@ impl CommandMenu {
         Self::StatusLine,
         Self::Notifications,
         Self::Permissions,
+        Self::Memory,
         Self::Save,
         Self::Values,
         Self::Server,
@@ -164,6 +166,12 @@ impl CommandMenu {
                 &["perm", "permission"],
                 "Choose workspace tool permissions",
                 Some(Shortcut::PERMISSIONS),
+            ),
+            Self::Memory => (
+                "memory",
+                &[],
+                "Review sources, undo changes or adjust learning",
+                Some(Shortcut::MEMORY),
             ),
             Self::Save => (
                 "save",

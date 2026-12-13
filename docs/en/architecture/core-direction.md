@@ -68,12 +68,13 @@ Resolve the input limit at each new request from the configured route's availabl
 - Provide one bounded output reader for summary/range/search/incremental access; UI reads do not consume model output. Retain references for their promised lifetime, not OS temporary-file expiry. Do not introduce a generic Artifact platform.
 - **Submitted provider-visible prefixes stay immutable within a context segment.** Store admitted content once and reference it, rather than copying full history per Step. Never rerender history from today's templates/config/files or retroactively prune admitted results. Capacity or incompatible changes use a committed successor segment and recorded handoff. Cache reuse remains a first-class goal, not a reason to force shared Agent histories or promise provider cache retention.
 
+The default Harness learns durable coding guidance asynchronously from attributed evidence. Keep editable Markdown, preserve unrelated bytes and expose the entries supplied to each Agent, their sources and reversible changes. Recheck mutable facts against the current workspace. Keep private preferences scoped, separate learning from foreground execution and preserve frozen request history.
+
 ## Waiting and resource lifetime
 
-Represent resumable waiting at explicit safe boundaries, including questions or authorization before dispatch. Persist the pending request, target action, and reply correlation; release unneeded execution capacity. Resume only the matching live request after validating its current conditions. Never interpret an unrelated message as approval or transparently resume arbitrary in-flight processes.
+Questions belong to the asking Agent and its original work. Allow independent work while a question is open. At a dependency, wait for a decision or use an explicitly permitted first choice after the response window. An optional question may outlive delivery. Admit each reply once at a safe boundary. Preserve drafts and keep assumptions, replies and authorization distinct. Persist request, action and reply correlation. Resume only a matching live request after revalidation. Never infer approval or replay arbitrary in-flight processes.
 
 Distinguish waiting, canceling current execution, and closing live resources. Cancellation stops new dispatch and cleans up owned work; asynchronous close awaits cleanup and durable writes and reports failures. Reopening restores pending facts for explicit Harness scheduling. Timers, external event intake, cross-Session assistant routing, and outgoing delivery policies belong to the Harness/host.
-
 Bound model requests, tool processes, inbox admission, output, and observer queues separately. Dormant Agents need no polling model calls, dedicated OS threads/processes, or permanent full-history copies. Share immutable assets and suitable clients; keep only needed active context. Waiting for a person consumes no model-execution slot. Measure local memory/I/O separately from cache-aware model cost and user-visible latency.
 
 ## Workspace, trust, and scope

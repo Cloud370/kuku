@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 use super::{CommandExecution, OpenSession, RunManager};
 use crate::error_mapping::{ApiError, Result};
-use crate::wire::{Command, CommandResult};
+use crate::wire::{Command, CommandResult, SendTiming};
 
 pub(crate) const INTERNAL_CREATE_PREFIX: &str = "http:agent:";
 
@@ -25,6 +25,15 @@ impl RunManager {
         let replayed = open.session.receipt(command_id)?.is_some();
         if replay_only && !replayed {
             return Err(ApiError::receipt_not_found());
+        }
+        if replayed && let Command::ReplyQuestion { request_id, text } = &command {
+            // A lost response must not wake a later assignment or re-run a queued answer.
+            let receipt = open
+                .session
+                .reply_question_receipt(command_id, address, request_id, text)?
+                .ok_or_else(ApiError::receipt_not_found)?;
+            let status = input_status(&open.session, &receipt);
+            return Ok(CommandResult::new(receipt, true, status));
         }
         let original_message = match &command {
             Command::Send {
@@ -57,10 +66,10 @@ impl RunManager {
         if deliverable
             && (!replayed || input.is_some())
             && activating(&command, &open.session, address)
-            && !open.permits.contains_key(address)
+            && !open.reuse_execution_permit(address)
         {
             let permit = self.acquire_permit()?;
-            open.permits.insert(address.to_owned(), permit);
+            open.permits.insert(address.to_owned(), permit.into());
         }
         let stops_execution = matches!(command, Command::Cancel { .. } | Command::Interrupt { .. });
         let result = match command {
@@ -96,9 +105,18 @@ impl RunManager {
             Command::SetContextLimit { session, tokens } => open
                 .session
                 .set_context_limit(command_id, address, session, tokens),
+            Command::Memory { action } => {
+                open.session
+                    .manage_memory(command_id, address, action)
+                    .await
+            }
             Command::ReplyQuestion { request_id, text } => {
                 open.session
                     .reply_question(command_id, address, &request_id, &text)
+            }
+            Command::ExtendQuestion { request_id } => {
+                open.session
+                    .extend_question(command_id, address, &request_id, super::now_ms())
             }
             Command::ReplyPermission { request_id, allow } => {
                 open.session
@@ -210,26 +228,31 @@ fn activating(command: &Command, session: &Session, address: &str) -> bool {
     let agent = session.agent(address).ok();
     match command {
         Command::Send {
-            original_message, ..
+            original_message,
+            timing,
+            ..
         } => agent.as_ref().is_none_or(|agent| {
             agent.job_needing_review().is_none()
                 && (matches!(agent.status, AgentStatus::Idle | AgentStatus::Stopped)
+                    || agent.status == AgentStatus::Waiting
+                        && agent.permission.is_none()
+                        && matches!(timing, SendTiming::Steer)
                     || agent.status == AgentStatus::Interrupted
                         && (!agent.resume_blocked || original_message.is_some()))
         }),
         Command::ReplyPermission { request_id, .. } => agent.is_some_and(|agent| {
             agent.status == AgentStatus::Waiting
-                && agent.question.is_none()
                 && agent
                     .permission
                     .is_some_and(|request| request.id == *request_id)
         }),
         Command::ReplyQuestion { request_id, .. } => agent.is_some_and(|agent| {
-            agent.status == AgentStatus::Waiting
+            matches!(agent.status, AgentStatus::Waiting | AgentStatus::Idle)
                 && agent.permission.is_none()
                 && agent
-                    .question
-                    .is_some_and(|request| request.id == *request_id)
+                    .questions
+                    .iter()
+                    .any(|request| request.id == *request_id)
         }),
         Command::Advance | Command::ReviewJobCleanup { .. } => agent.is_some_and(|agent| {
             matches!(
@@ -244,6 +267,8 @@ fn activating(command: &Command, session: &Session, address: &str) -> bool {
         Command::CreateAgent { .. }
         | Command::Configure { .. }
         | Command::SetContextLimit { .. }
+        | Command::Memory { .. }
+        | Command::ExtendQuestion { .. }
         | Command::Withdraw { .. }
         | Command::ReplaceQueued { .. }
         | Command::RewindMessage { .. }

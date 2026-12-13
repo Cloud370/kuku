@@ -282,9 +282,9 @@ return {checked: checks.length, checks};
 
         call = run(client, terminal, APPROVAL)
         question = "是否只提交代码修复，审批单由财务随后补齐？"
-        call.tool("ask_user", "approval-scope", question=question)
+        client.provider.ask(call, "approval-scope", question, ["只提交修复", "等审批后再提交"], response="等待确认发布范围。")
         terminal.expect(question)
-        waiting = eventually("question committed", lambda: client.snapshot(workspace, session)["question"])
+        waiting, = eventually("question committed", lambda: client.snapshot(workspace, session)["questions"])
         answer = "是，只提交代码与测试；在发布说明标记等待财务审批。"
         with client.command(workspace, "reply", session, waiting["id"], "--answer", answer) as process:
             client.provider.next(answer).text("收到。代码和测试可合并，财务审批作为发布前置条件。")
@@ -321,7 +321,7 @@ return {checked: checks.length, checks};
     frames = replay_release_review(
         client,
         markers=("Assistant", "Edited", "Agent reviewer", "Compaction failed", "messages summarized"),
-        settlements=(("Answer", "Turn 5   "), ("Context compacted", "Turn 6   ")),
+        settlements=(("Answer", "Turn 5   "), ("Context compacted", "Turn 5   ")),
     )
     client.provider.assert_idle()
     write_renderings(client.directory / "renderings.json", frames)

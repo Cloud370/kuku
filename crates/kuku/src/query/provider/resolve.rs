@@ -5,24 +5,33 @@ use crate::query::helpers::{append_model_error, append_turn_interrupted};
 use crate::query::types::{PendingRun, ResolvedRuntime};
 use crate::tool;
 
+impl crate::Query {
+    pub(in crate::query) fn resolve_provider(
+        &self,
+        config: Option<&crate::config::Config>,
+    ) -> Result<crate::provider::types::ResolvedProvider> {
+        resolve_config(ResolveConfigInput {
+            provider: self.provider,
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            max_output_tokens: self.max_output_tokens,
+            max_output_tokens_per_request: self.runtime_limits.max_output_tokens_per_request,
+            config,
+            connection: self.connection.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            output: self.output,
+            service_tier: self.service_tier.clone(),
+        })
+    }
+}
+
 pub(in crate::query) fn ensure_resolved(pending: &mut PendingRun) -> Result<()> {
     if pending.resolved.is_some() {
         return Ok(());
     }
 
-    let config = match resolve_config(ResolveConfigInput {
-        provider: pending.query.provider,
-        model: pending.query.model.clone(),
-        base_url: pending.query.base_url.clone(),
-        api_key: pending.query.api_key.clone(),
-        max_output_tokens: pending.query.max_output_tokens,
-        max_output_tokens_per_request: pending.query.runtime_limits.max_output_tokens_per_request,
-        config: Some(&pending.config),
-        connection: pending.query.connection.clone(),
-        reasoning_effort: pending.query.reasoning_effort.clone(),
-        output: pending.query.output,
-        service_tier: pending.query.service_tier.clone(),
-    }) {
+    let config = match pending.query.resolve_provider(Some(&pending.config)) {
         Ok(config) => config,
         Err(error) => {
             let request_id = format!(

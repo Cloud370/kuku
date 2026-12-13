@@ -154,6 +154,7 @@ pub(super) fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
         Line::raw("Panels      ↑↓ / Tab select, Enter apply"),
         Line::raw("F2          Review tool approvals or reply"),
         Line::raw("F3          Change workspace permissions"),
+        Line::raw("F4          Review memory and sources"),
         Line::raw(format!(
             "{:<12}Cycle thinking",
             Shortcut::CYCLE_THINKING.label

@@ -130,7 +130,6 @@ pub(super) struct ExecutionProgress {
     model_failed: bool,
     preparing_file_contents: bool,
     permission_wait: Option<DirectWait>,
-    question_wait: Option<DirectWait>,
     script_waits: HashMap<String, (u64, String)>,
     settled_script_waits: HashSet<String>,
     output_meter: OutputMeter,
@@ -382,7 +381,6 @@ impl ExecutionProgress {
                 self.model_failed = false;
                 self.waiting_job = None;
                 self.permission_wait = None;
-                self.question_wait = None;
                 if !matches!(&self.request, ModelRequest::Retrying(_)) {
                     self.request = ModelRequest::Waiting;
                 }
@@ -507,7 +505,6 @@ impl ExecutionProgress {
                 output_meter: self.output_meter,
                 model_failed: self.model_failed,
                 permission_wait: self.permission_wait.take(),
-                question_wait: self.question_wait.take(),
                 ..Self::default()
             };
         } else {
@@ -598,7 +595,8 @@ impl App {
             id,
             agent: Some(agent),
             operation: Some(operation),
-            settlement,
+            entry,
+            request_id,
             ..
         } = &event
         {
@@ -607,11 +605,23 @@ impl App {
             // can expose those older snapshots again.
             let address = Address::new(active_address.session.clone(), agent.clone());
             if let Some(pane) = self.panes.get_mut(&address) {
-                pane.note_request_state_change(
-                    *id,
-                    Some(operation.as_str()),
-                    settlement.as_ref().map(|settlement| settlement.status),
-                );
+                pane.note_permission_change(*id, Some(operation.as_str()));
+            }
+            if matches!(
+                operation.as_str(),
+                "question_replied" | "question_defaulted" | "agent_stopped"
+            ) {
+                let request = request_id.as_deref().or_else(|| {
+                    entry
+                        .as_ref()
+                        .and_then(|entry| entry.details.get("request_id")?.as_str())
+                });
+                if operation == "question_defaulted"
+                    && let Some(id) = request
+                {
+                    self.question_defaulted(&address, id);
+                }
+                self.close_questions(&address, request, *id);
             }
             if agent == &active_agent
                 && matches!(operation.as_str(), "message_rewind" | "history_jump")
@@ -914,19 +924,6 @@ impl Pane {
                 self.progress.clear_stream();
                 self.transcript.clear_reply_preview();
             }
-            Some("question_requested") => {
-                if let Some(request_id) = entry.and_then(|entry| {
-                    entry
-                        .details
-                        .get("request")
-                        .and_then(|request| request["id"].as_str())
-                }) {
-                    self.progress.question_wait = Some(DirectWait {
-                        id: request_id.to_owned(),
-                        cursor: id,
-                    });
-                }
-            }
             Some("script_permission_waiting") => {
                 if let Some(entry) = entry
                     && let Some(turn) = entry.turn
@@ -945,12 +942,8 @@ impl Pane {
                         .insert(request_id.to_owned(), (turn, call.to_owned()));
                 }
             }
-            Some("permission_replied" | "question_replied") => {
-                let wait = if operation == Some("permission_replied") {
-                    &mut self.progress.permission_wait
-                } else {
-                    &mut self.progress.question_wait
-                };
+            Some("permission_replied") => {
+                let wait = &mut self.progress.permission_wait;
                 if let Some(request_id) =
                     entry.and_then(|entry| entry.details.get("request_id").and_then(Value::as_str))
                     && wait.as_ref().is_some_and(|wait| wait.id == request_id)
@@ -1182,13 +1175,16 @@ impl Pane {
         {
             return Some(WaitKind::Permission);
         }
-        // ask_user records a pending request inside the current tool batch;
-        // actual suspension is at the batch boundary. While a sibling is
-        // still executing, keep its tool activity visible. The request card
-        // remains available for answering early.
+        // A pending question can coexist with independent work, or outlive
+        // its turn entirely. Only a suspended turn is waiting for an answer.
         if self.progress.tools.is_empty()
-            && (self.observed_direct_wait(self.progress.question_wait.as_ref())
-                || self.question().is_some())
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.agent.status == AgentStatus::Waiting
+                    && snapshot.agent.questions.iter().any(|request| {
+                        request.if_unanswered != kuku_client::IfUnanswered::Skip
+                            && Some(request.turn) == snapshot.agent.turn
+                    })
+            })
         {
             return Some(WaitKind::Question);
         }

@@ -133,13 +133,18 @@ async fn question_reply_waits_in_inbox_until_prior_authorization_is_settled() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let first = fixture(&server, |request| tool_count(request) == 0, json!({"tool_calls":[tool("question", "ask_user", json!({"question":"Which color?"})),tool("command", "run_command", crate::common::shell_args("echo authorized"))]}), "tool_calls").await;
+    let first = fixture(&server, |request| tool_count(request) == 0, json!({"tool_calls":[
+        tool("question", "ask_user", json!({"question":"Which color?","options":["First","Second"],"if_unanswered":"wait"})),
+        tool("format", "ask_user", json!({"question":"Which format?","options":["csv","txt"],"if_unanswered":"wait"})),
+        tool("command", "run_command", crate::common::shell_args("echo authorized"))
+    ]}), "tool_calls").await;
     let last = fixture(
         &server,
         |request| {
-            tool_count(request) == 2
-                && String::from_utf8_lossy(request.body.as_deref().unwrap_or_default())
-                    .contains("blue-answer")
+            let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or_default());
+            tool_count(request) == 3
+                && body.matches("blue-answer").count() == 1
+                && body.matches("csv-answer").count() == 1
         },
         json!({"content":"answer accepted"}),
         "stop",
@@ -160,7 +165,8 @@ async fn question_reply_waits_in_inbox_until_prior_authorization_is_settled() {
         waiting.last_error
     );
     assert_eq!(Some(task), waiting.admitted_task.as_deref());
-    let question = waiting.question.unwrap();
+    let question = &waiting.questions[0];
+    let format = &waiting.questions[1];
     let permission = waiting.permission.unwrap();
     let receipt = session
         .reply_question("answer", "main", &question.id, "blue-answer")
@@ -186,6 +192,9 @@ async fn question_reply_waits_in_inbox_until_prior_authorization_is_settled() {
     assert_eq!(AgentStatus::Waiting, queued_reply.status);
     assert_eq!(1, queued_reply.pending_inputs);
     assert_eq!(None, queued_reply.queued_task);
+    session
+        .reply_question("second-answer", "main", &format.id, "csv-answer")
+        .unwrap();
     let mut reopen = original;
     reopen.session_id = Some(session.id().into());
     session.close().await.unwrap();
@@ -193,12 +202,36 @@ async fn question_reply_waits_in_inbox_until_prior_authorization_is_settled() {
     let restored = session.agent("main").unwrap();
     assert_eq!(Some(task), restored.admitted_task.as_deref());
     assert_eq!(None, restored.queued_task);
+    let mut observer = session.observe(0);
     session
         .reply_permission("allow", "main", &permission.id, true)
         .unwrap();
     let done = settled(&session, "main").await;
     assert_eq!(AgentStatus::Idle, done.status, "{:?}", done.last_error);
     assert_eq!(Some("answer accepted"), done.last_output.as_deref());
+    let mut completions = 0;
+    while let Some(observation) = observer.try_next().unwrap() {
+        if let kuku::Observation::Live { event, .. } = observation
+            && let kuku::UiEvent::Done { output, .. } = *event
+        {
+            completions += 1;
+            assert_eq!(output.model_request_count, 2);
+            assert_eq!(
+                output.tool_summary,
+                kuku::ToolSummary {
+                    total_calls: 3,
+                    names: vec!["ask_user".into(), "run_command".into()],
+                    rounds: 1,
+                    ..Default::default()
+                }
+            );
+            let usage = output.usage.unwrap();
+            assert_eq!(usage.input_tokens, Some(200));
+            assert_eq!(usage.output_tokens, Some(40));
+        }
+    }
+    assert_eq!(completions, 1);
+    assert_eq!(done.turn, waiting.turn);
     assert_eq!(Some(task), done.admitted_task.as_deref());
     assert!(session.events(0, 256).unwrap().iter().any(|event| matches!(&event.payload, EventPayload::MessageUser { text, .. } if text == "blue-answer")));
     assert!(
@@ -306,7 +339,11 @@ async fn cancelling_a_durable_wait_expires_both_question_and_authorization() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let model = fixture(&server, |_| true, json!({"tool_calls":[tool("question", "ask_user", json!({"question":"Continue?"})),tool("command", "run_command", crate::common::shell_args("echo never-dispatched"))]}), "tool_calls").await;
+    let model = fixture(&server, |_| true, json!({"tool_calls":[
+        tool("question", "ask_user", json!({"question":"Continue?","options":["First","Second"],"if_unanswered":"wait"})),
+        tool("fallback", "ask_user", json!({"question":"Which zone?","options":["local","UTC"],"if_unanswered":"use_first"})),
+        tool("command", "run_command", crate::common::shell_args("echo never-dispatched"))
+    ]}), "tool_calls").await;
     let mut reopen = options(&server, workspace.path(), data.path());
     reopen.authorizer = Arc::new(DeferCommands);
     let session = Session::open(reopen.clone()).await.unwrap();
@@ -317,8 +354,19 @@ async fn cancelling_a_durable_wait_expires_both_question_and_authorization() {
         .send(Input::new("input", "main", "wait for host input"))
         .unwrap();
     let waiting = settled(&session, "main").await;
-    let question = waiting.question.unwrap();
+    assert_eq!(waiting.questions.len(), 2);
+    let question = &waiting.questions[0];
+    let fallback = &waiting.questions[1];
     let permission = waiting.permission.unwrap();
+    assert!(
+        session
+            .expire_question("main", &fallback.id, u64::MAX)
+            .unwrap()
+    );
+    let waiting = session.agent("main").unwrap();
+    assert_eq!(waiting.status, AgentStatus::Waiting);
+    assert_eq!(waiting.permission.as_ref(), Some(&permission));
+    assert_eq!(waiting.pending_inputs, 1);
     session.cancel("main").await.unwrap();
     assert_eq!(AgentStatus::Stopped, session.agent("main").unwrap().status);
     assert!(
@@ -335,7 +383,8 @@ async fn cancelling_a_durable_wait_expires_both_question_and_authorization() {
     reopen.session_id = Some(session.id().into());
     session.close().await.unwrap();
     let reopened = Session::open(reopen).await.unwrap();
-    assert!(reopened.agent("main").unwrap().question.is_none());
+    assert!(reopened.agent("main").unwrap().questions.is_empty());
+    assert!(reopened.pending_inputs("main").unwrap().is_empty());
     assert!(reopened.agent("main").unwrap().permission.is_none());
     reopened.close().await.unwrap();
     model.assert_hits_async(1).await;

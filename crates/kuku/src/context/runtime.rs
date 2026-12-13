@@ -46,6 +46,8 @@ pub(crate) struct FrozenSegment {
     pub(crate) handoff_prelude: Option<usize>,
     pub(crate) workspace: String,
     pub(crate) project_instruction_sources: Vec<crate::context::FileSource>,
+    pub(crate) memory: std::sync::Arc<Vec<crate::memory::MemoryDocument>>,
+    pub(crate) memory_unavailable: Vec<crate::memory::MemoryScope>,
     pub(crate) checkpoint_files: CheckpointFileChanges,
     pub(crate) checkpoint_files_omitted: bool,
 }
@@ -650,7 +652,6 @@ fn project_source(
         files_read,
         files_changed,
         commands_run,
-        memory_changed,
         ..
     } = &mut event.payload
     {
@@ -661,7 +662,6 @@ fn project_source(
         files_read.clear();
         files_changed.clear();
         commands_run.clear();
-        *memory_changed = None;
     }
     Some(event)
 }

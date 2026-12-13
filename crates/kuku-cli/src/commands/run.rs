@@ -380,6 +380,9 @@ async fn requested_session(
 }
 
 fn run_input(args: &RunArgs) -> Result<(String, AgentConfig), Box<dyn std::error::Error>> {
+    if args.learn && args.agent != "main" {
+        return Err("--learn requires the main Agent when creating a Session".into());
+    }
     let mut text = match args.prompt_file.as_deref() {
         Some(path) if path == Path::new("-") => {
             let mut text = String::new();
@@ -402,6 +405,7 @@ fn run_input(args: &RunArgs) -> Result<(String, AgentConfig), Box<dyn std::error
         })
     };
     let config = AgentConfig {
+        learn: args.learn,
         preset: args.preset.clone(),
         connection: args.connection.clone(),
         model: args.model.clone(),
@@ -436,7 +440,7 @@ async fn preflight_send(
         return Ok(None);
     };
     if create.is_none()
-        && let Some(waiting) = waiting_agent(connection, &command.target).await?
+        && let Some(waiting) = waiting_for_approval(connection, &command.target).await?
     {
         return Ok(Some(waiting));
     }
@@ -452,12 +456,17 @@ async fn preflight_send(
     Ok(None)
 }
 
-async fn waiting_agent(
+async fn waiting_for_approval(
     connection: &Connection,
     target: &Target,
 ) -> Result<Option<AgentSnapshot>, Error> {
     match connection.client.snapshot(target).await {
-        Ok(snapshot) if snapshot.agent.status == AgentStatus::Waiting => Ok(Some(snapshot.agent)),
+        Ok(snapshot)
+            if snapshot.agent.status == AgentStatus::Waiting
+                && snapshot.agent.permission.is_some() =>
+        {
+            Ok(Some(snapshot.agent))
+        }
         Ok(_) => Ok(None),
         Err(error) if error.code() == Some("agent_not_found") => Ok(None),
         Err(error) => Err(error),

@@ -392,7 +392,6 @@ fn rebuilds_multi_group_tool_history_at_crate_boundary() {
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: None,
             truncated: false,
         })
@@ -640,7 +639,6 @@ fn rebuild_history_replays_non_main_scoped_tool_result() {
                 files_read: Vec::new(),
                 files_changed: Vec::new(),
                 commands_run: Vec::new(),
-                memory_changed: None,
                 structured: None,
             },
         },

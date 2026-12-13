@@ -18,6 +18,7 @@ pub(super) struct TurnWork {
     pub(super) images: Vec<crate::execution::InputImage>,
     pub(super) delivery: Option<MessageDelivery>,
     pub(super) skip_user_message: bool,
+    pub(super) resume_turn: bool,
     pub(super) resume_input_turn: Option<u64>,
     pub(super) source: InputSource,
     pub(super) reply: Option<(String, bool)>,
@@ -35,17 +36,32 @@ pub(crate) struct StepBoundary {
     pub(crate) route_config: Option<std::sync::Arc<crate::config::Config>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StepWait<'a> {
+    Boundary,
+    Foreground,
+    Job(&'a str),
+}
+
 impl AgentState {
     pub(super) fn admissible_step_input(
         &self,
         skill_names: &[String],
-        except_job: Option<&str>,
+        wait: StepWait<'_>,
     ) -> Option<&Input> {
         self.inbox.iter().map(|entry| &entry.input).find(|input| {
             input.timing == InputTiming::NextStep
                 && self.can_admit(input)
                 && skill_is_eligible(input, skill_names)
-                && !matches!(&input.source, InputSource::Job(id) if Some(id.as_str()) == except_job)
+                && match wait {
+                    StepWait::Boundary => true,
+                    // A choice is for the next model Step. It does not interrupt
+                    // independent work or promote a command into a second delivery.
+                    StepWait::Foreground => !input.source.is_question_resolution(),
+                    StepWait::Job(except) => {
+                        !matches!(&input.source, InputSource::Job(id) if id == except)
+                    }
+                }
         })
     }
 }
@@ -62,13 +78,12 @@ impl Session {
         let Some(name) = input.bootstrap_skill.as_deref().filter(|_| {
             input.timing == InputTiming::NextStep
                 && (agent.snapshot.status == AgentStatus::Running
-                    || agent.snapshot.permission.is_some())
+                    || agent.snapshot.status == AgentStatus::Waiting)
         }) else {
             return Ok(());
         };
         let turn = agent.snapshot.turn.filter(|turn| {
-            agent.snapshot.permission.is_some()
-                || agent.permission_reply.is_some()
+            agent.continuing_turn()
                 || agent
                     .snapshot
                     .execution_id
@@ -182,12 +197,18 @@ impl Session {
         };
         // The last admission is the current input for this model step.
         let source = last.input.source.clone();
-        let message_input_ids = inputs
-            .iter()
+        // Interrupted work can replay the assignment and its steering through
+        // separate boundaries. Reuse every message already admitted to history.
+        let persisted = persisted_user_messages(self.events_path(), address, inputs)?;
+        let fresh = inputs.iter().filter(|entry| !persisted.contains(entry));
+        let message_input_ids = fresh
+            .clone()
             .map(|entry| entry.input.command_id.clone())
             .collect::<Vec<_>>();
         self.accept(state, address, inputs, Some(turn), &message_input_ids)?;
-        self.append_admitted_messages(address, turn, inputs.iter(), true)?;
+        if !message_input_ids.is_empty() {
+            self.append_admitted_messages(address, turn, fresh, true)?;
+        }
         Ok(Some(source))
     }
 
@@ -280,20 +301,35 @@ impl Session {
             .snapshot
             .execution_id
             .expect("running agent has a durable execution ID");
-        let reply = agent.permission_reply.clone();
         let config = agent
             .snapshot
             .active_config
             .as_ref()
             .unwrap_or(&agent.snapshot.config)
             .clone();
-        let turn = agent.snapshot.turn;
-        let inputs = if reply.is_some() {
-            agent.accepted.clone()
-        } else {
-            self.select_inputs(agent, None, |_| true)
-        };
-        if inputs.is_empty() && reply.is_none() {
+        // Both approval and question pauses retain the admitted Turn. Its
+        // messages are already durable. Only the next Step may admit new input.
+        if let Some(latest) = agent.accepted.last() {
+            let turn = agent.snapshot.turn.ok_or_else(|| {
+                Error::InvalidEventStream(format!("agent '{address}' continuation has no turn"))
+            })?;
+            return Ok(Some(TurnWork {
+                config,
+                text: latest.input.text.clone(),
+                images: Vec::new(),
+                delivery: None,
+                skip_user_message: true,
+                resume_turn: true,
+                resume_input_turn: latest.accepted_turn.or(Some(turn)),
+                source: latest.input.source.clone(),
+                skills: input_skills(&agent.accepted),
+                reply: agent.permission_reply.clone(),
+                execution,
+                turn,
+            }));
+        }
+        let inputs = self.select_inputs(agent, None, |_| true);
+        let Some(latest) = inputs.last() else {
             self.commit(
                 &mut state,
                 Record::TurnSettled {
@@ -309,31 +345,10 @@ impl Session {
             )?;
             state.agent_mut(address)?.active_epoch = None;
             return Ok(None);
-        }
-        let source = inputs
-            .last()
-            .map(|entry| entry.input.source.clone())
-            .ok_or_else(|| {
-                Error::InvalidEventStream(format!(
-                    "agent '{address}' pending permission has no accepted input"
-                ))
-            })?;
-        let mut source_turns = inputs
-            .iter()
-            .filter_map(|entry| entry.accepted_turn)
-            .collect::<HashSet<_>>();
-        if reply.is_some() {
-            source_turns.extend(turn);
-        }
-        let persisted_messages =
-            persisted_user_messages(self.events_path(), address, &source_turns)?;
-        let (text, skip_user_message, resume_input_turn, message_input_ids) = if reply.is_some() {
-            let resume_input_turn = inputs.last().and_then(|entry| entry.accepted_turn).or(turn);
-            let text = resume_input_turn
-                .and_then(|source_turn| persisted_messages.texts.get(&source_turn).cloned())
-                .unwrap_or_else(|| input_text(&inputs));
-            (text, true, resume_input_turn, Vec::new())
-        } else {
+        };
+        let source = latest.input.source.clone();
+        let persisted_messages = persisted_user_messages(self.events_path(), address, &inputs)?;
+        let (text, skip_user_message, resume_input_turn, message_input_ids) = {
             let mut prompt_inputs = Vec::new();
             let mut message_input_ids = Vec::new();
             for entry in &inputs {
@@ -356,7 +371,7 @@ impl Session {
                     }
                 }
             }
-            if prompt_inputs.is_empty() && !inputs.is_empty() {
+            if prompt_inputs.is_empty() {
                 let resume_input_turn = inputs.last().and_then(|entry| entry.accepted_turn);
                 if let Some(source_turn) = resume_input_turn {
                     if let Some(text) = persisted_messages.texts.get(&source_turn) {
@@ -391,15 +406,7 @@ impl Session {
             }
             images_for_inputs(selected)
         };
-        let turn = if reply.is_some() {
-            turn.ok_or_else(|| {
-                Error::InvalidEventStream(format!(
-                    "agent '{address}' pending permission has no turn"
-                ))
-            })?
-        } else {
-            self.accept(&mut state, address, &inputs, None, &message_input_ids)?
-        };
+        let turn = self.accept(&mut state, address, &inputs, None, &message_input_ids)?;
         let saved_batch = !skip_user_message && message_input_ids.len() > 1;
         if saved_batch {
             let inputs = inputs
@@ -425,6 +432,7 @@ impl Session {
             images,
             delivery,
             skip_user_message: skip_user_message || saved_batch,
+            resume_turn: false,
             resume_input_turn: if saved_batch {
                 Some(turn)
             } else {
@@ -432,7 +440,7 @@ impl Session {
             },
             source,
             skills: input_skills(&inputs),
-            reply,
+            reply: None,
             execution,
             turn,
         }))
@@ -443,7 +451,7 @@ impl Session {
         &self,
         address: &str,
         skill_names: &[String],
-        except_job: Option<&str>,
+        wait: StepWait<'_>,
     ) -> Result<(InputSource, Option<String>)> {
         let changed = self
             .inner
@@ -462,7 +470,7 @@ impl Session {
                 super::ensure_open(&state)?;
                 self.ensure_journal_healthy()?;
                 let agent = state.agent(address)?;
-                if let Some(input) = agent.admissible_step_input(skill_names, except_job) {
+                if let Some(input) = agent.admissible_step_input(skill_names, wait) {
                     let job = match &input.source {
                         InputSource::Job(id) => Some(id.clone()),
                         _ => None,
@@ -481,7 +489,9 @@ impl Session {
     ) -> Result<bool> {
         let state = self.inner.state.lock().unwrap();
         let agent = state.agent(address)?;
-        Ok(agent.admissible_step_input(skill_names, None).is_some())
+        Ok(agent
+            .admissible_step_input(skill_names, StepWait::Boundary)
+            .is_some())
     }
 
     pub(crate) fn accepted_input_turns(
@@ -523,7 +533,9 @@ impl Session {
                             && !matches!(first.input.source, InputSource::Delegation { .. })
                             && (entry.input.source == first.input.source
                                 || timing.is_some() && matches!((&first.input.source, &entry.input.source),
-                                    (InputSource::Result { .. }, InputSource::Result { .. })))
+                                    (InputSource::Result { .. }, InputSource::Result { .. })
+                                    | (InputSource::QuestionReply { .. }, InputSource::QuestionReply { .. })
+                                    | (InputSource::QuestionDefault { .. }, InputSource::QuestionDefault { .. })))
                     }))
                     // Runtime outcomes are bounded when produced. A single status or
                     // output reference must be admissible even under a tiny input limit.
@@ -639,8 +651,12 @@ impl PersistedUserMessages {
 fn persisted_user_messages(
     events_path: &std::path::Path,
     address: &str,
-    turns: &HashSet<u64>,
+    inputs: &[QueuedDelivery],
 ) -> Result<PersistedUserMessages> {
+    let turns = inputs
+        .iter()
+        .filter_map(|entry| entry.accepted_turn)
+        .collect::<HashSet<_>>();
     let mut messages = PersistedUserMessages::default();
     if turns.is_empty() {
         return Ok(messages);

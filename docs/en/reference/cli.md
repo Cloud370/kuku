@@ -97,7 +97,9 @@ When `Enter` loads a past message or a result from **Input history**, release it
 | `Enter` when paused | Continue a recoverable Session from an empty composer or the selected queue. With new text, submit it through the usual send flow. |
 | `Alt+↑` in composer | Focus pending inputs. Use `E` to edit your message or `Delete` to withdraw it. Withdrawing an Agent message or delegated task requires confirmation. Other sources are read-only. |
 | `F2` | Open tool approvals when any are waiting. Otherwise use the contextual control for questions, recovery, and other actions. |
+| `Shift+F2` | Open questions across Agents even when an approval is waiting. [Answer a question](../guides/manage-sessions.md) |
 | `F3` | Open workspace permission modes. |
+| `F4` | Inspect supplied Memory, sources and activity for the current Agent. |
 | `Ctrl+T` | Cycle supported thinking levels for the active model (applies on the next safe request boundary). |
 | **Repair credentials** | Shown after a matching auth failure to update the failing managed local connection and explicitly restart its service (remote connections show server-side instructions). [Recovering from an auth failure](../start/configuration.md#recover-an-authentication-failure) |
 | **Messages** (narrow: **Msg**) | Inspect user, assistant, and tool entries in the current Agent's transcript. Pick an entry, then choose an action (`Full output` opens retained output or full inline content; multi-output JS scripts let you pick individual actions). `Esc` takes you back to the previous panel and selection. |
@@ -137,6 +139,7 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 | `/thinking` | `/think`, `/effort` | Pick a thinking level for the current Agent, choose **Use default** to clear the override, or press `D` + `Enter` on a writable local route to save as the model default. |
 | `/statusline` | `/status-line` | Preview, toggle, reorder, and save status-line fields to `tui.toml`. |
 | `/permissions [full\|ask\|read-only]` | `/perm`, `/permission` | Open the permission picker or apply a mode. |
+| `/memory` | | [Review Memory](../guides/manage-memory.md), change notes or choose a learning mode. |
 | `/notifications` | `/notify`, `/sound` | Toggle and save terminal sounds. |
 | `/save` | `/save-value` | Name pasted text or the current draft before sending. |
 | `/values` | `/value`, `/saved-values` | Browse saved values to read or attach to the draft. |
@@ -190,6 +193,7 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 | `-c`, `--continue` | Continue the most recent Session |
 | `--agent <address>` | Target a specific Agent (defaults to `main`) |
 | `--preset <name>` | Create the Agent from a preset in a new Session |
+| `--learn` | Enable [background Memory learning](../how-it-works/memory.md) when creating a new Session with `main`. Incompatible with `--session` and `--continue`. |
 | `--connection <name>` and `--model <id>` | Select a configured pair by exact ID. Pass both options together. |
 | `--reasoning-effort <value>` | Override native reasoning for the selected model |
 | `--service-tier <value>` | Override the provider's native service option |
@@ -204,9 +208,9 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 
 File and stdin prompts are passed as text, including newlines. Use a positional prompt for explicit [Skill invocation](../guides/use-skills.md#use-skills-during-a-run).
 
-The final object has `type: "session"`, a `status` and `event` describing the outcome, and the `session_id` and `agent` when available. A completed run includes its final `response`, a failed run includes its `error`, and available route and usage information appears in `connection`, `model`, and `usage`. A waiting result identifies its `question` or `permission` by `id`. Diagnostics go to stderr. Argument errors can exit before there is a Session result.
+The final object has `type: "session"`, a `status` and `event` describing the outcome, and the `session_id` and `agent` when available. A completed run includes its final `response`, a failed run includes its `error`, and available route and usage information appears in `connection`, `model`, and `usage`. Read `questions[]` and `permission` for request IDs. A completed result can still include optional questions. Background learning may finish later. Diagnostics go to stderr. Argument errors can exit before there is a Session result.
 
-The receipt identifies the submitted input. Once the Agent admits it, streamed output and the final result belong to that Turn, even if another client starts a later Turn. While [delegated work](../how-it-works/sessions.md#delegated-work) is pending, a progress reply leaves the run open. If a delegated task needs your input, the CLI exits with code `3`. Use `question.agent` or `permission.conversation` as the `--agent` for `kuku reply`. The original Agent resumes when the result arrives. The result reports that Turn's usage when available. Withdrawing or replacing the input while it is queued ends the run with `status: "cancelled"` and `input_status: "withdrawn"`.
+The receipt identifies the submitted input. Once the Agent admits it, streamed output and the final result belong to that Turn, even if another client starts a later Turn. While [delegated work](../how-it-works/sessions.md#delegated-work) is pending, a progress reply leaves the run open. If a delegated task needs your input, the CLI exits with code `3`. Use `questions[i].agent` or `permission.conversation` as the `--agent` for `kuku reply`. The original Agent resumes when the result arrives. The result reports that Turn's usage when available. Withdrawing or replacing the input while it is queued ends the run with `status: "cancelled"` and `input_status: "withdrawn"`.
 
 Retrying a committed `--command-id` returns its original `receipt`, `replayed: true`, and the current `input_status` when known. Use `kuku show <SESSION_ID> --json` to read the Agent's current state.
 

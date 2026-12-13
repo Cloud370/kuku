@@ -40,6 +40,9 @@ impl App {
     }
 
     pub(crate) fn focus_request(&mut self) {
+        if self.pane().permission().is_none() && self.first_question() {
+            return;
+        }
         let Some(id) = self.pending_request_id() else {
             self.problem(if self.pane().request_state_unconfirmed() {
                 "Request state is unconfirmed · Ctrl+R to reconnect"
@@ -52,6 +55,13 @@ impl App {
     }
 
     pub(crate) fn activate_request_id(&mut self, target: Target, request_id: String) -> bool {
+        if self
+            .question_list()
+            .iter()
+            .any(|request| request.id == request_id)
+        {
+            return self.answer_question(&target, &request_id);
+        }
         if self.selection().target != target
             || self.pending_request_id().as_deref() != Some(request_id.as_str())
         {
@@ -65,17 +75,7 @@ impl App {
         if self.open_approval(&request_id) {
             return true;
         }
-        if !self.focus_request_id(target, request_id.clone()) {
-            return false;
-        }
-        if self
-            .pane()
-            .question()
-            .is_some_and(|request| request.id == request_id)
-        {
-            self.answer_question();
-        }
-        true
+        self.focus_request_id(target, request_id)
     }
 
     pub(crate) fn focus_request_id(&mut self, target: Target, request_id: String) -> bool {
@@ -150,12 +150,6 @@ impl App {
         if focused.is_none() || focused != current {
             self.pane_mut().keyboard_focus = KeyboardFocus::Composer;
             self.problem("This request is no longer waiting for this Agent");
-            return true;
-        }
-        if self.pane().question().is_some() {
-            if Shortcut::ENTER.matches(key) {
-                self.answer_question();
-            }
             return true;
         }
         if key.code == KeyCode::PageUp {

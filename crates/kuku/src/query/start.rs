@@ -21,7 +21,7 @@ use super::helpers::{
 };
 use super::types::{
     PendingPermission, PendingRun, Query, QueuedToolCall, Run, RunOutput, RunState,
-    ToolPreparation, UiEvent,
+    ToolPreparation, ToolSummary, UiEvent,
 };
 
 struct StartupLockGuard {
@@ -198,7 +198,8 @@ impl Query {
             &conversation,
             resumable_batch,
         )?;
-        let mut bootstrap_skill = if resumed_permission.is_some() {
+        let resume_turn = self.resume_turn || resumed_permission.is_some();
+        let mut bootstrap_skill = if resume_turn {
             None
         } else {
             self.bootstrap_skill.take()
@@ -241,7 +242,7 @@ impl Query {
 
         // Session deliveries have already been accepted. Make their text rewindable
         // before Skill preparation can interrupt the Turn.
-        if resumed_permission.is_none() && !compact_only {
+        if !resume_turn && !compact_only {
             append_interrupted_active_turn(
                 &events_path,
                 &existing_events,
@@ -388,7 +389,7 @@ impl Query {
             })?;
         }
 
-        if let (None, Some(plugin_reg)) = (&resumed_permission, &plugin_registry_opt) {
+        if !resume_turn && let Some(plugin_reg) = &plugin_registry_opt {
             let hooks = plugin_reg.hooks_for(crate::plugin::HookEvent::SessionStart);
             if !hooks.is_empty() && super::tool_exec::runtime_hooks_allowed(&self)? {
                 let input = crate::plugin::executor::HookInput {
@@ -506,8 +507,11 @@ impl Query {
                 }
             }
         }
-        let (admitted_tool_call_ids, tool_rounds) =
-            resumed_tools(&existing_events, turn, &conversation);
+        let (admitted_tool_call_ids, tools) = resumed_tools(&existing_events, turn, &conversation);
+        let (cumulative, thinking_duration_ms) = match &runtime {
+            Some(session) if resume_turn => session.resumed_usage(conversation.as_str(), turn)?,
+            _ => Default::default(),
+        };
 
         let context_cursor = if resumed_permission.is_some()
             && self.runtime.is_some()
@@ -539,7 +543,7 @@ impl Query {
             workspace,
             turn,
             request_num: resumed_request_num(&existing_events, turn, &conversation),
-            cumulative: super::types::CumulativeUsage::default(),
+            cumulative,
             resolved: None,
             admitted_tool_call_ids,
             queued_tool_calls: resumed_state.queued_tool_calls,
@@ -566,12 +570,12 @@ impl Query {
             hook_context: Vec::new(),
             force_continue_count: 0,
             model_request_count: resumed_model_request_count(&existing_events, turn, &conversation),
-            tool_rounds,
-            tool_calls: 0,
-            tool_names: Vec::new(),
-            tool_denied: 0,
-            tool_errors: 0,
-            thinking_duration_ms: 0,
+            tool_rounds: tools.rounds,
+            tool_calls: tools.total_calls,
+            tool_names: tools.names,
+            tool_denied: tools.denied,
+            tool_errors: tools.errors,
+            thinking_duration_ms,
             runtime_log_writer,
             request_base: None,
             recovery_count: 0,
@@ -821,27 +825,67 @@ fn resumed_tools(
     events: &[crate::event::StoredEvent],
     turn: u64,
     conversation: &crate::conversation::address::ConversationAddress,
-) -> (HashSet<String>, u64) {
+) -> (HashSet<String>, ToolSummary) {
     let mut tool_call_ids = HashSet::new();
     let mut request_ids = HashSet::new();
+    let mut calls = Vec::new();
+    let mut results = BTreeMap::new();
+    let mut denied = HashSet::new();
     for event in events {
-        if let EventPayload::ToolCall {
-            turn: event_turn,
-            conversation: event_conversation,
-            request_id,
-            tool_call_id,
-            ..
-        } = &event.payload
-        {
-            if *event_turn == turn
-                && event_matches_conversation(event_conversation.as_deref(), conversation)
+        match &event.payload {
+            EventPayload::ToolCall {
+                turn: event_turn,
+                conversation: owner,
+                request_id,
+                tool_call_id,
+                tool,
+                ..
+            } if *event_turn == turn
+                && event_matches_conversation(owner.as_deref(), conversation) =>
             {
-                tool_call_ids.insert(tool_call_id.clone());
-                request_ids.insert(request_id.as_str());
+                if tool_call_ids.insert(tool_call_id.clone()) {
+                    calls.push((tool_call_id, tool));
+                    request_ids.insert(request_id.as_str());
+                }
+            }
+            EventPayload::ToolResult {
+                turn: event_turn,
+                conversation: owner,
+                tool_call_id,
+                status,
+                ..
+            } if *event_turn == turn
+                && event_matches_conversation(owner.as_deref(), conversation) =>
+            {
+                results.insert(tool_call_id, status);
+            }
+            EventPayload::PermissionDeny {
+                turn: event_turn,
+                tool_call_id,
+                ..
+            } if *event_turn == turn => {
+                denied.insert(tool_call_id);
+            }
+            _ => {}
+        }
+    }
+    let mut summary = ToolSummary {
+        rounds: request_ids.len() as u64,
+        ..Default::default()
+    };
+    // Preserve dispatch order even if parallel calls completed out of order.
+    // Pending approval and undispatched batch calls are counted when they run.
+    for (id, name) in calls {
+        if let Some(status) = results.get(id) {
+            summary.total_calls += 1;
+            summary.errors += u64::from(*status == "error");
+            summary.denied += u64::from(denied.contains(id));
+            if !summary.names.contains(name) {
+                summary.names.push(name.clone());
             }
         }
     }
-    (tool_call_ids, request_ids.len() as u64)
+    (tool_call_ids, summary)
 }
 
 fn resumed_request_num(

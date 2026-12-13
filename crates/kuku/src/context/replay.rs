@@ -156,6 +156,7 @@ pub(crate) fn render_input(
             // Leave ordinary user text (including code) unchanged. A literal source
             // tag in a pasted message must remain distinguishable from an envelope.
             if [
+                "<kuku_question_",
                 "<kuku_agent_message",
                 "<kuku_host_message",
                 "<kuku_external_event",
@@ -172,6 +173,28 @@ pub(crate) fn render_input(
             }
             return input_model_text(text, values).into_owned();
         }
+        InputSource::QuestionReply {
+            request,
+            turn,
+            question,
+            ..
+        }
+        | InputSource::QuestionDefault {
+            request,
+            turn,
+            question,
+        } => (
+            if matches!(source, InputSource::QuestionReply { .. }) {
+                "kuku_question_reply"
+            } else {
+                "kuku_question_default"
+            },
+            format!(
+                "request=\"{}\" turn=\"{turn}\" question=\"{}\"",
+                attribute(request),
+                attribute(question)
+            ),
+        ),
         InputSource::Host(host) => ("kuku_host_message", format!("from=\"{}\"", attribute(host))),
         InputSource::External(event) => (
             "kuku_external_event",
