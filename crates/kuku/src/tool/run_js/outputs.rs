@@ -13,15 +13,15 @@ use crate::{Error, OutputStream, Result};
 const COMMAND_SIGNATURE: &str = concat!(
     "tools.run_command({program,args?,cwd?,timeout?}) ",
     "returns {exit_code,duration_ms,capture_complete,output_ref,stdout,stderr}. ",
-    "It waits for the process inside the script. Set background:true on the outer run_js call to detach it. ",
-    "Set title on the outer run_js call to label the script. ",
+    "Set background:true on the outer run_js call for a Job. ",
+    "Set title on the outer run_js call. ",
     "Set timeout in seconds within the host limit and the enclosing script deadline. ",
-    "A process exit resolves with its code. Launch errors, denial, timeout and cancellation throw. "
+    "Check exit_code. Failure to run throws. "
 );
 
 const STREAM_SIGNATURE: &str = concat!(
-    "stdout and stderr are CommandStream readers. Use await r.stdout.text() for text, await r.stdout.json() for JSON, or for await to read r.stdout.lines(). ",
-    "These readers require complete, decodable output. ",
+    "stdout and stderr are readers. Use await r.stdout.text() or await r.stdout.json() up to 1 MiB, ",
+    "or r.stdout.lines() for async strings. Requires complete output. ",
 );
 
 const CONFIG_CLI_GUIDANCE: &str = include_str!("../../../prompts/tools/config-cli.md");
@@ -61,7 +61,7 @@ pub(super) fn describe_script_command(definition: &mut ToolDefinition, can_read:
         properties.remove("title");
     }
     let access = if can_read {
-        "For large or partial output, use tools.output_chunks({id:run.output_ref.id}). "
+        "For raw bytes use tools.output_chunks({id:r.output_ref.id}). "
     } else {
         "Larger captures still return a reference. This Agent has no read_output access. "
     };

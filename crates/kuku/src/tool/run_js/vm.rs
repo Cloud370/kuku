@@ -2,14 +2,15 @@
 mod allocation;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rquickjs::function::{Opt, Rest};
 use rquickjs::{
     CString as JsCString, Context, Ctx, Error, Exception, Function, Object, Promise, Runtime,
     String as JsString, TypedArray, Value as JsValue,
@@ -74,18 +75,44 @@ impl JavaScriptBudget {
         }
     }
 
-    fn expired(&self, now: Instant) -> bool {
-        let elapsed = now.duration_since(self.started);
-        elapsed.saturating_sub(*self.host_wait.lock().unwrap()) >= self.limit
+    fn used(&self, now: Instant) -> Duration {
+        now.duration_since(self.started)
+            .saturating_sub(*self.host_wait.lock().unwrap())
     }
 
-    fn wait_for_reply(&self, replies: &Receiver<Reply>) -> Result<Reply, Failure> {
+    fn expired(&self, now: Instant) -> bool {
+        self.used(now) >= self.limit
+    }
+
+    fn wait_for_reply(
+        &self,
+        replies: &Receiver<Reply>,
+        timer: Option<Instant>,
+        host_pending: bool,
+    ) -> Result<Option<Reply>, Failure> {
         let wait_started = Instant::now();
-        if self.expired(wait_started) {
+        let used = self.used(wait_started);
+        if used >= self.limit {
             return Err(Failure::TimedOut);
         }
-        let reply = replies.recv().map_err(|_| Failure::Stopped);
-        *self.host_wait.lock().unwrap() += wait_started.elapsed();
+        // The driver drops the sender on cancellation, including when the
+        // only pending work is a timer. Never sleep through a host reply.
+        let reply = if let Some(due) = timer {
+            let mut duration = due.saturating_duration_since(wait_started);
+            if !host_pending {
+                duration = duration.min(self.limit - used);
+            }
+            match replies.recv_timeout(duration) {
+                Ok(reply) => Ok(Some(reply)),
+                Err(RecvTimeoutError::Timeout) => Ok(None),
+                Err(RecvTimeoutError::Disconnected) => Err(Failure::Stopped),
+            }
+        } else {
+            replies.recv().map(Some).map_err(|_| Failure::Stopped)
+        };
+        if host_pending {
+            *self.host_wait.lock().unwrap() += wait_started.elapsed();
+        }
         reply
     }
 }
@@ -131,9 +158,16 @@ pub(super) fn run(
 #[derive(Default)]
 struct Pending<'js> {
     requests: HashMap<usize, Continuation<'js>>,
+    timers: BTreeMap<(Instant, u32), Timer<'js>>,
+    last_timer: u32,
     bytes: usize,
     issued: usize,
     closed: bool,
+}
+
+struct Timer<'js> {
+    callback: Function<'js>,
+    args: Rest<JsValue<'js>>,
 }
 
 struct Continuation<'js> {
@@ -160,6 +194,8 @@ struct Worker<'js> {
 impl<'js> Worker<'js> {
     fn run(&self, source: &str, methods: Vec<ToolDefinition>) -> Result<Value, Failure> {
         self.check_running()?;
+        self.install_timers()
+            .map_err(|error| self.describe(error))?;
         let console = self.console().map_err(|error| self.describe(error))?;
         let tools = self.tools(methods).map_err(|error| self.describe(error))?;
         let script = Script { source, tools };
@@ -177,6 +213,38 @@ impl<'js> Worker<'js> {
         let result = result.and_then(|value| self.return_value(value, &script));
         self.check_running()?;
         result
+    }
+
+    fn install_timers(&self) -> rquickjs::Result<()> {
+        let pending = Rc::downgrade(&self.pending);
+        let limit = self.execution.limits.queued_operations;
+        let schedule = Function::new(
+            self.ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  callback: Function<'js>,
+                  delay: Opt<f64>,
+                  args: Rest<JsValue<'js>>| {
+                let pending = pending.upgrade().ok_or(Error::Unknown)?;
+                let mut pending = pending.borrow_mut();
+                if pending.timers.len() >= limit || pending.last_timer == u32::MAX {
+                    return Err(Exception::throw_range(&ctx, "run_js timer limit reached"));
+                }
+                pending.last_timer += 1;
+                let id = pending.last_timer;
+                let millis = delay.0.unwrap_or_default() as u32;
+                let due = Instant::now() + Duration::from_millis(u64::from(millis));
+                pending.timers.insert((due, id), Timer { callback, args });
+                Ok(id)
+            },
+        )?;
+        let pending = Rc::downgrade(&self.pending);
+        let clear = Function::new(self.ctx.clone(), move |id: Opt<u32>| {
+            if let (Some(pending), Some(id)) = (pending.upgrade(), id.0) {
+                pending.borrow_mut().timers.retain(|&(_, key), _| key != id);
+            }
+        })?;
+        self.ctx.globals().set("setTimeout", schedule)?;
+        self.ctx.globals().set("clearTimeout", clear)
     }
 
     fn console(&self) -> rquickjs::Result<Function<'js>> {
@@ -280,15 +348,39 @@ impl<'js> Worker<'js> {
             if received || ran_job {
                 continue;
             }
-            if self.pending.borrow().requests.is_empty() {
+            let (host_pending, due) = {
+                let pending = self.pending.borrow();
+                (
+                    !pending.requests.is_empty(),
+                    pending.timers.first_key_value().map(|(&(due, _), _)| due),
+                )
+            };
+            if due.is_some_and(|at| at <= Instant::now()) {
+                let (_, timer) = self
+                    .pending
+                    .borrow_mut()
+                    .timers
+                    .pop_first()
+                    .expect("timer was due");
+                timer
+                    .callback
+                    .call::<_, ()>((timer.args,))
+                    .map_err(|error| self.describe_at(error, Some(script)))?;
+                continue;
+            }
+            if !host_pending && due.is_none() {
                 return Err(Failure::Error(
                     "script is waiting on a promise with no host work or scheduled JavaScript jobs"
                         .into(),
                 ));
             }
-            let reply = self.budget.wait_for_reply(&self.replies)?;
-            self.check_running()?;
-            self.resume(reply).map_err(|error| self.describe(error))?;
+            if let Some(reply) = self
+                .budget
+                .wait_for_reply(&self.replies, due, host_pending)?
+            {
+                self.check_running()?;
+                self.resume(reply).map_err(|error| self.describe(error))?;
+            }
         }
     }
 
@@ -391,6 +483,7 @@ impl<'js> Worker<'js> {
         } else {
             None
         };
+        let unsupported = needs_api_hint(&message, location);
         if let Some(text) = location_text {
             message.push_str(&text);
         }
@@ -399,9 +492,37 @@ impl<'js> Worker<'js> {
                 message,
                 ". The run_js host does not expose tools.{method}. Check tools.methods or call {method} separately if offered as a top-level tool."
             );
+        } else if unsupported && let Some(script) = script {
+            message.push_str(". run_js has no import, require, Node.js globals or browser APIs. Use standard JavaScript and tools.methods.");
+            if matches!(script.tools.contains_key("read_file"), Ok(true)) {
+                message.push_str(" Read files with await tools.read_file({path}).");
+            }
+            if matches!(script.tools.contains_key("run_command"), Ok(true)) {
+                message.push_str(" For Node.js use run_command with program \"node\".");
+            }
         }
+        message.truncate(message.floor_char_boundary(MAX_EXCEPTION_BYTES));
         Failure::Error(message)
     }
+}
+
+// Diagnose the engine error after evaluation. Source literals can contain
+// valid Node.js code intended for a separate command.
+fn needs_api_hint(message: &str, location: Option<ScriptLocation<'_>>) -> bool {
+    message.starts_with("could not load module ")
+        || location.and_then(|at| at.text).is_some_and(|line| {
+            line.trim_start()
+                .strip_prefix("import")
+                .is_some_and(|rest| {
+                    rest.starts_with(char::is_whitespace) || rest.starts_with(['{', '*', '\'', '"'])
+                })
+        })
+        || message.strip_suffix(" is not defined").is_some_and(|name| {
+            matches!(
+                name.trim_matches('\''),
+                "require" | "process" | "Buffer" | "fetch" | "window" | "document" | "__dirname"
+            )
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -558,7 +679,7 @@ fn json_bytes<'js>(ctx: &Ctx<'js>, value: JsValue<'js>) -> rquickjs::Result<JsCS
 }
 
 fn runtime_error(error: Error) -> Failure {
-    Failure::Error(format!("JavaScript runtime: {error}"))
+    Failure::Error(format!("run_js: {error}"))
 }
 
 fn encode_text<'js>(ctx: Ctx<'js>, text: JsString<'js>) -> rquickjs::Result<TypedArray<'js, u8>> {

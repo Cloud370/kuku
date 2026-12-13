@@ -32,9 +32,10 @@ const STDOUT_TAIL_HEADING: &str = "End of captured stdout:\n";
 const STDERR_TAIL_HEADING: &str = "End of captured stderr:\n";
 
 #[derive(Debug, PartialEq, Eq)]
-enum LineFormat {
-    JsonObject,
-    Delimited { separator: char, columns: usize },
+enum OutputFormat {
+    JsonDocument,
+    JsonLines,
+    Delimited(char),
 }
 
 pub(super) fn render_command_result(
@@ -352,7 +353,7 @@ fn failure_tail_limits(metadata: &CaptureMetadata, budget: usize) -> (usize, usi
 
 fn append_read_guidance(body: &mut String, access: ModelOutputAccess) {
     if access == ModelOutputAccess::Script {
-        body.push_str("\nFor an exact label or literal, use tools.search_output({id, text}) in run_js first. matches contains byte offsets; has_more:false ends the search. In the same script, use tools.read_output({id, offset, limit}) for a small window around each hit and return the requested fields. Continue from next_offset only when needed.");
+        body.push_str("\nFor a literal use one run_js call. Await tools.search_output({id, text}), then tools.read_output({id, offset, limit}) around each result.matches byte offset. Extract fields from result.segments[].text. Continue at next_offset while has_more if needed.");
     } else {
         body.push_str("\nRead the relevant range with read_output({id, offset, limit}) using the Output ID below.");
     }
@@ -416,14 +417,26 @@ fn append_output_shape(
             body.push_str(". ");
             body.push_str(&description);
             if let (ModelOutputAccess::Script, Some(format)) = (access, format) {
-                body.push_str(&format!("\nFor totals across the whole stream, scan {label} once in run_js with tools.output_lines({{id, stream:{label:?}}}). Check line.truncated and line.lossy_utf8 before "));
-                match format {
-                    LineFormat::JsonObject => body.push_str("JSON.parse(line.text)."),
-                    LineFormat::Delimited { separator, columns } => {
-                        let separator = json!(separator);
-                        body.push_str(&format!("using line.text. A row that follows the sample has {columns} fields after line.text.split({separator})."));
+                let parse = match format {
+                    OutputFormat::JsonDocument => {
+                        if facts.capture_complete
+                            && bytes <= crate::tool::run_js::MAX_OUTPUT_TEXT_BYTES as u64
+                        {
+                            let selector = json!({"id": facts.output_id, "stream": label});
+                            body.push_str(&format!(
+                                "\nFor one JSON document, use `const data = JSON.parse(await tools.output_text({selector}))` in run_js. Compute the result from data without rerunning the command."
+                            ));
+                        }
+                        continue;
                     }
-                }
+                    OutputFormat::JsonLines => "JSON.parse(line.text)".to_owned(),
+                    OutputFormat::Delimited(separator) => {
+                        format!("line.text.split({})", json!(separator))
+                    }
+                };
+                body.push_str(&format!(
+                    "\nFor totals in run_js, adapt `const id = {id}; for await (const line of tools.output_lines({{id, stream:{label:?}}})) {{ if (!line.complete || line.capture_truncated || line.truncated || line.lossy_utf8) throw Error('partial'); const row = {parse}; /* aggregate here */ }}`", id = json!(facts.output_id)
+                ));
             }
         }
     }
@@ -434,7 +447,7 @@ fn stream_shape(
     stream: OutputStream,
     observed_bytes: u64,
     capture_complete: bool,
-) -> Option<(String, Option<LineFormat>)> {
+) -> Option<(String, Option<OutputFormat>)> {
     let bytes: Vec<_> = chunk
         .segments
         .iter()
@@ -450,15 +463,25 @@ fn stream_shape(
     (!lossy && !text.is_empty()).then(|| output_shape(&text, complete))
 }
 
-fn output_shape(prefix: &str, complete: bool) -> (String, Option<LineFormat>) {
+fn output_shape(prefix: &str, complete: bool) -> (String, Option<OutputFormat>) {
     if complete {
         match serde_json::from_str::<Value>(prefix) {
-            Ok(Value::Object(fields)) => return (json_object_shape("JSON object", &fields), None),
-            Ok(Value::Array(items)) => return (format!("JSON array, {} items", items.len()), None),
+            Ok(Value::Object(fields)) => {
+                return (
+                    json_object_shape("JSON object", &fields),
+                    Some(OutputFormat::JsonDocument),
+                );
+            }
+            Ok(Value::Array(items)) => {
+                return (
+                    format!("JSON array, {} items", items.len()),
+                    Some(OutputFormat::JsonDocument),
+                );
+            }
             _ => {}
         }
     } else if let Some(shape) = json_prefix_shape(prefix) {
-        return (shape.into(), None);
+        return (shape.into(), Some(OutputFormat::JsonDocument));
     }
     let mut lines = prefix
         .split_inclusive('\n')
@@ -473,7 +496,7 @@ fn output_shape(prefix: &str, complete: bool) -> (String, Option<LineFormat>) {
     {
         return (
             json_object_shape("first two lines are JSON objects", &fields),
-            Some(LineFormat::JsonObject),
+            Some(OutputFormat::JsonLines),
         );
     }
     let columns = first.split('\t').count();
@@ -481,10 +504,7 @@ fn output_shape(prefix: &str, complete: bool) -> (String, Option<LineFormat>) {
         let unquoted = !first.contains('"') && !second.contains('"');
         return (
             format!("{columns} tab-separated fields in each of the first two lines"),
-            unquoted.then_some(LineFormat::Delimited {
-                separator: '\t',
-                columns,
-            }),
+            unquoted.then_some(OutputFormat::Delimited('\t')),
         );
     }
     let samples = line_samples([first, second]);
@@ -494,7 +514,7 @@ fn output_shape(prefix: &str, complete: bool) -> (String, Option<LineFormat>) {
                 format!(
                     "{columns} {label}-separated fields in each of the first three nonblank lines, sample {samples}"
                 ),
-                Some(LineFormat::Delimited { separator, columns }),
+                Some(OutputFormat::Delimited(separator)),
             );
         }
     }
@@ -640,6 +660,14 @@ fn outcome_summary(request: &CommandRequest, outcome: &CommandOutcome, duration_
         )
     } else if let Some((termination, error)) = &outcome.start_error {
         let kind = if *termination == CommandTermination::ProgramMissing {
+            #[cfg(windows)]
+            if let CommandInvocation::Program { program, .. } = &request.invocation
+                && std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new(program))
+            {
+                return format!(
+                    "command program missing: {error}. Check the service PATH or use an executable path. For a .cmd or .bat entry point use cmd.exe /D /C explicitly."
+                );
+            }
             "program missing"
         } else {
             "program could not start"
@@ -780,7 +808,7 @@ fn truncate_utf8(content: &mut String, limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::super::output::{OutputLimits, OutputWriter};
-    use super::{LineFormat, OutputRead, OutputStream, output_shape, read_output, stream_shape};
+    use super::{OutputFormat, OutputRead, OutputStream, output_shape, read_output, stream_shape};
 
     #[test]
     fn bounded_json_shape_requires_a_plausible_document_prefix() {
@@ -796,13 +824,16 @@ mod tests {
         ] {
             assert_eq!(
                 output_shape(prefix, false),
-                (expected.into(), None),
+                (
+                    expected.into(),
+                    (expected != "text").then_some(OutputFormat::JsonDocument)
+                ),
                 "{prefix}"
             );
         }
         assert_eq!(
             output_shape("{\"id\":1}\n{\"id\":2}\na partial line", false).1,
-            Some(LineFormat::JsonObject)
+            Some(OutputFormat::JsonLines)
         );
     }
 
@@ -836,7 +867,7 @@ mod tests {
         assert_eq!(
             Some((
                 "first two lines are JSON objects, 1 fields, sample keys [\"name\"]".into(),
-                Some(LineFormat::JsonObject),
+                Some(OutputFormat::JsonLines),
             )),
             stream_shape(&output, OutputStream::Stdout, stdout_bytes as u64, true),
         );
@@ -870,13 +901,7 @@ mod tests {
         ] {
             let (shape, format) = output_shape(text, false);
             assert!(shape.contains(description));
-            assert_eq!(
-                Some(LineFormat::Delimited {
-                    separator,
-                    columns: 3
-                }),
-                format
-            );
+            assert_eq!(Some(OutputFormat::Delimited(separator)), format);
         }
         for text in [
             "a,b,c\nd,e,f\ng,h",

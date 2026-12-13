@@ -406,6 +406,36 @@ async fn model_reads_and_searches_retained_command_output_without_consuming_ui_r
 
 #[cfg(unix)]
 #[tokio::test]
+async fn saved_json_hint_uses_the_actual_output_id_within_the_text_limit() {
+    for size in [8192, 1024 * 1024 + 1] {
+        let server = MockServer::start_async().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let payload = json!({"padding": "a".repeat(size)}).to_string();
+        let (session, id) = captured(
+            &server,
+            workspace.path(),
+            data.path(),
+            payload.as_bytes(),
+            Arc::new(ReadPolicy::default()),
+        )
+        .await;
+        let (status, content, _) = stored_result(&session, "command");
+        assert_eq!("ok", status);
+        assert!(content.contains("likely JSON object"));
+        let selector = json!({"id":id, "stream":"stdout"});
+        assert_eq!(
+            size < 1024 * 1024,
+            content.contains(&format!("JSON.parse(await tools.output_text({selector}))")),
+            "{content}"
+        );
+        assert!(!content.contains("tools.output_lines"));
+        session.close().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn model_receives_short_output_and_an_extraction_hint_for_large_output() {
     let line = |name: &str| format!("{{\"id\":1,\"name\":\"{name}\"}}\n");
     for long in [false, true] {
@@ -434,6 +464,9 @@ async fn model_receives_short_output_and_an_extraction_hint_for_large_output() {
                 "{content}"
             );
             assert!(content.contains(r#"["id","name"]"#), "{content}");
+            assert!(content.contains(&format!("const id = {id:?}")));
+            assert!(content.contains("JSON.parse(line.text)"));
+            assert!(!content.contains("tools.output_text"));
             assert!(
                 content.contains(r#"tools.output_lines({id, stream:"stdout"})"#),
                 "{content}"

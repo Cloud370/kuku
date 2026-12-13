@@ -7,7 +7,7 @@ This page describes the default public Session tool surface used by CLI and serv
 | Tool | Required args | Optional args | Risk |
 |---|---|---|---|
 | `find_files` | none | `path`, `pattern`, `max_depth` | `read` |
-| `read_file` | `path` | `offset`, `limit` | `read` |
+| `read_file` | `path` | `offset`, `limit`, `tail` | `read` |
 | `view_image` | `path` | none | `read` |
 | `stat_file` | `path` | `version` | `read` |
 | `read_output` | `id` or `name` | `offset`, `limit`, `search` | `read` |
@@ -80,7 +80,9 @@ Pass the executable as `program` and one literal string per argument in `args`. 
 {"program":"git","args":["status","--short"]}
 ```
 
-Use a shell only for operations that need its syntax or when the user explicitly requests it. This also applies to commands launched through `run_js`. Pass an interpreter available on the current platform as `program`. On Windows, a batch file can run with `{"program":"cmd.exe","args":["/D","/C","build.cmd"]}`.
+Use a shell only for operations that need its syntax or when the user explicitly requests it. This also applies to commands launched through `run_js`. Pass an interpreter available on the current platform as `program`. Executable names such as `node` use the service process’s search path. If the local service predates a PATH change, run `kuku server restart` from the updated environment when the service is idle.
+
+On Windows, batch files require an explicit interpreter. For example, run `npm.cmd` with `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`.
 
 ```json
 {"program":"sh","args":["./verify.sh"]}
@@ -120,7 +122,9 @@ When the target settles, both control tools return the bounded completion receip
 
 ## JavaScript tool composition
 
-`run_js({code})` runs an async JavaScript function body with top-level `await` in a disposable, embedded QuickJS worker. Use `background: true` on the outer tool call to start a [Session Job](#session-jobs). Use standard JavaScript, including `JSON`, regular expressions and `Promise.all` for independent operations. Compose dependent actions with `await` when their inputs follow directly from earlier results. Return a short observation when the next decision needs model judgment. The methods on `tools` reflect the Agent's selected tools. `tools.methods` lists the available host methods and input schemas.
+`run_js({code})` runs a fresh async JavaScript function body. Use top-level `await`, standard JavaScript built-ins and the methods listed in `tools.methods`. Use the outer `background: true` option to start a [Session Job](#session-jobs). Each call has its own variables. Module loading (`import`, `import()`, `require`), Node.js globals and browser APIs such as `fetch` are unavailable. Run a project script with `run_command` and its installed interpreter.
+
+For short delays use `await new Promise(resolve => setTimeout(resolve, 250))`. The delay is in milliseconds. `clearTimeout(id)` cancels a pending callback. Timers share the script lifetime and stop on return or cancellation. Pending timers are bounded by the script's queue limit. Waiting on a timer alone consumes the JavaScript time budget. For a Job's completion, use automatic delivery or `wait_job`.
 
 Syntax and runtime errors include a line and column in the submitted `code` when the engine identifies the location. An error that identifies a missing `tools.name(...)` method points to `tools.methods` and suggests calling the named tool separately if the Agent has it as a top-level tool. If host actions already ran, the result also shows a bounded set of observed outcomes, including command termination and retained output references, published file changes and their commit states, and saved outputs. Use these facts to resume from completed work. When `read_output` is available, use the returned ID and byte offset to read retained bytes under the usual authorization.
 
@@ -214,6 +218,7 @@ Within one advancing Agent, kuku serializes the `read_file`, `stat_file`, `edit_
 
 - `find_files` lists immediate entries by default and searches recursively when given a `pattern` glob. `max_depth` overrides the default, with `0` for immediate entries and `1` to search one directory level below. Relative directory paths end in `/`. The scan skips common build directories. Large listings report the total and suggest a narrower query.
 - `read_file` returns a numbered page starting at the 1-based `offset`. The optional `limit` caps the number of lines. A direct model call has a separate byte budget of 32 KiB per page by default, including line numbers and the continuation notice. A page cut by that limit reports where to continue. If the starting line alone exceeds the limit, the result labels a short prefix and gives the next line when available. That prefix does not count as a fully observed line. Exact pages that cover the whole file version together qualify as a complete read for later writes.
+- `read_file({path, tail: 20})` previews the last 20 lines of a UTF-8 file. Omit `offset` and `limit`. It reads a bounded suffix, keeps the newest lines when truncated, and returns unnumbered text (`result.raw_text` in scripts). This preview omits the full-file hash and supplies no write evidence. Use a numbered read for a versioned edit.
 - `stat_file` returns the path type (`file`, `directory`, `other`, or `missing`), existence and available size. With `version: true`, it streams the bytes of a regular file to compute its SHA-256 `content_hash` and returns the hash without the file contents.
 - `search_text` is regex-based. The default `lines` view shows each match with its path, line number, and a bounded excerpt. Use `files` to list paths or `count` to group the current page's matches by file. `offset` counts matching lines from zero. Direct pages use the runtime preview limit (8 KiB by default). Pass `next_offset` to continue the same search. Matching lines take priority over nearby lines requested with `context`. The response reports omitted context and incomplete scans. When the scan knows which file was skipped, `unchecked_file` gives one example and the reason.
 - Listings and text searches report `scan_complete: false` when a budget stops the scan. Text search also reports an incomplete scan when a candidate cannot be read or verified. Counts then cover only the verified portion, and the result starts with a hint to search a smaller path or restrict file types. Invalid UTF-8 files are skipped. An edit that exhausts its input or replacement budget fails with `reason_code: resource_limit` before publication. See [SDK limits](sdk.md#limits-and-accounting).

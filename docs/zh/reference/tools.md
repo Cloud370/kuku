@@ -7,7 +7,7 @@
 | Tool | Required args | Optional args | Risk |
 |---|---|---|---|
 | `find_files` | none | `path`, `pattern`, `max_depth` | `read` |
-| `read_file` | `path` | `offset`, `limit` | `read` |
+| `read_file` | `path` | `offset`, `limit`, `tail` | `read` |
 | `view_image` | `path` | 无 | `read` |
 | `stat_file` | `path` | `version` | `read` |
 | `read_output` | `id` 或 `name` | `offset`, `limit`, `search` | `read` |
@@ -80,7 +80,9 @@
 {"program":"git","args":["status","--short"]}
 ```
 
-仅在操作需要 shell 语法或用户明确要求时使用 shell。通过 `run_js` 启动命令时也遵循这条规则。将当前平台可用的解释器传入 `program`。在 Windows 上可以用 `{"program":"cmd.exe","args":["/D","/C","build.cmd"]}` 运行批处理文件。
+仅在操作需要 shell 语法或用户明确要求时使用 shell。通过 `run_js` 启动命令时也遵循这条规则。将当前平台可用的解释器传入 `program`。服务进程通过自己的搜索路径查找 `node` 等程序。若本地服务在 PATH 更新前已启动，可在服务空闲时从新环境运行 `kuku server restart`。
+
+Windows 批处理文件需要显式调用解释器。例如，用 `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}` 运行 `npm.cmd`。
 
 ```json
 {"program":"sh","args":["./verify.sh"]}
@@ -120,13 +122,15 @@ Session 的默认预览上限为 8 KiB，包含摘要和保留输出引用。即
 
 ## JavaScript 组合工具
 
-`run_js({code})` 在一次性的嵌入式 QuickJS worker 中运行 JavaScript 异步函数体，支持顶层 `await`。给外层工具调用传入 `background: true` 可启动 [Session Job](#session-job)。可以使用标准 JavaScript，包括 `JSON`、正则表达式及用于独立操作的 `Promise.all`。后一动作的参数能由前一结果直接计算时，使用 `await` 在脚本内连续执行。下一步需要模型判断时，返回简短的观察结果。`tools` 提供该 Agent 可在脚本中调用的方法。`tools.methods` 列出宿主方法和参数 schema。
+`run_js({code})` 每次运行一个新的 JavaScript 异步函数体。支持顶层 `await`、标准 JavaScript 内置对象和 `tools.methods` 列出的方法。给外层调用传入 `background: true` 可启动 [Session Job](#session-job)。变量只在当次调用中存在。不能加载模块（`import`、`import()`、`require`），也没有 Node.js 全局对象或 `fetch` 等浏览器 API。用 `run_command` 调用已安装的解释器来运行项目脚本。
+
+短暂延时可用 `await new Promise(resolve => setTimeout(resolve, 250))`，时间单位为毫秒。`clearTimeout(id)` 可取消待执行的回调。计时器随脚本返回或取消而清理，待执行数量受脚本排队上限约束。仅等待计时器的时间计入 JavaScript 执行预算。等待 Job 结束可依靠自动投递或 `wait_job`。
 
 语法错误和运行错误在引擎能定位时会给出行号和列号，坐标对应提交的 `code`。能够定位到不可用的 `tools.name(...)` 调用时，错误会提示查看 `tools.methods`，或在 Agent 提供该顶层工具时单独调用。如果已有宿主动作执行，结果还会提供有界的已观察结果，包括命令终止状态和保留输出引用、已发布的文件变更及其提交状态，以及已保存的输出。可以根据这些事实从已完成的工作继续。`read_output` 可用时，按返回的 ID 和字节偏移读取保留内容，仍需经过正常授权。
 
 大多数宿主方法返回 `{status, result, truncated}`。确认 `status: "ok"` 后，从 `result` 读取结构化数据。动作失败时会附带 `error`。将列表或分页当作完整结果之前，检查 `truncated`。例如，`tools.read_file({path})` 提供原始 `result.raw_text`、SHA-256 `content_hash`，以及从 `start_byte` 到 `end_byte` 的左闭右开字节范围。脚本可用已观察的范围继续编辑，无需把文件内容返回给模型。同一文件版本的读取覆盖全文后，还可以覆盖或移除该文件。在同一次调用中，脚本也可以编辑或覆盖由自身写入完整内容且已确认成功的确切版本。动作仍需经过宿主授权与版本检查。
 
-脚本可以返回较小的 JSON 值，为模型提供所需的证据。脚本结束时若没有返回值，`console.log(...values)` 可交付有界文本。脚本 Job 运行中可按输出 ID 读取有界的控制台日志。脚本结果通过 `console_output_ref` 引用已发布的日志。显式返回值优先，包括 `null`。处理大输出时，用 `tools.output_lines({id, stream: "stdout"})` 逐行遍历，只保留计算所需的状态。原始字节可以通过[保留输出](#保留的工具输出)读取。JavaScript 变量只在当次调用中存在。可以把选中的结果存为[命名值](#命名会话值)，也可以按用户要求把交付物写入工作区。
+脚本可以返回较小的 JSON 值，为模型提供所需的证据。脚本结束时若没有返回值，`console.log(...values)` 可交付有界文本。脚本 Job 运行中可按输出 ID 读取有界的控制台日志。脚本结果通过 `console_output_ref` 引用已发布的日志。显式返回值优先，包括 `null`。处理大输出时，用 `tools.output_lines({id, stream: "stdout"})` 逐行遍历，只保留计算所需的状态。原始字节可以通过[保留输出](#保留的工具输出)读取。可以把选中的结果存为[命名值](#命名会话值)，也可以按用户要求把交付物写入工作区。
 
 `await tools.run_command({program, args?, cwd?, timeout?})` 等待命令结束。要让脚本在后台运行，在外层 `run_js` 调用上设置 `background: true`。进程退出时，只要有整数退出码，就返回 `{exit_code, duration_ms, capture_complete, output_ref, stdout, stderr}`，包括非零退出码。拒绝派发、启动失败、超时或取消等情况会抛出错误。错误提供 `status`，并在可用时附带 `termination`、`signal` 或 `output_ref`。原生程序启动失败时还会附带长度受限的 `program`，它可以与结束原因一起出现在脚本的恢复信息中。
 
@@ -214,6 +218,7 @@ return {exit_code, duration_ms, entries, output_ref};
 
 - `find_files` 默认列出直接子项，给出 `pattern` glob 时递归搜索。`max_depth` 可覆盖默认值，`0` 列出直接子项，`1` 再深入一层目录。相对目录路径以 `/` 结尾，扫描跳过常见构建目录。长列表会说明总数和如何缩小查询。
 - `read_file` 从 `offset` 指定的行开始返回带行号的分页内容，行号从 1 起算。可用 `limit` 限制行数。模型直接调用时每页有独立的字节预算，默认 32 KiB，包含行号和续读提示。达到字节上限时，结果会给出续读位置。如果起始行本身超出上限，结果会标明显示的是该行前缀，并在有后续行时给出下一行的位置。前缀不算已读取的完整行。同一文件版本的分页合计覆盖全文时，可作为后续写入所需的完整读取证据。
+- `read_file({path, tail: 20})` 预览 UTF-8 文件末尾 20 行，不能同时传入 `offset` 或 `limit`。只读取有界的文件末尾，截断时保留最新内容。文本不带行号，脚本通过 `result.raw_text` 取得。预览省略全文哈希，不作为写入依据。需要版本校验时使用带行号的普通读取。
 - `stat_file` 返回路径类型（`file`、`directory`、`other` 或 `missing`）、是否存在及可用的文件大小。设置 `version: true` 时会流式读取普通文件的字节并计算 SHA-256 `content_hash`，结果只提供哈希，不包含文件正文。
 - `search_text` 基于正则。默认 `lines` 视图返回命中路径、行号和有长度上限的摘录。用 `files` 列出路径，或用 `count` 按文件汇总当前页的命中。`offset` 按命中行从 0 开始计数。直接调用的每页结果受运行时预览上限约束，默认 8 KiB。传入 `next_offset` 继续同一个搜索。在 `lines` 视图中，命中行优先于 `context` 请求的相邻行。结果会报告省略的相邻行和未完成的扫描。能确定具体文件时，`unchecked_file` 会给出一个未检查文件及原因。
 - 列目录和文本搜索在额度用尽而提前停止时返回 `scan_complete: false`。文本搜索遇到无法读取或校验的候选文件时，也标记搜索未完成。此时计数只覆盖已验证部分，结果开头会提示缩小路径或限制文件类型。文本搜索跳过无效 UTF-8 文件。编辑超出输入或替换额度时，在发布修改前返回 `reason_code: resource_limit`。详见 [SDK 限额](sdk.md#限额与用量)。

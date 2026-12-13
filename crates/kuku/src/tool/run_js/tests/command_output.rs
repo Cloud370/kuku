@@ -375,6 +375,10 @@ fn model_definition_advertises_only_selected_script_methods() {
     tools.push(super::super::definition());
     super::super::describe_selected_tools(&mut tools, None, std::path::Path::new("."));
     let script = tools.iter().find(|tool| tool.name == "run_js").unwrap();
+    for phrase in ["No import, require", "setTimeout", "clearTimeout", "tail:N"] {
+        assert!(script.description.contains(phrase), "{phrase}");
+    }
+    assert!(!script.description.contains("QuickJS"));
     assert!(
         script
             .description

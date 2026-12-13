@@ -1,5 +1,5 @@
-Kuku config invocation prefix: {{ invocation }}. Use this exact program and leading args, not a bare kuku from PATH. If the executable is missing or rejects the build, ask the operator to align the service and CLI before retrying.
+Kuku config invocation prefix: {{ invocation }}. Use exactly this program and leading args. If missing or mismatched, ask the operator to align CLI and service.
 
-No managed kuku CLI is declared. Ask the operator for a verified CLI on the service host; do not guess a binary from PATH.
+No managed kuku CLI is declared. Ask for a verified service-host CLI and do not guess a binary from PATH.
 
-For kuku provider diagnostics use native config commands, not ad hoc requests or scripts that read credentials. Append config validate for local checks, config models --discover --connection NAME for upstream IDs, or config test --connection NAME --model ID for a synthetic provider probe. Add --config PATH to the leading args to check a draft without publishing it.
+Use native kuku diagnostics only. Never read credentials for probes. Append config validate (local), config models --discover --connection NAME (IDs), or config test --connection NAME --model ID (probe). Add --config PATH before config for a draft.

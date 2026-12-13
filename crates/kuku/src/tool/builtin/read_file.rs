@@ -27,6 +27,7 @@ struct ReadRequest<'a> {
     path: &'a str,
     offset: usize,
     limit: Option<usize>,
+    tail: Option<usize>,
 }
 
 pub(crate) fn read_file(
@@ -85,6 +86,34 @@ fn read_file_impl(
         Ok(resolved) => resolved,
         Err(result) => return (result, None),
     };
+    if let Some(lines) = request.tail {
+        let tail = match scan::tail(&resolved.path, lines, max_bytes, scan_bytes, cancelled) {
+            Ok(tail) => tail,
+            Err(error) => return (file_read_error(Path::new(&resolved.relative), error), None),
+        };
+        let count = tail.text.lines().count();
+        let summary = format!("read end of {}, {count} lines", resolved.relative);
+        let structured = serde_json::json!({
+            "kind": "file_tail", "path": resolved.relative, "read_by": read_by,
+            "start_byte": tail.size - tail.text.len() as u64, "end_byte": tail.size,
+            "size_bytes": tail.size, "line_count": count, "raw_text": tail.text,
+            "line_numbered": false, "is_full_file_snapshot": false,
+        });
+        let content = match read_by {
+            ReadBy::Executor => summary.clone(),
+            ReadBy::Model if tail.truncated => {
+                format!("[Tail truncated to the newest text]\n{}", tail.text)
+            }
+            ReadBy::Model if tail.size == 0 => "[Empty file]".into(),
+            ReadBy::Model => tail.text,
+        };
+        let result = if tail.truncated {
+            ToolResultEnvelope::ok_truncated(summary, content, structured)
+        } else {
+            ToolResultEnvelope::ok(summary, content, structured)
+        };
+        return (result, None);
+    }
     let mut view = match scan::scan(
         &resolved.path,
         &request,
@@ -209,10 +238,18 @@ fn read_file_impl(
 }
 
 fn read_request(args: &Value) -> Result<ReadRequest<'_>, ToolResultEnvelope> {
+    let tail = optional_positive_usize(args, "tail")?;
+    if tail.is_some() && (args.get("offset").is_some() || args.get("limit").is_some()) {
+        return Err(ToolResultEnvelope::error(
+            "invalid read_file range",
+            "Use tail alone for the last lines, or offset and limit for a numbered range.",
+        ));
+    }
     Ok(ReadRequest {
         path: required_path("read_file", args)?,
         offset: optional_positive_usize(args, "offset")?.unwrap_or(1),
         limit: optional_positive_usize(args, "limit")?,
+        tail,
     })
 }
 
@@ -269,6 +306,90 @@ mod tests {
         crate::RuntimeLimits {
             max_read_file_bytes: TEST_PREVIEW_BYTES,
             ..crate::RuntimeLimits::default()
+        }
+    }
+
+    #[test]
+    fn tail_preserves_line_endings_and_omits_version_evidence() {
+        let dir = workspace();
+        let path = dir.path().join("worker.log");
+        for (source, last, expected) in [
+            ("", 3, ""),
+            ("only", 2, "only"),
+            ("one\r\n二\r\nthree\r\n", 2, "二\r\nthree\r\n"),
+            ("one\n\n", 1, "\n"),
+            ("one\n二\nthree", 1, "three"),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let args = serde_json::json!({"path":"worker.log","tail":last});
+            let model = read_file(&args, dir.path(), &[], 17);
+            assert_eq!("ok", model.status);
+            assert!(!model.truncated);
+            assert_eq!(
+                if source.is_empty() {
+                    "[Empty file]"
+                } else {
+                    expected
+                },
+                model.model_content
+            );
+            let (read, evidence) = read_file_for_executor(
+                &args,
+                FileScope::Unprepared(dir.path()),
+                1024,
+                1024,
+                &|| false,
+            );
+            assert!(evidence.is_none());
+            let result = read.structured.unwrap();
+            assert_eq!("file_tail", result["kind"]);
+            assert_eq!(expected, result["raw_text"]);
+            assert_eq!(source.len() - expected.len(), result["start_byte"]);
+            assert_eq!(source.len(), result["end_byte"]);
+            assert_eq!(false, result["is_full_file_snapshot"]);
+            assert!(result.get("content_hash").is_none());
+        }
+    }
+
+    #[test]
+    fn tail_scans_only_the_suffix_and_truncates_at_whole_lines_or_utf8() {
+        let dir = workspace();
+        let path = dir.path().join("worker.log");
+        let read = |lines, max_bytes, scan_bytes| {
+            read_file_for_executor(
+                &serde_json::json!({"path":"worker.log","tail":lines}),
+                FileScope::Unprepared(dir.path()),
+                max_bytes,
+                scan_bytes,
+                &|| false,
+            )
+            .0
+        };
+        let last = format!("{}\n", "界".repeat(4000));
+        std::fs::write(&path, format!("{}\n{last}", "a".repeat(30000))).unwrap();
+        let result = read(1, last.len(), 16000);
+        assert!(!result.truncated);
+        assert_eq!(last, result.structured.unwrap()["raw_text"]);
+        let result = read(1, 8, 16000);
+        assert!(result.truncated);
+        assert_eq!("界界\n", result.structured.unwrap()["raw_text"]);
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let result = read(3, 1024, 8);
+        assert!(result.truncated);
+        assert_eq!("three\n", result.structured.unwrap()["raw_text"]);
+        std::fs::write(&path, b"one\n\xff\n").unwrap();
+        assert_eq!("error", read(1, 1024, 1024).status);
+    }
+
+    #[test]
+    fn tail_rejects_overlapping_or_invalid_ranges() {
+        for args in [
+            serde_json::json!({"path":"a","tail":0}),
+            serde_json::json!({"path":"a","tail":-1}),
+            serde_json::json!({"path":"a","tail":2,"offset":1}),
+            serde_json::json!({"path":"a","tail":2,"limit":2}),
+        ] {
+            assert!(read_request(&args).is_err(), "{args}");
         }
     }
 
