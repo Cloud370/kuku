@@ -28,7 +28,7 @@ export const Loading: Story = {
 export const Connected: Story = {
   render: () => {
     const qc = new QueryClient();
-    qc.setQueryData(["health"], { ok: true, version: "0.1.0" });
+    qc.setQueryData(["health"], { version: "0.1.0" });
     return (
       <QueryClientProvider client={qc}>
         <ConnectionGate>

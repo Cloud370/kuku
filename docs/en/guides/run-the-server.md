@@ -4,7 +4,7 @@
 
 Running `kuku` or `kuku run` automatically finds or starts a loopback service for your resolved `KUKU_HOME` data directory. Clients in different project directories share that service, each passing its own workspace path, and closing a terminal leaves accepted work running.
 
-- `kuku server status` — check the running build, protocol version, and active config path
+- `kuku server status` — check the running build and active config path
 - `kuku server restart` — reload a new binary or updated environment variables (wait for active work to settle if busy)
 - `kuku server restart --config PATH` — switch the managed service to another config file
 
@@ -32,4 +32,4 @@ Passing `--remote` never silently falls back to a local service if the connectio
 curl http://127.0.0.1:17777/health
 ```
 
-`/health` returns the build and protocol versions without auth. Session commands and event streams require `Authorization: Bearer TOKEN`. Reuse the same Session and command IDs to recover from a lost receipt, and pass your last committed cursor to resume streaming. [Server API](../reference/server-api.md)
+`/health` reports liveness and the server build without auth. Session commands and event streams require `Authorization: Bearer TOKEN`. Reuse the same Session and command IDs to recover from a lost receipt, and pass your last committed cursor to resume streaming. [Server API](../reference/server-api.md)

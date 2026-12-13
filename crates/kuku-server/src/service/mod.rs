@@ -21,7 +21,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use serde::Serialize;
+use kuku_client::ServiceStatus;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -36,12 +36,6 @@ use crate::{AppState, BUILD_VERSION};
 
 use self::access::{Access, BrowserAccess};
 use self::discovery::{Discovery, Lease};
-
-/// Protocol revision for Session command and observation routes.
-pub use kuku_client::local::SESSION_PROTOCOL_VERSION;
-
-/// Independent protocol revision for status, restart and browser handoff.
-pub const MANAGEMENT_VERSION: u32 = 1;
 
 const MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -112,21 +106,6 @@ impl ServiceState {
         }
         self.stop.send_replace(true);
     }
-}
-
-#[derive(Serialize)]
-struct ServiceStatus {
-    version: &'static str,
-    protocol_version: u32,
-    management_version: u32,
-    instance_id: Option<String>,
-    pid: Option<u32>,
-    data_dir: String,
-    config_path: Option<String>,
-    config_sha256: Option<String>,
-    config_default_model: Option<kuku::config::ModelRef>,
-    busy: Vec<String>,
-    draining: bool,
 }
 
 /// Run the selected HTTP service until shutdown or orderly replacement.
@@ -272,9 +251,7 @@ async fn status(State(service): State<Arc<ServiceState>>) -> Response {
         .as_ref()
         .map(|source| source.loaded.load_full());
     let status = ServiceStatus {
-        version: BUILD_VERSION,
-        protocol_version: SESSION_PROTOCOL_VERSION,
-        management_version: MANAGEMENT_VERSION,
+        version: BUILD_VERSION.into(),
         instance_id: service
             .identity
             .as_ref()

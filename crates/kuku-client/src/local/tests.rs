@@ -11,7 +11,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
 
-use super::{BuildPolicy, LocalError, LocalService, ServiceStatus};
+use super::{BuildPolicy, LocalError, LocalService};
+use crate::ServiceStatus;
 
 struct ManagedState {
     status: Mutex<ServiceStatus>,
@@ -45,11 +46,9 @@ impl ManagedFixture {
         let state = Arc::new(ManagedState {
             status: Mutex::new(ServiceStatus {
                 version: "fixture".into(),
-                protocol_version: super::SESSION_PROTOCOL_VERSION,
-                management_version: super::MANAGEMENT_VERSION,
                 instance_id: Some("a".repeat(64)),
                 pid: Some(std::process::id()),
-                data_dir: Some(service.data_dir().to_string_lossy().into_owned()),
+                data_dir: service.data_dir().to_string_lossy().into_owned(),
                 config_path: Some(service.config_path().to_string_lossy().into_owned()),
                 config_sha256: None,
                 config_default_model: None,
@@ -112,6 +111,20 @@ async fn managed_restart(
             json!({"code":"service_busy","message":"fixture remains running","busy":["fixture work"]}),
         ),
     )
+}
+
+#[tokio::test]
+async fn remote_client_reads_status_without_a_health_preflight() {
+    let fixture = ManagedFixture::new().await;
+    let options = crate::ConnectionOptions {
+        remote: Some(format!("http://{}", fixture.address)),
+        token: Some("fixture-token".into()),
+        ..Default::default()
+    };
+    let client = options.client().await.unwrap();
+    let status = client.service_status().await.unwrap();
+    assert_eq!("fixture", status.version);
+    assert_eq!(status.instance_id, Some("a".repeat(64)));
 }
 
 #[tokio::test]

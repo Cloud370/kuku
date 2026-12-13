@@ -4,7 +4,7 @@
 
 运行 `kuku` 或 `kuku run` 时，客户端会自动查找或拉起对应 `KUKU_HOME` 数据目录的本机回环服务。不同项目目录的客户端共用这一个服务，各自传入自己的工作区路径；关掉终端后，服务仍会继续跑完已接下的工作。
 
-- `kuku server status`：查看运行中的构建版本、协议版本和生效配置路径
+- `kuku server status`：查看运行中的构建版本和生效配置路径
 - `kuku server restart`：加载新二进制或更新后的环境变量（如果服务正忙，等任务结束后重试）
 - `kuku server restart --config PATH`：切换受管服务使用的配置文件
 
@@ -32,4 +32,4 @@ kuku --remote http://127.0.0.1:17777 --workspace /code/my-project run "Summarize
 curl http://127.0.0.1:17777/health
 ```
 
-`/health` 无需鉴权，返回构建和协议版本。Session 命令和事件流接口需要携带 `Authorization: Bearer TOKEN`。回执丢失时用原 Session ID 和命令 ID 重试即可保证幂等，事件流断开后传上次已提交游标续读。[HTTP 服务接口](../reference/server-api.md)
+`/health` 无需鉴权，返回服务存活状态和构建版本。Session 命令和事件流接口需要携带 `Authorization: Bearer TOKEN`。回执丢失时用原 Session ID 和命令 ID 重试即可保证幂等，事件流断开后传上次已提交游标续读。[HTTP 服务接口](../reference/server-api.md)

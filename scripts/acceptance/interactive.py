@@ -2,7 +2,6 @@
 """Exercise installed command, terminal, and browser clients against a real service."""
 
 import argparse
-import contextlib
 import json
 import os
 from pathlib import Path
@@ -28,7 +27,7 @@ from interactive_rendering import (
 )
 from interactive_fixture import (
     InstalledClient, MarkdownDocument, TOOL_OUTPUT, TOOL_PROGRAM, eventually, http_fixture, install,
-    delegate_reviewer, json_response, local_request, run_cases, TIMEOUT,
+    delegate_reviewer, local_request, run_cases, TIMEOUT,
 )
 
 
@@ -80,55 +79,6 @@ def installed_upgrade(client, previous, current):
     print(f"Upgraded {original_status['version']} to {version.strip()} after Session {session} settled its busy tool.")
 
 
-@contextlib.contextmanager
-def substitute_address(client, target):
-    original = client.discovery.read_bytes()
-    discovery = json.loads(original)
-    discovery["address"] = urlsplit(target).netloc
-    client.discovery.write_text(json.dumps(discovery), encoding="utf-8")
-    try:
-        yield
-    finally:
-        client.discovery.write_bytes(original)
-
-
-def busy_protocol_upgrade(client, workspace, connection):
-    protocol = client.status(connection)["protocol_version"]
-    mismatch = protocol + 100
-    restart_codes = []
-
-    def route(method, path, headers, body):
-        authorized = {name: headers[name] for name in ("Authorization", "Content-Type") if name in headers}
-        response = local_request(connection["address"], method, path,
-                                 body=body or None, headers=authorized)
-        if path in ("/health", "/service/status") and response.status == 200:
-            return json_response({**response.as_json(), "protocol_version": mismatch})
-        if path == "/service/restart":
-            restart_codes.append(response.status)
-        return response
-
-    with http_fixture(route) as proxy, substitute_address(client, proxy):
-        stdout, _ = client.cli(workspace, "server", "status")
-        status = json.loads(stdout)
-        assert status["instance_id"] == connection["instance_id"] and status["protocol_version"] == mismatch
-        stdout, stderr = client.cli(workspace, "run", "--json", "protocol mismatch probe", success=False)
-        error = stdout + stderr
-        assert "protocol" in error.lower(), "Client must explain the incompatible Session protocol"
-        for version in (protocol, mismatch):
-            assert re.search(rf"\b{version}\b", error), "Compatibility error must show both versions"
-        with client.terminal(workspace) as incompatible:
-            incompatible.expect(f"protocol {mismatch}")
-            incompatible.exit_cleanly()
-        stdout, _ = client.cli(workspace, "server", "restart", success=False)
-        result = json.loads(stdout)
-        assert result["state"] == "deferred" and result["service"]["busy"], (
-            "Deferred restart must identify the busy work"
-        )
-        assert restart_codes == [409], "Busy service must reject the version-upgrade restart"
-    client.assert_current_service(connection)
-    client.provider.assert_idle()
-
-
 def two_workspaces_and_disconnect(client):
     workspace = client.workspace("work-left")
     other = client.workspace("work-right")
@@ -149,6 +99,10 @@ def two_workspaces_and_disconnect(client):
 
             right.request("resize", rows=32, cols=180)
             right.expect("New session", state="Ready", rows=32)
+            right.press("/server\r")
+            right.expect("Service status", also=(f"Build {status['version']}", "Local ", "Workspace "))
+            right.press("\x1b")
+            right.expect("New session", state="Ready", absent=("Service status",))
             right.submit("right workspace check")
             client.provider.next("right workspace check").tool(
                 "write_file", "write-right-marker", path="right-marker.txt",
@@ -213,8 +167,14 @@ def two_workspaces_and_disconnect(client):
         left.expect("Running command", absent=("Connected", "F2 Restart"))
         session = client.session(workspace)
         assert session != client.session(other)
-        assert client.status()["busy"], "Running tool is absent from service status"
-        busy_protocol_upgrade(client, workspace, original)
+        stdout, _ = client.cli(workspace, "server", "status")
+        status = json.loads(stdout)
+        assert status["instance_id"] == original["instance_id"] and status["busy"]
+        stdout, _ = client.cli(workspace, "server", "restart", success=False)
+        result = json.loads(stdout)
+        assert result["state"] == "deferred" and result["service"]["busy"] == status["busy"]
+        client.assert_current_service(original)
+        client.provider.assert_idle()
         left.exit_cleanly("\x03")
 
     client.assert_current_service(original)

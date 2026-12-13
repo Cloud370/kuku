@@ -83,11 +83,6 @@ impl ConnectionArgs {
         self.options().local_service()
     }
 
-    /// Return the explicit remote connection, if selected.
-    pub fn remote_connection(&self) -> Result<Option<kuku_client::Client>, Error> {
-        self.options().remote_connection()
-    }
-
     /// Get the user data path without starting a service.
     pub fn data_dir(&self) -> Result<PathBuf, Error> {
         self.options().data_dir()

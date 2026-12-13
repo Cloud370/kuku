@@ -6,13 +6,13 @@
 
 客户端访问接口时发送 `Authorization: Bearer TOKEN`，回环连接也需要认证。显式启动的服务使用其配置的访问令牌。服务的默认工具策略信任已认证用户，允许文件和命令工具。
 
-公开的 `GET /health` 返回 `version`、`protocol_version` 和 `management_version`。当前 Session HTTP API 报告 `protocol_version: 5`。受管服务的状态和重启接口使用 `management_version`。缺少令牌或令牌无效时返回 `401` 和 `auth_required`。受管服务还会检查回环主机和请求提供的来源。
+公开的 `GET /health` 返回 `ok: true` 和服务端构建版本 `version`。客户端直接使用当前 HTTP 契约。缺少令牌或令牌无效时返回 `401` 和 `auth_required`。受管服务还会检查回环主机和请求提供的来源。
 
 ## 接口一览
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| `GET` | `/health` | 构建与协议版本 |
+| `GET` | `/health` | 服务存活状态与构建版本 |
 | `GET` | `/service/status` | 生效的服务身份与活动 |
 | `GET` | `/service/model-default-plan` | 根据受管服务配置验证仅本地写入的模型默认计划 |
 | `POST` | `/service/restart` | 请求受管服务释放 Session 后退出，以便正常替换 |
@@ -41,7 +41,7 @@
 | `GET` | `/workspaces` | 列出工作区 |
 | `GET` | `/workspaces/resolve`、`/workspaces/files`、`/workspaces/skills` | 解析服务端路径，或查找工作区文件与 Skill |
 
-状态响应包含构建和协议版本、`instance_id`、`pid`、生效的 `data_dir` 和 `config_path`、`draining` 以及 `busy`。使用配置文件时，`config_sha256` 标识服务已加载的文件版本，`config_default_model` 给出服务从该版本解析的默认连接与模型。受管服务重启返回 `202` 表示已释放 writer，进程正在停止。`409` 和 `service_busy` 在 `busy` 列出正在进行的工作，包括运行中的 Job。受管客户端会等旧进程释放服务租约后启动替代进程。
+状态响应包含构建版本 `version`、`instance_id`、`pid`、生效的 `data_dir` 和 `config_path`、`draining` 以及 `busy`。使用配置文件时，`config_sha256` 标识服务已加载的文件版本，`config_default_model` 给出服务从该版本解析的默认连接与模型。受管服务重启返回 `202` 表示已释放 writer，进程正在停止。`409` 和 `service_busy` 在 `busy` 列出正在进行的工作，包括运行中的 Job。受管客户端会等旧进程释放服务租约后启动替代进程。
 
 `GET /service/model-default-plan` 适用于已加载配置文件的受管服务。它要求 Bearer 认证，接受 `connection`、`model` 和 `config_sha256` 查询字段。服务在自身环境中核对活动配置里的连接和精确模型 ID。响应含 `config_sha256`，需要显式保留原默认模型时也含 `register_previous_default`。客户端可依据响应执行带并发保护的本地配置编辑。这个接口只检查文件，返回 `Cache-Control: no-store`。
 

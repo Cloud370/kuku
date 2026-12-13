@@ -6,6 +6,8 @@ Agent instructions for working in this repository.
 
 kuku — a Rust SDK for file-native agent execution. SDK (`crates/kuku/`), CLI (`crates/kuku-cli/`), server (`crates/kuku-server/`), unified binary (`apps/kuku/`).
 
+The Rust TUI is the primary interactive client. Prioritize terminal workflows and native terminal tests. The Web client remains a development preview and follows the shared contract.
+
 ## Keep only the current implementation
 
 **Do not preserve backward compatibility with older kuku versions.** Replace old interfaces, formats and behavior directly. Do not add or keep legacy aliases, wrappers, fallback readers, dual writes or migrations for previous versions. See [Delivery and engineering choices](docs/en/architecture/core-direction.md#delivery-and-engineering-choices).

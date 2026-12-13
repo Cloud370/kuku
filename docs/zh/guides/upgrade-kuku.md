@@ -20,7 +20,7 @@ cargo install --locked --git https://github.com/Cloud370/kuku --force kuku-app
 
 需要多版本并行运行时，各自指定不同的 `KUKU_HOME`。
 
-升级时如果后台还有任务，新开的 TUI 会等待任务完成后自动接入；已经打开的旧窗口若因版本切换断开，会提示当前运行版本，重连时仍沿用该窗口自己的程序。随时可用 `kuku server status` 查看运行中的版本和活跃任务。安装程序保留 Session 文件。Alpha 构建支持当前 Session 格式。[运行服务](run-the-server.md) · [Session 模型](../how-it-works/sessions.md)
+升级时如果后台还有任务，新开的 TUI 会等待任务完成后自动接入；已经打开的旧窗口若因版本切换断开，会提示当前运行版本，重连时仍沿用该窗口自己的程序。随时可用 `kuku server status` 查看运行中的版本和活跃任务。安装程序保留 Session 文件。新构建可能无法读取旧格式的 Session。[运行服务](run-the-server.md) · [Session 模型](../how-it-works/sessions.md)
 
 ## 核对配置
 

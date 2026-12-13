@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use kuku::config::ModelRef;
-use kuku_client::local::SESSION_PROTOCOL_VERSION;
 use kuku_client::{
     Connection, ConnectionOptions, Error, JobSnapshot, JobStatus, ModelCatalog, SessionStatus,
 };
@@ -235,29 +234,25 @@ async fn service_status(
 ) -> Result<String, Error> {
     let workspace =
         connection.map_or_else(|| options.workspace(), |item| Ok(item.workspace.clone()))?;
-    if options.remote.is_some() {
-        let client = options
-            .remote_connection()?
-            .expect("explicit remote client");
-        let health = client.health().await?;
+    if let Some(client) = options.remote_connection()? {
+        let status = client.service_status().await?;
         return Ok(format!(
-            "Remote {}\nWorkspace {}\nBuild {} · service protocol {} · client protocol {SESSION_PROTOCOL_VERSION}",
+            "Remote {}\nWorkspace {}\nBuild {}\n{}",
             client.endpoint(),
             workspace.display(),
-            health.version,
-            health.protocol_version
+            status.version,
+            busy(&status.busy, status.draining)
         ));
     }
     let service = options.local_service()?;
     if let Some(record) = service.status().await? {
         let status = record.status();
         return Ok(format!(
-            "Local {}\nWorkspace {}\nConfig {}\nBuild {} · service protocol {} · client protocol {SESSION_PROTOCOL_VERSION}\n{}",
+            "Local {}\nWorkspace {}\nConfig {}\nBuild {}\n{}",
             record.endpoint(),
             workspace.display(),
             status.config_path.as_deref().unwrap_or("Unavailable"),
             status.version,
-            status.protocol_version,
             busy(&status.busy, status.draining)
         ));
     }

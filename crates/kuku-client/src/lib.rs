@@ -9,7 +9,7 @@ mod types;
 mod workspace;
 
 pub use connection::{Connection, ConnectionOptions};
-pub use http::{Client, Error, Health};
+pub use http::{Client, Error};
 pub use kuku::adapter::ModelSelection;
 pub use kuku::event::StoredEvent;
 pub use kuku::execution::{
@@ -37,7 +37,7 @@ pub use types::{
     EventPage, ForwardHistoryPage, HistoryDestination, HistoryDestinations, HistoryEntry,
     HistoryKind, HistoryPage, ImageAttachment, MessageDraft, ModelDefaultPlan, ReplyPreview,
     RetryFailureKind, RetryMetadata, RetryPhase, RetrySource, RetryStopReason, RewindGroup,
-    RewindGroupPage, SessionStatus, SessionSummary, Snapshot, Target, Timing,
+    RewindGroupPage, ServiceStatus, SessionStatus, SessionSummary, Snapshot, Target, Timing,
 };
 pub use workspace::{ConnectionSummary, ModelCatalog, ModelSummary, SkillSummary};
 

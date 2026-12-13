@@ -1,22 +1,18 @@
 //! Shared management commands for the managed and explicit HTTP service.
 
 use kuku_client::ConnectionOptions;
-use kuku_client::local::{self, RestartOutcome};
+use kuku_client::local::RestartOutcome;
 use serde_json::json;
 
 use crate::cli_args::{ConnectionArgs, ServerCommand, ServerCommandArgs};
 use crate::commands::CliResult;
 
-/// Show status or request a normal restart without requiring Session protocol compatibility.
+/// Show service status or request a managed restart.
 pub async fn manage(command: ServerCommand, options: ConnectionOptions) -> CliResult {
     let result = match command {
         ServerCommand::Status => {
-            if let Some(endpoint) = &options.remote {
-                let token = options
-                    .token
-                    .or_else(|| std::env::var("KUKU_TOKEN").ok())
-                    .ok_or("remote authentication requires --token or KUKU_TOKEN")?;
-                json!(local::service_status(endpoint, &token).await?)
+            if let Some(client) = options.remote_connection()? {
+                json!(client.service_status().await?)
             } else {
                 match options.local_service()?.status().await? {
                     Some(connection) => json!(connection.status()),

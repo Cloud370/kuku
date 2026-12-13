@@ -1,7 +1,7 @@
 mod common;
 
 use common::mock_provider;
-use kuku_server::service::{MANAGEMENT_VERSION, SESSION_PROTOCOL_VERSION};
+use kuku_client::ServiceStatus;
 
 #[tokio::test]
 async fn health_returns_ok_and_version() {
@@ -16,11 +16,10 @@ async fn health_returns_ok_and_version() {
     assert_eq!(resp.status(), 200);
 
     let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(true, body["ok"]);
-    assert_eq!(kuku_server::BUILD_VERSION, body["version"]);
-    assert_eq!(SESSION_PROTOCOL_VERSION, body["protocol_version"]);
-    assert_eq!(MANAGEMENT_VERSION, body["management_version"]);
-    assert!(body.get("workspace").is_none());
+    assert_eq!(
+        body,
+        serde_json::json!({"ok": true, "version": kuku_server::BUILD_VERSION})
+    );
 }
 
 #[tokio::test]
@@ -55,6 +54,7 @@ async fn loopback_status_and_session_access_require_a_token() {
         .unwrap();
     assert_eq!(200, response.status());
     let status: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(MANAGEMENT_VERSION, status["management_version"]);
-    assert_eq!(kuku_server::BUILD_VERSION, status["version"]);
+    let parsed: ServiceStatus = serde_json::from_value(status.clone()).unwrap();
+    assert_eq!(kuku_server::BUILD_VERSION, parsed.version);
+    assert_eq!(status, serde_json::to_value(parsed).unwrap());
 }

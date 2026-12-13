@@ -10,6 +10,29 @@ use crate::{
     StoredEvent, ToolIoPhase,
 };
 
+/// Status reported by an authenticated service.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ServiceStatus {
+    /// Build version of the running server.
+    pub version: String,
+    /// Identity of the managed process, when applicable.
+    pub instance_id: Option<String>,
+    /// Process ID of the managed service.
+    pub pid: Option<u32>,
+    /// Canonical server data directory.
+    pub data_dir: String,
+    /// Canonical configuration file used by the service.
+    pub config_path: Option<String>,
+    /// SHA-256 of the configuration bytes most recently loaded by the service.
+    pub config_sha256: Option<String>,
+    /// Exact default pair resolved by the service from that same configuration.
+    pub config_default_model: Option<kuku::config::ModelRef>,
+    /// Active Agent work and cleanup holding the server open.
+    pub busy: Vec<String>,
+    /// Whether the server has paused admission to close Sessions.
+    pub draining: bool,
+}
+
 /// The exact server-side workspace, Session, and Agent selected by a caller.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Target {

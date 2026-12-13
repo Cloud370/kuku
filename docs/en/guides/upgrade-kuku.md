@@ -20,7 +20,7 @@ Launch the new binary as usual. Per `KUKU_HOME`:
 
 To run two versions side by side, point each one at its own `KUKU_HOME`.
 
-If the service is busy during an upgrade, a newly launched TUI waits until active work finishes and connects automatically. An already-open TUI notifies you if a version swap disconnects its Session and stays on its own binary when reconnecting. Check active work with `kuku server status`. The installer preserves Session files. Alpha builds support the current Session format. [Run the server](run-the-server.md) · [Sessions](../how-it-works/sessions.md)
+If the service is busy during an upgrade, a newly launched TUI waits until active work finishes and connects automatically. An already-open TUI notifies you if a version swap disconnects its Session and stays on its own binary when reconnecting. Check active work with `kuku server status`. The installer preserves Session files. A new build may be unable to read older Session formats. [Run the server](run-the-server.md) · [Sessions](../how-it-works/sessions.md)
 
 ## Verify your config
 

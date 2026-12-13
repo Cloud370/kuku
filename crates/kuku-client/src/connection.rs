@@ -79,7 +79,7 @@ impl ConnectionOptions {
         Client::remote(endpoint, &token).map(Some)
     }
 
-    /// Connect to an authenticated compatible service without selecting a workspace.
+    /// Prepare an authenticated client without selecting a workspace.
     pub async fn client(&self) -> Result<Client, Error> {
         self.open(None).await.map(|(client, _)| client)
     }
@@ -94,7 +94,6 @@ impl ConnectionOptions {
         build: Option<BuildPolicy<'_>>,
     ) -> Result<(Client, Option<LocalService>), Error> {
         if let Some(client) = self.remote_connection()? {
-            client.check_protocol().await?;
             return Ok((client, None));
         }
         let service = self.local_service()?;
