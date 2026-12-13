@@ -32,4 +32,6 @@ Evidence and limitations:
 ### Breaking changes
 
 - [ ] No breaking changes
-- [ ] Breaking change (explain what breaks and the migration path below)
+- [ ] Breaking change (describe which callers or stored data are affected and what the current version expects)
+
+<!-- Check that the same change removes superseded code and unused dependencies and updates callers, tests and docs. -->

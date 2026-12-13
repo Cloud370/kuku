@@ -2,7 +2,7 @@
 
 kuku is a fast, low-memory, file-native agent runtime and Rust SDK. On a 371 MiB RAM ARM64 board, it can open and continue a 1,000+ turn conversation in the terminal while paging through older history. [Performance measurements](how-it-works/performance.md#low-memory-arm64-device)
 
-**Before the first stable release, kuku supports only the current public APIs and Session format.** Updates may break SDK, CLI, HTTP, or streaming integrations and may make older Sessions unreadable.
+**kuku supports only its current interfaces and file formats.** Updates may break existing integrations or make older configurations and Sessions unreadable.
 
 ## Sections
 

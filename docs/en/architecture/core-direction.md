@@ -88,7 +88,9 @@ Do not start with all-plugin composition, hot-swappable loops, generic event mid
 
 ## Delivery and engineering choices
 
-kuku is in testing and has no established user base. **Before the first stable release, support only the current public APIs and Session format.** Replace superseded SDK APIs, CLI commands, HTTP and streaming contracts, addresses, and Session formats directly. Omit compatibility shims, old readers, and migrations for previous builds. Update in-tree callers and tests in the same change. Preserve user files and verification evidence. The SDK stages and acceptance conditions live in [Evolution](evolution.md#delivery-plan-public-sdk-execution-slice).
+**Support only the current version of kuku.** Design SDK APIs, CLI commands, tool schemas, HTTP and streaming protocols, addresses, configuration and Session formats without backward compatibility constraints. Replace superseded behavior directly. Omit legacy aliases, compatibility wrappers, fallback readers, dual writes and migration code for older versions.
+
+Remove the old implementation and any code or dependencies it leaves unused in the same change. Update in-tree callers, prompts, examples, tests and documentation together. Preserve coverage of current behavior, user files and verification evidence. The SDK stages and acceptance conditions live in [Evolution](evolution.md#delivery-plan-public-sdk-execution-slice).
 
 Deliver real single-Agent work through the public SDK and a thin CLI first, then early independent Agents using different providers, then durable waiting and small external-orchestration examples. Choose a few mature benchmark cases with their original verifiers, plus focused contract tests. Do not build a benchmark platform or demand an architecture-proof phase before useful execution.
 
