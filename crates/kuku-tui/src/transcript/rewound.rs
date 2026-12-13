@@ -431,7 +431,10 @@ impl RewindGroupState {
 fn entry_text(entry: &HistoryEntry) -> Option<String> {
     let text = entry.text.as_deref().unwrap_or_default();
     Some(match entry.kind {
-        HistoryKind::User => format!("User · {text}"),
+        HistoryKind::User => format!(
+            "{} · {text}",
+            crate::text::input_label(entry.source.as_ref()?, "User")
+        ),
         HistoryKind::Assistant => format!("Assistant · {text}"),
         HistoryKind::ToolCall => format!(
             "Tool call · {}",

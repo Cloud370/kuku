@@ -284,6 +284,10 @@ class ProviderCall:
         )
         return self
 
+    def user_texts(self):
+        return [block["text"] for message in self.request["messages"] if message["role"] == "user"
+                for block in message["content"] if block["type"] == "text"]
+
     def tool_result(self, call_id, *, error=False):
         results = [
             block for message in self.request["messages"]
@@ -389,25 +393,11 @@ def csv_review(client, workspace, call):
 
 
 def delegate_reviewer(provider, prompt, instructions, task):
-    provider.next(prompt).tool(
-        "create_agent", "create-reviewer", address="reviewer",
-        instructions=instructions,
-    )
-    provider.next("create-reviewer").tool(
-        "send_message", "send-reviewer", to="reviewer", message=task,
-    )
-    first, second = provider.next(), provider.next()
-    if "send-reviewer" in json.dumps(first.request["messages"]):
-        parent, child = first, second
-    else:
-        parent, child = second, first
-    parent.expect("send-reviewer")
-    child.expect(task)
-    child_input = json.dumps(child.request["messages"])
-    assert prompt not in child_input and "send-reviewer" not in child_input, (
+    parent, child, request = provider.delegate(provider.next(prompt), "reviewer", task, instructions=instructions)
+    assert prompt not in json.dumps(child.request["messages"], ensure_ascii=False), (
         "The reviewer must receive the delegated input in its own context"
     )
-    return parent, child
+    return parent, child, request
 
 
 class DenseTranscript:
@@ -640,6 +630,33 @@ class Provider:
         except queue.Empty as error:
             raise AssertionError(f"No provider call for {expected!r}") from error
         return call if expected is None else call.expect(expected)
+
+    def after_dispatch(self, call_id):
+        first, second = self.next(), self.next()
+        return (first, second) if call_id in json.dumps(first.request["messages"]) else (second, first)
+
+    def delegate(self, call, name, task, **options):
+        call_id = f"delegate-{name}"
+        call.tool("delegate", call_id, name=name, task=task, **options)
+        parent, child = self.after_dispatch(call_id)
+        content = parent.tool_result(call_id)["content"]
+        receipt = json.loads(content if isinstance(content, str) else content[0]["text"])
+        assert receipt["agent"] == name and receipt["result_delivery"] == "automatic", receipt
+        request = receipt["request"]
+        assert request and call_id not in json.dumps(child.request["messages"])
+        tag = f'<kuku_agent_message from="main" kind="request" request="{request}">'
+        tagged = [text for text in child.user_texts() if tag in text]
+        assert len(tagged) == 1 and task in tagged[0], f"Expected one matching task for {name}"
+        return parent, child, request
+
+    def delegation_result(self, name, request, reply):
+        call = self.next()
+        tag = f'<kuku_agent_message from="{name}" kind="result" request="{request}" status="completed">'
+        results = [text for text in call.user_texts() if tag in text]
+        assert len(results) == 1 and results[0].count(tag) == 1 and reply in results[0], (
+            f"Expected one matching result for {name} request {request}"
+        )
+        return call
 
     def assert_idle(self, duration=0):
         try:

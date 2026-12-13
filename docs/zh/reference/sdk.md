@@ -62,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `wait_for_agent(address).await` | 最多等待当前 Agent 执行 30 秒，返回结算后的快照 |
 | `receipt(command_id)` / `input_receipt(&Input)` | 查询和校验既有回执，不恢复执行 |
 | `input_status(address, input_command_id)` | 查询输入已排队、已接纳或已撤回 |
-| `withdraw_input(command_id, address, input_command_id)` | 撤回仍在排队的输入并返回其状态 |
+| `withdraw_input(command_id, address, input_command_id)` | 撤回排队中的消息或委派并返回其状态。已提交的问题回复和运行时结果不能撤回 |
 | `advance_command(command_id, address)` | 幂等的显式推进 |
 | `reply_permission_receipt(...)` / `reply_question_receipt(...)` | 校验既有回复回执，不恢复执行 |
 | `events(after, limit)` / `observe(after)` | 有界分页与可续接观察 |
@@ -81,6 +81,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `SessionOptions::new(workspace, data_dir, config)` 接收解析完成的配置，还可设置 Prompt 资源、限额与宿主 `ToolAuthorizer`。显式选模型时，同时填写 `AgentConfig.connection` 和 `AgentConfig.model`。两项都留空时，先用预设指定的模型，再用 Session 默认值。可用 `Session::default_model()` 查询保留的初始默认值。
 
 `AgentConfig` 还可设置预设、思考强度、服务档位、输出 token、指令、工作目录和 Skill 选项。`AgentConfig.tools` 覆盖预设的工具选择。创建或配置 Agent 时会解析并保存预设指令、连接与模型以及工具。重新应用预设时，文件上的修改才会生效。[Session 生命周期和回执](../how-it-works/sessions.md)
+
+`Input::new` 默认使用 `InputSource::User`。宿主输入、外部事件和普通 Agent 消息应分别将 `Input.source` 设为 `Host(name)`、`External(name)` 或 `Agent(address)`。运行时保留 `Job`、`Delegation` 和 `Result` 用于内部投递。宿主可以单独创建 Agent，用 `Activation::Enqueue` 仅入箱，再自行决定何时推进。[输入来源](events.md#输入来源) · [委派的工作](../how-it-works/sessions.md#委派的工作)
 
 `Input.timing` 区分默认的 `InputTiming::NextStep` 和 `InputTiming::NextTurn`。`AgentSnapshot.execution_id` 标识本次执行。`Observation::Live` 包含来源 Agent、执行标识、Turn 和发布该进度时最新的已提交游标。用 `agent_view` 取得与所选 Agent 状态对应的游标，从那里开始观察。
 

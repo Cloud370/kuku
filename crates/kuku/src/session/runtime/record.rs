@@ -47,10 +47,18 @@ pub(super) struct InterruptedExecution {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct RewindReplacement {
+pub(super) struct InputWithValues {
     pub(super) input: Input,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) values: Vec<OutputReference>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StopMode {
+    Cancel,
+    Interrupt,
+    SwitchHistory,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +68,8 @@ pub(super) enum Record {
         claim: CreationClaim,
     },
     AgentCreated {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task: Option<Box<InputWithValues>>,
         command_id: String,
         fingerprint: String,
         address: String,
@@ -136,7 +146,7 @@ pub(super) enum Record {
         #[serde(default)]
         warnings: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        replacement: Option<Box<RewindReplacement>>,
+        replacement: Option<Box<InputWithValues>>,
     },
     HistoryJump {
         command: Command,
@@ -183,6 +193,8 @@ pub(super) enum Record {
     },
     TurnSettled {
         address: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delegated_preview: Option<Box<super::delegation::DelegatedPreview>>,
         status: AgentStatus,
         output: Option<String>,
         error: Option<String>,
@@ -196,8 +208,7 @@ pub(super) enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<Command>,
         cleanup_pending: bool,
-        continue_queued: bool,
-        discard_cancelled_turn: bool,
+        mode: StopMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interruption: Option<InterruptedExecution>,
     },
@@ -349,7 +360,10 @@ impl AgentState {
     pub(super) fn submitted_inputs(&self) -> usize {
         self.inbox
             .iter()
-            .filter(|entry| !entry.input.command_id.starts_with(JOB_DELIVERY_PREFIX))
+            .filter(|entry| {
+                !entry.input.source.is_outcome()
+                    && !self.question_replies.contains(&entry.input.command_id)
+            })
             .count()
     }
 
@@ -380,14 +394,14 @@ impl AgentState {
         self.snapshot.active_config = config;
     }
 
-    fn update_inbox(&mut self) {
+    pub(super) fn update_inbox(&mut self) {
         self.snapshot.pending_inputs = self.inbox.len();
         self.snapshot.queued_task = self
             .inbox
             .iter()
             .rev()
             .filter(|entry| !self.question_replies.contains(&entry.input.command_id))
-            .filter(|entry| !entry.input.source.is_job_delivery())
+            .filter(|entry| !entry.input.source.is_outcome())
             .find_map(|entry| task_preview(&entry.input.text));
     }
 
@@ -401,13 +415,6 @@ impl AgentState {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct DelegatedDelivery {
-    pub(super) sender: String,
-    pub(super) command_id: String,
-    pub(super) turn: Option<u64>,
-}
-
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct State {
     pub(super) agents: BTreeMap<String, AgentState>,
@@ -415,8 +422,6 @@ pub(super) struct State {
     pub(super) commands: HashMap<String, (String, Receipt)>,
     pub(super) message_rewind_warnings: HashMap<String, Vec<String>>,
     pub(super) deliveries: HashMap<String, InputStatus>,
-    // Missing in older recovery checkpoints. Rebuild from the journal in that case.
-    pub(super) delegated_deliveries: HashMap<u64, DelegatedDelivery>,
     pub(super) withdrawals: HashMap<String, InputStatus>,
     pub(super) creation: Option<CreationClaim>,
     pub(super) default_model: Option<crate::config::ModelRef>,
@@ -461,7 +466,11 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn reduce_stored(&mut self, event: &StoredEvent, record: Record) -> Result<()> {
+    pub(super) fn reduce_stored(
+        &mut self,
+        event: &StoredEvent,
+        record: Record,
+    ) -> Result<Vec<String>> {
         let ts = match &event.payload {
             EventPayload::Unknown(data) => data["ts"].as_str(),
             _ => None,
@@ -471,10 +480,16 @@ impl State {
 
     #[cfg(test)]
     pub(super) fn reduce(&mut self, event_id: u64, record: Record) -> Result<()> {
-        self.reduce_at(event_id, record, None)
+        self.reduce_at(event_id, record, None).map(|_| ())
     }
 
-    fn reduce_at(&mut self, event_id: u64, record: Record, ts: Option<&str>) -> Result<()> {
+    fn reduce_at(
+        &mut self,
+        event_id: u64,
+        record: Record,
+        ts: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let wake = self.settle_delegations(event_id, ts, &record)?;
         match record {
             Record::SessionClaimed { claim } => self.creation = Some(claim),
             Record::ContextLimitChanged {
@@ -495,22 +510,24 @@ impl State {
                 }
             }
             Record::AgentCreated {
+                task,
                 command_id,
                 fingerprint,
                 address,
                 config,
             } => {
-                self.remember(command_id, fingerprint, event_id, address.clone());
                 self.agents.insert(
                     address.clone(),
                     AgentState {
                         snapshot: AgentSnapshot {
-                            address,
+                            address: address.clone(),
                             creation_event_id: event_id,
                             config,
                             active_config: None,
                             status: AgentStatus::Idle,
                             pending_inputs: 0,
+                            assignment: None,
+                            pending_delegations: BTreeMap::new(),
                             running_jobs: 0,
                             admitted_task: None,
                             queued_task: None,
@@ -544,6 +561,11 @@ impl State {
                         summary_request: None,
                     },
                 );
+                if let Some(task) = task {
+                    self.deliver(event_id, ts, fingerprint, task.input, task.values)?;
+                } else {
+                    self.remember(command_id, fingerprint, event_id, address);
+                }
             }
             Record::AgentConfigured {
                 command_id,
@@ -815,13 +837,14 @@ impl State {
                             ))
                         })?;
                     let mut input = agent.inbox.remove(index).expect("input position exists");
+                    let first_admission = input.accepted_turn.is_none();
                     if message_input_ids.contains(&id) {
                         input.accepted_turn = Some(admitted_turn);
                     } else {
                         input.accepted_turn.get_or_insert(admitted_turn);
                     }
                     let question_reply = agent.question_replies.remove(&id);
-                    if !question_reply && !input.input.source.is_job_delivery() {
+                    if !question_reply && !input.input.source.is_outcome() {
                         if let Some(preview) = task_preview(&input.input.text) {
                             if turn_preview.is_none() {
                                 turn_preview = Some(preview.clone());
@@ -829,7 +852,20 @@ impl State {
                             agent.snapshot.admitted_task = Some(preview);
                         }
                     }
-                    let receipt_id = input.receipt.event_id;
+                    if let InputSource::Result { request, .. } = &input.input.source {
+                        agent.snapshot.pending_delegations.remove(request);
+                    }
+                    if let InputSource::Delegation {
+                        agent: sender,
+                        request,
+                    } = &input.input.source
+                        && first_admission
+                    {
+                        agent.snapshot.assignment = Some(super::AgentAssignment {
+                            sender: sender.clone(),
+                            request: request.clone(),
+                        });
+                    }
                     let image_keys: Vec<_> = input
                         .input
                         .images
@@ -843,9 +879,6 @@ impl State {
                         {
                             retained.referenced = true;
                         }
-                    }
-                    if let Some(delivery) = self.delegated_deliveries.get_mut(&receipt_id) {
-                        delivery.turn.get_or_insert(admitted_turn);
                     }
                 }
                 let agent = self.agent_mut(&address)?;
@@ -862,6 +895,7 @@ impl State {
                 }
             }
             Record::TurnSettled {
+                delegated_preview: _,
                 address,
                 status,
                 output,
@@ -908,8 +942,7 @@ impl State {
                 address,
                 command,
                 cleanup_pending,
-                continue_queued,
-                discard_cancelled_turn,
+                mode,
                 ..
             } => {
                 if let Some(command) = command {
@@ -932,9 +965,10 @@ impl State {
                 agent.permission_reply = None;
                 // A later Stop can revoke the queue wake without undoing the
                 // interruption's cancellation of the accepted Turn.
-                agent.discard_cancelled_turn = agent.discard_on_resume() || discard_cancelled_turn;
+                agent.discard_cancelled_turn =
+                    agent.discard_on_resume() || mode != StopMode::Cancel;
                 agent.stopped_at = Some(event_id);
-                agent.continue_queued = continue_queued;
+                agent.continue_queued = mode == StopMode::Interrupt;
             }
             Record::AgentResumed {
                 address,
@@ -964,13 +998,13 @@ impl State {
                         if discarded_turn {
                             agent.accepted.clear();
                         } else {
-                            agent.inbox.extend(agent.accepted.drain(..));
+                            // Admission order wins over original arrival time. A reply can
+                            // continue the active assignment ahead of older queued work.
+                            for entry in agent.accepted.drain(..).rev() {
+                                agent.inbox.push_front(entry);
+                            }
                         }
-                        agent
-                            .inbox
-                            .make_contiguous()
-                            .sort_by_key(|delivery| delivery.queued_at);
-                        agent.snapshot.pending_inputs = agent.inbox.len();
+                        agent.update_inbox();
                     }
                 }
             }
@@ -1092,7 +1126,7 @@ impl State {
                 self.deliver(event_id, ts, fingerprint, input, Vec::new())?;
             }
         }
-        Ok(())
+        Ok(wake)
     }
 
     pub(super) fn agent_mut(&mut self, address: &str) -> Result<&mut AgentState> {
@@ -1220,7 +1254,7 @@ impl State {
         }
     }
 
-    fn deliver(
+    pub(super) fn deliver(
         &mut self,
         event_id: u64,
         ts: Option<&str>,
@@ -1237,15 +1271,11 @@ impl State {
         self.deliveries
             .insert(input.command_id.clone(), InputStatus::Queued);
         let receipt = self.commands[&input.command_id].1.clone();
-        if let InputSource::Agent(sender) = &input.source {
-            self.delegated_deliveries.insert(
-                event_id,
-                DelegatedDelivery {
-                    sender: sender.clone(),
-                    command_id: input.command_id.clone(),
-                    turn: None,
-                },
-            );
+        if let InputSource::Delegation { agent, request } = &input.source {
+            self.agent_mut(agent)?
+                .snapshot
+                .pending_delegations
+                .insert(request.clone(), input.target.clone());
         }
         for image in &input.images {
             if let Some(id) = self.model_image_ids.get(&image.key(&input.target))
@@ -1256,7 +1286,7 @@ impl State {
         }
         self.values.grant(&input.target, &values);
         let agent = self.agent_mut(&input.target)?;
-        agent.inbox.push_back(QueuedDelivery {
+        let delivery = QueuedDelivery {
             queued_at: event_id,
             received_ms: ts
                 .and_then(|ts| {
@@ -1268,7 +1298,13 @@ impl State {
             input,
             values,
             accepted_turn: None,
-        });
+        };
+        // Continue the task that asked the question before starting another assignment.
+        if agent.question_replies.contains(&delivery.input.command_id) {
+            agent.inbox.push_front(delivery);
+        } else {
+            agent.inbox.push_back(delivery);
+        }
         agent.update_inbox();
         Ok(())
     }

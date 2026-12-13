@@ -7,7 +7,7 @@
 | Tool | Required args | Optional args | Risk |
 |---|---|---|---|
 | `find_files` | none | `path`, `pattern`, `max_depth` | `read` |
-| `read_file` | `path` | `offset`, `limit` | `read` |
+| `read_file` | `path` | `offset`, `limit`, `tail` | `read` |
 | `view_image` | `path` | 无 | `read` |
 | `stat_file` | `path` | `version` | `read` |
 | `read_output` | `id` 或 `name` | `offset`, `limit`, `search` | `read` |
@@ -46,17 +46,31 @@
 | Tool | Required args | Optional args | Risk |
 |---|---|---|---|
 | `ask_user` | `question` | none | `session` |
-| `create_agent` | `address` | `instructions`, `tools`, `preset`, `connection`, `model`, `workspace` | `session` |
+| `delegate` | `task` | `to`, `values` 和下文的创建选项 | `session` |
 | `send_message` | `to`, `message` | `wake`, `values` | `session` |
-| `list_agents` | none | `wait_for` | `session` |
+| `list_agents` | none | none | `session` |
 
-`create_agent` 创建稳定、扁平的 Session 内地址及独立上下文，可选的 `preset` 提供联系卡。应传入接收方所需的完整指令和任务材料。`send_message` 向已有 Agent 投递，返回持久投递回执，不代表最终工作结果。`wake` 默认为 true；false 仅入箱，等待显式推进。`list_agents` 默认读取精简状态列表。传入目标地址 `wait_for` 可等待该 Agent 当前执行结束并读取已完成的回复，最多等待 30 秒，超时返回当前状态。已结束的回复可以附带 `last_request`，其中包含请求所用的模型、请求指定的服务档位和供应商回报的服务档位。缺少依据的字段省略。
+```js
+delegate({task: "Check PATH handling on Windows", name: "reviewer"})
+send_message({to: "reviewer", message: "Include Windows 10"})
+delegate({to: "reviewer", task: "Review the fix"})
+list_agents()
+```
 
-显式选择模型时同时提供 `connection` 和精确 `model` ID。都省略时使用预设选中的模型或 Session 默认值。模型不确定或配置刚变更时，调用 `list_models()`。它从当前运行配置列出已注册的路由、思考等级、服务档位、声明的模态和实际图像输入能力；不探测上游，也不更改 Session 默认值。不需要搜索条件或分页。极大目录超出输出预算时会标明省略数量，完整配置可用 `kuku config models` 查看。创建 Agent 时会再次校验精确的模型选择。通过此工具创建的 Agent 会在选定工具之外获得 `send_message` 和 `list_agents`。传入空的 `tools` 数组时只提供这两个工具。创建回执会列出实际可用的工具、输入和输出模态以及图像输入能力。宿主可通过 SDK 指定工具列表和供应商参数。
+- **新建 Agent** — 省略 `to` 即可创建独立上下文的 Agent 并投递首个 `task`。省略 `name` 则自动分配地址。重名时调用失败，已有 Agent 不会收到该任务。
+- **复用 Agent** — 用 `to` 指定已有地址。此时仅能另传 `task` 和可选的 `values`。Agent 沿用自己的上下文和设置，在新 Turn 中处理任务。
+- **普通消息** — `send_message` 返回投递回执，接收方空闲且可运行时默认唤醒。设为 `wake: false` 时只排到后续 Turn，不打断当前工作，也不唤醒接收方。运行时不会自动回传对方的回答。
+- **查看状态** — `list_agents()` 返回当前 Session 内各 Agent 的精简状态快照。
+
+`delegate` 的派发回执包含接收方和请求 ID。运行时会自动[交付匹配的结果](../how-it-works/sessions.md#委派的工作)。接收方正常回答即可。结果预览连同提示的总长度上限取 `max_preview_bytes` 与 `max_input_bytes` 中较小的值，默认为 8,192 字节。回答较长时，用返回的 ID 调用 [`read_output`](#保留的工具输出) 读取全文。若无法保留全文，结果会标明截断。
+
+创建选项包括 `name`、`instructions`、`tools`、`preset`、`connection`、`model`、`reasoning_effort`、`service_tier` 和 `workspace`。用 `instructions` 表达长期指令，把本次任务及相关背景放入 `task`。[预设](agent-format.md)可以提供默认值。省略 `tools` 时使用预设工具，未选预设则使用全部可用工具。显式传入的工具列表与 [SDK](sdk.md#操作) 一样精确生效。传入 `tools: []` 时 Agent 无工具可用，普通回答仍会自动回传。
+
+显式选择模型时同时提供 `connection` 和精确 `model` ID。都省略时使用预设选中的模型或 Session 默认值。模型不确定或配置刚变更时，调用 `list_models()`。它从当前运行配置列出已注册的路由、思考等级、服务档位、声明的模态和实际图像输入能力；不探测上游，也不更改 Session 默认值。不需要搜索条件或分页。极大目录超出输出预算时会标明省略数量，完整配置可用 `kuku config models` 查看。创建 Agent 时会再次校验精确的模型选择。模型可见已知的模型选择和 `view_image` 支持情况。结构化回执还记录 `event_id`、`workspace` 及可用的 `effective_tools` 和模态信息。
 
 `ask_user` 持久化问题，并在当前工具批次边界让出执行。宿主通过 SDK、CLI `reply` 或 server 回复端点，使用精确请求标识作答。问题和授权的等待语义见 [Session](../how-it-works/sessions.md#等待与回复)。
 
-`--no-agents`（或 `AgentConfig.no_agents`）移除 `create_agent`、`send_message` 和 `list_agents`，保留 `ask_user`。宿主参数见 [CLI](cli.md#kuku-run)。
+`--no-agents`（或 `AgentConfig.no_agents`）移除 `delegate`、`send_message` 和 `list_agents`，保留 `ask_user`。宿主参数见 [CLI](cli.md#kuku-run)。
 
 ## Conversation and Ledger Inspection
 
@@ -80,7 +94,9 @@
 {"program":"git","args":["status","--short"]}
 ```
 
-仅在操作需要 shell 语法或用户明确要求时使用 shell。通过 `run_js` 启动命令时也遵循这条规则。将当前平台可用的解释器传入 `program`。在 Windows 上可以用 `{"program":"cmd.exe","args":["/D","/C","build.cmd"]}` 运行批处理文件。
+仅在操作需要 shell 语法或用户明确要求时使用 shell。通过 `run_js` 启动命令时也遵循这条规则。将当前平台可用的解释器传入 `program`。服务进程通过自己的搜索路径查找 `node` 等程序。若本地服务在 PATH 更新前已启动，可在服务空闲时从新环境运行 `kuku server restart`。
+
+Windows 批处理文件需要显式调用解释器。例如，用 `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}` 运行 `npm.cmd`。
 
 ```json
 {"program":"sh","args":["./verify.sh"]}
@@ -116,17 +132,19 @@ Session 的默认预览上限为 8 KiB，包含摘要和保留输出引用。即
 - `wait_job({job_id})` 等待当前 Agent 的指定 Job 结束。下一步依赖这一结果时使用。
 - `cancel_job({job_id})` 请求取消当前 Agent 的指定 Job，并等待清理。
 
-目标结束时，两个控制工具都返回自动投递所用的有界完成回执，包含终态、已知耗时和可用的结果或失败细节。等待期间有下一步消息或所属的其他 Job 结果到达时，`wait_job` 或 `list_agents(wait_for=...)` 也可以返回 `kind: "wait_yielded"`，说明输入来源和目标当前状态。新输入在接下来可接纳的 Step 单独投递。用户插话后，若模型还没有给出文字答复就开始等待，第一次尚未就绪的等待会返回当前状态 `wait_snapshot`，此后仍可继续订阅结果。SDK 的 `Session::wait_job` 等待指定 Job 进入终态。使用保留输出引用查看捕获内容。SDK 的 Job 查询提供完整执行事实。[嵌入宿主的 Job API](sdk.md#工作区执行)
+目标结束时，两个控制工具都返回自动投递所用的有界完成回执，包含终态、已知耗时和可用的结果或失败细节。等待期间有下一步消息或所属的其他 Job 结果到达时，`wait_job` 也可以返回 `kind: "wait_yielded"`，说明输入来源和目标当前状态。新输入在接下来可接纳的 Step 单独投递。用户插话后，若模型还没有给出文字答复就开始等待，第一次尚未就绪的等待会返回当前状态 `wait_snapshot`，此后仍可继续订阅结果。SDK 的 `Session::wait_job` 等待指定 Job 进入终态。使用保留输出引用查看捕获内容。SDK 的 Job 查询提供完整执行事实。[嵌入宿主的 Job API](sdk.md#工作区执行)
 
 ## JavaScript 组合工具
 
-`run_js({code})` 在一次性的嵌入式 QuickJS worker 中运行 JavaScript 异步函数体，支持顶层 `await`。给外层工具调用传入 `background: true` 可启动 [Session Job](#session-job)。可以使用标准 JavaScript，包括 `JSON`、正则表达式及用于独立操作的 `Promise.all`。后一动作的参数能由前一结果直接计算时，使用 `await` 在脚本内连续执行。下一步需要模型判断时，返回简短的观察结果。`tools` 提供该 Agent 可在脚本中调用的方法。`tools.methods` 列出宿主方法和参数 schema。
+`run_js({code})` 每次运行一个新的 JavaScript 异步函数体。支持顶层 `await`、标准 JavaScript 内置对象和 `tools.methods` 列出的方法。给外层调用传入 `background: true` 可启动 [Session Job](#session-job)。变量只在当次调用中存在。不能加载模块（`import`、`import()`、`require`），也没有 Node.js 全局对象或 `fetch` 等浏览器 API。用 `run_command` 调用已安装的解释器来运行项目脚本。
+
+短暂延时可用 `await new Promise(resolve => setTimeout(resolve, 250))`，时间单位为毫秒。`clearTimeout(id)` 可取消待执行的回调。计时器随脚本返回或取消而清理，待执行数量受脚本排队上限约束。仅等待计时器的时间计入 JavaScript 执行预算。等待 Job 结束可依靠自动投递或 `wait_job`。
 
 语法错误和运行错误在引擎能定位时会给出行号和列号，坐标对应提交的 `code`。能够定位到不可用的 `tools.name(...)` 调用时，错误会提示查看 `tools.methods`，或在 Agent 提供该顶层工具时单独调用。如果已有宿主动作执行，结果还会提供有界的已观察结果，包括命令终止状态和保留输出引用、已发布的文件变更及其提交状态，以及已保存的输出。可以根据这些事实从已完成的工作继续。`read_output` 可用时，按返回的 ID 和字节偏移读取保留内容，仍需经过正常授权。
 
 大多数宿主方法返回 `{status, result, truncated}`。确认 `status: "ok"` 后，从 `result` 读取结构化数据。动作失败时会附带 `error`。将列表或分页当作完整结果之前，检查 `truncated`。例如，`tools.read_file({path})` 提供原始 `result.raw_text`、SHA-256 `content_hash`，以及从 `start_byte` 到 `end_byte` 的左闭右开字节范围。脚本可用已观察的范围继续编辑，无需把文件内容返回给模型。同一文件版本的读取覆盖全文后，还可以覆盖或移除该文件。在同一次调用中，脚本也可以编辑或覆盖由自身写入完整内容且已确认成功的确切版本。动作仍需经过宿主授权与版本检查。
 
-脚本可以返回较小的 JSON 值，为模型提供所需的证据。脚本结束时若没有返回值，`console.log(...values)` 可交付有界文本。脚本 Job 运行中可按输出 ID 读取有界的控制台日志。脚本结果通过 `console_output_ref` 引用已发布的日志。显式返回值优先，包括 `null`。处理大输出时，用 `tools.output_lines({id, stream: "stdout"})` 逐行遍历，只保留计算所需的状态。原始字节可以通过[保留输出](#保留的工具输出)读取。JavaScript 变量只在当次调用中存在。可以把选中的结果存为[命名值](#命名会话值)，也可以按用户要求把交付物写入工作区。
+脚本可以返回较小的 JSON 值，为模型提供所需的证据。脚本结束时若没有返回值，`console.log(...values)` 可交付有界文本。脚本 Job 运行中可按输出 ID 读取有界的控制台日志。脚本结果通过 `console_output_ref` 引用已发布的日志。显式返回值优先，包括 `null`。处理大输出时，用 `tools.output_lines({id, stream: "stdout"})` 逐行遍历，只保留计算所需的状态。原始字节可以通过[保留输出](#保留的工具输出)读取。可以把选中的结果存为[命名值](#命名会话值)，也可以按用户要求把交付物写入工作区。
 
 `await tools.run_command({program, args?, cwd?, timeout?})` 等待命令结束。要让脚本在后台运行，在外层 `run_js` 调用上设置 `background: true`。进程退出时，只要有整数退出码，就返回 `{exit_code, duration_ms, capture_complete, output_ref, stdout, stderr}`，包括非零退出码。拒绝派发、启动失败、超时或取消等情况会抛出错误。错误提供 `status`，并在可用时附带 `termination`、`signal` 或 `output_ref`。原生程序启动失败时还会附带长度受限的 `program`，它可以与结束原因一起出现在脚本的恢复信息中。
 
@@ -192,7 +210,7 @@ return {exit_code, duration_ms, entries, output_ref};
 
 脚本可用这些工具时，通过 `await tools.save_value({name, value})` 保存计算结果，或传入 `output_id` 绑定保留输出。用 `await tools.list_values()` 查询当前 Agent 的名称。两种方法沿用对应直接工具的参数和授权。
 
-用 `send_message({to, message, values: ["build_log"]})` 在下达任务时向接收方分享固定的值引用。每条消息最多可分享八个准确名称或完整输出引用。以后替换 `build_log` 的绑定，已投递的引用仍然有效。接收方可以用共享的 ID 读取该引用。
+用 `delegate({to, task, values: ["build_log"]})` 或 `send_message({to, message, values: ["build_log"]})` 分享固定引用。每条消息最多可分享八个准确名称或完整输出引用。以后替换 `build_log` 的绑定，已投递的引用仍然有效。接收方可以用共享的 ID 读取该引用。
 
 ## Tool Result Envelope
 
@@ -214,6 +232,7 @@ return {exit_code, duration_ms, entries, output_ref};
 
 - `find_files` 默认列出直接子项，给出 `pattern` glob 时递归搜索。`max_depth` 可覆盖默认值，`0` 列出直接子项，`1` 再深入一层目录。相对目录路径以 `/` 结尾，扫描跳过常见构建目录。长列表会说明总数和如何缩小查询。
 - `read_file` 从 `offset` 指定的行开始返回带行号的分页内容，行号从 1 起算。可用 `limit` 限制行数。模型直接调用时每页有独立的字节预算，默认 32 KiB，包含行号和续读提示。达到字节上限时，结果会给出续读位置。如果起始行本身超出上限，结果会标明显示的是该行前缀，并在有后续行时给出下一行的位置。前缀不算已读取的完整行。同一文件版本的分页合计覆盖全文时，可作为后续写入所需的完整读取证据。
+- `read_file({path, tail: 20})` 预览 UTF-8 文件末尾 20 行，不能同时传入 `offset` 或 `limit`。只读取有界的文件末尾，截断时保留最新内容。文本不带行号，脚本通过 `result.raw_text` 取得。预览省略全文哈希，不作为写入依据。需要版本校验时使用带行号的普通读取。
 - `stat_file` 返回路径类型（`file`、`directory`、`other` 或 `missing`）、是否存在及可用的文件大小。设置 `version: true` 时会流式读取普通文件的字节并计算 SHA-256 `content_hash`，结果只提供哈希，不包含文件正文。
 - `search_text` 基于正则。默认 `lines` 视图返回命中路径、行号和有长度上限的摘录。用 `files` 列出路径，或用 `count` 按文件汇总当前页的命中。`offset` 按命中行从 0 开始计数。直接调用的每页结果受运行时预览上限约束，默认 8 KiB。传入 `next_offset` 继续同一个搜索。在 `lines` 视图中，命中行优先于 `context` 请求的相邻行。结果会报告省略的相邻行和未完成的扫描。能确定具体文件时，`unchecked_file` 会给出一个未检查文件及原因。
 - 列目录和文本搜索在额度用尽而提前停止时返回 `scan_complete: false`。文本搜索遇到无法读取或校验的候选文件时，也标记搜索未完成。此时计数只覆盖已验证部分，结果开头会提示缩小路径或限制文件类型。文本搜索跳过无效 UTF-8 文件。编辑超出输入或替换额度时，在发布修改前返回 `reason_code: resource_limit`。详见 [SDK 限额](sdk.md#限额与用量)。

@@ -1,3 +1,4 @@
+import { inputLabel } from "@/api/sessions";
 import type { Entry, Target, ToolCall, ToolResult } from "@/api/sessions";
 import type { ConversationView, ToolPreview } from "@/adapters/observation";
 import { visibleOutput } from "@/lib/output";
@@ -87,7 +88,13 @@ function transcriptMessage(entry: Entry) {
   switch (entry.type) {
     case "user":
       return (
-        <TurnCard role="user" className="whitespace-pre-wrap break-words">
+        <TurnCard
+          role={entry.source.kind === "user" ? "user" : "agent"}
+          className="whitespace-pre-wrap break-words"
+        >
+          {entry.source.kind !== "user" && (
+            <p className="text-xs font-medium">{inputLabel(entry.source)}</p>
+          )}
           {entry.text}
         </TurnCard>
       );

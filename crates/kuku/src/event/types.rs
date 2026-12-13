@@ -22,11 +22,14 @@ pub struct ContextMessage {
     pub content: String,
 }
 
-/// Identity of a submitted input recorded as an individual user message.
+/// Identity of a submitted input recorded as an individual message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageDelivery {
     pub command_id: String,
     pub steering: bool,
+    /// Output references granted to the recipient by this delivery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<crate::execution::OutputReference>,
 }
 
 /// All fact events that can be written to and read from a session's events.jsonl.
@@ -174,8 +177,7 @@ pub enum EventPayload {
         conversation: String,
         turn: u64,
         text: String,
-        from: Option<String>,
-        job_delivery: bool,
+        source: crate::InputSource,
         delivery: Option<MessageDelivery>,
         images: Vec<crate::execution::InputImage>,
     },
@@ -423,7 +425,7 @@ impl EventPayload {
                 conversation: string_field(object, "conversation")?,
                 turn: u64_field(object, "turn")?,
                 text: string_field(object, "text")?,
-                from: optional_string_field(object, "from"),
+                source: serde_json::from_value(object.get("source")?.clone()).ok()?,
                 delivery: match object.get("delivery") {
                     Some(value) => Some(serde_json::from_value(value.clone()).ok()?),
                     None => None,
@@ -432,10 +434,6 @@ impl EventPayload {
                     Some(value) => serde_json::from_value(value.clone()).ok()?,
                     None => Vec::new(),
                 },
-                job_delivery: object
-                    .get("job_delivery")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
             }),
             "message.assistant" => Some(Self::MessageAssistant {
                 ts: string_field(object, "ts")?,
@@ -538,8 +536,7 @@ impl EventPayload {
                 ts,
                 text,
                 conversation,
-                from,
-                job_delivery,
+                source,
                 delivery,
                 images,
             } => {
@@ -550,12 +547,7 @@ impl EventPayload {
                 map.insert("turn".into(), Value::from(*turn));
                 map.insert("text".into(), Value::from(text.clone()));
                 map.insert("conversation".into(), Value::from(conversation.clone()));
-                if let Some(from) = from {
-                    map.insert("from".into(), Value::from(from.clone()));
-                }
-                if *job_delivery {
-                    map.insert("job_delivery".into(), Value::Bool(true));
-                }
+                map.insert("source".into(), serde_json::to_value(source)?);
                 if let Some(delivery) = delivery {
                     map.insert("delivery".into(), serde_json::to_value(delivery)?);
                 }

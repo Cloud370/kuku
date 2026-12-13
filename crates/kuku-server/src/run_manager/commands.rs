@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 use super::{CommandExecution, OpenSession, RunManager};
 use crate::error_mapping::{ApiError, Result};
-use crate::wire::{Command, CommandResult, http_input_source};
+use crate::wire::{Command, CommandResult};
 
 pub(crate) const INTERNAL_CREATE_PREFIX: &str = "http:agent:";
 
@@ -105,6 +105,12 @@ impl RunManager {
                     .reply_permission(command_id, address, &request_id, allow)
             }
             Command::Withdraw { input_command_id } => {
+                if !replayed
+                    && let Some(source) = open.session.queued_source(address, &input_command_id)?
+                    && !kuku_client::can_withdraw_input(&source)
+                {
+                    return Err(ApiError::invalid("this input cannot be withdrawn"));
+                }
                 let withdrawal =
                     open.session
                         .withdraw_input(command_id, address, &input_command_id)?;
@@ -123,7 +129,7 @@ impl RunManager {
                 address,
                 &input_command_id,
                 &text,
-                &http_input_source(),
+                &kuku::InputSource::User,
                 &image_markers,
             ),
             Command::RewindMessage {

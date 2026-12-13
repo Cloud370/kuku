@@ -139,7 +139,7 @@ fn template_source(name: &str, text: &str) -> String {
             source
         }
         "blocks/delegation.md" if !text.contains("{%") => format!(
-            "{{% if \"create_agent\" in tools and \"send_message\" in tools and \"list_agents\" in tools %}}{text}{{% endif %}}"
+            "{{% if \"delegate\" in tools and \"send_message\" in tools and \"list_agents\" in tools %}}{text}{{% endif %}}"
         ),
         "blocks/project-policy.md" if text.contains("{{models_rendered}}") => models_section()
             .replace_all(text, |captures: &regex::Captures<'_>| {
@@ -261,7 +261,17 @@ mod tests {
             .unwrap();
         assert!(messaging.contains("sharing a saved value"));
         assert!(messaging.contains("list_agents"));
-        assert!(!messaging.contains("Create an idle Agent"));
+        assert!(!messaging.contains("delegate("));
+        let delegation = renderer
+            .render(
+                "blocks/delegation.md",
+                minijinja::context! { tools => vec!["delegate"] },
+            )
+            .unwrap();
+        assert!(delegation.contains("delegate("));
+        assert!(delegation.contains("automatically"));
+        assert!(!delegation.contains("send_message"));
+        assert!(!delegation.contains("list_agents"));
 
         let permission = |mode| {
             renderer
@@ -418,43 +428,68 @@ mod tests {
     #[test]
     fn tool_guidance_distinguishes_direct_file_calls_commands_and_scripts() {
         let catalog = crate::prompt::builtin_prompt_catalog();
-        let render = |tools: &[&str]| {
+        let render = |tools: &[&str], platform: &str| {
             catalog
                 .render(
                     "blocks/tool-guidance.md",
-                    minijinja::context! { tools => minijinja::value::Serde(tools) },
+                    minijinja::context! { tools => minijinja::value::Serde(tools), platform },
                 )
                 .unwrap()
         };
-        let guidance = render(&[
+        let files = [
             "find_files",
             "read_file",
             "search_text",
-            "run_command",
-            "run_js",
-        ]);
-        for name in ["find_files", "read_file", "search_text"] {
+            "edit_file",
+            "write_file",
+        ];
+        let guidance = render(&files, "linux");
+        for name in files {
             assert!(guidance.contains(&format!("Use `{name}` directly")));
         }
-        assert!(guidance.contains("call `run_command` directly"));
-        assert!(guidance.contains("each literal argument separately in `args`"));
-        assert!(guidance.contains("prefer the workspace tool when it can do the job"));
-        assert!(guidance.contains("If a single action has a matching direct tool"));
-        let shell_guidance =
-            "only when the task needs shell syntax or the user explicitly requests one";
-        assert!(guidance.contains(shell_guidance));
-        assert!(render(&["run_command"]).contains(shell_guidance));
-
-        let read_only = render(&["read_file"]);
+        assert!(guidance.contains("tail:20"));
+        assert!(guidance.contains("several known replacements"));
+        assert!(!guidance.contains("run_js"));
+        let shell_guidance = "only for shell-specific features or an explicit request";
+        let tools = ["run_command", "run_js", "read_output"];
+        let linux = render(&tools, "linux (x86_64)");
+        assert!(linux.contains("call `run_command` directly"));
+        assert!(linux.contains("each literal argument separately in `args`"));
+        assert!(linux.contains("Reuse the output ID"));
+        assert!(linux.contains(shell_guidance));
+        assert!(!linux.contains("PowerShell"));
+        let windows = render(&tools, "windows (x86_64)");
+        assert!(windows.contains("Reserve PowerShell"));
+        assert!(windows.contains("npm.cmd"));
+        assert!(windows.contains(r#"program:"node""#));
+        assert!(render(&["run_command"], "windows").contains(shell_guidance));
+        let read_only = render(&["read_file"], "windows");
+        let script_only = render(&["run_js"], "windows");
         assert!(read_only.contains("Use `read_file` directly"));
-        assert!(!read_only.contains(shell_guidance));
-        for name in ["find_files", "search_text", "run_command", "run_js"] {
+        assert!(script_only.contains("Use `run_js` for computation"));
+        assert!(!script_only.contains("tools.output_"));
+        assert!(!linux.contains("tools.read_file"));
+        assert!(linux.contains("JSON.parse(await tools.output_text({id}))"));
+        assert!(linux.contains("for await (const line of tools.output_lines"));
+        assert!(linux.contains("for await (const text of r.stdout.lines())"));
+        let saved_only = render(&["read_output", "run_js"], "linux");
+        assert!(saved_only.contains("line.text"));
+        assert!(!saved_only.contains("r.stdout"));
+        let file_script = render(&["read_file", "run_js"], "linux");
+        assert!(file_script.contains("JSON.parse(f.result.raw_text)"));
+        assert!(!file_script.contains("tools.output_"));
+        assert!(!read_only.contains("run_js"));
+        assert!(!script_only.contains("read_file"));
+        for name in [
+            "find_files",
+            "search_text",
+            "edit_file",
+            "write_file",
+            "run_command",
+            "PowerShell",
+            "output ID",
+        ] {
             assert!(!read_only.contains(name));
-        }
-        let script_only = render(&["run_js"]);
-        assert!(script_only.contains("If a single action has a matching direct tool"));
-        assert!(script_only.contains(shell_guidance));
-        for name in ["find_files", "read_file", "search_text", "run_command"] {
             assert!(!script_only.contains(name));
         }
     }

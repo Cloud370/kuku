@@ -1,7 +1,11 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+use crate::InputSource;
 use crate::conversation::address::ConversationAddress;
+use crate::event::types::MessageDelivery;
+use crate::execution::OutputReference;
 
 use super::message::{CanonicalMessage, MessageBlock, ToolResult, ToolUse};
 use super::revert::filter_rolled_back_events;
@@ -28,7 +32,8 @@ struct ResponseGroup {
     suppress_thinking: bool,
 }
 
-/// Reconstruct conversation history messages from a session's stored events.
+/// Reconstruct model-visible conversation history from a session's stored events.
+/// Each input is rendered with its trusted source. The original body remains on the event.
 /// Returns `(handoff_summary, messages)` where `handoff_summary` is the text
 /// from the most recent Handoff event (if any), and `messages` contains the
 /// most recent `keep_turns` turns before that handoff plus later events.
@@ -36,29 +41,11 @@ pub fn rebuild_history(
     events: &[StoredEvent],
     conversation: &ConversationAddress,
 ) -> (Option<String>, Vec<CanonicalMessage>) {
-    let (summary, messages) = rebuild_history_internal(events, conversation, false);
+    let (summary, messages) = rebuild_history_with_provenance(events, conversation);
     (
         summary,
         messages.into_iter().map(|(message, _)| message).collect(),
     )
-}
-
-pub(crate) fn rebuild_history_for_provider(
-    events: &[StoredEvent],
-    conversation: &ConversationAddress,
-) -> (Option<String>, Vec<CanonicalMessage>) {
-    let (summary, messages) = rebuild_history_internal(events, conversation, false);
-    (
-        summary,
-        messages.into_iter().map(|(message, _)| message).collect(),
-    )
-}
-
-pub(crate) fn rebuild_history_for_provider_with_provenance(
-    events: &[StoredEvent],
-    conversation: &ConversationAddress,
-) -> (Option<String>, Vec<(CanonicalMessage, u64)>) {
-    rebuild_history_internal(events, conversation, true)
 }
 
 pub(crate) fn effective_snapshot_events<'a>(
@@ -139,19 +126,92 @@ pub(crate) fn supplied_file_version(structured: &serde_json::Value) -> Option<(&
     ))
 }
 
-pub(crate) fn render_agent_message(text: &str, from: &str) -> String {
-    let from = from
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('"', "&quot;");
-    let text = text.replace('&', "&amp;").replace('<', "&lt;");
-    format!("<kuku_agent_message from=\"{from}\">\n{text}\n</kuku_agent_message>")
+pub(crate) fn input_model_text<'a>(text: &'a str, values: &[OutputReference]) -> Cow<'a, str> {
+    if values.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let separator = if text.is_empty() { "" } else { "\n\n" };
+    let references = serde_json::to_string(values).expect("output references are serializable");
+    Cow::Owned(format!(
+        "{text}{separator}<kuku_output_refs>{references}</kuku_output_refs>"
+    ))
 }
 
-fn rebuild_history_internal(
+/// Escape untrusted text before adding the runtime's typed attachments.
+pub(crate) fn render_input(
+    text: &str,
+    source: &InputSource,
+    delivery: Option<&MessageDelivery>,
+) -> String {
+    fn escaped(text: &str) -> String {
+        text.replace('&', "&amp;").replace('<', "&lt;")
+    }
+    fn attribute(text: &str) -> String {
+        escaped(text).replace('"', "&quot;")
+    }
+
+    let values = delivery.map_or(&[][..], |delivery| delivery.values.as_slice());
+    let (tag, attributes) = match source {
+        InputSource::User => {
+            // Leave ordinary user text (including code) unchanged. A literal source
+            // tag in a pasted message must remain distinguishable from an envelope.
+            if [
+                "<kuku_agent_message",
+                "<kuku_host_message",
+                "<kuku_external_event",
+                "<kuku_job_result",
+                "<kuku_output_refs",
+            ]
+            .iter()
+            .any(|tag| text.contains(tag))
+            {
+                let escaped = text
+                    .replace("<kuku_", "&lt;kuku_")
+                    .replace("</kuku_", "&lt;/kuku_");
+                return input_model_text(&escaped, values).into_owned();
+            }
+            return input_model_text(text, values).into_owned();
+        }
+        InputSource::Host(host) => ("kuku_host_message", format!("from=\"{}\"", attribute(host))),
+        InputSource::External(event) => (
+            "kuku_external_event",
+            format!("from=\"{}\"", attribute(event)),
+        ),
+        InputSource::Job(job) => ("kuku_job_result", format!("id=\"{}\"", attribute(job))),
+        InputSource::Agent(agent) => (
+            "kuku_agent_message",
+            format!("from=\"{}\"", attribute(agent)),
+        ),
+        InputSource::Delegation { agent, request } => (
+            "kuku_agent_message",
+            format!(
+                "from=\"{}\" kind=\"request\" request=\"{}\"",
+                attribute(agent),
+                attribute(request)
+            ),
+        ),
+        InputSource::Result {
+            agent,
+            request,
+            status,
+        } => (
+            "kuku_agent_message",
+            format!(
+                "from=\"{}\" kind=\"result\" request=\"{}\" status=\"{status}\"",
+                attribute(agent),
+                attribute(request),
+            ),
+        ),
+    };
+    format!(
+        "<{tag} {attributes}>\n{}\n</{tag}>",
+        input_model_text(&escaped(text), values)
+    )
+}
+
+pub(crate) fn rebuild_history_with_provenance(
     events: &[StoredEvent],
     conversation: &ConversationAddress,
-    render_agent_sender: bool,
 ) -> (Option<String>, Vec<(CanonicalMessage, u64)>) {
     let filtered = filter_rolled_back_events(events);
     let suppressed_turns = if is_session_runtime(events) {
@@ -256,16 +316,14 @@ fn rebuild_history_internal(
             EventPayload::MessageUser {
                 conversation: event_conversation,
                 text,
-                from,
+                source,
+                delivery,
                 images,
                 ..
             } if event_conversation == conversation.as_str() => {
                 flush_group(&mut messages, &mut current_group);
-                let provider_text = match from.as_deref() {
-                    Some(from) if render_agent_sender => render_agent_message(text, from),
-                    _ => text.clone(),
-                };
-                let mut message = CanonicalMessage::user_text(provider_text);
+                let mut message =
+                    CanonicalMessage::user_text(render_input(text, source, delivery.as_ref()));
                 message
                     .blocks
                     .extend(images.iter().cloned().map(MessageBlock::InputImage));

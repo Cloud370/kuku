@@ -11,7 +11,7 @@ use super::{app, cell, click, key, render, text_position};
 fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
     let mut app = app();
     for mut entry in [
-        json!({"id": 1, "type": "user", "turn": 1, "turn_number": 1, "text": "甲", "ts": "2026-11-23T09:00:00+08:00"}),
+        json!({"id": 1, "type": "user","source":{"kind":"user"}, "turn": 1, "turn_number": 1, "text": "甲", "ts": "2026-11-23T09:00:00+08:00"}),
         json!({"id": 2, "type": "tool_call", "turn": 1, "tool_call_id": "edit", "tool": "edit_file", "args": {"path": "guide.md"}, "ts": "2026-11-23T01:00:01Z"}),
         json!({"id": 3, "type": "tool_result", "turn": 1, "tool_call_id": "edit", "tool": "edit_file", "status": "ok", "ts": "2026-11-23T01:00:01.024Z", "structured": {"kind": "file_edit", "path": "guide.md", "change": {
             "added_lines": 1, "removed_lines": 1, "preview": "-先\n+后", "preview_line_numbers": [7, 7],
@@ -19,7 +19,7 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
         json!({"id": 4, "type": "compaction", "turn": 1, "request_id": "compact-1", "status": "completed", "elapsed_ms": 2340, "ts": "2026-11-23T01:00:04Z"}),
         json!({"id": 5, "type": "assistant", "turn": 1, "text": "乙\n\n```rust\nfn main() {}\n```", "ts": "2026-11-23T01:00:07Z"}),
         json!({"id": 6, "type": "turn_summary", "turn": 1, "turn_summary": {"tool_calls": 1}}),
-        json!({"id": 7, "type": "user", "turn": 2, "turn_number": 2, "text": "丙"}),
+        json!({"id": 7, "type": "user","source":{"kind":"user"}, "turn": 2, "turn_number": 2, "text": "丙"}),
         json!({"id": 8, "type": "assistant", "turn": 2, "text": "丁"}),
     ] {
         entry["agent"] = json!("main");

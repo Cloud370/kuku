@@ -139,7 +139,6 @@ impl GroupSummary {
 #[derive(PartialEq, Eq)]
 pub(super) enum GroupKind {
     Delegation {
-        creation: usize,
         delivery: usize,
         checks: usize,
     },
@@ -166,17 +165,11 @@ impl GroupHeading {
         agents: &AgentCards,
     ) -> Self {
         let summary = span.summary;
-        if let GroupKind::Delegation {
-            creation,
-            delivery,
-            checks,
-        } = summary.kind
-        {
+        if let GroupKind::Delegation { delivery, checks } = summary.kind {
             let latest = &records[delivery];
             if let Some(card) = latest.tool().and_then(Tool::agent_card) {
                 let (_, facts) = agents.display(&latest.key, latest.position, card.address);
-                let creation = records[creation].tool().and_then(Tool::agent_card);
-                let rows = card.delegation_header(width, open, facts, checks, creation.as_ref());
+                let rows = card.delegation_header(width, open, facts, checks);
                 return Self {
                     agent_link: Some(card.address.to_owned()),
                     summary,
@@ -267,19 +260,32 @@ pub(in crate::transcript) fn groups(records: &[Record]) -> Vec<GroupSpan> {
             }
             next
         };
-        if let Some(create) = first
+        if let Some(card) = first
             .tool()
             .and_then(Tool::agent_card)
-            .filter(|card| card.created())
+            .filter(|card| card.delegated())
         {
-            let next = next_action(index);
-            if let Some(send) = records
-                .get(next)
-                .filter(|r| same_turn(r))
-                .and_then(Record::tool)
-                .and_then(Tool::agent_card)
-                .filter(|card| card.delivered() && card.address == create.address)
-            {
+            let mut last = index;
+            let mut checks = 0;
+            loop {
+                let check = next_action(last);
+                if !records
+                    .get(check)
+                    .filter(|r| same_turn(r))
+                    .and_then(Record::tool)
+                    .is_some_and(|tool| {
+                        tool.checks_delegation(
+                            first.owner.as_deref().unwrap_or_default(),
+                            card.address,
+                        )
+                    })
+                {
+                    break;
+                }
+                last = check;
+                checks += 1;
+            }
+            if checks > 0 {
                 let previous_end = groups.last().map_or(0, |group: &GroupSpan| group.range.end);
                 let mut start = index;
                 while start > previous_end
@@ -288,36 +294,15 @@ pub(in crate::transcript) fn groups(records: &[Record]) -> Vec<GroupSpan> {
                 {
                     start -= 1;
                 }
-                let mut last = next;
-                let mut checks = 0;
-                loop {
-                    let check = next_action(last);
-                    if !records
-                        .get(check)
-                        .filter(|r| same_turn(r))
-                        .and_then(Record::tool)
-                        .is_some_and(|t| {
-                            t.checks_delegation(
-                                first.owner.as_deref().unwrap_or_default(),
-                                send.address,
-                            )
-                        })
-                    {
-                        break;
-                    }
-                    last = check;
-                    checks += 1;
-                }
                 groups.push(GroupSpan {
                     range: start..last + 1,
                     summary: GroupSummary {
-                        title: format!("Agent {}", send.address),
-                        composition: send.choice_summary(),
+                        title: format!("Agent {}", card.address),
+                        composition: card.choice_summary(),
                         listing: String::new(),
                         preview: None,
                         kind: GroupKind::Delegation {
-                            creation: index,
-                            delivery: next,
+                            delivery: index,
                             checks,
                         },
                     },

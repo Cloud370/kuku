@@ -7,7 +7,9 @@
 
 CLI 默认使用 `main`。你可以按扁平地址（如 `reviewer`）新建 Agent，可用预设提供初始指令、连接与精确模型、工具，然后发给它任务材料。再次向同一地址发消息会延续它的历史。多个 Agent 可以在同一个工作区并发执行。
 
-运行期间，模型通过 `create_agent` 注册接收方、`send_message` 投递任务并拿到回执、`list_agents` 查看对方状态与最近落盘输出。CLI 里 `kuku agents list` 看的是可用预设，而 `kuku list SESSION_ID` 看的是该 Session 里实际已创建的 Agent。[使用 Agent](../guides/use-agents.md) · [协作工具](../reference/tools.md#session-协作工具)
+需要收取结果的工作用 `delegate`，补充信息用 `send_message`。例如，`main` 创建了 `reviewer`，随后由 `developer` 委派它做审查，回答就会回到 `developer`。每次请求决定结果的接收方。[使用 Agent](../guides/use-agents.md) · [协作工具](../reference/tools.md#session-协作工具)
+
+`list_agents()` 查看当前 Session 中的 Agent 状态。CLI 里用 `kuku list SESSION_ID` 列出这些 Agent，用 `kuku agents list` 查看可用预设。
 
 ## 加载 Skill
 

@@ -220,6 +220,7 @@ mod tests {
                 writer
                     .append(
                         Record::AgentCreated {
+                            task: None,
                             command_id: format!("create-{address}"),
                             fingerprint: "fingerprint".into(),
                             address: address.into(),
@@ -275,6 +276,7 @@ mod tests {
         let created = writer
             .append(
                 Record::AgentCreated {
+                    task: None,
                     command_id: "create".into(),
                     fingerprint: "fingerprint".into(),
                     address: "main".into(),
@@ -297,8 +299,7 @@ mod tests {
                 conversation: "main".into(),
                 turn: 1,
                 text: "a".repeat(20_000),
-                from: None,
-                job_delivery: false,
+                source: crate::InputSource::User,
                 delivery: None,
                 images: Vec::new(),
             })

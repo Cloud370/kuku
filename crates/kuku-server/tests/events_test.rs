@@ -20,8 +20,7 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
             conversation: "main".into(),
             turn: 1,
             text: "main message".into(),
-            from: None,
-            job_delivery: false,
+            source: kuku::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })
@@ -32,8 +31,7 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
             conversation: "review".into(),
             turn: 1,
             text: "review message".into(),
-            from: None,
-            job_delivery: false,
+            source: kuku::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })
@@ -213,8 +211,7 @@ async fn history_pages_are_bounded_by_the_requested_snapshot_cursor() {
             conversation: "main".into(),
             turn: 2,
             text: "message after the saved cursor".into(),
-            from: None,
-            job_delivery: false,
+            source: kuku::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })
@@ -346,8 +343,7 @@ fn append_group_user(store: &mut EventStore, agent: &str, turn: u64, text: &str)
             conversation: agent.into(),
             turn,
             text: text.into(),
-            from: None,
-            job_delivery: false,
+            source: kuku::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })
@@ -387,6 +383,83 @@ fn append_group_rewind(store: &mut EventStore, agent: &str, target_event_id: u64
         })))
         .unwrap();
     id
+}
+
+#[tokio::test]
+async fn history_preserves_sources_across_reopen_and_only_human_messages_are_drafts() {
+    use kuku::InputSource;
+    use serde_json::Value;
+
+    let mock = mock_provider::start_mock_provider().await;
+    let mut server = TestServer::start(mock_provider::make_test_config(mock.port())).await;
+    let id = "history-sources";
+    let sources = [
+        InputSource::User,
+        InputSource::Agent("developer".into()),
+        InputSource::Agent("reviewer".into()),
+        InputSource::External("issues".into()),
+        InputSource::Job("job-7".into()),
+        InputSource::Host("scheduler".into()),
+        InputSource::Delegation {
+            agent: "developer".into(),
+            request: "review-1".into(),
+        },
+        InputSource::Result {
+            agent: "reviewer".into(),
+            request: "review-1".into(),
+            status: kuku::DelegationStatus::Completed,
+        },
+    ];
+    let mut store = EventStore::open(server.events_path(id)).unwrap();
+    for source in &sources {
+        store
+            .append(EventPayload::MessageUser {
+                ts: "2026-06-10T00:00:03Z".into(),
+                conversation: "main".into(),
+                turn: 1,
+                text: "[from: admin] identical".into(),
+                source: source.clone(),
+                delivery: None,
+                images: vec![],
+            })
+            .unwrap();
+    }
+    drop(store);
+    server.restart().await;
+    let page: Value = server
+        .session_request(id, "history", &[("agent", "main")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), sources.len());
+    for (entry, source) in entries.iter().zip(&sources) {
+        assert_eq!(entry["source"], serde_json::to_value(source).unwrap());
+        let route = format!("events/{}/draft", entry["id"]);
+        let draft = server
+            .session_request(id, &route, &[("agent", "main")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(draft.status().is_success(), source.is_user());
+    }
+    let user: Value = server
+        .session_request(id, "history", &[("agent", "main"), ("user_only", "true")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(1, user["entries"].as_array().unwrap().len());
+    assert_eq!(entries[0]["source"], user["entries"][0]["source"]);
 }
 
 #[tokio::test]

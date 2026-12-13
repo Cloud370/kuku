@@ -198,6 +198,16 @@ impl<'a> StableFile<'a> {
         self.file.rewind()
     }
 
+    pub(crate) fn size_bytes(&self) -> u64 {
+        self.opened.len()
+    }
+
+    pub(crate) fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        ensure_active(self.cancelled)?;
+        self.file.seek(io::SeekFrom::Start(offset))?;
+        self.read_exact(buffer)
+    }
+
     pub(crate) fn check_size(&self, max_bytes: u64, limit: IoLimit) -> io::Result<()> {
         if self.opened.len() > max_bytes {
             Err(io::Error::other(limit))

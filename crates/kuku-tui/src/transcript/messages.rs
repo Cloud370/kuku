@@ -82,8 +82,16 @@ impl Transcript {
                 }
                 let id = MessageId::from_key(&record.key)?;
                 let (label, detail) = match &record.body {
-                    Body::User { text, steering, .. } => (
-                        if *steering { "User · Steer" } else { "User" }.into(),
+                    Body::User {
+                        source,
+                        text,
+                        steering,
+                        ..
+                    } => (
+                        crate::text::input_label(
+                            source,
+                            if *steering { "User · Steer" } else { "User" },
+                        ),
                         text.clone(),
                     ),
                     Body::Interrupted(text) if text.trim().is_empty() => return None,
@@ -137,7 +145,19 @@ impl Transcript {
             record.key == key && record.owner.as_deref() == Some(agent) && record.visible()
         })?;
         let (kind, copy_text, outputs, fetch_source) = match &record.body {
-            Body::User { text, .. } => (MessageKind::User, text.clone(), Vec::new(), false),
+            Body::User { text, values, .. } => {
+                let outputs = values
+                    .iter()
+                    .map(|value| ToolView {
+                        name: value.id.clone(),
+                        summary: format!("{} bytes", value.bytes),
+                        output_id: Some(value.id.clone()),
+                        output_range: Some(value.offset..value.offset.saturating_add(value.bytes)),
+                        ..ToolView::default()
+                    })
+                    .collect();
+                (MessageKind::User, text.clone(), outputs, false)
+            }
             Body::Assistant(text) => (
                 MessageKind::Assistant,
                 text.clone(),

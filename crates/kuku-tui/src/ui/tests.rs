@@ -9,8 +9,7 @@ use crossterm::event::{
 };
 use kuku_client::{
     Acknowledgement, Action, Command, Error, HistoryEntry, HistoryKind, HistoryPage, Input,
-    InputSource, InputStatus, InputTiming, Observation, QueuedInput, Receipt, Snapshot, Target,
-    Timing,
+    InputStatus, InputTiming, Observation, QueuedInput, Receipt, Snapshot, Target, Timing,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -152,6 +151,7 @@ fn entry(id: u64, agent: &str, kind: HistoryKind, text: &str) -> HistoryEntry {
         turn: Some(1),
         kind,
         text: Some(text.into()),
+        source: (kind == HistoryKind::User).then_some(kuku_client::InputSource::User),
         turn_summary: None,
         details: Default::default(),
     }
@@ -252,7 +252,7 @@ fn identical_inputs_render_only_when_queued_and_admission_wins_over_a_late_recei
     })));
     app.update(committed(json!({
         "type":"committed", "id":56, "agent":"main", "kind":"message.user",
-        "entry":{"id":56, "agent":"main", "type":"user", "turn":1, "turn_number":1, "text":format!("{text}\n\n{text}")},
+        "entry":{"id":56, "agent":"main", "type":"user","source":{"kind":"user"}, "turn":1, "turn_number":1, "text":format!("{text}\n\n{text}")},
     })));
     app.update(Update::Sent(
         second.command_id.clone(),
@@ -365,8 +365,7 @@ fn an_idle_send_queued_receipt_only_displays_a_queue_when_bound_to_other_work_or
         current.agent.execution_id = execution;
         current.agent.turn = turn;
         current.agent.pending_inputs = 1;
-        let mut input = Input::new(command.command_id.clone(), "main", "first idle input");
-        input.source = InputSource::Host("http".into());
+        let input = Input::new(command.command_id.clone(), "main", "first idle input");
         current.pending.push(QueuedInput {
             input,
             receipt: receipt.receipt,
@@ -389,7 +388,6 @@ fn clicking_the_queue_focuses_its_inline_editor_and_saves_the_exact_replacement(
     let mut app = app();
     let mut state = snapshot(&app, "running", json!(null), json!(null));
     let mut input = Input::new("original", "main", "old queued text\n次の行");
-    input.source = InputSource::Host("http".into());
     input.timing = InputTiming::NextTurn;
     state.pending.push(QueuedInput {
         input,
@@ -671,8 +669,7 @@ fn source_action_completes_on_tab_and_toggles_one_pane_without_changing_copy() {
 fn reading_arrows_and_clicks_keep_pending_input_drafts_and_live_content_scoped() {
     let mut app = app();
     let mut state = snapshot(&app, "running", json!(null), json!(null));
-    let mut input = Input::new("queue-1", "main", "queued text");
-    input.source = InputSource::Host("http".into());
+    let input = Input::new("queue-1", "main", "queued text");
     state.pending.push(QueuedInput {
         input,
         receipt: Receipt {

@@ -10,6 +10,69 @@ use crate::tool::builtin::common::{
 };
 
 const LINE_SAMPLE_BYTES: usize = 256;
+const TAIL_BLOCK_BYTES: usize = 8192;
+
+pub(super) struct Tail {
+    pub(super) text: String,
+    pub(super) size: u64,
+    pub(super) truncated: bool,
+}
+
+// No version or edit evidence for a log preview. Read backwards only until the
+// requested boundary, with one extra byte to recognize a line at the byte cap.
+pub(super) fn tail(
+    path: &Path,
+    mut lines: usize,
+    max_bytes: usize,
+    scan_bytes: u64,
+    cancelled: &FileCancellation<'_>,
+) -> io::Result<Tail> {
+    let mut file = StableFile::open(path, cancelled)?;
+    let size = file.size_bytes();
+    let capacity = size.min(scan_bytes).min(max_bytes.saturating_add(1) as u64) as usize;
+    // Accumulate newest bytes first, growing only when another block is needed.
+    let mut bytes = Vec::new();
+    while bytes.len() < capacity && lines > 0 {
+        let previous = bytes.len();
+        let next = (previous + TAIL_BLOCK_BYTES).min(capacity);
+        bytes.resize(next, 0);
+        file.read_at(size - next as u64, &mut bytes[previous..])?;
+        bytes[previous..].reverse();
+        for index in memchr::memchr_iter(b'\n', &bytes[previous..]) {
+            if previous + index == 0 {
+                continue;
+            }
+            lines -= 1;
+            if lines == 0 {
+                bytes.truncate(previous + index);
+                break;
+            }
+        }
+    }
+    file.verify(path)?;
+    bytes.reverse();
+    let truncated = lines > 0 && (size > capacity as u64 || capacity > max_bytes);
+    if truncated {
+        // Prefer whole lines. For a single oversized last line use its UTF-8 suffix.
+        let before_end = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let start = if let Some(newline) = memchr::memchr(b'\n', before_end) {
+            newline + 1
+        } else {
+            let mut at = capacity.saturating_sub(max_bytes);
+            while at < capacity && bytes[at] & 0xc0 == 0x80 {
+                at += 1;
+            }
+            at
+        };
+        bytes.drain(..start);
+    }
+    let text = String::from_utf8(bytes).map_err(|_| invalid_utf8())?;
+    Ok(Tail {
+        text,
+        size,
+        truncated,
+    })
+}
 
 pub(super) struct ReadView {
     pub(super) content_hash: String,

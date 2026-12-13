@@ -29,6 +29,7 @@ from benchmark_resources import (CASE_RESOURCE_LIMITS, ResourceSampler, case_res
                                  read_case_cgroup, validate_case_limits)
 from benchmark_runtime import (attempt_passed, bundle_ca, file_hashes, fresh_verifier_directory,
                                inspect_reference_agent, prepare_benchmark_agent, reward, verifier_passed, verifier_summary)
+from ci_plan import RUST_SCOPES, cargo_args, changed_paths, rust_scope
 from evidence import FailureSummary, inspect_sdk
 
 
@@ -521,9 +522,10 @@ def run_benchmark(args, directory, record, secrets):
     record["passed"] = all(attempt["passed"] for attempt in record["attempts"])
 
 
-def selected_commands(group, embedded_web_assets=False):
+def selected_commands(group, embedded_web_assets=False, scope="workspace"):
+    packages = cargo_args(scope)
     features = "kuku/test_support,kuku-app/embedded-web-assets" if embedded_web_assets else "kuku/test_support"
-    contract = ["cargo", "test", "--workspace", "--no-fail-fast", "--timings", "--features", features]
+    contract = ["cargo", "test", *packages, "--no-fail-fast", "--timings", "--features", features]
     if os.name == "nt":
         contract += ["--", "--test-threads=1"]
     if group == "contract":
@@ -534,7 +536,7 @@ def selected_commands(group, embedded_web_assets=False):
             command += ["--test", suite]
         return [command]
     return [["cargo", "fmt", "--all", "--", "--check"],
-            ["cargo", "clippy", "--workspace", "--all-targets", "--features", "kuku/test_support", "--", "-D", "warnings"],
+            ["cargo", "clippy", *packages, "--all-targets", "--features", "kuku/test_support", "--", "-D", "warnings"],
             contract]
 
 
@@ -559,7 +561,7 @@ def extract_release_binary(archive, binary):
     binary.chmod(0o755)
 
 
-def pty_build(log):
+def cargo_artifact(log, name, kind):
     for line in reversed(Path(log).read_text(encoding="utf-8").splitlines()):
         try:
             message = json.loads(line)
@@ -567,13 +569,13 @@ def pty_build(log):
             continue
         if message.get("reason") == "compiler-artifact" and message.get("executable"):
             target = message["target"]
-            if target["name"] == "interactive_pty" and "test" in target["kind"]:
+            if target["name"] == name and kind in target["kind"]:
                 return message
-    raise ValueError("Cargo did not report the compiled native PTY test helper")
+    raise ValueError(f"Cargo did not report the compiled {kind} target {name}")
 
 
 def pty_artifact(log):
-    return Path(pty_build(log)["executable"])
+    return Path(cargo_artifact(log, "interactive_pty", "test")["executable"])
 
 
 def verify_desktop_report(report, record):
@@ -690,11 +692,16 @@ def run_interactive(args, directory, record):
         record["checks"].append(result)
         return require_success(result)
 
-    def build_bridge():
-        compiled = checked(["cargo", "test", "--locked", "--timings", "--workspace", "--features", "kuku/test_support",
-                            "--test", "interactive_pty",
+    def build_bridge(app=None, features=()):
+        # Keep the contract's package set so Cargo reuses its unified dependency features.
+        packages = cargo_args(args.scope) if args.scope else ["-p", "kuku-app"]
+        flags = ["--features", ",".join(features)] if features else []
+        compiled = checked(["cargo", "test", "--locked", "--timings", *packages, *flags, "--test", "interactive_pty",
                             "--no-run", "--message-format=json"], "native-pty-build")
-        artifact = pty_build(compiled["log"])
+        # Cargo also emits the app binary for this integration test.
+        if app:
+            shutil.copy2(cargo_artifact(compiled["log"], "kuku", "bin")["executable"], app)
+        artifact = cargo_artifact(compiled["log"], "interactive_pty", "test")
         record["bridge_build"] = {key: artifact[key] for key in ("features", "profile", "fresh")}
         return Path(artifact["executable"])
 
@@ -707,8 +714,9 @@ def run_interactive(args, directory, record):
             return
         prefix = scratch_dir / "install"
         binary = prefix / "bin" / f"kuku{EXE}"
+        binary.parent.mkdir(parents=True)
+        bridge_source = None
         if args.archive or args.binary:
-            binary.parent.mkdir(parents=True)
             if args.archive:
                 record["input"] = {"type": "release_archive", **config_record(args.archive)}
                 extract_release_binary(args.archive, binary)
@@ -716,17 +724,15 @@ def run_interactive(args, directory, record):
                 record["input"] = {"type": "installed_binary", **config_record(args.binary)}
                 shutil.copy2(args.binary, binary)
         else:
-            features = ["embedded-web-assets"] if record["browser"] else []
+            features = ["kuku-app/embedded-web-assets"] if record["browser"] or args.embedded_web_assets else []
             record["input"] = {"type": "source_install", "features": features,
-                               "profile": "release", "target_dir": str(ROOT / "target")}
-            build = ["cargo", "install", "--locked", "--timings", "--path", "apps/kuku", "--root", str(prefix)]
-            if features:
+                               "profile": "debug", "target_dir": str(ROOT / "target")}
+            if features and not args.embedded_web_assets:
                 web = ROOT / "apps" / "web"
                 npm = "npm.cmd" if os.name == "nt" else "npm"
                 checked([npm, "ci"], "web-dependencies", cwd=web)
                 checked([npm, "run", "build"], "web-assets", cwd=web)
-                build.extend(["--features", ",".join(features)])
-            checked(build, "source-install")
+            bridge_source = build_bridge(binary, features)
         record["binary"] = config_record(binary)
 
         version = checked([str(binary), "--version"], "installed-version", timeout=30, cwd=scratch_dir)
@@ -734,23 +740,8 @@ def run_interactive(args, directory, record):
         record["binary"]["version"] = build_version
         if args.expected_revision or args.expected_version:
             verify_installed_build(build_version, args.expected_revision, args.expected_version)
-        bridge_cache = args.bridge_cache.resolve() if args.bridge_cache else None
-        if bridge_cache and bridge_cache.is_file():
-            bridge_source = bridge_cache
-            record["bridge_build"] = {"cached": True}
-        else:
-            bridge_source = build_bridge()
-            if bridge_cache:
-                bridge_cache.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(dir=bridge_cache.parent, delete=False) as staged:
-                    staged_cache = Path(staged.name)
-                try:
-                    shutil.copy2(bridge_source, staged_cache)
-                    staged_cache.replace(bridge_cache)
-                finally:
-                    staged_cache.unlink(missing_ok=True)
         bridge = scratch_dir / f"interactive_pty{EXE}"
-        shutil.copy2(bridge_source, bridge)
+        shutil.copy2(bridge_source or build_bridge(), bridge)
         record["bridge"] = config_record(bridge)
         if args.desktop_only:
             run_desktop(args, binary, bridge, scratch_dir, directory, record, checked)
@@ -809,20 +800,26 @@ def parser():
     root.add_argument("--output", type=Path, default=OUTPUT, help="ignored local evidence directory")
     root.add_argument("--run-id", default=None, help="unique evidence/reservation id; never reuse for a paid rerun")
     sub = root.add_subparsers(dest="group", required=True)
-    sub.add_parser("contract").add_argument("--embedded-web-assets", action="store_true",
-                                            help="compile the app with prepared Web assets for debug acceptance")
-    for group in ("protocol", "integration", "list"):
+    contract = sub.add_parser("contract")
+    contract.add_argument("--embedded-web-assets", action="store_true",
+                          help="compile the app with prepared Web assets for debug acceptance")
+    for rust in (contract, sub.add_parser("integration")):
+        selection = rust.add_mutually_exclusive_group()
+        selection.add_argument("--scope", choices=RUST_SCOPES, default="workspace")
+        selection.add_argument("--since", metavar="BASE", help="select affected crates since the merge base, including local edits")
+    for group in ("protocol", "list"):
         sub.add_parser(group)
     interactive = sub.add_parser("interactive", help="accept an installed kuku with a local provider and a native PTY")
     product = interactive.add_mutually_exclusive_group()
     product.add_argument("--binary", type=Path, help="copy a previously installed binary to the test prefix")
     product.add_argument("--archive", type=Path, help="extract the platform release .tar.gz or .zip")
+    product.add_argument("--embedded-web-assets", action="store_true", help="use prepared Web assets in the source build")
     interactive.add_argument("--upgrade-from", type=Path, help="replace a previous package during an active tool")
     interactive.add_argument("--scratch-base", type=Path, help="temporary installation and workspaces outside the checkout")
     interactive.add_argument("--browser", action="store_true", help="also exercise the embedded WebUI with Playwright Chromium")
     interactive.add_argument("--cases", help="run only the comma-separated installed scenarios")
     interactive.add_argument("--native-smoke", action="store_true", help="exercise composer actions, first run, model editing and paste on the native terminal")
-    interactive.add_argument("--bridge-cache", type=Path, help="reuse or populate the native PTY helper at this keyed cache path")
+    interactive.add_argument("--scope", choices=(*RUST_SCOPES, "sdk"), help="reuse the Cargo package selection of the preceding contract")
     interactive.add_argument("--expected-revision", help="require the installed binary to identify this source commit")
     interactive.add_argument("--expected-version", help="require the installed binary to report this version")
     scenario = interactive.add_mutually_exclusive_group()
@@ -991,7 +988,18 @@ def main():
                                                   args.connection, args.container_data, require_streaming=args.require_streaming)
             record["passed"] = record["sdk_evidence"]["passed"]
         else:
-            commands = (selected_commands(args.group, getattr(args, "embedded_web_assets", False))
+            scope = getattr(args, "scope", "workspace")
+            if getattr(args, "since", None) is not None:
+                record["since"] = args.since
+                scope = rust_scope(changed_paths(args.since, worktree=ROOT))
+                if not scope:
+                    record.update(passed=None, checks=[], skipped="No Rust changes selected")
+                    print(json.dumps({"run_id": run_id, "passed": None, "skipped": record["skipped"],
+                                      "evidence": str(directory / "result.json")}, indent=2))
+                    return 0
+            if args.group in ("contract", "integration"):
+                record["rust_scope"] = scope
+            commands = (selected_commands(args.group, getattr(args, "embedded_web_assets", False), scope)
                         if not paid else [args.command[1:] if args.command[:1] == ["--"] else args.command])
             if not all(commands):
                 raise ValueError("live requires a public SDK/CLI command after --")

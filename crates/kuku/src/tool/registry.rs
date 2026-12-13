@@ -50,13 +50,14 @@ fn registry(skills_enabled: bool, session: bool) -> Vec<ToolDefinition> {
         ),
         tool(
             "read_file",
-            "Read lines from a file, including reference files in a Skill directory. Use the returned offset to continue reading.",
+            "Read file lines, including Skill references. Use offset and limit for a range or tail for the last lines of a log.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Absolute or workspace-relative file path."},
                     "offset": {"type": "integer", "minimum": 1, "description": "Starting line, counted from 1. Defaults to 1."},
-                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return."}
+                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return."},
+                    "tail": {"type": "integer", "minimum": 1, "description": "Preview the last N lines without line numbers or a version. Omit offset and limit."}
                 },
                 "required": ["path"]
             }),
@@ -254,7 +255,7 @@ pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> 
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "program": {"type": "string", "description": "Executable name or path. Prefix a path relative to cwd with './'."},
+            "program": {"type": "string", "description": "Executable name on the service PATH or a path. Prefix cwd-relative paths with './'."},
             "args": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Literal arguments to program."},
             "timeout": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Optional deadline in seconds. The Session budget includes time spent waiting to start."},
             "cwd": {"type": "string", "default": ".", "description": "Optional absolute or workspace-relative working directory."}
@@ -269,7 +270,7 @@ pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> 
         schema["properties"]["title"] = action_title_schema();
         return tool(
             "run_command",
-            r#"Run a program, for example {"program":"git","args":["status"]}. To run a shell script, pass its interpreter as program. The default deadline is 300 seconds including admission. Set timeout for a different budget within the host limit. Check the terminal outcome and exit code. Use read_output for more output."#,
+            r#"Run a program directly, e.g. {"program":"git","args":["status"]}. The default deadline is 300 seconds including admission. Check the exit code and reuse the output ID for more data."#,
             schema,
             false,
             80_000,

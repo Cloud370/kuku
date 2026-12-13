@@ -341,8 +341,7 @@ async fn resume_marks_unterminated_main_turn_interrupted() {
             conversation: "main".to_string(),
             turn: 1,
             text: "first".to_string(),
-            from: None,
-            job_delivery: false,
+            source: kuku::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })

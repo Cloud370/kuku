@@ -62,7 +62,7 @@ Without a network flag, `login` uses the saved account setting or follows the en
 |---|---|
 | Send immediately | Press `Enter`. If the Agent is running, it may pick up the message during the current Turn. |
 | Queue for the next Turn | Press `Alt+Enter` to place the message in **Pending inputs**. |
-| Edit a queued message | Click the message or press `Alt+↑` from the composer, then press `E`. Use `Delete` to remove the selected message. |
+| Edit your queued message | Click the message or press `Alt+↑` from the composer, then press `E`. Use `Delete` to remove the selected message. |
 | Interrupt the current Turn | Press `Esc` while the Agent is running. Output already shown stays visible; after successful cleanup, already queued inputs proceed in order. The unsent draft is not submitted. Use the explicit Stop control to pause the queue. |
 
 Use your terminal’s usual paste shortcut in the composer. When the terminal forwards `Ctrl+V` or `Ctrl+Shift+V` as a key, kuku reads the local clipboard. An empty bracketed paste event also triggers a local image lookup. For terminals that handle the shortcut and forward only nonempty text, `Ctrl+Alt+V` can trigger the clipboard lookup directly. A pasted image appears as a highlighted `[Image #1]` in the draft. The cursor moves across the marker in one step. Press Backspace or Delete next to it to remove the whole attachment. Text paste continues to use the terminal's usual shortcut. A paste containing a single readable PNG or JPEG file path attaches that image too. On WSL, kuku resolves Windows drive paths through the mounted drive. An attachment hint above the composer shows the image count and whether PNG preserves transparency.
@@ -95,7 +95,7 @@ When `Enter` loads a past message or a result from **Input history**, release it
 | `@` or `Tab` | Complete workspace-relative file paths into the draft. |
 | `Alt+←` / `Alt+→` | Cycle between Agents (`main` first, others sorted by address, wrapping at ends). |
 | `Enter` when paused | Continue a recoverable Session from an empty composer or the selected queue. With new text, submit it through the usual send flow. |
-| `Alt+↑` in composer | Focus pending inputs. Use `E` to edit a queued message or `Delete` to withdraw it. |
+| `Alt+↑` in composer | Focus pending inputs. Use `E` to edit your message or `Delete` to withdraw it. Withdrawing an Agent message or delegated task requires confirmation. Other sources are read-only. |
 | `F2` | Open tool approvals when any are waiting. Otherwise use the contextual control for questions, recovery, and other actions. |
 | `F3` | Open workspace permission modes. |
 | `Ctrl+T` | Cycle supported thinking levels for the active model (applies on the next safe request boundary). |
@@ -149,7 +149,7 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 
 - **Tool activity**: Consecutive workspace calls share a group. Its summary shows read and search counts, diagnostics, and each recorded file change with a short preview when available. Repeated diagnostics show once with a count. Select the heading to review each call or select a file to expand its preview in place. A minus marks a line in the old file and a plus marks a line in the new file. The header’s **Messages** view retains individual calls and full output. An open script shows **Input**, **Actions**, and **Output**. Input previews the JavaScript that the Agent submitted. Actions shows completion counts and the operations the script invoked. An object output shows its field count and up to three field names with their value summaries. Select **Input** or **Output** to expand the corresponding content in place.
 - **Tool results**: Command results show the command, optional title, status, exit code, and parsed test counts. Use **View output** under an expanded command to open its saved output, including commands run inside `run_js`. Select **Read saved output** to open the byte range recorded for that read. An expanded file row shows the saved content or diff. Expanded `run_js` results show completed host actions, a failure reason when available, and links to saved output. The compaction heading shows the recorded duration and estimated input tokens before and after summarization.
-- **Delegation & inbox**: Messages from another Agent display the sender (for example `From main`). Delegated Agent creation and task deliveries group into a delegation card with an **Open agent →** link and expandable details. Queued messages appear under **Pending inputs** until accepted.
+- **Delegation & inbox** — **Pending inputs**, live messages and reopened history identify the source. For example, `Agent main · Message` marks an ordinary message. A task and its result show the same request ID, and the result includes the outcome. Host inputs, external events and Job feedback have their own labels. Use **Open agent →** on the delegation card to follow the recipient.
 - **Streaming & Markdown**: Markdown renders incrementally (including unclosed fences, task lists, nested quotes/lists, inline `<sup>`/`<sub>`/`<br>`, clickable HTTP/HTTPS links, and rendered `md`/`markdown` code fences). Interrupting a stream preserves a bounded preview in that Turn.
 - **Thinking**: While the model reasons, an inline excerpt streams above the reply. Click **View thinking** (or choose **Thinking** in **Messages**) to open a scrollable 5-line inline reader; pre-tool reasoning is available via **Messages**.
 - **Navigation & Turn stats**: Click **Jump to latest** to resume following; a per-Turn summary at the end of the reply shows elapsed time, tokens, cache hit rate, and tool count.
@@ -163,7 +163,7 @@ If the next message would use a different model route or effective service tier 
 Above the composer, kuku displays the recipient (`To <agent>`), input delivery state (`Draft`, `Awaiting receipt`, `Input queued`, `Input accepted`), live elapsed Turn timer, and Agent execution state:
 
 - `Waiting for model`, `Thinking`, `Streaming reply`, `Writing tool arguments`, `Running tools`
-- `Waiting` (pending question or permission), `Failed` (execution error)
+- `Waiting for reviewer` (a delegated result from `reviewer`), `Waiting for answer`, `Waiting for approval`, `Failed` (execution error)
 - `Offline` (connection lost), `Updates unavailable` (live stream failed), with `Last seen` showing the last observed state
 
 Customize fields interactively with `/statusline` (writes `tui.toml`) or per-launch with `KUKU_TUI_STATUSLINE`. [Terminal preferences](config.md#terminal-preferences)
@@ -206,7 +206,7 @@ File and stdin prompts are passed as text, including newlines. Use a positional 
 
 The final object has `type: "session"`, a `status` and `event` describing the outcome, and the `session_id` and `agent` when available. A completed run includes its final `response`, a failed run includes its `error`, and available route and usage information appears in `connection`, `model`, and `usage`. A waiting result identifies its `question` or `permission` by `id`. Diagnostics go to stderr. Argument errors can exit before there is a Session result.
 
-The receipt identifies the submitted input. Once the Agent admits it, streamed output and the final result belong to that Turn, even if another client starts a later Turn. The result reports that Turn's usage when available. Withdrawing or replacing the input while it is queued ends the run with `status: "cancelled"` and `input_status: "withdrawn"`.
+The receipt identifies the submitted input. Once the Agent admits it, streamed output and the final result belong to that Turn, even if another client starts a later Turn. While [delegated work](../how-it-works/sessions.md#delegated-work) is pending, a progress reply leaves the run open. If a delegated task needs your input, the CLI exits with code `3`. Use `question.agent` or `permission.conversation` as the `--agent` for `kuku reply`. The original Agent resumes when the result arrives. The result reports that Turn's usage when available. Withdrawing or replacing the input while it is queued ends the run with `status: "cancelled"` and `input_status: "withdrawn"`.
 
 Retrying a committed `--command-id` returns its original `receipt`, `replayed: true`, and the current `input_status` when known. Use `kuku show <SESSION_ID> --json` to read the Agent's current state.
 

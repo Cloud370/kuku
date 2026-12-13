@@ -96,7 +96,7 @@ impl JournalSummary {
             }
             EventPayload::MessageUser {
                 text,
-                job_delivery: false,
+                source: crate::InputSource::User,
                 ..
             } if self.title.is_none() => {
                 self.title = Some(text.clone());
@@ -215,10 +215,10 @@ impl JournalIndex {
                 conversation,
                 turn,
                 text,
-                job_delivery,
+                source,
                 ..
             } => {
-                let preview = (!job_delivery).then(|| text.chars().take(160).collect());
+                let preview = source.is_user().then(|| text.chars().take(160).collect());
                 self.agent(conversation)
                     .messages
                     .push(event.id, *turn, preview);
@@ -482,10 +482,16 @@ mod tests {
 
     use super::{JournalIndex, StoredEvent};
 
-    fn message(id: u64, turn: u64, agent: &str, text: &str, job_delivery: bool) -> StoredEvent {
+    fn message(
+        id: u64,
+        turn: u64,
+        agent: &str,
+        text: &str,
+        source: crate::InputSource,
+    ) -> StoredEvent {
         serde_json::from_value(json!({
             "id":id,"kind":"message.user","ts":"","conversation":agent,
-            "turn":turn,"text":text,"job_delivery":job_delivery
+            "turn":turn,"text":text,"source":source
         }))
         .unwrap()
     }
@@ -493,16 +499,46 @@ mod tests {
     #[test]
     fn history_views_share_index_entries_across_reads_and_committed_updates() {
         let mut index = JournalIndex::default();
-        index.observe(&message(1, 1, "main", "First message", false));
-        index.observe(&message(2, 2, "main", "Second message", false));
-        index.observe(&message(3, 2, "main", "Job output", true));
+        index.observe(&message(
+            1,
+            1,
+            "main",
+            "First message",
+            crate::InputSource::User,
+        ));
+        index.observe(&message(
+            2,
+            2,
+            "main",
+            "Second message",
+            crate::InputSource::User,
+        ));
+        index.observe(&message(
+            3,
+            2,
+            "main",
+            "Job output",
+            crate::InputSource::Job("job-1".into()),
+        ));
         let old = index.history_marks(true, true, 3);
         let same = index.history_marks(true, true, 3);
         assert!(old.turn_owners.ptr_eq(&same.turn_owners));
         assert!(old.editable["main"].ptr_eq(&same.editable["main"]));
 
-        index.observe(&message(4, 2, "main", "Follow-up", false));
-        index.observe(&message(5, 2, "peer", "Peer message", false));
+        index.observe(&message(
+            4,
+            2,
+            "main",
+            "Follow-up",
+            crate::InputSource::User,
+        ));
+        index.observe(&message(
+            5,
+            2,
+            "peer",
+            "Peer message",
+            crate::InputSource::User,
+        ));
         let current = index.history_marks(true, true, 5);
         assert_eq!("main", old.turn_owners[&2].last);
         assert_eq!("main", current.turn_owners[&2].first);

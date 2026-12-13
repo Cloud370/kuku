@@ -7,7 +7,7 @@ This page describes the default public Session tool surface used by CLI and serv
 | Tool | Required args | Optional args | Risk |
 |---|---|---|---|
 | `find_files` | none | `path`, `pattern`, `max_depth` | `read` |
-| `read_file` | `path` | `offset`, `limit` | `read` |
+| `read_file` | `path` | `offset`, `limit`, `tail` | `read` |
 | `view_image` | `path` | none | `read` |
 | `stat_file` | `path` | `version` | `read` |
 | `read_output` | `id` or `name` | `offset`, `limit`, `search` | `read` |
@@ -46,17 +46,31 @@ Use `list_skills` or `search_skills` for discovery and `use_skill` for instructi
 | Tool | Required args | Optional args | Risk |
 |---|---|---|---|
 | `ask_user` | `question` | none | `session` |
-| `create_agent` | `address` | `instructions`, `tools`, `preset`, `connection`, `model`, `workspace` | `session` |
+| `delegate` | `task` | `to`, `values`, creation options below | `session` |
 | `send_message` | `to`, `message` | `wake`, `values` | `session` |
-| `list_agents` | none | `wait_for` | `session` |
+| `list_agents` | none | none | `session` |
 
-`create_agent` creates a stable, flat Session-local address with independent context; an optional `preset` supplies the contact card. Supply the instructions and task material the recipient needs. `send_message` addresses an existing Agent and returns a durable delivery receipt, not its final work result. Its `wake` defaults to true; false queues the input for explicit advancement. `list_agents` returns a compact status list. Pass `wait_for` with one Agent address to wait up to 30 seconds for its current execution and retrieve its settled reply. A timeout returns the current state. A settled reply can include `last_request` with the model and the requested and provider-reported service tiers. Fields without available evidence are omitted.
+```js
+delegate({task: "Check PATH handling on Windows", name: "reviewer"})
+send_message({to: "reviewer", message: "Include Windows 10"})
+delegate({to: "reviewer", task: "Review the fix"})
+list_agents()
+```
 
-Supply `connection` and the exact `model` ID together for an explicit selection. Omit both to use the preset's selection or the Session default. Use `list_models()` if the route is uncertain or configuration changed. It lists registered routes from the current runtime configuration, with reasoning, service tiers, declared media and effective image input. It has no search or pagination parameters. If an exceptionally large catalog does not fit, it reports how many rows were omitted; `kuku config models` lists the configured pairs. It neither probes a provider nor changes the Session default. Creation validates the exact selection again. Agents created with this tool receive `send_message` and `list_agents` alongside their selected or preset tools. An empty `tools` array selects only those two tools. The creation receipt reports the effective tool list, input and output modalities, and image input support. Hosts use the SDK to set an exact tool list and provider settings.
+- **New Agent** — Omit `to` to create an Agent with independent context and deliver its first `task`. Omit `name` for an automatic address. A name conflict fails without sending the task to the existing Agent.
+- **Existing Agent** — Supply its address in `to`. Include only `task` and optional `values` with that address. The Agent handles the task in a new Turn with its own context and settings.
+- **Ordinary message** — `send_message` returns a delivery receipt. It wakes an eligible idle recipient by default. Set `wake: false` to queue the message for a later Turn without interrupting ongoing work or waking the recipient. The runtime does not send the recipient's answer back automatically.
+- **Status** — `list_agents()` returns a compact snapshot of the Agents in this Session.
+
+`delegate` acknowledges dispatch with the recipient and request ID. The runtime [delivers the matching result](../how-it-works/sessions.md#delegated-work) automatically. The recipient can finish with a normal answer. The result preview, including any notice, is limited to the smaller of `max_preview_bytes` and `max_input_bytes` (8,192 bytes by default). For longer answers, use [`read_output`](#retained-tool-output) with the supplied ID to read the full text. If retention fails, the result flags the truncation.
+
+Creation options are `name`, `instructions`, `tools`, `preset`, `connection`, `model`, `reasoning_effort`, `service_tier` and `workspace`. Use `instructions` for standing guidance. Put the immediate assignment and relevant context in `task`. A [preset](agent-format.md) can supply the defaults. Omit `tools` for the preset's tools or, without a preset, all available tools. An explicit list selects exactly those tools, as in the [SDK](sdk.md#operations). With `tools: []` the Agent can answer without tools and its result still returns automatically.
+
+Supply `connection` and the exact `model` ID together for an explicit selection. Omit both to use the preset's selection or the Session default. Use `list_models()` if the route is uncertain or configuration changed. It lists registered routes from the current runtime configuration, with reasoning, service tiers, declared media and effective image input. It has no search or pagination parameters. If an exceptionally large catalog does not fit, it reports how many rows were omitted; `kuku config models` lists the configured pairs. It neither probes a provider nor changes the Session default. Creation validates the exact selection again. The model sees the available model selection and `view_image` support. The structured receipt also records `event_id`, `workspace` and, when available, `effective_tools` and modalities.
 
 `ask_user` persists a question and yields at the current tool-batch boundary. The host replies to its exact request identity through the SDK, CLI `reply`, or server response endpoint. Question and authorization waiting semantics are defined in [Sessions](../how-it-works/sessions.md#waiting-and-replies).
 
-`--no-agents` (or `AgentConfig.no_agents`) removes `create_agent`, `send_message`, and `list_agents` while retaining `ask_user`. See [CLI](cli.md#kuku-run) for host flags.
+`--no-agents` (or `AgentConfig.no_agents`) removes `delegate`, `send_message`, and `list_agents` while retaining `ask_user`. See [CLI](cli.md#kuku-run) for host flags.
 
 ## Conversation and Ledger Inspection
 
@@ -80,7 +94,9 @@ Pass the executable as `program` and one literal string per argument in `args`. 
 {"program":"git","args":["status","--short"]}
 ```
 
-Use a shell only for operations that need its syntax or when the user explicitly requests it. This also applies to commands launched through `run_js`. Pass an interpreter available on the current platform as `program`. On Windows, a batch file can run with `{"program":"cmd.exe","args":["/D","/C","build.cmd"]}`.
+Use a shell only for operations that need its syntax or when the user explicitly requests it. This also applies to commands launched through `run_js`. Pass an interpreter available on the current platform as `program`. Executable names such as `node` use the service process’s search path. If the local service predates a PATH change, run `kuku server restart` from the updated environment when the service is idle.
+
+On Windows, batch files require an explicit interpreter. For example, run `npm.cmd` with `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`.
 
 ```json
 {"program":"sh","args":["./verify.sh"]}
@@ -116,11 +132,13 @@ A top-level `run_command` or `run_js` returns its outcome when it settles within
 - `wait_job({job_id})` waits for one of the current Agent's Jobs to settle. Use it when the next action needs that result.
 - `cancel_job({job_id})` requests cancellation of one of the current Agent's Jobs and waits for cleanup.
 
-When the target settles, both control tools return the bounded completion receipt used for automatic delivery, including terminal status, elapsed time when known and the available result or failure details. A pending `wait_job` or `list_agents(wait_for=...)` can also return `kind: "wait_yielded"` when a next-step message or another owned Job outcome arrives. Its receipt identifies the incoming source and the observed target. The new input arrives separately at the next eligible Step. If the model tries to wait before replying to host steering, the first pending wait returns a current `wait_snapshot`. A later wait can subscribe normally. SDK `Session::wait_job` waits for the specified terminal state. Use retained output references to inspect captures. The SDK Job lookup provides the full execution facts. [Job API for embedding hosts](sdk.md#workspace-execution)
+When the target settles, both control tools return the bounded completion receipt used for automatic delivery, including terminal status, elapsed time when known and the available result or failure details. A pending `wait_job` can also return `kind: "wait_yielded"` when a next-step message or another owned Job outcome arrives. Its receipt identifies the incoming source and the observed target. The new input arrives separately at the next eligible Step. If the model tries to wait before replying to user steering, the first pending wait returns a current `wait_snapshot`. A later wait can subscribe normally. SDK `Session::wait_job` waits for the specified terminal state. Use retained output references to inspect captures. The SDK Job lookup provides the full execution facts. [Job API for embedding hosts](sdk.md#workspace-execution)
 
 ## JavaScript tool composition
 
-`run_js({code})` runs an async JavaScript function body with top-level `await` in a disposable, embedded QuickJS worker. Use `background: true` on the outer tool call to start a [Session Job](#session-jobs). Use standard JavaScript, including `JSON`, regular expressions and `Promise.all` for independent operations. Compose dependent actions with `await` when their inputs follow directly from earlier results. Return a short observation when the next decision needs model judgment. The methods on `tools` reflect the Agent's selected tools. `tools.methods` lists the available host methods and input schemas.
+`run_js({code})` runs a fresh async JavaScript function body. Use top-level `await`, standard JavaScript built-ins and the methods listed in `tools.methods`. Use the outer `background: true` option to start a [Session Job](#session-jobs). Each call has its own variables. Module loading (`import`, `import()`, `require`), Node.js globals and browser APIs such as `fetch` are unavailable. Run a project script with `run_command` and its installed interpreter.
+
+For short delays use `await new Promise(resolve => setTimeout(resolve, 250))`. The delay is in milliseconds. `clearTimeout(id)` cancels a pending callback. Timers share the script lifetime and stop on return or cancellation. Pending timers are bounded by the script's queue limit. Waiting on a timer alone consumes the JavaScript time budget. For a Job's completion, use automatic delivery or `wait_job`.
 
 Syntax and runtime errors include a line and column in the submitted `code` when the engine identifies the location. An error that identifies a missing `tools.name(...)` method points to `tools.methods` and suggests calling the named tool separately if the Agent has it as a top-level tool. If host actions already ran, the result also shows a bounded set of observed outcomes, including command termination and retained output references, published file changes and their commit states, and saved outputs. Use these facts to resume from completed work. When `read_output` is available, use the returned ID and byte offset to read retained bytes under the usual authorization.
 
@@ -192,7 +210,7 @@ Use `list_values({prefix?, after?, limit?})` to discover names, kinds, and refer
 
 When these tools are available to a script, call `await tools.save_value({name, value})` to retain a computed value or pass `output_id` to bind a retained output. Use `await tools.list_values()` to discover the current Agent's names. Both methods use the same arguments and authorization as their direct tools.
 
-Use `send_message({to, message, values: ["build_log"]})` to give the recipient a fixed reference to the value along with its task. You can share up to eight exact names or whole-output references in one message. A later replacement of `build_log` leaves the delivered reference intact. The recipient can read that reference by its shared ID.
+Use `delegate({to, task, values: ["build_log"]})` or `send_message({to, message, values: ["build_log"]})` to share a fixed reference. You can share up to eight exact names or whole-output references in one message. A later replacement of `build_log` leaves the delivered reference intact. The recipient can read that reference by its shared ID.
 
 ## Tool Result Envelope
 
@@ -214,6 +232,7 @@ Within one advancing Agent, kuku serializes the `read_file`, `stat_file`, `edit_
 
 - `find_files` lists immediate entries by default and searches recursively when given a `pattern` glob. `max_depth` overrides the default, with `0` for immediate entries and `1` to search one directory level below. Relative directory paths end in `/`. The scan skips common build directories. Large listings report the total and suggest a narrower query.
 - `read_file` returns a numbered page starting at the 1-based `offset`. The optional `limit` caps the number of lines. A direct model call has a separate byte budget of 32 KiB per page by default, including line numbers and the continuation notice. A page cut by that limit reports where to continue. If the starting line alone exceeds the limit, the result labels a short prefix and gives the next line when available. That prefix does not count as a fully observed line. Exact pages that cover the whole file version together qualify as a complete read for later writes.
+- `read_file({path, tail: 20})` previews the last 20 lines of a UTF-8 file. Omit `offset` and `limit`. It reads a bounded suffix, keeps the newest lines when truncated, and returns unnumbered text (`result.raw_text` in scripts). This preview omits the full-file hash and supplies no write evidence. Use a numbered read for a versioned edit.
 - `stat_file` returns the path type (`file`, `directory`, `other`, or `missing`), existence and available size. With `version: true`, it streams the bytes of a regular file to compute its SHA-256 `content_hash` and returns the hash without the file contents.
 - `search_text` is regex-based. The default `lines` view shows each match with its path, line number, and a bounded excerpt. Use `files` to list paths or `count` to group the current page's matches by file. `offset` counts matching lines from zero. Direct pages use the runtime preview limit (8 KiB by default). Pass `next_offset` to continue the same search. Matching lines take priority over nearby lines requested with `context`. The response reports omitted context and incomplete scans. When the scan knows which file was skipped, `unchecked_file` gives one example and the reason.
 - Listings and text searches report `scan_complete: false` when a budget stops the scan. Text search also reports an incomplete scan when a candidate cannot be read or verified. Counts then cover only the verified portion, and the result starts with a hint to search a smaller path or restrict file types. Invalid UTF-8 files are skipped. An edit that exhausts its input or replacement budget fails with `reason_code: resource_limit` before publication. See [SDK limits](sdk.md#limits-and-accounting).

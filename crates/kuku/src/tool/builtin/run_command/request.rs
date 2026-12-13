@@ -291,7 +291,7 @@ fn invocation(args: &Value) -> Result<CommandInvocation, ToolResultEnvelope> {
         .collect::<Result<Vec<_>, _>>()?;
     if cfg!(windows) && is_batch_file(program) {
         return Err(invalid(
-            "Windows batch files require an explicit cmd.exe invocation",
+            "Windows batch files require an explicit cmd.exe invocation with /D /C before the batch file and its arguments",
         ));
     }
     Ok(CommandInvocation::Program {

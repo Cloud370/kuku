@@ -1051,7 +1051,7 @@ metadata = { scope = "{{session_id}}", number = 7 }
         });
         let mut assembly = assembly();
         assembly.tools.push(ToolSchema {
-            name: "create_agent".into(),
+            name: "delegate".into(),
             description: "Start an Agent".into(),
             input_schema: schema.clone(),
         });

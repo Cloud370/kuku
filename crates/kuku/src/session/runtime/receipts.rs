@@ -128,9 +128,17 @@ pub(super) fn input_fingerprint_with_values(
         ));
     }
     let identity = match &input.source {
+        InputSource::User => "",
         InputSource::Host(identity)
         | InputSource::Agent(identity)
-        | InputSource::External(identity) => identity,
+        | InputSource::Job(identity)
+        | InputSource::Delegation {
+            agent: identity, ..
+        }
+        | InputSource::Result {
+            agent: identity, ..
+        }
+        | InputSource::External(identity) => identity.as_str(),
     };
     if identity.len() > 256
         || input
@@ -206,6 +214,11 @@ pub(super) fn validate_key(key: &str) -> Result<()> {
     if key.is_empty() || key.len() > 128 {
         return Err(Error::InvalidArgument(
             "command identity must contain 1..=128 bytes".into(),
+        ));
+    }
+    if key.starts_with(super::delegation::RESULT_PREFIX) {
+        return Err(Error::InvalidArgument(
+            "command identity is reserved for delegation results".into(),
         ));
     }
     if key.starts_with(JOB_DELIVERY_PREFIX) {

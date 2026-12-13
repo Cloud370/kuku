@@ -580,10 +580,7 @@ impl Tool {
 
     fn render_agent_check(&self, width: usize) -> Option<Vec<Row>> {
         let (summary, color) = match self.state.outcome() {
-            None if self.name == "list_agents" && !self.invocation.is_empty() => (
-                format!("{} · Waiting", single_line(&self.invocation)),
-                MODEL,
-            ),
+            None if self.name == "list_agents" => ("Listing agents".to_owned(), MODEL),
             Some(outcome) if outcome.status == "ok" => {
                 let result = self.observation()?;
                 let color = if result.attention { WARNING } else { MUTED };
@@ -1035,7 +1032,7 @@ pub(super) fn tool_title(name: &str) -> Cow<'_, str> {
         "list_skills" => "List skills",
         "search_skills" => "Search skills",
         "agent" => "Run Agent",
-        "create_agent" => "Create Agent",
+        "delegate" => "Delegate task",
         "list_agents" => "List Agents",
         "send_message" => "Send message",
         "ask_user" => "Ask user",
@@ -1070,7 +1067,7 @@ fn invocation(tool: &str, args: &Value) -> String {
         return capped(get("id").or_else(|| get("name")), MAX_DETAIL_BYTES);
     }
     let key = match tool {
-        "list_agents" => Some("wait_for"),
+        "delegate" | "send_message" => Some("to"),
         "wait_job" | "cancel_job" => Some("job_id"),
         "edit_file" | "read_file" | "write_file" | "remove_file" => Some("path"),
         "fetch_url" | "fetch_web" => Some("url"),

@@ -172,7 +172,7 @@ return (await command.stdout.text()).repeat(2000);"#,
         assert!(!messages.iter().any(|msg| {
             msg["content"]
                 .as_str()
-                .is_some_and(|text| text.starts_with("<kuku_job_result>"))
+                .is_some_and(|text| text.starts_with("<kuku_job_result id="))
         }));
         assert_eq!(0, session.agent(AGENT).unwrap().pending_inputs);
         session.close().await.unwrap();
@@ -377,7 +377,7 @@ async fn another_job_settling_yields_the_wait_without_acknowledging_its_target()
         msgs.iter()
             .filter(|m| m["content"]
                 .as_str()
-                .is_some_and(|s| s.starts_with("<kuku_job_result>")))
+                .is_some_and(|s| s.starts_with("<kuku_job_result id=")))
             .count()
     );
     fixture.release();

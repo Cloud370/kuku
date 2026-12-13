@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use url::Url;
 use wreq::{Method, Response, StatusCode};
 
@@ -24,42 +24,12 @@ use tokio::process::Child as DetachedChild;
 #[cfg(windows)]
 use self::windows::{DetachedChild, spawn_detached};
 
-/// Revision of the Session protocol expected by the product client.
-pub const SESSION_PROTOCOL_VERSION: u32 = 5;
+use crate::ServiceStatus;
 
-const MANAGEMENT_VERSION: u32 = 1;
 const DISCOVERY_LIMIT: u64 = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Status and protocol revisions reported by an authenticated service.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ServiceStatus {
-    /// Build version of the running server.
-    pub version: String,
-    /// Revision of the Session protocol.
-    pub protocol_version: u32,
-    /// Revision of the independent service management API.
-    pub management_version: u32,
-    /// Identity of the managed process, when applicable.
-    pub instance_id: Option<String>,
-    /// Process ID of the managed service.
-    pub pid: Option<u32>,
-    /// Canonical server data directory, when reported.
-    pub data_dir: Option<String>,
-    /// Canonical configuration file used by the service.
-    pub config_path: Option<String>,
-    /// SHA-256 of the configuration bytes most recently loaded by the service.
-    pub config_sha256: Option<String>,
-    /// Exact default pair resolved by the service from that same configuration.
-    #[serde(default)]
-    pub config_default_model: Option<kuku::config::ModelRef>,
-    /// Active Agent work and cleanup holding the server open.
-    pub busy: Vec<String>,
-    /// Whether the server has paused admission to close Sessions.
-    pub draining: bool,
-}
 
 /// Stable identity and configuration of an authenticated managed service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,21 +107,6 @@ pub enum LocalError {
         "config file not found: {0}. Run kuku to set up a model, use kuku config set --patch TOML, or select an existing --config"
     )]
     ConfigMissing(PathBuf),
-    /// The service uses an unsupported Session protocol.
-    #[error(
-        "client Session protocol {client} differs from server {version} protocol {server}. Run kuku server status or kuku server restart"
-    )]
-    ProtocolVersion {
-        /// Protocol required by the client.
-        client: u32,
-        /// Protocol reported by the service.
-        server: u32,
-        /// Build version reported by the service.
-        version: String,
-    },
-    /// The running service does not speak the required management protocol.
-    #[error("server management protocol {0} does not match client protocol {MANAGEMENT_VERSION}")]
-    ManagementVersion(u32),
     /// The service process exited before publishing a verified endpoint.
     #[error("managed server exited during startup ({status}); check configuration at {config}")]
     StartupFailed {
@@ -208,7 +163,7 @@ impl LocalService {
         &self.config_path
     }
 
-    /// Attach to a compatible instance or launch it when absent.
+    /// Attach to the managed instance or launch it when absent.
     pub async fn connect(&self) -> Result<LocalConnection, LocalError> {
         let connection = match self.status().await? {
             Some(connection) if !connection.status.draining => connection,
@@ -217,7 +172,8 @@ impl LocalService {
                 self.attach_or_start().await?
             }
         };
-        self.compatible(connection)
+        self.check_config(&connection)?;
+        Ok(connection)
     }
 
     fn check_config(&self, connection: &LocalConnection) -> Result<(), LocalError> {
@@ -230,19 +186,7 @@ impl LocalService {
         Ok(())
     }
 
-    fn compatible(&self, connection: LocalConnection) -> Result<LocalConnection, LocalError> {
-        self.check_config(&connection)?;
-        if connection.status.protocol_version != SESSION_PROTOCOL_VERSION {
-            return Err(LocalError::ProtocolVersion {
-                client: SESSION_PROTOCOL_VERSION,
-                server: connection.status.protocol_version,
-                version: connection.status.version,
-            });
-        }
-        Ok(connection)
-    }
-
-    /// Authenticate and identify the current instance independently of the Session protocol.
+    /// Authenticate and identify the current instance.
     pub async fn status(&self) -> Result<Option<LocalConnection>, LocalError> {
         let directory = self.service_directory();
         if !validate_existing_directory(&directory)? || !instance_locked(&directory)? {
@@ -275,7 +219,7 @@ impl LocalService {
         };
         if status.instance_id.as_deref() != Some(record.instance_id.as_str())
             || status.pid != Some(record.pid)
-            || status.data_dir.as_deref() != Some(self.data_dir.to_string_lossy().as_ref())
+            || status.data_dir != self.data_dir.to_string_lossy()
             || status.config_path.as_deref()
                 != Some(Path::new(&record.config_path).to_string_lossy().as_ref())
         {
@@ -465,7 +409,7 @@ impl LocalConnection {
             endpoint: self.endpoint.clone(),
             instance_id: self.status.instance_id.clone().unwrap(),
             pid: self.status.pid.unwrap(),
-            data_dir: self.status.data_dir.clone().unwrap(),
+            data_dir: self.status.data_dir.clone(),
             config_path: self.config_path.clone(),
         }
     }
@@ -477,11 +421,6 @@ pub enum RestartOutcome {
     Deferred(ServiceStatus),
     /// A replacement process has published an authenticated endpoint.
     Restarted(LocalConnection),
-}
-
-/// Read authenticated management status from the explicitly specified HTTP endpoint.
-pub async fn service_status(endpoint: &str, token: &str) -> Result<ServiceStatus, LocalError> {
-    get_status(&http_client()?, endpoint, token).await
 }
 
 #[derive(Deserialize)]
@@ -675,11 +614,7 @@ async fn get_status(
     if !response.status().is_success() {
         return Err(response_error(response).await);
     }
-    let status: ServiceStatus = response.json().await.map_err(transport)?;
-    if status.management_version != MANAGEMENT_VERSION {
-        return Err(LocalError::ManagementVersion(status.management_version));
-    }
-    Ok(status)
+    response.json().await.map_err(transport)
 }
 
 async fn request(

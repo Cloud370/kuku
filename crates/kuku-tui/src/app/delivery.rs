@@ -32,7 +32,7 @@ pub(super) struct PendingQueueAction {
 pub(crate) struct DeliveryRow {
     pub(crate) id: String,
     pub(crate) text: String,
-    pub(crate) agent_sender: Option<String>,
+    pub(crate) source: InputSource,
     pub(crate) timing: Timing,
     pub(crate) status: SubmissionStatus,
     pub(crate) replacement: bool,
@@ -185,9 +185,7 @@ impl Deliveries {
         let mut queue: HashMap<_, _> = snapshot
             .pending
             .iter()
-            .filter(|entry| {
-                listed_input(entry) && !self.starting.contains_key(&entry.receipt.command_id)
-            })
+            .filter(|entry| !self.starting.contains_key(&entry.receipt.command_id))
             .map(|entry| (entry.receipt.command_id.as_str(), entry))
             .collect();
         self.rows.retain(|row| {
@@ -202,6 +200,7 @@ impl Deliveries {
                 row.status = SubmissionStatus::Queued;
                 row.receipt = Some(entry.receipt.event_id);
                 row.timing = input_timing(entry);
+                row.source.clone_from(&entry.input.source);
             }
         }
         for entry in &snapshot.pending {
@@ -215,9 +214,7 @@ impl Deliveries {
                     Some(entry.receipt.event_id),
                     false,
                 );
-                if let InputSource::Agent(sender) = &entry.input.source {
-                    row.agent_sender = Some(sender.clone());
-                }
+                row.source.clone_from(&entry.input.source);
             }
         }
         // A receipt can precede the snapshot that contains earlier inputs from
@@ -304,7 +301,7 @@ impl Deliveries {
         self.rows.push(DeliveryRow {
             id: id.to_owned(),
             text,
-            agent_sender: None,
+            source: InputSource::User,
             timing,
             status,
             replacement,
@@ -347,14 +344,6 @@ pub(super) fn input_timing(entry: &QueuedInput) -> Timing {
     }
 }
 
-pub(super) fn ordinary_input(entry: &QueuedInput) -> bool {
-    matches!(&entry.input.source, InputSource::Host(caller) if caller == "http")
-}
-
-fn listed_input(entry: &QueuedInput) -> bool {
-    ordinary_input(entry) || matches!(entry.input.source, InputSource::Agent(_))
-}
-
 impl App {
     pub(crate) fn queue_input_ids(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.pane()
@@ -374,7 +363,8 @@ impl App {
     }
 
     pub(crate) fn queue_input_editable(&self, id: &str) -> bool {
-        self.listed_queued_input(id).is_some_and(ordinary_input)
+        self.listed_queued_input(id)
+            .is_some_and(|entry| entry.input.source.is_user())
             || self.pending_queue_receipt(id).is_some()
     }
 
@@ -390,10 +380,8 @@ impl App {
         }
         if let Some(entry) = self.listed_queued_input(&id) {
             match action {
-                QueueAction::Edit if ordinary_input(entry) => self.edit_queued(id),
-                QueueAction::Edit => {
-                    self.problem("Agent messages cannot be edited · Delete to withdraw")
-                }
+                QueueAction::Edit if entry.input.source.is_user() => self.edit_queued(id),
+                QueueAction::Edit => self.problem("Only your messages can be edited"),
                 QueueAction::Withdraw => self.withdraw_queued(id),
             }
             return;
@@ -443,7 +431,7 @@ impl App {
 
     fn editable_queued_input(&self, id: &str) -> Option<&QueuedInput> {
         self.listed_queued_input(id)
-            .filter(|entry| ordinary_input(entry))
+            .filter(|entry| entry.input.source.is_user())
     }
 
     pub(crate) fn listed_queued_input(&self, id: &str) -> Option<&QueuedInput> {
@@ -462,7 +450,7 @@ impl App {
             .as_ref()?
             .pending
             .iter()
-            .find(|entry| entry.receipt.command_id == id && listed_input(entry))
+            .find(|entry| entry.receipt.command_id == id)
     }
 
     pub(crate) fn edit_queued(&mut self, input_command_id: String) {

@@ -208,7 +208,7 @@ fn segment_facts(
 ) -> Result<minijinja::Value> {
     let tools: Vec<_> = input.tools.iter().map(|tool| tool.name.as_str()).collect();
     let models = (!input.models.is_empty()
-        && (tools.contains(&"create_agent") || tools.contains(&"fetch_web")))
+        && (tools.contains(&"delegate") || tools.contains(&"fetch_web")))
     .then(|| {
         input
             .models
@@ -290,7 +290,7 @@ fn assemble_context_inner(
         ("tool-guidance", !input.tools.is_empty()),
         (
             "delegation",
-            ["create_agent", "send_message", "list_agents"]
+            ["delegate", "send_message", "list_agents"]
                 .iter()
                 .any(|name| has_tool(name)),
         ),

@@ -1052,7 +1052,13 @@ fn draft_confirmation_durable_queue_and_admission_are_independent() {
         "runtime.operation",
         json!({"operation":"inputs_accepted","state_changed":true}),
     );
-    let admitted = snapshot(&app, 8, "running", Some(5), 0, Value::Null, None);
+    committed(
+        &mut app,
+        9,
+        "message.user",
+        json!({"entry":{"id":9,"agent":"main","type":"user","source":{"kind":"user"},"text":"First send"}}),
+    );
+    let admitted = snapshot(&app, 9, "running", Some(5), 0, Value::Null, None);
     app.update(Update::Refreshed(app.selection(), Ok(admitted)));
     assert_eq!(0, app.input_status().queued);
     assert_eq!(
@@ -1086,7 +1092,7 @@ fn first_attachment_observes_input_already_accepted_after_queued_receipt() {
     ));
     let attached = snapshot(&app, 6, "running", Some(4), 0, Value::Null, None);
     let input = serde_json::from_value(json!({
-        "id":6,"agent":"main","type":"user","text":"First send"
+        "id":6,"agent":"main","type":"user","source":{"kind":"user"},"text":"First send"
     }))
     .unwrap();
     loaded(&mut app, attached, vec![input]);

@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+pub(super) use crate::context::replay::input_model_text;
 use crate::event::types::MessageDelivery;
 use crate::event::{EventPayload, EventStore};
-use crate::execution::OutputReference;
 use crate::skill::registry::SkillRegistry;
 use crate::{Error, Result};
 
@@ -28,7 +28,7 @@ pub(super) struct TurnWork {
 
 pub(crate) struct StepBoundary {
     pub(crate) source: Option<InputSource>,
-    pub(crate) host_steered: bool,
+    pub(crate) user_or_host_steered: bool,
     pub(crate) config: Option<AgentConfig>,
     pub(crate) skills: Vec<String>,
     pub(crate) context_limit: Option<u32>,
@@ -45,9 +45,7 @@ impl AgentState {
             input.timing == InputTiming::NextStep
                 && self.can_admit(input)
                 && skill_is_eligible(input, skill_names)
-                && !(except_job.is_some()
-                    && input.source.is_job_delivery()
-                    && input.correlation.as_deref() == except_job)
+                && !matches!(&input.source, InputSource::Job(id) if Some(id.as_str()) == except_job)
         })
     }
 }
@@ -131,7 +129,7 @@ impl Session {
         {
             return Ok(StepBoundary {
                 source: None,
-                host_steered: false,
+                user_or_host_steered: false,
                 config: None,
                 skills: Vec::new(),
                 context_limit,
@@ -162,9 +160,9 @@ impl Session {
         let source = self.accept_steering(&mut state, address, turn, &inputs)?;
         Ok(StepBoundary {
             source,
-            host_steered: inputs
-                .iter()
-                .any(|entry| matches!(entry.input.source, InputSource::Host(_))),
+            user_or_host_steered: inputs.iter().any(|entry| {
+                matches!(entry.input.source, InputSource::User | InputSource::Host(_))
+            }),
             config,
             skills: input_skills(&inputs),
             context_limit,
@@ -179,10 +177,11 @@ impl Session {
         turn: u64,
         inputs: &[QueuedDelivery],
     ) -> Result<Option<InputSource>> {
-        let Some(first) = inputs.first() else {
+        let Some(last) = inputs.last() else {
             return Ok(None);
         };
-        let source = first.input.source.clone();
+        // The last admission is the current input for this model step.
+        let source = last.input.source.clone();
         let message_input_ids = inputs
             .iter()
             .map(|entry| entry.input.command_id.clone())
@@ -202,21 +201,18 @@ impl Session {
         let ts = timestamp()?;
         EventStore::open(self.events_path())?.append_batch(|_| {
             Ok(inputs
-                .map(|entry| {
-                    let source = &entry.input.source;
-                    EventPayload::MessageUser {
-                        turn,
-                        ts: ts.clone(),
-                        conversation: address.into(),
-                        text: source.message_text(input_text(std::slice::from_ref(entry))),
-                        from: source.agent_address().map(str::to_owned),
-                        job_delivery: source.is_job_delivery(),
-                        delivery: Some(MessageDelivery {
-                            command_id: entry.input.command_id.clone(),
-                            steering,
-                        }),
-                        images: entry.input.images.clone(),
-                    }
+                .map(|entry| EventPayload::MessageUser {
+                    turn,
+                    ts: ts.clone(),
+                    conversation: address.into(),
+                    text: input_text(std::slice::from_ref(entry)),
+                    source: entry.input.source.clone(),
+                    delivery: Some(MessageDelivery {
+                        command_id: entry.input.command_id.clone(),
+                        steering,
+                        values: entry.values.clone(),
+                    }),
+                    images: entry.input.images.clone(),
                 })
                 .collect())
         })?;
@@ -301,6 +297,7 @@ impl Session {
             self.commit(
                 &mut state,
                 Record::TurnSettled {
+                    delegated_preview: None,
                     address: address.into(),
                     status: AgentStatus::Idle,
                     output: None,
@@ -316,7 +313,11 @@ impl Session {
         let source = inputs
             .last()
             .map(|entry| entry.input.source.clone())
-            .unwrap_or_else(|| InputSource::Host("local".into()));
+            .ok_or_else(|| {
+                Error::InvalidEventStream(format!(
+                    "agent '{address}' pending permission has no accepted input"
+                ))
+            })?;
         let mut source_turns = inputs
             .iter()
             .filter_map(|entry| entry.accepted_turn)
@@ -409,12 +410,13 @@ impl Session {
         let delivery = if skip_user_message || saved_batch {
             None
         } else {
-            message_input_ids
-                .into_iter()
-                .next()
-                .map(|command_id| MessageDelivery {
-                    command_id,
+            inputs
+                .iter()
+                .find(|entry| message_input_ids.contains(&entry.input.command_id))
+                .map(|entry| MessageDelivery {
+                    command_id: entry.input.command_id.clone(),
                     steering: false,
+                    values: entry.values.clone(),
                 })
         };
         Ok(Some(TurnWork {
@@ -461,11 +463,10 @@ impl Session {
                 self.ensure_journal_healthy()?;
                 let agent = state.agent(address)?;
                 if let Some(input) = agent.admissible_step_input(skill_names, except_job) {
-                    let job = input
-                        .source
-                        .is_job_delivery()
-                        .then(|| input.correlation.clone())
-                        .flatten();
+                    let job = match &input.source {
+                        InputSource::Job(id) => Some(id.clone()),
+                        _ => None,
+                    };
                     return Ok((input.source.clone(), job));
                 }
             }
@@ -519,9 +520,15 @@ impl Session {
                     || first.is_some_and(|first| {
                         first.input.images.is_empty()
                             && entry.input.images.is_empty()
-                            && entry.input.source == first.input.source
+                            && !matches!(first.input.source, InputSource::Delegation { .. })
+                            && (entry.input.source == first.input.source
+                                || timing.is_some() && matches!((&first.input.source, &entry.input.source),
+                                    (InputSource::Result { .. }, InputSource::Result { .. })))
                     }))
-                    && bytes <= self.inner.options.limits.max_input_bytes + 2
+                    // Runtime outcomes are bounded when produced. A single status or
+                    // output reference must be admissible even under a tiny input limit.
+                    && (bytes <= self.inner.options.limits.max_input_bytes + 2
+                        || *index == 0 && entry.input.source.is_outcome())
             })
             .map(|(_, entry)| entry.clone())
             .collect()
@@ -602,9 +609,9 @@ fn input_text(entries: &[QueuedDelivery]) -> String {
                     .map(|index| format!("[Image #{index}]"))
                     .collect::<Vec<_>>()
                     .join(" ");
-                Cow::Owned(input_model_text(&markers, &entry.values).into_owned())
+                Cow::Owned(markers)
             } else {
-                input_model_text(&entry.input.text, &entry.values)
+                Cow::Borrowed(entry.input.text.as_str())
             }
         })
         .collect::<Vec<_>>()
@@ -679,17 +686,6 @@ fn persisted_user_messages(
         Ok(())
     })?;
     Ok(messages)
-}
-
-pub(super) fn input_model_text<'a>(text: &'a str, values: &[OutputReference]) -> Cow<'a, str> {
-    if values.is_empty() {
-        return Cow::Borrowed(text);
-    }
-    let separator = if text.is_empty() { "" } else { "\n\n" };
-    let references = serde_json::to_string(values).expect("output references are serializable");
-    Cow::Owned(format!(
-        "{text}{separator}<kuku_output_refs>{references}</kuku_output_refs>"
-    ))
 }
 
 fn input_skills(entries: &[QueuedDelivery]) -> Vec<String> {

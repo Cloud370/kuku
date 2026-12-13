@@ -414,13 +414,6 @@ impl Pane {
         let Some(text) = &entry.text else { return };
         if entry
             .details
-            .get("from")
-            .is_some_and(serde_json::Value::is_string)
-        {
-            return;
-        }
-        if entry
-            .details
             .get("has_images")
             .and_then(serde_json::Value::as_bool)
             == Some(true)

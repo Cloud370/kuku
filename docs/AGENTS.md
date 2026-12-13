@@ -2,6 +2,7 @@
 
 - `docs/en/**` is the canonical source. Update English first.
 - `docs/zh/**` mirrors the same paths and filenames as `docs/en/**`. Keep structure aligned and update Chinese after English.
+- Document only the [current kuku contracts](en/architecture/core-direction.md#delivery-and-engineering-choices). Remove superseded instructions, examples and links in both languages when a contract changes.
 - When adding, removing, renaming, or moving docs pages, update the matching paths in both language trees and then re-check the docs indexes and navigation that link to them.
 - Route changes by doc type:
   - commands, flags, config, environment variables, APIs, file formats -> `reference/`

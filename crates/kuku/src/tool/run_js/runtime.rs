@@ -70,7 +70,7 @@ pub(crate) async fn execute(
         Ok(worker) => worker,
         Err(error) => {
             return result(
-                Finish::Failed(format!("could not start JavaScript worker: {error}")),
+                Finish::Failed(format!("could not start run_js worker: {error}")),
                 &execution,
                 false,
             );
@@ -343,7 +343,7 @@ fn vm_finish(result: Result<Result<Value, vm::Failure>, oneshot::error::RecvErro
         Ok(Err(vm::Failure::OversizedReturn(json))) => Finish::OversizedReturn(json),
         Ok(Err(vm::Failure::TimedOut)) => Finish::TimedOut,
         Ok(Err(vm::Failure::Stopped)) => Finish::HostStopped,
-        Err(_) => Finish::Failed("JavaScript worker exited before returning a result".into()),
+        Err(_) => Finish::Failed("run_js worker exited before returning a result".into()),
     }
 }
 

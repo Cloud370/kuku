@@ -32,7 +32,8 @@ struct Call {
 #[derive(Debug)]
 enum Reply {
     Tools(Vec<String>),
-    AgentWait(u64),
+    Tool(&'static str, serde_json::Value),
+    LongAnswer,
     Text(&'static str),
     TemporaryFailure(ProviderFailureKind),
 }
@@ -66,21 +67,30 @@ impl ModelAdapter for Model {
                         reason: ModelStopReason::ToolUse,
                     });
                 }
-                Reply::AgentWait(receipt) => {
+                Reply::Tool(name, args) => {
                     events.extend([
                         ModelEvent::ToolCallStart {
                             index: 0,
-                            id: "wait-for-worker".into(),
-                            name: "list_agents".into(),
+                            id: "assignment".into(),
+                            name: name.into(),
                         },
                         ModelEvent::ToolCallArgDelta {
                             index: 0,
-                            fragment: serde_json::json!({"wait_for":"worker","receipt":receipt})
-                                .to_string(),
+                            fragment: args.to_string(),
                         },
                         ModelEvent::ToolCallStop { index: 0 },
                         ModelEvent::StopReason {
                             reason: ModelStopReason::ToolUse,
+                        },
+                    ]);
+                }
+                Reply::LongAnswer => {
+                    events.extend([
+                        ModelEvent::TextDelta {
+                            text: "长文".repeat(2048),
+                        },
+                        ModelEvent::StopReason {
+                            reason: ModelStopReason::EndTurn,
                         },
                     ]);
                 }
@@ -178,11 +188,12 @@ async fn open_model() -> (
     mpsc::UnboundedReceiver<Call>,
     Arc<HoldTool>,
 ) {
-    open_authorized(Arc::new(TrustedLocal)).await
+    open_authorized(Arc::new(TrustedLocal), Default::default()).await
 }
 
 async fn open_authorized(
     authorizer: Arc<dyn ToolAuthorizer>,
+    limits: kuku::RuntimeLimits,
 ) -> (
     tempfile::TempDir,
     Session,
@@ -200,6 +211,7 @@ async fn open_authorized(
     let tool = Arc::new(HoldTool::default());
     options.model_adapter = Some(Arc::new(Model(model)));
     options.authorizer = authorizer;
+    options.limits = limits;
     options.limits.max_tools_per_agent = 1;
     options.tools = vec![tool.clone()];
     let session = Session::open(options).await.unwrap();
@@ -352,7 +364,7 @@ async fn message_rewind_targets_one_event_survives_reopen_and_keeps_new_inputs_i
 
 #[tokio::test]
 async fn separate_authorization_replies_restore_only_undispatched_batch_calls() {
-    let (_root, session, mut calls, _) = open_authorized(Arc::new(Defer)).await;
+    let (_root, session, mut calls, _) = open_authorized(Arc::new(Defer), Default::default()).await;
     session
         .send(Input::new("start", "main", "authorize the batch"))
         .unwrap();
@@ -523,7 +535,7 @@ async fn queued_replacement_recovers_from_a_torn_record_and_from_a_lost_receipt(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_replacement_and_admission_deliver_exactly_one_version() {
     let (_root, session, mut calls, _) = open_model().await;
-    let source = InputSource::Host("local".into());
+    let source = InputSource::User;
     session
         .send(Input {
             activation: Activation::Enqueue,
@@ -977,10 +989,8 @@ async fn explicit_stop_during_interrupt_cleanup_retains_queue_for_original_recei
                 })
                 .collect::<Vec<_>>();
             if let [interrupt, stop] = stops.as_slice() {
-                assert_eq!(true, interrupt["continue_queued"]);
-                assert_eq!(false, stop["continue_queued"]);
-                assert_eq!(true, interrupt["discard_cancelled_turn"]);
-                assert_eq!(true, stop["discard_cancelled_turn"]);
+                assert_eq!("interrupt", interrupt["mode"]);
+                assert_eq!("cancel", stop["mode"]);
                 break;
             }
             tokio::task::yield_now().await;
@@ -1108,8 +1118,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
                 conversation: "main".into(),
                 turn,
                 text: "old interrupted input".into(),
-                from: None,
-                job_delivery: false,
+                source: kuku::InputSource::User,
                 delivery: None,
                 images: vec![],
             })
@@ -1123,11 +1132,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
                 request_id: "old-request".into(),
                 index: 0,
                 tool: tool.into(),
-                args: if tool == "list_agents" {
-                    serde_json::json!({"wait_for":"worker","receipt":1})
-                } else {
-                    serde_json::json!({})
-                },
+                args: serde_json::json!({}),
             })
             .unwrap();
         writer
@@ -1155,7 +1160,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
             &mut writer,
             serde_json::json!({
                 "operation":"agent_stopped","address":"main","cleanup_pending":true,
-                "continue_queued":true,"discard_cancelled_turn":true,
+                "mode":"interrupt",
                 "command":{"command_id":"escape","fingerprint":"fixture"},
                 "interruption":{"execution_id":execution,"turn":turn,"usage":kuku::UsageTotals::default()},
             }),
@@ -1165,7 +1170,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
                 &mut writer,
                 serde_json::json!({
                     "operation":"agent_stopped","address":"main","cleanup_pending":true,
-                    "continue_queued":false,"discard_cancelled_turn":true,
+                    "mode":"cancel",
                 }),
             );
         }
@@ -1261,108 +1266,492 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
     }
 }
 
+async fn start_delegation(
+    session: &Session,
+    calls: &mut mpsc::UnboundedReceiver<Call>,
+) -> (Call, Call) {
+    session
+        .send(Input::new("start", "main", "collect the result"))
+        .unwrap();
+    let parent = next_call(calls).await;
+    let pair = delegate_pair(
+        parent,
+        calls,
+        serde_json::json!({"name":"worker","task":"verify the change"}),
+    )
+    .await;
+    assert!(
+        pair.1
+            .request
+            .body
+            .to_string()
+            .contains("verify the change")
+    );
+    assert_eq!(session.agent("main").unwrap().pending_delegations.len(), 1);
+    pair
+}
+
+async fn delegate_pair(
+    parent: Call,
+    calls: &mut mpsc::UnboundedReceiver<Call>,
+    args: serde_json::Value,
+) -> (Call, Call) {
+    parent.response.send(Reply::Tool("delegate", args)).unwrap();
+    let a = next_call(calls).await;
+    let b = next_call(calls).await;
+    let (progress, worker) = if a.request.turn == parent.request.turn {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(progress.request.turn, parent.request.turn);
+    assert_ne!(worker.request.turn, parent.request.turn);
+    (progress, worker)
+}
+
+async fn queue_second_review(
+    session: &Session,
+    calls: &mut mpsc::UnboundedReceiver<Call>,
+) -> (u64, u64, u64, String) {
+    let (parent, worker) = start_delegation(session, calls).await;
+    parent
+        .response
+        .send(Reply::Text("waiting on worker"))
+        .unwrap();
+    let (worker, reviewer) = delegate_pair(
+        worker,
+        calls,
+        serde_json::json!({
+            "name":"reviewer", "task":"read the report"
+        }),
+    )
+    .await;
+    worker
+        .response
+        .send(Reply::Text("waiting on reviewer"))
+        .unwrap();
+    reviewer
+        .response
+        .send(Reply::Tool(
+            "ask_user",
+            serde_json::json!({"question":"Which report?"}),
+        ))
+        .unwrap();
+    let question = session
+        .wait_for_agent("reviewer")
+        .await
+        .unwrap()
+        .question
+        .unwrap();
+
+    // A second sender queues a task for the same recipient while it awaits a reply.
+    session
+        .create_agent("second-agent", "other", AgentConfig::default())
+        .unwrap();
+    session
+        .send(Input::new(
+            "other-task",
+            "other",
+            "request the second report",
+        ))
+        .unwrap();
+    next_call(calls)
+        .await
+        .response
+        .send(Reply::Tool(
+            "delegate",
+            serde_json::json!({
+                "to":"reviewer", "task":"second independent review"
+            }),
+        ))
+        .unwrap();
+    let other = next_call(calls).await;
+    let other_turn = other.request.turn;
+    other
+        .response
+        .send(Reply::Text("waiting for second report"))
+        .unwrap();
+    (
+        parent.request.turn,
+        worker.request.turn,
+        other_turn,
+        question.id,
+    )
+}
+
 #[tokio::test]
-async fn interrupting_a_dispatched_agent_wait_cancels_only_the_wait_and_continues_the_queue() {
+async fn nested_delegation_keeps_question_and_long_result_with_the_requester() {
+    let (_root, session, mut calls, _tool) = open_authorized(
+        Arc::new(TrustedLocal),
+        kuku::RuntimeLimits {
+            max_pending_inputs: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let (parent_turn, worker_turn, other_turn, question) =
+        queue_second_review(&session, &mut calls).await;
+    session
+        .reply_question("answer", "reviewer", &question, "use the first report")
+        .unwrap();
+    // There has been no yield since the answer was committed.
+    assert!(
+        session
+            .withdraw_input("withdraw-answer", "reviewer", "answer")
+            .is_err()
+    );
+    let answer = next_call(&mut calls).await;
+    assert!(
+        answer
+            .request
+            .body
+            .to_string()
+            .contains("use the first report")
+    );
+    assert!(
+        !answer
+            .request
+            .body
+            .to_string()
+            .contains("second independent review")
+    );
+    answer.response.send(Reply::LongAnswer).unwrap();
+
+    let a = next_call(&mut calls).await;
+    let b = next_call(&mut calls).await;
+    let (worker_result, second_review) = if a.request.turn == worker_turn {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(worker_result.request.turn, worker_turn);
+    assert!(
+        worker_result
+            .request
+            .body
+            .to_string()
+            .contains("<kuku_output_refs>")
+    );
+    assert!(
+        second_review
+            .request
+            .body
+            .to_string()
+            .contains("second independent review")
+    );
+    let deliveries = session.events(0, 512).unwrap();
+    let (text, delivery) = deliveries
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::MessageUser {
+                conversation,
+                text,
+                source: InputSource::Result { agent, .. },
+                delivery: Some(delivery),
+                ..
+            } if conversation == "worker" && agent == "reviewer" => Some((text, delivery)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(text.len() <= 8192 && text.contains("Truncated"));
+    let output = &delivery.values[0].id;
+    let read = |agent| session.read_agent_output(agent, output, &kuku::OutputRead::default());
+    assert_eq!(
+        "长文".repeat(2048),
+        read("worker")
+            .unwrap()
+            .segments
+            .into_iter()
+            .map(|s| s.text)
+            .collect::<String>()
+    );
+    assert!(read("main").is_err() && read("other").is_err());
+    second_review
+        .response
+        .send(Reply::Text("second report complete"))
+        .unwrap();
+    let second = next_call(&mut calls).await;
+    assert_eq!(other_turn, second.request.turn);
+    assert!(
+        second
+            .request
+            .body
+            .to_string()
+            .contains("second report complete")
+    );
+    assert!(!second.request.body.to_string().contains("长文"));
+    second.response.send(Reply::Text("other finished")).unwrap();
+    worker_result
+        .response
+        .send(Reply::Text("first report verified"))
+        .unwrap();
+    let final_call = next_call(&mut calls).await;
+    assert_eq!(parent_turn, final_call.request.turn);
+    let body = final_call.request.body.to_string();
+    assert!(body.contains("first report verified") && !body.contains("second report complete"));
+    final_call
+        .response
+        .send(Reply::Text("main finished"))
+        .unwrap();
+    ready(&session, AgentStatus::Idle).await;
+    session.close().await.unwrap();
+}
+
+async fn reopen_in_flight(
+    root: &tempfile::TempDir,
+    session: Session,
+) -> (Session, mpsc::UnboundedReceiver<Call>) {
+    // Keep exactly the committed journal before shutdown, while the model is in flight.
+    let path = session.events_path().to_owned();
+    let lines = session.events(0, 512).unwrap().len();
+    let mut options =
+        SessionOptions::new(root.path(), root.path().join("data"), common::test_config());
+    options.session_id = Some(session.id().into());
+    let (model, calls) = mpsc::unbounded_channel();
+    options.model_adapter = Some(Arc::new(Model(model)));
+    options.authorizer = Arc::new(TrustedLocal);
+    session.close().await.unwrap();
+    drop(session);
+    let bytes = std::fs::read(&path).unwrap();
+    let end: usize = bytes
+        .split_inclusive(|b| *b == b'\n')
+        .take(lines)
+        .map(<[u8]>::len)
+        .sum();
+    std::fs::write(&path, &bytes[..end]).unwrap();
+
+    (Session::open(options).await.unwrap(), calls)
+}
+
+#[tokio::test]
+async fn history_switch_preserves_queued_delegations_but_cancels_abandoned_work() {
+    let (root, session, mut calls, _tool) = open_model().await;
+    session
+        .create_agent("create-worker", "worker", AgentConfig::default())
+        .unwrap();
+    session
+        .send(Input::new("old", "worker", "old task"))
+        .unwrap();
+    next_call(&mut calls)
+        .await
+        .response
+        .send(Reply::Text("done"))
+        .unwrap();
+    session.wait_for_agent("worker").await.unwrap();
+    let point = session.history_points("worker", u64::MAX, 1).pop().unwrap();
+
+    session
+        .send(Input::new("active", "worker", "in progress"))
+        .unwrap();
+    let _busy = next_call(&mut calls).await;
+    session
+        .send(Input::new("start", "main", "collect the result"))
+        .unwrap();
+    next_call(&mut calls)
+        .await
+        .response
+        .send(Reply::Tool(
+            "delegate",
+            serde_json::json!({"to":"worker", "task":"review the change"}),
+        ))
+        .unwrap();
+    let _parent = next_call(&mut calls).await;
+    session
+        .jump_history_command("switch", "worker", point.event_id, None)
+        .await
+        .unwrap();
+    assert_eq!(session.pending_inputs("worker").unwrap().len(), 1);
+    session.advance("worker").unwrap();
+    let _review = next_call(&mut calls).await;
+    let assignment = session.agent("worker").unwrap().assignment.unwrap();
+    assert_eq!(assignment.sender, "main");
+
+    let (session, mut calls) = reopen_in_flight(&root, session).await;
+    session
+        .jump_history_command("abandon", "worker", point.event_id, None)
+        .await
+        .unwrap();
+    assert!(session.agent("worker").unwrap().assignment.is_none());
+    session
+        .send(Input::new("private", "worker", "unrelated question"))
+        .unwrap();
+    next_call(&mut calls)
+        .await
+        .response
+        .send(Reply::Text("private answer"))
+        .unwrap();
+    session.wait_for_agent("worker").await.unwrap();
+    let results = session.pending_inputs("main").unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(matches!(&results[0].input.source, InputSource::Result {
+        request, status: kuku::DelegationStatus::Cancelled, ..
+    } if *request == assignment.request));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_resumes_the_admitted_reply_ahead_of_an_earlier_queued_assignment() {
+    let (root, session, mut calls, _tool) = open_model().await;
+    let (_, _, _, question) = queue_second_review(&session, &mut calls).await;
+    session
+        .reply_question("answer", "reviewer", &question, "use the first report")
+        .unwrap();
+    let _in_flight = next_call(&mut calls).await;
+
+    let (session, mut calls) = reopen_in_flight(&root, session).await;
+    session.advance("reviewer").unwrap();
+    let first = next_call(&mut calls).await;
+    let body = first.request.body.to_string();
+    assert!(body.contains("use the first report") && !body.contains("second independent review"));
+    first.response.send(Reply::Text("first recovered")).unwrap();
+    let second = next_call(&mut calls).await;
+    assert!(
+        second
+            .request
+            .body
+            .to_string()
+            .contains("second independent review")
+    );
+    second
+        .response
+        .send(Reply::Text("second recovered"))
+        .unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    for (sender, expected) in [("worker", "first recovered"), ("other", "second recovered")] {
+        let pending = session.pending_inputs(sender).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].input.text, expected);
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn withdrawing_a_queued_assignment_and_ending_the_active_one_notify_each_sender_once() {
+    for failed in [false, true] {
+        let (_root, session, mut calls, _tool) = open_model().await;
+        let (parent, worker) = start_delegation(&session, &mut calls).await;
+        parent.response.send(Reply::Text("checking")).unwrap();
+        session
+            .create_agent("other-agent", "other", AgentConfig::default())
+            .unwrap();
+        session
+            .send(Input::new("other-task", "other", "get another review"))
+            .unwrap();
+        next_call(&mut calls)
+            .await
+            .response
+            .send(Reply::Tool(
+                "delegate",
+                serde_json::json!({
+                    "to":"worker","task":"queued review"
+                }),
+            ))
+            .unwrap();
+        let other = next_call(&mut calls).await;
+        other.response.send(Reply::Text("in progress")).unwrap();
+        let queued = session.pending_inputs("worker").unwrap().pop().unwrap();
+        let withdraw = || {
+            session
+                .withdraw_input("withdraw", "worker", &queued.receipt.command_id)
+                .unwrap()
+        };
+        assert_eq!(withdraw(), withdraw());
+        let withdrawn = next_call(&mut calls).await;
+        assert_eq!(other.request.turn, withdrawn.request.turn);
+        assert_eq!(
+            1,
+            withdrawn
+                .request
+                .body
+                .to_string()
+                .matches("Request withdrawn.")
+                .count()
+        );
+        withdrawn.response.send(Reply::Text("withdrawn")).unwrap();
+        if failed {
+            worker
+                .response
+                .send(Reply::TemporaryFailure(ProviderFailureKind::InvalidRequest))
+                .unwrap();
+        } else {
+            session.cancel("worker").await.unwrap();
+        }
+        let final_call = next_call(&mut calls).await;
+        assert_eq!(parent.request.turn, final_call.request.turn);
+        let expected = if failed { "failed" } else { "cancelled" };
+        let body = final_call.request.body.to_string();
+        assert!(
+            body.contains(&format!("status=\\\"{expected}\\\"")),
+            "{expected}"
+        );
+        assert!(
+            session
+                .agent("main")
+                .unwrap()
+                .pending_delegations
+                .is_empty()
+        );
+        final_call.response.send(Reply::Text("reported")).unwrap();
+        ready(&session, AgentStatus::Idle).await;
+        assert!(calls.try_recv().is_err());
+        if failed {
+            // The accepted task is staged for retry, but its failure has already been delivered.
+            session.advance("worker").unwrap();
+            session.cancel("worker").await.unwrap();
+            assert_eq!(session.agent("main").unwrap().pending_inputs, 0);
+            assert_eq!(session.agent("main").unwrap().status, AgentStatus::Idle);
+        }
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_late_result_survives_reopen_without_restarting_a_stopped_parent() {
     let root = tempfile::tempdir().unwrap();
     let (model, mut calls) = mpsc::unbounded_channel();
     let mut options =
         SessionOptions::new(root.path(), root.path().join("data"), common::test_config());
-    options.session_id = Some("live-agent-wait".into());
+    options.session_id = Some("stopped-parent".into());
     options.model_adapter = Some(Arc::new(Model(model)));
+    options.authorizer = Arc::new(TrustedLocal);
     let session = Session::open(options.clone()).await.unwrap();
-    for address in ["main", "worker"] {
-        session
-            .create_agent(
-                &format!("create-{address}"),
-                address,
-                AgentConfig::default(),
-            )
-            .unwrap();
-    }
-    let handoff = session
-        .send(Input {
-            source: InputSource::Agent("main".into()),
-            activation: Activation::Wake,
-            ..Input::new("handoff", "worker", "keep working")
-        })
-        .unwrap();
-    let child = next_call(&mut calls).await;
     session
-        .send(Input::new("start", "main", "wait for worker"))
+        .create_agent("create", "main", AgentConfig::default())
         .unwrap();
-    let parent = next_call(&mut calls).await;
-    parent
-        .response
-        .send(Reply::AgentWait(handoff.event_id))
-        .unwrap();
-
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let journal = session.events(parent.request.turn, 128).unwrap();
-            if journal.iter().any(|event| matches!(&event.payload,
-                EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched"
-                    && value["tool_call_id"] == "wait-for-worker")) {
-                assert!(!journal.iter().any(|event| matches!(&event.payload,
-                    EventPayload::ToolResult { tool_call_id, .. } if tool_call_id == "wait-for-worker")));
-                break;
-            }
-            assert!(calls.try_recv().is_err(), "wait unexpectedly ended");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.unwrap();
-
-    let execution = session.agent("main").unwrap().execution_id.unwrap();
-    let follow_up = next_turn("after", "queued work after the cancelled wait");
-    let queued = session.send(follow_up.clone()).unwrap();
-    session
-        .interrupt_execution("escape", "main", execution)
-        .await
-        .unwrap();
+    let (parent, worker) = start_delegation(&session, &mut calls).await;
+    parent.response.send(Reply::Text("checking")).unwrap();
+    session.cancel("main").await.unwrap();
     assert_eq!(
         AgentStatus::Running,
         session.agent("worker").unwrap().status
     );
-    assert!(!session.agent("main").unwrap().resume_blocked);
+    worker
+        .response
+        .send(Reply::Text("late completion"))
+        .unwrap();
+    session.wait_for_agent("worker").await.unwrap();
+    assert_eq!(AgentStatus::Stopped, session.agent("main").unwrap().status);
+    session.close().await.unwrap();
+    drop(session);
+    let reopened = Session::open(options).await.unwrap();
+    let stopped = reopened.agent("main").unwrap();
+    assert_eq!(AgentStatus::Stopped, stopped.status);
+    assert_eq!(1, stopped.pending_inputs);
+    assert!(calls.try_recv().is_err());
+    reopened.advance("main").unwrap();
     let resumed = next_call(&mut calls).await;
-    assert!(resumed.request.turn > parent.request.turn);
-    assert!(
+    assert_eq!(
+        1,
         resumed
             .request
             .body
             .to_string()
-            .contains("queued work after the cancelled wait")
+            .matches("late completion")
+            .count()
     );
-    resumed
-        .response
-        .send(Reply::Text("parent continued"))
-        .unwrap();
-    child.response.send(Reply::Text("child completed")).unwrap();
-    ready(&session, AgentStatus::Idle).await;
-    let journal = session.events(parent.request.turn, 256).unwrap();
-    let results = journal
-        .iter()
-        .filter_map(|event| match &event.payload {
-            EventPayload::ToolResult {
-                tool_call_id,
-                status,
-                ..
-            } if tool_call_id == "wait-for-worker" => Some(status.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(results, ["cancelled"]);
-    assert!(journal.iter().any(|event| matches!(&event.payload,
-        EventPayload::TurnCancelled { turn, .. } if *turn == parent.request.turn)));
-    session.close().await.unwrap();
-    drop(session);
-
-    let reopened = Session::open(options).await.unwrap();
-    assert_eq!(queued, reopened.send(follow_up).unwrap());
-    assert_eq!(
-        InputStatus::Accepted,
-        reopened.input_status("main", "after").unwrap()
-    );
-    assert!(calls.try_recv().is_err());
+    resumed.response.send(Reply::Text("final")).unwrap();
+    ready(&reopened, AgentStatus::Idle).await;
+    assert_eq!(0, reopened.agent("main").unwrap().pending_inputs);
     reopened.close().await.unwrap();
 }
 
@@ -1635,32 +2024,14 @@ async fn original_creation_intent_recovers_a_claim_only_journal() {
 }
 
 #[tokio::test]
-async fn a_directed_message_yields_an_agent_wait_without_stopping_the_worker() {
+async fn a_directed_message_and_an_automatic_result_resume_the_same_turn() {
     let (_root, session, mut calls, _tool) = open_model().await;
-    for address in ["worker", "reviewer"] {
-        session
-            .create_agent(
-                &format!("create-{address}"),
-                address,
-                AgentConfig::default(),
-            )
-            .unwrap();
-    }
-    let receipt = session
-        .send(Input {
-            source: InputSource::Agent("main".into()),
-            ..Input::new("handoff", "worker", "verify the change")
-        })
-        .unwrap();
-    let worker = next_call(&mut calls).await;
     session
-        .send(Input::new("start", "main", "collect the result"))
+        .create_agent("create-reviewer", "reviewer", AgentConfig::default())
         .unwrap();
-    next_call(&mut calls)
-        .await
-        .response
-        .send(Reply::AgentWait(receipt.event_id))
-        .unwrap();
+    let (parent, worker) = start_delegation(&session, &mut calls).await;
+    let turn = parent.request.turn;
+    parent.response.send(Reply::Text("checking")).unwrap();
     session
         .send(next_turn("later", "defer this separate task"))
         .unwrap();
@@ -1671,27 +2042,60 @@ async fn a_directed_message_yields_an_agent_wait_without_stopping_the_worker() {
         })
         .unwrap();
     let next = next_call(&mut calls).await;
+    assert_eq!(turn, next.request.turn);
     let body = next.request.body.to_string();
-    assert!(
-        body.contains("wait_yielded") && body.contains("The parser drops the last column."),
-        "{body}"
-    );
+    assert!(body.contains("The parser drops the last column."));
     assert!(!body.contains("defer this separate task"));
     assert_eq!(
         AgentStatus::Running,
         session.agent("worker").unwrap().status
     );
     next.response
-        .send(Reply::Text("the parser drops the last column"))
+        .send(Reply::Text("review in progress"))
         .unwrap();
-    next_call(&mut calls)
-        .await
+    worker
         .response
-        .send(Reply::Text("separate task completed"))
+        .send(Reply::Tool(
+            "send_message",
+            serde_json::json!({"to":"main","message":"for later","wake":false}),
+        ))
         .unwrap();
+    let worker = next_call(&mut calls).await;
+    assert_ne!(worker.request.turn, turn);
+    let note = session.pending_inputs("main").unwrap().pop().unwrap().input;
+    assert_eq!(note.timing, InputTiming::NextTurn);
+    assert_eq!(note.activation, Activation::Enqueue);
     worker
         .response
         .send(Reply::Text("verification complete"))
         .unwrap();
+    let result = next_call(&mut calls).await;
+    assert_eq!(turn, result.request.turn);
+    let body = result.request.body.to_string();
+    assert_eq!(1, body.matches("verification complete").count());
+    assert!(!body.contains("for later"));
+    assert!(!body.contains("defer this separate task"));
+    assert!(
+        session
+            .agent("main")
+            .unwrap()
+            .pending_delegations
+            .is_empty()
+    );
+    result.response.send(Reply::Text("verified")).unwrap();
+    let later = next_call(&mut calls).await;
+    assert!(later.request.turn > turn);
+    assert!(
+        later
+            .request
+            .body
+            .to_string()
+            .contains("defer this separate task")
+    );
+    later
+        .response
+        .send(Reply::Text("separate task completed"))
+        .unwrap();
+    ready(&session, AgentStatus::Idle).await;
     session.close().await.unwrap();
 }

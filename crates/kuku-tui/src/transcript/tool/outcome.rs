@@ -187,7 +187,11 @@ impl Outcome {
 
 fn agent_receipt(structured: &Value) -> Option<Receipt> {
     let agent = structured["agent"].as_str()?;
-    let command_id = structured["command_id"].as_str()?;
+    let command_id = if structured["result_delivery"] == "automatic" {
+        structured["request"].as_str()?
+    } else {
+        structured["command_id"].as_str()?
+    };
     let event_id = structured["event_id"].as_u64()?;
     if agent.is_empty() || command_id.is_empty() || event_id == 0 {
         return None;

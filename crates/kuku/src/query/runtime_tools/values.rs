@@ -134,7 +134,7 @@ pub(super) fn prepare_handoff(
     let values = Vec::<SelectedValue>::deserialize(values)?;
     if values.len() > MAX_INPUT_VALUES {
         return Err(Error::InvalidArgument(format!(
-            "send_message can share at most {MAX_INPUT_VALUES} outputs"
+            "values can include at most {MAX_INPUT_VALUES} outputs"
         )));
     }
     let selectors = values
@@ -145,11 +145,18 @@ pub(super) fn prepare_handoff(
         })
         .collect::<Vec<_>>();
     let references = session.pin_output_selectors(agent, turn, &selectors)?;
+    let mut seen = std::collections::HashSet::new();
     for (input, actual) in values.iter().zip(&references) {
+        if !seen.insert(&actual.id) {
+            return Err(Error::InvalidArgument(format!(
+                "output '{}' occurs more than once in values",
+                actual.id
+            )));
+        }
         if let SelectedValue::Reference(expected) = input {
             if expected != actual {
                 return Err(Error::InvalidArgument(format!(
-                    "send_message reference '{}' must match the entire captured extent",
+                    "output reference '{}' must match the entire captured extent",
                     actual.id
                 )));
             }
@@ -157,14 +164,6 @@ pub(super) fn prepare_handoff(
     }
     args["values"] = serde_json::to_value(references)?;
     Ok(())
-}
-
-pub(super) fn handoff_values(args: &Value) -> Result<Vec<OutputReference>> {
-    args.get("values")
-        .map(Vec::<OutputReference>::deserialize)
-        .transpose()
-        .map(|values| values.unwrap_or_default())
-        .map_err(Into::into)
 }
 
 #[derive(Default, Deserialize)]

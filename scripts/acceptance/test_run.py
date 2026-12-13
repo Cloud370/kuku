@@ -692,6 +692,24 @@ class AcceptanceTests(unittest.TestCase):
         with mock.patch.object(ACCEPTANCE.os, "name", "posix"):
             self.assertNotIn("--test-threads=1", ACCEPTANCE.selected_commands("contract")[0])
 
+    def test_since_selects_the_same_packages_for_lint_and_contract(self):
+        args = ["run.py", "--output", str(self.directory), "--run-id", "focused", "integration", "--since", "HEAD"]
+        changed = ("crates/kuku-tui/src/transcript/window.rs",)
+        with mock.patch.object(sys, "argv", args), \
+                mock.patch.object(ACCEPTANCE, "tree_state", return_value={}), \
+                mock.patch.object(ACCEPTANCE, "changed_paths", return_value=changed) as paths, \
+                mock.patch.object(ACCEPTANCE, "capture", return_value={"exit_code": 0, "timed_out": False}) as capture, \
+                mock.patch("builtins.print"):
+            self.assertEqual(ACCEPTANCE.main(), 0)
+        paths.assert_called_once_with("HEAD", worktree=ACCEPTANCE.ROOT)
+        fmt, clippy, contract = [call.args[0] for call in capture.call_args_list]
+        self.assertEqual("fmt", fmt[1])
+        for command in (clippy, contract):
+            packages = [command[i+1] for i, arg in enumerate(command) if arg == "-p"]
+            self.assertEqual({"kuku-tui", "kuku-cli", "kuku-app"}, set(packages))
+            self.assertIn("kuku/test_support", command)
+            self.assertNotIn("--workspace", command)
+
     def test_contract_failure_is_not_hidden_after_all_test_targets_run(self):
         args = ["run.py", "--output", str(self.directory), "--run-id", "failed-contract", "contract"]
         failed = {"exit_code": 101, "timed_out": False}
@@ -715,8 +733,14 @@ class AcceptanceTests(unittest.TestCase):
         version_log = self.directory / "version.log"
         version_log.write_text("kuku 0.1.0-alpha.6 (1234567)\n", encoding="utf-8")
 
-        def capture(_command, _directory, _label, **_options):
-            return {"log": str(version_log), "exit_code": 0, "timed_out": False}
+        cargo_log = self.directory / "cargo.log"
+        cargo_log.write_text(json.dumps({"reason": "compiler-artifact", "executable": str(bridge),
+                                         "target": {"name": "interactive_pty", "kind": ["test"]},
+                                         "profile": {}, "features": [], "fresh": True}))
+
+        def capture(_command, _directory, label, **_options):
+            log = cargo_log if label == "native-pty-build" else version_log
+            return {"log": str(log), "exit_code": 0, "timed_out": False}
 
         for selection, scenario, timeout in (
             ([], "full", 900),
@@ -725,7 +749,7 @@ class AcceptanceTests(unittest.TestCase):
         ):
             with self.subTest(scenario=scenario):
                 args = ACCEPTANCE.parser().parse_args([
-                    "interactive", "--binary", str(binary), "--bridge-cache", str(bridge),
+                    "interactive", "--binary", str(binary), "--scope", "workspace",
                     "--scratch-base", str(self.directory), *selection,
                 ])
                 record = {}
@@ -757,23 +781,48 @@ class AcceptanceTests(unittest.TestCase):
             self.assertEqual(env["CARGO_TARGET_DIR"], str(ACCEPTANCE.ROOT / "target"))
             self.assertEqual(os.environ["CARGO_TARGET_DIR"], "/shared-target")
 
-    def test_workspace_cargo_output_preserves_the_native_helper_identity(self):
+    def test_source_interactive_reuses_the_app_built_with_the_helper(self):
+        app, bridge = self.directory / "app", self.directory / "bridge"
+        app.write_bytes(b"debug app")
+        bridge.write_bytes(b"native PTY fixture")
         profile = {"opt_level": "0", "debuginfo": 2, "test": True}
-        helper = {"reason": "compiler-artifact", "executable": "/build/native-helper",
+        helper = {"reason": "compiler-artifact", "executable": str(bridge),
                   "target": {"name": "interactive_pty", "kind": ["test"]},
                   "profile": profile, "features": ["default"], "fresh": True}
-        application = {"reason": "compiler-artifact", "executable": "/build/kuku",
+        application = {"reason": "compiler-artifact", "executable": str(app),
                        "target": {"name": "kuku", "kind": ["bin"]}}
         log = self.directory / "cargo.log"
         log.write_text("\n".join(json.dumps(item) for item in (helper, application)))
-        self.assertEqual(ACCEPTANCE.pty_artifact(log), Path(helper["executable"]))
-        self.assertEqual(ACCEPTANCE.pty_build(log), helper)
+        self.assertEqual(ACCEPTANCE.pty_artifact(log), bridge)
+        for case, options, packages in (
+            ("statusline", [], ["-p", "kuku-app"]),
+            ("browser", [], ["-p", "kuku-app"]),
+            ("paste", ["--scope", "sdk"], ["-p", "kuku", "-p", "kuku-app"]),
+            ("statusline", ["--scope", "terminal"], ACCEPTANCE.cargo_args("terminal")),
+            ("paste,browser", ["--scope", "workspace", "--embedded-web-assets"], ["--workspace"]),
+        ):
+            args = ACCEPTANCE.parser().parse_args(["interactive", "--cases", case, "--scratch-base", str(self.directory), *options])
+            record = {}
+            with mock.patch.object(ACCEPTANCE, "capture", return_value={
+                "log": str(log), "exit_code": 0, "timed_out": False,
+            }) as capture:
+                ACCEPTANCE.run_interactive(args, self.directory, record)
+            commands = [call.args[0] for call in capture.call_args_list]
+            build, = [command for command in commands if command[0] == "cargo"]
+            start = build.index("--timings") + 1
+            self.assertEqual(packages, build[start:start + len(packages)])
+            self.assertIn("interactive_pty", build)
+            self.assertEqual("browser" in case, "kuku-app/embedded-web-assets" in build)
+            self.assertEqual(case == "browser", any(command[0].startswith("npm") for command in commands))
+            self.assertEqual("debug", record["input"]["profile"])
+            self.assertEqual(ACCEPTANCE.config_record(app)["sha256"], record["binary"]["sha256"])
+            self.assertEqual(ACCEPTANCE.config_record(bridge)["sha256"], record["bridge"]["sha256"])
 
     def test_cargo_binary_cannot_be_used_as_the_native_helper(self):
         log = self.directory / "cargo.log"
         log.write_text(json.dumps({"reason": "compiler-artifact", "executable": "/build/decoy",
                                   "target": {"name": "interactive_pty", "kind": ["bin"]}}))
-        with self.assertRaisesRegex(ValueError, "native PTY test helper"):
+        with self.assertRaisesRegex(ValueError, "test target interactive_pty"):
             ACCEPTANCE.pty_artifact(log)
 
     def test_release_archives_only_extract_the_binary(self):

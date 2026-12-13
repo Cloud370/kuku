@@ -255,7 +255,7 @@ pub struct RuntimeLimits {
     pub workspace_io: WorkspaceIoLimits,
     /// Maximum agents retained by this session.
     pub max_agents: usize,
-    /// Maximum delivered inputs waiting for one agent.
+    /// Maximum queued submissions per Agent, excluding a matching answer and runtime outcomes.
     pub max_pending_inputs: usize,
     /// Maximum UTF-8 bytes in one input.
     pub max_input_bytes: usize,
@@ -467,42 +467,85 @@ pub struct AgentConfig {
     pub tools: Option<Vec<String>>,
 }
 
-/// Trusted origin of an input or tool invocation.
+/// Terminal outcome of a delegated request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationStatus {
+    /// The recipient finished its turn normally.
+    Completed,
+    /// The recipient could not complete its turn.
+    Failed,
+    /// Execution was cancelled.
+    Cancelled,
+    /// The request was withdrawn before acceptance.
+    Withdrawn,
+}
+
+impl std::fmt::Display for DelegationStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Withdrawn => "withdrawn",
+        })
+    }
+}
+
+/// Trusted origin and purpose of an input or tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "identity", rename_all = "snake_case")]
 pub enum InputSource {
-    /// Input submitted by the embedding host or local user.
+    /// A person using an interactive client.
+    User,
+    /// Input submitted by the embedding host.
     Host(String),
-    /// Input sent through an agent's authorized tool boundary.
-    Agent(String),
     /// Input submitted by a host's external event adapter.
     External(String),
+    /// An ordinary message from another agent.
+    Agent(String),
+    /// A runtime notification about a background job.
+    Job(String),
+    /// A task sent by the delegating agent.
+    Delegation {
+        /// Address of the delegating agent.
+        agent: String,
+        /// Stable identifier of this delegation.
+        request: String,
+    },
+    /// The runtime's terminal delivery for a delegated task.
+    Result {
+        /// Address of the agent that received the task.
+        agent: String,
+        /// Stable identifier of the original delegation.
+        request: String,
+        /// How the delegated task ended.
+        status: DelegationStatus,
+    },
 }
 
 impl InputSource {
-    const SESSION_JOB: &str = "session_job";
-
-    pub(super) fn session_job() -> Self {
-        Self::External(Self::SESSION_JOB.into())
+    /// Whether the origin is a person.
+    pub fn is_user(&self) -> bool {
+        matches!(self, Self::User)
     }
 
-    pub(crate) fn is_job_delivery(&self) -> bool {
-        matches!(self, Self::External(source) if source == Self::SESSION_JOB)
+    /// Whether the runtime delivered a background job notification.
+    pub fn is_job_delivery(&self) -> bool {
+        matches!(self, Self::Job(_))
     }
 
-    pub(crate) fn message_text(&self, text: String) -> String {
-        if self.is_job_delivery() {
-            let text = text.replace('&', "&amp;").replace('<', "&lt;");
-            format!("<kuku_job_result>\n{text}\n</kuku_job_result>")
-        } else {
-            text
-        }
+    pub(super) fn is_outcome(&self) -> bool {
+        matches!(self, Self::Job(_) | Self::Result { .. })
     }
 
-    pub(crate) fn agent_address(&self) -> Option<&str> {
+    /// Address of the agent that sent the message or produced the result.
+    pub fn agent_address(&self) -> Option<&str> {
         match self {
-            Self::Agent(address) => Some(address),
-            Self::Host(_) | Self::External(_) => None,
+            Self::Agent(agent) | Self::Delegation { agent, .. } | Self::Result { agent, .. } => {
+                Some(agent)
+            }
+            Self::User | Self::Host(_) | Self::External(_) | Self::Job(_) => None,
         }
     }
 }
@@ -562,7 +605,7 @@ pub struct Input {
 }
 
 impl Input {
-    /// Create an input from a trusted local host.
+    /// Create an input from a user.
     pub fn new(
         command_id: impl Into<String>,
         target: impl Into<String>,
@@ -570,7 +613,7 @@ impl Input {
     ) -> Self {
         Self {
             command_id: command_id.into(),
-            source: InputSource::Host("local".into()),
+            source: InputSource::User,
             target: target.into(),
             text: text.into(),
             images: Vec::new(),
@@ -885,6 +928,15 @@ impl ModelRequestRoute {
     }
 }
 
+/// The one delegated request currently assigned to a recipient.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAssignment {
+    /// Address that must receive the result.
+    pub sender: String,
+    /// Stable identifier of this request.
+    pub request: String,
+}
+
 /// Queryable state of an agent without consuming its output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSnapshot {
@@ -901,6 +953,12 @@ pub struct AgentSnapshot {
     pub status: AgentStatus,
     /// Number of delivered inputs awaiting acceptance.
     pub pending_inputs: usize,
+    /// Incoming delegation being handled, including waits for a decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<AgentAssignment>,
+    /// Outstanding request IDs and their recipients, until each result is admitted.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pending_delegations: std::collections::BTreeMap<String, String>,
     /// Number of background Jobs still running for this Agent.
     #[serde(default)]
     pub running_jobs: usize,

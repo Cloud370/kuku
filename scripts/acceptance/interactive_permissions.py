@@ -97,18 +97,17 @@ def exercise_permissions(client, workspace, outside):
 
         child_task = "Create a file from the worker's own directory"
         terminal.submit("Use an Agent with a separate workspace")
-        client.provider.next("Use an Agent with a separate workspace").tool(
-            "create_agent", "create-worker", address="worker", workspace=str(outside),
-            tools=["write_file"],
+        parent, child, request = client.provider.delegate(
+            client.provider.next("Use an Agent with a separate workspace"), "worker", child_task,
+            workspace=str(outside), tools=["write_file"],
         )
-        client.provider.next("create-worker").tool(
-            "send_message", "send-to-worker", to="worker", message=child_task
-        )
-        first, second = client.provider.next(), client.provider.next()
-        child, parent = (first, second) if "send-to-worker" in json.dumps(second.request) else (second, first)
-        child.expect(child_task).tool("write_file", "worker-write", path="child.txt", content="worker result")
-        parent.text("The worker has its own directory.")
+        assert [tool["name"] for tool in child.request["tools"]] == ["write_file"]
+        child.tool("write_file", "worker-write", path="child.txt", content="worker result")
+        parent.text("Checking the worker's directory.")
         client.provider.next("worker-write").text("The worker file is ready.")
+        client.provider.delegation_result("worker", request, "The worker file is ready.").text(
+            "The worker has its own directory."
+        )
         eventually("the delegated file to land in the Agent's directory", lambda: (outside / "child.txt").exists())
         assert (outside / "child.txt").read_text(encoding="utf-8") == "worker result"
         assert not (workspace / "child.txt").exists()

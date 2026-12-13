@@ -11,6 +11,7 @@ from interactive_fixture import (
     has_standalone_assistant_rail, page_up_after_rendered_resize, rendered_running_transcript,
     wait_for_resized_transcript,
 )
+from interactive_intent import assistant_lines
 from interactive_rendering import (
     click_queued_input,
     has_selected_queued_input,
@@ -21,6 +22,20 @@ from interactive_rendering import (
 
 
 class AcceptanceCaseTests(unittest.TestCase):
+    def test_intent_reads_only_the_last_assistant_card(self):
+        screen = """   ╭─ Assistant ──────────╮
+   │ Reviewing.          │
+   ╰─────────────────────╯
+   ╭─ Agent reviewer · Result · completed · request-1 ─╮
+   │ Child answer                                      │
+   ╰───────────────────────────────────────────────────╯
+   ╭─ Assistant   View thinking › ─╮
+   │ Final answer                  │
+   ╰─ Turn 1   3s · 1 tool ────────╯
+   │  ⢎⡱ Finished"""
+        self.assertEqual(["Final answer"], assistant_lines(screen))
+        self.assertEqual([], assistant_lines("╭─ Agent reviewer ─╮\n│ Child answer │\n╰──────╯"))
+
     def test_agent_picker_ignores_activity_repaint_until_selection_moves(self):
         terminal = Mock()
         terminal.request.side_effect = [

@@ -384,7 +384,7 @@ impl Session {
         if let Some(received) = inputs
             .iter()
             .rev()
-            .find(|d| matches!(d.input.source, InputSource::Host(_)))
+            .find(|d| matches!(d.input.source, InputSource::User | InputSource::Host(_)))
             .and_then(|d| d.received_ms)
         {
             facts["latest_user_input_age_ms"] = now.saturating_sub(received).max(0).into();
@@ -872,7 +872,7 @@ impl Session {
         }
         Input {
             command_id: format!("{JOB_DELIVERY_PREFIX}{}", job.id),
-            source: InputSource::session_job(),
+            source: InputSource::Job(job.id.clone()),
             target: job.agent.clone(),
             text,
             activation: Activation::Wake,

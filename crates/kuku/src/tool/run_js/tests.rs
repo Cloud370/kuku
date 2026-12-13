@@ -1,4 +1,5 @@
 mod command_output;
+mod timers;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -108,6 +109,35 @@ async fn script_syntax_errors_locate_user_code_before_any_host_action() {
             output.model_content
         );
         assert!(facts(&output).actions.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn unsupported_apis_point_to_only_available_alternatives() {
+    for code in [
+        "import fs from 'node:fs';",
+        "return await import('node:fs');",
+        "return require('fs');",
+        "return process.cwd();",
+        "return fetch('https://example.invalid/');",
+    ] {
+        let output = run(
+            code,
+            TestHost {
+                operations: vec![ScriptOperation::ReadFile],
+                callback: |_, _| async { panic!("no host work expected") },
+            },
+            WorkspaceScriptLimits::default(),
+        )
+        .await;
+        assert_eq!("error", output.status);
+        assert!(
+            output.model_content.contains("run_js has no import"),
+            "{code}: {}",
+            output.model_content
+        );
+        assert!(output.model_content.contains("tools.read_file"));
+        assert!(!output.model_content.contains("run_command"));
     }
 }
 

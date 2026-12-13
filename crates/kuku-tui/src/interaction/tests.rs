@@ -4,9 +4,9 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use kuku_client::{
-    Acknowledgement, Action, HistoryEntry, HistoryKind, Input, InputSource, InputStatus,
-    InputTiming, JobSnapshot, JobStatus, NamedValue, NamedValueKind, NamedValueSource,
-    OutputReference, Receipt, Timing,
+    Acknowledgement, Action, HistoryEntry, HistoryKind, Input, InputStatus, InputTiming,
+    JobSnapshot, JobStatus, NamedValue, NamedValueKind, NamedValueSource, OutputReference, Receipt,
+    Timing,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -72,6 +72,7 @@ pub(super) fn insert_message(
             turn: Some(3),
             kind,
             text: Some(text.to_owned()),
+            source: (kind == HistoryKind::User).then_some(kuku_client::InputSource::User),
             turn_summary: None,
             details,
         },
@@ -484,7 +485,6 @@ fn queued_receipt_before_snapshot(text: &str) -> (App, Box<kuku_client::Snapshot
         }),
     ));
     let mut input = Input::new(command.command_id, "main", text);
-    input.source = InputSource::Host("http".into());
     input.timing = InputTiming::NextTurn;
     let snapshot = serde_json::from_value(json!({
         "session_id":app.active.session,"workspace":app.workspace,"cursor":7,
@@ -912,22 +912,22 @@ fn escape_from_running_history_focus_returns_to_composer_before_interrupting() {
 fn agent_cards(app: &mut App) {
     for (index, mut event) in [
         json!({
-            "type":"tool_call", "tool":"create_agent", "tool_call_id":"create",
-            "args":{"address":"reviewer","instructions":"Inspect documentation\nUse precise citations"}
+            "type":"tool_call", "tool":"delegate", "tool_call_id":"create",
+            "args":{"name":"reviewer","task":"Review the CLI\nList failing cases","instructions":"Inspect documentation\nUse precise citations"}
         }),
         json!({
             "type":"tool_result", "tool_call_id":"create", "status":"ok",
-            "summary":"Session operation committed",
-            "structured":{"agent":"reviewer","command_id":"tool:main:7:create","event_id":1}
+            "summary":"session operation committed",
+            "structured":{"agent":"reviewer","request":"review-1","result_delivery":"automatic","event_id":1}
         }),
         json!({
-            "type":"tool_call", "tool":"send_message", "tool_call_id":"send",
-            "args":{"to":"reviewer","message":"Review the CLI\nList failing cases"}
+            "type":"tool_call", "tool":"list_agents", "tool_call_id":"check",
+            "args":{}
         }),
         json!({
-            "type":"tool_result", "tool_call_id":"send", "status":"ok",
-            "summary":"Session operation committed",
-            "structured":{"agent":"reviewer","command_id":"tool:main:7:send","event_id":3}
+            "type":"tool_result", "tool_call_id":"check", "status":"ok",
+            "summary":"session operation committed",
+            "structured":[{"address":"reviewer","status":"running"}]
         }),
     ].into_iter().enumerate() {
         event["id"] = json!(index + 1);
@@ -954,7 +954,7 @@ fn control_o_expands_and_collapses_agent_previews_together() {
     let mut app = connected_app();
     agent_cards(&mut app);
     let automatic = transcript_text(&mut app);
-    assert!(automatic.contains("▾ Timeline") && automatic.contains("▸ Created"));
+    assert!(automatic.contains("▾ Timeline") && automatic.contains("▸ Delegated"));
     assert!(
         !automatic.contains("Use precise citations") && !automatic.contains("List failing cases")
     );
@@ -966,7 +966,7 @@ fn control_o_expands_and_collapses_agent_previews_together() {
     app.key(details);
     let collapsed = transcript_text(&mut app);
     assert!(
-        collapsed.contains("▸ Timeline") && !collapsed.contains("▸ Created"),
+        collapsed.contains("▸ Timeline") && !collapsed.contains("▸ Delegated"),
         "{collapsed}"
     );
     assert!(
@@ -1020,7 +1020,7 @@ fn double_escape_selects_in_place_and_escape_cancels_the_edit() {
     let mut app = connected_app();
     app.pane_mut().exists = true;
     let entry: kuku_client::HistoryEntry = serde_json::from_value(serde_json::json!({
-        "type": "user", "id": 17, "agent": "main", "turn": 4, "text": "original prompt"
+        "type": "user","source":{"kind":"user"}, "id": 17, "agent": "main", "turn": 4, "text": "original prompt"
     }))
     .unwrap();
     app.pane_mut()

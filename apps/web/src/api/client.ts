@@ -57,8 +57,8 @@ function jsonSignal(signal?: AbortSignal) {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-export async function get<T>(path: string, signal?: AbortSignal, authenticated = true): Promise<T> {
-  const response = await request(path, { signal: jsonSignal(signal) }, authenticated);
+export async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const response = await request(path, { signal: jsonSignal(signal) });
   return response.json() as Promise<T>;
 }
 

@@ -3,7 +3,7 @@ use ratatui::text::Line;
 use serde_json::Value;
 
 use crate::markup::{LinkDestination, wrap_bounded};
-use crate::text::{cap, shorten, single_line};
+use crate::text::cap;
 use crate::theme::{ACCENT, MIN_TRANSCRIPT_INDENT_WIDTH, MUTED, TRANSCRIPT_INDENT, WARNING};
 
 mod agent;
@@ -634,7 +634,7 @@ impl Clone for Record {
 }
 
 impl Record {
-    fn from_entry(entry: HistoryEntry) -> Option<Self> {
+    fn from_entry(mut entry: HistoryEntry) -> Option<Self> {
         let mut key = Key::Event(entry.id);
         let mut text = capped(entry.text.as_deref(), MAX_BODY_BYTES);
         let reasoning_preview = capped(
@@ -658,6 +658,7 @@ impl Record {
             .then(|| entry.details.get("request")?["tool_call_id"].as_str())
             .flatten()
             .map(str::to_owned);
+        let timing = CardTiming::from_entry(&entry);
         let body = match entry.kind {
             HistoryKind::User => Body::User {
                 steering: entry
@@ -665,11 +666,12 @@ impl Record {
                     .get("steering")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                sender: entry
+                source: entry.source?,
+                values: entry
                     .details
-                    .get("from")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                    .remove("values")
+                    .and_then(|values| serde_json::from_value(values).ok())
+                    .unwrap_or_default(),
                 text,
             },
             HistoryKind::Assistant if text.trim().is_empty() && reasoning_preview.is_empty() => {
@@ -743,7 +745,7 @@ impl Record {
             key,
             turn: entry.turn,
             turn_number: entry.details.get("turn_number").and_then(Value::as_u64),
-            timing: CardTiming::from_entry(&entry),
+            timing,
             owner: (!entry.agent.is_empty()).then_some(entry.agent),
             execution_id,
             position: Some(entry.id),
@@ -922,20 +924,18 @@ impl Record {
         {
             let mut lines = match &self.body {
                 Body::User {
-                    sender,
+                    source,
                     text,
                     steering,
+                    ..
                 } => {
-                    let title = match sender {
-                        Some(sender) => shorten(
-                            &format!("From {}", single_line(sender)),
-                            width.saturating_sub(usize::from(body_inset(width))),
-                        ),
-                        None if *steering => self.turn_number.map_or_else(
+                    let title = if *steering && source.is_user() {
+                        self.turn_number.map_or_else(
                             || "You · Steer".to_owned(),
                             |number| format!("You · Steer · Turn {number}"),
-                        ),
-                        None => "You".to_owned(),
+                        )
+                    } else {
+                        crate::text::input_label(source, "You")
                     };
                     render_user(&title, text, width, user_turn.filter(|_| !steering))
                 }

@@ -259,7 +259,7 @@ mod tests {
             selection,
             snapshot,
             serde_json::from_value(json!({
-                "entries":[{"id":10,"agent":"main","type":"user","turn":5,
+                "entries":[{"id":10,"agent":"main","type":"user","source":{"kind":"user"},"turn":5,
                     "text":"[Image #1]","has_images":true}],
                 "rewind_groups":[],
                 "next_before":null,
@@ -434,8 +434,8 @@ mod tests {
         }))
         .unwrap();
         let histories = serde_json::from_value(json!([
-            {"id":4,"agent":"main","type":"user","turn":1,"text":text},
-            {"id":14,"agent":"main","type":"user","turn":13,"text":text},
+            {"id":4,"agent":"main","type":"user","source":{"kind":"user"},"turn":1,"text":text},
+            {"id":14,"agent":"main","type":"user","source":{"kind":"user"},"turn":13,"text":text},
         ]))
         .unwrap();
         reopened.update(Update::Loaded(

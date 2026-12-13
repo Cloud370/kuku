@@ -8,7 +8,8 @@ use super::tool::Tool;
 #[derive(Debug, Clone)]
 pub(super) enum Body {
     User {
-        sender: Option<String>,
+        source: kuku_client::InputSource,
+        values: Vec<kuku_client::OutputReference>,
         steering: bool,
         text: String,
     },

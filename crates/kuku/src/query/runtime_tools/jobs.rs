@@ -25,7 +25,7 @@ pub(super) fn list_definition() -> ToolDefinition {
 pub(super) fn wait_definition() -> ToolDefinition {
     let mut tool = super::definition(
         "wait_job",
-        "Subscribe to the terminal result of one Session Job when your next action needs that result. The Session delivers completion automatically. For a progress question, answer from current status and elapsed time. New messages or another Job outcome can end this wait early. A terminal result includes its status and bounded completion receipt.",
+        "Wait for a Session Job by job_id only. For delegate requests, reply in plain text without tools. The Session delivers completion automatically. For a progress question, answer from current status and elapsed time. New messages or another Job outcome can end this wait early. A terminal result includes its status and bounded completion receipt.",
         job_schema(),
     );
     tool.read_only = true;
@@ -110,7 +110,7 @@ pub(in crate::query) async fn control(
     })
 }
 
-pub(super) fn wait_snapshot(target: Value) -> ToolResultEnvelope {
+fn wait_snapshot(target: Value) -> ToolResultEnvelope {
     let facts = json!({"kind":"wait_snapshot","target":target});
     ToolResultEnvelope::ok(
         "Current status for the user's follow-up",
@@ -121,7 +121,7 @@ pub(super) fn wait_snapshot(target: Value) -> ToolResultEnvelope {
     )
 }
 
-pub(super) fn wait_yielded(
+fn wait_yielded(
     target: Value,
     source: crate::InputSource,
     completed_job: Option<String>,

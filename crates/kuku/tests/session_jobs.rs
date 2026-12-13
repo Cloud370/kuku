@@ -160,7 +160,7 @@ async fn promoted_commands_and_scripts_expire_and_deliver_once_without_polling()
                     message["role"] == "user"
                         && message["content"]
                             .as_str()
-                            .is_some_and(|text| text.starts_with("<kuku_job_result>"))
+                            .is_some_and(|text| text.starts_with("<kuku_job_result id="))
                 })
                 .count(),
             1
@@ -766,7 +766,7 @@ async fn same_script_keeps_one_command_capture_across_foreground_and_automatic_j
             body["messages"].as_array()?.iter().find_map(|message| {
                 message["content"]
                     .as_str()
-                    .filter(|text| text.starts_with("<kuku_job_result>"))
+                    .filter(|text| text.starts_with("<kuku_job_result id="))
             })
         })
         .expect("the Job result should reach the model as marked feedback");
@@ -776,7 +776,7 @@ async fn same_script_keeps_one_command_capture_across_foreground_and_automatic_j
     assert_eq!(0, agent.running_jobs);
     assert_eq!(Some(STEERING), agent.admitted_task.as_deref());
     let job_input = slow_session.events(0, 512).unwrap().into_iter().find(|event| matches!(
-        &event.payload, EventPayload::MessageUser { job_delivery: true, text, .. } if text == wake
+        &event.payload, EventPayload::MessageUser { source: kuku::InputSource::Job(job), text, .. } if job == id && text.starts_with(&format!("Job {id} ("))
     )).expect("the durable event should identify the Job delivery");
     assert!(
         slow_session
@@ -821,7 +821,7 @@ async fn failed_job_delivery_keeps_the_retained_output_id_when_truncated() {
         .iter()
         .flat_map(|body| body["messages"].as_array().unwrap())
         .filter_map(|message| message["content"].as_str())
-        .find(|text| text.starts_with("<kuku_job_result>"))
+        .find(|text| text.starts_with("<kuku_job_result id="))
         .expect("model should receive the Job delivery");
     assert!(delivery.contains("Job preview truncated."));
     assert!(delivery.contains(&format!("Output: {output_id} ")));

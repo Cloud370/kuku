@@ -199,19 +199,23 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
         } else {
             hints.push_str(&format!("{} select", Shortcut::QUEUE.label));
         }
-        if selected_id.map_or_else(
-            || {
-                rows.iter().any(|row| {
-                    row.agent_sender.is_none()
-                        && row.status == SubmissionStatus::Queued
-                        && app.queue_input_editable(&row.id)
-                })
-            },
-            |id| app.queue_input_editable(id),
-        ) {
+        let selected = |row: &&DeliveryRow| {
+            row.status == SubmissionStatus::Queued && selected_id.is_none_or(|id| id == row.id)
+        };
+        if rows
+            .iter()
+            .filter(selected)
+            .any(|row| row.source.is_user() && app.queue_input_editable(&row.id))
+        {
             hints.push_str(" · E edit");
         }
-        hints.push_str(" · Del remove");
+        if rows
+            .iter()
+            .filter(selected)
+            .any(|row| kuku_client::can_withdraw_input(&row.source))
+        {
+            hints.push_str(" · Del remove");
+        }
         if action_control.is_none() && !separate_hints {
             title.push_str(" · ");
             title.push_str(&hints);
@@ -339,10 +343,7 @@ fn message(
     } else {
         emphasis(MUTED)
     };
-    let sender = row.agent_sender.as_deref().map_or_else(
-        || "You".to_owned(),
-        |agent| format!("Agent {}", single_line(agent)),
-    );
+    let sender = crate::text::input_label(&row.source, "You");
     let heading = if stale {
         format!("{sender} · No longer queued")
     } else {

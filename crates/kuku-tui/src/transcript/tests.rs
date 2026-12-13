@@ -10,6 +10,7 @@ fn response(id: u64, body: String) -> HistoryEntry {
         turn: Some(1),
         kind: HistoryKind::Assistant,
         text: Some(body),
+        source: None,
         turn_summary: None,
         details: [("turn_number".into(), json!(1))].into_iter().collect(),
     }
@@ -225,6 +226,7 @@ fn rewind_picker_uses_display_turn_number_and_keeps_event_identity() {
             turn: Some(23),
             kind: HistoryKind::User,
             text: Some("selected prompt".into()),
+            source: Some(kuku_client::InputSource::User),
             turn_summary: None,
             details: [("turn_number".into(), json!(2))].into_iter().collect(),
         }],
@@ -318,6 +320,7 @@ fn retry_stop_and_explicit_error_code_remain_readable_in_history() {
         turn: Some(2),
         kind: HistoryKind::Retry,
         text: None,
+        source: None,
         turn_summary: None,
         details: [(
             "retry".into(),
@@ -336,6 +339,7 @@ fn retry_stop_and_explicit_error_code_remain_readable_in_history() {
         turn: Some(2),
         kind: HistoryKind::Error,
         text: Some("connection reset".into()),
+        source: None,
         turn_summary: None,
         details: [("code".into(), json!("transport"))].into_iter().collect(),
     };
@@ -365,6 +369,7 @@ fn unknown_error_text_is_not_reclassified_by_message_content() {
         turn: Some(3),
         kind: HistoryKind::Error,
         text: Some("authentication failed while contacting a service".into()),
+        source: None,
         turn_summary: None,
         details: [("code".into(), json!("unknown"))].into_iter().collect(),
     };
@@ -697,6 +702,7 @@ fn roles_and_file_details_are_readable_without_styles_at_narrow_widths() {
     let mut transcript = Transcript::default();
     let mut question = response(1, "看一下 e\u{301} 👩‍💻".into());
     question.kind = HistoryKind::User;
+    question.source = Some(kuku_client::InputSource::User);
     transcript.apply(question, None);
     transcript.apply(response(2, "我来检查".into()), None);
     transcript.apply(
@@ -923,6 +929,7 @@ fn history_page_join_only_marks_genuine_turn_boundaries_and_preserves_the_anchor
 
     let mut first_message = response(8, "Inspect the file".into());
     first_message.kind = HistoryKind::User;
+    first_message.source = Some(kuku_client::InputSource::User);
     first_message.turn = Some(6);
     let mut older_step = response(12, "Earlier model step".into());
     older_step.turn = Some(6);

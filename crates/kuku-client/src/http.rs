@@ -7,12 +7,12 @@ use url::Url;
 use wreq::header::HeaderValue;
 use wreq::{Method, RequestBuilder, Response};
 
-use crate::local::{LocalError, LocalService, SESSION_PROTOCOL_VERSION};
+use crate::local::{LocalError, LocalService};
 use crate::subscription::SubscriptionScope;
 use crate::{
     Acknowledgement, AgentConfig, AgentSummary, ApiError, Command, EventPage, HistoryDestinations,
     HistoryPage, JobSnapshot, MessageDraft, ModelDefaultPlan, NamedValue, NamedValueSource,
-    OutputChunk, RewindGroupPage, SessionSummary, Snapshot, Subscription, Target,
+    OutputChunk, RewindGroupPage, ServiceStatus, SessionSummary, Snapshot, Subscription, Target,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,18 +46,6 @@ pub enum Error {
     /// The service response did not satisfy the protocol.
     #[error("invalid service response: {0}")]
     Protocol(String),
-    /// A managed or explicit service uses another Session protocol revision.
-    #[error(
-        "Session protocol {client} is required, but server {version} uses protocol {server}; check `kuku server status` and restart the managed service or upgrade the remote service"
-    )]
-    ProtocolVersion {
-        /// Protocol used by this client.
-        client: u32,
-        /// Protocol reported by the service.
-        server: u32,
-        /// Server build version.
-        version: String,
-    },
     /// The local filesystem, including pending-command storage, was unavailable.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -79,7 +67,6 @@ impl Error {
             | Self::Transport(_)
             | Self::HttpStatus(_)
             | Self::Protocol(_)
-            | Self::ProtocolVersion { .. }
             | Self::Io(_)
             | Self::PendingConflict(_)
             | Self::ObservationEnded => None,
@@ -114,19 +101,6 @@ pub struct Client {
     endpoint: Url,
     authorization: HeaderValue,
     http: wreq::Client,
-}
-
-/// Build and protocol versions published by the connected service.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Health {
-    /// Service build identity.
-    pub version: String,
-    /// Session protocol version, or zero for an older service without a declared version.
-    #[serde(default)]
-    pub protocol_version: u32,
-    /// Management protocol version, or zero if absent.
-    #[serde(default)]
-    pub management_version: u32,
 }
 
 impl Client {
@@ -167,7 +141,7 @@ impl Client {
         })
     }
 
-    /// Discover or launch a compatible service over an authenticated loopback connection.
+    /// Discover or launch a managed service over an authenticated loopback connection.
     pub async fn local(service: &LocalService) -> Result<Self, Error> {
         let connection = service.connect().await?;
         Self::remote(connection.endpoint(), connection.token())
@@ -178,9 +152,9 @@ impl Client {
         self.endpoint.as_str()
     }
 
-    /// Query published versions without requiring Session protocol compatibility.
-    pub async fn health(&self) -> Result<Health, Error> {
-        self.get(["health"], &()).await
+    /// Read the authenticated service identity and active work.
+    pub async fn service_status(&self) -> Result<ServiceStatus, Error> {
+        self.get(["service", "status"], &()).await
     }
 
     /// Read the workspace's saved tool permission preference.
@@ -229,19 +203,6 @@ impl Client {
             },
         )
         .await
-    }
-
-    /// Check Session protocol compatibility before issuing data-plane commands.
-    pub async fn check_protocol(&self) -> Result<(), Error> {
-        let health = self.health().await?;
-        if health.protocol_version != SESSION_PROTOCOL_VERSION {
-            return Err(Error::ProtocolVersion {
-                client: SESSION_PROTOCOL_VERSION,
-                server: health.protocol_version,
-                version: health.version,
-            });
-        }
-        Ok(())
     }
 
     /// Resolve an authorized path on the service host.

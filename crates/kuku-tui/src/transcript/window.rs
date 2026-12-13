@@ -608,7 +608,14 @@ impl Window {
                 }
             });
             let user_turn = heading.filter(|_| {
-                layout.width >= 14 && matches!(&record.body, Body::User { sender: None, .. })
+                layout.width >= 14
+                    && matches!(
+                        &record.body,
+                        Body::User {
+                            source: kuku_client::InputSource::User,
+                            ..
+                        }
+                    )
             });
             let heading = heading.filter(|_| user_turn.is_none());
             let thinking = matches!(record.key, Key::Preview(_))

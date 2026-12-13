@@ -2,7 +2,6 @@
 """Exercise installed command, terminal, and browser clients against a real service."""
 
 import argparse
-import contextlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +15,7 @@ from urllib.parse import urlencode, urlsplit
 from interactive_composer import agent_setup, composer_actions, startup_info
 from interactive_permissions import workspace_permissions
 from interactive_stream import profile_markdown_stream
-from interactive_script import remote_authorization_and_script_json
+from interactive_script import delegated_json, remote_authorization_and_script_json
 from interactive_review import dense_transcript, release_review, replay_release_review, write_renderings
 from interactive_lifecycle import first_run_credential_repair, focus_action, lifecycle_checks, shared_model_editor, verify_restored_tool
 from interactive_rendering import (
@@ -28,7 +27,7 @@ from interactive_rendering import (
 )
 from interactive_fixture import (
     InstalledClient, MarkdownDocument, TOOL_OUTPUT, TOOL_PROGRAM, eventually, http_fixture, install,
-    delegate_reviewer, json_response, local_request, run_cases, TIMEOUT,
+    delegate_reviewer, local_request, run_cases, TIMEOUT,
 )
 
 
@@ -80,55 +79,6 @@ def installed_upgrade(client, previous, current):
     print(f"Upgraded {original_status['version']} to {version.strip()} after Session {session} settled its busy tool.")
 
 
-@contextlib.contextmanager
-def substitute_address(client, target):
-    original = client.discovery.read_bytes()
-    discovery = json.loads(original)
-    discovery["address"] = urlsplit(target).netloc
-    client.discovery.write_text(json.dumps(discovery), encoding="utf-8")
-    try:
-        yield
-    finally:
-        client.discovery.write_bytes(original)
-
-
-def busy_protocol_upgrade(client, workspace, connection):
-    protocol = client.status(connection)["protocol_version"]
-    mismatch = protocol + 100
-    restart_codes = []
-
-    def route(method, path, headers, body):
-        authorized = {name: headers[name] for name in ("Authorization", "Content-Type") if name in headers}
-        response = local_request(connection["address"], method, path,
-                                 body=body or None, headers=authorized)
-        if path in ("/health", "/service/status") and response.status == 200:
-            return json_response({**response.as_json(), "protocol_version": mismatch})
-        if path == "/service/restart":
-            restart_codes.append(response.status)
-        return response
-
-    with http_fixture(route) as proxy, substitute_address(client, proxy):
-        stdout, _ = client.cli(workspace, "server", "status")
-        status = json.loads(stdout)
-        assert status["instance_id"] == connection["instance_id"] and status["protocol_version"] == mismatch
-        stdout, stderr = client.cli(workspace, "run", "--json", "protocol mismatch probe", success=False)
-        error = stdout + stderr
-        assert "protocol" in error.lower(), "Client must explain the incompatible Session protocol"
-        for version in (protocol, mismatch):
-            assert re.search(rf"\b{version}\b", error), "Compatibility error must show both versions"
-        with client.terminal(workspace) as incompatible:
-            incompatible.expect(f"protocol {mismatch}")
-            incompatible.exit_cleanly()
-        stdout, _ = client.cli(workspace, "server", "restart", success=False)
-        result = json.loads(stdout)
-        assert result["state"] == "deferred" and result["service"]["busy"], (
-            "Deferred restart must identify the busy work"
-        )
-        assert restart_codes == [409], "Busy service must reject the version-upgrade restart"
-    client.assert_current_service(connection)
-    client.provider.assert_idle()
-
-
 def two_workspaces_and_disconnect(client):
     workspace = client.workspace("work-left")
     other = client.workspace("work-right")
@@ -149,6 +99,10 @@ def two_workspaces_and_disconnect(client):
 
             right.request("resize", rows=32, cols=180)
             right.expect("New session", state="Ready", rows=32)
+            right.press("/server\r")
+            right.expect("Service status", also=(f"Build {status['version']}", "Local ", "Workspace "))
+            right.press("\x1b")
+            right.expect("New session", state="Ready", absent=("Service status",))
             right.submit("right workspace check")
             client.provider.next("right workspace check").tool(
                 "write_file", "write-right-marker", path="right-marker.txt",
@@ -213,8 +167,14 @@ def two_workspaces_and_disconnect(client):
         left.expect("Running command", absent=("Connected", "F2 Restart"))
         session = client.session(workspace)
         assert session != client.session(other)
-        assert client.status()["busy"], "Running tool is absent from service status"
-        busy_protocol_upgrade(client, workspace, original)
+        stdout, _ = client.cli(workspace, "server", "status")
+        status = json.loads(stdout)
+        assert status["instance_id"] == original["instance_id"] and status["busy"]
+        stdout, _ = client.cli(workspace, "server", "restart", success=False)
+        result = json.loads(stdout)
+        assert result["state"] == "deferred" and result["service"]["busy"] == status["busy"]
+        client.assert_current_service(original)
+        client.provider.assert_idle()
         left.exit_cleanly("\x03")
 
     client.assert_current_service(original)
@@ -936,16 +896,17 @@ def delegated_agent_cards(client):
     initial = "Reviewer is checking the sample"
     conclusion = "Reviewer confirmed the totals"
     reply = f"{initial}\n\n{conclusion}"
-    parent_reply = "Parent finished and left the review running"
+    progress = "The reviewer is checking the totals."
+    final = "The review is complete. The totals match."
     card = "Agent reviewer"
-    delivery = "Input delivered"
+    delivery = "Delegated"
     screens = []
 
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
         terminal.request("resize", rows=32, cols=140)
         terminal.submit(prompt)
-        parent, child = delegate_reviewer(client.provider, prompt, instructions, task)
+        parent, child, request = delegate_reviewer(client.provider, prompt, instructions, task)
         session = client.session(workspace)
 
         def reviewer_snapshot():
@@ -953,7 +914,7 @@ def delegated_agent_cards(client):
 
         terminal.type("parent draft to keep")
         menu = open_reviewer(terminal)
-        terminal.expect("From main", state=task)
+        terminal.expect("Agent main · Task", state=task, also=(request,))
         assert task in menu, menu
         screens.append(("Switching to the active reviewer with a parent draft", menu))
         terminal.type("reviewer draft to keep")
@@ -968,49 +929,43 @@ def delegated_agent_cards(client):
         client.provider.assert_idle()
 
         with child.streaming_text(initial, f"\n\n{conclusion}"):
-            parent.text(parent_reply)
-            eventually("parent to settle while reviewer is streaming", lambda: (
-                (parent_state := client.snapshot(workspace, session))["status"] == "idle"
-                and parent_state["last_output"] == parent_reply
-                and reviewer_snapshot()["status"] == "running"
-            ))
-            terminal.expect(card, state="Streaming reply", also=(initial,))
+            parent.text(progress)
+            terminal.expect(card, state=progress)
+            client.provider.assert_idle()
             open_reviewer(terminal)
             attached = terminal.expect(initial, state="Reply")["screen"]
             assert attached.count(initial) == 1 and "reviewer draft to keep" in attached, attached
             screens.append(("Attaching to a reviewer mid-reply", attached))
             terminal.press("\x1b[1;3D")
-            terminal.expect(card, state="main ▾", also=(initial, "Streaming reply"))
+            terminal.expect(card, state="main ▾", also=(progress,))
             terminal.press("\x0f")
-            expanded = terminal.expect("Live Agent reply")["screen"]
-            assert "Requested instructions" in expanded and "Requested task" in expanded and task in expanded, expanded
-            assert initial in expanded and conclusion not in expanded, expanded
-            screens.append(("Expanded streaming Agent card", expanded))
-
-            def collapsed_card():
-                screen = terminal.request("screen")["screen"]
-                return screen if (card in screen or delivery in screen) and initial in screen and "Requested task" not in screen else None
-
+            expanded = terminal.expect("Requested task", also=(task, instructions))["screen"]
+            assert conclusion not in expanded, expanded
+            screens.append(("Expanded delegation while the reviewer is working", expanded))
             terminal.click_text(expanded, delivery)
-            collapsed = eventually("mouse to collapse the Agent reply", collapsed_card)
-            assert "Requested instructions" in collapsed and "Live Agent reply" not in collapsed, collapsed
-            screens.append(("Collapsed streaming Agent card", collapsed))
+            collapsed = terminal.expect(card, absent=("Requested task",))["screen"]
+            screens.append(("Collapsed delegation", collapsed))
             terminal.click_text(collapsed, delivery)
-            terminal.expect("Live Agent reply")
+            terminal.expect("Requested task")
             terminal.press("\x0f")
-            globally_collapsed = eventually("Ctrl+O to collapse Agent details", collapsed_card)
-            assert "Requested instructions" not in globally_collapsed, globally_collapsed
+            terminal.expect(card, absent=("Requested task",))
 
         eventually("reviewer to settle independently", lambda: (
             (reviewer := reviewer_snapshot())["status"] == "idle" and reviewer["last_output"] == reply
         ))
-        terminal.expect(card, state=initial, also=("Finished",))
+        result = client.provider.delegation_result("reviewer", request, reply)
+        heading = "Agent reviewer · Result · completed"
+        received = terminal.expect(heading, also=(request, conclusion))["screen"]
+        assert received.count(heading) == 1, received
+        screens.append(("Automatic result in the parent transcript", received))
+        result.expect(progress).text(final)
+        terminal.expect(final, state="Finished", also=(heading, conclusion))
         terminal.exit_cleanly()
 
     with client.terminal(workspace) as reopened:
-        reopened.request("resize", rows=32, cols=140)
+        reopened.request("resize", rows=44, cols=140)
         reopened.resume(prompt)
-        reopened.expect(card, state=initial, also=("Finished",))
+        reopened.expect(heading, state=final, also=(request, conclusion, "Finished"))
         reopened.press("/")
         reopened.expect("Actions and Skills")
         reopened.press("\x1b")
@@ -1024,8 +979,8 @@ def delegated_agent_cards(client):
             ),
         )
         reopened.press("\x0f")
-        restored = reopened.expect("Latest Agent reply", state="Requested instructions")["screen"]
-        assert conclusion in restored and "Live Agent reply" not in restored, restored
+        restored = reopened.expect("Requested task", state=heading, also=(conclusion, final))["screen"]
+        assert restored.count(heading) == 1, restored
         screens.append(("Expanded completed Agent card", restored))
         check_agent_reading_position(client, reopened)
         reopened.exit_cleanly()
@@ -1231,6 +1186,7 @@ def main():
                  ("provider-failure", recover_from_provider_failure),
                  ("lost-receipt", lost_first_receipt),
                  ("send-status", send_status_and_recovery),
+                 ("delegated-json", delegated_json),
                  ("agent-cards", delegated_agent_cards),
                  ("dense-transcript", dense_transcript),
                  ("reading-activities", reading_activity_history),

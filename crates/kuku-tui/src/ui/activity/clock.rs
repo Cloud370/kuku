@@ -70,7 +70,9 @@ impl ActivityClock {
             matches!(
                 observed,
                 ObservedActivity::Agent(
-                    crate::app::Activity::RunningTools | crate::app::Activity::WaitingForJob
+                    crate::app::Activity::RunningTools
+                        | crate::app::Activity::WaitingForJob
+                        | crate::app::Activity::Running
                 )
             )
             .then(|| ToolActivity::current(app))

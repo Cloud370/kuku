@@ -415,7 +415,7 @@ impl ContextCursor {
                 },
             );
             let (_, messages) =
-                super::replay::rebuild_history_for_provider_with_provenance(&events, conversation);
+                super::replay::rebuild_history_with_provenance(&events, conversation);
             result.extend(
                 messages
                     .into_iter()

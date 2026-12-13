@@ -150,18 +150,14 @@ def drive_handoff_mock(provider, seed, evidence):
     assert REQUIRED_WORKSPACE_TOOLS | {"send_message", "list_agents"} <= set(names), names
     evidence["offered_tools"] = names
     assert seed["audit_id"] not in json.dumps(call.request["messages"])
-    call.tool("create_agent", "create-handoff-reviewer", address=REVIEWER, instructions="Independently check incident reports.")
-    provider.next("create-handoff-reviewer").tool("send_message", "dispatch-handoff", to=REVIEWER,
-                                                 message=REVIEW_TASK, values=[VALUE_NAME])
-    first, second = provider.next(), provider.next()
-    parent, reviewer = (first, second) if "dispatch-handoff" in json.dumps(first.request["messages"]) else (second, first)
-    parent.expect("dispatch-handoff")
-    reviewer.expect(REVIEW_TASK)
-    child_context = reviewer.request["messages"][-1]["content"]
-    task = next(block["text"] for block in child_context if "<kuku_output_refs>" in block.get("text", ""))
-    assert seed["audit_id"] not in task and HANDOFF_PROMPT not in task
+    parent, reviewer, request = provider.delegate(
+        call, REVIEWER, REVIEW_TASK, instructions="Independently check incident reports.", values=[VALUE_NAME],
+    )
+    texts = reviewer.user_texts()
+    assert all(seed["audit_id"] not in text and HANDOFF_PROMPT not in text for text in texts)
+    task, = [text for text in texts if "<kuku_output_refs>" in text]
     reference, = json.loads(task.split("<kuku_output_refs>", 1)[1].split("</kuku_output_refs>", 1)[0])
-    parent.tool("list_agents", "wait-for-reviewer", wait_for=REVIEWER)
+    parent.text("The reviewer is checking the incident report.")
     provider.assert_idle(0.08)
     reviewer.tool("read_output", "read-shared-report", id=reference["id"])
     call = provider.next("read-shared-report")
@@ -171,9 +167,7 @@ def drive_handoff_mock(provider, seed, evidence):
     call.tool("write_file", "write-review-report", path=REVIEW_FILE, content=json.dumps(computed) + "\n")
     reply = f'The report for audit {report["audit_id"]} is consistent.'
     provider.next("write-review-report").text(reply)
-    call = provider.next("wait-for-reviewer")
-    returned, = json.loads(mock_result(call, "wait-for-reviewer"))
-    assert returned == {"address": REVIEWER, "status": "idle", "last_output": reply}, returned
+    call = provider.delegation_result(REVIEWER, request, reply)
     call.text(f"The reviewer confirmed {reply}")
 
 
@@ -208,7 +202,9 @@ def sdk_entries(path, *, handoff=False):
             if event.get("kind") in {"tool.call", "tool.result"}:
                 event["type"] = event["kind"].replace(".", "_")
                 entries.append(event)
-            elif handoff and event.get("kind") in {"runtime.operation", "runtime.step_prepared", "runtime.context_admitted"}:
+            elif handoff and event.get("kind") in {
+                "runtime.operation", "runtime.step_prepared", "runtime.context_admitted", "message.user",
+            }:
                 entries.append(event)
     raise ValueError("Workspace evidence has too many events")
 
@@ -524,9 +520,10 @@ def review_report(report):
 
 def reviewer_delivery(operations):
     deliveries = [
-        {"event_id": identity, "input": record["input"], "values": record.get("values", [])}
+        {"event_id": identity, "input": task["input"], "values": task.get("values", [])}
         for identity, record in operations
-        if record.get("operation") == "input_delivered" and record["input"]["target"] == REVIEWER
+        if record.get("operation") == "agent_created" and (task := record.get("task"))
+        and task["input"]["target"] == REVIEWER
     ]
     accepted = [record["input_ids"] for _, record in operations
                 if record.get("operation") == "inputs_accepted" and record["address"] == REVIEWER]
@@ -570,15 +567,17 @@ def verify_handoff(turn, sdk, entries, seed, workspace, evidence):
     saved = sdk["workspace"]["named_before"] or {}
     reference = saved.get("binding", {}).get("reference")
     audit_id = seed["audit_id"]
-    creates = [tool for tool in tools if tool["name"] == "create_agent" and tool["status"] == "ok"]
-    sends = [tool for tool in tools if tool["name"] == "send_message" and tool["args"].get("to") == REVIEWER]
-    committed = [tool for tool in sends if tool["status"] == "ok"]
+    delegations = [tool for tool in tools if tool["name"] == "delegate"]
+    committed = [tool for tool in delegations if tool["status"] == "ok"]
+    receipt = committed[0]["result"] if committed else {}
+    request = receipt.get("request")
+    results = [event for event in entries if event.get("kind") == "message.user" and event["conversation"] == "main"
+               and event["source"]["kind"] == "result"]
     operations = [(event["id"], event["record"]) for event in entries if event.get("kind") == "runtime.operation"]
     deliveries, accepted = reviewer_delivery(operations)
     requests, reference_only = reviewer_context(entries, reference, seed)
     polls = [tool for tool in tools if tool["name"] == "list_agents" and committed
              and tool["event_id"] > committed[0]["event_id"]]
-    waits = [tool for tool in polls if tool["args"].get("wait_for") == REVIEWER]
     seeded = next((identity for identity, record in operations if record.get("operation") == "named_value_saved"
                    and record["agent"] == "main" and record["binding"]["value"] == saved.get("binding")), None)
     first_request = next((event["id"] for event in entries if event.get("kind") == "runtime.step_prepared"), None)
@@ -590,32 +589,30 @@ def verify_handoff(turn, sdk, entries, seed, workspace, evidence):
     expected = review_report(seed)
     turn["handoff"] = {
         "reference": reference, "deliveries": deliveries, "accepted_commands": accepted,
-        "reviewer": reviewer, "reviewer_tools": reviewer_tools, "send_attempts": len(sends),
-        "wait_calls": len(waits), "invalid_poll_calls": len(polls) - min(len(waits), 1),
+        "reviewer": reviewer, "reviewer_tools": reviewer_tools, "delegation_attempts": len(delegations),
+        "results": results, "status_checks": len(polls),
         "reviewer_model_requests": len(requests), "expected_review": expected, "file_review": actual,
         "seed_event_id": seeded, "reviewer_settled_event_id": settled,
-        "wait_started_while_reviewer_running": bool(waits and settled and waits[0]["event_id"] < settled),
         "parent_reply": parent_reply,
     }
     turn["checks"] = checks = {
         "seed_binding_unchanged": reference is not None and saved.get("binding", {}).get("name") == VALUE_NAME
             and saved.get("complete") is True and saved.get("value") == seed and sdk["workspace"]["named_after"] == saved,
         "value_saved_before_any_model_request": bool(seeded and first_request and seeded < first_request),
-        "created_independent_reviewer": len(creates) == 1 and creates[0]["args"].get("address") == REVIEWER
+        "created_independent_reviewer": len(committed) == 1 and receipt.get("created") and receipt.get("agent") == REVIEWER
             and bool(requests) and reviewer.get("status") == "idle" and reviewer.get("pending_inputs") == 0,
         "single_shared_dispatch": reference is not None and len(committed) == len(deliveries) == 1
             and deliveries[0]["values"] == [reference]
-            and deliveries[0]["input"]["source"] == {"kind": "agent", "identity": "main"}
-            and deliveries[0]["input"]["correlation"] == committed[0]["call_id"]
-            and committed[0]["result"].get("event_id") == deliveries[0]["event_id"]
+            and deliveries[0]["input"]["source"] == {"kind": "delegation", "identity": {"agent": "main", "request": request}}
+            and request and receipt.get("event_id") == deliveries[0]["event_id"]
             and accepted == [[deliveries[0]["input"]["command_id"]]],
         "independent_context_received_reference": reference_only,
         "reviewer_read_shared_report": read_shared_report(reviewer_tools, reference, seed),
         "reviewer_wrote_verified_review": actual == expected and review_was_written(tool_actions(reviewer_tools))
             and not review_was_written(tool_actions(tools)),
-        "waited_once_and_received_reviewer_reply": len(waits) == 1 and waits[0]["status"] == "ok"
-            and waits[0]["result"] == [{"address": REVIEWER, "status": "idle", "last_output": child_reply}]
-            and audit_id in child_reply and len(polls) == 1,
+        "received_one_matching_reviewer_reply": len(results) == 1 and not polls
+            and results[0]["turn"] == turn["number"] and results[0]["text"] == child_reply and audit_id in child_reply
+            and results[0]["source"]["identity"] == {"agent": REVIEWER, "request": request, "status": "completed"},
         "parent_reported_audit": audit_id in parent_reply,
     }
     return checks

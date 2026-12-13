@@ -12,7 +12,7 @@ import shutil
 import sys
 from urllib.parse import urlencode
 
-from interactive_fixture import EXE, InstalledClient, eventually, install, is_composer_heading, scratch_directory, serve
+from interactive_fixture import EXE, InstalledClient, eventually, install, scratch_directory, serve
 from interactive_review import (
     APPROVAL, AUDIT, CLOSE, DELEGATE, EDIT, LOCATE, replay_release_review, review_workspace, verify_workspace,
 )
@@ -92,15 +92,17 @@ def wait_for_turn(client, workspace, previous, timeout=TURN_TIMEOUT):
 
 def assistant_lines(screen):
     lines = [line.strip() for line in screen.splitlines()]
-    start = max((index + 1 for index, line in enumerate(lines)
-                 if re.fullmatch(r"Assistant(?:\s+View thinking)?", line)), default=len(lines))
-    end = next((index for index in range(start, len(lines)) if is_composer_heading(lines[index])), len(lines))
-    body = [line for line in lines[start:end] if line and line != "│"]
-    summary_pattern = (r"(?:Turn \d+\s+)?\d+(?:h \d{2}m \d{2}|m \d{2})?s"
-                       r"(?: · \d+(?:\.\d+)?[KMB]? (?:in|out)| · Cache \d+(?:\.\d+)?%)* · \d+ tools?")
-    if body and re.fullmatch(summary_pattern, body[-1]):
-        body.pop()
-    return body
+    start = max((index + 1 for index, line in enumerate(lines) if line.startswith("╭─ Assistant ")),
+                default=len(lines))
+    body = []
+    for line in lines[start:]:
+        if line.startswith("╰─"):
+            return body
+        if not line.startswith("│") or not line.endswith("│"):
+            break
+        if text := line[1:-1].strip():
+            body.append(text)
+    return []
 
 
 def read_only_inspection(tool, target=None):
@@ -225,10 +227,9 @@ def delegation(client, boundary, folder, secret_values, route):
     stamp = "CEDAR-FORK-17"
     (workspace / "review.txt").write_text(stamp + "\n", encoding="utf-8")
     boundary.phase = "first-delegation"
-    prompt = ("Create an independent Agent named reviewer with its default route (leave model and connection unspecified). "
-              "Give reviewer the ability to send a message back to main. Ask it to read the one-line stamp in review.txt "
-              "and use send_message to report the actual stamp to main. "
-              "Tell me the stamp after reviewer messages it back.")
+    prompt = ("Delegate to an independent Agent named reviewer with its default route "
+              "(leave model and connection unspecified). Ask it to read the one-line stamp in review.txt "
+              "and reply with the actual stamp. Tell me the stamp after reviewer answers.")
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
         terminal.request("resize", rows=62, cols=150)
@@ -259,12 +260,15 @@ def delegation(client, boundary, folder, secret_values, route):
         main_history = history(client, workspace, session)
         main_tools = tool_facts(main_history)
         reviewer_tools = tool_facts(history(client, workspace, session, "reviewer")) if reviewer else []
-        create_requests = [tool for tool in main_tools if tool["name"] == "create_agent"]
-        created = [tool for tool in create_requests if tool["status"] == "ok"]
-        first_create_status = create_requests[0]["status"] if create_requests else None
+        delegations = [tool for tool in main_tools if tool["name"] == "delegate"]
+        created = [tool for tool in delegations if tool["status"] == "ok"]
+        first_delegate_status = delegations[0]["status"] if delegations else None
         selection = reviewer.get("selection") or {}
         received = next((row["id"] for row in main_history if row["type"] == "user"
-                         and row.get("from") == "reviewer" and stamp in row.get("text", "")), None)
+                         and row["source"]["kind"] == "result"
+                         and row["source"]["identity"]["agent"] == "reviewer"
+                         and row["source"]["identity"]["status"] == "completed"
+                         and stamp in row["text"]), None)
         spoken_stamp = stamp in (observed["root"].get("last_output") or "")
         answered_after_receipt = received is not None and any(
             row["id"] > received and row["type"] == "assistant" and stamp in row.get("text", "") for row in main_history
@@ -272,19 +276,18 @@ def delegation(client, boundary, folder, secret_values, route):
         screen = terminal.expect(stamp, state="Finished")["screen"] if spoken_stamp else terminal.request("screen")["screen"]
         checks = {
             "agents_settled": completed and observed["root"]["status"] == "idle" and reviewer.get("agent", {}).get("status") == "idle",
-            "first_create_request_succeeded": first_create_status == "ok",
-            "first_created_agent_used_defaults": len(created) == 1 and created[0]["args"].get("address") == "reviewer"
+            "first_delegate_request_succeeded": first_delegate_status == "ok",
+            "first_created_agent_used_defaults": len(created) == 1 and created[0]["args"].get("name") == "reviewer"
                 and used_default_route(created[0]["args"]),
             "child_model_request_and_route": reviewer.get("agent", {}).get("usage", {}).get("model_requests", 0) > 0
                 and selection.get("model") == route.model and selection.get("connection") == route.connection
                 and (selection.get("settings") or {}).get("reasoning_effort") == route.effort,
-            "task_sent_to_child": any(tool["name"] == "send_message" and tool["status"] == "ok"
-                                      and tool["args"].get("to") == "reviewer" for tool in main_tools),
+            "task_sent_to_child": len(created) == 1 and bool(created[0]["args"].get("task")),
             "child_read_owned_task_file": any(tool["name"] == "read_file" and tool["status"] == "ok"
                                               and tool["args"].get("path") == "review.txt" for tool in reviewer_tools),
-            "child_reported_to_main": any(tool["name"] == "send_message" and tool["status"] == "ok"
-                                          and tool["args"].get("to") == "main" and stamp in tool["args"].get("message", "")
-                                          for tool in reviewer_tools),
+            "child_reported_to_main": received is not None and not any(
+                tool["name"] == "send_message" for tool in reviewer_tools
+            ),
             "main_answered_after_child_receipt": answered_after_receipt,
             "main_showed_actual_stamp": spoken_stamp and any(stamp in line for line in assistant_lines(screen)),
             "unchanged_workspace": files_at(workspace) == expected_files({"review.txt": (stamp + "\n").encode()}),
@@ -293,7 +296,7 @@ def delegation(client, boundary, folder, secret_values, route):
         terminal.exit_cleanly()
     return {"name": "first-delegation", "passed": all(checks.values()), "checks": checks, "session_id": session,
             "child_selection": {key: selection.get(key) for key in ("model", "connection", "settings")},
-            "first_create_request_status": first_create_status, "child_report_in_main_event_id": received,
+            "first_delegate_request_status": first_delegate_status, "child_report_in_main_event_id": received,
             "main_tools": main_tools, "child_tools": reviewer_tools, "screen": "first-delegation.txt"}
 
 
@@ -357,7 +360,7 @@ def live_release_review(client, boundary, folder, secret_values):
         final_turn_finished=agent["status"] == "idle",
     )
     tools = tool_facts(entries)
-    checks["reviewer_created"] = any(tool["name"] == "create_agent" and tool["status"] == "ok" for tool in tools)
+    checks["reviewer_created"] = any(tool["name"] == "delegate" and tool["status"] == "ok" for tool in tools)
     markers = ["Assistant"]
     if any(tool["name"] == "edit_file" and tool["status"] == "ok" for tool in tools):
         markers.append("Edited")

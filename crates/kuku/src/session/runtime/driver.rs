@@ -224,6 +224,8 @@ impl Session {
                 }
                 match event {
                     UiEvent::Done { output, .. } => {
+                        let (delegated_preview, mut retained) =
+                            self.delegated_preview(address, &output.text).await?;
                         let mut state = self.inner.state.lock().unwrap();
                         if state.agent_mut(address)?.active_epoch != Some(epoch) {
                             return Ok(());
@@ -240,6 +242,7 @@ impl Session {
                         self.commit(
                             &mut state,
                             Record::TurnSettled {
+                                delegated_preview,
                                 address: address.into(),
                                 status: if waiting {
                                     AgentStatus::Waiting
@@ -253,6 +256,9 @@ impl Session {
                                 usage,
                             },
                         )?;
+                        if let Some(reservation) = &mut retained {
+                            reservation.keep();
+                        }
                         self.publish_locked(
                             &mut state,
                             address,
@@ -455,6 +461,7 @@ impl Session {
         self.commit(
             &mut state,
             Record::TurnSettled {
+                delegated_preview: None,
                 address: address.into(),
                 status: if cleanup.is_some() {
                     AgentStatus::Interrupted
@@ -480,11 +487,13 @@ impl Session {
             && !state.cleanup_failures.contains_key(address)
             && agent.inbox.iter().any(|entry| {
                 entry.input.activation == Activation::Wake
-                    && matches!(entry.input.source, InputSource::Host(_))
                     && (agent.continue_queued
-                        || agent
-                            .stopped_at
-                            .is_some_and(|stopped| entry.queued_at > stopped))
+                        && matches!(entry.input.source, InputSource::Delegation { .. })
+                        || matches!(entry.input.source, InputSource::User | InputSource::Host(_))
+                            && (agent.continue_queued
+                                || agent
+                                    .stopped_at
+                                    .is_some_and(|stopped| entry.queued_at > stopped)))
             })
         {
             self.resume(state, address, None)?;
@@ -516,13 +525,21 @@ impl Session {
             address,
             UnfinishedSummary::Interrupted("Execution ended before compaction settled"),
         )?;
+        let message = error.to_string();
+        let delegated_preview = state
+            .agent(address)?
+            .snapshot
+            .assignment
+            .as_ref()
+            .and_then(|_| self.failure_preview(&message));
         self.commit(
             &mut state,
             Record::TurnSettled {
+                delegated_preview,
                 address: address.into(),
                 status: AgentStatus::Interrupted,
                 output: None,
-                error: Some(error.to_string()),
+                error: Some(message),
                 resume_blocked: matches!(error, Error::InterruptedOpenTool(_)),
                 turn,
                 usage,
@@ -727,6 +744,7 @@ mod tests {
             .commit(
                 &mut state,
                 Record::AgentCreated {
+                    task: None,
                     command_id: "create-main".into(),
                     fingerprint: String::new(),
                     address: "main".into(),
@@ -753,134 +771,6 @@ mod tests {
         state.agent_mut("main").unwrap().active_epoch = Some(epoch);
         drop(state);
         (directory, session, epoch)
-    }
-
-    #[tokio::test]
-    async fn delivery_wait_resolves_the_matching_turn_after_newer_work_and_reopen() {
-        let (directory, session) = session_with_agent().await;
-        let make_input = |id| {
-            let mut input = Input::new(id, "main", "delegated work");
-            input.source = crate::InputSource::Agent("reviewer".into());
-            input.activation = crate::Activation::Enqueue;
-            input
-        };
-        let first = session.send(make_input("first-delivery")).unwrap();
-        let companion = session.send(make_input("companion-delivery")).unwrap();
-        let second = session.send(make_input("second-delivery")).unwrap();
-        let instant = Duration::ZERO;
-        let pending = session
-            .wait_for_delivery("reviewer", "main", first.event_id, instant)
-            .await
-            .unwrap();
-        assert_eq!(pending["status"], "pending");
-        assert!(
-            session
-                .wait_for_delivery("unknown", "main", first.event_id, instant)
-                .await
-                .is_err()
-        );
-        assert!(
-            session
-                .wait_for_delivery("reviewer", "wrong-recipient", first.event_id, instant)
-                .await
-                .is_err()
-        );
-        let admit = |ids: &[&str]| {
-            let ids = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-            session
-                .commit(
-                    &mut session.inner.state.lock().unwrap(),
-                    Record::InputsAccepted {
-                        address: "main".into(),
-                        message_input_ids: ids.clone(),
-                        input_ids: ids,
-                        turn: None,
-                    },
-                )
-                .unwrap()
-        };
-        let settle = |turn, output: &str| {
-            session
-                .commit(
-                    &mut session.inner.state.lock().unwrap(),
-                    Record::TurnSettled {
-                        address: "main".into(),
-                        status: AgentStatus::Idle,
-                        output: Some(output.into()),
-                        error: None,
-                        resume_blocked: false,
-                        turn: Some(turn),
-                        usage: Default::default(),
-                    },
-                )
-                .unwrap()
-        };
-        let first_turn = admit(&["first-delivery", "companion-delivery"]);
-        let short_wait = session
-            .wait_for_delivery("reviewer", "main", first.event_id, instant)
-            .await
-            .unwrap();
-        assert_eq!(short_wait["status"], "timed_out");
-        assert_eq!(short_wait["turn"], first_turn);
-        let expected = {
-            let waiting = session.wait_for_delivery(
-                "reviewer",
-                "main",
-                first.event_id,
-                Duration::from_secs(2),
-            );
-            tokio::pin!(waiting);
-            tokio::select! {
-                biased;
-                result = &mut waiting => panic!("wait returned before settlement: {result:?}"),
-                _ = tokio::task::yield_now() => {}
-            }
-            settle(first_turn, "first result");
-            waiting.await.unwrap()
-        };
-        assert_eq!(expected["status"], "completed");
-        assert_eq!(expected["output"], "first result");
-        assert_eq!(expected["summary"]["tool_calls"], 0);
-        assert_eq!(
-            session
-                .wait_for_delivery("reviewer", "main", companion.event_id, instant)
-                .await
-                .unwrap()["turn"],
-            first_turn
-        );
-        let second_turn = admit(&["second-delivery"]);
-        settle(second_turn, "second result");
-        assert_eq!(
-            session
-                .wait_for_delivery("reviewer", "main", second.event_id, instant)
-                .await
-                .unwrap()["output"],
-            "second result"
-        );
-        assert_eq!(
-            session
-                .wait_for_delivery("reviewer", "main", first.event_id, instant)
-                .await
-                .unwrap(),
-            expected
-        );
-
-        let mut options = SessionOptions::new(
-            directory.path(),
-            directory.path().join("data"),
-            model_config(),
-        );
-        options.session_id = Some(session.id().into());
-        session.close().await.unwrap();
-        let reopened = Session::open(options).await.unwrap();
-        assert_eq!(
-            reopened
-                .wait_for_delivery("reviewer", "main", first.event_id, instant)
-                .await
-                .unwrap(),
-            expected
-        );
-        reopened.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -960,6 +850,7 @@ mod tests {
                 .commit(
                     &mut state,
                     Record::TurnSettled {
+                        delegated_preview: None,
                         address: "main".into(),
                         status: AgentStatus::Interrupted,
                         output: None,
@@ -1018,6 +909,7 @@ mod tests {
                 .commit(
                     &mut state,
                     Record::TurnSettled {
+                        delegated_preview: None,
                         address: "main".into(),
                         status: AgentStatus::Idle,
                         output: None,

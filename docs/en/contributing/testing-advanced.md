@@ -4,7 +4,7 @@ Use [Testing](testing.md) to select the routine checks. Run the recipes below on
 
 ## Installed client recipes
 
-[The installed-client selector](testing.md#installed-client-acceptance) uses the repository's Node version and installs with embedded Web assets when you supply neither `--binary` nor `--archive`. It uses a separate installation, service data directory, and workspace outside the checkout. Use `--scratch-base` to choose that location. The run record includes the binary hash, terminal type, and selected cases.
+When you supply neither `--binary` nor `--archive`, the [installed-client selector](testing.md#installed-client-acceptance) builds the debug client and PTY helper together. Only browser scenarios need the repository's Node version and embedded Web assets. The selector uses a separate installation, service data directory, and workspace outside the checkout. Use `--scratch-base` to choose that location. The run record includes the binary hash, terminal type, and selected cases.
 
 | Goal | Run `python3 scripts/acceptance/run.py interactive` with these arguments |
 | --- | --- |

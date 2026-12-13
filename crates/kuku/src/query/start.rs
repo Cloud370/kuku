@@ -548,6 +548,7 @@ impl Query {
             pending_error: None,
             waiting_for_job_input: None,
             feedback_before_wait: false,
+            waiting_for_delegation: false,
             config,
             prompts_dir,
             bootstrap_skill,

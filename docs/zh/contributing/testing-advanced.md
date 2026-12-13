@@ -4,7 +4,7 @@
 
 ## 安装验收操作
 
-[安装验收入口](testing.md#安装客户端验收)在未指定 `--binary` 或 `--archive` 时，使用仓库的 Node 版本，并安装内嵌 Web 资源的构建。安装位置、服务数据目录和工作区都在 checkout 之外，可通过 `--scratch-base` 选择位置。运行记录包含二进制哈希、终端类型和实际选择的场景。
+未指定 `--binary` 或 `--archive` 时，[安装验收入口](testing.md#安装客户端验收)一次构建调试版客户端和 PTY 辅助程序。仅浏览器场景需要仓库指定的 Node 版本和内嵌 Web 资源。安装位置、服务数据目录和工作区都在 checkout 之外，可通过 `--scratch-base` 选择位置。运行记录包含二进制哈希、终端类型和实际选择的场景。
 
 | 目标 | 运行 `python3 scripts/acceptance/run.py interactive` 时附加的参数 |
 | --- | --- |

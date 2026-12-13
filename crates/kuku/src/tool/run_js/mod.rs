@@ -36,7 +36,7 @@ pub struct WorkspaceScriptLimits {
     pub heap_bytes: usize,
     /// Maximum bytes in the QuickJS stack.
     pub stack_bytes: usize,
-    /// Maximum elapsed JavaScript execution time, excluding worker admission and host waits.
+    /// JavaScript time including timer-only waits, excluding worker admission and host waits.
     pub timeout_ms: u64,
     /// Maximum UTF-8 bytes in one script function body.
     pub source_bytes: usize,
@@ -50,7 +50,7 @@ pub struct WorkspaceScriptLimits {
     pub file_bytes: usize,
     /// Maximum simultaneously executing host operations within one worker.
     pub active_operations: usize,
-    /// Maximum host operations accepted but not yet completed within one worker.
+    /// Maximum pending host operations per worker. The same limit applies separately to pending timers.
     pub queued_operations: usize,
     /// Maximum host operations accepted during one worker's lifetime.
     pub actions: usize,
@@ -164,26 +164,16 @@ pub(crate) fn describe_selected_tools(
     let Some(index) = tools.iter().position(|tool| tool.name == "run_js") else {
         return;
     };
-    if ["read_output", "search_output"]
-        .iter()
-        .all(|name| tools.iter().any(|tool| tool.name == *name))
-    {
-        for tool in tools
-            .iter_mut()
-            .filter(|tool| matches!(tool.name.as_str(), "read_output" | "search_output"))
-        {
-            tool.description.push_str(" For a lookup requiring both search and read, combine these operations in run_js and return only the matching evidence.");
-        }
-    }
     let methods =
         method_definitions(|op| tools.iter().find(|tool| tool.name == op.name()).cloned());
     let mut description = SCRIPT_DESCRIPTION.to_owned();
-    description.push_str("File methods and retained-output page calls return {status,result,truncated,error?}. After checking status === 'ok', read their fields from result.\n");
+    description.push_str("File and output page calls return {status,result,truncated,error?}. Check status === 'ok' and truncated.\n");
     if let Some(command) = methods.iter().find(|method| method.name == "run_command") {
         description.push_str(&command.description);
     }
-    description
-        .push_str("If a returned value has an output_ref, use its ID to read the full value. ");
+    if methods.iter().any(|method| method.name == "read_output") {
+        description.push_str("Reuse output_ref.id for saved data. ");
+    }
     for op in ScriptOperation::ALL {
         let contract = method_result(op);
         if !contract.is_empty() && methods.iter().any(|method| method.name == op.name()) {
@@ -201,10 +191,10 @@ fn method_result(operation: ScriptOperation) -> &'static str {
             "find_files({path?,pattern?,max_depth?}) returns result.entries, entry_count and scan_complete. "
         }
         Op::ReadFile => {
-            "read_file({path,offset?,limit?}) returns result.raw_text, content_hash, start_byte, end_byte and is_full_file_snapshot. "
+            "read_file({path,offset?,limit?}) returns result.raw_text, content_hash, start_byte, end_byte, is_full_file_snapshot. For log previews use {path,tail:N} (no hash). "
         }
         Op::SearchText => {
-            "search_text({pattern,path?,include?,view?,offset?,limit?,context?}) returns result.matches, scan_complete, has_more and next_offset. Default view is lines with path, line_number and an excerpt. If scan_complete is false, matches cover only the searched portion and unchecked_file may name one skipped file. "
+            "search_text({pattern,path?,include?,view?,offset?,limit?,context?}) returns result.matches (path,line_number,line,line_truncated), scan_complete, unchecked_file?, has_more and next_offset. "
         }
         Op::EditFile => {
             "edit_file({path,old_text,new_text,replace_all?,expected_version?,brief?}) returns result.replacement_count and content_hash_after. "
@@ -216,18 +206,16 @@ fn method_result(operation: ScriptOperation) -> &'static str {
             "stat_file({path,version?}) returns result.exists and entry_kind. Set version:true for a regular file's result.content_hash. "
         }
         Op::RemoveFile => {
-            "remove_file({path,expected_version?,brief?}) returns result.bytes_removed. Pass the current content_hash as expected_version, or fully read the current version in this script. "
+            "remove_file({path,expected_version?,brief?}) returns result.bytes_removed. Needs expected_version or a full read here. "
         }
         Op::RunCommand => "",
         Op::ReadOutput => concat!(
             "read_output({id or name,offset?,limit?,search?}) returns result.segments, next_offset and has_more. ",
-            "tools.output_chunks(args) and tools.output_lines({id or name,stream?,offset?,limit?}) are async iterators over pages and line records. ",
-            "tools.output_text({id or name,stream?}) resolves to a string containing up to 1 MiB of complete UTF-8, with stdout as the default. Iterator and text helpers throw on errors. ",
-            "For a complete JSON capture, use `const data = JSON.parse(await tools.output_text({id})); return {count:data.count};`. ",
-            "For larger or incomplete output, iterate tools.output_chunks or read a bounded range. ",
+            "tools.output_chunks({id}) yields pages. tools.output_lines({id or name,stream?,offset?,limit?}) yields line records. ",
+            "tools.output_text({id or name,stream?}) returns complete UTF-8 up to 1 MiB (default stdout). Helpers throw on errors. ",
         ),
         Op::SearchOutput => {
-            "search_output({id or name,text,stream?,offset?,limit?}) finds exact UTF-8 bytes in each stream and returns result.matches with stream, offset and end_offset. Continue with result.next_offset while result.has_more is true, even if a page has no matches. "
+            "search_output({id or name,text,stream?,offset?,limit?}) returns result.matches with stream, offset, end_offset in bytes. Follow result.next_offset while result.has_more, even on empty pages. "
         }
         Op::SaveValue => {
             "save_value({name,output_id or value,replace?}) returns result.reference. "

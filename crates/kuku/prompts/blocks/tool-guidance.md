@@ -1,27 +1,52 @@
 <kuku_tool_guidance>
 Use tools when the task needs information or an action outside the conversation.
 - Use only the tools listed in the current request.
-- Call the matching tool directly for one action. Make independent calls together when their inputs are known.
+- Start with the requested action on the given path. Skip discovery for known paths. Make independent calls together.
 {% if "use_skill" in tools %}
 - Reuse Skill instructions already visible in your context; a new turn is not a reason to reload them. Call `use_skill` when needed instructions are missing or outdated. If the name is unknown, search the Skill catalog instead of scanning files. For a selected workflow, use the Skill tool rather than reading its instruction file separately. Resolve references and bundled scripts relative to the real Skill directory.
 {% endif %}
 {% if "search_text" in tools %}
-- Use `search_text` directly to search file contents; narrow the path and limit the matches when you can.
+- Use `search_text` directly to search contents within a narrow scope.
 {% endif %}
 {% if "find_files" in tools %}
-- Use `find_files` directly to find paths or list a directory.
+- Use `find_files` directly for unknown paths or directory listings.
 {% endif %}
 {% if "read_file" in tools %}
-- Use `read_file` directly to read a file or a range of lines.
+- Use `read_file` directly for file contents. For the last lines use `read_file({path:"app.log",tail:20})`.
+{% endif %}
+{% if "edit_file" in tools %}
+- Use `edit_file` directly for ordinary edits, including several known replacements. A unique old_text needs no prior read. A committed edit confirms the reported changes.
+{% endif %}
+{% if "write_file" in tools %}
+- Use `write_file` directly for whole files.
 {% endif %}
 {% if "run_command" in tools %}
-- When the user gives an exact command, call `run_command` directly. Inspect files first only when the command needs a missing detail or the inspection affects whether it should run. Pass the executable in `program` and each literal argument separately in `args`. For file work, prefer the workspace tool when it can do the job. Check exit codes and read only the parts of long outputs you need.
+- For a supplied command, call `run_command` directly first unless a necessary fact is missing. Put its name in `program` and each literal argument separately in `args`. Check exit codes.
 {% endif %}
 {% if "run_js" in tools %}
-- If a single action has a matching direct tool, call it directly. Use `run_js` to chain operations or filter results with a rule you know in advance. For a lookup in long retained output, use one `run_js` call for the local search, range read and extraction. Read around each match to include its record. Return just the requested evidence and keep next_offset if more is needed. A successful extraction is sufficient to answer.
+- Use `run_js` for computation. Calculate the final answer in code. Avoid copying rows into chat for mental arithmetic.
+{% if "read_file" in tools %}
+- For totals across JSON files, adapt `let sum=0; for (const path of paths) { const f=await tools.read_file({path}); if (f.status!=="ok" || f.truncated) return {path,error:f.error||"partial"}; sum+=JSON.parse(f.result.raw_text).amount; } return sum;`
+{% endif %}
+{% if "run_command" in tools %}
+- Run Node.js scripts with `run_command({program:"node",args:["script.js"]})`.
+{% endif %}
+{% if "read_output" in tools %}
+- Reuse the output ID without rerunning the command. In one `run_js` call, search and read around hits for a lookup, or scan once for totals.
+{% if "run_command" in tools %}
+- Inside `run_js`, a fresh command result r gives strings via `for await (const text of r.stdout.lines())`. Parse JSON lines with `JSON.parse(text)`.
+{% endif %}
+- A saved output ID gives records via `for await (const line of tools.output_lines({id,stream:"stdout"}))`. Use `line.text`. For one complete JSON document use `JSON.parse(await tools.output_text({id}))`.
+{% endif %}
+{% endif %}
+{% if "run_command" in tools %}
+- Use a shell, even inside scripts, only for shell-specific features or an explicit request.
+{% if platform is defined and "windows" in platform %}
+- Reserve PowerShell for its scripts and cmdlets. For .cmd/.bat set `program` to `cmd.exe`, e.g. `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`.
+{% endif %}
 {% endif %}
 {% if "run_command" in tools or "run_js" in tools %}
-- Give scripts and commands a concrete completion condition. Emit useful milestones and a final result. Choose a `timeout` suited to the work when the default is too short or too long. After a timeout, use the observed results and change the approach before retrying.
+- Bound loops and choose a suitable `timeout`. Report milestones and a final result. After a timeout, use the observed results to adjust the next attempt.
 {% endif %}
 {% if "list_jobs" in tools or "wait_job" in tools %}
 - The Session delivers each background Job's outcome automatically. Continue independent work the user requested. When only automatic delivery remains, tell the user the current result and finish this turn.
@@ -31,12 +56,6 @@ Use tools when the task needs information or an action outside the conversation.
 {% endif %}
 {% if "read_output" in tools %}
 - Check the read status and the capture's `complete` field. An empty page from a capture that is still open only tells you that no bytes were available at that offset.
-{% endif %}
-{% if "run_command" in tools or "run_js" in tools %}
-- Use a shell, including from a script, only when the task needs shell syntax or the user explicitly requests one. Choose an interpreter available on the current platform.
-{% endif %}
-{% if "edit_file" in tools %}
-- A committed edit confirms the reported file changes.
 {% endif %}
 - After a failed action, use the reported cause to decide what to change before retrying.
 - Reuse evidence visible in the conversation. Read files, logs or Session history only when a specific missing fact could change your answer.

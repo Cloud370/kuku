@@ -265,6 +265,20 @@ fn agent_choice(
     if summary.pending_inputs > 0 {
         label.push_str(&format!(" · {} queued", summary.pending_inputs));
     }
+    if let Some((request, agent)) = summary.pending_delegations.first_key_value() {
+        let mut pending = format!(
+            "Delegated to {} · {}",
+            single_line(agent),
+            single_line(request)
+        );
+        if summary.pending_delegations.len() > 1 {
+            pending.push_str(&format!(
+                " · +{} more",
+                summary.pending_delegations.len() - 1
+            ));
+        }
+        details.push(pending);
+    }
     if let Some(task) = &summary.admitted_task {
         details.push(format!("Admitted: {}", single_line(task)));
     }
@@ -764,6 +778,7 @@ mod tests {
         let peer = json!({
             "address":"reviewer","creation_event_id":2,"status":"running","pending_inputs":1,"execution_id":5,
             "progress":{"phase":"waiting_for_model"},
+            "pending_delegations":{"request-8":"tester"},
             "admitted_task":"Inspect receipts",
             "queued_task":"Check retry behavior"
         });
@@ -792,7 +807,7 @@ mod tests {
         let (label, detail, _) = choice(&app);
         assert_eq!("reviewer · Waiting for model · 1 queued", label);
         assert_eq!(
-            "Admitted: Inspect receipts · Queued: Check retry behavior",
+            "Delegated to tester · request-8 · Admitted: Inspect receipts · Queued: Check retry behavior",
             detail
         );
         app.update(Update::Observation(

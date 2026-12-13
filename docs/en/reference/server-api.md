@@ -6,13 +6,13 @@ The terminal and script clients use the same HTTP Session contract. The server o
 
 Authenticated clients send `Authorization: Bearer TOKEN`, including on loopback. An explicitly started service uses its configured access token. The default server tool policy trusts the authenticated user and permits file and command tools.
 
-`GET /health` is public and reports `version`, `protocol_version` and `management_version`. The current Session HTTP API reports `protocol_version: 5`. Managed service status and restart use `management_version`. Missing or rejected credentials return `401` with `auth_required`. A managed server also checks its loopback host and any supplied origin.
+Public `GET /health` returns `ok: true` and the server build in `version`. Clients use the current HTTP contract directly. Missing or rejected credentials return `401` with `auth_required`. A managed server also checks its loopback host and any supplied origin.
 
 ## Endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/health` | Build and protocol versions |
+| `GET` | `/health` | Liveness and build version |
 | `GET` | `/service/status` | Effective service identity and activity |
 | `GET` | `/service/model-default-plan` | Validate a file-only model-default plan against the managed service config |
 | `POST` | `/service/restart` | Ask a managed service to release its Sessions and stop for orderly replacement |
@@ -41,7 +41,7 @@ Authenticated clients send `Authorization: Bearer TOKEN`, including on loopback.
 | `GET` | `/workspaces` | List workspaces |
 | `GET` | `/workspaces/resolve`, `/workspaces/files`, `/workspaces/skills` | Resolve a server path or discover workspace files and Skills |
 
-The status response includes the build and protocol versions, `instance_id`, `pid`, effective `data_dir` and `config_path`, `draining`, and `busy`. For a file-backed service, `config_sha256` identifies the loaded file revision and `config_default_model` gives the default pair the service resolved from those bytes. For a managed restart, `202` acknowledges that writers have been released and the process is stopping. `409` with `service_busy` includes active work such as running Jobs in `busy`. The managed client starts the replacement after the previous process releases its service lease.
+The status response includes the build `version`, `instance_id`, `pid`, effective `data_dir` and `config_path`, `draining`, and `busy`. For a file-backed service, `config_sha256` identifies the loaded file revision and `config_default_model` gives the default pair the service resolved from those bytes. For a managed restart, `202` acknowledges that writers have been released and the process is stopping. `409` with `service_busy` includes active work such as running Jobs in `busy`. The managed client starts the replacement after the previous process releases its service lease.
 
 `GET /service/model-default-plan` is available on a managed service with an active config file. It requires bearer authentication and accepts the query fields `connection`, `model`, and `config_sha256`. The service checks the requested connection and exact model ID against its active file in its own environment. The response includes `config_sha256` and, when the old default needs an explicit registration, `register_previous_default`. The client can use this response to perform a guarded local file edit. Planning is a file-only check and returns `Cache-Control: no-store`.
 
@@ -141,7 +141,9 @@ On an Agent-scoped attachment with `include_agent_activity=true`, the stream can
 
 History entries carry a durable `id`, Agent address, optional Turn identity, its per-Agent display ordinal (`turn_number`) when known, and a `type` such as `user`, `assistant`, `tool_call`, `tool_result`, `question`, `permission`, `question_reply`, `permission_reply`, `status` or `error`. A tool result can include a summary, structured details and a retained `output_id`. A committed frame can also carry the runtime `operation` or a `settlement` with the Turn result.
 
-For a `user` entry, `agent` identifies the recipient. When trusted runtime input records an Agent sender, `from` contains that sender's Session-local address, including on the input that opens a Turn.
+In a `user` entry, `agent` identifies the recipient and `source` carries the [input source](events.md#input-sources). Read the same field on `pending[].input` and on committed entries. Only `source.kind: "user"` denotes human input. For a delegated task and its result, match `source.identity.request` across the two conversations.
+
+When present, `agent.pending_delegations` maps request IDs to recipient addresses until the delegator admits each result. History and observation entries for accepted inputs include `values` when the delivery grants output references. The recipient’s `assignment` identifies the `sender` and `request` it is currently handling. Follow only matching assignments to find a question or approval blocking this Turn. The recipient may already have started another task by the time its previous result is admitted. A Turn waiting for results can remain `running`.
 
 An explicit interruption can produce a `status` entry with `status: "interrupted"`, the `execution_id`, and the Turn identity and number when available. Its `text` holds up to 64 KiB of the interrupted reply, or is `null` if no visible text was retained. `truncated` indicates a longer partial reply. The raw journal can link its `turn.cancelled` event to the stop record with `stop_event_id`.
 

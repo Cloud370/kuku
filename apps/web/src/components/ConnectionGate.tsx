@@ -8,39 +8,7 @@ import { Input } from "@/components/ui/Input";
 export function ConnectionGate({ children }: { children: ReactNode }) {
   const { data, error, isFetching, refetch } = useHealth();
   const [token, setToken] = useState("");
-  if (data && !error && !data.mismatch) return <>{children}</>;
-
-  if (data?.mismatch) {
-    return (
-      <div className="min-h-screen flex flex-col items-center justify-center gap-4 px-6 text-center">
-        <h1 className="text-lg font-medium">Incompatible server protocol</h1>
-        <p role="alert" className="text-sm">
-          {data.mismatch}
-        </p>
-        {data.draining && (
-          <p role="status" className="text-sm">
-            Server restart is in progress.
-          </p>
-        )}
-        {data.busy.length > 0 && <p className="text-sm">Working Agents · {data.busy.join(", ")}</p>}
-        {data.instance_id && (
-          <p className="text-sm">
-            Use <code>kuku server restart</code>, then refresh this page.
-          </p>
-        )}
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => {
-            void refetch();
-          }}
-          disabled={isFetching}
-        >
-          Refresh status
-        </Button>
-      </div>
-    );
-  }
+  if (data && !error) return <>{children}</>;
 
   const authRequired = error instanceof ApiError && error.status === 401;
   function authenticate(event: SubmitEvent<HTMLFormElement>) {

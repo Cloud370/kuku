@@ -376,8 +376,7 @@ fn nesting_probe_ignores_escaped_string_contents() {
         conversation: "main".to_string(),
         turn: 1,
         text: text.clone(),
-        from: None,
-        job_delivery: false,
+        source: crate::InputSource::User,
         delivery: None,
         images: Vec::new(),
     };

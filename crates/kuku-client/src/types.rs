@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -9,6 +9,29 @@ use crate::{
     OutputReference, PermissionRequest, QuestionRequest, QueuedInput, Receipt, SessionCostSummary,
     StoredEvent, ToolIoPhase,
 };
+
+/// Status reported by an authenticated service.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ServiceStatus {
+    /// Build version of the running server.
+    pub version: String,
+    /// Identity of the managed process, when applicable.
+    pub instance_id: Option<String>,
+    /// Process ID of the managed service.
+    pub pid: Option<u32>,
+    /// Canonical server data directory.
+    pub data_dir: String,
+    /// Canonical configuration file used by the service.
+    pub config_path: Option<String>,
+    /// SHA-256 of the configuration bytes most recently loaded by the service.
+    pub config_sha256: Option<String>,
+    /// Exact default pair resolved by the service from that same configuration.
+    pub config_default_model: Option<kuku::config::ModelRef>,
+    /// Active Agent work and cleanup holding the server open.
+    pub busy: Vec<String>,
+    /// Whether the server has paused admission to close Sessions.
+    pub draining: bool,
+}
 
 /// The exact server-side workspace, Session, and Agent selected by a caller.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -256,6 +279,11 @@ pub struct AgentSummary {
     pub execution_id: Option<u64>,
     /// Number of inputs awaiting acceptance.
     pub pending_inputs: usize,
+    /// The incoming request this Agent is handling.
+    pub assignment: Option<crate::AgentAssignment>,
+    /// Outstanding delegation request IDs and their recipients.
+    #[serde(default)]
+    pub pending_delegations: BTreeMap<String, String>,
     /// Excerpt of the most recent task input admitted by the Agent.
     pub admitted_task: Option<String>,
     /// Excerpt of the most recent task input still in the queue.
@@ -538,6 +566,9 @@ pub struct HistoryEntry {
     /// Entry type used to select a general or tool-specific view.
     #[serde(rename = "type")]
     pub kind: HistoryKind,
+    /// Trusted author and purpose of an accepted input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::InputSource>,
     /// Displayable message when the entry has one.
     pub text: Option<String>,
     /// Measured work attributed to this Turn at its settlement.
@@ -548,11 +579,22 @@ pub struct HistoryEntry {
     pub details: serde_json::Map<String, Value>,
 }
 
+impl HistoryEntry {
+    /// Whether this is a person's own message, eligible for draft recall and editing.
+    pub fn is_user_input(&self) -> bool {
+        self.kind == HistoryKind::User
+            && self
+                .source
+                .as_ref()
+                .is_some_and(crate::InputSource::is_user)
+    }
+}
+
 /// Known display roles in committed history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryKind {
-    /// Input accepted from the user or host.
+    /// Accepted input. Its source identifies the author and purpose.
     User,
     /// Durable assistant message.
     Assistant,

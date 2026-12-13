@@ -15,6 +15,7 @@ fn entry(id: u64) -> HistoryEntry {
         turn: Some(id * 10),
         kind: HistoryKind::User,
         text: Some(format!("message {id}")),
+        source: Some(kuku_client::InputSource::User),
         turn_summary: None,
         details: [("turn_number".into(), serde_json::json!(id))]
             .into_iter()

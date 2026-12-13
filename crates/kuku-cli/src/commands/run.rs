@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use kuku_client::{
     Acknowledgement, Action, AgentConfig, AgentSnapshot, AgentStatus, Command, Connection, Error,
-    HistoryKind, PendingApproval, PermissionRequest, Snapshot, Target, Timing, new_id,
+    HistoryKind, PendingApproval, PermissionRequest, Target, Timing, new_id,
 };
 use serde_json::json;
 
@@ -512,20 +512,6 @@ async fn request_cancel(connection: &Connection, target: &Target, execution_id: 
 
 fn execution_not_active(error: &(dyn std::error::Error + 'static)) -> bool {
     error.downcast_ref::<Error>().and_then(Error::code) == Some("execution_not_active")
-}
-
-fn running_peers(snapshot: &Snapshot, approvals: &[PendingApproval]) -> bool {
-    snapshot.agents.iter().any(|agent| {
-        agent.address != snapshot.agent.address
-            && agent.status == AgentStatus::Running
-            && !approvals.iter().any(|approval| {
-                let request = &approval.request;
-                approval.job_id.is_none()
-                    && request.conversation.as_str() == agent.address
-                    && Some(request.turn) == agent.turn
-                    && request.id.starts_with("script:")
-            })
-    })
 }
 
 async fn render_acknowledgement(

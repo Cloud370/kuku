@@ -8,7 +8,71 @@ import threading
 from pathlib import Path
 from urllib.parse import urlencode
 
-from interactive_fixture import Response, eventually, http_fixture, json_response, local_request
+from interactive_fixture import Response, delegate_reviewer, eventually, http_fixture, json_response, local_request
+
+
+def delegated_json(client):
+    workspace = client.workspace("work-delegated-json")
+    prompt = "Ask for an independent review and summarize it."
+    progress = "Review dispatched."
+    reply = "REVIEW_OK"
+    final = "The reviewer confirmed REVIEW_OK."
+    with client.command(workspace, "run", "--json", prompt) as process:
+        parent, child, request = delegate_reviewer(client.provider, prompt, "Review independently.", "Check the sample.")
+        session = client.session(workspace)
+        turn = client.snapshot(workspace, session)["turn"]
+        parent.text(progress)
+        history = f"/sessions/{session}/history?{urlencode({'workspace': workspace, 'agent': 'main'})}"
+        eventually("dispatch progress to be recorded", lambda: any(
+            entry["type"] == "assistant" and entry["text"] == progress
+            for entry in client.request("GET", history).as_json()["entries"]
+        ))
+        client.provider.assert_idle(0.15)
+        assert process.poll() is None, "CLI exited before receiving the review"
+        child.text(reply)
+        client.provider.delegation_result("reviewer", request, reply).expect(progress).text(final)
+        stdout, _ = client.finish(process)
+    result = json.loads(stdout)
+    assert result["status"] == "completed" and result["response"] == final, result
+    assert result["turns"] == turn and result["usage"]["model_requests"] == 3, result
+    assert client.snapshot(workspace, session, "reviewer")["usage"]["model_requests"] == 1
+    client.provider.assert_idle()
+
+    note = "The report was archived."
+    with client.command(workspace, "run", "--json", "--session", session, "Notify the reviewer.") as process:
+        call = client.provider.delegation_result("reviewer", request, reply)
+        call.tool("send_message", "notify-reviewer", to="reviewer", message=note)
+        parent, child = client.provider.after_dispatch("notify-reviewer")
+        parent.tool_result("notify-reviewer")
+        assert f'<kuku_agent_message from="main">\n{note}\n</kuku_agent_message>' in child.user_texts()
+        parent.text("Notified.")
+        stdout, _ = client.finish(process)
+        assert json.loads(stdout)["response"] == "Notified."
+        child.text("Noted.")
+    eventually("reviewer's ordinary reply to settle", lambda: (
+        client.snapshot(workspace, session, "reviewer")["last_output"] == "Noted."
+    ))
+    client.provider.assert_idle(0.15)
+    main = client.snapshot(workspace, session)
+    assert main["status"] == "idle" and main["pending_inputs"] == 0 and main["last_output"] == "Notified."
+    # Hold the parent request open after delivery. A later question from the same
+    # worker must not make the original CLI exit with somebody else's decision.
+    with client.command(workspace, "run", "--json", "--session", session, "Check the archive.") as process:
+        parent, worker, request = client.provider.delegate(client.provider.next("Check the archive."), "archivist", "Check archive.")
+        worker.text("Archive verified.")
+        eventually("result queued", lambda: client.snapshot(workspace, session)["pending_inputs"] == 1)
+        response = client.request("POST", f"/sessions/{session}/commands", payload={
+            "workspace": str(workspace), "agent": "archivist", "command_id": "later",
+            "type": "send", "text": "Start a different task.",
+        })
+        assert response.status == 200
+        client.provider.next("Start a different task.").tool("ask_user", "later-question", question="Archive another file?")
+        eventually("unrelated question", lambda: client.snapshot(workspace, session, "archivist")["status"] == "waiting")
+        parent.text("Checking.")
+        client.provider.delegation_result("archivist", request, "Archive verified.").text("Complete.")
+        stdout, _ = client.finish(process)
+        assert json.loads(stdout)["response"] == "Complete."
+    print("CLI waited for the matching review only. Ordinary messages and unrelated questions did not block it.")
 
 
 def remote_authorization_and_script_json(client, workspace):
@@ -327,11 +391,15 @@ purpose = "Fixture configured role"
         assert model in content and "claude-sonnet-4-6" in content, content
         assert "Fixture configured role" in content, content
         assert listing.request["model"] == "claude-sonnet-4-6"
-        listing.tool("create_agent", "create-patched-agent", address="patched",
-                     connection="test-anthropic", model=model, tools=[])
-        created = client.provider.next("create-patched-agent")
-        assert model in str(created.tool_result("create-patched-agent")["content"])
-        created.text("The live route is available in the same Turn.")
+        parent, child, request = client.provider.delegate(
+            listing, "patched", "Confirm the patched route.", connection="test-anthropic", model=model, tools=[],
+        )
+        assert child.request["model"] == model and child.request["max_tokens"] == 2048
+        parent.text("Checking the selected route.")
+        child.text("Patched route is working.")
+        client.provider.delegation_result("patched", request, "Patched route is working.").text(
+            "The live route is available in the same Turn."
+        )
         stdout, _ = client.finish(process)
     result = json.loads(stdout)
     assert result["status"] == "completed"
@@ -357,7 +425,7 @@ purpose = "Fixture configured role"
     prepared = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
     prepared = [step for step in prepared if step.get("kind") == "runtime.step_prepared"
                 and step.get("agent") == "main"]
-    assert len(prepared) == 5, prepared
+    assert len(prepared) == 6, prepared
     assert len({step["turn"] for step in prepared}) == 1
     assert len({(step["segment"], step["prefix_hash"]) for step in prepared}) == 1
     print("A managed CLI update was visible to list_models in the same Turn without changing its prefix.")

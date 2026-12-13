@@ -62,7 +62,7 @@ Run `cargo run` to print the model's reply. An Agent without an explicit selecti
 | `wait_for_agent(address).await` | Wait up to 30 seconds for an Agent's current execution and read its settled snapshot |
 | `receipt(command_id)` / `input_receipt(&Input)` | Query and verify an earlier acknowledgement without resuming work |
 | `input_status(address, input_command_id)` | Query whether an input is queued, accepted or withdrawn |
-| `withdraw_input(command_id, address, input_command_id)` | Withdraw an input if it remains queued and return its status |
+| `withdraw_input(command_id, address, input_command_id)` | Withdraw a queued message or delegation and return its status. Committed question replies and runtime results cannot be withdrawn |
 | `advance_command(command_id, address)` | Idempotent explicit advancement |
 | `reply_permission_receipt(...)` / `reply_question_receipt(...)` | Verify an earlier reply acknowledgement without resuming work |
 | `events(after, limit)` / `observe(after)` | Bounded pages and reconnectable observation |
@@ -81,6 +81,8 @@ The lower-level `Query` `Run` exposes host events through the non-exhaustive `Ui
 `SessionOptions::new(workspace, data_dir, config)` accepts resolved configuration. Options add Prompt assets, resource limits, and a host `ToolAuthorizer`. Set both `AgentConfig.connection` and `AgentConfig.model` for an explicit selection. With neither set, kuku uses the preset's pair if one is configured, then the Session default. Read the retained starting pair with `Session::default_model()`.
 
 `AgentConfig` can also set a preset, reasoning effort, service tier, output tokens, instructions, working directory, and Skill options. `AgentConfig.tools` overrides the preset's tool selection. The resolved preset instructions, model pair, and tools are stored when creating or configuring the Agent. Later file edits take effect when the preset is applied again. [Session lifecycle and receipts](../how-it-works/sessions.md)
+
+`Input::new` defaults to `InputSource::User`. Set `Input.source` to `Host(name)`, `External(name)` or `Agent(address)` for host input, an external event or an ordinary Agent message. The runtime reserves `Job`, `Delegation` and `Result` for its own deliveries. Hosts can create an Agent separately, send with `Activation::Enqueue` and choose when to advance it. [Input sources](events.md#input-sources) · [Delegated work](../how-it-works/sessions.md#delegated-work)
 
 `Input.timing` distinguishes `InputTiming::NextStep`, the default, from `InputTiming::NextTurn`. `AgentSnapshot.execution_id` identifies the current execution. `Observation::Live` carries its source Agent, execution identity, Turn and latest committed cursor when the update was published. Use `agent_view` to start observation at the cursor that matches the selected Agent state.
 

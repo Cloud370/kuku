@@ -390,7 +390,7 @@ async fn model_reads_and_searches_retained_command_output_without_consuming_ui_r
     assert_eq!(3, actions.len());
     for (action, requested_limit) in actions.into_iter().zip([None, Some(u64::MAX), Some(8192)]) {
         assert_eq!("main", action.agent);
-        assert_eq!(InputSource::Host("local".into()), action.source);
+        assert_eq!(InputSource::User, action.source);
         assert_eq!(id, action.args["id"]);
         assert_eq!(requested_limit, action.args["limit"].as_u64());
         assert_eq!(
@@ -401,6 +401,36 @@ async fn model_reads_and_searches_retained_command_output_without_consuming_ui_r
     session.close().await.unwrap();
     for mock in [page_1, page_2, search, final_response] {
         mock.assert_hits_async(1).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saved_json_hint_uses_the_actual_output_id_within_the_text_limit() {
+    for size in [8192, 1024 * 1024 + 1] {
+        let server = MockServer::start_async().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let payload = json!({"padding": "a".repeat(size)}).to_string();
+        let (session, id) = captured(
+            &server,
+            workspace.path(),
+            data.path(),
+            payload.as_bytes(),
+            Arc::new(ReadPolicy::default()),
+        )
+        .await;
+        let (status, content, _) = stored_result(&session, "command");
+        assert_eq!("ok", status);
+        assert!(content.contains("likely JSON object"));
+        let selector = json!({"id":id, "stream":"stdout"});
+        assert_eq!(
+            size < 1024 * 1024,
+            content.contains(&format!("JSON.parse(await tools.output_text({selector}))")),
+            "{content}"
+        );
+        assert!(!content.contains("tools.output_lines"));
+        session.close().await.unwrap();
     }
 }
 
@@ -434,6 +464,9 @@ async fn model_receives_short_output_and_an_extraction_hint_for_large_output() {
                 "{content}"
             );
             assert!(content.contains(r#"["id","name"]"#), "{content}");
+            assert!(content.contains(&format!("const id = {id:?}")));
+            assert!(content.contains("JSON.parse(line.text)"));
+            assert!(!content.contains("tools.output_text"));
             assert!(
                 content.contains(r#"tools.output_lines({id, stream:"stdout"})"#),
                 "{content}"

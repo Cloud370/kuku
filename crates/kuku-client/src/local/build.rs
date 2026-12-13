@@ -71,7 +71,8 @@ impl LocalService {
         if connection.status.version != requested {
             return Err(mismatch(connection, requested));
         }
-        self.compatible(connection)
+        self.check_config(&connection)?;
+        Ok(connection)
     }
 }
 

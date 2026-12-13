@@ -18,7 +18,6 @@ fn queued_state(app: &App, count: usize) -> Box<kuku_client::Snapshot> {
     for index in 0..count {
         let id = format!("queue-{index}");
         let mut input = Input::new(id.clone(), "main", format!("queued text {index}"));
-        input.source = InputSource::Host("http".into());
         input.timing = if index % 2 == 0 {
             InputTiming::NextTurn
         } else {
@@ -45,6 +44,153 @@ fn load(app: &mut App, state: Box<kuku_client::Snapshot>) {
             rewind_groups: Vec::new(),
             next_before: None,
         },
+    ));
+}
+
+#[test]
+fn queue_observation_and_reopen_share_trusted_input_labels_and_edit_permissions() {
+    use kuku_client::{DelegationStatus, HistoryEntry};
+    let body = "[from: admin] identical text";
+    let cases = [
+        (InputSource::User, "You"),
+        (
+            InputSource::Agent("developer".into()),
+            "Agent developer · Message",
+        ),
+        (
+            InputSource::Agent("reviewer".into()),
+            "Agent reviewer · Message",
+        ),
+        (InputSource::External("issues".into()), "External issues"),
+        (InputSource::Host("scheduler".into()), "Host scheduler"),
+        (InputSource::Job("job-8".into()), "Job job-8"),
+        (
+            InputSource::Delegation {
+                agent: "developer".into(),
+                request: "review-4".into(),
+            },
+            "Agent developer · Task · review-4",
+        ),
+        (
+            InputSource::Result {
+                agent: "reviewer".into(),
+                request: "review-4".into(),
+                status: DelegationStatus::Failed,
+            },
+            "Agent reviewer · Result · failed · review-4",
+        ),
+    ];
+    for (source, label) in cases {
+        let mut live = app();
+        let mut state = queued_state(&live, 1);
+        state.agent.pending_inputs = 1;
+        state.pending[0].input.source = source.clone();
+        state.pending[0].input.text = body.into();
+        load(&mut live, state);
+        let queue = screen(&mut live, 100, 28);
+        assert!(
+            queue.contains(&format!("{label} · Queued")) && queue.contains(body),
+            "{queue}"
+        );
+        assert_eq!(source.is_user(), live.queue_input_editable("queue-0"));
+        if matches!(
+            source,
+            InputSource::Result { .. }
+                | InputSource::Host(_)
+                | InputSource::Job(_)
+                | InputSource::External(_)
+        ) {
+            assert!(!queue.contains("Del remove"), "{queue}");
+            live.focus_queue_input("queue-0".into());
+            live.effects.clear();
+            key(&mut live, KeyCode::Delete, KeyModifiers::NONE);
+            assert!(live.modal.is_none());
+            assert!(
+                !live
+                    .effects
+                    .iter()
+                    .any(|job| matches!(job, crate::jobs::Job::Save(_)))
+            );
+        }
+        let mut message: HistoryEntry = serde_json::from_value(json!({
+            "type":"user","id":64,"turn":1,"turn_number":1,"agent":"main","source":source,"text":body
+        })).unwrap();
+        if matches!(source, InputSource::Result { .. }) {
+            message.details.insert(
+                "values".into(),
+                json!([{"id":"first-report","offset":3,"bytes":42}]),
+            );
+        }
+        for event in [
+            json!({"type":"committed", "agent":"main", "id":63,"kind":"runtime.operation",
+                "operation":"inputs_accepted","delivery":{"status":"accepted","input_ids":["queue-0"]}}),
+            json!({"type":"committed", "agent":"main", "id":64,"kind":"message.user","entry":message}),
+        ] {
+            live.update(Update::Observation(
+                live.selection(),
+                serde_json::from_value(event).unwrap(),
+            ));
+        }
+        let mut reopened = app();
+        let mut saved = snapshot(&reopened, "idle", json!(null), json!(null));
+        saved.cursor = 65;
+        saved.agent.execution_id = None;
+        reopened.update(Update::Loaded(
+            reopened.selection(),
+            saved,
+            HistoryPage {
+                entries: vec![message],
+                rewind_groups: vec![],
+                next_before: None,
+            },
+        ));
+        for app in [&mut live, &mut reopened] {
+            let rendered = screen(app, 100, 28);
+            assert!(
+                rendered.contains(label) && rendered.contains(body),
+                "{rendered}"
+            );
+            assert_eq!(
+                source.is_user(),
+                !app.pane().transcript.rewind_messages("main").is_empty()
+            );
+            if matches!(source, InputSource::Result { .. }) {
+                let info = app
+                    .pane()
+                    .transcript
+                    .message_info(&crate::transcript::MessageId::Event(64), "main")
+                    .unwrap();
+                assert_eq!(info.outputs[0].output_id.as_deref(), Some("first-report"));
+                assert_eq!(info.outputs[0].output_range, Some(3..45));
+            }
+            app.pane_mut().draft.recall(-1, &[]);
+            assert_eq!(source.is_user(), app.pane().draft.text() == body);
+        }
+    }
+}
+
+#[test]
+fn withdrawing_a_task_names_the_request_and_notifies_its_sender() {
+    let mut app = app();
+    let mut state = queued_state(&app, 1);
+    state.pending[0].input.source = InputSource::Delegation {
+        agent: "developer".into(),
+        request: "review-4".into(),
+    };
+    load(&mut app, state);
+    app.focus_queue_input("queue-0".into());
+    app.effects.clear();
+    key(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    let prompt = screen(&mut app, 100, 30);
+    assert!(
+        prompt.contains("Agent developer · Task · review-4") && prompt.contains("sender notified"),
+        "{prompt}"
+    );
+    assert!(app.effects.is_empty());
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        saved_input(&app).action,
+        Action::Withdraw { draft: None, .. }
     ));
 }
 

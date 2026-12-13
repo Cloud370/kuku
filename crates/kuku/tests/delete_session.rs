@@ -7,7 +7,7 @@ fn write_session(dir: &std::path::Path, id: &str) {
     fs::create_dir_all(&session_dir).unwrap();
     fs::write(
         session_dir.join("events.jsonl"),
-        "{\"id\":1,\"ts\":\"2026-05-01T00:00:00Z\",\"kind\":\"session.created\",\"session_id\":\"s_test\",\"created_at\":\"2026-05-01T00:00:00Z\"}\n{\"id\":3,\"ts\":\"2026-05-01T00:00:01Z\",\"kind\":\"message.user\",\"conversation\":\"main\",\"turn\":1,\"text\":\"hello\"}\n{\"id\":4,\"ts\":\"2026-05-01T00:00:01Z\",\"kind\":\"turn.started\",\"conversation\":\"main\",\"turn\":1}\n{\"id\":5,\"ts\":\"2026-05-01T00:00:02Z\",\"kind\":\"turn.completed\",\"conversation\":\"main\",\"turn\":1}\n",
+        "{\"id\":1,\"ts\":\"2026-05-01T00:00:00Z\",\"kind\":\"session.created\",\"session_id\":\"s_test\",\"created_at\":\"2026-05-01T00:00:00Z\"}\n{\"id\":3,\"ts\":\"2026-05-01T00:00:01Z\",\"kind\":\"message.user\",\"source\":{\"kind\":\"user\"},\"conversation\":\"main\",\"turn\":1,\"text\":\"hello\"}\n{\"id\":4,\"ts\":\"2026-05-01T00:00:01Z\",\"kind\":\"turn.started\",\"conversation\":\"main\",\"turn\":1}\n{\"id\":5,\"ts\":\"2026-05-01T00:00:02Z\",\"kind\":\"turn.completed\",\"conversation\":\"main\",\"turn\":1}\n",
     ).unwrap();
 }
 

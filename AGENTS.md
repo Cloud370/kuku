@@ -6,11 +6,17 @@ Agent instructions for working in this repository.
 
 kuku — a Rust SDK for file-native agent execution. SDK (`crates/kuku/`), CLI (`crates/kuku-cli/`), server (`crates/kuku-server/`), unified binary (`apps/kuku/`).
 
+The Rust TUI is the primary interactive client. Prioritize terminal workflows and native terminal tests. The Web client remains a development preview and follows the shared contract.
+
+## Keep only the current implementation
+
+**Do not preserve backward compatibility with older kuku versions.** Replace old interfaces, formats and behavior directly. Do not add or keep legacy aliases, wrappers, fallback readers, dual writes or migrations for previous versions. See [Delivery and engineering choices](docs/en/architecture/core-direction.md#delivery-and-engineering-choices).
+
+**Clean up in the same change.** Before committing, search for retired names and paths. Update callers, prompts, examples, tests and docs. Remove superseded implementations, dead branches, unused dependencies, obsolete fixtures and commented-out code. Keep regression coverage for current behavior. Preserve user files and verification evidence.
+
 ## Core work: read this first
 
 Read [Core Direction](docs/en/architecture/core-direction.md) ([中文](docs/zh/architecture/core-direction.md)) before core design or implementation. It is the concise target baseline, not a claim of shipped behavior. Read one language, then only task-relevant code and sections of [Evolution](docs/en/architecture/evolution.md); do not require full-history or full-docs onboarding. Keep settled decisions in that baseline and design rationale in the owning page. Follow [Development](docs/en/contributing/development.md) for task tracking and fresh-session handoff, and [Testing](docs/en/contributing/testing.md) for acceptance evidence; do not append progress history to architecture docs. Preserve the external Prompt assets and explicit Prompt/context/provider boundaries; a core rewrite is not permission to discard them. Branch/worktree creation and implementation remain separate actions from documentation planning.
-
-**Before the first stable release, support only the current public APIs and Session format.** Replace superseded SDK APIs, CLI commands, HTTP and streaming contracts, and Session formats directly. Update in-tree callers and tests in the same change. See [Delivery and engineering choices](docs/en/architecture/core-direction.md#delivery-and-engineering-choices).
 
 ## Project map
 

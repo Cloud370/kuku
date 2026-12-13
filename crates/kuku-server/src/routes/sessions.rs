@@ -574,6 +574,8 @@ mod retry_progress_tests {
             status: AgentStatus::Interrupted,
             pending_inputs: 0,
             running_jobs: 0,
+            assignment: None,
+            pending_delegations: Default::default(),
             admitted_task: None,
             queued_task: None,
             turn: Some(3),
@@ -590,6 +592,26 @@ mod retry_progress_tests {
             question: None,
             usage: UsageTotals::default(),
         }
+    }
+
+    #[test]
+    fn agent_summaries_keep_distinct_requests_to_the_same_recipient() {
+        let mut agent = interrupted_agent();
+        agent.status = AgentStatus::Running;
+        agent.assignment = Some(kuku::AgentAssignment {
+            sender: "main".into(),
+            request: "plan".into(),
+        });
+        agent
+            .pending_delegations
+            .insert("review-1".into(), "reviewer".into());
+        agent
+            .pending_delegations
+            .insert("review-2".into(), "reviewer".into());
+        let summary: kuku_client::AgentSummary =
+            serde_json::from_value(crate::wire::agent_summary(&agent)).unwrap();
+        assert_eq!(summary.assignment, agent.assignment);
+        assert_eq!(summary.pending_delegations, agent.pending_delegations);
     }
 
     fn persisted_failure(path: &std::path::Path, explicit_stop: bool) -> u64 {

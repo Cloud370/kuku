@@ -189,7 +189,7 @@ impl App {
         if !info.outputs.is_empty() {
             choices.push(Choice::new(
                 MessageAction::FullOutput.label(),
-                "Open the complete tool output",
+                "Open the saved output for this message",
                 ChoiceKind::MessageAction {
                     message,
                     action: MessageAction::FullOutput,

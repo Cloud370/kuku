@@ -2,8 +2,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use kuku_client::{
-    Acknowledgement, Action, AgentProgress, Error, HistoryPage, Input, InputSource, Observation,
-    QueuedInput, Receipt,
+    Acknowledgement, Action, AgentProgress, Error, HistoryPage, Input, Observation, QueuedInput,
+    Receipt,
 };
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
@@ -554,14 +554,11 @@ fn interrupted_retry_explains_the_pause_and_the_composer_only_queues() {
     current.agent.last_error = Some("provider error: SAFETY".into());
     current.agent.pending_inputs = 1;
     current.pending.push(QueuedInput {
-        input: Input {
-            source: InputSource::Host("http".into()),
-            ..Input::new(
-                "queued-command",
-                app.active.agent.clone(),
-                "Waiting to send",
-            )
-        },
+        input: Input::new(
+            "queued-command",
+            app.active.agent.clone(),
+            "Waiting to send",
+        ),
         receipt: Receipt {
             command_id: "queued-command".into(),
             event_id: 51,
@@ -846,6 +843,45 @@ fn activity_uses_dispatched_call_identity_and_clears_targets_on_attention_and_co
 }
 
 #[test]
+fn pending_delegations_show_the_target_while_waiting_without_masking_active_work() {
+    let mut app = app();
+    let mut state = snapshot(&app, "running", json!(null), json!(null));
+    state.agent.turn = Some(40);
+    state
+        .agent
+        .pending_delegations
+        .insert("request-1".into(), "reviewer".into());
+    state
+        .agent
+        .pending_delegations
+        .insert("request-2".into(), "reviewer".into());
+    app.update(Update::Loaded(
+        app.selection(),
+        state,
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        },
+    ));
+    app.update(Update::WatchConnected(app.selection()));
+    let waiting = super::screen(&mut app, 110, 24);
+    assert!(waiting.contains("Waiting for reviewer +1"), "{waiting}");
+    app.update(Update::Observation(
+        app.selection(),
+        serde_json::from_value(json!({
+            "type":"committed","agent":"main","id":61,"kind":"runtime.step_prepared"
+        }))
+        .unwrap(),
+    ));
+    let working = super::screen(&mut app, 110, 24);
+    assert!(
+        working.contains("Waiting for model") && !working.contains("Waiting for reviewer"),
+        "{working}"
+    );
+}
+
+#[test]
 fn automatic_job_wait_shows_the_exact_job_through_reconnect() {
     use super::super::activity::render_heading;
 
@@ -980,10 +1016,7 @@ fn stopped_queue_guidance_uses_the_existing_receipt_and_preserves_continue_on_na
     state.agent.execution_id = None;
     state.agent.pending_inputs = 1;
     state.pending.push(QueuedInput {
-        input: Input {
-            source: InputSource::Host("http".into()),
-            ..Input::new("original-receipt", app.active.agent.clone(), "Follow-up")
-        },
+        input: Input::new("original-receipt", app.active.agent.clone(), "Follow-up"),
         receipt: Receipt {
             command_id: "original-receipt".into(),
             event_id: 50,

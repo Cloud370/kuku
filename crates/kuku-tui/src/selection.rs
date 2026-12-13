@@ -309,6 +309,7 @@ mod tests {
                     turn: Some(1),
                     kind,
                     text: Some(text.into()),
+                    source: (kind == HistoryKind::User).then_some(kuku_client::InputSource::User),
                     turn_summary: None,
                     details: Default::default(),
                 },

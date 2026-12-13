@@ -82,8 +82,7 @@ async fn resumed_turn_restores_persisted_skill_snapshot_instead_of_live_disk() {
             ts: "2026-06-07T00:00:02Z".to_string(),
             conversation: "main".to_string(),
             text: "resume this turn".to_string(),
-            from: None,
-            job_delivery: false,
+            source: crate::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })
@@ -211,8 +210,7 @@ async fn resumed_turn_ignores_new_bootstrap_skill_input_and_restores_snapshot() 
             ts: "2026-06-07T00:00:02Z".to_string(),
             conversation: "main".to_string(),
             text: "resume this turn".to_string(),
-            from: None,
-            job_delivery: false,
+            source: crate::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })
@@ -325,8 +323,7 @@ async fn resumed_turn_restores_bootstrap_skill_body_from_snapshot() {
             ts: "2026-06-07T00:00:02Z".to_string(),
             conversation: "main".to_string(),
             text: "resume this turn".to_string(),
-            from: None,
-            job_delivery: false,
+            source: crate::InputSource::User,
             delivery: None,
             images: Vec::new(),
         })

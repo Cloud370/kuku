@@ -171,13 +171,35 @@ impl ObservedActivity {
 struct ToolActivity {
     label: &'static str,
     target: String,
-    waiting_job: bool,
+    waiting_target: bool,
     waiting_io: bool,
 }
 
 impl ToolActivity {
     fn current(app: &App) -> Option<(&str, Self)> {
         let (id, name, target) = match app.pane().composer_activity() {
+            Activity::Running => {
+                let snapshot = app.pane().snapshot.as_ref()?;
+                if snapshot.execution_id() != app.pane().running_execution() {
+                    return None;
+                }
+                let pending = &snapshot.agent.pending_delegations;
+                let (request, agent) = pending.first_key_value()?;
+                let target = if pending.len() == 1 {
+                    single_line(agent)
+                } else {
+                    format!("{} +{}", single_line(agent), pending.len() - 1)
+                };
+                return Some((
+                    request,
+                    Self {
+                        label: "Waiting for",
+                        target,
+                        waiting_target: true,
+                        waiting_io: false,
+                    },
+                ));
+            }
             Activity::WaitingForJob => {
                 let id = app.pane().waiting_job()?;
                 (id, "wait_job", id)
@@ -219,18 +241,18 @@ impl ToolActivity {
             Self {
                 label,
                 target: shorten_middle(&single_line(target), 72),
-                waiting_job: name == "wait_job",
+                waiting_target: name == "wait_job",
                 waiting_io,
             },
         ))
     }
 
     fn immediate(&self) -> bool {
-        self.waiting_io || self.waiting_job
+        self.waiting_io || self.waiting_target
     }
 
     fn label(&self, room: usize) -> String {
-        if self.waiting_job {
+        if self.waiting_target {
             let target = if self.target.is_empty() {
                 "job"
             } else {
@@ -252,7 +274,7 @@ impl ToolActivity {
     }
 
     fn desired_width(&self) -> usize {
-        if self.waiting_job {
+        if self.waiting_target {
             self.label.width() + 1 + self.target.width().max(3)
         } else {
             self.label.width() + 3 + self.target.width()
