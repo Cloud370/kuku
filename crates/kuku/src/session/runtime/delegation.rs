@@ -279,8 +279,14 @@ impl State {
             });
             owner.update_inbox();
         }
+        let stopped = |text: &str| match record {
+            Record::AgentStopped { stop_source, .. } => {
+                format!("{text} Stop source: {}.", stop_source.as_str())
+            }
+            _ => text.to_string(),
+        };
         if let Some(assignment) = assignment {
-            let input = assignment.result(address, status, text);
+            let input = assignment.result(address, status, stopped(text));
             wake.push(input.target.clone());
             self.deliver(
                 event,
@@ -296,7 +302,7 @@ impl State {
             let input = queued.result(
                 address,
                 DelegationStatus::Cancelled,
-                "Recipient stopped before accepting the task.",
+                stopped("Recipient stopped before accepting the task."),
             );
             wake.push(input.target.clone());
             self.deliver(event, ts, String::new(), input, vec![])?;
@@ -306,7 +312,7 @@ impl State {
 }
 
 impl AgentAssignment {
-    fn result(self, address: &str, status: DelegationStatus, text: &str) -> Input {
+    fn result(self, address: &str, status: DelegationStatus, text: impl Into<String>) -> Input {
         let mut input = Input::new(
             format!("{RESULT_PREFIX}{}", self.request),
             self.sender,

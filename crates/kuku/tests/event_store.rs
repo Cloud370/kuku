@@ -19,7 +19,7 @@ fn current_event_lines() -> Vec<&'static str> {
         r#"{"id":8,"ts":"2026-06-09T00:00:07Z","kind":"tool.result","conversation":"main","turn":1,"tool_call_id":"toolu_read_1","status":"ok","summary":"Read src/lib.rs","model_content":"Read complete","truncated":false,"files_read":["src/lib.rs"],"files_changed":["src/lib.rs"],"commands_run":["cargo check -p kuku"],"structured":{"kind":"file_content","path":"src/lib.rs"}}"#,
         r#"{"id":9,"ts":"2026-06-09T00:00:08Z","kind":"turn.started","conversation":"main","turn":1}"#,
         r#"{"id":10,"ts":"2026-06-09T00:00:09Z","kind":"turn.completed","conversation":"main","turn":1}"#,
-        r#"{"id":11,"ts":"2026-06-09T00:00:10Z","kind":"turn.cancelled","conversation":"main","turn":2,"reason":"user_cancelled"}"#,
+        r#"{"id":11,"ts":"2026-06-09T00:00:10Z","kind":"turn.cancelled","conversation":"main","turn":2,"stop_source":"user"}"#,
         r#"{"id":12,"ts":"2026-06-09T00:00:11Z","kind":"turn.interrupted","conversation":"main","turn":3,"reason":"approval_required"}"#,
     ]
 }

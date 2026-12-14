@@ -753,7 +753,7 @@ fn orders_tool_use_and_tool_results_by_tool_call_index() {
 }
 
 #[test]
-fn synthesizes_cancelled_results_for_unmatched_tool_calls() {
+fn marks_unmatched_tool_outcomes_unconfirmed() {
     let events = vec![
         user_input(1, 1, "inspect"),
         model_response(2, 1, "req_1", "I will inspect."),
@@ -793,9 +793,11 @@ fn synthesizes_cancelled_results_for_unmatched_tool_calls() {
                 }),
                 MessageBlock::ToolResult(ToolResult {
                     tool_call_id: "tool_b".to_string(),
-                    status: "cancelled".to_string(),
+                    status: "error".to_string(),
                     summary: "tool result missing during replay".to_string(),
-                    model_content: "tool call was cancelled before producing a result".to_string(),
+                    model_content:
+                        "Tool outcome unconfirmed. Inspect side effects before retrying."
+                            .to_string(),
                     structured: None,
                     truncated: false,
                 }),

@@ -456,7 +456,12 @@ async fn unrelated_steering_keeps_wait_open_and_stop_revokes_its_timer() {
     let waiting = session.wait_for_agent("main").await.unwrap();
     assert_eq!(waiting.status, AgentStatus::Waiting);
     session
-        .cancel_execution("stop", "main", waiting.execution_id.unwrap())
+        .cancel_execution(
+            "stop",
+            "main",
+            waiting.execution_id.unwrap(),
+            kuku::StopRequester::User,
+        )
         .await
         .unwrap();
     assert!(!session.expire_question("main", &q.id, u64::MAX).unwrap());

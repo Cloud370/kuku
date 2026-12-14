@@ -416,7 +416,10 @@ async fn cancelled_execution_ends_no_tty_stream_with_cancelled_status() {
         .submit(&kuku_client::Command {
             target: target.clone(),
             command_id: "fixture-cancel".into(),
-            action: kuku_client::Action::Cancel { execution_id },
+            action: kuku_client::Action::Cancel {
+                execution_id,
+                requester: kuku_client::StopRequester::User,
+            },
         })
         .await
         .unwrap();
@@ -885,7 +888,10 @@ async fn sigint_withdraws_this_queued_input_and_leaves_the_earlier_execution_run
             .submit(&kuku_client::Command {
                 target,
                 command_id: "fixture-cleanup".into(),
-                action: kuku_client::Action::Cancel { execution_id },
+                action: kuku_client::Action::Cancel {
+                    execution_id,
+                    requester: kuku_client::StopRequester::User,
+                },
             })
             .await
             .unwrap();

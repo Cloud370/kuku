@@ -543,11 +543,7 @@ fn jobs() -> Scene {
         json!({}),
         "job-16  旧导出    job-17  生成 HTML",
     );
-    s.ok(
-        "cancel_job",
-        json!({"job_id":"job-16"}),
-        "已由 Agent 请求取消 · 清理已确认",
-    );
+    s.tool("cancel_job", json!({"job_id":"job-16"}), json!({"status":"ok","summary":"已取消旧导出","structured":{"kind":"job_cancel_result","id":"job-16","status":"cancelled","result":{"status":"cancelled","stop_source":"agent","cleanup_incomplete":false}}}));
     s.ok(
         "wait_job",
         json!({"job_id":"job-17"}),
@@ -605,7 +601,17 @@ fn jobs() -> Scene {
         ),
     ] {
         let mut row = json!({"type":"job_finished","job_id":format!("job-{i}"),"status":status,"summary":reason,"elapsed_ms":if i==21 {60000}else{2495}});
-        if termination == "exited" {
+        if let Some(source) = match i {
+            20 => Some("user"),
+            21 => Some("timeout"),
+            22 => Some("session_closed"),
+            23 => Some("unknown"),
+            _ => None,
+        } {
+            row["stop_source"] = json!(source);
+            row["cleanup_incomplete"] = json!(i == 23);
+        }
+        if !termination.is_empty() {
             row["command"] = json!({"termination":termination,"exit_code":code,"signal":signal});
         }
         s.push(row);
@@ -743,9 +749,9 @@ fn recovery() -> Scene {
         json!({"status":"cancelled","summary":"执行中断","model_content":"The first action was cancelled. The second result is unknown.",
         "structured":{"kind":"workspace_script_result","value":null,"timed_out":false,"cleanup_incomplete":true,"not_dispatched":1,
         "actions":[action("read_file","cancelled","cancelled",Value::Null),action("stat_file","unknown","cleanup unconfirmed",Value::Null)]}}));
-    s.push(json!({"type":"status","status":"cancelled","text":"用户中止了当前轮次。"}));
+    s.push(json!({"type":"status","status":"cancelled","stop_source":"user"}));
     s.user("把刚才的结论留下来。");
-    s.push(json!({"type":"status","status":"interrupted","partial_reply":"**已完成** 数据复核。导出仍在…"}));
+    s.push(json!({"type":"status","status":"interrupted","stop_source":"unknown","partial_reply":"**已完成** 数据复核。导出仍在…"}));
     s.user("恢复之后，先查看文件。");
     s.ok("find_files", json!({"pattern":"report.*"}), "report.py");
     s.reply("未发现导出文件。原始数据还在，尚未重跑。");

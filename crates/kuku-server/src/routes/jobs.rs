@@ -49,15 +49,28 @@ pub(super) async fn get(
     Ok(Json(job))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CancelJob {
+    workspace: std::path::PathBuf,
+    agent: String,
+    #[serde(default)]
+    requester: kuku::StopRequester,
+}
+
 pub(super) async fn cancel(
     State(state): State<Arc<AppState>>,
     Path((id, job_id)): Path<(String, String)>,
-    Params(query): Params<AgentTarget>,
+    Params(query): Params<CancelJob>,
 ) -> Result<Json<JobSnapshot>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
     let job = match manager(&state).await.open_session(&target.path) {
-        Some(session) => session.cancel_job(&query.agent, &job_id).await,
+        Some(session) => {
+            session
+                .cancel_job(&query.agent, &job_id, query.requester)
+                .await
+        }
         None => Session::read_job(&target.path, &query.agent, &job_id),
     }?;
     if job.finished_at.is_none() {

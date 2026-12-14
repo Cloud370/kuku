@@ -441,7 +441,7 @@ fn clicking_running_stop_focuses_it_until_enter_interrupts() {
 
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(app.effects.iter().any(|effect| matches!(effect,
-        Job::Save(command) if matches!(command.action, Action::Cancel { execution_id: 49 })
+        Job::Save(command) if matches!(command.action, Action::Cancel { execution_id: 49, .. })
     )));
 }
 
@@ -586,7 +586,7 @@ fn focused_escape_returns_to_composer_before_interrupting_a_running_task() {
     assert_eq!(KeyboardFocus::Composer, app.pane().keyboard_focus);
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(app.effects.iter().any(|job| matches!(job,
-        Job::Save(command) if matches!(command.action, Action::Interrupt { execution_id: 49 })
+        Job::Save(command) if matches!(command.action, Action::Interrupt { execution_id: 49, .. })
     )));
     assert_eq!(KeyboardFocus::Composer, app.pane().keyboard_focus);
     assert_eq!("draft not submitted", app.pane().draft.text());

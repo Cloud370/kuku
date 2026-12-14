@@ -64,6 +64,12 @@ fn metadata(job: &JobSnapshot) -> Line<'static> {
     let t = ui();
     let mut info = Line::default();
     if let Some(result) = &job.result {
+        if let Some(source) = result.stop_source {
+            info.push_span(Span::styled(
+                format!("{}  ", t.stop_source(source)),
+                Style::new().fg(MUTED),
+            ));
+        }
         if let Some(data) = &result.structured {
             if let Some(signal) = data["signal"].as_i64() {
                 info.push_span(Span::styled(t.job_signal(signal), emphasis(ERROR)));

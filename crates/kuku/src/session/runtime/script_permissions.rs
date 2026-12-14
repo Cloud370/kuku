@@ -25,7 +25,7 @@ pub(crate) struct ScriptOwner {
     pub(crate) execution_id: u64,
     pub(crate) detached: Arc<AtomicBool>,
     pub(crate) steered: Arc<AtomicBool>,
-    pub(crate) cancelling: Arc<AtomicBool>,
+    pub(crate) stop: Arc<std::sync::OnceLock<crate::StopSource>>,
 }
 
 pub(super) struct ScriptWaiter {
@@ -49,7 +49,7 @@ impl ScriptOwner {
         let agent = &state.agent(address)?.snapshot;
         Ok(!state.closing
             && !state.closed
-            && !self.cancelling.load(Ordering::Acquire)
+            && self.stop.get().is_none()
             && (self.detached.load(Ordering::Acquire)
                 || agent.status == AgentStatus::Running
                     && agent.execution_id == Some(self.execution_id)))
@@ -174,7 +174,7 @@ impl Session {
                     let mut outcome = ToolResultEnvelope::cancelled(reason);
                     outcome.model_content = reason.into();
                     writer.append(super::controls::cancelled_tool_result(
-                        agent, turn, sibling, outcome,
+                        agent, turn, sibling, outcome, None,
                     )?)?;
                 }
             }
@@ -197,7 +197,7 @@ impl Session {
             );
         }
         append_recovery_evidence(&mut outcome.model_content, &actions, false);
-        let result = super::controls::cancelled_tool_result(agent, turn, id, outcome)?;
+        let result = super::controls::cancelled_tool_result(agent, turn, id, outcome, None)?;
         writer.append(result)?;
         Ok(())
     }

@@ -1355,7 +1355,17 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
     let retried = &preparations[1];
     assert_eq!(segment, retried["segment"]);
     assert_eq!(head, retried["prefix_context_head"]);
-    assert_eq!(head + 4, retried["context_head"]);
+    assert_eq!(head + 5, retried["context_head"]);
+    assert_eq!(
+        1,
+        admissions
+            .iter()
+            .filter(|entry| entry["origin"] == "runtime"
+                && entry["message"]
+                    .to_string()
+                    .contains("Turn interrupted. Stop source: unknown."))
+            .count()
+    );
     assert_eq!(head + 1, retried["current_input"]);
     let retried_source_head = retried["source_head"].as_u64().unwrap();
     assert!(retried_source_head > unconfirmed_source_head);
@@ -1391,14 +1401,14 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
     assert_eq!(3, reopened_preparations.len());
     let reopened = &reopened_preparations[2];
     assert_eq!(segment, reopened["segment"]);
-    assert_eq!(head + 4, reopened["prefix_context_head"]);
-    assert_eq!(head + 6, reopened["context_head"]);
+    assert_eq!(head + 5, reopened["prefix_context_head"]);
+    assert_eq!(head + 7, reopened["context_head"]);
     let reopened_admissions = facts(&reopened_events, "runtime.context_admitted", "main");
     let replacement = reopened_admissions
         .iter()
         .find(|value| {
             value["segment"] == segment
-                && value["ordinal"] == head + 4
+                && value["ordinal"] == head + 5
                 && value["source_head"] == reopened["source_head"]
         })
         .unwrap();
@@ -1428,10 +1438,16 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
     model.assert_hits_async(4).await;
     let bodies = common::take_http_requests(&path);
     assert_eq!(
-        bodies[0]["messages"].as_array().unwrap().len() + 4,
+        bodies[0]["messages"].as_array().unwrap().len() + 5,
         bodies[1]["messages"].as_array().unwrap().len()
     );
     for body in &bodies[1..3] {
+        assert_eq!(
+            body.to_string()
+                .matches("Turn interrupted. Stop source: unknown.")
+                .count(),
+            1
+        );
         assert_eq!(
             1,
             body["messages"]
@@ -1461,6 +1477,7 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
             .any(|body| body.to_string().contains("UNCONFIRMED_DYNAMIC_NOTICE"))
     );
     let rewound = bodies[3].to_string();
+    assert!(!rewound.contains("Turn interrupted."));
     assert!(!rewound.contains(SKILL_BODY));
     assert!(!rewound.contains(CATALOG_SKILL));
 }

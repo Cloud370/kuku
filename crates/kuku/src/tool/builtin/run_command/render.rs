@@ -51,11 +51,17 @@ pub(super) fn render_command_result(
         summary: rule,
     } = capture;
     let duration_ms = duration.as_millis().min(u64::MAX as u128) as u64;
+    let mut observed = outcome_summary(request, &outcome, duration_ms);
+    if outcome.cancelled || outcome.timed_out {
+        if let Some(signal) = exit_signal(outcome.exit_status) {
+            observed.push_str(&format!(", signal {signal}"));
+        } else if let Some(code) = outcome.exit_status.and_then(|s| s.code()) {
+            observed.push_str(&format!(", exit code {code}"));
+        }
+    }
     let summary = format!(
-        "{}, stdout {} lines, stderr {} lines",
-        outcome_summary(request, &outcome, duration_ms),
-        metadata.stdout_lines,
-        metadata.stderr_lines
+        "{observed}, stdout {} lines, stderr {} lines",
+        metadata.stdout_lines, metadata.stderr_lines
     );
     let termination = if outcome.cancelled {
         CommandTermination::Cancelled
@@ -125,10 +131,16 @@ fn render_model(
     mut summary: String,
     mut facts: CommandExecutionFacts,
     metadata: &CaptureMetadata,
-    output: CommandCapture<'_>,
+    mut output: CommandCapture<'_>,
     access: ModelOutputAccess,
     rule: Option<Summary>,
 ) -> ToolResultEnvelope {
+    if facts.timed_out || facts.cancelled || facts.cleanup_incomplete {
+        output.limits.max_preview_bytes = output
+            .limits
+            .max_preview_bytes
+            .saturating_sub(ToolResultEnvelope::STOP_NOTE_BYTES);
+    }
     let output_preview_limit = output
         .limits
         .max_preview_bytes

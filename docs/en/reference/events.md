@@ -29,6 +29,8 @@ Outputs one JSON record per line to `stdout` and prints the next-page flag/curso
 
 Model responses and errors record the Agent address in `conversation`. Prepared Steps and provider reports use `agent`, and Session operations place the target inside `record`. Read an Agent snapshot for current state. [Session records](../../../crates/kuku/src/session/runtime/record.rs) · [Session SDK](sdk.md)
 
+Read `stop_source` on `turn.cancelled` and the `agent_stopped` record. A `stop_event_id` links the Turn to the stop request. A tool can report `structured.stop_source` and a `job_finished` record can carry `result.stop_source`. Keep [stop attribution](server-api.md#background-jobs) separate from the actual outcome and cleanup. The owning Agent receives bounded feedback in the next normal context update. This does not add a human message.
+
 ## Input sources
 
 On `message.user`, `conversation` identifies the recipient. When present, `delivery.command_id` links the message to its delivery. Read `source` to identify the author and purpose. `delivery.values` holds any granted output references separately from `text`. During context assembly the runtime renders them as `<kuku_output_refs>`. Pasting that tag in a message grants no access. The queue and [server history](server-api.md#snapshot-history-and-observation) use the same structure.

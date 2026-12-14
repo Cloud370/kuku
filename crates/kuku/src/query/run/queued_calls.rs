@@ -101,6 +101,7 @@ mod tests {
                 conversation: None,
                 kind: ToolKind::Command { pid: None },
                 workspace_access: WorkspaceAccess::Exclusive,
+                stop_source: None,
                 job: None,
                 label: "active command".to_string(),
                 cancel: std::sync::Arc::new(tokio::sync::Notify::new()),

@@ -128,6 +128,19 @@ return (await command.stdout.text()).repeat(2000);"#,
             panic!("expected a Job control receipt");
         };
         assert_eq!(proof, model_content);
+        let source = match status {
+            JobStatus::Cancelled => Some("agent"),
+            JobStatus::TimedOut => Some("timeout"),
+            _ => None,
+        };
+        assert_eq!(receipt["result"]["stop_source"].as_str(), source);
+        if let Some(source) = source {
+            assert_eq!(
+                proof.matches(&format!("Stop source: {source}.")).count(),
+                1,
+                "{proof}"
+            );
+        }
         assert!(
             proof.contains(text) && proof.contains("Elapsed "),
             "{proof}"

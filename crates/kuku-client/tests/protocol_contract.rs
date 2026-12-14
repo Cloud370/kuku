@@ -121,8 +121,12 @@ async fn background_job_requests_use_the_selected_workspace_and_agent() {
         Path((session, id)): Path<(String, String)>,
         Query(query): Query<JobQuery>,
     ) -> Json<Value> {
+        assert_eq!(query.requester, Some(kuku_client::StopRequester::User));
         check_job_target(session, id, query);
-        Json(job("cancelled"))
+        let mut snapshot = job("cancelled");
+        snapshot["result"] = json!({"status":"cancelled","stop_source":"user","summary":"cancelled",
+            "cleanup_incomplete":false,"truncated":false,"output_persistence_failed":false});
+        Json(snapshot)
     }
 
     fn check_job_target(session: String, id: String, query: JobQuery) {
@@ -145,6 +149,7 @@ async fn background_job_requests_use_the_selected_workspace_and_agent() {
 
     #[derive(Deserialize)]
     struct JobQuery {
+        requester: Option<kuku_client::StopRequester>,
         workspace: PathBuf,
         agent: Option<String>,
         before: Option<u64>,
@@ -184,9 +189,16 @@ async fn background_job_requests_use_the_selected_workspace_and_agent() {
     let listed = &jobs[0];
     assert_eq!(listed.status, JobStatus::Running);
     assert_eq!(*listed, client.job(&target, &listed.id).await.unwrap());
-    let cancelled = client.cancel_job(&target, &listed.id).await.unwrap();
+    let cancelled = client
+        .cancel_job(&target, &listed.id, kuku_client::StopRequester::User)
+        .await
+        .unwrap();
     assert_eq!(cancelled.id, listed.id);
     assert_eq!(cancelled.status, JobStatus::Cancelled);
+    assert_eq!(
+        cancelled.result.unwrap().stop_source,
+        Some(kuku_client::StopSource::User)
+    );
 }
 
 #[test]

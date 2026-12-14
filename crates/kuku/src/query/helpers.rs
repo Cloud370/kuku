@@ -281,7 +281,7 @@ pub(super) fn append_turn_cancelled(
     events_path: &std::path::Path,
     conversation: &ConversationAddress,
     turn: u64,
-    reason: &str,
+    stop_source: crate::StopSource,
 ) -> Result<()> {
     let (terminal, stop_event_id) = turn_terminal_facts(events_path, conversation, turn)?;
     if terminal {
@@ -293,7 +293,7 @@ pub(super) fn append_turn_cancelled(
             ts: now_timestamp()?,
             conversation: conversation.as_str().to_string(),
             turn,
-            reason: reason.to_string(),
+            stop_source,
             stop_event_id,
         },
     )

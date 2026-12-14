@@ -257,7 +257,7 @@ def job_reader(client):
         terminal.press("x")
         terminal.expect("› Keep running", also=("Files already written",))
         terminal.press("\x1b[C\r")
-        terminal.expect("Cancelled", also=("End",),
+        terminal.expect("Cancelled", also=("End", "User requested stop"),
                         absent=("Keep running", "X Cancel job", "appended-before-cancel"))
 
         def final_page():
@@ -272,7 +272,8 @@ def job_reader(client):
         terminal.press("\x1b")
         terminal.expect("preserved draft", absent=("Background jobs",))
         finished = client.provider.next("settle")
-        assert "cancel" in finished.tool_result("settle")["content"].lower()
+        receipt = finished.tool_result("settle")["content"]
+        assert "cancel" in receipt.lower() and receipt.count("Stop source: user.") == 1
         finished.text("Report stopped.")
         terminal.expect("Report stopped.", also=("preserved draft",))
         terminal.exit_cleanly("\x03\x03")
@@ -295,7 +296,8 @@ def background_job_timeout(client):
         pending.tool("wait_job", "wait-bounded-command", job_id=job_id)
         terminal.expect(f"Waiting for {job_id}")
         finished = client.provider.next("wait-bounded-command")
-        assert "timed out" in finished.tool_result("wait-bounded-command")["content"].lower()
+        receipt = finished.tool_result("wait-bounded-command")["content"]
+        assert "timed out" in receipt.lower() and receipt.count("Stop source: timeout.") == 1
         assert all(f'<kuku_job_result id="{job_id}">' not in text for text in finished.user_texts()), (
             "Job outcome was delivered twice"
         )
@@ -310,6 +312,7 @@ def background_job_timeout(client):
     query = urlencode({"workspace": workspace, "agent": "main"})
     job = client.request("GET", f"/sessions/{session}/jobs/{job_id}?{query}").as_json()
     assert job["status"] == "timed_out" and job["finished_at"] is not None
+    assert job["result"]["stop_source"] == "timeout" and not job["result"]["cleanup_incomplete"]
     facts = job["result"]["structured"]
     assert facts["termination"] == "timed_out" and facts["capture_complete"], facts
     assert not (workspace / "tool-result.txt").exists()

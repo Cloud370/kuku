@@ -35,6 +35,7 @@ fn make_cancelled_run(events_path: std::path::PathBuf, turn: u64) -> Run {
         cleanup_context: None,
         session_id: "test".to_string(),
         state: RunState::Cancelled {
+            stop_source: crate::StopSource::Host,
             events_path: events_path.clone(),
             turn,
         },

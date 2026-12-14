@@ -18,6 +18,7 @@ struct CancelledTurn {
     started: bool,
     terminal: bool,
     stop_event_id: Option<u64>,
+    stop_source: Option<crate::StopSource>,
 }
 
 impl CancelledTurn {
@@ -310,7 +311,9 @@ impl Session {
 
     /// Stop the selected agent. Cancel its incoming assignments and retain ordinary queued inputs.
     pub async fn cancel(&self, address: &str) -> Result<()> {
-        self.stop(address, None, StopMode::Cancel).await.map(|_| ())
+        self.stop(address, None, StopMode::Cancel, crate::StopSource::Host)
+            .await
+            .map(|_| ())
     }
 
     /// Stop only the observed execution and await cleanup of its owned work.
@@ -319,17 +322,19 @@ impl Session {
         command_id: &str,
         address: &str,
         execution_id: u64,
+        requester: crate::StopRequester,
     ) -> Result<Receipt> {
         let command = command(
             command_id,
             address,
-            &("cancel_execution", address, execution_id),
+            &("cancel_execution", address, execution_id, requester),
         )?;
         let receipt = self
             .stop(
                 address,
                 Some((Some(command), execution_id)),
                 StopMode::Cancel,
+                requester.into(),
             )
             .await?;
         Ok(receipt.expect("execution cancellation commits its caller-selected command"))
@@ -345,17 +350,19 @@ impl Session {
         command_id: &str,
         address: &str,
         execution_id: u64,
+        requester: crate::StopRequester,
     ) -> Result<Receipt> {
         let command = command(
             command_id,
             address,
-            &("interrupt_execution", address, execution_id),
+            &("interrupt_execution", address, execution_id, requester),
         )?;
         let receipt = self
             .stop(
                 address,
                 Some((Some(command), execution_id)),
                 StopMode::Interrupt,
+                requester.into(),
             )
             .await?;
         Ok(receipt.expect("execution interruption commits its caller-selected command"))
@@ -555,7 +562,7 @@ impl Session {
                 .turn
                 .filter(|_| agent.discard_on_resume() && !agent.accepted.is_empty());
             if let Some(turn) = discarded {
-                self.settle_cancelled_turn(address, turn)?;
+                self.settle_cancelled_turn(address, turn, None)?;
             }
             if let Some(turn) = latest.filter(|turn| Some(*turn) != discarded) {
                 // Check the same visible execution that query startup will use,
@@ -579,8 +586,15 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn settle_cancelled_turn(&self, address: &str, turn: u64) -> Result<()> {
-        let cancellation = Self::cancelled_turn(self.events_path(), address, turn, u64::MAX, None)?;
+    pub(super) fn settle_cancelled_turn(
+        &self,
+        address: &str,
+        turn: u64,
+        fallback: Option<crate::StopSource>,
+    ) -> Result<()> {
+        let mut cancellation =
+            Self::cancelled_turn(self.events_path(), address, turn, u64::MAX, None)?;
+        cancellation.stop_source = cancellation.stop_source.or(fallback);
         self.settle_cancelled_calls(address, turn, &cancellation)?;
         cancellation.check_blocked(address, turn)?;
         if cancellation.started && !cancellation.terminal {
@@ -588,7 +602,9 @@ impl Session {
                 turn,
                 ts: timestamp()?,
                 conversation: address.into(),
-                reason: "user_cancelled".into(),
+                stop_source: cancellation
+                    .stop_source
+                    .unwrap_or(crate::StopSource::Unknown),
                 stop_event_id: cancellation.stop_event_id,
             })?;
         }
@@ -605,7 +621,13 @@ impl Session {
             let mut writer = EventStore::open(self.events_path())?;
             for (id, reason) in &cancellation.cancellable {
                 let result = crate::tool::ToolResultEnvelope::cancelled(*reason);
-                writer.append(cancelled_tool_result(address, turn, id, result)?)?;
+                writer.append(cancelled_tool_result(
+                    address,
+                    turn,
+                    id,
+                    result,
+                    cancellation.stop_source,
+                )?)?;
             }
         }
         Ok(())
@@ -624,6 +646,7 @@ impl Session {
         let mut started = false;
         let mut terminal = false;
         let mut stop_event_id = None;
+        let mut stop_source = None;
         let hidden = EventStore::agent_rewind_ranges(events_path, address, through)?;
         'scan: loop {
             let page = EventStore::read_page(events_path, cursor, 128)?;
@@ -635,8 +658,9 @@ impl Session {
                     break 'scan;
                 }
                 cursor = event.id;
-                if event.payload.is_explicit_stop(address, turn) {
-                    stop_event_id = Some(event.id);
+                if let Some(source) = event.payload.explicit_stop(address, turn) {
+                    stop_event_id.get_or_insert(event.id);
+                    stop_source.get_or_insert(source);
                 }
                 match event.payload {
                     EventPayload::ToolCall {
@@ -738,6 +762,7 @@ impl Session {
             started,
             terminal,
             stop_event_id,
+            stop_source,
         })
     }
 
@@ -764,6 +789,7 @@ impl Session {
         address: &str,
         expected: Option<(Option<Command>, u64)>,
         mode: StopMode,
+        stop_source: crate::StopSource,
     ) -> Result<Option<Receipt>> {
         let (done, jobs, failure, receipt) = {
             let mut state = self.inner.state.lock().unwrap();
@@ -812,6 +838,7 @@ impl Session {
                 .commit(
                     &mut state,
                     Record::AgentStopped {
+                        stop_source,
                         address: address.into(),
                         command,
                         cleanup_pending: epoch.is_some(),
@@ -823,17 +850,19 @@ impl Session {
             if stopped.is_some() {
                 state.agent_mut(address)?.snapshot.status = AgentStatus::Stopped;
             }
-            let failed_cleanup =
-                waiting_turn.and_then(|turn| self.settle_cancelled_turn(address, turn).err());
+            let failed_cleanup = waiting_turn.and_then(|turn| {
+                self.settle_cancelled_turn(address, turn, Some(stop_source))
+                    .err()
+            });
             let failure = stopped.or(failed_cleanup);
             let jobs = if stop_jobs {
-                self.cancel_owned_jobs(address)
+                self.cancel_owned_jobs(address, stop_source)
             } else {
                 Vec::new()
             };
             let workers = self.inner.workers.lock().unwrap();
             let done = epoch.and_then(|epoch| workers.get(&epoch)).map(|worker| {
-                let _ = worker.cancel.send(true);
+                worker.stop(stop_source);
                 worker.done.clone()
             });
             let receipt = key
@@ -1014,8 +1043,10 @@ pub(super) fn cancelled_tool_result(
     address: &str,
     turn: u64,
     id: &str,
-    result: crate::tool::ToolResultEnvelope,
+    mut result: crate::tool::ToolResultEnvelope,
+    source: Option<crate::StopSource>,
 ) -> Result<EventPayload> {
+    result.record_stop(source);
     Ok(EventPayload::ToolResult {
         turn,
         ts: timestamp()?,

@@ -204,7 +204,7 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
             ts,
             conversation,
             turn,
-            reason,
+            stop_source,
             stop_event_id
         },
         TurnInterrupted {

@@ -83,7 +83,7 @@ async fn queued_input_wins_at_script_dispatch_and_stays_latched_after_transfer()
         execution_id,
         detached: Default::default(),
         steered: Default::default(),
-        cancelling: Default::default(),
+        stop: Default::default(),
     };
     let mut input = Input::new("stop", "main", "stop writing");
     input.activation = Activation::Enqueue;
@@ -212,7 +212,7 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
                     command: None,
                     summary: "interrupted command".into(),
                     started: Instant::now(),
-                    cancelling: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    stop: Default::default(),
 
                     lifetime_ms: 300_000,
                     blocks_next_step: false,
@@ -275,6 +275,10 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
     assert_eq!(1, session.jobs(Some("main"), None).unwrap().jobs.len());
     let terminal = session.job("main", "job-1").unwrap();
     assert_eq!(JobStatus::Interrupted, terminal.status);
+    assert_eq!(
+        terminal.result.as_ref().unwrap().stop_source,
+        Some(crate::StopSource::Unknown)
+    );
     assert_eq!(None, terminal.elapsed_ms);
     assert!(terminal.result.as_ref().unwrap().cleanup_incomplete);
     let cursor = terminal.finished_at.unwrap();
@@ -314,7 +318,7 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
             command: None,
             summary: call.into(),
             started: Instant::now(),
-            cancelling: Default::default(),
+            stop: Default::default(),
 
             lifetime_ms: 300_000,
             blocks_next_step: false,
@@ -378,11 +382,21 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
             "job-1",
             super::unconfirmed_result("fixture pipe still open".into()),
             1000,
+            &Default::default(),
         )
         .unwrap();
-    let a = session.cancel_job("main", "job-1").await.unwrap();
+    let a = session
+        .cancel_job("main", "job-1", crate::StopRequester::User)
+        .await
+        .unwrap();
     assert_eq!(JobStatus::Interrupted, a.status);
-    assert_eq!(a, session.cancel_job("main", "job-1").await.unwrap());
+    assert_eq!(
+        a,
+        session
+            .cancel_job("main", "job-1", crate::StopRequester::User)
+            .await
+            .unwrap()
+    );
 
     let b = {
         let wait = session.wait_job("main", "job-2");

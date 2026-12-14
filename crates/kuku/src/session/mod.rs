@@ -29,8 +29,8 @@ pub use runtime::{
     MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, MessageRewind, ModelUsageSample, NamedValue,
     NamedValueKind, NamedValueSource, Observation, OutputChunk, OutputRead, OutputSegment,
     OutputStream, PendingInput, QuestionRequest, Receipt, ReplyPreview, ReplyPreviews,
-    RuntimeLimits, Session, SessionHistory, SessionObserver, SessionOptions, TurnIndex,
-    TurnSummary, UsageTotals, UserMessagePreview, Withdrawal,
+    RuntimeLimits, Session, SessionHistory, SessionObserver, SessionOptions, StopRequester,
+    StopSource, TurnIndex, TurnSummary, UsageTotals, UserMessagePreview, Withdrawal,
 };
 
 pub use id::{new_session_id, validate_session_id};

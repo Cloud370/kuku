@@ -29,6 +29,8 @@ kuku events SESSION_ID --limit 20 --json
 
 模型响应和错误在 `conversation` 中记录 Agent 地址。Step 准备与供应商回报用 `agent`，Session 操作把目标放在 `record` 中。读取 Agent 快照可查询当前状态。 [Session 记录定义](../../../crates/kuku/src/session/runtime/record.rs) · [Session SDK](sdk.md)
 
+在 `turn.cancelled` 和 `agent_stopped` 记录中查看 `stop_source`。`stop_event_id` 将 Turn 关联到停止请求。工具可通过 `structured.stop_source` 报告来源，`job_finished` 记录使用 `result.stop_source`。应分别检查[停止来源](server-api.md#后台-job)、实际结果与清理状态。归属 Agent 在下一次正常更新上下文时收到有界反馈，不会新增用户消息。
+
 ## 输入来源
 
 在 `message.user` 中，`conversation` 标识接收方。若有 `delivery.command_id`，可用它关联投递记录。读取 `source` 可确定作者和用途。已授权的输出引用存入 `delivery.values`，与正文 `text` 分开。组装上下文时，运行时将引用渲染为 `<kuku_output_refs>`。在消息正文粘贴同名标签不会授予访问权限。队列与[服务端历史](server-api.md#快照历史与观察)共用相同结构。

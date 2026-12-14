@@ -179,6 +179,27 @@ fn background_job_start_and_terminal_event_are_separate_transcript_entries() {
 }
 
 #[test]
+fn job_stop_origin_signal_and_cleanup_remain_distinct_across_languages() {
+    let entry = serde_json::from_value(json!({
+        "id": 6, "agent":"main", "turn":1, "type":"job_finished",
+        "job_id":"job-7", "status":"interrupted", "stop_source":"user",
+        "command":{"termination":"cancelled","signal":9}, "cleanup_incomplete":true
+    }))
+    .unwrap();
+    let notice = super::job::JobNotice::from_entry(&entry);
+    for (locale, expected) in [
+        (
+            crate::i18n::Locale::En,
+            ["User requested stop", "9", "Cleanup unconfirmed"],
+        ),
+        (crate::i18n::Locale::Zh, ["用户请求停止", "9", "清理未确认"]),
+    ] {
+        let text = locale.using(|| notice.text());
+        assert!(expected.iter().all(|part| text.contains(part)), "{text}");
+    }
+}
+
+#[test]
 fn frozen_history_survives_older_page_arrival_and_many_recent_commits() {
     let mut transcript = Transcript::default();
     transcript.replace_recent(page(51, 70));

@@ -362,12 +362,27 @@ impl Client {
     }
 
     /// Cancel one background Job and return the state observed after cleanup.
-    pub async fn cancel_job(&self, target: &Target, job_id: &str) -> Result<JobSnapshot, Error> {
+    pub async fn cancel_job(
+        &self,
+        target: &Target,
+        job_id: &str,
+        requester: crate::StopRequester,
+    ) -> Result<JobSnapshot, Error> {
         let request = self.request(
             Method::DELETE,
             ["sessions", &target.session_id, "jobs", job_id],
         );
-        self.json(request.query(&TargetQuery::new(target))).await
+        #[derive(Serialize)]
+        struct CancelQuery<'a> {
+            #[serde(flatten)]
+            target: TargetQuery<'a>,
+            requester: crate::StopRequester,
+        }
+        self.json(request.query(&CancelQuery {
+            target: TargetQuery::new(target),
+            requester,
+        }))
+        .await
     }
 
     /// List available Sessions, optionally filtered by workspace or text.

@@ -58,7 +58,7 @@ fn escape_closes_thinking_notes_before_running_interrupt_or_idle_rewind() {
 
     key(&mut running, KeyCode::Esc, KeyModifiers::NONE);
     assert!(running.effects.iter().any(|job| matches!(job,
-        Job::Save(command) if matches!(command.action, Action::Interrupt { execution_id: 49 })
+        Job::Save(command) if matches!(command.action, Action::Interrupt { execution_id: 49, .. })
     )));
 
     let mut idle = app();

@@ -72,6 +72,7 @@ pub(super) fn spawn(
         workspace_access: WorkspaceAccess::Read,
         label: queued.display_summary.clone(),
         cancel,
+        stop_source: None,
         job: None,
     }
 }

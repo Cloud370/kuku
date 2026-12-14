@@ -421,9 +421,15 @@ fn observed_new_execution_enables_escape_and_stop_before_snapshot_refresh() {
         assert_eq!(
             command.action,
             if explicit_stop {
-                Action::Cancel { execution_id: 53 }
+                Action::Cancel {
+                    execution_id: 53,
+                    requester: kuku_client::StopRequester::User,
+                }
             } else {
-                Action::Interrupt { execution_id: 53 }
+                Action::Interrupt {
+                    execution_id: 53,
+                    requester: kuku_client::StopRequester::User,
+                }
             }
         );
         assert_eq!("unsent draft", app.pane().draft.text());
@@ -546,7 +552,15 @@ fn stopped_execution_notice_is_rendered_above_the_composer() {
     app.update(Update::WatchConnected(selection));
     app.interrupt();
     let command = app.effects.iter().find_map(|job| match job {
-        Job::Save(command) if matches!(&command.action, Action::Cancel { execution_id: 49 }) => {
+        Job::Save(command)
+            if matches!(
+                &command.action,
+                Action::Cancel {
+                    execution_id: 49,
+                    ..
+                }
+            ) =>
+        {
             Some(command.clone())
         }
         _ => None,

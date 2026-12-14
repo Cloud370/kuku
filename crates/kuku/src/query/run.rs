@@ -65,12 +65,12 @@ impl Run {
 
     /// Cancel the current run, abort streaming, and close pending permissions.
     pub fn cancel(&mut self) {
-        for slot in self.slots.values() {
-            if let Some(job) = &slot.job {
-                job.cancelling_flag()
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-            slot.cancel.notify_one();
+        self.cancel_with_source(crate::StopSource::Host);
+    }
+
+    pub(crate) fn cancel_with_source(&mut self, stop_source: crate::StopSource) {
+        for slot in self.slots.values_mut() {
+            slot.request_stop(stop_source);
         }
         let (events_path, turn) = match std::mem::replace(&mut self.state, RunState::Done(None)) {
             RunState::Pending(mut pending) => {
@@ -90,7 +90,7 @@ impl Run {
                 self.persist_deferred_runtime_logs_for_pending(&mut waiting.pending);
                 waiting.pending.flush_runtime_logs();
                 if self
-                    .close_pending_permission_as_cancelled(&waiting)
+                    .close_pending_permission_as_cancelled(&waiting, stop_source)
                     .is_err()
                 {
                     self.state = RunState::WaitingForPermission(waiting);
@@ -104,7 +104,11 @@ impl Run {
                 return;
             }
         };
-        self.state = RunState::Cancelled { events_path, turn };
+        self.state = RunState::Cancelled {
+            events_path,
+            turn,
+            stop_source,
+        };
         self.cancel_token.notify_waiters();
     }
 
@@ -172,8 +176,12 @@ impl Run {
                     self.state = RunState::WaitingForPermission(waiting);
                     break UiEvent::PermissionRequested { request };
                 }
-                RunState::Cancelled { events_path, turn } => {
-                    append_turn_cancelled(&events_path, &self.agent, turn, "user_cancelled")?;
+                RunState::Cancelled {
+                    events_path,
+                    turn,
+                    stop_source,
+                } => {
+                    append_turn_cancelled(&events_path, &self.agent, turn, stop_source)?;
                     self.state = RunState::Done(None);
                     break UiEvent::Cancelled { turn };
                 }
@@ -194,10 +202,14 @@ impl Run {
     pub(super) fn finish_slot(
         &mut self,
         id: &str,
-        envelope: ToolResultEnvelope,
+        mut envelope: ToolResultEnvelope,
         job_control: bool,
     ) -> Result<UiEvent> {
         let slot = self.slots.remove(id).expect("slot must exist");
+        let source = slot
+            .stop_source
+            .or_else(|| slot.job.as_ref()?.stop_source());
+        envelope.record_stop(source);
         self.state.record_tool_completion(&envelope.status);
         let job_session = match &self.state {
             RunState::Pending(pending) if job_control => {
@@ -209,7 +221,9 @@ impl Run {
             RunState::Pending(p) => Some((&p.events_path, p.turn)),
             RunState::Streaming(s) => Some((&s.pending.events_path, s.pending.turn)),
             RunState::WaitingForPermission(w) => Some((&w.pending.events_path, w.pending.turn)),
-            RunState::Cancelled { events_path, turn } => Some((events_path, *turn)),
+            RunState::Cancelled {
+                events_path, turn, ..
+            } => Some((events_path, *turn)),
             RunState::Done(_) => self
                 .cleanup_context
                 .as_ref()
@@ -630,8 +644,8 @@ impl Run {
 
     /// Cancel a single running tool by its tool_call_id.
     pub fn cancel_tool(&mut self, tool_call_id: &str) -> bool {
-        if let Some(slot) = self.slots.get(tool_call_id) {
-            slot.cancel.notify_one();
+        if let Some(slot) = self.slots.get_mut(tool_call_id) {
+            slot.request_stop(crate::StopSource::Host);
             true
         } else {
             false
@@ -662,13 +676,14 @@ impl Run {
             }
         };
 
-        let result = match self.close_pending_permission_as_cancelled(&waiting) {
-            Ok(result) => result,
-            Err(error) => {
-                self.state = RunState::WaitingForPermission(Box::new(waiting));
-                return Err(error);
-            }
-        };
+        let result =
+            match self.close_pending_permission_as_cancelled(&waiting, crate::StopSource::Host) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.state = RunState::WaitingForPermission(Box::new(waiting));
+                    return Err(error);
+                }
+            };
 
         let QueuedToolCall { tool_call, .. } = waiting
             .pending
@@ -689,6 +704,7 @@ impl Run {
     fn close_pending_permission_as_cancelled(
         &self,
         waiting: &PendingPermission,
+        stop_source: crate::StopSource,
     ) -> Result<crate::tool::ToolResultEnvelope> {
         let tool_call = match waiting.pending.queued_tool_calls.front() {
             Some(queued) if queued.tool_call.id == waiting.request.tool_call_id => {
@@ -708,7 +724,8 @@ impl Run {
                 )));
             }
         };
-        let result = ToolResultEnvelope::cancelled("permission request cancelled");
+        let mut result = ToolResultEnvelope::cancelled("permission request cancelled");
+        result.record_stop(Some(stop_source));
         let mut store = EventStore::open(&waiting.pending.events_path)?;
         store.append(EventPayload::ToolResult {
             turn: waiting.pending.turn,

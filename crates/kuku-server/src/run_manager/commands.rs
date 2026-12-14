@@ -186,14 +186,20 @@ impl RunManager {
             Command::ReviewJobCleanup { job_id } => open
                 .session
                 .review_job_cleanup(command_id, address, &job_id),
-            Command::Cancel { execution_id } => {
+            Command::Cancel {
+                execution_id,
+                requester,
+            } => {
                 open.session
-                    .cancel_execution(command_id, address, execution_id)
+                    .cancel_execution(command_id, address, execution_id, requester)
                     .await
             }
-            Command::Interrupt { execution_id } => {
+            Command::Interrupt {
+                execution_id,
+                requester,
+            } => {
                 open.session
-                    .interrupt_execution(command_id, address, execution_id)
+                    .interrupt_execution(command_id, address, execution_id, requester)
                     .await
             }
         };

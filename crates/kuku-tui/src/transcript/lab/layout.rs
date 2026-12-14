@@ -546,10 +546,10 @@ impl Viewer {
             Body::Interrupted(text) => {
                 page.space();
                 page.prose(self.markdown(r, text, width), "");
-                page.notice(t.history_interrupted(), WARNING);
+                page.notice(&r.stop_title(t.history_interrupted()), WARNING);
             }
             Body::Notice(kind, text, color) => {
-                page.notice(kind.title(), *color);
+                page.notice(&r.stop_title(kind.title()), *color);
                 page.prose(
                     wrap(render_literal(kind.content(text), Style::new()), width),
                     "",

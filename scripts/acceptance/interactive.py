@@ -358,12 +358,13 @@ def preserve_draft_after_interrupt(client):
 
         with client.terminal(workspace) as reader:
             reader.resume(initial)
-            reopened = reader.expect(prefix, state="Interrupted")["screen"]
+            reopened = reader.expect(prefix, state="Interrupted", also=("User requested stop",))["screen"]
             assert tail not in reopened, reopened
             reader.exit_cleanly()
         terminal.press("\r")
         sent = client.provider.next(draft)
         model_context = json.dumps(sent.request["messages"], ensure_ascii=False)
+        assert model_context.count("Turn cancelled. Stop source: user.") == 1
         assert model_context.count(draft) == 1 and prefix not in model_context and tail not in model_context
         sent.text("Recovered from Esc")
         screen = terminal.expect("Recovered from Esc")["screen"]
@@ -414,7 +415,9 @@ def isolated_job_cleanup(client):
             b = json.loads(stopper.tool_result("job-b")["content"])["job_id"]
             stopper.tool("cancel_job", "stop-a", job_id=a)
             waiter = client.provider.next("stop-a")
-            assert "capture incomplete" in waiter.tool_result("stop-a")["content"]
+            receipt = waiter.tool_result("stop-a")["content"]
+            assert "capture incomplete" in receipt
+            assert "Stop source: agent." in receipt and "Cleanup unconfirmed" in receipt
             waiter.tool("wait_job", "wait-b", job_id=b)
             client.provider.assert_idle(duration=0.2)
             client.release_tool(workspace)
@@ -436,6 +439,7 @@ def isolated_job_cleanup(client):
             a_result = client.request("GET", job_path).as_json()
             assert a_result["status"] == "interrupted"
             assert a_result["result"]["cleanup_incomplete"]
+            assert a_result["result"]["stop_source"] == "agent"
             assert not a_result["result"]["output_persistence_failed"]
             assert client.request("DELETE", job_path).as_json() == a_result
             focus_action(terminal, "Review job cleanup")

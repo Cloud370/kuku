@@ -77,7 +77,7 @@ export type Command =
   | { type: "reply_permission"; request_id: string; allow: boolean }
   | { type: "withdraw"; input_command_id: string }
   | { type: "advance" }
-  | { type: "cancel"; execution_id: number }
+  | { type: "cancel"; execution_id: number; requester: "user" | "host" }
   | { type: "interrupt"; execution_id: number };
 
 export type Intent = Target & { commandId: string; command: Command };

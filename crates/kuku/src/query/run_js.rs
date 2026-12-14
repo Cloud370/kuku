@@ -52,7 +52,7 @@ pub(super) fn spawn(
         owner: ScriptOwner {
             detached: job.detached_flag(),
             steered: job_execution.steered.clone(),
-            cancelling: job.cancelling_flag(),
+            stop: job.stop_handle(),
             execution_id: pending
                 .query
                 .runtime_execution
@@ -118,6 +118,7 @@ pub(super) fn spawn(
         workspace_access: WorkspaceAccess::Exclusive,
         label: queued.display_summary.clone(),
         cancel,
+        stop_source: None,
         job: Some(job),
     })
 }

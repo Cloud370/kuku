@@ -480,7 +480,7 @@ pub(super) fn cancellation_step(mut pending: PendingRun) -> Result<PendingStep> 
         &pending.events_path,
         &pending.conversation,
         pending.turn,
-        "user_cancelled",
+        crate::StopSource::Host,
     )?;
     pending.flush_runtime_logs();
     Ok(PendingStep::Done(

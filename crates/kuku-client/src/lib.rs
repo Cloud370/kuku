@@ -31,8 +31,8 @@ pub use kuku::{
     IfUnanswered, Input, InputSource, InputStatus, InputTiming, JobPage, JobResult, JobSnapshot,
     JobStatus, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind,
     NamedValueSource, OutputChunk, OutputSegment, OutputStream, PendingInput as QueuedInput,
-    PermissionRequest, QuestionRequest, Receipt, TurnSummary, UsageTotals,
-    WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptFacts,
+    PermissionRequest, QuestionRequest, Receipt, StopRequester, StopSource, TurnSummary,
+    UsageTotals, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptFacts,
     WorkspaceScriptOperation, WorkspaceScriptResultKind,
 };
 pub use pending::PendingStore;

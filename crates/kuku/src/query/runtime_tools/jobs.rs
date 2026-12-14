@@ -80,7 +80,7 @@ pub(in crate::query) async fn control(
             }
         }
         let observation = match control {
-            JobControl::Cancel => session.cancel_job_observation(&owner, id).await?,
+            JobControl::Cancel => session.cancel_job_observation(&owner, id, crate::StopSource::Agent).await?,
             JobControl::Wait => tokio::select! {
                 biased;
                 _ = cancel.notified() => return Ok(ToolResultEnvelope::cancelled("Job wait cancelled")),

@@ -77,8 +77,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `wake_question_reply(&receipt)` | 复核入箱记录并激活对应 Agent。回执失效或 Agent 当前无法运行时返回 `false` |
 | `manage_memory(command_id, address, action).await` | 提交 `kuku::memory::MemoryAction`，取得持久回执 |
 | `cancel(address).await` / `close().await` | 等待所属清理与持久结算 |
-| `cancel_execution(command_id, address, execution_id).await` | 停止所观察到的执行，等待所属清理并暂停队列 |
-| `interrupt_execution(command_id, address, execution_id).await` | 打断所观察到的执行，成功清理后继续已有符合条件的排队输入，不重试被打断的 Turn |
+| `cancel_execution(command_id, address, execution_id, requester).await` | 停止所观察到的执行，等待所属清理并暂停队列 |
+| `interrupt_execution(command_id, address, execution_id, requester).await` | 打断所观察到的执行，成功清理后继续已有符合条件的排队输入，不重试被打断的 Turn |
 | `Session::read_agents(events_path)` | 不创建运行资源的离线恢复快照 |
 | `Session::read_view(events_path, address)` / `Session::read_receipt(events_path, command_id)` | 从关闭的 Session 读取 Agent 视图或命令回执 |
 
@@ -128,7 +128,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 模型通过 Session 选定的工具调用 [`run_command` 或 `run_js`](tools.md#运行本机程序)。嵌入宿主通过 `Session::events` 或 `Session::observe` 读取 `kuku::event::EventPayload::ToolResult` 的 `structured` 字段，可以用 `kuku::execution::CommandExecutionFacts::from_structured` 解码命令结果。`invocation` 保留程序名及参数边界，或解释器及命令文本。`started`、`termination`、`exit_code` 和 `signal` 描述宿主观察到的进程结果。`capture_complete`、`cleanup_incomplete` 和 `output_ref` 描述保留证据与清理情况。可信宿主可将 `output_ref.id` 交给 `Session::read_output` 分页读取，再用 `OutputSegment::as_bytes()` 获取原始字节。`reported_tests` 包含从程序输出获得的统计。任意外部程序造成的文件变更可能仍然未知。
 
-工具返回 [Session Job](tools.md#session-job) 时，用 `Session::jobs(agent)` 列出最近及正在运行的 Job，或用 `Session::job(agent, job_id)` 查询单个 Job。调用 `Session::wait_job(agent, job_id).await` 等待最终结果，或调用 `Session::cancel_job(agent, job_id).await` 请求取消并等待清理。Job 状态包括 `running`、`completed`、`failed`、`timed_out`、`cancelled` 和 `interrupted`。终态的 `JobSnapshot.result` 包含该动作的结构化结果。命令捕获完成后，可将其 `output_id` 传给同一个输出读取器，`output_ref` 提供所捕获的字节范围。
+停止执行或取消 Job 时，直接的用户操作传入 `StopRequester::User`，宿主自动操作传入 `StopRequester::Host`。用 `JobResult.stop_source` 查看停止来源。即使收到了停止请求，原操作也可能已经成功完成。
+
+工具返回 [Session Job](tools.md#session-job) 时，用 `Session::jobs(agent)` 列出最近及正在运行的 Job，或用 `Session::job(agent, job_id)` 查询单个 Job。调用 `Session::wait_job(agent, job_id).await` 等待最终结果，或调用 `Session::cancel_job(agent, job_id, requester).await` 请求取消并等待清理。Job 状态包括 `running`、`completed`、`failed`、`timed_out`、`cancelled` 和 `interrupted`。终态的 `JobSnapshot.result` 包含该动作的结构化结果。命令捕获完成后，可将其 `output_id` 传给同一个输出读取器，`output_ref` 提供所捕获的字节范围。
 
 `RuntimeLimits.job_admission_timeout_ms` 限制进程或脚本 worker 的启动等待，默认 30 秒。`RuntimeLimits.job_foreground_wait_ms` 从启动开始计算前台观察窗口。顶层工具默认总期限 300 秒，包含排队，所请求的期限由默认 3600 秒的 `RuntimeLimits.max_job_seconds` 限制。`RuntimeLimits.max_command_seconds` 可单独限制每个命令进程，包括脚本内的命令。
 

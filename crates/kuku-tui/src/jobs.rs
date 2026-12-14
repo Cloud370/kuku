@@ -790,7 +790,9 @@ async fn run_connected(
             Update::ValueSaved(selection, text, result)
         }
         Job::CancelBackground(selection, id) => {
-            let result = client.cancel_job(&selection.target, &id).await;
+            let result = client
+                .cancel_job(&selection.target, &id, kuku_client::StopRequester::User)
+                .await;
             Update::BackgroundJobCancelled(selection, id, result)
         }
         Job::Send(command) => {

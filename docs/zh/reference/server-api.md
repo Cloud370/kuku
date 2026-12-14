@@ -86,8 +86,8 @@
 | `compact` | | 压缩所选空闲或已中断的 Agent 的较早上下文。通过 `compaction` 历史条目观察进度和结果。重试失败的压缩时使用新的命令 ID。 |
 | `restore_context` | | 撤销所选 Agent 最近一次仍生效的压缩，保留可见消息。 |
 | `advance` | | 显式继续 Agent 的工作。 |
-| `cancel` | `execution_id` | 停止观察到的那次执行，等待清理并暂停排队输入。 |
-| `interrupt` | `execution_id` | 打断观察到的执行，在成功清理后继续处理符合条件的排队输入，不重试被打断的 Turn。 |
+| `cancel` | `execution_id`, `requester` | 停止观察到的那次执行，等待清理并暂停排队输入。 |
+| `interrupt` | `execution_id`, `requester` | 打断观察到的执行，在成功清理后继续处理符合条件的排队输入，不重试被打断的 Turn。 |
 
 命令成功时返回含 `ok`、`receipt` 和 `replayed` 的 JSON。回执包含 `command_id`、`event_id` 和 `agent`。输入命令可以报告 `status` 为 `queued`、`accepted` 或 `withdrawn`。持久回执表示已经投递。模型接纳和执行结算分别记录。
 
@@ -163,7 +163,7 @@
 
 若有 `agent.pending_delegations`，其中的请求 ID 映射到接收方地址，直到委派者接纳对应结果。已接纳输入附带输出引用时，历史和实时观察条目的 `values` 保留这些引用。接收方的 `assignment` 标明当前正在处理的委派者 `sender` 和请求 `request`。查找阻塞本轮的提问或授权时，只跟踪匹配的委派。上一项结果被接纳前，接收方可能已经开始另一项任务。等待委派结果期间，Turn 可以保持 `running`。
 
-显式打断可以产生 `status` 为 `"interrupted"` 的 `status` 条目，包含 `execution_id`，也会提供已知的轮次标识和序号。`text` 保留最多 64 KiB 的中断回复，未保留可见正文时为 `null`。`truncated` 表示中断回复超过上限。原始日志可用 `stop_event_id` 将 `turn.cancelled` 对应到停止记录。
+显式打断可以产生 `status` 为 `"interrupted"` 的 `status` 条目，包含 `execution_id` 和 `stop_source`，也会提供已知的轮次标识和序号。`text` 保留最多 64 KiB 的中断回复，未保留可见正文时为 `null`。`truncated` 表示中断回复超过上限。原始日志可用 `stop_event_id` 将 `turn.cancelled` 对应到停止记录。
 
 如果 provider 流在输出文字后失败，`turn.interrupted` 历史条目会包含最多 64 KiB UTF-8 正文的 `partial_reply` 和 `truncated` 标志。将其显示为中断的回复并替换临时预览。独立的 `model.error` 条目保留 provider 诊断。
 
@@ -195,6 +195,8 @@ Agent 快照和摘要可以包含 `admitted_task` 和 `queued_task`。这两个�
 
 Job 路由均要求 `workspace`。已认证的宿主通过 `GET /sessions/{id}/jobs` 浏览整个会话，或增加 `agent` 限定所属 Agent。第一页先展示全部运行中任务，再展示最近最多 64 条已结算任务。将非空的 `next_before` 作为 `before` 读取更早的已结算任务。每页的 `jobs` 在组内按新到旧排列，刷新第一页可查看变化。单项查询和取消必须指定所属 `agent`。模型工具仍只操作调用者自己的任务。单个 Job 查询直接返回快照，终态 `result` 可用时一并返回。若快照包含 `output_id`，可通过输出端点读取保留的命令输出。查询未知 Job 或其他 Agent 的 Job 会返回 `404` 和 `job_not_found`。
 
+取消 Job 的查询参数和停止执行的命令接受 `requester`。用户直接操作传 `user`，宿主自动操作传 `host`（默认）。该字段仅说明请求来源，不授予权限。停止记录、工具事实和 Job 的 `result.stop_source` 区分 `user`、`host`、`agent`、`timeout`、`session_closed` 和 `unknown`。正常结束无需此字段。应分别检查终态、退出码或信号和 `cleanup_incomplete`。
+
 观察帧通过 `job_started`、`job_output_published`、`job_finished` 标记任务变化。订阅 Agent 动态的宿主可以据此刷新可见列表，无需接收其他 Agent 的工具正文。`job_not_found` 和 `job_not_active` 在可选的字符串映射 `parameters` 中返回请求的 `agent` 和 `job_id`。宿主按错误码选择解释，保留 `message` 用于诊断。
 
 快照中的 `title` 在状态变化后仍保留原始显示标题。`summary` 描述当前执行状态或终态结果。
@@ -205,7 +207,7 @@ Host 的 Job 快照可包含 `command`，结构沿用 `CommandInvocation`，记�
 
 `DELETE /sessions/{id}/jobs/{job_id}` 等待指定执行结束并返回结果快照。对已终结的 Job 重复请求会返回已有结果。两个 GET 路由可以直接读取已关闭的 Session。若本服务尚未打开 Session，取消其中未终结的 Job 会返回 `409` 和 `job_not_active`。
 
-归属 Agent 的历史和观察流包含 `job_finished` 条目，带有 `job_id`、`status`、`summary`、原始 `turn`、可用的 `elapsed_ms`、`output_id`，命令结果还携带结构化 `command` 耗时和终止事实。此条目可能在对应的 Turn 结束后到达。
+归属 Agent 的历史和观察流包含 `job_finished` 条目，带有 `job_id`、`status`、`summary`、`stop_source`、`cleanup_incomplete`、原始 `turn`、可用的 `elapsed_ms`、`output_id`，命令结果还携带结构化 `command` 耗时和终止事实。此条目可能在对应的 Turn 结束后到达。
 
 ## 命名值
 

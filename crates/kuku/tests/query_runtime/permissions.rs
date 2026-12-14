@@ -158,7 +158,7 @@ async fn pending_permission_cancel_writes_cancelled_result_without_deny() {
     ));
     let event = resumed.cancel_pending_permission(&request.id).unwrap();
     assert!(
-        matches!(event, Some(UiEvent::ToolEnd { status, result, .. }) if status == "cancelled" && result == Some(serde_json::json!({"kind": "cancelled"})))
+        matches!(event, Some(UiEvent::ToolEnd { status, result, .. }) if status == "cancelled" && result == Some(serde_json::json!({"kind": "cancelled", "stop_source":"host"})))
     );
 
     let events = EventStore::replay(env.events_path(session_id)).unwrap();
@@ -169,7 +169,7 @@ async fn pending_permission_cancel_writes_cancelled_result_without_deny() {
     assert!(events.iter().any(|event| matches!(
         event.payload,
         EventPayload::ToolResult { ref tool_call_id, ref status, ref structured, .. }
-            if tool_call_id == "toolu_resume_cancel" && status == "cancelled" && structured == &Some(serde_json::json!({"kind": "cancelled"}))
+            if tool_call_id == "toolu_resume_cancel" && status == "cancelled" && structured == &Some(serde_json::json!({"kind": "cancelled", "stop_source":"host"}))
     )));
 }
 

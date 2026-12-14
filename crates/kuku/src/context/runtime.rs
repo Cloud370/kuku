@@ -472,14 +472,27 @@ impl ContextCursor {
                     },
                 },
             );
+            // This is a Session tail. The agent creation marker can be far
+            // behind the frozen prefix and is deliberately absent here.
             let (_, messages) =
-                super::replay::rebuild_history_with_provenance(&events, conversation);
+                super::replay::rebuild_history_with_provenance(&events, conversation, true);
+            let stop = events.iter().find_map(|event| {
+                matches!(
+                    event.payload,
+                    EventPayload::TurnCancelled { .. } | EventPayload::TurnInterrupted { .. }
+                )
+                .then_some(event.id)
+            });
             result.extend(
                 messages
                     .into_iter()
                     .map(|(message, admitted_at)| AdmittedMessage {
                         turn,
-                        origin: MessageOrigin::of(&message),
+                        origin: if stop == Some(admitted_at) {
+                            MessageOrigin::Runtime
+                        } else {
+                            MessageOrigin::of(&message)
+                        },
                         message,
                         admitted_at,
                     }),
@@ -662,6 +675,8 @@ fn source_turn(payload: &EventPayload) -> Option<u64> {
         | EventPayload::MessageAssistant { turn, .. }
         | EventPayload::ModelResponse { turn, .. }
         | EventPayload::ToolCall { turn, .. }
+        | EventPayload::TurnCancelled { turn, .. }
+        | EventPayload::TurnInterrupted { turn, .. }
         | EventPayload::ToolResult { turn, .. } => Some(*turn),
         EventPayload::Unknown(value) if value["kind"] == "runtime.provider_replay" => {
             value["turn"].as_u64()
@@ -678,6 +693,8 @@ fn project_source(
     let selected = match &event.payload {
         EventPayload::MessageUser { conversation, .. }
         | EventPayload::MessageAssistant { conversation, .. }
+        | EventPayload::TurnCancelled { conversation, .. }
+        | EventPayload::TurnInterrupted { conversation, .. }
         | EventPayload::ModelResponse { conversation, .. } => conversation == agent,
         EventPayload::ToolCall {
             conversation, turn, ..
@@ -699,6 +716,14 @@ fn project_source(
         return None;
     }
     match &mut event.payload {
+        EventPayload::TurnInterrupted {
+            reason,
+            partial_reply,
+            ..
+        } => {
+            *reason = String::new();
+            *partial_reply = None;
+        }
         EventPayload::ToolCall { conversation, .. }
         | EventPayload::ToolResult { conversation, .. }
             if conversation.is_none() =>

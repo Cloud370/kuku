@@ -508,7 +508,10 @@ async fn request_cancel(connection: &Connection, target: &Target, execution_id: 
         &Command {
             target: target.clone(),
             command_id: new_id(),
-            action: Action::Cancel { execution_id },
+            action: Action::Cancel {
+                execution_id,
+                requester: kuku_client::StopRequester::User,
+            },
         },
     )
     .await?;

@@ -323,7 +323,13 @@ impl Session {
                 result
             };
             EventStore::open(self.events_path())?.append(
-                super::controls::cancelled_tool_result(&call.agent, call.turn, &call.id, result)?,
+                super::controls::cancelled_tool_result(
+                    &call.agent,
+                    call.turn,
+                    &call.id,
+                    result,
+                    None,
+                )?,
             )?;
         }
         Ok(())

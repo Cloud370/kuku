@@ -419,6 +419,7 @@ impl Window {
             question_origin: None,
             suppress_interruption: false,
             turn_summary: None,
+            stop_source: None,
             reply_truncated: false,
             reasoning_preview: String::new(),
             rendered: RenderCache::default(),

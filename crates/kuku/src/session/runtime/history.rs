@@ -82,7 +82,12 @@ impl Session {
             return Ok(());
         };
         match self
-            .stop(address, Some((None, execution)), StopMode::SwitchHistory)
+            .stop(
+                address,
+                Some((None, execution)),
+                StopMode::SwitchHistory,
+                crate::StopSource::Host,
+            )
             .await
         {
             // The old branch retains the unresolved tool and its evidence.

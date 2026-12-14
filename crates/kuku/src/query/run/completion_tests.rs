@@ -21,6 +21,7 @@ async fn async_error_completion_is_counted_exactly_once() {
             conversation: None,
             kind: ToolKind::Command { pid: None },
             workspace_access: WorkspaceAccess::Independent,
+            stop_source: None,
             job: None,
             label: "failing command".to_string(),
             cancel: std::sync::Arc::new(tokio::sync::Notify::new()),

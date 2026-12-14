@@ -62,7 +62,7 @@ pub use types::{
     ContextUsage, CostTotals, DelegationStatus, IfUnanswered, Input, InputSource, InputStatus,
     InputTiming, JobPage, JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample,
     PendingInput, QuestionRequest, Receipt, RuntimeLimits, SessionCostSummary, SessionOptions,
-    TurnSummary, UsageTotals, Withdrawal, WorkspaceIoLimits,
+    StopRequester, StopSource, TurnSummary, UsageTotals, Withdrawal, WorkspaceIoLimits,
 };
 pub use values::{
     MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource,
@@ -134,9 +134,21 @@ fn session_leases() -> &'static Mutex<HashSet<PathBuf>> {
 
 struct Worker {
     address: String,
-    cancel: watch::Sender<bool>,
+    cancel: watch::Sender<Option<StopSource>>,
     done: watch::Receiver<CleanupOutcome>,
     join: JoinHandle<Result<()>>,
+}
+
+impl Worker {
+    fn stop(&self, source: StopSource) {
+        self.cancel.send_if_modified(|first| {
+            if first.is_some() {
+                return false;
+            }
+            *first = Some(source);
+            true
+        });
+    }
 }
 
 /// Open runtime resources for one persistent group of independent agents.
@@ -984,10 +996,10 @@ impl Session {
     ) -> std::result::Result<(), CloseFailure> {
         let workers = std::mem::take(&mut *self.inner.workers.lock().unwrap());
         for worker in workers.values() {
-            let _ = worker.cancel.send(true);
+            worker.stop(StopSource::SessionClosed);
         }
         for (id, _) in &closing_jobs {
-            jobs[id].cancel();
+            jobs[id].cancel(StopSource::SessionClosed);
         }
         let mut failure = None;
         for (_, worker) in workers {

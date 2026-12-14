@@ -296,7 +296,7 @@ mod tests {
                 panic!("interrupt must save the selected execution identity");
             };
             assert!(
-                matches!(command.action, Action::Cancel { execution_id: id } if id == execution_id)
+                matches!(command.action, Action::Cancel { execution_id: id, .. } if id == execution_id)
             );
             assert_eq!(Activity::Stopping, app.pane().activity());
             command
@@ -329,7 +329,13 @@ mod tests {
         let mut app = connected();
         execution_started(&mut app, 5);
         let cancel = saved_interrupt(&mut app);
-        assert!(matches!(&cancel.action, Action::Cancel { execution_id: 5 }));
+        assert!(matches!(
+            &cancel.action,
+            Action::Cancel {
+                execution_id: 5,
+                ..
+            }
+        ));
         acknowledge_interrupt(&mut app, cancel, 7);
         assert_eq!(
             Some("Execution stopped · draft kept"),
@@ -799,8 +805,8 @@ impl App {
                         if matches!(item.command.action, Action::Send { .. }) {
                             pane.sending = false;
                         }
-                        if let Action::Cancel { execution_id }
-                        | Action::Interrupt { execution_id } = item.command.action
+                        if let Action::Cancel { execution_id, .. }
+                        | Action::Interrupt { execution_id, .. } = item.command.action
                         {
                             pane.finish_interrupt(execution_id);
                         }
@@ -896,7 +902,7 @@ impl App {
         }
         let mut restored = false;
         if let Some(pane) = self.panes.get_mut(&address) {
-            if let Action::Cancel { execution_id } | Action::Interrupt { execution_id } =
+            if let Action::Cancel { execution_id, .. } | Action::Interrupt { execution_id, .. } =
                 item.command.action
             {
                 pane.finish_interrupt(execution_id);
@@ -1141,7 +1147,7 @@ impl App {
                     self.confirmation(ui().receipt_continue());
                 }
             }
-            Action::Cancel { execution_id } | Action::Interrupt { execution_id } => {
+            Action::Cancel { execution_id, .. } | Action::Interrupt { execution_id, .. } => {
                 if let Some(pane) = self.panes.get_mut(&address) {
                     pane.finish_interrupt(execution_id);
                     if active

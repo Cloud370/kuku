@@ -102,12 +102,12 @@ impl Session {
         epoch: u64,
         query: crate::Query,
         status: AgentStatus,
-        mut cancel: watch::Receiver<bool>,
+        mut cancel: watch::Receiver<Option<crate::StopSource>>,
     ) -> Result<()> {
         let notify = Arc::new(tokio::sync::Notify::new());
         let compact = query.compact_context(status == AgentStatus::Idle, notify.clone());
         tokio::pin!(compact);
-        let outcome = if *cancel.borrow() {
+        let outcome = if cancel.borrow().is_some() {
             Ok(())
         } else {
             tokio::select! {
@@ -119,7 +119,7 @@ impl Session {
         let mut state = self.inner.state.lock().unwrap();
         let agent = state.agent(address)?;
         if agent.active_epoch == Some(epoch) {
-            let cancelled = *cancel.borrow();
+            let cancelled = cancel.borrow().is_some();
             let error = outcome
                 .err()
                 .filter(|_| !cancelled)

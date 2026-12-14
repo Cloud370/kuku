@@ -86,8 +86,8 @@ Use `create: {}` for the Session default. The service enables [Agent Memory writ
 | `compact` | | Compact earlier context for the selected idle or interrupted Agent. Follow `compaction` history entries for progress and outcome. Use a new command ID to retry a failed attempt. |
 | `restore_context` | | Undo the selected Agent's latest active compaction while keeping its visible messages. |
 | `advance` | | Explicitly resume an Agent. |
-| `cancel` | `execution_id` | Stop the observed execution, await cleanup and pause queued inputs. |
-| `interrupt` | `execution_id` | Interrupt the observed execution and continue eligible queued inputs after successful cleanup; do not retry the interrupted Turn. |
+| `cancel` | `execution_id`, `requester` | Stop the observed execution, await cleanup and pause queued inputs. |
+| `interrupt` | `execution_id`, `requester` | Interrupt the observed execution and continue eligible queued inputs after successful cleanup; do not retry the interrupted Turn. |
 
 A successful command returns JSON with `ok`, `receipt` and `replayed`. `receipt` includes `command_id`, `event_id` and `agent`. Input commands can report `status` as `queued`, `accepted` or `withdrawn`. A durable receipt acknowledges delivery. Model acceptance and execution settlement are separate facts.
 
@@ -162,7 +162,7 @@ In a `user` entry, `agent` identifies the recipient and `source` carries the [in
 
 When present, `agent.pending_delegations` maps request IDs to recipient addresses until the delegator admits each result. History and observation entries for accepted inputs include `values` when the delivery grants output references. The recipient’s `assignment` identifies the `sender` and `request` it is currently handling. Follow only matching assignments to find a question or approval blocking this Turn. The recipient may already have started another task by the time its previous result is admitted. A Turn waiting for results can remain `running`.
 
-An explicit interruption can produce a `status` entry with `status: "interrupted"`, the `execution_id`, and the Turn identity and number when available. Its `text` holds up to 64 KiB of the interrupted reply, or is `null` if no visible text was retained. `truncated` indicates a longer partial reply. The raw journal can link its `turn.cancelled` event to the stop record with `stop_event_id`.
+An explicit interruption can produce a `status` entry with `status: "interrupted"`, the `execution_id`, `stop_source`, and the Turn identity and number when available. Its `text` holds up to 64 KiB of the interrupted reply, or is `null` if no visible text was retained. `truncated` indicates a longer partial reply. The raw journal can link its `turn.cancelled` event to the stop record with `stop_event_id`.
 
 If the provider stream fails after emitting text, its `turn.interrupted` history entry includes `partial_reply` with up to 64 KiB of UTF-8 text and a `truncated` flag. Render it as interrupted output and replace the live preview. The separate `model.error` entry carries the provider diagnostic.
 
@@ -194,6 +194,8 @@ Read a known tool output by its ID in `/outputs/{output_id}`, passing `workspace
 
 Every Job route requires `workspace`. Authenticated hosts can use `GET /sessions/{id}/jobs` to browse the Session or add `agent` to restrict the list to one owner. The first page includes all running Jobs followed by up to 64 recent settled Jobs. Use a non-null `next_before` as `before` to retrieve earlier settled Jobs. Pages contain `jobs` ordered newest first in each group. Refresh the first page to see changes. Individual reads and cancellations require the owning `agent`. Model tools remain scoped to the caller. A Job lookup returns the snapshot directly, including the terminal `result` when available. Use `output_id`, when present, to read the retained command output through the output endpoint. An unknown Job ID or a Job belonging to another Agent returns `404` with `job_not_found`.
 
+The Job cancellation query and execution stop commands accept `requester`. Send `user` for a direct user action or `host` (default) for automation. This attribution grants no permission. Stop records, tool facts and Job `result.stop_source` distinguish `user`, `host`, `agent`, `timeout`, `session_closed` and `unknown`. Ordinary completion needs no source. Check terminal status, exit code or signal and `cleanup_incomplete` separately.
+
 Observation frames report the operations `job_started`, `job_output_published`, and `job_finished`. A host watching Agent activity can refresh its visible list without receiving peer tool results. Errors `job_not_found` and `job_not_active` carry the requested `agent` and `job_id` in the optional string map `parameters`. Use the code to select an explanation and keep `message` for diagnostics.
 
 The snapshot keeps the original display `title` across status changes. The `summary` describes the current execution state or terminal result.
@@ -204,7 +206,7 @@ Host Job snapshots may include `command`, a bounded `CommandInvocation` with the
 
 `DELETE /sessions/{id}/jobs/{job_id}` waits for the targeted execution to settle and returns the resulting snapshot. Repeating the request for a terminal Job returns its existing result. Both GET routes can read a closed Session without opening it. A DELETE for an unsettled Job in a Session that this server has not opened returns `409` with `job_not_active`.
 
-The owning Agent's history and observation stream include a `job_finished` entry with `job_id`, `status`, `summary`, the original `turn`, available `elapsed_ms`, any `output_id`, and, for command results, structured `command` duration and termination facts. This entry can arrive after its Turn settles.
+The owning Agent's history and observation stream include a `job_finished` entry with `job_id`, `status`, `summary`, `stop_source`, `cleanup_incomplete`, the original `turn`, available `elapsed_ms`, any `output_id`, and, for command results, structured `command` duration and termination facts. This entry can arrive after its Turn settles.
 
 ## Named values
 

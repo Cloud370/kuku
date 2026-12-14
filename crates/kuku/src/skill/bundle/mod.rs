@@ -44,7 +44,7 @@ pub(super) async fn materialize(
     version: &str,
     fallback: String,
     verify: Verify,
-    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    stop: Option<&tokio::sync::watch::Receiver<Option<crate::StopSource>>>,
 ) -> io::Result<PathBuf> {
     let home = home.to_path_buf();
     let version = version.to_owned();
@@ -52,7 +52,7 @@ pub(super) async fn materialize(
     let (cancel, waiting) = tokio::sync::oneshot::channel::<()>();
     let result = tokio::task::spawn_blocking(move || {
         materialize_cancellable(&home, &version, &fallback, verify, &|| {
-            cancel.is_closed() || stop.as_ref().is_some_and(|stop| *stop.borrow())
+            cancel.is_closed() || stop.as_ref().is_some_and(|stop| stop.borrow().is_some())
         })
     })
     .await

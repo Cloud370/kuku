@@ -237,11 +237,15 @@ pub enum Action {
     Cancel {
         /// Opaque execution identity from the Agent snapshot or a progress event.
         execution_id: u64,
+        /// Origin of this action, independent of authorization.
+        requester: crate::StopRequester,
     },
     /// Interrupt the observed execution, then continue queued work after cleanup.
     Interrupt {
         /// Opaque execution identity from the Agent snapshot or a progress event.
         execution_id: u64,
+        /// Origin of this action, independent of authorization.
+        requester: crate::StopRequester,
     },
 }
 

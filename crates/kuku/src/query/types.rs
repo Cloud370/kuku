@@ -279,7 +279,19 @@ pub(crate) struct ExecSlot {
     pub(crate) workspace_access: WorkspaceAccess,
     pub(crate) label: String,
     pub(crate) cancel: Arc<tokio::sync::Notify>,
+    pub(super) stop_source: Option<crate::StopSource>,
     pub(super) job: Option<Box<super::job_slots::ForegroundJob>>,
+}
+
+impl ExecSlot {
+    pub(super) fn request_stop(&mut self, source: crate::StopSource) {
+        if let Some(job) = &self.job {
+            let _ = job.stop_handle().set(source);
+        } else {
+            self.stop_source.get_or_insert(source);
+        }
+        self.cancel.notify_one();
+    }
 }
 
 impl std::fmt::Debug for ExecSlot {
@@ -310,6 +322,7 @@ pub(super) enum RunState {
     Streaming(Box<StreamingChunkState>),
     WaitingForPermission(Box<PendingPermission>),
     Cancelled {
+        stop_source: crate::StopSource,
         events_path: std::path::PathBuf,
         turn: u64,
     },

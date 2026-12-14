@@ -927,7 +927,10 @@ fn escape_from_running_history_focus_returns_to_composer_before_interrupting() {
     };
     assert!(matches!(
         command.action,
-        Action::Interrupt { execution_id: 42 }
+        Action::Interrupt {
+            execution_id: 42,
+            ..
+        }
     ));
     assert!(app.composer_focused());
     assert_eq!("first\nsecond", app.pane().draft.text());

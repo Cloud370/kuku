@@ -115,6 +115,7 @@ pub(crate) fn spawn_simple_slot(
         workspace_access,
         label: summary,
         cancel,
+        stop_source: None,
         job: None,
     }
 }
@@ -371,6 +372,7 @@ pub(super) fn spawn_command_slot(
         workspace_access: WorkspaceAccess::Exclusive,
         label: summary,
         cancel,
+        stop_source: None,
         job,
     }
 }
@@ -435,6 +437,7 @@ pub(super) fn spawn_job_control(
         workspace_access: WorkspaceAccess::Independent,
         label: queued.display_summary.clone(),
         cancel,
+        stop_source: None,
         job: None,
     }
 }
@@ -539,6 +542,7 @@ fn spawn_fetch_slot(args: SlotDispatchArgs) -> ExecSlot {
         workspace_access: WorkspaceAccess::Independent,
         label: summary,
         cancel,
+        stop_source: None,
         job: None,
     }
 }

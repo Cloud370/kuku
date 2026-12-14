@@ -119,7 +119,7 @@ async fn cancel_waiting_permission_writes_cancelled_result_without_deny() {
         EventPayload::ToolResult { ref tool_call_id, ref status, ref structured, .. }
             if tool_call_id == "tool_cancel"
                 && status == "cancelled"
-                && structured == &Some(serde_json::json!({"kind": "cancelled"}))
+                && structured == &Some(serde_json::json!({"kind": "cancelled","stop_source":"host"}))
     )));
     assert!(!events.iter().any(|event| matches!(
         event.payload,
@@ -161,6 +161,7 @@ async fn cancelled_run_persists_tool_result_for_finished_active_slot() {
             conversation: None,
             kind: ToolKind::Command { pid: None },
             workspace_access: crate::query::types::WorkspaceAccess::Independent,
+            stop_source: None,
             job: None,
             label: "print hi".to_string(),
             cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -171,6 +172,7 @@ async fn cancelled_run_persists_tool_result_for_finished_active_slot() {
         cleanup_context: None,
         session_id: "test".to_string(),
         state: RunState::Cancelled {
+            stop_source: crate::StopSource::Host,
             events_path: events_path.clone(),
             turn: 1,
         },
@@ -182,6 +184,8 @@ async fn cancelled_run_persists_tool_result_for_finished_active_slot() {
         deferred_runtime_logs: std::collections::VecDeque::new(),
     };
 
+    assert!(run.cancel_tool("tool_cancelled"));
+    run.cancel_with_source(crate::StopSource::SessionClosed);
     slot_event_tx
         .send((
             "tool_cancelled".to_string(),
@@ -204,8 +208,9 @@ async fn cancelled_run_persists_tool_result_for_finished_active_slot() {
     let events = EventStore::replay(&events_path).unwrap();
     assert!(events.iter().any(|event| matches!(
         &event.payload,
-        EventPayload::ToolResult { tool_call_id, status, summary, truncated, .. }
+        EventPayload::ToolResult { tool_call_id, status, summary, truncated, structured: Some(facts), .. }
             if tool_call_id == "tool_cancelled"
+                && facts["stop_source"] == "host"
                 && status == "ok"
                 && summary == "finished after cancellation"
                 && *truncated

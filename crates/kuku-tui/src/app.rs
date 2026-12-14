@@ -652,9 +652,15 @@ impl App {
             if self.require_service() {
                 self.pane_mut().stopping = Some(execution_id);
                 let action = if continue_queued {
-                    Action::Interrupt { execution_id }
+                    Action::Interrupt {
+                        execution_id,
+                        requester: kuku_client::StopRequester::User,
+                    }
                 } else {
-                    Action::Cancel { execution_id }
+                    Action::Cancel {
+                        execution_id,
+                        requester: kuku_client::StopRequester::User,
+                    }
                 };
                 self.issue(self.active.clone(), action);
             }

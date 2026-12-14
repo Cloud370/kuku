@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
 use tokio::sync::{Notify, watch};
@@ -71,21 +70,21 @@ pub(crate) struct JobRequest {
     pub(crate) summary: String,
     pub(crate) started: Instant,
     pub(crate) lifetime_ms: u64,
-    pub(crate) cancelling: Arc<AtomicBool>,
+    pub(crate) stop: Arc<std::sync::OnceLock<crate::StopSource>>,
     pub(crate) blocks_next_step: bool,
 }
 
 pub(super) struct JobWorker {
     pub(super) agent: String,
     cancel: Arc<Notify>,
-    cancelling: Arc<AtomicBool>,
+    stop: Arc<std::sync::OnceLock<crate::StopSource>>,
     done: watch::Receiver<CleanupOutcome>,
     pub(super) join: JoinHandle<Result<()>>,
 }
 
 impl JobWorker {
-    pub(super) fn cancel(&self) {
-        self.cancelling.store(true, Ordering::Release);
+    pub(super) fn cancel(&self, source: crate::StopSource) {
+        let _ = self.stop.set(source);
         self.cancel.notify_one();
     }
 }
@@ -236,6 +235,7 @@ impl JobReplay {
                     turn,
                     &id,
                     ToolResultEnvelope::cancelled(reason),
+                    None,
                 )?,
             )?;
         }
@@ -454,14 +454,23 @@ impl Session {
     }
 
     /// Request cancellation of one owned Job and await its terminal cleanup.
-    pub async fn cancel_job(&self, agent: &str, job_id: &str) -> Result<JobSnapshot> {
-        Ok(self.cancel_job_observation(agent, job_id).await?.snapshot)
+    pub async fn cancel_job(
+        &self,
+        agent: &str,
+        job_id: &str,
+        requester: crate::StopRequester,
+    ) -> Result<JobSnapshot> {
+        Ok(self
+            .cancel_job_observation(agent, job_id, requester.into())
+            .await?
+            .snapshot)
     }
 
     pub(crate) async fn cancel_job_observation(
         &self,
         agent: &str,
         job_id: &str,
+        source: crate::StopSource,
     ) -> Result<JobObservation> {
         let done = {
             let state = self.inner.state.lock().unwrap();
@@ -472,7 +481,7 @@ impl Session {
                 let worker = workers.get(job_id).ok_or_else(|| {
                     Error::InvalidEventStream(format!("job '{job_id}' has no live worker"))
                 })?;
-                worker.cancel();
+                worker.cancel(source);
                 Some(worker.done.clone())
             } else {
                 None
@@ -627,6 +636,7 @@ impl Session {
         let started = request.started;
         let (complete, done) = watch::channel(None);
         let completion = completion(steered);
+        let stop = request.stop.clone();
         let join = tokio::spawn(async move {
             let outcome = match tokio::spawn(completion).await {
                 Ok(outcome) => outcome,
@@ -634,8 +644,13 @@ impl Session {
                     unconfirmed_result(format!("Job worker ended before confirmation: {error}"))
                 }
             };
-            let result =
-                session.finish_job(&worker_agent, &worker_id, outcome, elapsed_ms(started));
+            let result = session.finish_job(
+                &worker_agent,
+                &worker_id,
+                outcome,
+                elapsed_ms(started),
+                &stop,
+            );
             let _ = complete.send(Some(
                 result.as_ref().map(|_| ()).map_err(ToString::to_string),
             ));
@@ -648,7 +663,7 @@ impl Session {
             JobWorker {
                 agent: request.agent,
                 cancel,
-                cancelling: request.cancelling,
+                stop: request.stop,
                 done,
                 join,
             },
@@ -661,6 +676,7 @@ impl Session {
         for job in state.jobs.unsettled() {
             let summary = "Job interrupted before a durable terminal outcome; inspect side effects before rerunning";
             let mut result = JobResult {
+                stop_source: Some(crate::StopSource::Unknown),
                 status: "interrupted".into(),
                 summary: summary.into(),
                 structured: None,
@@ -685,7 +701,11 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn cancel_owned_jobs(&self, agent: &str) -> Vec<watch::Receiver<CleanupOutcome>> {
+    pub(super) fn cancel_owned_jobs(
+        &self,
+        agent: &str,
+        source: crate::StopSource,
+    ) -> Vec<watch::Receiver<CleanupOutcome>> {
         self.inner
             .job_workers
             .lock()
@@ -693,7 +713,7 @@ impl Session {
             .values()
             .filter(|worker| worker.agent == agent && !worker.join.is_finished())
             .map(|worker| {
-                worker.cancel();
+                worker.cancel(source);
                 worker.done.clone()
             })
             .collect()
@@ -792,11 +812,13 @@ impl Session {
         job_id: &str,
         outcome: ToolResultEnvelope,
         elapsed_ms: u64,
+        stop: &std::sync::OnceLock<crate::StopSource>,
     ) -> Result<()> {
         let mut state = self.inner.state.lock().unwrap();
         let job = state.jobs.get(agent, job_id)?;
         let status = JobStatus::for_result(&outcome);
         let mut result = JobResult {
+            stop_source: outcome.stop_source(stop.get().copied()),
             status: outcome.status,
             summary: outcome.summary,
             structured: outcome.structured,
@@ -842,6 +864,12 @@ impl Session {
             "Job {} ({}): {status:?}. {}",
             job.id, job.tool, result.summary
         );
+        if let Some(source) = result.stop_source {
+            text.push_str(&format!("\nStop source: {}.", source.as_str()));
+        }
+        if result.cleanup_incomplete {
+            text.push_str("\nCleanup unconfirmed. Inspect side effects before retrying.");
+        }
         if let Some(ms) = elapsed_ms {
             text.push_str(&format!("\nElapsed {ms} ms."));
         }

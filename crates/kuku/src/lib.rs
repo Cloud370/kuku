@@ -62,6 +62,7 @@ pub use session::{
     JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, ModelUsageSample,
     NamedValue, NamedValueKind, NamedValueSource, Observation, OutputChunk, OutputRead,
     OutputSegment, OutputStream, PendingInput, QuestionRequest, Receipt, ReplyPreview,
-    RuntimeLimits, Session, SessionObserver, SessionOptions, TurnSummary, UsageTotals, Withdrawal,
+    RuntimeLimits, Session, SessionObserver, SessionOptions, StopRequester, StopSource,
+    TurnSummary, UsageTotals, Withdrawal,
 };
 pub use session::{SessionStatus, SessionSummary, delete_session, list_sessions};

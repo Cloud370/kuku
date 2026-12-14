@@ -79,7 +79,7 @@ impl Query {
 
     pub(crate) async fn start_nested(
         self,
-        stop: &tokio::sync::watch::Receiver<bool>,
+        stop: &tokio::sync::watch::Receiver<Option<crate::StopSource>>,
     ) -> Result<Run> {
         self.start_session_with_lock(false, false, Some(stop)).await
     }
@@ -105,7 +105,7 @@ impl Query {
         mut self,
         acquire_lock: bool,
         compact_only: bool,
-        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+        stop: Option<&tokio::sync::watch::Receiver<Option<crate::StopSource>>>,
     ) -> Result<Run> {
         self.validate()?;
 

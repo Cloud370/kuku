@@ -205,6 +205,7 @@ pub(super) enum Record {
     },
     AgentStopped {
         address: String,
+        stop_source: crate::StopSource,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<Command>,
         cleanup_pending: bool,

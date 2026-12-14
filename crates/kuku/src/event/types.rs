@@ -201,7 +201,7 @@ pub enum EventPayload {
         ts: String,
         conversation: String,
         turn: u64,
-        reason: String,
+        stop_source: crate::StopSource,
         stop_event_id: Option<u64>,
     },
     TurnInterrupted {
@@ -215,11 +215,20 @@ pub enum EventPayload {
 }
 
 impl EventPayload {
-    pub(crate) fn is_explicit_stop(&self, address: &str, turn: u64) -> bool {
-        matches!(self, Self::Unknown(value) if value["kind"] == "runtime.operation"
-            && value["record"]["operation"] == "agent_stopped"
-            && value["record"]["address"] == address
-            && value["record"]["interruption"]["turn"] == turn)
+    pub(crate) fn explicit_stop(&self, address: &str, turn: u64) -> Option<crate::StopSource> {
+        let Self::Unknown(value) = self else {
+            return None;
+        };
+        let record = &value["record"];
+        if value["kind"] == "runtime.operation"
+            && record["operation"] == "agent_stopped"
+            && record["address"] == address
+            && record["interruption"]["turn"] == turn
+        {
+            serde_json::from_value(record["stop_source"].clone()).ok()
+        } else {
+            None
+        }
     }
 
     pub fn kind_name(&self) -> &str {
@@ -454,7 +463,7 @@ impl EventPayload {
                 ts: string_field(object, "ts")?,
                 conversation: string_field(object, "conversation")?,
                 turn: u64_field(object, "turn")?,
-                reason: string_field(object, "reason")?,
+                stop_source: serde_json::from_value(object.get("stop_source")?.clone()).ok()?,
                 stop_event_id: optional_u64_field(object, "stop_event_id"),
             }),
             "turn.interrupted" => Some(Self::TurnInterrupted {
@@ -860,7 +869,7 @@ impl EventPayload {
                 ts,
                 conversation,
                 turn,
-                reason,
+                stop_source,
                 stop_event_id,
             } => {
                 let mut value = serde_json::json!({
@@ -869,7 +878,7 @@ impl EventPayload {
                     "kind": "turn.cancelled",
                     "conversation": conversation,
                     "turn": turn,
-                    "reason": reason,
+                    "stop_source": stop_source,
                 });
                 if let Some(stop) = stop_event_id {
                     value["stop_event_id"] = serde_json::json!(stop);

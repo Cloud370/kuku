@@ -483,7 +483,12 @@ pub(super) async fn observe_command(
                 return Ok((result, snapshot.agent));
             }
             if interrupted && !cancel_sent {
-                job = Some(connection.client.cancel_job(target, &current.id).await?);
+                job = Some(
+                    connection
+                        .client
+                        .cancel_job(target, &current.id, kuku_client::StopRequester::User)
+                        .await?,
+                );
                 cancel_sent = true;
                 continue;
             }

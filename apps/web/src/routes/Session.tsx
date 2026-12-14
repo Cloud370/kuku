@@ -259,7 +259,7 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
               variant="danger"
               disabled={!enabled || pendingAction("cancel")}
               onClick={() => {
-                void dispatch({ type: "cancel", execution_id: execution });
+                void dispatch({ type: "cancel", execution_id: execution, requester: "user" });
               }}
             >
               Stop

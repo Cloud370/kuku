@@ -11,6 +11,58 @@ use crate::permission::{PermissionMode, ToolAuthorizer, TrustedLocal};
 use crate::tool::ToolResultEnvelope;
 use crate::{Error, Result};
 
+/// Origin declared by an authorized host. This never grants authority.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopRequester {
+    /// The host is acting for a user who explicitly stopped this work.
+    User,
+    /// Automation or an unattributed host request.
+    #[default]
+    Host,
+}
+
+/// First known request to stop work, independent of its eventual outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopSource {
+    /// An explicit user action reported by the host.
+    User,
+    /// The owning Agent used its cancellation tool.
+    Agent,
+    /// The embedding host stopped the work.
+    Host,
+    /// An execution deadline expired.
+    Timeout,
+    /// The Session shut down while the work was still active.
+    SessionClosed,
+    /// Work was interrupted without a confirmed source.
+    Unknown,
+}
+
+impl From<StopRequester> for StopSource {
+    fn from(value: StopRequester) -> Self {
+        match value {
+            StopRequester::User => Self::User,
+            StopRequester::Host => Self::Host,
+        }
+    }
+}
+
+impl StopSource {
+    /// Stable machine-readable value used in runtime feedback.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Agent => "agent",
+            Self::Host => "host",
+            Self::Timeout => "timeout",
+            Self::SessionClosed => "session_closed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Durable status of a command or workspace script transferred to a Session Job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +119,9 @@ impl JobStatus {
 /// Observed terminal facts for the original execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobResult {
+    /// Attribution of a stop request or unconfirmed interruption, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_source: Option<StopSource>,
     /// Final tool result status.
     pub status: String,
     /// Short result summary.

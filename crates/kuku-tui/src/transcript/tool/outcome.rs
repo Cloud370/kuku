@@ -71,6 +71,7 @@ impl Outcome {
 
 #[derive(Debug, Clone)]
 pub(super) struct Outcome {
+    pub(super) stop_source: Option<kuku_client::StopSource>,
     pub(super) status: String,
     pub(super) summary: String,
     pub(super) invocation: String,
@@ -139,6 +140,10 @@ impl Outcome {
         let change = FileChange::from_result(structured, truncated)
             .filter(|change| succeeded || change.unconfirmed);
         Self {
+            stop_source: structured
+                .get("stop_source")
+                .or_else(|| structured["result"].get("stop_source"))
+                .and_then(|value| serde::Deserialize::deserialize(value).ok()),
             status: capped(get("status"), MAX_LABEL_BYTES),
             summary: capped(summary, MAX_DETAIL_BYTES),
             invocation: command_preview.as_ref().map_or_else(

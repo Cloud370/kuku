@@ -96,9 +96,13 @@ pub(crate) enum Command {
     },
     Cancel {
         execution_id: u64,
+        #[serde(default)]
+        requester: kuku::StopRequester,
     },
     Interrupt {
         execution_id: u64,
+        #[serde(default)]
+        requester: kuku::StopRequester,
     },
 }
 
@@ -360,11 +364,11 @@ pub(crate) fn history_entry_for_agent(
         EventPayload::TurnCancelled {
             turn,
             ts,
-            reason,
+            stop_source,
             stop_event_id: None,
             ..
         } if !turns.explicitly_stopped(agent, *turn) => {
-            json!({"ts":ts,"type":"status","turn":turn,"status":"cancelled","text":reason})
+            json!({"ts":ts,"type":"status","turn":turn,"status":"cancelled","stop_source":stop_source})
         }
         EventPayload::TurnInterrupted {
             turn,
@@ -392,6 +396,8 @@ pub(crate) fn history_entry_for_agent(
                         "job_id":record["job_id"],
                         "status":record["status"],
                         "summary":record["result"]["summary"],
+                        "stop_source":record["result"]["stop_source"],
+                        "cleanup_incomplete":record["result"]["cleanup_incomplete"],
                         "elapsed_ms":record["elapsed_ms"],
                         "output_id":output_id(result),
                     });
@@ -802,6 +808,7 @@ fn interaction_entry(record: &Value) -> Option<Value> {
             Some(json!({
                 "type":"status",
                 "status":"interrupted",
+                "stop_source":record["stop_source"],
                 "execution_id":stopped["execution_id"],
                 "turn":stopped["turn"],
                 "text":stopped["text"],

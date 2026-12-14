@@ -76,7 +76,7 @@ impl Session {
         agent.active_epoch = Some(epoch);
         let mut workers = self.inner.workers.lock().unwrap();
         workers.retain(|_, worker| !worker.join.is_finished());
-        let (cancel, receive_cancel) = watch::channel(false);
+        let (cancel, receive_cancel) = watch::channel(None);
         let (complete, done) = watch::channel(None);
         let session = self.clone();
         let target = address.to_string();
@@ -113,14 +113,14 @@ impl Session {
         &self,
         address: &str,
         epoch: u64,
-        mut cancel: watch::Receiver<bool>,
+        mut cancel: watch::Receiver<Option<crate::StopSource>>,
     ) -> std::result::Result<(), DriveFailure> {
         let settle_cancelled = || {
             self.settle_cancelled(address, epoch)
                 .map_err(DriveFailure::Cleanup)
         };
         loop {
-            if *cancel.borrow() || self.inner.state.lock().unwrap().closing {
+            if cancel.borrow().is_some() || self.inner.state.lock().unwrap().closing {
                 return settle_cancelled();
             }
             let Some(mut work) = self.accept_turn(address, epoch)? else {
@@ -132,13 +132,14 @@ impl Session {
             let query = self.build_query(address, work)?;
             let mut run = match query.start_nested(&cancel).await {
                 Err(Error::Io(error))
-                    if error.kind() == std::io::ErrorKind::Interrupted && *cancel.borrow() =>
+                    if error.kind() == std::io::ErrorKind::Interrupted
+                        && cancel.borrow().is_some() =>
                 {
                     return settle_cancelled();
                 }
                 result => result?,
             };
-            if *cancel.borrow() || self.inner.state.lock().unwrap().closing {
+            if cancel.borrow().is_some() || self.inner.state.lock().unwrap().closing {
                 self.cleanup_failed_run(address, execution, turn, &mut run)
                     .await
                     .map_err(DriveFailure::Cleanup)?;
@@ -168,7 +169,7 @@ impl Session {
                 } else {
                     tokio::select! {
                         biased;
-                        _ = cancel.changed() => { cancelling = true; run.cancel(); continue }
+                        _ = cancel.changed() => { cancelling = true; run.cancel_with_source(cancel.borrow().unwrap_or(crate::StopSource::Unknown)); continue }
                         result = run.next_with_tool_faults() => result,
                     }
                 };
@@ -458,10 +459,14 @@ impl Session {
         let cancellation_error = if agent.accepted.is_empty() {
             None
         } else {
-            agent
-                .snapshot
-                .turn
-                .and_then(|turn| self.settle_cancelled_turn(address, turn).err())
+            agent.snapshot.turn.and_then(|turn| {
+                self.settle_cancelled_turn(
+                    address,
+                    turn,
+                    state.closing.then_some(crate::StopSource::SessionClosed),
+                )
+                .err()
+            })
         };
         let resume_blocked = matches!(cancellation_error, Some(Error::InterruptedOpenTool(_)));
         let cleanup = if resume_blocked {
@@ -632,7 +637,12 @@ impl Session {
         turn: u64,
         run: &mut crate::Run,
     ) -> Result<()> {
-        run.cancel();
+        let source = if self.inner.state.lock().unwrap().closing {
+            crate::StopSource::SessionClosed
+        } else {
+            crate::StopSource::Unknown
+        };
+        run.cancel_with_source(source);
         let mut failure = None;
         while !run.slots.is_empty() {
             match run.next_with_tool_faults().await {
@@ -810,7 +820,7 @@ mod tests {
         session.close().await.unwrap();
 
         let (_directory, session, epoch) = running_session().await;
-        let (cancel, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(None);
         let (complete, done) = watch::channel(None);
         let join = tokio::spawn(async { Ok::<(), Error>(()) });
         drop(complete);
@@ -836,7 +846,7 @@ mod tests {
     #[tokio::test]
     async fn wait_for_agent_returns_a_typed_timeout() {
         let (_directory, session, epoch) = running_session().await;
-        let (cancel, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(None);
         let (complete, done) = watch::channel(None);
         let join = tokio::spawn(async { Ok::<(), Error>(()) });
         session.inner.workers.lock().unwrap().insert(
@@ -880,7 +890,7 @@ mod tests {
                 .unwrap();
             state.agent_mut("main").unwrap().active_epoch = None;
         }
-        let (cancel, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(None);
         let (complete, done) = watch::channel(Some(Err("worker cleanup failure".into())));
         drop(complete);
         let join = tokio::spawn(async {
@@ -940,7 +950,7 @@ mod tests {
             state.agent_mut("main").unwrap().active_epoch = None;
         }
         session.record_worker_outcome("main", epoch - 1, Err("stale worker failure".into()));
-        let (cancel, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(None);
         let (complete, done) = watch::channel(Some(Ok(())));
         drop(complete);
         let join = tokio::spawn(async { Ok::<(), Error>(()) });

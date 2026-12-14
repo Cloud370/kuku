@@ -151,6 +151,8 @@ A top-level `run_command` or `run_js` returns its outcome when it settles within
 - `wait_job({job_id})` waits for one of the current Agent's Jobs to settle. Use it when the next action needs that result.
 - `cancel_job({job_id})` requests cancellation of one of the current Agent's Jobs and waits for cleanup.
 
+A receipt such as `Job job-7 (run_command): Cancelled` with `Stop source: user.` means the host reported a direct user stop. The same source field can appear with a different outcome if the process was already finishing. Inspect any reported exit code or signal separately. If cleanup remains unconfirmed, inspect effects before repeating writes or commands.
+
 When the target settles, both control tools return the bounded completion receipt used for automatic delivery, including terminal status, elapsed time when known and the available result or failure details. A pending `wait_job` can also return `kind: "wait_yielded"` when a next-step message or another owned Job outcome arrives. Its receipt identifies the incoming source and the observed target. The new input arrives separately at the next eligible Step. If the model tries to wait before replying to user steering, the first pending wait returns a current `wait_snapshot`. A later wait can subscribe normally. SDK `Session::wait_job` waits for the specified terminal state. Use retained output references to inspect captures. The SDK Job lookup provides the full execution facts. [Job API for embedding hosts](sdk.md#workspace-execution)
 
 ## JavaScript tool composition

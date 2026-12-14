@@ -153,10 +153,17 @@ fn event_details(payload: &EventPayload, verbose: bool) -> String {
         EventPayload::TurnCancelled {
             conversation,
             turn,
-            reason,
+            stop_source,
             ..
+        } => {
+            let source = stop_source.as_str();
+            if verbose {
+                format!("{conversation}  turn={turn}  stop_source={source}")
+            } else {
+                format!("turn={turn}  stop_source={source}")
+            }
         }
-        | EventPayload::TurnInterrupted {
+        EventPayload::TurnInterrupted {
             conversation,
             turn,
             reason,
@@ -222,25 +229,6 @@ fn render_unknown_event_details(value: &serde_json::Value, verbose: bool) -> Str
                     details
                 }
                 _ => String::new(),
-            }
-        }
-        "turn.cancelled" | "turn.interrupted" => {
-            let conversation = value
-                .get("conversation")
-                .and_then(|item| item.as_str())
-                .unwrap_or("");
-            let turn = value
-                .get("turn")
-                .and_then(|item| item.as_u64())
-                .unwrap_or(0);
-            let reason = value
-                .get("reason")
-                .and_then(|item| item.as_str())
-                .unwrap_or("");
-            if verbose {
-                format!("{conversation}  turn={turn}  {reason}")
-            } else {
-                format!("turn={turn}  {reason}")
             }
         }
         _ => String::new(),

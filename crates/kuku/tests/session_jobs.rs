@@ -134,6 +134,7 @@ async fn promoted_commands_and_scripts_expire_and_deliver_once_without_polling()
             .unwrap();
         assert_eq!(terminal.status, JobStatus::TimedOut, "{terminal:?}");
         let result = terminal.result.unwrap();
+        assert_eq!(result.stop_source, Some(kuku::StopSource::Timeout));
         assert!(!result.cleanup_incomplete, "{result:?}");
         let facts = result.structured.unwrap();
         assert_eq!(true, facts["timed_out"]);
@@ -409,6 +410,26 @@ async fn model_fixture_with_delay<'a>(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn closing_a_session_attributes_job_cancellation_to_shutdown() {
+    let server = MockServer::start_async().await;
+    let route = "/close-job";
+    let fixture = Fixture::new(&server, route, SHORT_FOREGROUND_MS);
+    let (_start, _end) = model_fixture(&server, route, "run_command", command_args(true)).await;
+    let session = fixture.open().await;
+    let mut observer = session.observe(0);
+    submit(&session);
+    let (_, receipt) = first_result(&mut observer).await;
+    let id = job_id(&receipt);
+    session.close().await.unwrap();
+    let settled = Session::read_job(session.events_path(), AGENT, id).unwrap();
+    assert_eq!(JobStatus::Cancelled, settled.status);
+    let result = settled.result.unwrap();
+    assert_eq!(result.stop_source, Some(kuku::StopSource::SessionClosed));
+    assert!(!result.cleanup_incomplete);
+    assert_one_completion(&session, id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn interrupting_a_reply_does_not_cancel_its_independent_background_job() {
     let server = MockServer::start_async().await;
     let route = "/interrupt-detached-job";
@@ -429,7 +450,7 @@ async fn interrupting_a_reply_does_not_cancel_its_independent_background_job() {
     assert_eq!(JobStatus::Running, session.job(AGENT, id).unwrap().status);
     let execution = session.agent(AGENT).unwrap().execution_id.unwrap();
     session
-        .interrupt_execution("escape", AGENT, execution)
+        .interrupt_execution("escape", AGENT, execution, kuku::StopRequester::User)
         .await
         .unwrap();
     assert_eq!(AgentStatus::Stopped, session.agent(AGENT).unwrap().status);
@@ -437,6 +458,7 @@ async fn interrupting_a_reply_does_not_cancel_its_independent_background_job() {
     fixture.release();
     let completed = session.wait_job(AGENT, id).await.unwrap();
     assert_eq!(JobStatus::Completed, completed.status);
+    assert!(completed.result.unwrap().stop_source.is_none());
     assert_eq!(AgentStatus::Stopped, session.agent(AGENT).unwrap().status);
     assert_one_completion(&session, id);
     fixture.assert_launch();
@@ -947,12 +969,16 @@ async fn explicit_background_returns_before_foreground_deadline_and_can_be_cance
         model_start.assert_hits_async(1).await;
         model_end.assert_hits_async(1).await;
 
-        let cancelled = session.cancel_job(AGENT, id).await.unwrap();
+        let cancelled = session
+            .cancel_job(AGENT, id, kuku::StopRequester::User)
+            .await
+            .unwrap();
         assert_eq!(JobStatus::Cancelled, cancelled.status);
         assert_eq!(title, cancelled.title);
         let cancelled_ms = cancelled.elapsed_ms.unwrap();
         assert!(cancelled_ms >= running_ms);
         let result = cancelled.result.unwrap();
+        assert_eq!(result.stop_source, Some(kuku::StopSource::User));
         assert!(!result.cleanup_incomplete);
         if tool == "run_command" {
             let command =
@@ -966,6 +992,9 @@ async fn explicit_background_returns_before_foreground_deadline_and_can_be_cance
         }
         let completion = committed(&mut observer, |event| job_completed_event(event, id)).await;
         assert_eq!(Some(completion.id), cancelled.finished_at);
+        assert!(
+            matches!(completion.payload, EventPayload::Unknown(v) if v["record"]["delivery"]["text"].as_str().unwrap().contains("Stop source: user."))
+        );
         assert_eq!(JobStatus::Cancelled, session.job(AGENT, id).unwrap().status);
         fixture.release();
         fixture.assert_launch();
@@ -978,6 +1007,10 @@ async fn explicit_background_returns_before_foreground_deadline_and_can_be_cance
         let reopened = Session::open(options).await.unwrap();
         let job = reopened.job(AGENT, id).unwrap();
         assert_eq!(JobStatus::Cancelled, job.status);
+        assert_eq!(
+            Some(kuku::StopSource::User),
+            job.result.as_ref().unwrap().stop_source
+        );
         assert_eq!(title, job.title);
         assert_eq!(original, job.command);
         assert_eq!(Some(cancelled_ms), job.elapsed_ms);
@@ -1300,7 +1333,7 @@ await tools.write_file({{path:"later.txt",content:"resumed"}});
     assert!(!fixture.workspace.join("guarded.txt").exists());
     assert!(!fixture.workspace.join("later.txt").exists());
     if cancel {
-        let mut stop = std::pin::pin!(session.cancel_job(AGENT, id));
+        let mut stop = std::pin::pin!(session.cancel_job(AGENT, id, kuku::StopRequester::User));
         std::future::poll_fn(|context| {
             assert!(stop.as_mut().poll(context).is_pending());
             std::task::Poll::Ready(())

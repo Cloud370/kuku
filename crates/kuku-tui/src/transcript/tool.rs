@@ -859,6 +859,12 @@ impl Tool {
             tool_status(color),
         ));
         if let Some(outcome) = self.state.outcome() {
+            if let Some(source) = outcome.stop_source {
+                status.push_span(Span::styled(
+                    format!(" · {}", ui().stop_source(source)),
+                    Style::new().fg(MUTED),
+                ));
+            }
             let command = outcome.command_preview.as_deref();
             if let Some(exit) = outcome.exit_code {
                 let label = command.map_or("exit", command::CommandPreview::exit_label);

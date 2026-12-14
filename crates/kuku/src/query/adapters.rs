@@ -117,6 +117,7 @@ pub(super) fn spawn_tool(
         workspace_access,
         label,
         cancel,
+        stop_source: None,
         job: None,
     }
 }
@@ -215,17 +216,18 @@ async fn capture_tool_result(
         metadata.stored_bytes,
         metadata.quota_truncated || metadata.cleanup_incomplete
     );
-    let preview_truncated = chunk.has_more
-        || content.len() + reference_prefix.len() + 5 > output.limits.max_preview_bytes;
-    let reference = format!("{reference_prefix}{preview_truncated}");
-    let truncated = preview_truncated || metadata.quota_truncated || metadata.cleanup_incomplete;
-    truncate(
-        &mut content,
+    let limit = if result.status == ToolStatus::Cancelled || metadata.cleanup_incomplete {
         output
             .limits
             .max_preview_bytes
-            .saturating_sub(reference.len()),
-    );
+            .saturating_sub(ToolResultEnvelope::STOP_NOTE_BYTES)
+    } else {
+        output.limits.max_preview_bytes
+    };
+    let preview_truncated = chunk.has_more || content.len() + reference_prefix.len() + 5 > limit;
+    let reference = format!("{reference_prefix}{preview_truncated}");
+    let truncated = preview_truncated || metadata.quota_truncated || metadata.cleanup_incomplete;
+    truncate(&mut content, limit.saturating_sub(reference.len()));
     content.push_str(&reference);
     truncate(&mut result.summary, 1024);
     Ok(ToolResultEnvelope {

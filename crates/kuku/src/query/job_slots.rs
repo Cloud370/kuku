@@ -34,7 +34,7 @@ pub(super) struct JobExecution {
     admitted: watch::Sender<Option<Instant>>,
     admit_by: Instant,
     finish_by: Instant,
-    cancelling: Arc<AtomicBool>,
+    stop: Arc<std::sync::OnceLock<crate::StopSource>>,
     observer: Option<Arc<ToolIoObserver>>,
     pub(super) steered: Arc<AtomicBool>,
     pub(super) output_activity: Arc<crate::tool::builtin::run_command::output::OutputActivity>,
@@ -104,7 +104,7 @@ impl JobExecution {
             result = &mut task => return result.unwrap_or_else(lost_execution),
             before_start = expired => before_start,
         };
-        let deadline_requested_stop = !self.cancelling.swap(true, Ordering::AcqRel);
+        let deadline_requested_stop = self.stop.set(crate::StopSource::Timeout).is_ok();
         cancel.notify_one();
         if let Some(observer) = &self.observer {
             observer.confirming_after_timeout();
@@ -204,7 +204,7 @@ impl ForegroundJob {
                 admitted: watch::channel(None).0,
                 admit_by: started + admission,
                 finish_by: started + lifetime,
-                cancelling: Arc::new(AtomicBool::new(false)),
+                stop: Default::default(),
                 steered: Arc::new(AtomicBool::new(false)),
                 output_activity: Arc::default(),
                 observer: runtime_tools::tool_io_observer(pending, &queued.tool_call.id),
@@ -219,8 +219,12 @@ impl ForegroundJob {
         self.detached.clone()
     }
 
-    pub(super) fn cancelling_flag(&self) -> Arc<AtomicBool> {
-        self.execution.cancelling.clone()
+    pub(super) fn stop_source(&self) -> Option<crate::StopSource> {
+        self.execution.stop.get().copied()
+    }
+
+    pub(super) fn stop_handle(&self) -> Arc<std::sync::OnceLock<crate::StopSource>> {
+        self.execution.stop.clone()
     }
 
     pub(super) fn execution(&self) -> JobExecution {
@@ -280,7 +284,7 @@ impl Run {
                 let faults = result.faults;
                 let event = self.finish_slot(id, result, job_control)?;
                 if faults.output_persistence_failed || faults.cleanup_incomplete {
-                    self.cancel();
+                    self.cancel_with_source(crate::StopSource::Unknown);
                 }
                 return Ok(Some((event, faults)));
             }
@@ -392,7 +396,7 @@ impl Run {
                     .finish_by
                     .duration_since(job.started)
                     .as_millis() as u64,
-                cancelling: job.cancelling_flag(),
+                stop: job.stop_handle(),
                 blocks_next_step: !job.background,
             },
             slot.cancel.clone(),

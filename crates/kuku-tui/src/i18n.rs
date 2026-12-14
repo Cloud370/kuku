@@ -58,6 +58,18 @@ pub(crate) fn ui() -> Locale {
 }
 
 impl Locale {
+    pub(crate) fn stop_source(self, source: kuku_client::StopSource) -> &'static str {
+        use kuku_client::StopSource;
+        match source {
+            StopSource::User => self.stop_user(),
+            StopSource::Agent => self.stop_agent(),
+            StopSource::Host => self.stop_host(),
+            StopSource::Timeout => self.stop_timeout(),
+            StopSource::SessionClosed => self.stop_closed(),
+            StopSource::Unknown => self.stop_unknown(),
+        }
+    }
+
     pub(crate) fn system() -> Self {
         Self::detect(sys_locale::get_locale().as_deref().unwrap_or_default())
     }

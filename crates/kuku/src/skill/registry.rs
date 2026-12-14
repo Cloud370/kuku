@@ -71,7 +71,7 @@ impl SkillRegistry {
     pub(crate) async fn materialize_docs(
         &mut self,
         home: &Path,
-        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+        stop: Option<&tokio::sync::watch::Receiver<Option<crate::StopSource>>>,
     ) -> Result<bool> {
         let Some(path) = self
             .install_docs(home, super::bundle::Verify::Entry, stop)
@@ -103,7 +103,7 @@ impl SkillRegistry {
         &self,
         home: &Path,
         verify: super::bundle::Verify,
-        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+        stop: Option<&tokio::sync::watch::Receiver<Option<crate::StopSource>>>,
     ) -> Result<Option<PathBuf>> {
         let Some(version) = self.docs_bundle.as_deref() else {
             return Ok(None);

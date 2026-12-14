@@ -346,25 +346,23 @@ fn event_filter_excludes_main_facts_from_non_main_conversation() {
 fn event_brief_renders_terminal_turn_states() {
     let cancelled = kuku::event::StoredEvent {
         id: 11,
-        payload: kuku::event::EventPayload::Unknown(serde_json::json!({
-            "id": 11,
-            "ts": "2026-06-09T00:00:10Z",
-            "kind": "turn.cancelled",
-            "conversation": "main",
-            "turn": 2,
-            "reason": "user_cancelled"
-        })),
+        payload: kuku::event::EventPayload::TurnCancelled {
+            ts: "2026-06-09T00:00:10Z".into(),
+            conversation: "main".into(),
+            turn: 2,
+            stop_source: kuku::StopSource::User,
+            stop_event_id: None,
+        },
     };
     let interrupted = kuku::event::StoredEvent {
         id: 12,
-        payload: kuku::event::EventPayload::Unknown(serde_json::json!({
-            "id": 12,
-            "ts": "2026-06-09T00:00:11Z",
-            "kind": "turn.interrupted",
-            "conversation": "main",
-            "turn": 3,
-            "reason": "approval_required"
-        })),
+        payload: kuku::event::EventPayload::TurnInterrupted {
+            ts: "2026-06-09T00:00:11Z".into(),
+            conversation: "main".into(),
+            turn: 3,
+            reason: "approval_required".into(),
+            partial_reply: None,
+        },
     };
 
     let cancelled_line = render_event_brief(&cancelled, true);
@@ -372,7 +370,7 @@ fn event_brief_renders_terminal_turn_states() {
 
     assert!(cancelled_line.contains("turn.cancelled"));
     assert!(cancelled_line.contains("turn=2"));
-    assert!(cancelled_line.contains("user_cancelled"));
+    assert!(cancelled_line.contains("stop_source=user"));
     assert!(interrupted_line.contains("turn.interrupted"));
     assert!(interrupted_line.contains("turn=3"));
     assert!(interrupted_line.contains("approval_required"));

@@ -615,6 +615,7 @@ struct Record {
     question_origin: Option<Box<str>>,
     suppress_interruption: bool,
     // This is a property of the source, independent of translated display text.
+    stop_source: Option<kuku_client::StopSource>,
     reply_truncated: bool,
     reasoning_preview: String,
     turn_summary: Option<TurnSummary>,
@@ -637,6 +638,7 @@ impl Clone for Record {
             question_tool_call_id: self.question_tool_call_id.clone(),
             question_origin: self.question_origin.clone(),
             suppress_interruption: self.suppress_interruption,
+            stop_source: self.stop_source,
             reply_truncated: self.reply_truncated,
             reasoning_preview: self.reasoning_preview.clone(),
             turn_summary: self.turn_summary.clone(),
@@ -769,6 +771,10 @@ impl Record {
                 .and_then(Value::as_str)
                 .map(|question| cap(question, 512).into()),
             suppress_interruption: false,
+            stop_source: entry
+                .details
+                .get("stop_source")
+                .and_then(|v| serde::Deserialize::deserialize(v).ok()),
             reply_truncated,
             reasoning_preview,
             turn_summary: entry.turn_summary,
@@ -811,6 +817,13 @@ impl Record {
 
     fn has_reply(&self) -> bool {
         matches!(&self.body, Body::Assistant(text) | Body::Interrupted(text) if !text.trim().is_empty())
+    }
+
+    fn stop_title(&self, status: &str) -> String {
+        match self.stop_source {
+            Some(source) => format!("{status} · {}", ui().stop_source(source)),
+            None => status.to_owned(),
+        }
     }
 
     fn reasoning_only(&self) -> bool {
@@ -991,16 +1004,26 @@ impl Record {
                 ),
                 Body::Interrupted(text) if text.trim().is_empty() => {
                     message::render_compact_status(
-                        message::interruption_title(width, true),
+                        &self.stop_title(message::interruption_title(width, true)),
                         WARNING,
                         width,
                     )
                 }
                 Body::Interrupted(text) => message::render_markdown_record(
-                    Line::styled(ui().activity_interrupted(), crate::theme::emphasis(WARNING)),
+                    Line::styled(
+                        self.stop_title(ui().activity_interrupted()),
+                        crate::theme::emphasis(WARNING),
+                    ),
                     &reply_text(text, self.reply_truncated),
                     width,
                 ),
+                Body::Notice(NoticeKind::Stopped, _, _) if self.stop_source.is_some() => {
+                    message::render_compact_status(
+                        &self.stop_title(ui().history_stopped()),
+                        MUTED,
+                        width,
+                    )
+                }
                 Body::Notice(NoticeKind::Interrupted, text, _) => {
                     message::render_execution_interruption(text, WARNING, width)
                 }

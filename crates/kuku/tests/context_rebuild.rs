@@ -443,9 +443,11 @@ fn rebuilds_multi_group_tool_history_at_crate_boundary() {
                 }),
                 MessageBlock::ToolResult(ToolResult {
                     tool_call_id: "tool_b".to_string(),
-                    status: "cancelled".to_string(),
+                    status: "error".to_string(),
                     summary: "tool result missing during replay".to_string(),
-                    model_content: "tool call was cancelled before producing a result".to_string(),
+                    model_content:
+                        "Tool outcome unconfirmed. Inspect side effects before retrying."
+                            .to_string(),
                     structured: None,
                     truncated: false,
                 }),

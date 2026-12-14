@@ -426,7 +426,7 @@ async fn cancellation_during_retry_wait_does_not_start_or_count_an_attempt() {
     assert_eq!(30_000, waiting["delay_ms"]);
     let execution = session.agent("main").unwrap().execution_id.unwrap();
     session
-        .cancel_execution("cancel-retry", "main", execution)
+        .cancel_execution("cancel-retry", "main", execution, kuku::StopRequester::User)
         .await
         .unwrap();
     first.assert_hits_async(1).await;

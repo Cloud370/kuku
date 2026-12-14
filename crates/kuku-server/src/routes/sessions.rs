@@ -715,7 +715,7 @@ mod retry_progress_tests {
             store
                 .append(EventPayload::Unknown(json!({
                     "kind":"runtime.operation","record":{
-                        "operation":"agent_stopped","address":"main",
+                        "operation":"agent_stopped","address":"main","stop_source":"user",
                         "interruption":{"turn":3}
                     }
                 })))

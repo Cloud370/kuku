@@ -41,7 +41,8 @@ pub fn rebuild_history(
     events: &[StoredEvent],
     conversation: &ConversationAddress,
 ) -> (Option<String>, Vec<CanonicalMessage>) {
-    let (summary, messages) = rebuild_history_with_provenance(events, conversation);
+    let (summary, messages) =
+        rebuild_history_with_provenance(events, conversation, is_session_runtime(events));
     (
         summary,
         messages.into_iter().map(|(message, _)| message).collect(),
@@ -236,9 +237,10 @@ pub(crate) fn render_input(
 pub(crate) fn rebuild_history_with_provenance(
     events: &[StoredEvent],
     conversation: &ConversationAddress,
+    session: bool,
 ) -> (Option<String>, Vec<(CanonicalMessage, u64)>) {
     let filtered = filter_rolled_back_events(events);
-    let suppressed_turns = if is_session_runtime(events) {
+    let suppressed_turns = if session {
         HashSet::new()
     } else {
         suppressed_turns(&filtered, conversation)
@@ -463,6 +465,34 @@ pub(crate) fn rebuild_history_with_provenance(
                     },
                 );
                 current_group.tool_result_source_event_id = Some(event.id);
+            }
+            EventPayload::TurnCancelled {
+                conversation: agent,
+                ..
+            }
+            | EventPayload::TurnInterrupted {
+                conversation: agent,
+                ..
+            } if session && agent == conversation.as_str() => {
+                // The terminal event itself owns this feedback. It never queues input
+                // or rewrites the request already admitted for the interrupted Turn.
+                flush_group(&mut messages, &mut current_group);
+                let (status, source) = match &event.payload {
+                    EventPayload::TurnCancelled { stop_source, .. } => ("cancelled", *stop_source),
+                    _ => ("interrupted", crate::StopSource::Unknown),
+                };
+                let text = format!(
+                    "Turn {status}. Stop source: {}. Check tool outcomes before repeating work.",
+                    source.as_str()
+                );
+                messages.push((
+                    CanonicalMessage::user_text(render_input(
+                        &text,
+                        &InputSource::Host("kuku".into()),
+                        None,
+                    )),
+                    event.id,
+                ));
             }
             EventPayload::TurnCompleted {
                 conversation: event_conversation,
@@ -741,7 +771,7 @@ fn flush_group(messages: &mut Vec<(CanonicalMessage, u64)>, group: &mut Response
     for (tool_call_id, _) in calls {
         let result = results
             .remove(&tool_call_id)
-            .unwrap_or_else(|| cancelled_tool_result(&tool_call_id));
+            .unwrap_or_else(|| unconfirmed_tool_result(&tool_call_id));
         result_blocks.push(MessageBlock::ToolResult(result));
     }
 
@@ -759,12 +789,13 @@ fn flush_group(messages: &mut Vec<(CanonicalMessage, u64)>, group: &mut Response
     group.suppress_thinking = false;
 }
 
-fn cancelled_tool_result(tool_call_id: &str) -> ToolResult {
+fn unconfirmed_tool_result(tool_call_id: &str) -> ToolResult {
     ToolResult {
         tool_call_id: tool_call_id.to_string(),
-        status: "cancelled".to_string(),
+        status: "error".to_string(),
         summary: "tool result missing during replay".to_string(),
-        model_content: "tool call was cancelled before producing a result".to_string(),
+        model_content: "Tool outcome unconfirmed. Inspect side effects before retrying."
+            .to_string(),
         structured: None,
         truncated: false,
     }
