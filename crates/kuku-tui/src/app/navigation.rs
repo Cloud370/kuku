@@ -7,14 +7,8 @@ use crate::text::single_line;
 
 use super::{Activity, Address, App, ExecutionProgress, Modal, ServiceStatus};
 
-#[derive(Debug, Default)]
-pub(super) struct AgentNavigation {
-    previous: Option<Address>,
-    picker: Option<PickerState>,
-}
-
 #[derive(Debug, PartialEq, Eq)]
-struct PickerState {
+pub(super) struct AgentPickerState {
     id: u64,
     cursor: Option<u64>,
     related_revision: u64,
@@ -29,7 +23,6 @@ impl App {
             self.cancel_message_edit();
         }
         if address.session != self.active.session {
-            self.navigation = AgentNavigation::default();
             self.related_agents.reset_roster();
             // The current Session's panes share one durable roster. If we have
             // cached one of them, keep the most recent known roster available
@@ -46,8 +39,6 @@ impl App {
             {
                 self.related_agents.snapshot_roster(snapshot);
             }
-        } else if address != self.active && exists && self.pane().exists {
-            self.navigation.previous = Some(self.active.clone());
         }
         self.text_selection.clear();
         let pane = self.panes.entry(address.clone()).or_default();
@@ -56,7 +47,7 @@ impl App {
             pane.title = title;
         }
         self.active = address;
-        self.navigation.picker = None;
+        self.agent_picker = None;
         self.cache_active_pane();
         self.notice = None;
         self.begin_observing();
@@ -68,7 +59,6 @@ impl App {
 
     pub(crate) fn visible_recipient(&self) -> Option<&str> {
         (self.is_subagent()
-            || self.previous_agent().is_some()
             || self.related_agents.roster().len() > 1
             || self.related_agents.iter().next().is_some())
         .then_some(self.active.agent.as_str())
@@ -76,14 +66,6 @@ impl App {
 
     pub(crate) fn agent_count(&self) -> usize {
         self.related_agents.roster().len()
-    }
-
-    pub(crate) fn previous_agent(&self) -> Option<&Address> {
-        self.navigation.previous.as_ref().filter(|address| {
-            address.session == self.active.session
-                && address.agent != self.active.agent
-                && self.panes.get(*address).is_some_and(|pane| pane.exists)
-        })
     }
 
     pub(crate) fn cycle_agent(&mut self, direction: AgentDirection) {
@@ -112,15 +94,6 @@ impl App {
             .expect("roster index");
         let address = Address::new(self.active.session.clone(), summary.address.clone());
         self.select(address, true, pane.title.clone());
-    }
-
-    pub(crate) fn back_to_agent(&mut self) {
-        if let Some(address) = self.previous_agent().cloned() {
-            let title = self.pane().title.clone();
-            self.select(address, true, title);
-        } else {
-            self.confirmation(ui().app_previous());
-        }
     }
 
     pub(crate) fn select_agent(&mut self, target: Target) {
@@ -164,14 +137,14 @@ impl App {
         }
         let pane = self.pane();
         let snapshot = pane.snapshot.as_deref();
-        let state = PickerState {
+        let state = AgentPickerState {
             id: picker.ticket.id,
             cursor: snapshot.map(|snapshot| snapshot.cursor),
             related_revision: self.related_agents.revision(),
             activity: pane.activity(),
             service: self.service_status(),
         };
-        if self.navigation.picker.as_ref() == Some(&state) {
+        if self.agent_picker.as_ref() == Some(&state) {
             return;
         }
         let selected = picker
@@ -199,7 +172,7 @@ impl App {
                 ChoiceKind::CreateAgent,
             ));
         }
-        self.navigation.picker = Some(state);
+        self.agent_picker = Some(state);
         let Some(Modal::Picker(picker)) = &mut self.modal else {
             return;
         };
@@ -723,15 +696,14 @@ mod tests {
         assert!(!restored.following);
         assert_eq!(reading.lines, restored.lines);
 
-        let previous = app.previous_agent().cloned().unwrap();
-        let previous_draft = app.panes.get(&previous).unwrap().draft.text().to_owned();
+        let focus = app.pane().keyboard_focus;
         key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-        assert!(matches!(app.pane().contextual_focus.cursor,
-            Some(crate::contextual::ContextControl::PreviousAgent { ref target }) if target == &previous));
-        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(previous.agent, app.active.agent);
-        assert_eq!(previous_draft, app.pane().draft.text());
-
+        assert_eq!(app.pane().keyboard_focus, focus);
+        assert!(!app.pane().contextual_focus.active);
+        assert_eq!("main", app.active.agent);
+        key(&mut app, KeyCode::Left, KeyModifiers::ALT);
+        assert_eq!("reviewer", app.active.agent);
+        assert_eq!("Keep the child draft", app.pane().draft.text());
         key(&mut app, KeyCode::Left, KeyModifiers::ALT);
         assert_eq!("review", app.active.agent);
         key(&mut app, KeyCode::Left, KeyModifiers::ALT);
@@ -748,7 +720,7 @@ mod tests {
         key(&mut app, KeyCode::Left, KeyModifiers::ALT);
         app.select_agent(old_target);
         assert_eq!(Address::main("another-session".into()), app.active);
-        assert!(app.previous_agent().is_none());
+        assert!(app.visible_recipient().is_none());
     }
 
     #[test]

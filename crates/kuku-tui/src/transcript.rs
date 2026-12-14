@@ -493,16 +493,10 @@ pub(crate) struct TranscriptView {
     pub(crate) thinking_row: Option<usize>,
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) row_insets: Vec<crate::selection::TextInsets>,
-    pub(crate) turn_surface: TurnSurface,
+    pub(crate) turn_rows: Vec<std::ops::Range<usize>>,
     pub(crate) following: bool,
     pub(crate) tool_hint: Option<String>,
     pub(crate) visible_turn_summaries: Vec<u64>,
-}
-
-pub(crate) struct TurnSurface {
-    pub(crate) rows: Vec<std::ops::Range<usize>>,
-    pub(crate) connectors: Vec<usize>,
-    pub(crate) connector_column: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -957,17 +951,21 @@ impl Record {
                     steering,
                     ..
                 } => {
-                    let title = if *steering && source.is_user() {
-                        self.turn_number.map_or_else(
-                            || ui().history_you_steer().to_owned(),
-                            |number| ui().history_steer_turn(number.to_string()),
+                    if message::from_agent(source) {
+                        message::render_markdown_record(
+                            crate::text::input_heading(source, ui().shell_you()),
+                            text,
+                            width,
                         )
                     } else {
-                        crate::text::input_label(source, ui().shell_you())
-                    };
-                    if message::from_agent(source) {
-                        message::render_markdown_record(&title, crate::theme::MODEL, text, width)
-                    } else {
+                        let title = if *steering && source.is_user() {
+                            self.turn_number.map_or_else(
+                                || ui().history_you_steer().to_owned(),
+                                |number| ui().history_steer_turn(number.to_string()),
+                            )
+                        } else {
+                            crate::text::input_label(source, ui().shell_you())
+                        };
                         render_user(&title, text, width, user_turn.filter(|_| !steering))
                     }
                 }
@@ -997,8 +995,7 @@ impl Record {
                     )
                 }
                 Body::Interrupted(text) => message::render_markdown_record(
-                    ui().activity_interrupted(),
-                    WARNING,
+                    Line::styled(ui().activity_interrupted(), crate::theme::emphasis(WARNING)),
                     &reply_text(text, self.reply_truncated),
                     width,
                 ),

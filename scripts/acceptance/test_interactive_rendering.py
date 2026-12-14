@@ -8,7 +8,7 @@ from interactive import wait_restart_and_recover_crash
 from interactive_composer import choose_agent_entry
 from interactive_fixture import InstalledClient, ProviderCall, Terminal, TOOL_OUTPUT, run_cases
 from interactive_fixture import (
-    has_standalone_assistant_rail, page_up_after_rendered_resize, rendered_running_transcript,
+    page_up_after_rendered_resize, rendered_running_transcript,
     wait_for_resized_transcript,
 )
 from interactive_intent import assistant_lines
@@ -26,6 +26,8 @@ class AcceptanceCaseTests(unittest.TestCase):
         from interactive_fixture import is_composer_heading
         self.assertFalse(is_composer_heading(" " * 97 + "│   ↳ @reviewer"))
         self.assertTrue(is_composer_heading("   │ ↳  Reading"))
+        self.assertTrue(is_composer_heading("   │ Send to reviewer ▾  ✓  Finished"))
+        self.assertTrue(is_composer_heading(" │ To audit ▾  ◇  Thinking"))
 
     def test_intent_reads_only_the_last_assistant_card(self):
         screen = """   ╭─ Assistant
@@ -189,28 +191,6 @@ class PendingQuestionRestartTests(unittest.TestCase):
 
         client.cli.assert_not_called()
         client.provider.next.assert_called_once_with("persist a pending question")
-
-
-class MixedTableScrollTests(unittest.TestCase):
-    def test_ignores_user_card_gutter_above_assistant(self):
-        frame = [" │", "", " Assistant", " Before table 00", " After table 00"]
-
-        self.assertFalse(has_standalone_assistant_rail(frame))
-
-    def test_detects_orphan_rail_in_assistant_body(self):
-        frame = ["", " Assistant", " Before table 00", " │", " After table 00"]
-
-        self.assertTrue(has_standalone_assistant_rail(frame))
-
-    def test_scans_table_frame_without_assistant_heading(self):
-        frame = [" Before table 00", " After table 00"]
-
-        self.assertFalse(has_standalone_assistant_rail(frame))
-
-    def test_detects_orphan_rail_without_assistant_heading(self):
-        frame = [" Before table 00", " │", " After table 00"]
-
-        self.assertTrue(has_standalone_assistant_rail(frame))
 
 
 class QueuedInputFocusTests(unittest.TestCase):

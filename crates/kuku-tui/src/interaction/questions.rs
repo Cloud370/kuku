@@ -133,12 +133,7 @@ impl App {
     }
 
     pub(super) fn question_key(&mut self, key: KeyEvent) {
-        // Optional questions can stay open indefinitely. Keep Stop, Messages
-        // and the other F2 controls reachable without discarding a reply.
         if Shortcut::REPLY.matches(key) {
-            if let Some(Modal::Prompt(prompt)) = self.modal.take() {
-                self.save_question_draft(prompt);
-            }
             self.contextual_key(key);
             return;
         }

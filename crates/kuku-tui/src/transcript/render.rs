@@ -3,11 +3,8 @@ use crate::theme::{ACCENT, CardFrame, emphasis, focused_row};
 use ratatui::text::{Line, Span};
 
 use super::details::{DetailRecord, VisibleDetail};
-use super::timing::connector_column;
 use super::window::BlockGap;
-use super::{
-    Block, Key, Layout, ToolDetails, Transcript, TranscriptView, TurnSurface, message, preview,
-};
+use super::{Block, Key, Layout, Row, ToolDetails, Transcript, TranscriptView, message, preview};
 
 impl Transcript {
     pub(crate) fn project(&mut self, width: usize, height: usize) -> TranscriptView {
@@ -46,11 +43,7 @@ impl Transcript {
             };
         let limit = height;
         let group_frame = CardFrame::timeline(width);
-        let mut turn_surface = TurnSurface {
-            connector_column: connector_column(&group_frame),
-            rows: Vec::new(),
-            connectors: Vec::new(),
-        };
+        let mut turn_rows = Vec::new();
         let mut lines = Vec::with_capacity(limit);
         let mut visible_turn_summaries = Vec::new();
         let mut row_insets = Vec::with_capacity(height);
@@ -102,7 +95,7 @@ impl Transcript {
                 skip = skip.saturating_sub(1);
                 if lines.len() == limit {
                     if turn_start < lines.len() {
-                        turn_surface.rows.push(turn_start..lines.len());
+                        turn_rows.push(turn_start..lines.len());
                     }
                     break;
                 }
@@ -242,24 +235,18 @@ impl Transcript {
                 let mut end = lines.len();
                 if end == block_end && lines[end - 1].spans.is_empty() {
                     let next = blocks.as_slice().iter().find(|next| next.height() != 0);
-                    let column = turn_surface.connector_column;
-                    let inset = column.map_or(1, |column| column + 2);
-                    let metric = next.and_then(|_| block.timing.line(width, inset));
-                    if next.is_some_and(|next| next.turn == Some(turn)) {
-                        if let Some(column) = column {
-                            turn_surface.connectors.push(end - 1);
-                            row_insets[end - 1].left = (column + 1) as u16;
-                        }
-                    } else if metric.is_none() {
+                    if let Some(metric) =
+                        next.and_then(|_| block.timing.line(group_frame.title_width()))
+                    {
+                        let row = Row::plain(metric).framed_footer(&group_frame);
+                        row_insets[end - 1] = row.text_insets();
+                        lines[end - 1] = row.line;
+                    } else if !next.is_some_and(|next| next.turn == Some(turn)) {
                         end -= 1;
-                    }
-                    if let Some(metric) = metric {
-                        lines[end - 1] = metric;
-                        row_insets[end - 1].left = inset as u16;
                     }
                 }
                 if turn_start < end {
-                    turn_surface.rows.push(turn_start..end);
+                    turn_rows.push(turn_start..end);
                 }
             }
             skip = 0;
@@ -288,7 +275,7 @@ impl Transcript {
             thinking_row,
             lines,
             row_insets,
-            turn_surface,
+            turn_rows,
             following,
             tool_hint,
             visible_turn_summaries,

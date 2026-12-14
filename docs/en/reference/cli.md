@@ -96,7 +96,7 @@ When `Enter` loads a past message or a result from **Input history**, release it
 | `Alt+←` / `Alt+→` | Cycle between Agents (`main` first, others sorted by address, wrapping at ends). |
 | `Enter` when paused | Continue a recoverable Session from an empty composer or the selected queue. With new text, submit it through the usual send flow. |
 | `Alt+↑` in composer | Focus pending inputs. Use `E` to edit your message or `Delete` to withdraw it. Withdrawing an Agent message or delegated task requires confirmation. Other sources are read-only. |
-| `F2` | Open tool approvals when any are waiting. Otherwise use the contextual control for questions, recovery, and other actions. |
+| `F2` | Open pending approvals or focus an available action such as a question or recovery. With no action available, focus stays where it is. |
 | `Shift+F2` | Open questions across Agents even when an approval is waiting. [Answer a question](../guides/manage-sessions.md) |
 | `F3` | Open workspace permission modes. |
 | `F4` | Inspect supplied Memory, sources and activity for the current Agent. |

@@ -22,10 +22,8 @@ pub(super) fn label(control: &ContextControl) -> String {
         | ContextControl::PendingRecovery { .. } => {
             format!("{} · F2", action_label(control))
         }
-        ContextControl::PreviousAgent { .. } => ui().shell_back_key().into(),
         ContextControl::Reconnect { .. } => ui().shell_reconnect_action(Shortcut::RECONNECT.label),
         ContextControl::CacheWarning { .. } => ui().shell_cache_key().into(),
-        ContextControl::Messages => ui().shell_messages_key().into(),
     }
 }
 
@@ -43,10 +41,8 @@ pub(super) fn action_label(control: &ContextControl) -> &'static str {
             ui().shell_stop_receipt()
         }
         ContextControl::PendingRecovery { .. } => ui().shell_saved_commands(),
-        ContextControl::PreviousAgent { .. } => ui().shell_previous_agent(),
         ContextControl::Reconnect { .. } => ui().shell_reconnect(),
         ContextControl::CacheWarning { .. } => ui().shell_warn_cache(),
-        ContextControl::Messages => ui().shell_messages(),
     }
 }
 

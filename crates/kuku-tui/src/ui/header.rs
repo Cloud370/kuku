@@ -7,7 +7,6 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, ServiceStatus, StartupSkills};
-use crate::contextual::ContextControl;
 use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap};
 use crate::text::{shorten, shorten_middle, single_line, single_line_path};
@@ -23,7 +22,6 @@ const WELCOME_SKILL_ROWS: usize = 2;
 const WELCOME_SKILL_INDENT: &str = "  ";
 const SESSION_PREFIX_WIDTH: usize = 39;
 const TITLE_RESERVE: usize = 9;
-const MIN_AGENT_TITLE: u16 = 22;
 
 pub(super) fn session_rows(app: &App, height: u16) -> u16 {
     1 + u16::from(height >= 5 && app.visible_recipient().is_some())
@@ -66,30 +64,9 @@ pub(super) fn render_session(
             1,
         )
     });
-    let mut right = messages_area.map_or(area.x.saturating_add(area.width), |messages| {
+    let right = messages_area.map_or(area.x.saturating_add(area.width), |messages| {
         messages.x.saturating_sub(1)
     });
-    let controls = app
-        .contextual_controls()
-        .into_iter()
-        .find(|control| matches!(control, ContextControl::PreviousAgent { .. }));
-    for control in controls.iter().rev() {
-        let chip_width = u16::try_from(super::contextual::label(control).width())
-            .unwrap_or(u16::MAX)
-            .min(right.saturating_sub(area.x));
-        let remaining = right.saturating_sub(area.x).saturating_sub(chip_width + 1);
-        if chip_width == 0 || (recipient.is_some() && remaining < MIN_AGENT_TITLE) {
-            continue;
-        }
-        right = right.saturating_sub(chip_width);
-        super::contextual::render_chip(
-            frame,
-            app,
-            control,
-            Rect::new(right, area.y, chip_width, area.height),
-        );
-        right = right.saturating_sub(1);
-    }
     let title_area = Rect {
         width: right.saturating_sub(area.x),
         ..area
@@ -202,7 +179,7 @@ fn render_agent(frame: &mut Frame<'_>, area: Rect, name: &str, app: &App) {
         }
     }
     let bg = if child {
-        crate::theme::SUBAGENT_SURFACE
+        crate::theme::SUBAGENT_HEADER
     } else {
         TURN_CARD
     };

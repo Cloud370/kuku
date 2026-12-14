@@ -221,18 +221,27 @@ fn selected_recipient_stays_visible_at_the_top_and_beside_the_draft() {
     let main = app.active.clone();
     app.select(main.clone(), true, "Shared title".into());
     let reviewer = Address::new(main.session.clone(), "reviewer".into());
-    app.select(reviewer.clone(), true, "Shared title".into());
+    let mut roster = snapshot(&app, "idle", json!(null), json!(null));
+    roster.agents = serde_json::from_value(json!([
+        {"address":"main", "creation_event_id":1, "status":"idle", "pending_inputs":0},
+        {"address":"reviewer", "creation_event_id":2, "status":"idle", "pending_inputs":0},
+    ]))
+    .unwrap();
+    app.update(Update::Loaded(
+        app.selection(),
+        roster,
+        HistoryPage {
+            entries: Vec::new(),
+            rewind_groups: Vec::new(),
+            next_before: None,
+        },
+    ));
 
     for width in [32, 80, 128] {
         let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-        let mut recipient_start = None;
-        for (address, accent, background) in [
-            (
-                reviewer.clone(),
-                crate::theme::MODEL,
-                crate::theme::SUBAGENT_SURFACE,
-            ),
-            (main.clone(), crate::theme::ACCENT, crate::theme::INPUT),
+        for (address, accent) in [
+            (reviewer.clone(), crate::theme::MODEL),
+            (main.clone(), crate::theme::ACCENT),
         ] {
             app.select(address.clone(), true, "Shared title".into());
             let buffer = terminal
@@ -255,13 +264,13 @@ fn selected_recipient_stays_visible_at_the_top_and_beside_the_draft() {
             );
             let to = app.recipient_area;
             let heading = row(to.y);
-            let phase = buffer.cell((app.composer_area.x, to.y)).unwrap();
+            let phase = buffer.cell((to.right() + 2, to.y)).unwrap();
             assert!(
                 crate::theme::KUKU_MARK.starts_with(phase.symbol()),
                 "{heading}"
             );
-            assert!(to.x > app.composer_area.x);
-            assert_eq!(to.x, *recipient_start.get_or_insert(to.x));
+            assert_eq!(phase.fg, crate::theme::ACCENT);
+            assert_eq!(to.x, app.composer_area.x);
             let label: String = (to.x..to.right())
                 .map(|x| buffer.cell((x, to.y)).unwrap().symbol())
                 .collect();
@@ -271,18 +280,34 @@ fn selected_recipient_stays_visible_at_the_top_and_beside_the_draft() {
                     || (width == 32 && label.starts_with("To rev") && label.ends_with("… ▾")),
                 "{label:?} in {heading}"
             );
-            assert_eq!(buffer.cell((to.x, to.y)).unwrap().fg, accent);
+            assert_eq!(buffer.cell((to.right() - 1, to.y)).unwrap().fg, accent);
             assert_eq!(buffer.cell((to.right() - 1, to.y)).unwrap().symbol(), "▾");
             let session = crate::theme::session_area(buffer.area);
             assert_eq!(buffer.cell((session.left(), to.y)).unwrap().fg, accent);
             let right = session.right() - 1;
-            assert_eq!(buffer.cell((right, to.y)).unwrap().bg, background);
+            assert_eq!(buffer.cell((right, to.y)).unwrap().bg, crate::theme::INPUT);
             assert_eq!(
                 buffer.cell((right, app.composer_area.y)).unwrap().bg,
-                background
+                crate::theme::INPUT
             );
         }
     }
+}
+
+#[test]
+fn a_short_target_fits_beside_the_phase_on_a_narrow_screen() {
+    let mut app = app();
+    let target = Address::new(app.active.session.clone(), "audit".into());
+    app.select(target, true, "Task".into());
+    let rendered = screen(&mut app, 32, 24);
+    assert!(rendered.contains("To audit ▾"), "{rendered}");
+    crate::i18n::Locale::Zh.using(|| {
+        use super::super::activity::{ActivityFrame, render_heading};
+        let frame = ActivityFrame::test_frame(&app, None);
+        let (line, hit) = render_heading(&app, app.composer_area.width.into(), frame, false, false);
+        assert!(line.to_string().starts_with("给 audit ▾"), "{line}");
+        assert_eq!(hit, Some(0..10));
+    });
 }
 
 #[test]

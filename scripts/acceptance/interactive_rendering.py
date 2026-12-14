@@ -11,7 +11,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from interactive_fixture import (
-    InstalledClient, Response, StreamPause, eventually, has_standalone_assistant_rail,
+    InstalledClient, Response, StreamPause, eventually,
     is_composer_heading, run_cases, wait_for_resized_transcript,
 )
 from interactive_responses import responses_reasoning
@@ -478,7 +478,7 @@ def targeted_delegation(client):
             action = "Open →" if columns == 44 else "Open agent →"
             scene = terminal.expect(action, state="Agent writer")["screen"]
             terminal.click_text(scene, action)
-            back = terminal.expect("F2 Back", state="writer ▾", also=("Proof of delivery",))["screen"]
+            back = terminal.expect("writer ▾", state="Proof of delivery", absent=("F2 Back",))["screen"]
             assert "↳  Subagent writer" in back.splitlines()[1], back
             writer_heading = next(row for row in back.splitlines() if "writer ▾" in row)
             assert is_composer_heading(writer_heading), back
@@ -486,14 +486,14 @@ def targeted_delegation(client):
                 terminal.click_text(back, "writer ▾")
                 terminal.expect("Switch Agent", also=("Create Agent",))
                 terminal.press("\x1b")
-                back = terminal.expect("F2 Back", state="writer ▾", absent=("Switch Agent",))["screen"]
-            terminal.click_text(back, "F2 Back")
-            terminal.press("\r")
+                terminal.expect("writer ▾", absent=("Switch Agent", "F2 Back"))
+            terminal.press("\x1b[1;3D")
             main = terminal.expect("main ▾", state="Received the delegated document.")["screen"]
             assert "Agent main" in main.splitlines()[1], main
             main_heading = next(row for row in main.splitlines() if "main ▾" in row)
             assert is_composer_heading(main_heading), main
-            assert main_heading.index("⢎⡱") == writer_heading.index("⢎⡱"), main
+            for heading, name in [(main_heading, "main"), (writer_heading, "writer")]:
+                assert heading.lstrip(" │").startswith((f"Send to {name} ▾", f"To {name} ▾")), heading
         terminal.exit_cleanly()
     client.provider.assert_idle()
 
@@ -1207,21 +1207,25 @@ def scroll_mixed_table(client):
         terminal.type("preserve draft")
         def rows():
             return [line.rstrip() for line in terminal.request("screen")["screen"].splitlines()]
-        saw_border = False
+        saw_border = saw_paragraph_break = False
         for _ in range(22):
             old = rows()
             terminal.press("\x1b[<64;10;10M")
             frame = eventually("the table viewport to scroll", lambda: (r if (r := rows()) != old else None))
             saw_border |= any("┌" in line for line in frame)
-            assert all(line.index("│") == left and not line.strip().endswith("│")
-                       for line in frame if "Before table" in line or "After table" in line), frame
-            assert not has_standalone_assistant_rail(frame), frame
+            paragraphs = [i for i, line in enumerate(frame) if "Before table" in line or "After table" in line]
+            if paragraphs:
+                # One continuous guide through blank paragraphs and the mixed-width table.
+                for row in frame[paragraphs[0]:paragraphs[-1] + 1]:
+                    assert row.find("│") == left, frame
+                    saw_paragraph_break |= row.strip() == "│"
+                assert all(not frame[i].endswith("│") for i in paragraphs), frame
             if any("Before table 01" in line for line in frame):
                 break
         assert "preserve draft" in frame[editor_row], frame
         floating = next(row for row in frame if "Turn 1" in row and any(hint in row for hint in ("History", "Alt+↑", "New", "Ctrl+End")))
         assert floating.index("Turn 1") == frame[editor_row].index("preserve draft"), frame
-        assert saw_border and any("preserve draft" in line for line in frame)
+        assert saw_border and saw_paragraph_break and any("preserve draft" in line for line in frame)
         terminal.press("\x1b[1;5F")
         terminal.expect("After table 15", state="preserve draft")
         terminal.press("\x03")

@@ -20,10 +20,6 @@ pub(crate) fn surface() -> Style {
     Style::default().fg(SURFACE_TEXT).bg(INPUT)
 }
 
-pub(crate) fn composer_surface(subagent: bool) -> Style {
-    surface().bg(if subagent { SUBAGENT_SURFACE } else { INPUT })
-}
-
 pub(crate) fn selection() -> Style {
     Style::default().add_modifier(Modifier::REVERSED)
 }

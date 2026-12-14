@@ -32,7 +32,6 @@ app-clipboard = Reading clipboard…
 app-images = Preparing images…
 app-edit-active = Press Esc to leave the message edit before opening Input history
 app-history-search = Type to search sent inputs in this workspace
-app-previous = No previous Agent in this Session
 app-start-session = Send the first prompt to establish a Session before switching Agents
 app-independent = Start with independent context
 app-model-setup = Use /model to set up a model

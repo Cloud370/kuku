@@ -54,7 +54,7 @@ use activity::{ExecutionProgress, Watch};
 use agents::AgentActivities;
 use delivery::{Deliveries, PendingQueueAction};
 pub(crate) use delivery::{DeliveryRow, QueueAction};
-use navigation::AgentNavigation;
+use navigation::AgentPickerState;
 pub(crate) use notice::Notice;
 pub(crate) use pending::{PendingItem, PendingStage};
 pub(crate) use reading::KeyboardFocus;
@@ -480,7 +480,7 @@ pub(crate) struct App {
     quit_after_save: bool,
     resolved_workspace: bool,
     cached: VecDeque<Address>,
-    navigation: AgentNavigation,
+    agent_picker: Option<AgentPickerState>,
     pub(crate) rewind_armed: Option<Instant>,
     pub(crate) wait_for_enter_release: bool,
 }
@@ -567,7 +567,7 @@ impl App {
             outstanding_checks: 0,
             quit_after_save: false,
             resolved_workspace: false,
-            navigation: AgentNavigation::default(),
+            agent_picker: None,
             rewind_armed: None,
             wait_for_enter_release: false,
         }

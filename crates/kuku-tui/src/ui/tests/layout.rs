@@ -75,6 +75,18 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
     let (_, second_turn) = text_position(buffer, "Turn 2");
     let (_, first_prompt) = text_position(buffer, "Turn 1");
     let (_, last_reply) = cell(buffer, "丁");
+    let (_, paragraph) = cell(buffer, "乙");
+    let (_, code_title) = text_position(buffer, "rust");
+    let (code_x, code_y) = text_position(buffer, "fn main");
+    let (right_edge, bottom) = cell(buffer, "╯");
+    let left_edge = (left + 1..right_edge)
+        .find(|&col| buffer[(col, bottom)].symbol() == "╰")
+        .unwrap();
+    assert!(paragraph + 1 < code_title);
+    for y in paragraph..=bottom {
+        assert_eq!("│", buffer[(left, y)].symbol(), "guide at row {y}");
+    }
+    assert_eq!(crate::theme::CODE_BACKGROUND, buffer[(code_x, code_y)].bg);
     for y in first_prompt..=last_reply {
         let background = if y > first_summary && y < second_turn {
             Color::Reset
@@ -82,7 +94,13 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
             crate::theme::SURFACE
         };
         for x in session.left()..session.right() {
-            assert_eq!(background, buffer[(x, y)].bg, "background at {x},{y}");
+            let expected =
+                if (code_title..=bottom).contains(&y) && (left_edge..=right_edge).contains(&x) {
+                    crate::theme::CODE_BACKGROUND
+                } else {
+                    background
+                };
+            assert_eq!(expected, buffer[(x, y)].bg, "background at {x},{y}");
         }
     }
     for text in ["甲", "乙", "丙", "丁"] {
@@ -111,9 +129,9 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
         );
         assert_eq!("╭", buffer[(left, heading)].symbol());
         assert_ne!("│", buffer[(x, heading)].symbol());
-        assert_eq!(" ", buffer[(left, gap)].symbol());
-        assert_eq!("│", buffer[(x, gap)].symbol());
-        assert_eq!(crate::theme::TURN_RULE, buffer[(x, gap)].fg);
+        assert_eq!("╰", buffer[(left, gap)].symbol());
+        assert_eq!("─", buffer[(left + 1, gap)].symbol());
+        assert_eq!(crate::theme::TURN_RULE, buffer[(left, gap)].fg);
     }
     let clock = |second| {
         let utc = time::OffsetDateTime::parse(
@@ -138,7 +156,7 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
         (reply, 4, "T+4s · 2.3s"),
     ] {
         let (column, row) = text_position(buffer, &format!("{} · {metric}", clock(second)));
-        assert_eq!((x + 2, heading - 2), (column, row));
+        assert_eq!((left + 3, heading - 2), (column, row));
     }
     assert!(super::buffer_rows(buffer).all(|row| !row.contains(&clock(7))));
     assert_eq!(" ", buffer[(x, second_turn - 1)].symbol());

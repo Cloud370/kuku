@@ -265,7 +265,7 @@ selection = "#405969"
 
 修改文件后重开 TUI。`base` 可选 `dark`（海盐深色）和 `light`（浅色）。`depth` 使用字符串，可选 `auto`、`rgb`、`256`、`16` 和 `mono`。自动模式会读取[终端颜色设置](environment-variables.md#运行时变量)。RGB 直接使用 `#RRGGBB`，256 色选择相近的颜色。基础 ANSI 和无色模式使用终端安全的样式，保留焦点和状态标记。
 
-可覆盖的颜色有 `background`、`text`、`muted`、`accent`、`input`、`agent_input`、`panel`、`selection`、`border`、`turn`、`surface`、`success`、`warning`、`error`、`model`、`agent`、`activity`、`execution`、`thinking`、`usage`、`user`、`assistant`、`inline_code`、`emphasis`、`code_background`、`code`、`comment`、`keyword`、`string`、`literal`、`field`、`read`、`execute`、`edit`。省略 `theme.colors` 即使用主题默认值。
+可覆盖的颜色有 `background`、`text`、`muted`、`accent`、`input`、`agent_header`、`panel`、`sidebar`、`jobs`、`selection`、`border`、`turn`、`surface`、`success`、`warning`、`error`、`model`、`agent`、`activity`、`execution`、`thinking`、`usage`、`user`、`assistant`、`inline_code`、`emphasis`、`code_background`、`code`、`comment`、`keyword`、`string`、`literal`、`field`、`read`、`execute`、`edit`。省略 `theme.colors` 即使用主题默认值。
 
 未设置 `tui.toml` 或 `statusline.fields` 时，默认顺序为 `model,agent,workspace,context,cache,tps,tokens_in,tokens_out,cost`。显式列出 `model` 可在空间允许时显示路由。可选字段 `connection` 也会在连接正常时显示本地或远程连接状态。`execution` 为可选字段。
 

@@ -91,8 +91,8 @@ impl CardFrame {
     pub(crate) fn agent_action(width: usize) -> Option<(&'static str, Range<usize>)> {
         let action = match width {
             0..=17 => return None,
-            18..=47 => "Open →",
-            _ => "Open agent →",
+            18..=47 => crate::i18n::ui().history_open_agent_short(),
+            _ => crate::i18n::ui().history_open_agent(),
         };
         let end = width - 2;
         Some((action, end - action.width()..end))
@@ -116,16 +116,12 @@ impl CardFrame {
         let label = shorten(label, columns.start.saturating_sub(5));
         let fill = columns.start - 5 - label.width();
         Line::from(vec![
-            Span::styled("╭─ ", self.edge()),
+            Span::styled("╭─ ", self.edge().fg(color)),
             Span::styled(label, self.surface.patch(emphasis(color))),
             Span::styled(" ".repeat(fill + 2), self.edge()),
             Span::styled(action, self.surface.fg(color).underlined()),
             Span::styled("  ", self.edge()),
         ])
-    }
-
-    pub(crate) fn foot(&self, label: &str) -> Line<'static> {
-        self.caption(label, '╰', '╯', self.surface.fg(MUTED))
     }
 
     pub(crate) fn foot_line(&self, label: Line<'static>) -> Line<'static> {
@@ -153,9 +149,19 @@ impl CardFrame {
             return self.line(label);
         }
         if !self.enclosed {
+            let edge = if left == '╭' {
+                label
+                    .spans
+                    .first()
+                    .and_then(|span| span.style.fg)
+                    .filter(|color| *color != super::SURFACE_TEXT)
+                    .map_or_else(|| self.edge(), |color| self.edge().fg(color))
+            } else {
+                self.edge()
+            };
             label
                 .spans
-                .insert(0, Span::styled(format!("{left}─ "), self.edge()));
+                .insert(0, Span::styled(format!("{left}─ "), edge));
             return label;
         }
         let (prefix, tail) = if self.padding.left > 0 {
@@ -174,9 +180,6 @@ impl CardFrame {
 
     pub(crate) fn line(&self, line: Line<'static>) -> Line<'static> {
         let line_width = line.width();
-        if !self.enclosed && line_width == 0 {
-            return Line::styled(" ", self.surface);
-        }
         let room = self.content_width().saturating_sub(line_width);
         let mut spans = Vec::with_capacity(line.spans.len() + 4);
         if self.bordered {

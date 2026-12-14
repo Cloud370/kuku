@@ -110,9 +110,7 @@ class Desktop:
 
 
 def copy_selected_message(desktop, window):
-    # Messages comes last in the contextual focus cycle.
-    desktop.key(window, "F2")
-    desktop.key(window, "shift+Tab")
+    desktop.type(window, "/messages")
     for _ in range(3):
         desktop.key(window, "Return")
 
@@ -347,7 +345,7 @@ def exercise(client, desktop, checks):
         desktop.set_clipboard(b"previous isolated clipboard value")
         copy_selected_message(desktop, window)
         eventually("the exact reply in the X11 clipboard", lambda: desktop.clipboard() == REPLY.encode(), timeout=10)
-        checks["copy"] = {"command": "F2 Messages → Copy", "clipboard_utf8_sha256": hashlib.sha256(REPLY.encode()).hexdigest(),
+        checks["copy"] = {"command": "/messages → Copy", "clipboard_utf8_sha256": hashlib.sha256(REPLY.encode()).hexdigest(),
                           "clipboard_text": REPLY, "screenshot": desktop.screen("07-reply-copied")}
         client.provider.assert_idle(duration=0.25)
 

@@ -15,8 +15,8 @@ use crate::menu::{ChoiceKind, Picker, PickerKind, Prompt, PromptKind};
 use crate::output::OutputViewer;
 use crate::text::{shorten, single_line};
 use crate::theme::{
-    ACCENT, ERROR, MAIN_AGENT, MAX_DRAFT_ROWS, MODEL, MUTED, WARNING, composer_padding,
-    composer_surface, emphasis, focused_row, panel, panel_padding, session_area,
+    ACCENT, ERROR, MAIN_AGENT, MAX_DRAFT_ROWS, MODEL, MUTED, WARNING, composer_padding, emphasis,
+    focused_row, panel, panel_padding, session_area, surface,
 };
 
 mod activity;
@@ -147,7 +147,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &mut App, activity_frame: Activi
     } else {
         MUTED
     };
-    let mut composer = Block::new().style(composer_surface(app.is_subagent()));
+    let mut composer = Block::new().style(surface());
     if area.width >= 4 {
         composer = composer
             .borders(Borders::LEFT)
@@ -611,7 +611,7 @@ fn render_transcript(
         view.tool_hint.as_deref(),
     );
     app.text_selection.set_messages_area(messages_area);
-    transcript_body::render(frame, body, view.lines, view.turn_surface);
+    transcript_body::render(frame, body, view.lines, view.turn_rows);
     (body, view.row_insets, dock)
 }
 

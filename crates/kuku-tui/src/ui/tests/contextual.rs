@@ -320,17 +320,10 @@ fn contextual_escape_hints_remain_complete_at_32_and_33_columns() {
     for status in ["running", "idle"] {
         let mut app = app();
         load_snapshot(&mut app, status, false);
-        let control = app
-            .contextual_controls()
-            .into_iter()
-            .find(|control| {
-                if status == "running" {
-                    matches!(control, ContextControl::Interrupt { .. })
-                } else {
-                    matches!(control, ContextControl::Messages)
-                }
-            })
-            .unwrap();
+        if status == "idle" {
+            app.connection_problem = Some("offline".into());
+        }
+        let control = app.contextual_controls().into_iter().next().unwrap();
         app.focus_context_control(control);
         for columns in [32, 33] {
             let view = screen(&mut app, columns, 20);
@@ -453,59 +446,24 @@ fn clicking_running_stop_focuses_it_until_enter_interrupts() {
 }
 
 #[test]
-fn clicking_previous_agent_header_focuses_the_registered_hit_area() {
+fn tab_cycles_between_stop_and_reconnect_in_both_directions() {
     let mut app = app();
-    load_snapshot(&mut app, "idle", false);
-    let previous = app.active.clone();
-    let next = crate::app::Address::new(previous.session.clone(), "writer".into());
-    app.select(next, true, "Writer".into());
-    load_snapshot(&mut app, "idle", false);
-
-    let mut terminal = Terminal::new(TestBackend::new(82, 20)).unwrap();
-    let buffer = terminal
-        .draw(|frame| render(frame, &mut app))
-        .unwrap()
-        .buffer;
-    let hit = app
-        .contextual_hits
-        .iter()
-        .find(|hit| matches!(hit.control, ContextControl::PreviousAgent { .. }))
-        .unwrap()
-        .area;
-
-    click(&mut app, buffer, (hit.x, hit.y));
-    assert!(matches!(&app.pane().contextual_focus.cursor,
-        Some(ContextControl::PreviousAgent { target }) if target == &previous));
-    assert!(app.pane().contextual_focus.active);
-    assert_eq!("writer", app.active.agent);
-
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(previous, app.active);
-}
-
-#[test]
-fn contextual_cycle_cursor_is_retained_per_agent_across_navigation() {
-    let mut app = app();
-    load_snapshot(&mut app, "idle", false);
-    let main = app.active.clone();
-    let writer = crate::app::Address::new(main.session.clone(), "writer".into());
-    app.select(writer.clone(), true, "Writer".into());
-    load_snapshot(&mut app, "idle", false);
-
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-    assert!(matches!(&app.pane().contextual_focus.cursor,
-        Some(ContextControl::PreviousAgent { target }) if target == &main));
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(main, app.active);
-
-    app.select(writer, true, "Writer".into());
-    assert!(!app.pane().contextual_focus.active);
-    assert!(matches!(&app.pane().contextual_focus.cursor,
-        Some(ContextControl::PreviousAgent { target }) if target == &main));
+    load_snapshot(&mut app, "running", true);
+    app.connection_problem = Some("offline".into());
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(matches!(
         app.pane().contextual_focus.cursor,
-        Some(ContextControl::Messages)
+        Some(ContextControl::Interrupt { .. })
+    ));
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(matches!(
+        app.pane().contextual_focus.cursor,
+        Some(ContextControl::Reconnect { .. })
+    ));
+    key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert!(matches!(
+        app.pane().contextual_focus.cursor,
+        Some(ContextControl::Interrupt { .. })
     ));
 }
 
@@ -535,28 +493,23 @@ fn focused_control_hints_render_with_default_and_custom_statuslines() {
     assert!(!ordinary_view.contains("Restart"));
     assert!(!ordinary_view.contains("Connected"));
 
-    let mut desktop = app();
-    desktop.pane_mut().exists = true;
-    key(&mut desktop, KeyCode::F(2), KeyModifiers::NONE);
-    let default_view = screen(&mut desktop, 82, 20);
-    assert!(default_view.contains("Messages"));
-    assert!(default_view.contains("Enter act"));
-    assert!(default_view.contains("Esc back"));
+    key(&mut ordinary, KeyCode::F(2), KeyModifiers::NONE);
+    assert_eq!(ordinary_view, screen(&mut ordinary, 82, 20));
 
-    let mut running = app();
-    load_snapshot(&mut running, "running", false);
-    key(&mut running, KeyCode::F(2), KeyModifiers::NONE);
-    let running_view = screen(&mut running, 82, 20);
-    assert!(running_view.contains("Esc back"));
-
-    let mut custom = app();
-    custom.pane_mut().exists = true;
-    custom.statusline_settings = StatusLineSettings::in_memory(StatusLine::parse("input").unwrap());
-    key(&mut custom, KeyCode::F(2), KeyModifiers::NONE);
-    let custom_view = screen(&mut custom, 82, 20);
-    assert!(custom_view.contains("Messages"));
-    assert!(custom_view.contains("Enter act"));
-    assert!(custom_view.contains("Esc back"));
+    for custom in [false, true] {
+        let mut running = app();
+        load_snapshot(&mut running, "running", false);
+        if custom {
+            running.statusline_settings =
+                StatusLineSettings::in_memory(StatusLine::parse("input").unwrap());
+        }
+        key(&mut running, KeyCode::F(2), KeyModifiers::NONE);
+        let view = screen(&mut running, 82, 20);
+        assert!(
+            view.contains("Stop") && view.contains("Enter act") && view.contains("Esc back"),
+            "{view}"
+        );
+    }
 }
 
 #[test]
@@ -612,14 +565,11 @@ fn enter_with_new_text_sends_on_a_paused_session() {
 }
 
 #[test]
-fn f2_focuses_other_controls_instead_of_continuing_a_paused_queue() {
+fn idle_f2_does_not_focus_messages_or_continue_a_paused_queue() {
     let mut app = app();
     load_snapshot(&mut app, "stopped", true);
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-    assert!(matches!(
-        app.pane().contextual_focus.cursor,
-        Some(ContextControl::Messages)
-    ));
+    assert!(app.composer_focused() && app.pane().contextual_focus.cursor.is_none());
     assert!(app.effects.is_empty());
 }
 
@@ -644,9 +594,10 @@ fn focused_escape_returns_to_composer_before_interrupting_a_running_task() {
 }
 
 #[test]
-fn idle_focused_escape_returns_to_composer_without_side_effects() {
+fn escape_from_reconnect_returns_to_composer_without_side_effects() {
     let mut app = app();
     load_snapshot(&mut app, "idle", false);
+    app.connection_problem = Some("offline".into());
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(app.pane().contextual_focus.active);
     app.effects.clear();

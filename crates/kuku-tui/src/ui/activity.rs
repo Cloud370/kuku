@@ -323,6 +323,9 @@ impl ActivityFrame {
             _ => ACCENT,
         };
         let ring = match status {
+            ObservedActivity::Agent(Activity::Finished) => {
+                Ring::phase("✓", crate::theme::SUCCESS, None)
+            }
             ObservedActivity::Sending => Ring::phase("↑", EXECUTION, step),
             ObservedActivity::Agent(Activity::WaitingForModel) => Ring::phase("…", EXECUTION, step),
             ObservedActivity::Agent(Activity::Thinking) => {
@@ -484,21 +487,44 @@ pub(super) fn render_heading(
     } else {
         MIN_PHASE_SLOT
     };
-    let recipient_room =
-        (width / 3)
-            .clamp(MIN_RECIPIENT_SLOT, RECIPIENT_SLOT)
-            .min(core_room.saturating_sub(
-                if next_action.is_some() || frame.tool.as_ref().is_some_and(ToolActivity::immediate)
-                {
-                    phase_desired
-                } else {
-                    minimum_phase
-                } + gap,
-            ));
-    let recipient = app
+    let phase_reserve =
+        if next_action.is_some() || frame.tool.as_ref().is_some_and(ToolActivity::immediate) {
+            phase_desired
+        } else {
+            minimum_phase
+        };
+    let recipient_room = core_room
+        .saturating_sub(phase_reserve + gap)
+        .min(RECIPIENT_SLOT);
+    // Keep the destination at the editor's left edge when the phase or its timer changes.
+    let mut line = Line::default();
+    let recipient_hit = app
         .visible_recipient()
-        .filter(|_| recipient_room >= MIN_RECIPIENT_SLOT);
-    let recipient_width = recipient.map_or(0, |_| recipient_room + gap);
+        .filter(|_| recipient_room >= MIN_RECIPIENT_SLOT)
+        .map(|name| {
+            let name = single_line(name);
+            let suffix = " ▾";
+            let prefix = if t.shell_recipient().width() + 1 + name.width() + suffix.width()
+                <= recipient_room
+            {
+                t.shell_recipient()
+            } else {
+                t.shell_recipient_short()
+            };
+            let name = shorten_middle(
+                &name,
+                recipient_room.saturating_sub(prefix.width() + 1 + suffix.width()),
+            );
+            line.push_span(Span::styled(format!("{prefix} "), muted));
+            line.push_span(Span::styled(
+                format!("{name}{suffix}"),
+                emphasis(if app.is_subagent() { MODEL } else { ACCENT }),
+            ));
+            let hit = 0..line.width();
+            line.push_span(FIELD_GAP);
+            hit
+        });
+    let recipient_width = line.width();
     let phase_width = (core_room - recipient_width).min(phase_desired);
     let core_width = phase_width + recipient_width;
     let feedback_limit = width.saturating_sub(core_width + 1).min(FEEDBACK_LIMIT);
@@ -509,7 +535,7 @@ pub(super) fn render_heading(
 
     let key = Shortcut::CYCLE_THINKING.label;
     let action = format!(" {}", t.shell_think_key());
-    let key_width = gap + key.width() + action.width();
+    let key_width = gap + key.width() + action.width() + usize::from(feedback.is_some()) * gap;
     let show_thinking = left_width >= core_width + key_width
         && app.modal.is_none()
         && app.available()
@@ -522,11 +548,8 @@ pub(super) fn render_heading(
             });
     let thinking_width = if show_thinking { key_width } else { 0 };
     let render_metrics = left_width >= core_width + thinking_width + METER_SLOT + gap;
-    let mut line = frame.ring.line(phase_width);
-    if phase_width > line.width() {
-        line.push_span(" ");
-    }
-    let label_room = phase_width.saturating_sub(line.width());
+    let mark = frame.ring.span(phase_width);
+    let label_room = phase_width.saturating_sub(mark.width() + 1);
     let label = frame.status.label();
     let status = if let Some(tool) = &frame.tool {
         tool.label(label_room)
@@ -560,38 +583,13 @@ pub(super) fn render_heading(
             label_room,
         )
     };
-    line.push_span(Span::styled(status, Style::new().fg(frame.status.color())));
 
-    if recipient.is_some() || render_metrics || show_thinking {
-        line.push_span(" ".repeat(phase_width - line.width()));
+    line.push_span(mark);
+    if !status.is_empty() {
+        line.push_span(" ");
+        line.push_span(Span::styled(status, Style::new().fg(frame.status.color())));
     }
-    let recipient_hit = recipient.map(|name| {
-        let name = single_line(name);
-        let suffix = " ▾";
-        let prefix =
-            if t.shell_recipient().width() + 1 + name.width() + suffix.width() <= recipient_room {
-                t.shell_recipient()
-            } else {
-                t.shell_recipient_short()
-            };
-        let name = shorten_middle(
-            &name,
-            recipient_room.saturating_sub(prefix.width() + 1 + suffix.width()),
-        );
-        let label = format!("{prefix} {name}{suffix}");
-        let start = phase_width + gap;
-        let end = start + label.width();
-        line.push_span(FIELD_GAP);
-        line.push_span(Span::styled(
-            label,
-            emphasis(if app.is_subagent() { MODEL } else { ACCENT }),
-        ));
-        if render_metrics || show_thinking {
-            line.push_span(" ".repeat(start + recipient_room - end));
-        }
-        start..end
-    });
-
+    let activity_width = left_width - thinking_width;
     if render_metrics {
         let tokens = match frame.status {
             ObservedActivity::Agent(_) | ObservedActivity::PreparingFile => {
@@ -610,24 +608,10 @@ pub(super) fn render_heading(
                 }),
         };
         let metric = shorten(&metric, METER_SLOT);
-        if !metric.is_empty() || show_thinking {
-            let padding = if show_thinking {
-                METER_SLOT - metric.width()
-            } else {
-                0
-            };
-            line.push_span(FIELD_GAP);
-            line.push_span(Span::styled(metric, muted));
-            line.push_span(" ".repeat(padding));
+        if !metric.is_empty() && line.width() + 3 + metric.width() <= activity_width {
+            line.push_span(Span::styled(format!(" · {metric}"), muted));
         }
     }
-
-    if show_thinking {
-        line.push_span(FIELD_GAP);
-        line.push_span(Span::styled(key, Style::new().fg(SURFACE_TEXT)));
-        line.push_span(Span::styled(action, muted));
-    }
-
     if let Some(jobs) = app
         .pane()
         .snapshot
@@ -637,9 +621,9 @@ pub(super) fn render_heading(
     {
         let label = if jobs == 1 { "job" } else { "jobs" };
         let summary = format!(" · {jobs} {label}");
-        if left_width.saturating_sub(line.width()) >= summary.width() {
+        if activity_width.saturating_sub(line.width()) >= summary.width() {
             line.push_span(Span::styled(summary, muted));
-            if left_width.saturating_sub(line.width()) >= " · /jobs".width() {
+            if activity_width.saturating_sub(line.width()) >= " · /jobs".width() {
                 line.push_span(Span::styled(" · /jobs", muted));
             }
         }
@@ -653,7 +637,7 @@ pub(super) fn render_heading(
         let count = app.pane().parallel_tools();
         if count != 0 {
             let tools = format!("↳{}", count.min(999));
-            if left_width.saturating_sub(line.width()) >= gap + tools.width() {
+            if activity_width.saturating_sub(line.width()) >= gap + tools.width() {
                 line.push_span(FIELD_GAP);
                 line.push_span(Span::styled(tools, Style::new().fg(crate::theme::USAGE)));
             }
@@ -661,10 +645,15 @@ pub(super) fn render_heading(
     }
     if let Some(seconds) = frame.phase_elapsed {
         let duration = format_elapsed(Duration::from_secs(seconds));
-        if left_width.saturating_sub(line.width()) >= gap + duration.width() {
+        if activity_width.saturating_sub(line.width()) >= gap + duration.width() {
             line.push_span(FIELD_GAP);
             line.push_span(Span::styled(duration, muted));
         }
+    }
+    if show_thinking {
+        line.push_span(" ".repeat(activity_width - line.width() + gap));
+        line.push_span(Span::styled(key, Style::new().fg(SURFACE_TEXT)));
+        line.push_span(Span::styled(action, muted));
     }
     if let Some(feedback) = feedback {
         line.push_span(" ".repeat(width - line.width() - feedback.width()));

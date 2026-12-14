@@ -1,4 +1,4 @@
-use crate::app::{App, KeyboardFocus};
+use crate::app::{App, KeyboardFocus, Modal};
 use crate::contextual::ContextControl;
 use crate::i18n::ui;
 use crate::keys::Shortcut;
@@ -70,6 +70,17 @@ impl App {
             focus.active = false;
             return false;
         }
+        // Preserve a draft when F2 leaves an editor. Don't reopen that same
+        // request or reset a permission choice when there is nowhere to cycle.
+        let question_open = self.question_prompt().is_some();
+        if question_open && let Some(Modal::Prompt(prompt)) = self.modal.take() {
+            self.save_question_draft(prompt);
+        }
+        if matches!(controls.as_slice(), [ContextControl::Request { .. }])
+            && (question_open || self.pane().keyboard_focus == KeyboardFocus::Request)
+        {
+            return true;
+        }
         let current = self.pane().contextual_focus.cursor.as_ref();
         let index = current
             .and_then(|current| controls.iter().position(|control| control == current))
@@ -138,12 +149,10 @@ impl App {
             ContextControl::PendingRecovery { .. } => {
                 self.picker(PickerKind::Pending, self.pending_choices());
             }
-            ContextControl::PreviousAgent { .. } => self.back_to_agent(),
             ContextControl::Reconnect { .. } => self.reconnect(),
             ContextControl::CacheWarning { since_turn } => {
                 self.pane_mut().dismissed_cache_warning = Some(since_turn);
             }
-            ContextControl::Messages => self.open_messages_picker(),
         }
     }
 }
@@ -219,11 +228,8 @@ mod tests {
     #[test]
     fn context_focus_keeps_the_cursor_when_escape_returns_to_composer() {
         let mut app = crate::interaction::tests::connected_app();
-        let control = app
-            .contextual_controls()
-            .into_iter()
-            .find(|control| matches!(control, ContextControl::Messages))
-            .unwrap();
+        app.connection_problem = Some("offline".into());
+        let control = app.contextual_controls().pop().unwrap();
         assert!(app.focus_context_control(control.clone()));
         assert!(app.pane().contextual_focus.active);
         app.key(KeyEvent::new(
@@ -253,69 +259,12 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_focused_controls_in_both_directions() {
-        let mut app = crate::interaction::tests::connected_app();
-        app.connection_problem = Some("offline".into());
-        app.key(KeyEvent::new(
-            crossterm::event::KeyCode::F(2),
-            KeyModifiers::NONE,
-        ));
-        assert!(matches!(
-            app.pane().contextual_focus.cursor,
-            Some(ContextControl::Reconnect { .. })
-        ));
-        app.key(KeyEvent::new(
-            crossterm::event::KeyCode::Tab,
-            KeyModifiers::NONE,
-        ));
-        assert!(matches!(
-            app.pane().contextual_focus.cursor,
-            Some(ContextControl::Messages)
-        ));
-        app.key(KeyEvent::new(
-            crossterm::event::KeyCode::BackTab,
-            KeyModifiers::SHIFT,
-        ));
-        assert!(matches!(
-            app.pane().contextual_focus.cursor,
-            Some(ContextControl::Reconnect { .. })
-        ));
-    }
-
-    #[test]
-    fn messages_is_reachable_from_f2_chain_and_preserves_draft() {
-        use crate::app::Modal;
-        use crate::menu::PickerKind;
-
+    fn idle_f2_leaves_the_draft_and_focus_alone() {
         let mut app = crate::interaction::tests::connected_app();
         app.pane_mut().draft.insert("unsent draft");
-        let controls = app.contextual_controls();
-        app.key(KeyEvent::new(
-            crossterm::event::KeyCode::F(2),
-            KeyModifiers::NONE,
-        ));
-        assert!(app.pane().contextual_focus.active);
-        for _ in 0..controls.len() {
-            if app.pane().contextual_focus.cursor.as_ref() == Some(&ContextControl::Messages) {
-                break;
-            }
-            app.key(KeyEvent::new(
-                crossterm::event::KeyCode::Tab,
-                KeyModifiers::NONE,
-            ));
-        }
-        assert_eq!(
-            Some(&ContextControl::Messages),
-            app.pane().contextual_focus.cursor.as_ref()
-        );
-        app.key(KeyEvent::new(
-            crossterm::event::KeyCode::Enter,
-            KeyModifiers::NONE,
-        ));
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::Picker(picker)) if matches!(picker.kind, PickerKind::Messages)
-        ));
+        crate::interaction::tests::press(&mut app, crossterm::event::KeyCode::F(2));
+        assert!(app.composer_focused() && app.pane().contextual_focus.cursor.is_none());
+        assert!(app.modal.is_none() && app.notice.is_none() && app.effects.is_empty());
         assert_eq!("unsent draft", app.pane().draft.text());
     }
 }

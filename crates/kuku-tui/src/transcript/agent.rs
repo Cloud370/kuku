@@ -321,10 +321,8 @@ impl AgentCard<'_> {
         }
         let marker = if open { "▾" } else { "▸" };
         let timeline = ui().history_timeline(marker.to_string(), checks + 1);
-        if open {
-            rows.push(Row::plain(frame.divider(&timeline)));
-        } else {
-            rows.push(Row::plain(frame.foot(&timeline)));
+        rows.push(Row::plain(frame.divider(&timeline)));
+        if !open {
             rows.push(Row::plain(Line::default()));
         }
         rows
@@ -485,16 +483,12 @@ impl AgentCard<'_> {
             } else {
                 ui().history_details()
             };
-            if details.is_empty() {
-                framed.push(Row::plain(frame.foot(label)));
-            } else {
-                framed.push(Row::plain(frame.divider(label)));
-                framed.extend(
-                    details
-                        .into_iter()
-                        .map(|row| Row::plain(frame.line(row.line))),
-                );
-            }
+            framed.push(Row::plain(frame.divider(label)));
+            framed.extend(
+                details
+                    .into_iter()
+                    .map(|row| Row::plain(frame.line(row.line))),
+            );
             rows = framed;
         }
         if !in_timeline || expanded {

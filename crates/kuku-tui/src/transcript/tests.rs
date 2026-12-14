@@ -28,10 +28,10 @@ fn page(first: u64, before: u64) -> HistoryPage {
 
 pub(super) fn card_text(row: &str) -> &str {
     let row = row.trim();
-    row.strip_prefix("╭─ ")
-        .or_else(|| row.strip_prefix('│'))
-        .unwrap_or(row)
-        .trim()
+    if let Some(heading) = row.strip_prefix("╭─ ") {
+        return heading.trim_end_matches('─').trim();
+    }
+    row.strip_prefix('│').unwrap_or(row).trim()
 }
 
 fn rows(transcript: &mut Transcript) -> Vec<String> {

@@ -5,7 +5,6 @@ use ratatui::backend::TestBackend;
 
 use super::tests::{connected_app, press};
 use crate::app::{Address, App, KeyboardFocus, Modal};
-use crate::contextual::ContextControl;
 use crate::jobs::Job;
 use crate::menu::{ChoiceKind, PickerKind};
 use crate::transcript::{MessageId, RewindGroupAction};
@@ -38,35 +37,15 @@ fn with_rewound_group() -> App {
     app
 }
 
-pub(super) fn open_messages_with_f2(app: &mut App) {
-    let controls = app.contextual_controls();
-    let messages = controls
-        .iter()
-        .position(|control| matches!(control, ContextControl::Messages))
-        .expect("Messages is an F2 contextual control");
-    let current = app
-        .pane()
-        .contextual_focus
-        .cursor
-        .as_ref()
-        .and_then(|cursor| controls.iter().position(|control| control == cursor));
-    let count = match current {
-        Some(current) => {
-            let steps = (messages + controls.len() - current) % controls.len();
-            if steps == 0 { controls.len() } else { steps }
-        }
-        None => messages + 1,
-    };
-    for _ in 0..count {
-        press(app, KeyCode::F(2));
+pub(super) fn open_messages_from_help(app: &mut App) {
+    // The command menu opened from Help also works with an existing draft.
+    press(app, KeyCode::F(1));
+    for ch in "/messages".chars() {
+        press(app, KeyCode::Char(ch));
     }
-    assert_eq!(
-        Some(&ContextControl::Messages),
-        app.pane().contextual_focus.cursor.as_ref()
-    );
     press(app, KeyCode::Enter);
     assert!(
-        matches!(&app.modal, Some(Modal::Picker(picker)) if matches!(picker.kind, PickerKind::Messages))
+        matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::Messages)
     );
 }
 
@@ -103,7 +82,7 @@ pub(super) fn choose_group_action(app: &mut App, action: RewindGroupAction) {
 }
 
 #[test]
-fn f2_messages_separates_rewound_choices_and_preserves_restored_draft() {
+fn messages_picker_separates_rewound_choices_and_preserves_restored_draft() {
     let mut app = connected_app();
     app.paste("first line\nsecond line");
     press(&mut app, KeyCode::Up);
@@ -129,7 +108,7 @@ fn f2_messages_separates_rewound_choices_and_preserves_restored_draft() {
         next_before: None,
     });
 
-    open_messages_with_f2(&mut app);
+    open_messages_from_help(&mut app);
     let Some(Modal::Picker(picker)) = &app.modal else {
         panic!("Messages picker expected")
     };
@@ -183,7 +162,7 @@ fn messages_with_only_rewound_groups_selects_the_toggle_not_the_section() {
         }],
         next_before: None,
     });
-    open_messages_with_f2(&mut app);
+    open_messages_from_help(&mut app);
     let Some(Modal::Picker(picker)) = &app.modal else {
         panic!("Messages picker expected")
     };
@@ -208,13 +187,13 @@ fn messages_with_only_rewound_groups_selects_the_toggle_not_the_section() {
 fn messages_and_group_escape_do_not_arm_rewind_until_composer_escapes() {
     let mut app = with_rewound_group();
     app.pane_mut().exists = true;
-    open_messages_with_f2(&mut app);
+    open_messages_from_help(&mut app);
     press(&mut app, KeyCode::Esc);
     assert!(app.modal.is_none());
     assert!(app.composer_focused());
     assert!(app.rewind_armed.is_none());
 
-    open_messages_with_f2(&mut app);
+    open_messages_from_help(&mut app);
     choose_group_action(&mut app, RewindGroupAction::Toggle);
     press(&mut app, KeyCode::Esc);
     assert!(app.modal.is_none());
@@ -232,7 +211,7 @@ fn messages_and_group_escape_do_not_arm_rewind_until_composer_escapes() {
 #[test]
 fn messages_revalidates_group_selection_and_routes_retry_and_more() {
     let mut app = with_rewound_group();
-    open_messages_with_f2(&mut app);
+    open_messages_from_help(&mut app);
     let Some(Modal::Picker(picker)) = app.modal.as_ref() else {
         panic!("Messages picker expected")
     };
@@ -272,7 +251,7 @@ fn messages_revalidates_group_selection_and_routes_retry_and_more() {
             .all(|group| !group.expanded)
     );
 
-    open_messages_with_f2(&mut app);
+    open_messages_from_help(&mut app);
     choose_group_action(&mut app, RewindGroupAction::Toggle);
     let request = app
         .effects
@@ -292,7 +271,7 @@ fn messages_revalidates_group_selection_and_routes_retry_and_more() {
             .apply_rewind_group_page(&request, Err("offline".into()))
     );
 
-    open_messages_with_f2(&mut app);
+    open_messages_from_help(&mut app);
     choose_group_action(&mut app, RewindGroupAction::Retry);
     let retry = app
         .effects
@@ -315,7 +294,7 @@ fn messages_revalidates_group_selection_and_routes_retry_and_more() {
         }),
     ));
 
-    open_messages_with_f2(&mut app);
+    open_messages_from_help(&mut app);
     choose_group_action(&mut app, RewindGroupAction::More);
     let more = app
         .effects
@@ -334,7 +313,7 @@ fn messages_revalidates_group_selection_and_routes_retry_and_more() {
 #[test]
 fn messages_rewind_group_choice_activates_on_a_mouse_click() {
     let mut app = with_rewound_group();
-    open_messages_with_f2(&mut app);
+    open_messages_from_help(&mut app);
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
     let buffer = terminal
         .draw(|frame| crate::ui::render(frame, &mut app))

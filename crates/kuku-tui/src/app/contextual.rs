@@ -46,9 +46,6 @@ impl App {
             controls.extend(run);
             controls.extend(recovery);
         }
-        if let Some(target) = self.previous_agent().cloned() {
-            controls.push(ContextControl::PreviousAgent { target });
-        }
         if !self.connecting
             && !self.restarting
             && matches!(
@@ -67,7 +64,6 @@ impl App {
                 since_turn: warning.since_turn,
             });
         }
-        controls.push(ContextControl::Messages);
         controls
     }
 

@@ -580,10 +580,7 @@ fn request_card_is_visible_without_focus_and_question_answer_is_scoped_and_stale
             && prompt.editor.text() == "answer draft"));
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(app.modal.is_none());
-    assert!(matches!(
-        app.pane().contextual_focus.cursor,
-        Some(crate::contextual::ContextControl::Messages)
-    ));
+    assert!(!app.pane().contextual_focus.active);
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
         if prompt.editor.text() == "answer draft"));
@@ -613,10 +610,7 @@ fn reconnect_shortcut_survives_permission_request_focus_without_answering_it() {
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert_eq!(KeyboardFocus::Request, app.pane().keyboard_focus);
     key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    assert!(matches!(
-        app.pane().contextual_focus.cursor,
-        Some(crate::contextual::ContextControl::Messages)
-    ));
+    assert!(!app.pane().contextual_focus.active);
     key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
     assert_eq!(KeyboardFocus::Request, app.pane().keyboard_focus);
     app.effects.clear();
@@ -723,7 +717,7 @@ fn question_reply_is_single_pending_action_and_acknowledgement_invalidates_snaps
     let waiting = snapshot(&app, "waiting", question, json!(null));
     load(&mut app, waiting.clone());
     app.pane_mut().draft.insert("independent draft");
-    app.focus_request();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     let Some(Modal::Prompt(prompt)) = &mut app.modal else {
         panic!("question prompt expected");
     };
@@ -735,7 +729,7 @@ fn question_reply_is_single_pending_action_and_acknowledgement_invalidates_snaps
         if request_id == "q-ack" && text == "workspace tests")
     );
     app.effects.clear();
-    app.focus_request();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(app.modal.is_none());
     assert!(app.effects.is_empty());
 
@@ -767,7 +761,7 @@ fn question_reply_is_single_pending_action_and_acknowledgement_invalidates_snaps
     app.update(Update::Refreshed(app.selection(), Ok(waiting)));
     assert!(app.open_questions().next().is_none());
     app.effects.clear();
-    app.focus_request();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(app.modal.is_none() && app.effects.is_empty());
     assert_eq!("independent draft", app.pane().draft.text());
 }
@@ -782,7 +776,7 @@ fn returning_to_cached_question_requires_a_fresh_snapshot_even_without_peer_comm
     let waiting = snapshot(&app, "waiting", question, json!(null));
     load(&mut app, waiting.clone());
     app.pane_mut().draft.insert("independent draft");
-    app.focus_request();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     let Some(Modal::Prompt(prompt)) = &mut app.modal else {
         panic!("question prompt expected");
     };
@@ -820,7 +814,7 @@ fn returning_to_cached_question_requires_a_fresh_snapshot_even_without_peer_comm
     let mut fresh = waiting;
     fresh.cursor = 54;
     load(&mut app, fresh);
-    app.focus_request();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
         if prompt.editor.text() == "unsent answer"));
 }
@@ -988,7 +982,7 @@ fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
         load(&mut app, state.clone());
         app.effects.clear();
         app.pane_mut().draft.insert("main draft");
-        app.focus_request();
+        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
         let Some(Modal::Prompt(prompt)) = &mut app.modal else {
             panic!("question editor expected")
         };
@@ -1059,7 +1053,7 @@ fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
         fresh.cursor = 54;
         app.update(Update::Refreshed(app.selection(), Ok(fresh)));
         assert_eq!(app.open_questions().next().unwrap().id, "q-2");
-        app.focus_request();
+        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
         assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
             if matches!(&prompt.kind, PromptKind::Question { request, .. } if request.id == "q-2")
                 && prompt.editor.text().is_empty()));
@@ -1079,7 +1073,7 @@ fn unrelated_permission_and_peer_question_commits_do_not_invalidate_pending_answ
         json!(null),
     );
     load(&mut app, state);
-    app.focus_request();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     let Some(Modal::Prompt(prompt)) = &mut app.modal else {
         panic!("question editor expected")
     };
@@ -1124,7 +1118,7 @@ fn retained_question_in_non_answerable_snapshot_never_submits() {
         });
         let state = snapshot(&app, "running", question.clone(), json!(null));
         load(&mut app, state);
-        app.focus_request();
+        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
         let Some(Modal::Prompt(prompt)) = &mut app.modal else {
             panic!("question prompt expected while running")
         };
@@ -1148,7 +1142,7 @@ fn retained_question_in_non_answerable_snapshot_never_submits() {
                 .text(),
             "pending answer"
         );
-        app.focus_request();
+        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
         assert!(screen(&mut app, 74, 18).contains("Closed · draft kept"));
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
@@ -1172,7 +1166,7 @@ fn peer_question_settlement_invalidates_cached_pane_before_switch_back_refresh()
     );
     load(&mut app, state);
     app.pane_mut().draft.insert("main draft");
-    app.focus_request();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     let Some(Modal::Prompt(prompt)) = &mut app.modal else {
         panic!("question prompt expected")
     };
@@ -1220,7 +1214,7 @@ fn peer_question_settlement_invalidates_cached_pane_before_switch_back_refresh()
         "pending answer"
     );
     assert_eq!(app.pane().draft.text(), "main draft");
-    app.focus_request();
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     let checking = screen(&mut app, 74, 18);
     assert!(
         checking.contains("Checking status") && checking.contains("pending answer"),

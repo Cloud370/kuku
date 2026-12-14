@@ -25,19 +25,33 @@ pub(super) fn render_user(
     turn: Option<TurnHeading>,
 ) -> Vec<Row> {
     let frame = CardFrame::timeline(width);
-    let width = frame.content_width();
+    let title_width = frame.content_width();
     let title = turn.map_or_else(
-        || Line::styled(shorten(title, width), emphasis(crate::theme::USER)),
-        |turn| user_turn_title(turn, width),
+        || Line::styled(shorten(title, title_width), emphasis(crate::theme::USER)),
+        |turn| user_turn_title(turn, title_width),
     );
     let mut rows = vec![Row::plain(title)];
     rows.extend(render_rows(
         render_literal(text, Style::new()),
-        width,
+        frame.content_width(),
         MAX_VISUAL_ROWS,
         0,
     ));
-    Row::card(rows, &frame)
+    let mut rows = Row::card(rows, &frame);
+    if turn.is_some()
+        && frame.bordered()
+        && let Some(header) = rows.first_mut()
+    {
+        let space = width.saturating_sub(header.line.width());
+        if space >= 6 {
+            header.line.push_span(Span::styled(
+                format!("  {}", "─".repeat(space - 2)),
+                crate::theme::transcript_background().fg(crate::theme::TURN_RULE),
+            ));
+            header.right_inset += space as u16;
+        }
+    }
+    rows
 }
 
 pub(super) fn render_assistant_source(text: &str, width: usize, interrupted: bool) -> Vec<Row> {
@@ -48,7 +62,11 @@ pub(super) fn render_assistant_source(text: &str, width: usize, interrupted: boo
             WARNING,
         )
     } else {
-        (ui().history_assistant_source(), ui().action_source(), MUTED)
+        (
+            ui().history_assistant_source(),
+            ui().action_source(),
+            crate::theme::ASSISTANT,
+        )
     };
     render_activity_record(
         if width >= title.width() + 2 {
@@ -62,14 +80,9 @@ pub(super) fn render_assistant_source(text: &str, width: usize, interrupted: boo
     )
 }
 
-pub(super) fn render_markdown_record(
-    title: &str,
-    color: Color,
-    text: &str,
-    width: usize,
-) -> Vec<Row> {
+pub(super) fn render_markdown_record(title: Line<'static>, text: &str, width: usize) -> Vec<Row> {
     let frame = CardFrame::timeline(width);
-    let mut rows = vec![Row::caption(title, "", color, frame.content_width())];
+    let mut rows = vec![Row::plain(Row::fit(title, frame.content_width()))];
     rows.extend(markdown_body(text, frame.content_width()));
     Row::card(rows, &frame)
 }

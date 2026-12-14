@@ -35,9 +35,10 @@ TOOL_PROGRAM = f"./fixture-command{EXE}"
 
 
 def is_composer_heading(line):
-    activity = r"(?:[\u2800-\u28ff]{2}|[↑…◇↓↳])\s+\S"
+    activity = r"(?:[\u2800-\u28ff]{2}|[↑…◇↓↳✓])\s+\S"
     # A blank transcript can put the sidebar divider first on the row.
-    return bool(re.match(r"^ {0,3}[│┃]\s+" + activity, line))
+    recipient = r"(?:(?:Send to|To) [^▾]+ ▾\s+)?"
+    return bool(re.match(r"^ {0,3}[│┃]\s+" + recipient + activity, line))
 
 
 def cleanup_path(path):
@@ -164,16 +165,6 @@ def page_up_after_rendered_resize(terminal, read_while, height, markers):
     )
     terminal.press("\x1b[5~")
     return screen
-
-
-def has_standalone_assistant_rail(frame):
-    assistant_row = next(
-        (index for index, line in enumerate(frame)
-         if line.strip() in {"Assistant", "╭─ Assistant"} or line.lstrip().startswith("╭─ Assistant ")),
-        None,
-    )
-    start = assistant_row + 1 if assistant_row is not None else 0
-    return any(line.strip() in {"│", "┃"} for line in frame[start:])
 
 
 def json_response(value, status=200):

@@ -297,7 +297,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &mut App) -> Rect {
     app.sidebar.generation = app.generation;
     let drag = app.sidebar.drag;
     let buffer = frame.buffer_mut();
-    buffer.set_style(area, panel());
+    buffer.set_style(area, panel().bg(SIDEBAR));
     let line = |kind| {
         Style::new().fg(if drag == Some(kind) {
             ACCENT
@@ -315,7 +315,16 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &mut App) -> Rect {
             format!("├{}", "─".repeat(usize::from(area.width - 1))),
             line(Drag::Height),
         );
-        buffer.set_string(area.x + area.width / 2 - 2, y, " ┄┄┄ ", line(Drag::Height));
+        buffer.set_string(
+            area.x + area.width / 2 - 2,
+            y,
+            " ━━━ ",
+            emphasis(if drag == Some(Drag::Height) {
+                ACCENT
+            } else {
+                MUTED
+            }),
+        );
     }
     for (tab, region) in [
         (Tab::Agents, app.sidebar.agents),
@@ -338,10 +347,12 @@ fn header(frame: &mut Frame<'_>, s: &mut Sidebar, area: Rect, tab: Tab) -> Rect 
     let index = usize::from(area.y != s.area.y);
     let mut x = area.x + 2;
     let y = area.y + 1;
-    for (name, value) in [("Agent", Tab::Agents), ("Jobs", Tab::Jobs)] {
+    let stripe = Rect::new(area.x + 1, y, area.width - 1, 1);
+    frame.buffer_mut().set_style(stripe, panel());
+    for (name, value, color) in [("Agent", Tab::Agents, ACCENT), ("Jobs", Tab::Jobs, JOBS)] {
         let rect = Rect::new(x, y, name.width() as u16, 1);
         let style = if tab == value {
-            emphasis(ACCENT).add_modifier(Modifier::UNDERLINED)
+            emphasis(color).add_modifier(Modifier::UNDERLINED)
         } else {
             Style::new().fg(MUTED)
         };
@@ -433,7 +444,7 @@ fn agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 if active {
                     emphasis(if child { MODEL } else { ACCENT })
                 } else {
-                    Style::new()
+                    Style::new().fg(if child { MODEL } else { MAIN_AGENT })
                 },
             ),
             row(area, y),
@@ -497,7 +508,7 @@ fn jobs(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
                 shorten(&scope, width.saturating_sub(extra.width() + 2)),
                 Style::new().fg(MUTED),
             ),
-            Span::styled(format!("  {extra}"), emphasis(ACCENT)),
+            Span::styled(format!("  {extra}"), emphasis(JOBS)),
         ]),
         row(area, 0),
     );
@@ -531,24 +542,31 @@ fn jobs(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
         let y = 1 + i as u16 * 2;
         let (_, glyph, color) = status(job.status);
         let duration = elapsed(b.fetched_at, job);
-        let label = format!(
-            "{} {}  @{}",
-            if selected { "›" } else { glyph },
-            job.id,
-            job.agent
+        let marker = if selected { "›" } else { glyph };
+        let room = width.saturating_sub(duration.width() + marker.width() + 2);
+        let id = shorten(&single_line(&job.id), room);
+        let owner = shorten(
+            &format!("  @{}", single_line(&job.agent)),
+            room.saturating_sub(id.width()),
         );
-        let left = shorten(
-            &single_line(&label),
-            width.saturating_sub(duration.width() + 1),
-        );
-        let pad = width.saturating_sub(left.width() + duration.width());
+        let pad = width
+            .saturating_sub(marker.width() + 1 + id.width() + owner.width() + duration.width());
         let hit = Rect::new(area.x, area.y + y, area.width, 2);
         if selected {
             frame.buffer_mut().set_style(hit, focused_row());
         }
         frame.render_widget(
             Line::from(vec![
-                Span::styled(left, emphasis(color)),
+                Span::styled(format!("{marker} "), emphasis(color)),
+                Span::styled(id, emphasis(SURFACE_TEXT)),
+                Span::styled(
+                    owner,
+                    Style::new().fg(if job.agent == "main" {
+                        MAIN_AGENT
+                    } else {
+                        MODEL
+                    }),
+                ),
                 Span::styled(
                     format!("{}{duration}", " ".repeat(pad)),
                     Style::new().fg(MUTED),

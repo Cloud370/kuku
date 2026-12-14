@@ -40,21 +40,6 @@ impl App {
         }
     }
 
-    pub(crate) fn focus_request(&mut self) {
-        if self.pane().permission().is_none() && self.first_question() {
-            return;
-        }
-        let Some(id) = self.pending_request_id() else {
-            self.problem(if self.pane().request_state_unconfirmed() {
-                ui().actions_unavailable()
-            } else {
-                ui().actions_none()
-            });
-            return;
-        };
-        self.activate_request_id(self.selection().target, id);
-    }
-
     pub(crate) fn activate_request_id(&mut self, target: Target, request_id: String) -> bool {
         if self
             .question_list()

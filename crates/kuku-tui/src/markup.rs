@@ -393,6 +393,7 @@ impl Markdown {
             style.fg(color).add_modifier(Modifier::UNDERLINED)
         });
         let style = match self.heading {
+            Some(_) if style.fg.is_none() => style.fg(ACCENT).add_modifier(Modifier::BOLD),
             Some(_) => style.add_modifier(Modifier::BOLD),
             None => style,
         };

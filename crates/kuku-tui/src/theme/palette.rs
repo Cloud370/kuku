@@ -50,33 +50,35 @@ macro_rules! roles {
 }
 
 roles! {
-    Background BACKGROUND => "background": 0x292b32,235,0xfcfcfb,231,Reset;
-    SurfaceText SURFACE_TEXT => "text": 0xdadce2,253,0x111e28,233,Reset;
-    Muted MUTED => "muted": 0xa6adba,248,0x394e59,238,Reset;
-    Accent ACCENT => "accent": 0x78d4c9,116,0x005a61,23,Cyan;
-    Input INPUT => "input": 0x393f49,237,0xecf3f6,255,Reset;
-    SubagentSurface SUBAGENT_SURFACE => "agent_input": 0x3b384c,237,0xe9f1fa,255,Reset;
-    Panel PANEL => "panel": 0x32353f,236,0xf0f3f5,255,Reset;
-    Focus FOCUS => "selection": 0x465365,24,0xcde5ed,153,Reset;
-    TurnRule TURN_RULE => "border": 0x4d5360,240,0x93a7af,248,DarkGray;
-    TurnCard TURN_CARD => "turn": 0x292b32,235,0xfcfcfb,231,Reset;
-    Surface SURFACE => "surface": 0x2b2e36,235,0xf0f3f5,255,Reset;
+    Background BACKGROUND => "background": 0x252d35,234,0xfcfcfb,231,Reset;
+    SurfaceText SURFACE_TEXT => "text": 0xd2dce3,252,0x111e28,233,Reset;
+    Muted MUTED => "muted": 0xa1b2bf,247,0x394e59,238,Reset;
+    Accent ACCENT => "accent": 0x6bd7cc,116,0x005a61,23,Cyan;
+    Input INPUT => "input": 0x354858,237,0xecf3f6,255,Reset;
+    SubagentHeader SUBAGENT_HEADER => "agent_header": 0x303a4b,236,0xe9f1fa,255,Reset;
+    Panel PANEL => "panel": 0x2b353f,235,0xf0f3f5,255,Reset;
+    Sidebar SIDEBAR => "sidebar": 0x1d2833,233,0xe5edf1,254,Reset;
+    Jobs JOBS => "jobs": 0xf1c481,222,0x82490e,94,Yellow;
+    Focus FOCUS => "selection": 0x405f72,24,0xcde5ed,153,Reset;
+    TurnRule TURN_RULE => "border": 0x5b7687,242,0x849ca8,246,DarkGray;
+    TurnCard TURN_CARD => "turn": 0x252d35,234,0xfcfcfb,231,Reset;
+    Surface SURFACE => "surface": 0x2b353f,235,0xf0f3f5,255,Reset;
     Success SUCCESS => "success": 0x89dba4,114,0x206743,22,Green;
     Warning WARNING => "warning": 0xedc783,222,0x895017,94,Yellow;
     Error ERROR => "error": 0xf79c99,210,0xa63138,124,Red;
-    Model MODEL => "model": 0xc3b3ec,183,0x614691,61,Magenta;
+    Model MODEL => "model": 0xcaaeff,183,0x614691,61,Magenta;
     MainAgent MAIN_AGENT => "agent": 0x87d5b9,115,0x005a61,23,Cyan;
     ActivityMint ACTIVITY_MINT => "activity": 0x89dba4,114,0x206743,22,Green;
-    Execution EXECUTION => "execution": 0x78d4c9,116,0x005a61,23,Cyan;
+    Execution EXECUTION => "execution": 0x6bd7cc,116,0x005a61,23,Cyan;
     ThinkingGlint THINKING_GLINT => "thinking": 0xb6c5d0,250,0x273945,235,Reset;
-    Usage USAGE => "usage": 0x9bbfee,110,0x295792,24,Blue;
-    User USER => "user": 0xefb795,216,0x933e1c,130,Yellow;
-    Assistant ASSISTANT => "assistant": 0x9ec5fb,117,0x234d96,25,Blue;
-    InlineCode INLINE_CODE => "inline_code": 0xe9c699,223,0x8b440e,130,Yellow;
+    Usage USAGE => "usage": 0x98c3e9,110,0x295792,24,Blue;
+    User USER => "user": 0xffb57e,216,0x933e1c,130,Yellow;
+    Assistant ASSISTANT => "assistant": 0x88c6ff,117,0x234d96,25,Blue;
+    InlineCode INLINE_CODE => "inline_code": 0xf6cb8f,223,0x8b440e,130,Yellow;
     MarkdownEmphasis MARKDOWN_EMPHASIS => "emphasis": 0xdeb1d0,182,0x614691,61,Magenta;
-    CodeBackground CODE_BACKGROUND => "code_background": 0x23252c,234,0xeaf0f2,254,Reset;
-    CodeText CODE_TEXT => "code": 0xdadce2,253,0x111e28,233,Reset;
-    CodeComment CODE_COMMENT => "comment": 0xa6adba,248,0x394e59,238,Reset;
+    CodeBackground CODE_BACKGROUND => "code_background": 0x202933,232,0xeaf0f2,254,Reset;
+    CodeText CODE_TEXT => "code": 0xd2dce3,252,0x111e28,233,Reset;
+    CodeComment CODE_COMMENT => "comment": 0xa1b2bf,247,0x394e59,238,Reset;
     CodeKeyword CODE_KEYWORD => "keyword": 0xc9ace1,182,0x754187,90,Magenta;
     CodeString CODE_STRING => "string": 0x96caa8,114,0x206743,22,Green;
     CodeLiteral CODE_LITERAL => "literal": 0xedc783,222,0x895017,94,Yellow;
@@ -210,6 +212,26 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sea_salt_separates_adjacent_surfaces_at_both_color_depths() {
+        for depth in [Depth::Rgb, Depth::Indexed] {
+            let roles = [Color::Reset, SURFACE, INPUT, CODE_BACKGROUND, SIDEBAR];
+            let mut screen = Buffer::empty(ratatui::layout::Rect::new(0, 0, roles.len() as u16, 1));
+            for (cell, role) in screen.content.iter_mut().zip(roles) {
+                cell.set_bg(role);
+            }
+            Theme::default().palette(depth).unwrap().apply(&mut screen);
+            for (index, cell) in screen.content.iter().enumerate() {
+                assert!(
+                    !screen.content[..index]
+                        .iter()
+                        .any(|other| other.bg == cell.bg),
+                    "{depth:?} at {index}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn role_overrides_and_fallbacks_are_local_to_the_window() {
         let custom: Theme = toml::from_str("base='light'\n[colors]\ninput='#ff0000'").unwrap();

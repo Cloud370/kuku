@@ -31,7 +31,6 @@ app-clipboard = 正在读取剪贴板…
 app-images = 正在准备图片…
 app-edit-active = 按 Esc 退出消息编辑后再打开输入历史
 app-history-search = 搜索在本工作区发送过的内容
-app-previous = 本会话没有可返回的 Agent
 app-start-session = 发送第一条消息建立会话后，即可切换 Agent
 app-independent = 使用独立上下文
 app-model-setup = 用 /model 配置模型

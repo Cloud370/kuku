@@ -35,25 +35,30 @@ pub(crate) fn single_line(text: &str) -> String {
 }
 
 pub(crate) fn input_label(source: &kuku_client::InputSource, user: &str) -> String {
+    input_heading(source, user).to_string()
+}
+
+pub(crate) fn input_heading(
+    source: &kuku_client::InputSource,
+    user: &str,
+) -> ratatui::text::Line<'static> {
+    use crate::theme::{ERROR, MODEL, MUTED, SUCCESS, WARNING, emphasis};
     use kuku_client::{DelegationStatus, InputSource};
+    use ratatui::{
+        style::Style,
+        text::{Line, Span},
+    };
     let t = ui();
-    match source {
-        InputSource::User => user.to_owned(),
-        InputSource::QuestionReply { .. } => t.shell_answer().to_owned(),
-        InputSource::QuestionDefault { .. } => t.shell_assumption().to_owned(),
-        InputSource::Host(name) => format!("Host {}", single_line(name)),
-        InputSource::External(name) => t.history_external(single_line(name)),
-        InputSource::Job(id) => format!("Job {}", single_line(id)),
-        InputSource::Agent(agent) => {
-            format!("Agent {} · {}", single_line(agent), t.history_message())
-        }
+    let (agent, kind, state, request) = match source {
+        InputSource::User => return Line::raw(user.to_owned()),
+        InputSource::QuestionReply { .. } => return Line::raw(t.shell_answer()),
+        InputSource::QuestionDefault { .. } => return Line::raw(t.shell_assumption()),
+        InputSource::Host(name) => return Line::raw(format!("Host {}", single_line(name))),
+        InputSource::External(name) => return Line::raw(t.history_external(single_line(name))),
+        InputSource::Job(id) => return Line::raw(format!("Job {}", single_line(id))),
+        InputSource::Agent(agent) => (agent, t.history_message(), None, None),
         InputSource::Delegation { agent, request } => {
-            format!(
-                "Agent {} · {} · {}",
-                single_line(agent),
-                t.history_task(),
-                single_line(request)
-            )
+            (agent, t.history_task(), None, Some(request))
         }
         InputSource::Result {
             agent,
@@ -61,19 +66,32 @@ pub(crate) fn input_label(source: &kuku_client::InputSource, user: &str) -> Stri
             status,
         } => {
             let state = match status {
-                DelegationStatus::Completed => t.history_completed_state(),
-                DelegationStatus::Failed => t.history_failed_state(),
-                DelegationStatus::Cancelled => t.history_cancelled_state(),
-                DelegationStatus::Withdrawn => t.history_withdrawn_state(),
+                DelegationStatus::Completed => (t.history_completed_state(), SUCCESS),
+                DelegationStatus::Failed => (t.history_failed_state(), ERROR),
+                DelegationStatus::Cancelled => (t.history_cancelled_state(), WARNING),
+                DelegationStatus::Withdrawn => (t.history_withdrawn_state(), MUTED),
             };
-            format!(
-                "Agent {} · {} · {state} · {}",
-                single_line(agent),
+            (
+                agent,
                 t.history_delegation_result(),
-                single_line(request)
+                Some(state),
+                Some(request),
             )
         }
+    };
+    let secondary = Style::new().fg(MUTED);
+    let mut line = Line::from(vec![
+        Span::styled(format!("Agent {}", single_line(agent)), emphasis(MODEL)),
+        Span::styled(format!(" · {kind}"), secondary),
+    ]);
+    if let Some((state, color)) = state {
+        line.push_span(Span::styled(" · ", secondary));
+        line.push_span(Span::styled(state, emphasis(color)));
     }
+    if let Some(id) = request {
+        line.push_span(Span::styled(format!(" · {}", single_line(id)), secondary));
+    }
+    line
 }
 
 pub(crate) fn single_line_path(path: &Path) -> String {

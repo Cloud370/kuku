@@ -210,6 +210,13 @@ fn sidebar_drag_and_job_click_leave_the_composer_intact() {
     listed(&mut app, vec![running("worker", "job-3")]);
     let buffer = draw(&mut app, &mut terminal);
     let click = screen_position(&buffer, "job-3");
+    assert_eq!(buffer[click].bg, crate::theme::SIDEBAR);
+    let owner = screen_position(&buffer, "@worker");
+    assert_eq!(buffer[owner].fg, crate::theme::MODEL);
+    assert_eq!(buffer[click].fg, crate::theme::SURFACE_TEXT);
+    let handle = screen_position(&buffer, "━━━");
+    let jobs_tab = screen_position_from(&buffer, "Jobs", handle.1 + 1);
+    assert_eq!(buffer[jobs_tab].fg, crate::theme::JOBS);
     click_screen(&mut app, &buffer, click);
     assert!(matches!(&app.modal, Some(Modal::Jobs)));
     assert_eq!(app.background.selected().unwrap().agent, "worker");
@@ -797,7 +804,8 @@ fn cancelling_loaded_history_and_switching_panes_keeps_enter_guarded() {
 fn contextual_focus_consumes_alt_enter_and_ctrl_c_keeps_the_draft() {
     let mut app = connected_app();
     app.paste("unsent draft");
-    assert!(app.focus_context_control(crate::contextual::ContextControl::Messages));
+    app.connection_problem = Some("offline".into());
+    press(&mut app, KeyCode::F(2));
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
     assert!(!app.composer_focused());
     assert!(app.modal.is_none());
@@ -806,12 +814,7 @@ fn contextual_focus_consumes_alt_enter_and_ctrl_c_keeps_the_draft() {
     app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
     assert!(app.composer_focused());
     assert_eq!(app.pane().draft.text(), "unsent draft");
-    assert!(app.focus_context_control(crate::contextual::ContextControl::Messages));
-    press(&mut app, KeyCode::Enter);
-    assert!(
-        matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::Messages)
-    );
-    assert_eq!(app.pane().draft.text(), "unsent draft");
+    assert!(app.effects.is_empty());
 }
 
 #[test]
@@ -1144,18 +1147,14 @@ fn restart_requires_confirmation_and_preserves_draft_across_cancel_defer_and_suc
             matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::Restart && picker.selected == 1)
         );
     };
-    for _ in 0..4 {
-        press(&mut app, KeyCode::F(2));
-    }
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::F(2));
+    assert!(app.composer_focused());
     assert!(!app.restarting);
     assert!(
         !app.effects
             .iter()
             .any(|job| matches!(job, Job::PrepareRestart(_) | Job::Restart(_)))
     );
-    press(&mut app, KeyCode::Esc);
-
     confirm_dialog(&mut app);
     press(&mut app, KeyCode::Enter);
     assert!(!app.restarting);

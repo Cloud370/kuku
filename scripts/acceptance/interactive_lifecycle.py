@@ -199,8 +199,10 @@ def job_reader(client):
         terminal.expect("New session", state="Ready")
         screen = terminal.expect("All Agents")["screen"]
 
+        handle = " ━━━ "
+
         def divider(screen):
-            y, row = next((y, row) for y, row in enumerate(screen.splitlines(), 1) if "┄┄┄" in row)
+            y, row = next((y, row) for y, row in enumerate(screen.splitlines(), 1) if handle in row and "├" in row)
             return row.index("├") + 1, y
 
         def drag(x, y, dx, dy):
@@ -212,9 +214,9 @@ def job_reader(client):
         drag(x, y, 0, 4)
         eventually("sidebar split moved", lambda: divider(terminal.request("screen")["screen"])[1] > y)
         terminal.press("\x1b[18~")
-        terminal.expect("Agent", absent=("┄┄┄",))
+        terminal.expect("Agent", absent=(handle,))
         terminal.press("\x1b[18~")
-        terminal.expect("┄┄┄")
+        terminal.expect(handle)
         prompt = "Run a streaming report."
         terminal.submit(prompt)
         client.provider.next(prompt).tool("run_command", "stream", program=sys.executable,

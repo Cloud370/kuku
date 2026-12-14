@@ -344,6 +344,7 @@ fn quoted_code_wraps_original_unicode_graphemes_at_narrow_widths() {
 #[test]
 fn headings_use_spacing_and_typography() {
     let lines = render_markdown("# First *part*\n\n### 中文 `config`\n\nBody", 30, LIMIT);
+    assert_eq!(lines[0].spans[0].style.fg, Some(ACCENT));
     assert_eq!(
         ["First part", "", "中文 config", "", "Body", ""],
         rows(&lines).as_slice()

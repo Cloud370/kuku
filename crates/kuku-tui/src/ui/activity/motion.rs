@@ -1,5 +1,5 @@
 use ratatui::style::{Color, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -37,11 +37,11 @@ impl Ring {
         Self { glyph, tone }
     }
 
-    pub(super) fn line(self, width: usize) -> Line<'static> {
+    pub(super) fn span(self, width: usize) -> Span<'static> {
         if width < 2 {
-            return Line::styled(crate::text::shorten("·", width), Style::new().fg(self.tone));
+            return Span::styled(crate::text::shorten("·", width), Style::new().fg(self.tone));
         }
-        Line::styled(format!("{:<2}", self.glyph), Style::new().fg(self.tone))
+        Span::styled(format!("{:<2}", self.glyph), Style::new().fg(self.tone))
     }
 }
 
@@ -131,7 +131,7 @@ pub(super) fn thinking_label(label: &str, step: Option<u128>) -> Line<'static> {
             } else {
                 crate::theme::MUTED
             };
-            ratatui::text::Span::styled(c.to_string(), Style::new().fg(tone))
+            Span::styled(c.to_string(), Style::new().fg(tone))
         })
         .collect::<Vec<_>>();
     Line::from(spans)

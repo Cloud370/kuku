@@ -251,7 +251,6 @@ impl App {
                     self.exit();
                 }
             }
-            key if Shortcut::REPLY.matches(key) => self.focus_request(),
             key if editing && Shortcut::NEXT_TURN.matches(key) => {
                 self.submit_composer(Timing::NextTurn)
             }
