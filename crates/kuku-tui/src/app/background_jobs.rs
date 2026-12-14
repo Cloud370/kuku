@@ -151,24 +151,34 @@ impl Browser {
                 .chunk
                 .as_ref()
                 .is_some_and(|c| Some(c.output_id.as_str()) == output_id);
-        if held
-            && let Some(chunk) = &mut self.chunk
-            && let Some(bytes) = preview.job.output_bytes
-        {
-            chunk.has_more |= bytes > chunk.next_offset;
-        }
         self.detail = Some(preview.job);
-        if !held && !preview.unchanged {
-            self.chunk = match preview.output {
-                Ok(value) => value,
-                Err(e) => {
-                    self.problem = Some(e);
-                    None
-                }
-            };
-            self.output_width = 0;
-            self.rows.clear();
+        if preview.unchanged {
+            return;
         }
+        if held || matches!(preview.range, Range::Measure) {
+            match preview.output {
+                Ok(Some(latest)) => {
+                    if let Some(chunk) = &mut self.chunk {
+                        chunk.total_bytes = latest.total_bytes;
+                        chunk.complete = latest.complete;
+                        chunk.has_more = latest.total_bytes > chunk.next_offset;
+                        self.follow &= !chunk.has_more;
+                    }
+                }
+                Err(error) => self.problem = Some(error),
+                Ok(None) => {}
+            }
+            return;
+        }
+        self.chunk = match preview.output {
+            Ok(value) => value,
+            Err(e) => {
+                self.problem = Some(e);
+                None
+            }
+        };
+        self.output_width = 0;
+        self.rows.clear();
     }
 }
 

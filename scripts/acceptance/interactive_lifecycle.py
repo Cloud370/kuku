@@ -191,6 +191,9 @@ def job_reader(client):
         "deadline = time.monotonic() + 60\n"
         "while not pathlib.Path('more').exists() and time.monotonic() < deadline: time.sleep(.05)\n"
         "print('final-checkpoint')\n"
+        "while not pathlib.Path('late').exists() and time.monotonic() < deadline: time.sleep(.05)\n"
+        "print('appended-before-cancel')\n"
+        "pathlib.Path('printed').touch()\n"
         "time.sleep(max(0, deadline - time.monotonic()))\n", encoding="utf-8")
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
@@ -245,10 +248,25 @@ def job_reader(client):
         terminal.expect("Running", also=("final-checkpoint",), absent=("Keep running",))
         client.provider.assert_idle()
         pending.tool("wait_job", "settle", job_id=job)
+        terminal.press("\x1b[5~")
+        terminal.expect("End", absent=("final-checkpoint",))
+        (workspace / "late").touch()
+        eventually("additional output while paused", (workspace / "printed").exists)
         terminal.press("x")
         terminal.expect("› Keep running", also=("Files already written",))
         terminal.press("\x1b[C\r")
-        terminal.expect("Cancelled", also=("final-checkpoint",), absent=("Keep running", "X Cancel job"))
+        terminal.expect("Cancelled", also=("End",),
+                        absent=("Keep running", "X Cancel job", "appended-before-cancel"))
+
+        def final_page():
+            if "appended-before-cancel" in terminal.request("screen")["screen"]:
+                return True
+            terminal.press("\x1b[6~")
+            return False
+
+        eventually("PageDown to output appended before cancellation", final_page)
+        terminal.press("\x1b[F")
+        terminal.expect("final-checkpoint", also=("appended-before-cancel", "Cancelled"))
         terminal.press("\x1b")
         terminal.expect("preserved draft", absent=("Background jobs",))
         finished = client.provider.next("settle")

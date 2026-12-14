@@ -25,6 +25,8 @@ impl Key {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Range {
     Tail,
+    /// Refresh retained length without replacing the page being read.
+    Measure,
     Before(u64),
     From(u64),
 }
@@ -97,11 +99,15 @@ impl Request {
                 } else {
                     job.output_id.as_deref()
                 };
-                let unchanged = known.is_some_and(|page| {
-                    Some(page.id.as_str()) == output_id
-                        && (page.paused
-                            || (job.output_bytes == Some(page.bytes) && job.finished_at.is_none()))
+                let known = known.filter(|page| Some(page.id.as_str()) == output_id);
+                let unchanged = known.as_ref().is_some_and(|page| {
+                    job.output_bytes == Some(page.bytes) && job.finished_at.is_none()
                 });
+                let range = if known.is_some_and(|page| page.paused) {
+                    Range::Measure
+                } else {
+                    range
+                };
                 let output = match output_id {
                     Some(id) if !unchanged => {
                         read_page(client, &target, id, range, job.output_bytes)
@@ -131,6 +137,9 @@ async fn read_page(
     let page = OUTPUT_PAGE_BYTES as u64;
     let (offset, limit) = match range {
         Range::Tail => (bytes.unwrap_or_default().saturating_sub(page), page),
+        // Terminal snapshots have no live byte count. The smallest permitted
+        // read returns the retained size even for an empty output.
+        Range::Measure => (0, 1),
         Range::Before(end) => (end.saturating_sub(page), end.min(page)),
         Range::From(start) => (start, page),
     };
