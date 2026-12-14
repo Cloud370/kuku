@@ -207,7 +207,9 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
     let mut next_animation = Instant::now() + ACTIVITY_SAMPLE_INTERVAL;
     let mut activity = ActivityClock::default();
     let mut painted_activity = activity.sample(&app, Instant::now(), SystemTime::now());
-    let (mut screen, mut activity_visible) = terminal.draw(&mut app, painted_activity.clone())?;
+    let (mut screen, mut activity_visible) =
+        terminal.draw(&mut app, painted_activity.clone(), false)?;
+    let mut resized = false;
     dispatch(&mut app, &mut jobs, &mut clipboard);
     let mut paint = PaintSchedule {
         dirty: false,
@@ -228,6 +230,7 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
         tokio::select! {
             event = events.next() => match event {
                 Some(Ok(event)) => {
+                    resized |= matches!(event, Event::Resize(..));
                     app.event(event, screen.buffer);
                     activity.observe(&app, Instant::now());
                     paint.request(true);
@@ -257,7 +260,7 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
                     paint.request(false);
                 }
                 if paint.ready(start) {
-                    (screen, activity_visible) = terminal.draw(&mut app, frame.clone())?;
+                    (screen, activity_visible) = terminal.draw(&mut app, frame.clone(), std::mem::take(&mut resized))?;
                     painted_activity = frame;
                     paint.painted(start, Instant::now());
                 }
@@ -317,6 +320,7 @@ impl Screen {
         &mut self,
         app: &mut App,
         activity: ActivityFrame,
+        resized: bool,
     ) -> io::Result<(CompletedFrame<'_>, bool)> {
         let authorization_link = match &app.model_editor {
             Some(editor) => {
@@ -333,9 +337,11 @@ impl Screen {
         if target_changed {
             self.painted_target.clone_from(&app.active);
         }
-        if target_changed {
-            let area = self.terminal.current_buffer_mut().area;
-            self.terminal.resize(area)?;
+        // A shrink and a grow can collapse into one event at the old size.
+        // The terminal may have discarded cells even if Ratatui sees no size change.
+        if target_changed || resized {
+            let size = self.terminal.size()?;
+            self.terminal.resize(size.into())?;
             self.wide_cells.spans.clear();
         }
         let mut activity_visible = false;

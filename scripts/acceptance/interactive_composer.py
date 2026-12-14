@@ -4,7 +4,7 @@ import json
 import os
 from urllib.parse import urlencode
 
-from interactive_fixture import eventually
+from interactive_fixture import eventually, wait_for_resized_transcript
 
 
 def startup_info(client):
@@ -31,9 +31,14 @@ def startup_info(client):
                                                   "New session", "claude-sonnet-4-6",
                                                   "/skill: Browse", "Ctrl+L Model", "Ctrl+T Think", "Ctrl+P Help"))
         terminal.request("resize", rows=32, cols=132)
+        wait_for_resized_transcript(terminal, 32, ("Workspace", "preview-review", "Ready"))
+        # The terminal clips rows on shrink even when the app can only observe
+        # the final size. Type at once and check both the draft and the footer.
+        terminal.request("resize", rows=18, cols=52)
+        terminal.request("resize", rows=32, cols=132)
         draft = "check the welcome column"
         terminal.type(draft)
-        screen = terminal.expect(draft, also=("Workspace", "preview-review"), rows=32)["screen"]
+        screen = terminal.expect(draft, also=("Workspace", "preview-review", "Agent main"), rows=32)["screen"]
         workspace_row = next(line for line in screen.splitlines() if line.strip().startswith("Workspace "))
         draft_row = next(line for line in screen.splitlines() if draft in line)
         assert workspace_row.index("Workspace") == draft_row.index(draft), screen
