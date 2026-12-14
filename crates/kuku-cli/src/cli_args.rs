@@ -96,13 +96,13 @@ impl ConnectionArgs {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Compare transcript layouts on local samples or an explicit live client
+    /// Preview TUI components, replay a conversation or open a live client
     #[cfg(feature = "ui-lab")]
     Lab {
         /// Use the real service and model instead of offline samples
         #[arg(long, conflicts_with_all = ["scene","frame"])]
         live: bool,
-        /// Start at a named offline scene
+        /// Open a component or conversation by its catalog ID
         #[arg(long)]
         scene: Option<String>,
         /// Stop at a one-based frame for repeatable visual checks

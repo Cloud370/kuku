@@ -151,12 +151,17 @@ fn controls(frame: &mut Frame<'_>, b: &mut Browser, area: Rect, items: &[(Contro
     }
 }
 
-pub(crate) fn preview(frame: &mut Frame<'_>, editor: Rect, text_x: u16, app: &mut App) -> Rect {
+pub(crate) fn preview(
+    frame: &mut Frame<'_>,
+    full: Rect,
+    editor: Rect,
+    text_x: u16,
+    app: &mut App,
+) -> Rect {
     let t = ui();
     let review = app.job_needing_review().map(str::to_owned);
     let active = &app.active.agent;
     let b = &mut app.background;
-    let full = frame.area();
     let height = (full.height.saturating_mul(3) / 5).max(12).min(editor.y);
     let area = if b.zoom {
         full

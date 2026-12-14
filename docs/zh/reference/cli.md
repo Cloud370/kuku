@@ -55,7 +55,7 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 
 ## 终端界面
 
-开启 `ui-lab` 的开发构建还支持 `kuku lab [--scene ID] [--frame N] [--style 0–3]` 和 `kuku lab --live [--style 0–3]`。见 [TUI 试验场](../contributing/testing-advanced.md#tui-试验场)。
+开启 `ui-lab` 的开发构建还支持 `kuku lab [--scene ID] [--frame N] [--style 0–3]` 和 `kuku lab --live [--style 0–3]`。默认打开目录，可按组件或回放 ID 进入。`--frame` 只适用于回放。见 [TUI 试验场](../contributing/testing-advanced.md#tui-试验场)。
 
 ### 发送、编辑与停止
 

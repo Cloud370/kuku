@@ -284,11 +284,11 @@ impl App {
     }
 }
 
-pub(super) fn render(frame: &mut Frame<'_>, app: &mut App) -> Rect {
+pub(super) fn render(frame: &mut Frame<'_>, screen: Rect, app: &mut App) -> Rect {
     let focused = matches!(app.modal, Some(Modal::Jobs));
     let main = app
         .sidebar
-        .layout(frame.area(), focused, focused && app.background.zoom);
+        .layout(screen, focused, focused && app.background.zoom);
     app.sync_jobs(!app.sidebar.jobs.is_empty());
     let area = app.sidebar.area;
     if area.is_empty() {

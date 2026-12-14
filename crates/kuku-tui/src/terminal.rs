@@ -221,7 +221,7 @@ pub async fn run_lab(
             screen.wide_cells.spans.clear();
             resized = false;
         }
-        screen.terminal.draw(|frame| {
+        let rendered = screen.terminal.draw(|frame| {
             lab.draw_sample(frame);
             screen.wide_cells.repair(frame.buffer_mut());
         })?;
@@ -233,7 +233,7 @@ pub async fn run_lab(
         }
         let input = event::read()?;
         resized |= matches!(input, Event::Resize(..));
-        if !lab.input(&input) {
+        if !lab.input(&input, rendered.buffer) {
             return Ok(());
         }
     }

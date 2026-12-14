@@ -4,7 +4,7 @@ Use [Testing](testing.md) to select the routine checks. Run the recipes below on
 
 ## TUI lab
 
-The lab replays fictional events locally. It never submits a sample, starts a service or needs a key. Start with a single reproducible frame.
+Run the lab without arguments to open the offline catalog. Tab switches between interactive components and conversation replays. Type a component, scene or tool name to search both groups. Use ↑↓ and Enter or click a row. F8 opens the catalog again without taking over the composer’s typing keys. Use a stable ID with `--scene` to start on one example. Only replays accept `--frame`.
 
 ```bash
 cargo run --locked -p kuku-app --features ui-lab -- lab --scene stream --frame 18 --style 3
@@ -24,6 +24,12 @@ For a real conversation, start `target/debug/kuku lab --live` from the intended 
 One click or Enter reveals the result or failure reason, followed by the script or command. Use the same code layout in tool details and Markdown. In Flow, keep the state next to the tool name on the conversation background. Leave one empty row between the heading, result and source. Frame only the multiline code, sized for its contents and the available space. A short shell command uses a prompt on the text baseline. Terminal adds line numbers. Reader uses light horizontal rules. Keep single commands compact and omit the single-line count. Keep the tool heading, state and diagnostic visible once. Opening and closing details keeps the selected line in place when space allows. Expand two calls, close the first and check that the other stays open.
 
 Click the composer or press E to try a draft in replay. Enter inserts a line and Esc returns to the controls. The draft stays in memory until exit and cannot submit a request. Switch scenes and layouts to check that the draft is still there.
+
+### Interactive components
+
+Try `--scene sidebar` for Agent selection, resizing and Jobs, `--scene model` for model search, `--scene setup` for the language and provider screens, or `--scene question` for a decision above an existing draft. Use the ordinary controls within the component. F9 resets the example, F10 changes the interface language, Alt+C and Alt+T change the palette and lightness, and Alt+P changes the color depth. Return to the catalog with F8. Leaving the catalog with Esc resumes the current example.
+
+An offline component mounts the production view with fictional data in memory. It has no connection, user configuration, credential entry, probe, clipboard or effect executor. A write or submission stops at the preview boundary. Keep this boundary when adding an example. Register the ID, localize its name, reuse the actual view and input handling, and supply only the missing facts. Leave a direct path to the example in the catalog. Live conversations do not load these examples.
 
 ### Iterate on one component
 

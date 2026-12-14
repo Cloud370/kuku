@@ -24,9 +24,6 @@ pub(super) fn render(
     text_x: u16,
     app: &mut App,
 ) -> Option<Rect> {
-    if matches!(app.modal, Some(Modal::Jobs)) {
-        return Some(super::background::preview(frame, editor, text_x, app));
-    }
     let modal = app.modal.as_mut()?;
     let height = match modal {
         Modal::Language(_) => 8,

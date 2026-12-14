@@ -33,9 +33,15 @@ const MOUSE_SCROLL_LINES: isize = 3;
 
 impl App {
     pub(crate) fn event(&mut self, event: Event, screen: &Buffer) {
-        self.locale().using(|| self.handle_event(event, screen));
+        self.locale()
+            .using(|| self.handle_event(event, screen, crate::open_browser));
     }
-    fn handle_event(&mut self, event: Event, screen: &Buffer) {
+    pub(crate) fn handle_event(
+        &mut self,
+        event: Event,
+        screen: &Buffer,
+        open_link: fn(&str) -> std::io::Result<()>,
+    ) {
         if let Event::Key(key) = &event
             && key.kind == KeyEventKind::Release
         {
@@ -112,7 +118,7 @@ impl App {
                 kind: MouseEventKind::ScrollDown,
                 ..
             }) => self.wheel(MOUSE_SCROLL_LINES),
-            Event::Mouse(mouse) => self.pointer(mouse, screen),
+            Event::Mouse(mouse) => self.pointer(mouse, screen, open_link),
             Event::FocusLost => {
                 self.text_selection.cancel_drag();
                 self.modal_selection.cancel_drag();

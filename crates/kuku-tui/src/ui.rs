@@ -60,7 +60,7 @@ pub(crate) fn render_at(
             editor.render(frame);
             return false;
         }
-        let animate = render_workspace(frame, app, activity_frame);
+        let animate = render_workspace(frame, frame.area(), app, activity_frame);
         if let Some(editor) = &mut app.model_editor {
             let backdrop = frame.area();
             frame.buffer_mut().set_style(
@@ -76,11 +76,15 @@ pub(crate) fn render_at(
     })
 }
 
-fn render_workspace(frame: &mut Frame<'_>, app: &mut App, activity_frame: ActivityFrame) -> bool {
+pub(crate) fn render_workspace(
+    frame: &mut Frame<'_>,
+    outer: Rect,
+    app: &mut App,
+    activity_frame: ActivityFrame,
+) -> bool {
     if let Some(Modal::Language(picker)) = &mut app.modal
         && picker.first
     {
-        let outer = frame.area();
         let width = outer.width.saturating_sub(4).min(66);
         let height = outer.height.min(9);
         let area = Rect::new(
@@ -96,7 +100,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &mut App, activity_frame: Activi
         repair.render(frame);
         return false;
     }
-    let outer = sidebar::render(frame, app);
+    let outer = sidebar::render(frame, outer, app);
     app.contextual_hits.clear();
     app.recipient_area = Rect::ZERO;
     app.memory_area = Rect::ZERO;
@@ -832,10 +836,8 @@ fn render_modal(
     let rows = match modal {
         Modal::Help(guide) => return Some(guide.render(frame, outer)),
         Modal::Output(viewer) => return Some(render_output(frame, session_area(outer), viewer)),
-        Modal::Jobs
-        | Modal::Language(_)
-        | Modal::ExitConfirmation
-        | Modal::SendRouteConfirmation(_) => {
+        Modal::Jobs => return Some(background::preview(frame, outer, editor, text_x, app)),
+        Modal::Language(_) | Modal::ExitConfirmation | Modal::SendRouteConfirmation(_) => {
             return composer_panel::render(frame, editor, text_x, app);
         }
         Modal::Picker(p) if p.kind.compact_list() => {

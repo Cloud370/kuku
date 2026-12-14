@@ -114,7 +114,10 @@ pub(super) async fn find(
     Ok((choices, String::new()))
 }
 
-fn model_choices(catalog: ModelCatalog, current: Option<&ModelRef>) -> (Vec<Choice>, String) {
+pub(crate) fn model_choices(
+    catalog: ModelCatalog,
+    current: Option<&ModelRef>,
+) -> (Vec<Choice>, String) {
     let mut choices = Vec::new();
     let default = &catalog.default_model;
     let labels = subscription_labels(&catalog.connections);

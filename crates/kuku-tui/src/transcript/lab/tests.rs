@@ -118,7 +118,42 @@ fn screen(lab: &mut Lab, w: u16, h: u16) -> String {
 }
 
 fn press(lab: &mut Lab, key: KeyCode) {
-    assert!(lab.input(&Event::Key(key.into())));
+    assert!(lab.input(
+        &Event::Key(key.into()),
+        &ratatui::buffer::Buffer::empty(Rect::ZERO)
+    ));
+}
+
+#[test]
+fn catalog_separates_components_from_replays_and_keeps_the_active_filter() {
+    use KeyCode::*;
+    let mut lab = Lab::new(false, None, None, 1).unwrap();
+    assert!(screen(&mut lab, 100, 32).contains("sidebar"));
+    for c in "model".chars() {
+        press(&mut lab, Char(c));
+    }
+    press(&mut lab, Enter);
+    for c in "deepseek".chars() {
+        press(&mut lab, Char(c));
+    }
+    press(&mut lab, F(8));
+    press(&mut lab, Esc);
+    press(&mut lab, F(10));
+    let en = screen(&mut lab, 128, 38);
+    assert!(en.contains("deepseek-flash") && en.contains("Current"));
+    assert!(!en.contains("新会话默认") && !en.contains("gpt-6.1-terra"));
+    press(&mut lab, F(9));
+    assert!(screen(&mut lab, 128, 38).contains("gpt-6.1-terra"));
+    assert!(Lab::new(false, Some("model"), Some(1), 1).is_err());
+}
+
+#[test]
+fn provider_preview_stops_before_resolving_credentials() {
+    let mut lab = Lab::new(false, Some("providers"), None, 1).unwrap();
+    press(&mut lab, KeyCode::F(10));
+    press(&mut lab, KeyCode::Enter);
+    assert!(screen(&mut lab, 120, 38).contains(Locale::En.lab_limited()));
+    assert!(lab.next_frame().is_none());
 }
 
 #[test]
@@ -147,7 +182,7 @@ fn compare_same_frame_in_every_layout_and_step_backward() {
 
 #[test]
 fn offline_catalog_and_live_input_have_separate_ownership() {
-    let mut lab = Lab::new(false, None, None, 1).unwrap();
+    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
     let text = screen(&mut lab, 160, 65);
     assert!(text.contains("read_output") && text.contains("run_js"));
     for c in "/edit_file".chars() {
@@ -183,7 +218,7 @@ fn offline_catalog_and_live_input_have_separate_ownership() {
 
 #[test]
 fn every_scene_renders_expanded_and_compact() {
-    let mut lab = Lab::new(false, None, None, 1).unwrap();
+    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
     for _ in 0..lab.replay.as_ref().unwrap().scenes.len() {
         for style in ['0', '1', '2', '3'] {
             press(&mut lab, KeyCode::Char(style));
@@ -380,7 +415,10 @@ fn offline_editor_owns_shortcuts_and_keeps_the_draft_across_views() {
         press(&mut lab, KeyCode::Char(c));
     }
     press(&mut lab, KeyCode::Enter);
-    assert!(lab.input(&Event::Paste("保留草稿".to_owned())));
+    assert!(lab.input(
+        &Event::Paste("保留草稿".to_owned()),
+        &ratatui::buffer::Buffer::empty(Rect::ZERO)
+    ));
     let editing = screen(&mut lab, 128, 38);
     assert!(
         editing.contains("i 3?/q")

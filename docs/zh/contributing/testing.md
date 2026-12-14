@@ -12,7 +12,7 @@
 | Rust 行为和公开契约 | `python3 scripts/acceptance/run.py contract --since HEAD` |
 | Provider 编码、流式处理、回放或设置 | `python3 scripts/acceptance/run.py protocol` |
 | 准备集成的 Rust 改动 | `python3 scripts/acceptance/run.py integration --since origin/main` |
-| 对话排版、配色或工具展示 | [TUI 试验场](testing-advanced.md#tui-试验场) |
+| 交互组件、对话排版、配色或工具展示 | [TUI 试验场](testing-advanced.md#tui-试验场) |
 | TUI 输入、Session 导航、服务发现、内嵌浏览器或打包 | [安装客户端验收](#安装客户端验收) |
 | 验收脚本或夹具工具 | `python3 -m unittest discover -s scripts/acceptance -p 'test_*.py'` |
 

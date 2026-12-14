@@ -165,7 +165,11 @@ impl StatusLineEditor {
 
 impl App {
     pub(crate) fn open_statusline(&mut self) {
-        let (layout, problem) = match self.statusline_settings.read() {
+        self.edit_statusline(self.statusline_settings.read());
+    }
+
+    pub(crate) fn edit_statusline(&mut self, saved: Result<StatusLine, String>) {
+        let (layout, problem) = match saved {
             Ok(layout) => (layout, None),
             Err(problem) => (StatusLine::default(), Some(problem)),
         };

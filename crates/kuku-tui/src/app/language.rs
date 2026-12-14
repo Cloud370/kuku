@@ -90,6 +90,25 @@ impl LanguagePicker {
 }
 
 impl App {
+    #[cfg(feature = "ui-lab")]
+    pub(crate) fn preview_language(&mut self, locale: Locale) {
+        let language = if locale == Locale::Zh {
+            Language::Chinese
+        } else {
+            Language::English
+        };
+        self.language = State {
+            active: language,
+            saved: Some(language),
+            system: locale,
+            ..State::default()
+        };
+        if let Some(Modal::Language(picker)) = &mut self.modal {
+            picker.selected = language;
+            picker.system = locale;
+        }
+    }
+
     pub(crate) fn preferences(&mut self, prefs: crate::config::Preferences) {
         self.statusline_settings = prefs.statusline;
         self.notification_settings = prefs.notifications;

@@ -7,7 +7,12 @@ use crate::contextual::ContextControl;
 use crate::selection::{ClickTarget, MouseAction};
 
 impl App {
-    pub(super) fn pointer(&mut self, mouse: MouseEvent, screen: &Buffer) {
+    pub(super) fn pointer(
+        &mut self,
+        mouse: MouseEvent,
+        screen: &Buffer,
+        open_link: fn(&str) -> std::io::Result<()>,
+    ) {
         let click = self.click_target(mouse);
         let selection = if self.modal.is_some() {
             &mut self.modal_selection
@@ -72,7 +77,7 @@ impl App {
                 }
             }
             Some(MouseAction::Click(ClickTarget::Link(url))) => {
-                if let Err(error) = crate::open_browser(&url) {
+                if let Err(error) = open_link(&url) {
                     self.problem(error.to_string());
                 }
             }

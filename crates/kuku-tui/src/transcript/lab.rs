@@ -1,7 +1,10 @@
 //! A local view over the same transcript reducer as the normal client.
 //! Playback has no transport. The live path can change view state only.
+mod catalog;
 mod colors;
+mod components;
 mod draft;
+mod fixtures;
 mod layout;
 mod scenes;
 #[cfg(test)]
@@ -19,22 +22,14 @@ use std::time::{Duration, Instant};
 use super::Transcript;
 use crate::app::Address;
 use crate::i18n::{Locale, ui};
-use crate::theme::{
-    ACCENT, FOCUS, MUTED, PANEL, Palette, SIDEBAR, SURFACE_TEXT, WARNING, emphasis,
-};
+use crate::theme::{ACCENT, MUTED, PANEL, Palette, SIDEBAR, WARNING, emphasis};
+use catalog::{Catalog, Destination, EXAMPLES};
+use components::Preview;
 use layout::Viewer;
 use scenes::{Scene, Step};
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-#[derive(Default)]
-struct Search {
-    query: String,
-    index: usize,
-    first: usize,
-    hits: Vec<Rect>,
 }
 
 struct Replay {
@@ -44,7 +39,6 @@ struct Replay {
     draft: draft::Draft,
     cursor: usize,
     deadline: Option<Instant>,
-    search: Option<Search>,
 }
 
 impl Replay {
@@ -54,7 +48,12 @@ impl Replay {
             scenes.iter().position(|s| s.id == id).ok_or_else(|| {
                 invalid(format!(
                     "--scene {id} · {}",
-                    scenes.iter().map(|s| s.id).collect::<Vec<_>>().join(", ")
+                    EXAMPLES
+                        .iter()
+                        .map(|e| e.id)
+                        .chain(scenes.iter().map(|s| s.id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ))
             })?
         } else {
@@ -72,7 +71,6 @@ impl Replay {
             draft: draft::Draft::default(),
             cursor: 0,
             deadline: None,
-            search: None,
         };
         out.seek(frame);
         Ok(out)
@@ -110,7 +108,6 @@ impl Replay {
         self.index = index;
         self.cursor = 0;
         self.transcript = Transcript::default();
-        self.search = None;
         self.seek(self.scene().steps.len());
     }
 
@@ -164,6 +161,8 @@ impl Replay {
 
 pub(crate) struct Lab {
     replay: Option<Replay>,
+    catalog: Option<Catalog>,
+    preview: Option<Box<Preview>>,
     view: Viewer,
     address: Option<Address>,
     locale: Locale,
@@ -180,11 +179,17 @@ impl Lab {
         frame: Option<usize>,
         style: u8,
     ) -> io::Result<Self> {
+        let example = EXAMPLES.iter().copied().find(|e| Some(e.id) == id);
+        if example.is_some() && frame.is_some() {
+            return Err(invalid(ui().lab_no_frame().into()));
+        }
         Ok(Self {
+            preview: example.map(|e| Locale::Zh.using(|| Preview::new(e))),
+            catalog: (!live && id.is_none() && frame.is_none()).then(Catalog::default),
             replay: if live {
                 None
             } else {
-                Some(Locale::Zh.using(|| Replay::new(id, frame))?)
+                Some(Locale::Zh.using(|| Replay::new(id.filter(|_| example.is_none()), frame))?)
             },
             view: Viewer::new(style),
             address: None,
@@ -201,6 +206,12 @@ impl Lab {
     }
 
     pub(crate) fn next_frame(&self) -> Option<Duration> {
+        if self.catalog.is_some() {
+            return None;
+        }
+        if let Some(preview) = &self.preview {
+            return preview.refresh.then_some(Duration::ZERO);
+        }
         self.replay
             .as_ref()?
             .deadline
@@ -208,30 +219,123 @@ impl Lab {
     }
 
     pub(crate) fn advance(&mut self) {
+        if let Some(preview) = &mut self.preview {
+            preview.refresh = false;
+            return;
+        }
         let r = self.replay.as_mut().expect("offline playback");
         self.locale.using(|| r.seek(r.cursor + 1));
         r.schedule();
     }
 
-    pub(crate) fn input(&mut self, input: &Event) -> bool {
-        self.locale.using(|| self.sample_input(input))
+    pub(crate) fn input(&mut self, input: &Event, screen: &ratatui::buffer::Buffer) -> bool {
+        self.locale.using(|| self.sample_input(input, screen))
     }
 
-    fn sample_input(&mut self, input: &Event) -> bool {
+    fn open_catalog(&mut self) {
+        let r = self.replay.as_mut().unwrap();
+        r.deadline = None;
+        self.help = false;
+        self.colors.compare = false;
+        self.catalog = Some(Catalog::open(
+            self.preview.as_ref().map(|p| p.example),
+            None,
+        ));
+    }
+
+    fn sample_input(&mut self, input: &Event, screen: &ratatui::buffer::Buffer) -> bool {
+        use KeyCode::*;
+        let key = match input {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == Char('c') {
+                    return false;
+                }
+                (k.modifiers.is_empty()
+                    || k.modifiers == KeyModifiers::ALT && self.preview.is_some())
+                .then_some(k.code)
+            }
+            Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
+                let point = Position::new(m.column, m.row);
+                self.buttons
+                    .iter()
+                    .find(|(area, _)| area.contains(point))
+                    .map(|(_, k)| *k)
+            }
+            _ => None,
+        };
+        if key == Some(F(10)) {
+            self.toggle_locale();
+            return true;
+        }
+        if let Some(catalog) = &mut self.catalog {
+            let r = self.replay.as_mut().unwrap();
+            if let Some(dest) = catalog.input(input, &r.scenes) {
+                self.catalog = None;
+                match dest {
+                    Destination::Close => {}
+                    Destination::Replay(i) => {
+                        self.preview = None;
+                        r.change(i);
+                        self.view.reset();
+                    }
+                    Destination::Example(e) => self.preview = Some(Preview::new(e)),
+                }
+            }
+            return true;
+        }
+        if key == Some(F(8)) {
+            self.open_catalog();
+            return true;
+        }
+        let Some(preview) = &mut self.preview else {
+            return self.story_input(input);
+        };
+        if key == Some(F(9)) {
+            self.preview = Some(Preview::new(preview.example));
+            return true;
+        }
+        if matches!(input, Event::Mouse(_))
+            || matches!(input, Event::Key(k) if k.modifiers == KeyModifiers::ALT)
+        {
+            match key {
+                Some(Char('p')) => return self.colors.input(Char('d')),
+                Some(k @ Char('c' | 't')) => return self.colors.input(k),
+                _ => {}
+            }
+        }
+        if !preview.input(input, screen) {
+            self.open_catalog();
+        }
+        true
+    }
+
+    fn toggle_locale(&mut self) {
+        self.locale = if self.locale == Locale::Zh {
+            Locale::En
+        } else {
+            Locale::Zh
+        };
+        if let Some(preview) = &mut self.preview {
+            preview.language(self.locale);
+        }
+        let r = self.replay.as_mut().unwrap();
+        let cursor = r.cursor;
+        r.cursor = 0;
+        r.transcript = Transcript::default();
+        self.locale.using(|| r.seek(cursor));
+        self.view.invalidate();
+    }
+
+    fn story_input(&mut self, input: &Event) -> bool {
         use KeyCode::*;
         let r = self.replay.as_mut().unwrap();
-        if r.search.is_none() && !self.colors.compare && r.draft.input(input) {
+        if !self.colors.compare && r.draft.input(input) {
             r.deadline = None;
             self.help = false;
             return true;
         }
         let key = match input {
-            Event::Key(k) if k.kind != KeyEventKind::Release => {
-                if k.code == Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-                    return false;
-                }
-                k.code
-            }
+            Event::Key(k) if k.kind != KeyEventKind::Release => k.code,
             Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
                 let point = Position::new(m.column, m.row);
                 if let Some((_, key)) = self.buttons.iter().find(|(area, _)| area.contains(point)) {
@@ -240,17 +344,7 @@ impl Lab {
                     if self.colors.compare {
                         return true;
                     }
-                    if let Some(search) = r.search.as_mut() {
-                        if let Some(i) = search.hits.iter().position(|area| area.contains(point)) {
-                            let row = search.first + i;
-                            if let Some((index, _)) =
-                                Replay::matches(&r.scenes, &search.query).get(row)
-                            {
-                                r.change(*index);
-                                self.view.reset();
-                            }
-                        }
-                    } else if self.view.mouse(m, Some(&mut r.transcript)) {
+                    if self.view.mouse(m, Some(&mut r.transcript)) {
                         r.deadline = None;
                     }
                     return true;
@@ -261,38 +355,14 @@ impl Lab {
                 MouseEventKind::ScrollDown => Down,
                 _ => return true,
             },
-            Event::Mouse(m) if r.search.is_none() => {
+            Event::Mouse(m) => {
                 if self.view.mouse(m, Some(&mut r.transcript)) {
                     r.deadline = None;
                 }
                 return true;
             }
-            Event::Mouse(m) if m.kind == MouseEventKind::ScrollUp => Up,
-            Event::Mouse(m) if m.kind == MouseEventKind::ScrollDown => Down,
             _ => return true,
         };
-        if let Some(search) = &mut r.search {
-            let results = Replay::matches(&r.scenes, &search.query);
-            match key {
-                Esc => r.search = None,
-                Enter if let Some(&(index, _)) = results.get(search.index) => {
-                    r.change(index);
-                    self.view.reset();
-                }
-                Up => search.index = search.index.saturating_sub(1),
-                Down => search.index = (search.index + 1).min(results.len().saturating_sub(1)),
-                Char(c) if search.query.len() < 80 => {
-                    search.query.push(c);
-                    search.index = 0;
-                }
-                Backspace => {
-                    search.query.pop();
-                    search.index = 0;
-                }
-                _ => {}
-            }
-            return true;
-        }
         let key = match key {
             Char(c) => Char(c.to_ascii_lowercase()),
             key => key,
@@ -332,7 +402,7 @@ impl Lab {
             }
             Char('/') => {
                 r.deadline = None;
-                r.search = Some(Search::default());
+                self.catalog = Some(Catalog::open(None, Some(r.index)));
             }
             Char(' ' | 'r') => {
                 if key == Char('r') || r.deadline.is_none() {
@@ -353,18 +423,7 @@ impl Lab {
                 });
                 self.view.follow();
             }
-            Char('l') => {
-                self.locale = if self.locale == Locale::Zh {
-                    Locale::En
-                } else {
-                    Locale::Zh
-                };
-                let cursor = r.cursor;
-                r.cursor = 0;
-                r.transcript = Transcript::default();
-                self.locale.using(|| r.seek(cursor));
-                self.view.invalidate();
-            }
+            Char('l') => self.toggle_locale(),
             Up | Down if !self.colors.compare && self.view.can_select() => {
                 r.deadline = None;
                 self.view.key(if key == Up { BackTab } else { Tab }, None);
@@ -461,18 +520,23 @@ impl Lab {
     pub(crate) fn draw_sample(&mut self, frame: &mut Frame<'_>) {
         self.locale.using(|| {
             self.buttons.clear();
-            if self.colors.compare {
+            if let Some(catalog) = &mut self.catalog {
+                catalog.draw(frame, &self.replay.as_ref().unwrap().scenes);
+            } else if let Some(preview) = &mut self.preview {
+                preview.draw(frame, &self.colors, &mut self.buttons);
+            } else if self.colors.compare {
                 let r = self.replay.as_mut().expect("offline comparison");
                 self.colors
                     .board(frame, &mut self.view, r, &mut self.buttons);
+                return;
             } else {
                 self.draw(frame);
-                self.colors
-                    .preview
-                    .as_ref()
-                    .unwrap_or(&self.baseline)
-                    .apply(frame.buffer_mut());
             }
+            self.colors
+                .preview
+                .as_ref()
+                .unwrap_or(&self.baseline)
+                .apply(frame.buffer_mut());
         });
     }
 
@@ -482,7 +546,7 @@ impl Lab {
         let area = frame.area();
         let t = ui();
         let w = area.width;
-        let help = if self.help && r.search.is_none() {
+        let help = if self.help {
             if w < 80 { 6 } else { 3 }
         } else {
             0
@@ -493,69 +557,6 @@ impl Lab {
             Constraint::Length(1),
         ])
         .areas(area);
-        if let Some(search) = &mut r.search {
-            let entries = Replay::matches(&r.scenes, &search.query);
-            let [query, items] =
-                Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(content);
-            frame.render_widget(
-                Paragraph::new(format!("  /  {}   {}▏", t.lab_find(), search.query))
-                    .style(emphasis(ACCENT)),
-                query,
-            );
-            let start = search.index.saturating_sub(usize::from(items.height) / 2);
-            let mut lines = vec![];
-            search.first = start;
-            search.hits.clear();
-            for (row, (i, tools)) in entries
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(items.height as usize)
-            {
-                search.hits.push(Rect::new(
-                    items.x,
-                    items.y + lines.len() as u16,
-                    items.width,
-                    1,
-                ));
-                let s = &r.scenes[*i];
-                let picked = row == search.index;
-                let label = format!(
-                    "  {} {:02}   {:10}  {}    ",
-                    if picked { "›" } else { " " },
-                    i + 1,
-                    s.id,
-                    s.title()
-                );
-                lines.push(
-                    Line::from(vec![
-                        Span::styled(label, emphasis(if picked { ACCENT } else { SURFACE_TEXT })),
-                        Span::styled(tools.clone(), Style::new().fg(MUTED)),
-                    ])
-                    .style(if picked {
-                        Style::new().bg(FOCUS)
-                    } else {
-                        Style::new()
-                    }),
-                );
-            }
-            if entries.is_empty() {
-                lines.push(t.label_no_matches().into());
-            }
-            frame.render_widget(Paragraph::new(lines), items);
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "  ↑↓   Enter {}   Esc {}",
-                    t.lab_scene(),
-                    t.lab_back()
-                ))
-                .style(Style::new().fg(MUTED)),
-                foot,
-            );
-            self.buttons.clear();
-            return;
-        }
-
         r.draw_body(frame, content, &mut self.view);
         if r.draft.focused {
             frame.render_widget(
@@ -616,8 +617,9 @@ impl Lab {
         } else {
             String::new()
         };
-        if !rname.is_empty() {
-            strip.button(Char('/'), format!("  {rname}    "), false);
+        strip.button(F(8), format!(" F8 {}  ", t.lab_catalog()), false);
+        if !rname.is_empty() && w >= 88 {
+            strip.button(Char('/'), format!(" {rname}   "), false);
         }
         for i in [1, 2, 3, 0] {
             let name = styles()[i];

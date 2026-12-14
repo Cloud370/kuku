@@ -26,6 +26,7 @@ use credential::stage_key_with_sync;
 
 type EnvironmentLookup<'a> = &'a (dyn Fn(&str) -> Result<String, VarError> + Sync);
 
+#[cfg_attr(feature = "ui-lab", derive(Default))]
 pub(super) struct Settings {
     pub(super) config_path: PathBuf,
     pub(super) data_dir: PathBuf,
@@ -42,6 +43,14 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    #[cfg(feature = "ui-lab")]
+    pub(super) fn preview() -> Self {
+        Self {
+            config_path: "/example/config.toml".into(),
+            ..Self::default()
+        }
+    }
+
     pub(super) async fn load(options: ConnectionOptions) -> io::Result<Self> {
         let environment = |name: &str| std::env::var(name);
         Self::load_with_lookup(options, &environment).await

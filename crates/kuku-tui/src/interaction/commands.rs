@@ -55,7 +55,7 @@ impl Invocation {
 }
 
 impl App {
-    pub(super) fn command_menu(&mut self) {
+    pub(crate) fn command_menu(&mut self) {
         self.picker(PickerKind::Commands, Choice::commands())
             .query
             .set_text("/".into());
