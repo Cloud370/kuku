@@ -134,14 +134,20 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
-    pub fn open(example: Option<Example>, replay: Option<usize>) -> Self {
-        let index = example
-            .and_then(|e| EXAMPLES.iter().position(|x| x.part == e.part))
-            .or(replay)
-            .unwrap_or(0);
+    pub fn component(example: Example) -> Self {
         Self {
-            stories: replay.is_some(),
+            index: EXAMPLES
+                .iter()
+                .position(|x| x.part == example.part)
+                .unwrap_or(0),
+            ..Self::default()
+        }
+    }
+
+    pub fn replay(index: usize) -> Self {
+        Self {
             index,
+            stories: true,
             ..Self::default()
         }
     }

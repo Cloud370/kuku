@@ -4,10 +4,10 @@ Use [Testing](testing.md) to select the routine checks. Run the recipes below on
 
 ## TUI lab
 
-Run the lab without arguments to open the offline catalog. Tab switches between interactive components and conversation replays. Type a component, scene or tool name to search both groups. Use ↑↓ and Enter or click a row. F8 opens the catalog again without taking over the composer’s typing keys. Use a stable ID with `--scene` to start on one example. Only replays accept `--frame`.
+Start with `kuku lab` to read the offline `review` conversation in the Conversation layout. F8 opens the catalog at the current item. Tab switches between interactive components and replays. Type to search both groups by name, ID or tool. Use ↑↓ and Enter or click a row. Esc returns to the current example. Use a stable ID with `--scene` to start on one example. Only replays accept `--frame`.
 
 ```bash
-cargo run --locked -p kuku-app --features ui-lab -- lab --scene stream --frame 18 --style 3
+cargo run --locked -p kuku-app --features ui-lab -- lab
 ```
 
 Use `target/debug/kuku lab` for further previews from the same build. Omit `--frame` to see the completed scene. The counter starts at 1. Use `--scene review` for a failed call followed by recovery, `scripts` for nested `run_js` operations, `stream` for partial Markdown, `agents` for a delegation, and `files` for changes and conflicts. Press `/` to find all scenes by ID, title, tool or script operation.
@@ -15,19 +15,19 @@ Use `target/debug/kuku lab` for further previews from the same build. Omit `--fr
 | Compare | Controls |
 | --- | --- |
 | Playback | `←` `→` change scene, `R` replays, Space plays or pauses, `[` `]` move one frame, `Q` exits |
-| Layout | `1` Flow uses concise action labels, `2` Terminal shows the commands and calls, `3` Reader folds routine work, `0` shows the native transcript. Switching pauses playback. |
+| Layout | F9 opens **Compare styles** in the same row. Use ←→ or click to preview the same frame, Enter to apply or Esc to cancel. Playback pauses. The `--style` values are `1` Conversation, `2` Commands and scripts, `3` Fold routine steps and `0` Current client. |
 | Details | Click a tool or use ↑↓ or Tab to select it and Enter to toggle it. Use PgUp/PgDn or the wheel to read the surrounding conversation. `A` expands or collapses all. Press `?` to show the shortcuts below the conversation. |
-| Color | `C` swaps Sea Salt and Graphite. `P` compares the same frame in both colors. Pick `1` or `2` or press Esc to return. `T` switches light and dark, `D` cycles terminal depth and `L` switches labels. |
+| Color | `C` swaps Sea Salt and Graphite. `P` compares the same frame in both colors. Pick `1` or `2` or press Esc to return. `T` switches light and dark, `D` cycles terminal depth and F10 switches labels. |
 
-For a real conversation, start `target/debug/kuku lab --live` from the intended workspace with the usual [connection options](../reference/cli.md). This uses the normal client, model, permissions and history. Sending a prompt can incur charges and execute tools. F8 cycles layouts, F9 restores the native transcript, F10 toggles details and Alt+C or Alt+T previews colors. The lab only changes the display. It never saves these choices to user settings. Use F9 to navigate the full history and open retained outputs.
+For a real conversation, start `target/debug/kuku lab --live` from the intended workspace with the usual [connection options](../reference/cli.md). The normal client, model, permissions and history apply. Sending a prompt can incur charges and execute tools. F9 opens the same style selector. Choose Current client for full history and retained outputs. Alt+O toggles details in the experimental layouts. Alt+C and Alt+T preview colors. The selector consumes the confirmation key and never submits the draft or restarts a request. These choices last only for this run.
 
-One click or Enter reveals the result or failure reason, followed by the script or command. Use the same code layout in tool details and Markdown. In Flow, keep the state next to the tool name on the conversation background. Leave one empty row between the heading, result and source. Frame only the multiline code, sized for its contents and the available space. A short shell command uses a prompt on the text baseline. Terminal adds line numbers. Reader uses light horizontal rules. Keep single commands compact and omit the single-line count. Keep the tool heading, state and diagnostic visible once. Opening and closing details keeps the selected line in place when space allows. Expand two calls, close the first and check that the other stays open.
+One click or Enter reveals the result or failure reason, followed by the script or command. Use the same code layout in tool details and Markdown. In Conversation, keep the state next to the tool name on the conversation background. Leave one empty row between the heading, result and source. Frame only the multiline code, sized for its contents and the available space. A short shell command uses a prompt on the text baseline. Commands and scripts shows tool IDs, the actual command, script previews and line numbers. Fold routine steps groups unremarkable calls and keeps ongoing work, failures and file changes visible. Keep single commands compact and omit the single-line count. Keep the tool heading, state and diagnostic visible once. Opening and closing details keeps the selected line in place when space allows. Expand two calls, close the first and check that the other stays open.
 
 Click the composer or press E to try a draft in replay. Enter inserts a line and Esc returns to the controls. The draft stays in memory until exit and cannot submit a request. Switch scenes and layouts to check that the draft is still there.
 
 ### Interactive components
 
-Try `--scene sidebar` for Agent selection, resizing and Jobs, `--scene model` for model search, `--scene setup` for the language and provider screens, or `--scene question` for a decision above an existing draft. Use the ordinary controls within the component. F9 resets the example, F10 changes the interface language, Alt+C and Alt+T change the palette and lightness, and Alt+P changes the color depth. Return to the catalog with F8. Leaving the catalog with Esc resumes the current example.
+Try `--scene sidebar` for Agent selection, resizing and Jobs, `--scene model` for model search, `--scene setup` for the language and provider screens, or `--scene question` for a decision above an existing draft. Use the ordinary controls within the component. Alt+R resets the example, F10 changes the interface language, Alt+C and Alt+T change the palette and lightness, and Alt+P changes the color depth. Return to the catalog with F8. Leaving the catalog with Esc resumes the current example.
 
 An offline component mounts the production view with fictional data in memory. It has no connection, user configuration, credential entry, probe, clipboard or effect executor. A write or submission stops at the preview boundary. Keep this boundary when adding an example. Register the ID, localize its name, reuse the actual view and input handling, and supply only the missing facts. Leave a direct path to the example in the catalog. Live conversations do not load these examples.
 

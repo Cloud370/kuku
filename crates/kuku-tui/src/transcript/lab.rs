@@ -7,6 +7,8 @@ mod draft;
 mod fixtures;
 mod layout;
 mod scenes;
+mod styles;
+pub(crate) use styles::WorkspaceView;
 #[cfg(test)]
 mod tests;
 
@@ -14,15 +16,14 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use std::io;
 use std::time::{Duration, Instant};
 
 use super::Transcript;
-use crate::app::Address;
 use crate::i18n::{Locale, ui};
-use crate::theme::{ACCENT, MUTED, PANEL, Palette, SIDEBAR, WARNING, emphasis};
+use crate::theme::{ACCENT, MUTED, PANEL, Palette, SIDEBAR, emphasis};
 use catalog::{Catalog, Destination, EXAMPLES};
 use components::Preview;
 use layout::Viewer;
@@ -160,11 +161,10 @@ impl Replay {
 }
 
 pub(crate) struct Lab {
-    replay: Option<Replay>,
+    replay: Replay,
     catalog: Option<Catalog>,
     preview: Option<Box<Preview>>,
     view: Viewer,
-    address: Option<Address>,
     locale: Locale,
     colors: colors::Colors,
     baseline: Palette,
@@ -173,36 +173,22 @@ pub(crate) struct Lab {
 }
 
 impl Lab {
-    pub(crate) fn new(
-        live: bool,
-        id: Option<&str>,
-        frame: Option<usize>,
-        style: u8,
-    ) -> io::Result<Self> {
+    pub(crate) fn new(id: Option<&str>, frame: Option<usize>, style: u8) -> io::Result<Self> {
         let example = EXAMPLES.iter().copied().find(|e| Some(e.id) == id);
         if example.is_some() && frame.is_some() {
             return Err(invalid(ui().lab_no_frame().into()));
         }
         Ok(Self {
             preview: example.map(|e| Locale::Zh.using(|| Preview::new(e))),
-            catalog: (!live && id.is_none() && frame.is_none()).then(Catalog::default),
-            replay: if live {
-                None
-            } else {
-                Some(Locale::Zh.using(|| Replay::new(id.filter(|_| example.is_none()), frame))?)
-            },
+            catalog: None,
+            replay: Locale::Zh.using(|| Replay::new(id.filter(|_| example.is_none()), frame))?,
             view: Viewer::new(style),
-            address: None,
             locale: Locale::Zh,
             colors: colors::Colors::default(),
             baseline: Palette::default(),
             help: false,
             buttons: Vec::new(),
         })
-    }
-
-    pub(crate) fn live_palette(&self) -> Option<&Palette> {
-        self.colors.preview.as_ref()
     }
 
     pub(crate) fn next_frame(&self) -> Option<Duration> {
@@ -213,7 +199,6 @@ impl Lab {
             return preview.refresh.then_some(Duration::ZERO);
         }
         self.replay
-            .as_ref()?
             .deadline
             .map(|d| d.saturating_duration_since(Instant::now()))
     }
@@ -223,7 +208,7 @@ impl Lab {
             preview.refresh = false;
             return;
         }
-        let r = self.replay.as_mut().expect("offline playback");
+        let r = &mut self.replay;
         self.locale.using(|| r.seek(r.cursor + 1));
         r.schedule();
     }
@@ -233,52 +218,53 @@ impl Lab {
     }
 
     fn open_catalog(&mut self) {
-        let r = self.replay.as_mut().unwrap();
+        let r = &mut self.replay;
         r.deadline = None;
         self.help = false;
         self.colors.compare = false;
-        self.catalog = Some(Catalog::open(
-            self.preview.as_ref().map(|p| p.example),
-            None,
-        ));
+        self.catalog = Some(match &self.preview {
+            Some(preview) => Catalog::component(preview.example),
+            None => Catalog::replay(r.index),
+        });
     }
 
     fn sample_input(&mut self, input: &Event, screen: &ratatui::buffer::Buffer) -> bool {
         use KeyCode::*;
-        let key = match input {
-            Event::Key(k) if k.kind != KeyEventKind::Release => {
-                if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == Char('c') {
-                    return false;
-                }
-                (k.modifiers.is_empty()
-                    || k.modifiers == KeyModifiers::ALT && self.preview.is_some())
-                .then_some(k.code)
-            }
-            Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
-                let point = Position::new(m.column, m.row);
-                self.buttons
-                    .iter()
-                    .find(|(area, _)| area.contains(point))
-                    .map(|(_, k)| *k)
-            }
-            _ => None,
-        };
+        if matches!(input,Event::Key(k) if k.kind != KeyEventKind::Release && k.modifiers.contains(KeyModifiers::CONTROL) && k.code == Char('c'))
+        {
+            return false;
+        }
+        let key = styles::control(input, &self.buttons);
+        if self.view.comparing() {
+            self.view.compare(key);
+            return true;
+        }
         if key == Some(F(10)) {
             self.toggle_locale();
             return true;
         }
         if let Some(catalog) = &mut self.catalog {
-            let r = self.replay.as_mut().unwrap();
+            let r = &mut self.replay;
             if let Some(dest) = catalog.input(input, &r.scenes) {
                 self.catalog = None;
                 match dest {
                     Destination::Close => {}
                     Destination::Replay(i) => {
                         self.preview = None;
-                        r.change(i);
-                        self.view.reset();
+                        if i != r.index {
+                            r.change(i);
+                            self.view.reset();
+                        }
                     }
-                    Destination::Example(e) => self.preview = Some(Preview::new(e)),
+                    Destination::Example(e) => {
+                        if self
+                            .preview
+                            .as_ref()
+                            .is_none_or(|p| p.example.part != e.part)
+                        {
+                            self.preview = Some(Preview::new(e));
+                        }
+                    }
                 }
             }
             return true;
@@ -287,17 +273,25 @@ impl Lab {
             self.open_catalog();
             return true;
         }
+        if !self.colors.compare
+            && self.preview.as_ref().is_none_or(|p| p.has_conversation())
+            && self.view.compare(key)
+        {
+            self.replay.deadline = None;
+            self.help = false;
+            return true;
+        }
         let Some(preview) = &mut self.preview else {
             return self.story_input(input);
         };
-        if key == Some(F(9)) {
-            self.preview = Some(Preview::new(preview.example));
-            return true;
-        }
         if matches!(input, Event::Mouse(_))
             || matches!(input, Event::Key(k) if k.modifiers == KeyModifiers::ALT)
         {
             match key {
+                Some(Char('r')) => {
+                    self.preview = Some(Preview::new(preview.example));
+                    return true;
+                }
                 Some(Char('p')) => return self.colors.input(Char('d')),
                 Some(k @ Char('c' | 't')) => return self.colors.input(k),
                 _ => {}
@@ -318,7 +312,7 @@ impl Lab {
         if let Some(preview) = &mut self.preview {
             preview.language(self.locale);
         }
-        let r = self.replay.as_mut().unwrap();
+        let r = &mut self.replay;
         let cursor = r.cursor;
         r.cursor = 0;
         r.transcript = Transcript::default();
@@ -328,7 +322,7 @@ impl Lab {
 
     fn story_input(&mut self, input: &Event) -> bool {
         use KeyCode::*;
-        let r = self.replay.as_mut().unwrap();
+        let r = &mut self.replay;
         if !self.colors.compare && r.draft.input(input) {
             r.deadline = None;
             self.help = false;
@@ -372,10 +366,7 @@ impl Lab {
             return true;
         }
         if self.colors.compare
-            && !matches!(
-                key,
-                Char('q' | 'l') | Up | Down | PageUp | PageDown | Home | End
-            )
+            && !matches!(key, Char('q') | Up | Down | PageUp | PageDown | Home | End)
         {
             return true;
         }
@@ -390,19 +381,12 @@ impl Lab {
                 self.help = !self.help;
                 r.deadline = None;
             }
-            Esc | Char('q') => return false,
-            Char(c @ '0'..='3') => {
-                r.deadline = None;
-                self.view.change(c as u8 - b'0');
-            }
+            Char('q') => return false,
+            Esc | Char('/') => self.open_catalog(),
             Left | Right => {
                 let n = r.scenes.len();
                 r.change((r.index + if key == Right { 1 } else { n - 1 }) % n);
                 self.view.reset();
-            }
-            Char('/') => {
-                r.deadline = None;
-                self.catalog = Some(Catalog::open(None, Some(r.index)));
             }
             Char(' ' | 'r') => {
                 if key == Char('r') || r.deadline.is_none() {
@@ -423,7 +407,6 @@ impl Lab {
                 });
                 self.view.follow();
             }
-            Char('l') => self.toggle_locale(),
             Up | Down if !self.colors.compare && self.view.can_select() => {
                 r.deadline = None;
                 self.view.key(if key == Up { BackTab } else { Tab }, None);
@@ -436,96 +419,15 @@ impl Lab {
         true
     }
 
-    pub(crate) fn live_input(&mut self, event: &Event) -> bool {
-        match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                match key.code {
-                    KeyCode::Char('c') if key.modifiers == KeyModifiers::ALT => self.colors.cycle(),
-                    KeyCode::Char('t') if key.modifiers == KeyModifiers::ALT => {
-                        self.colors.switch_light()
-                    }
-                    KeyCode::F(8) => self.view.change(self.view.style % 3 + 1),
-                    KeyCode::F(9) => self.view.change(0),
-                    KeyCode::F(10) if self.view.style != 0 => {
-                        self.view.key(KeyCode::Char('a'), None)
-                    }
-                    _ => return false,
-                }
-                true
-            }
-            Event::Mouse(m) if self.view.style != 0 => self.view.live_mouse(m),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn live_header(&mut self, frame: &mut Frame<'_>, area: Rect) -> Rect {
-        let [bar, body] =
-            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-        let t = ui();
-        let line = Line::from(vec![
-            Span::styled(
-                format!(" UI LAB  ·  {}   ", t.lab_live()),
-                emphasis(WARNING),
-            ),
-            Span::styled(
-                format!(
-                    "{} {}   ",
-                    self.view.style,
-                    styles()[self.view.style as usize]
-                ),
-                emphasis(ACCENT),
-            ),
-            Span::raw(format!(
-                "F8 {}   F9 {}   Alt+C {}   Alt+T {}   F10 {}",
-                t.lab_style(),
-                t.lab_original(),
-                if self.colors.preview.is_some() {
-                    self.colors.name()
-                } else {
-                    t.lab_palette()
-                },
-                if self.colors.light {
-                    t.lab_light()
-                } else {
-                    t.lab_dark()
-                },
-                self.view.all_label()
-            )),
-        ]);
-        frame.render_widget(
-            Paragraph::new(line).style(Style::new().fg(MUTED).bg(PANEL)),
-            bar,
-        );
-        body
-    }
-
-    pub(crate) fn draw_live(
-        &mut self,
-        frame: &mut Frame<'_>,
-        body: Rect,
-        transcript: &mut Transcript,
-        active: &Address,
-    ) -> bool {
-        if self.address.as_ref() != Some(active) {
-            self.address = Some(active.clone());
-            self.view.reset();
-        }
-        if self.view.style == 0 || transcript.recent.records.is_empty() {
-            return false;
-        }
-        self.view.draw(frame, body, transcript);
-        true
-    }
-
     pub(crate) fn draw_sample(&mut self, frame: &mut Frame<'_>) {
         self.locale.using(|| {
             self.buttons.clear();
             if let Some(catalog) = &mut self.catalog {
-                catalog.draw(frame, &self.replay.as_ref().unwrap().scenes);
+                catalog.draw(frame, &self.replay.scenes);
             } else if let Some(preview) = &mut self.preview {
-                preview.draw(frame, &self.colors, &mut self.buttons);
+                preview.draw(frame, &self.view, &self.colors, &mut self.buttons);
             } else if self.colors.compare {
-                let r = self.replay.as_mut().expect("offline comparison");
+                let r = &mut self.replay;
                 self.colors
                     .board(frame, &mut self.view, r, &mut self.buttons);
                 return;
@@ -542,7 +444,7 @@ impl Lab {
 
     fn draw(&mut self, frame: &mut Frame<'_>) {
         use KeyCode::*;
-        let r = self.replay.as_mut().expect("offline replay");
+        let r = &mut self.replay;
         let area = frame.area();
         let t = ui();
         let w = area.width;
@@ -558,6 +460,13 @@ impl Lab {
         ])
         .areas(area);
         r.draw_body(frame, content, &mut self.view);
+        if self.view.comparing() {
+            styles::chooser(
+                &mut Strip::new(frame, foot, &mut self.buttons, SIDEBAR),
+                self.view.style,
+            );
+            return;
+        }
         if r.draft.focused {
             frame.render_widget(
                 Paragraph::new(format!("  {}", t.lab_editing()))
@@ -581,7 +490,7 @@ impl Lab {
                 (Right, "←→", t.lab_scene()),
                 (Char(']'), "[]", t.lab_step()),
                 (Char('r'), "R", t.lab_replay()),
-                (Char('/'), "/", t.lab_find()),
+                (Char('c'), "C", self.colors.name()),
                 (Tab, "↑↓/Tab", t.lab_select()),
                 (Enter, "Enter", t.lab_inspect()),
                 (Char('a'), "A", self.view.all_label()),
@@ -589,7 +498,7 @@ impl Lab {
                 (Char('p'), "P", t.lab_compare()),
                 (Char('t'), "T", mode),
                 (Char('d'), "D", self.colors.depth_label()),
-                (Char('l'), "L", locale),
+                (F(10), "F10", locale),
             ];
             let count = if w < 80 { 2 } else { 4 };
             frame.buffer_mut().set_style(keys, Style::new().bg(PANEL));
@@ -610,38 +519,8 @@ impl Lab {
             }
         }
         let mut strip = Strip::new(frame, foot, &mut self.buttons, SIDEBAR);
-        let rname = if w >= 132 {
-            format!("{}   {}", t.lab_offline(), r.scene().id)
-        } else if w > 67 {
-            r.scene().id.to_owned()
-        } else {
-            String::new()
-        };
         strip.button(F(8), format!(" F8 {}  ", t.lab_catalog()), false);
-        if !rname.is_empty() && w >= 88 {
-            strip.button(Char('/'), format!(" {rname}   "), false);
-        }
-        for i in [1, 2, 3, 0] {
-            let name = styles()[i];
-            let text = if w >= 72 {
-                format!(" {i} {name}  ")
-            } else {
-                format!(" {i} ")
-            };
-            strip.button(
-                Char(char::from(b'0' + i as u8)),
-                text,
-                self.view.style as usize == i,
-            );
-        }
-        if w >= 38 {
-            strip.button(Char('c'), format!("  C {}  ", self.colors.name()), false);
-        }
-        if w >= 114 {
-            strip.button(Char('p'), format!("  P {}  ", t.lab_compare()), false);
-        }
-        let help = format!("  ? {}  ", t.lab_help());
-        let quit = format!(" Q {}  ", t.lab_exit());
+        strip.button(F(9), format!(" F9 {}  ", t.lab_style()), false);
         let n = r.scene().steps.len();
         let play = if r.deadline.is_some() {
             t.lab_pause()
@@ -650,49 +529,34 @@ impl Lab {
         } else {
             t.lab_play()
         };
-        let mut right = vec![(Char('?'), help)];
-        if w >= 40 {
-            right.push((Char('q'), quit));
-        }
-        for (key, label) in [
-            (Char(' '), format!(" Space {play} ")),
-            (
-                Char(']'),
-                format!("  {} {}/{n}   ", t.lab_frame(), r.cursor),
+        let right = format!("  ? {}  ", t.lab_help());
+        let play = format!(" Space {play}  ");
+        let reserve = Line::raw(&right).width() + Line::raw(&play).width();
+        let counter = format!("{} {}/{n}", t.lab_frame(), r.cursor);
+        let scene = r.scene();
+        let current = &styles::names()[self.view.style as usize];
+        for label in [
+            format!(
+                "  {}  ·  {}  ·  {}  ·  {counter}  ",
+                t.lab_offline(),
+                scene.id,
+                current
             ),
-            (Char('/'), format!("  / {}  ", t.lab_scene())),
+            format!("  {}  ·  {counter}  ", scene.id),
+            format!("  {counter}  "),
         ] {
-            let size: usize = right
-                .iter()
-                .map(|(_, s)| Line::raw(s.as_str()).width())
-                .sum();
-            if size + Line::raw(label.as_str()).width() > usize::from(strip.space.width) {
+            if Line::raw(&label).width() + reserve <= usize::from(strip.space.width) {
+                strip.button(Char('/'), label, false);
                 break;
             }
-            right.insert(0, (key, label));
         }
-        let size: usize = right
-            .iter()
-            .map(|(_, s)| Line::raw(s.as_str()).width())
-            .sum();
-        let free = usize::from(strip.space.width).saturating_sub(size);
-        if free > 0 {
-            strip.label(" ".repeat(free), MUTED);
+        let gap = usize::from(strip.space.width).saturating_sub(reserve);
+        strip.label(" ".repeat(gap), MUTED);
+        if usize::from(strip.space.width) >= reserve {
+            strip.button(Char(' '), play, false);
         }
-        for (key, label) in right {
-            strip.button(key, label, false);
-        }
+        strip.button(Char('?'), right, false);
     }
-}
-
-fn styles() -> [&'static str; 4] {
-    let t = ui();
-    [
-        t.lab_original(),
-        t.lab_flow(),
-        t.lab_terminal(),
-        t.lab_reader(),
-    ]
 }
 
 /// Draw and hit-test exactly the same terminal cells, including full-width labels.

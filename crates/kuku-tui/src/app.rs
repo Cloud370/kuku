@@ -412,7 +412,7 @@ impl Modal {
 
 pub(crate) struct App {
     #[cfg(feature = "ui-lab")]
-    pub(crate) lab: Option<Box<crate::transcript::lab::Lab>>,
+    pub(crate) lab: Option<Box<crate::transcript::lab::WorkspaceView>>,
     pub(crate) sidebar: crate::ui::sidebar::Sidebar,
     pub(crate) background: background_jobs::Browser,
     pub(crate) palette: crate::theme::Palette,

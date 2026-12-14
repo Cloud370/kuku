@@ -127,7 +127,13 @@ fn press(lab: &mut Lab, key: KeyCode) {
 #[test]
 fn catalog_separates_components_from_replays_and_keeps_the_active_filter() {
     use KeyCode::*;
-    let mut lab = Lab::new(false, None, None, 1).unwrap();
+    let mut lab = Lab::new(None, None, 1).unwrap();
+    let initial = screen(&mut lab, 140, 45);
+    assert!(initial.contains("F9 对比样式") && initial.contains("运行报告测试"));
+    assert!(!initial.contains("命令与脚本") && !initial.contains("当前客户端"));
+    press(&mut lab, F(8));
+    assert!(screen(&mut lab, 100, 32).contains("› 失败定位与恢复"));
+    press(&mut lab, Tab);
     assert!(screen(&mut lab, 100, 32).contains("sidebar"));
     for c in "model".chars() {
         press(&mut lab, Char(c));
@@ -142,30 +148,50 @@ fn catalog_separates_components_from_replays_and_keeps_the_active_filter() {
     let en = screen(&mut lab, 128, 38);
     assert!(en.contains("deepseek-flash") && en.contains("Current"));
     assert!(!en.contains("新会话默认") && !en.contains("gpt-6.1-terra"));
-    press(&mut lab, F(9));
+    assert!(lab.input(
+        &Event::Key(crossterm::event::KeyEvent::new(
+            Char('r'),
+            KeyModifiers::ALT
+        )),
+        &ratatui::buffer::Buffer::empty(Rect::ZERO)
+    ));
     assert!(screen(&mut lab, 128, 38).contains("gpt-6.1-terra"));
-    assert!(Lab::new(false, Some("model"), Some(1), 1).is_err());
+    assert!(Lab::new(Some("model"), Some(1), 1).is_err());
 }
 
 #[test]
 fn provider_preview_stops_before_resolving_credentials() {
-    let mut lab = Lab::new(false, Some("providers"), None, 1).unwrap();
+    let mut lab = Lab::new(Some("providers"), None, 1).unwrap();
     press(&mut lab, KeyCode::F(10));
     press(&mut lab, KeyCode::Enter);
     assert!(screen(&mut lab, 120, 38).contains(Locale::En.lab_limited()));
     assert!(lab.next_frame().is_none());
 }
 
+fn select_style(lab: &mut Lab, style: char) {
+    press(lab, KeyCode::F(9));
+    press(lab, KeyCode::Char(style));
+    press(lab, KeyCode::Enter);
+}
+
 #[test]
 fn compare_same_frame_in_every_layout_and_step_backward() {
-    let mut lab = Lab::new(false, Some("stream"), Some(18), 1).unwrap();
+    let mut lab = Lab::new(Some("stream"), Some(18), 1).unwrap();
+    let initial = screen(&mut lab, 145, 46);
+    press(&mut lab, KeyCode::Char('2'));
+    assert_eq!(lab.view.style, 1);
+    press(&mut lab, KeyCode::F(9));
+    press(&mut lab, KeyCode::Right);
+    assert!(screen(&mut lab, 145, 46).contains("› 命令与脚本"));
+    press(&mut lab, KeyCode::Esc);
+    assert_eq!(initial, screen(&mut lab, 145, 46));
     let mut views = BTreeSet::new();
     for style in ['0', '1', '2', '3'] {
-        press(&mut lab, KeyCode::Char(style));
+        select_style(&mut lab, style);
         let text = screen(&mut lab, 145, 46);
         assert!(text.contains("DictReader"), "{style} lost streaming code");
         views.insert(text);
-        assert_eq!(lab.replay.as_ref().unwrap().cursor, 18);
+        assert_eq!(lab.replay.cursor, 18);
     }
     assert_eq!(views.len(), 4);
     let text = screen(&mut lab, 145, 46);
@@ -175,14 +201,14 @@ fn compare_same_frame_in_every_layout_and_step_backward() {
     press(&mut lab, KeyCode::Char(' '));
     assert!(lab.next_frame().is_some());
     lab.advance();
-    press(&mut lab, KeyCode::Char('1'));
+    select_style(&mut lab, '1');
     assert!(lab.next_frame().is_none());
-    assert_eq!(lab.replay.as_ref().unwrap().cursor, 19);
+    assert_eq!(lab.replay.cursor, 19);
 }
 
 #[test]
 fn offline_catalog_and_live_input_have_separate_ownership() {
-    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    let mut lab = Lab::new(Some("review"), None, 1).unwrap();
     let text = screen(&mut lab, 160, 65);
     assert!(text.contains("read_output") && text.contains("run_js"));
     for c in "/edit_file".chars() {
@@ -190,16 +216,15 @@ fn offline_catalog_and_live_input_have_separate_ownership() {
     }
     assert!(screen(&mut lab, 130, 25).contains("files"));
     press(&mut lab, KeyCode::Enter);
-    assert_eq!(lab.replay.as_ref().unwrap().scene().id, "files");
+    assert_eq!(lab.replay.scene().id, "files");
     let files = screen(&mut lab, 132, 64);
     assert!(files.contains("+1") && files.contains("-1"), "{files}");
     for c in "/append_output".chars() {
         press(&mut lab, KeyCode::Char(c));
     }
     press(&mut lab, KeyCode::Enter);
-    assert_eq!(lab.replay.unwrap().scene().id, "scripts");
-    let mut live = Lab::new(true, None, None, 1).unwrap();
-    assert!(live.replay.is_none());
+    assert_eq!(lab.replay.scene().id, "scripts");
+    let mut live = WorkspaceView::live(1);
     for key in [
         KeyCode::Char('1'),
         KeyCode::Char(' '),
@@ -210,25 +235,26 @@ fn offline_catalog_and_live_input_have_separate_ownership() {
     ] {
         assert!(!live.live_input(&Event::Key(key.into())));
     }
-    assert!(live.live_input(&Event::Key(KeyCode::F(8).into())));
+    for key in [KeyCode::F(9), KeyCode::Right, KeyCode::Enter] {
+        assert!(live.live_input(&Event::Key(key.into())));
+    }
     assert_eq!(live.view.style, 2);
-    assert!(live.live_input(&Event::Key(KeyCode::F(9).into())));
-    assert_eq!(live.view.style, 0);
+    assert!(!live.live_input(&Event::Key(KeyCode::Enter.into())));
 }
 
 #[test]
 fn every_scene_renders_expanded_and_compact() {
-    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
-    for _ in 0..lab.replay.as_ref().unwrap().scenes.len() {
+    let mut lab = Lab::new(Some("review"), None, 1).unwrap();
+    for _ in 0..lab.replay.scenes.len() {
         for style in ['0', '1', '2', '3'] {
-            press(&mut lab, KeyCode::Char(style));
+            select_style(&mut lab, style);
             let _ = screen(&mut lab, 38, 12);
             press(&mut lab, KeyCode::Char('a'));
             let _ = screen(&mut lab, 120, 42);
             press(&mut lab, KeyCode::Char('a'));
             press(&mut lab, KeyCode::Char('t'));
             press(&mut lab, KeyCode::Char('d'));
-            press(&mut lab, KeyCode::Char('l'));
+            press(&mut lab, KeyCode::F(10));
         }
         press(&mut lab, KeyCode::Right);
     }
@@ -236,11 +262,11 @@ fn every_scene_renders_expanded_and_compact() {
 
 #[test]
 fn compare_colors_preserves_the_tool_and_the_current_frame() {
-    let mut lab = Lab::new(false, Some("agents"), None, 3).unwrap();
+    let mut lab = Lab::new(Some("agents"), None, 3).unwrap();
     let original = screen(&mut lab, 143, 50);
     assert!(original.contains("@tests  ·  消息") && original.contains("@tests  ·  失败"));
     assert!(!original.contains("原始结果"));
-    let cursor = lab.replay.as_ref().unwrap().cursor;
+    let cursor = lab.replay.cursor;
     for i in 1..=2 {
         press(&mut lab, KeyCode::Char('p'));
         let board = screen(&mut lab, 143, 50);
@@ -253,7 +279,7 @@ fn compare_colors_preserves_the_tool_and_the_current_frame() {
         let chosen = screen(&mut lab, 143, 50);
         assert!(chosen.contains("@audit") && chosen.contains("job-19"));
         assert_eq!(lab.view.style, 3);
-        assert_eq!(lab.replay.as_ref().unwrap().cursor, cursor);
+        assert_eq!(lab.replay.cursor, cursor);
     }
     press(&mut lab, KeyCode::Char('p'));
     let _ = screen(&mut lab, 40, 12);
@@ -267,7 +293,7 @@ fn compare_colors_preserves_the_tool_and_the_current_frame() {
 
 #[test]
 fn comparison_wraps_the_entire_reply_identically_in_both_columns() {
-    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    let mut lab = Lab::new(Some("review"), None, 1).unwrap();
     press(&mut lab, KeyCode::Char('p'));
     let mut term = Terminal::new(TestBackend::new(145, 64)).unwrap();
     term.draw(|frame| lab.draw_sample(frame)).unwrap();
@@ -286,7 +312,7 @@ fn comparison_wraps_the_entire_reply_identically_in_both_columns() {
 
 #[test]
 fn prompts_are_continuous_and_replies_have_no_header_or_box() {
-    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    let mut lab = Lab::new(Some("review"), None, 1).unwrap();
     let mut term = Terminal::new(TestBackend::new(146, 52)).unwrap();
     term.draw(|frame| lab.locale.using(|| lab.draw(frame)))
         .unwrap();
@@ -310,7 +336,7 @@ fn prompts_are_continuous_and_replies_have_no_header_or_box() {
 #[test]
 fn opening_a_call_separates_the_result_and_frames_only_the_source() {
     use crate::theme::{BACKGROUND, CODE_BACKGROUND};
-    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    let mut lab = Lab::new(Some("review"), None, 1).unwrap();
     let _ = screen(&mut lab, 146, 56);
     for _ in 0..5 {
         press(&mut lab, KeyCode::Tab);
@@ -369,7 +395,7 @@ fn opening_a_call_separates_the_result_and_frames_only_the_source() {
 
 #[test]
 fn calls_expand_independently_and_keep_their_headers_in_place() {
-    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    let mut lab = Lab::new(Some("review"), None, 1).unwrap();
     let snapshot = |lab: &mut Lab| screen(lab, 135, 40);
     let row = |text: &str, label: &str| text.lines().position(|l| l.contains(label)).unwrap();
     let _ = snapshot(&mut lab);
@@ -390,7 +416,7 @@ fn calls_expand_independently_and_keep_their_headers_in_place() {
     assert_eq!(row(&before, upper), row(&both, upper));
     assert!(both.contains("matches.output_ref") && both.contains("\"total\""));
     for style in ['2', '3', '1'] {
-        press(&mut lab, KeyCode::Char(style));
+        select_style(&mut lab, style);
         let text = snapshot(&mut lab);
         assert!(
             text.contains("tools.search_text") && text.contains("tools.read_file"),
@@ -407,9 +433,9 @@ fn calls_expand_independently_and_keep_their_headers_in_place() {
 
 #[test]
 fn offline_editor_owns_shortcuts_and_keeps_the_draft_across_views() {
-    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    let mut lab = Lab::new(Some("review"), None, 1).unwrap();
     let _ = screen(&mut lab, 128, 38);
-    let cursor = lab.replay.as_ref().unwrap().cursor;
+    let cursor = lab.replay.cursor;
     press(&mut lab, KeyCode::Char('e'));
     for c in "i 3?/q".chars() {
         press(&mut lab, KeyCode::Char(c));
@@ -426,9 +452,9 @@ fn offline_editor_owns_shortcuts_and_keeps_the_draft_across_views() {
             && editing.contains("Enter 换行")
     );
     assert_eq!(lab.view.style, 1);
-    assert_eq!(lab.replay.as_ref().unwrap().cursor, cursor);
+    assert_eq!(lab.replay.cursor, cursor);
     press(&mut lab, KeyCode::Esc);
-    press(&mut lab, KeyCode::Char('2'));
+    select_style(&mut lab, '2');
     press(&mut lab, KeyCode::Right);
     assert!(screen(&mut lab, 85, 29).contains("保留草稿"));
     press(&mut lab, KeyCode::Char('p'));

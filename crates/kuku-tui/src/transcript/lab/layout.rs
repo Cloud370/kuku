@@ -60,6 +60,7 @@ struct Doc {
 #[derive(Default)]
 pub(super) struct Viewer {
     pub style: u8,
+    comparison: Option<(u8, Option<usize>)>,
     main: Scroll,
     hits: Vec<(Rect, Target)>,
     calls: Vec<Key>,
@@ -87,7 +88,39 @@ impl Viewer {
         self.docs.clear();
     }
 
+    pub fn comparing(&self) -> bool {
+        self.comparison.is_some()
+    }
+
+    pub fn compare(&mut self, key: Option<KeyCode>) -> bool {
+        use KeyCode::*;
+        let Some((original, top)) = self.comparison else {
+            if key != Some(F(9)) {
+                return false;
+            }
+            self.comparison = Some((self.style, self.main.top));
+            return true;
+        };
+        match key {
+            Some(Esc | F(9)) => {
+                self.change(original);
+                self.main.top = top;
+                self.pin = None;
+                self.comparison = None;
+            }
+            Some(Enter) => self.comparison = None,
+            Some(Left | Up | BackTab) => self.change((self.style + 3) % 4),
+            Some(Right | Down | Tab) => self.change((self.style + 1) % 4),
+            Some(Char(c @ '0'..='3')) => self.change(c as u8 - b'0'),
+            _ => {}
+        }
+        true
+    }
+
     pub fn change(&mut self, style: u8) {
+        if self.style == style {
+            return;
+        }
         self.style = style;
         if let Some(key) = self.selected.clone() {
             self.pin(Target::Call(key), false);

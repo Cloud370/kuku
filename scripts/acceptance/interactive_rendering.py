@@ -28,8 +28,10 @@ def ui_lab(client):
         assert compare.count("定位耗时断言") == 2, compare
         terminal.press("t2")
         terminal.expect("石墨", also=("tools.search_text",))
-        terminal.press("1")
-        # Only Flow has hidden the inline Terminal preview. Wait for its hit targets.
+        terminal.press("\x1b[20~")
+        terminal.expect("› 命令与脚本", also=("Enter 采用",))
+        terminal.press("\x1b[D\r")
+        # Wait until the conversation has replaced the inline script preview.
         screen = terminal.expect("provide exactly one", also=("运行报告测试",),
                                  absent=("tools.search_text", "test_parse ... ok"))["screen"]
         def line_of(screen, marker):
@@ -70,7 +72,7 @@ def ui_lab(client):
     first, last = "## First marker\n\nMidstream text", "\n\nFinal marker."
     with client.terminal(workspace, "lab", "--live") as terminal:
         terminal.request("resize", rows=38, cols=128)
-        terminal.expect("Ready", also=("UI LAB", "Live", "1 Flow"))
+        terminal.expect("Ready", also=("UI LAB", "Live", "F9 Compare styles", "Conversation"))
         terminal.submit(prompt)
         (workspace / "tests.csv").write_text("name,status,ms\nretry,failed,600\n", encoding="utf-8")
         client.provider.next(prompt).tool(
@@ -82,22 +84,23 @@ def ui_lab(client):
         call = client.provider.next("lab-script").expect_tool_output("lab-script", "retry,failed,600")
         with call.streaming_text(first, last):
             terminal.expect("Midstream text")
-            terminal.press("\x1b[21~")
+            terminal.press("\x1bo")
             terminal.expect("tools.read_file", also=("tests.csv", "retry,failed,600"))
             terminal.press("\x1bc")
             terminal.expect("Alt+C Graphite", also=("Midstream text",))
             terminal.press("\x1bt")
             terminal.expect("Alt+T Light", also=("Midstream text",))
             terminal.type(draft)
-            for name in ("2 Terminal", "3 Reader", "1 Flow"):
-                terminal.press("\x1b[19~")
-                terminal.expect(name, also=(draft, "Midstream text"))
             terminal.press("\x1b[20~")
-            terminal.expect("0 Current", also=(draft, "Midstream text"))
+            for name in ("Commands and scripts", "Fold routine steps", "Current client"):
+                terminal.press("\x1b[C")
+                terminal.expect("› " + name, also=(draft, "Midstream text"))
+            terminal.press("\r")
+            terminal.expect("Current client", also=(draft, "Midstream text", "F9 Compare styles"))
             client.provider.assert_idle(0.15)
         terminal.expect("Final marker.", state="Finished", also=(draft,))
-        terminal.press("\x1b[19~")
-        screen = terminal.expect("1 Flow", also=("Final marker.", draft))["screen"]
+        terminal.press("\x1b[20~\x1b[C\r")
+        screen = terminal.expect("Conversation", also=("F9 Compare styles", "Final marker.", draft))["screen"]
         assert screen.count("Final marker.") == 1, screen
         assert client.snapshot(workspace, client.session(workspace))["last_output"].strip() == first + last
         terminal.press("\x03")

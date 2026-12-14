@@ -108,7 +108,7 @@ pub enum Command {
         /// Stop at a one-based frame for repeatable visual checks
         #[arg(long)]
         frame: Option<usize>,
-        /// Presentation 1-3 or 0 for the product view
+        /// Start in conversation (1), show commands (2), fold routine steps (3) or use the current client (0)
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(0..=3))]
         style: u8,
     },

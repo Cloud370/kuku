@@ -56,7 +56,7 @@ Without a network flag, `login` uses the saved account setting or follows the en
 
 ## Terminal interface
 
-Developer builds with `ui-lab` also support `kuku lab [--scene ID] [--frame N] [--style 0–3]` and `kuku lab --live [--style 0–3]`. The default catalog accepts component and replay IDs. Use `--frame` only with a replay. See [TUI lab](../contributing/testing-advanced.md#tui-lab).
+Developer builds with `ui-lab` also support `kuku lab [--scene ID] [--frame N] [--style 0–3]` and `kuku lab --live [--style 0–3]`. The lab opens an offline conversation. F8 lists components and replays. F9 compares layouts. Use `--frame` only with a replay. See [TUI lab](../contributing/testing-advanced.md#tui-lab).
 
 ### Sending, editing, and stopping
 

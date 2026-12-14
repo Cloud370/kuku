@@ -197,22 +197,21 @@ pub async fn run_lab(
     frame: Option<usize>,
     style: u8,
 ) -> io::Result<()> {
-    use crate::transcript::lab::Lab;
+    use crate::transcript::lab::{Lab, WorkspaceView};
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             ui().service_terminal(),
         ));
     }
-    let lab = Lab::new(live, scene, frame, style)?;
     if live {
         let mut app = connected_app(&options);
-        app.lab = Some(Box::new(lab));
+        app.lab = Some(WorkspaceView::live(style));
         return run_session(app, options, build).await;
     }
     // No Jobs, preferences, connection or effect dispatch in the replay loop.
+    let mut lab = Lab::new(scene, frame, style)?;
     let mut screen = Screen::new(Address::main(String::new()))?;
-    let mut lab = lab;
     let mut resized = false;
     loop {
         if resized {
@@ -417,7 +416,7 @@ impl Screen {
             let palette = app
                 .lab
                 .as_deref()
-                .and_then(crate::transcript::lab::Lab::live_palette)
+                .and_then(crate::transcript::lab::WorkspaceView::live_palette)
                 .unwrap_or(palette);
             palette.apply(frame.buffer_mut());
             wide_cells.repair(frame.buffer_mut());

@@ -6,14 +6,15 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
+    text::Line,
 };
 use std::time::{Instant, SystemTime};
 
 use super::{
-    Strip,
+    Strip, Viewer, WorkspaceView,
     catalog::{Example, Part},
     colors::Colors,
-    fixtures,
+    fixtures, styles,
 };
 use crate::{
     app::{App, KeyboardFocus, Modal},
@@ -292,9 +293,17 @@ impl Preview {
         app.effects.clear();
     }
 
+    pub fn has_conversation(&self) -> bool {
+        self.setup.is_none()
+            && self.app.modal.as_ref().is_none_or(Modal::composer_anchored)
+            && !matches!(&self.app.modal, Some(Modal::Language(p)) if p.first)
+            && !matches!(&self.app.modal, Some(Modal::Jobs) if self.app.background.zoom)
+    }
+
     pub fn draw(
         &mut self,
         frame: &mut Frame<'_>,
+        view: &Viewer,
         colors: &Colors,
         buttons: &mut Vec<(Rect, KeyCode)>,
     ) {
@@ -306,6 +315,10 @@ impl Preview {
             if let Some(setup) = &mut self.setup {
                 setup.draw(frame);
             } else if !body.is_empty() {
+                app.lab
+                    .get_or_insert_with(|| WorkspaceView::embedded(view.style))
+                    .view
+                    .change(view.style);
                 let activity = self.clock.sample(app, Instant::now(), SystemTime::now());
                 crate::ui::render_workspace(frame, body, app, activity);
             }
@@ -318,49 +331,45 @@ impl Preview {
         }
         let t = ui();
         let mut bar = Strip::new(frame, foot, buttons, SIDEBAR);
-        bar.button(KeyCode::F(8), format!(" F8 {}  ", t.lab_catalog()), true);
-        bar.button(KeyCode::F(9), format!(" F9 {}  ", t.lab_reset()), false);
+        if view.comparing() {
+            styles::chooser(&mut bar, view.style);
+            return;
+        }
+        bar.button(KeyCode::F(8), format!(" F8 {}  ", t.lab_catalog()), false);
+        if self.has_conversation() {
+            bar.button(KeyCode::F(9), format!(" F9 {}  ", t.lab_style()), false);
+        }
         if self.blocked {
             bar.label(t.lab_limited().to_owned(), WARNING);
             return;
         }
-        bar.label(
-            format!(" {}  ·  {}   ", t.lab_preview(), self.example.title()),
-            MUTED,
-        );
-        bar.button(
-            KeyCode::F(10),
-            if locale == Locale::Zh {
-                " F10 EN  "
-            } else {
-                " F10 中文  "
-            },
-            false,
-        );
-        bar.button(
-            KeyCode::Char('c'),
-            format!(" Alt+C {}  ", colors.name()),
-            false,
-        );
-        bar.button(
-            KeyCode::Char('t'),
-            format!(
-                " Alt+T {}  ",
-                if colors.light {
-                    t.lab_dark()
-                } else {
-                    t.lab_light()
-                }
-            ),
-            false,
-        );
-        bar.button(
-            KeyCode::Char('p'),
-            format!(" Alt+P {}  ", colors.depth_label()),
-            false,
-        );
-        if bar.space.width > 40 {
-            bar.label(format!("   {}", t.lab_boundary()), MUTED);
+        let reset = format!(" Alt+R {}  ", t.lab_reset());
+        let lang = if locale == Locale::Zh {
+            " F10 EN  "
+        } else {
+            " F10 中文  "
+        };
+        let reserve = Line::raw(&reset).width() + Line::raw(lang).width();
+        let label = format!("   {}  ·  {}  ", t.lab_preview(), self.example.title());
+        if Line::raw(&label).width() + reserve <= usize::from(bar.space.width) {
+            bar.label(label, MUTED);
         }
+        if self.setup.is_some() {
+            let hint = format!("   {}  ", t.lab_boundary());
+            if Line::raw(&hint).width() + reserve <= usize::from(bar.space.width) {
+                bar.label(hint, MUTED);
+            }
+        }
+        let palette = format!(" Alt+C {}  ", colors.name());
+        let space = usize::from(bar.space.width).saturating_sub(reserve);
+        let palette_w = Line::raw(&palette).width();
+        if space > palette_w + 3 {
+            bar.label(" ".repeat(space - palette_w), MUTED);
+            bar.button(KeyCode::Char('c'), palette, false);
+        } else if space > 0 {
+            bar.label(" ".repeat(space), MUTED);
+        }
+        bar.button(KeyCode::Char('r'), reset, false);
+        bar.button(KeyCode::F(10), lang, false);
     }
 }
