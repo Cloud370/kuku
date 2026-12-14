@@ -176,7 +176,6 @@ setup-read-config = cannot read the configuration file
 setup-non-file = the configuration path is not a regular file
 setup-inspect-path = cannot inspect the configuration path
 setup-inspect-file = cannot inspect the configuration file
-setup-invalid-existing = the existing configuration is invalid
 setup-key-single = stored keys must be a non-empty single line
 setup-gone = the failed connection is no longer configured
 setup-key-encoding = credential path is not valid UTF-8

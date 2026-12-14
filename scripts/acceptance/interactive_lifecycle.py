@@ -357,6 +357,18 @@ def first_run_credential_repair(binary, bridge, directory):
         terminal.press("\x03")
         terminal.expect("/model", also=("等待配置",), absent=("查找并测试模型",))
         terminal.exit_cleanly()
+    # A damaged or unresolvable file must not be treated as a first run.
+    config = fresh / "config.toml"
+    for original in (
+        'api_key = "private-sample"\n[model.',
+        'default_model = { connection = "absent", model = "private-sample" }',
+    ):
+        config.write_text(original, encoding="utf-8")
+        with Terminal(bridge, binary, project, zh) as terminal:
+            terminal.expect("当前配置无效", also=("kuku config validate",),
+                            absent=("private-sample", "模型初始化", "语言 / Language"))
+            terminal.exit_cleanly()
+        assert config.read_text(encoding="utf-8") == original
     for workspace, legacy_key in ((login, None), (project, "fixture-unused-legacy-key")):
         env = environment if legacy_key is None else {**environment, "OPENROUTER_API_KEY": legacy_key}
         with Terminal(bridge, binary, workspace, env) as terminal:

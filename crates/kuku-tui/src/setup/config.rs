@@ -499,23 +499,18 @@ fn load_document(
                 .map_err(|_| invalid_config(ui().setup_inspect_file()))
         })
         .transpose()?;
+    // Parser and resolver diagnostics can quote values from the user's file.
+    let invalid = || invalid_config(ui().models_config_invalid());
     let contents = std::str::from_utf8(original_bytes.as_deref().unwrap_or_default())
-        .map_err(|_| invalid_config(ui().setup_invalid_existing()))?;
-    let document = contents
-        .parse::<DocumentMut>()
-        .map_err(|_| invalid_config(ui().setup_invalid_existing()))?;
-    let raw = parse_service_config(contents, data_dir, environment)
-        .map_err(|error| invalid_config(&error.to_string()))?;
+        .map_err(|_| invalid())?;
+    let document = contents.parse::<DocumentMut>().map_err(|_| invalid())?;
+    let raw = parse_service_config(contents, data_dir, environment).map_err(|_| invalid())?;
     let (resolved, draft_providers) = if raw.default_model.is_none() && raw.model.is_empty() {
         // Subscription sign-in can save a connection before completing model setup.
-        let providers = raw
-            .resolve_providers()
-            .map_err(|error| invalid_config(&error.to_string()))?;
+        let providers = raw.resolve_providers().map_err(|_| invalid())?;
         (None, providers)
     } else {
-        let resolved = raw
-            .resolve()
-            .map_err(|error| invalid_config(&error.to_string()))?;
+        let resolved = raw.resolve().map_err(|_| invalid())?;
         (Some(resolved), BTreeMap::new())
     };
     Ok(LoadedDocument {

@@ -176,7 +176,6 @@ setup-read-config = 无法读取配置文件
 setup-non-file = 配置路径未指向普通文件
 setup-inspect-path = 无法检查配置路径
 setup-inspect-file = 无法检查配置文件
-setup-invalid-existing = 现有配置无效
 setup-key-single = 密钥必须为非空单行文本
 setup-gone = 此连接已从配置中移除
 setup-key-encoding = 凭据路径不是有效的 UTF-8
