@@ -605,6 +605,7 @@ struct Record {
     body: Body,
     question_id: Option<String>,
     question_tool_call_id: Option<String>,
+    question_origin: Option<Box<str>>,
     suppress_interruption: bool,
     reasoning_preview: String,
     turn_summary: Option<TurnSummary>,
@@ -625,6 +626,7 @@ impl Clone for Record {
             body: self.body.clone(),
             question_id: self.question_id.clone(),
             question_tool_call_id: self.question_tool_call_id.clone(),
+            question_origin: self.question_origin.clone(),
             suppress_interruption: self.suppress_interruption,
             reasoning_preview: self.reasoning_preview.clone(),
             turn_summary: self.turn_summary.clone(),
@@ -650,7 +652,9 @@ impl Record {
                 .details
                 .get("request")
                 .and_then(|request| request["id"].as_str()),
-            HistoryKind::QuestionReply => entry.details.get("request_id").and_then(Value::as_str),
+            HistoryKind::QuestionReply | HistoryKind::QuestionDefaulted => {
+                entry.details.get("request_id").and_then(Value::as_str)
+            }
             _ => None,
         }
         .map(str::to_owned);
@@ -691,6 +695,7 @@ impl Record {
             HistoryKind::Question => Body::Notice("Question", text, WARNING),
             HistoryKind::Permission => Body::Notice("Permission", text, WARNING),
             HistoryKind::QuestionReply => Body::Notice("Answer", text, ACCENT),
+            HistoryKind::QuestionDefaulted => Body::Notice("Assumed", text, WARNING),
             HistoryKind::PermissionReply => {
                 let decision = match entry.details.get("allow").and_then(Value::as_bool) {
                     Some(true) => "Allowed",
@@ -753,6 +758,11 @@ impl Record {
             body,
             question_id,
             question_tool_call_id,
+            question_origin: entry
+                .details
+                .get("question_text")
+                .and_then(Value::as_str)
+                .map(|question| cap(question, 512).into()),
             suppress_interruption: false,
             reasoning_preview,
             turn_summary: entry.turn_summary,
@@ -831,7 +841,7 @@ impl Record {
         retry_end: bool,
         user_turn: Option<window::TurnHeading>,
         grouped: bool,
-        question_correlated: bool,
+        question_link: QuestionLink,
     ) -> (&Key, &[Row], Option<DetailRecord<'_>>) {
         let Layout {
             width,
@@ -910,7 +920,7 @@ impl Record {
             retry_heading,
             retry_end,
             user_turn,
-            question_correlated,
+            question_link,
             elapsed_seconds: match &self.body {
                 Body::Compaction(entry) => entry.elapsed_seconds(),
                 _ => None,
@@ -967,15 +977,35 @@ impl Record {
                     message::render_execution_interruption(text, WARNING, width)
                 }
                 Body::Notice("Question", text, _) => {
-                    let (state, color) = if question_correlated {
-                        ("Answered question", ACCENT)
-                    } else {
-                        ("Question", WARNING)
+                    let (state, color) = match question_link {
+                        QuestionLink::Answered => ("Answered question", ACCENT),
+                        QuestionLink::Defaulted => ("Default applied", WARNING),
+                        _ => ("Question", WARNING),
                     };
-                    message::render_question(state, self.owner.as_deref(), text, color, width)
+                    message::render_question(state, self.owner.as_deref(), text, color, width, None)
                 }
-                Body::Notice("Answer", text, _) => {
-                    message::render_question("Answered", self.owner.as_deref(), text, ACCENT, width)
+                Body::Notice(kind @ ("Assumed" | "Answer"), text, color) => {
+                    let state = if *kind == "Answer" {
+                        "Answered"
+                    } else {
+                        "Assumed"
+                    };
+                    let title = self
+                        .turn_number
+                        .map_or_else(|| state.to_owned(), |turn| format!("{state} · Turn {turn}"));
+                    let context = if question_link == QuestionLink::Detached {
+                        self.question_origin.as_deref()
+                    } else {
+                        None
+                    };
+                    message::render_question(
+                        &title,
+                        self.owner.as_deref(),
+                        text,
+                        *color,
+                        width,
+                        context,
+                    )
                 }
                 Body::Notice(title, text, color) => {
                     message::render_activity_record(title, *color, text, width)
@@ -999,7 +1029,7 @@ impl Record {
                             width,
                             mode,
                             self.owner.as_deref(),
-                            question_correlated,
+                            question_link == QuestionLink::Recorded,
                         )
                         .unwrap_or_else(|| {
                             tool.render(
@@ -1070,8 +1100,17 @@ struct PreviewLayout {
     retry_heading: bool,
     retry_end: bool,
     user_turn: Option<window::TurnHeading>,
-    question_correlated: bool,
+    question_link: QuestionLink,
     elapsed_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuestionLink {
+    None,
+    Recorded,
+    Detached,
+    Answered,
+    Defaulted,
 }
 
 fn body_inset(width: usize) -> u16 {

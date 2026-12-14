@@ -1,47 +1,11 @@
 use kuku::event::{EventPayload, StoredEvent};
 
-pub(crate) fn event_conversation(payload: &EventPayload) -> Option<&str> {
-    match payload {
-        EventPayload::ToolCall { conversation, .. }
-        | EventPayload::ToolResult { conversation, .. } => conversation.as_deref(),
-        EventPayload::ModelResponse { conversation, .. }
-        | EventPayload::ModelError { conversation, .. }
-        | EventPayload::PromptSnapshot { conversation, .. }
-        | EventPayload::MessageUser { conversation, .. }
-        | EventPayload::MessageAssistant { conversation, .. }
-        | EventPayload::TurnStarted { conversation, .. }
-        | EventPayload::TurnCompleted { conversation, .. }
-        | EventPayload::TurnCancelled { conversation, .. }
-        | EventPayload::TurnInterrupted { conversation, .. }
-        | EventPayload::ModelRecovery { conversation, .. }
-        | EventPayload::ContextSkills { conversation, .. } => Some(conversation.as_str()),
-        EventPayload::Unknown(value) => value
-            .get("agent")
-            .and_then(|item| item.as_str())
-            .or_else(|| value.get("conversation").and_then(|item| item.as_str()))
-            .or_else(|| {
-                value
-                    .get("record")
-                    .and_then(|record| record.get("address"))
-                    .and_then(|item| item.as_str())
-            })
-            .or_else(|| {
-                value
-                    .get("record")
-                    .and_then(|record| record.get("input"))
-                    .and_then(|input| input.get("target"))
-                    .and_then(|item| item.as_str())
-            }),
-        _ => None,
-    }
-}
-
 fn is_session_envelope(payload: &EventPayload) -> bool {
     matches!(payload, EventPayload::SessionCreated { .. })
 }
 
 fn event_matches_conversation(payload: &EventPayload, conversation: &str) -> bool {
-    match event_conversation(payload) {
+    match payload.agent_address() {
         Some(value) => value == conversation,
         None => is_session_envelope(payload) || conversation == "main",
     }
@@ -216,6 +180,50 @@ fn render_unknown_event_details(value: &serde_json::Value, verbose: bool) -> Str
         .unwrap_or("unknown");
 
     match kind {
+        "runtime.operation" => {
+            let record = &value["record"];
+            let agent = record["address"].as_str().unwrap_or("?");
+            match record["operation"].as_str() {
+                Some("memory_mode") => {
+                    format!(
+                        "{agent}  memory_mode={}",
+                        record["mode"].as_str().unwrap_or("?")
+                    )
+                }
+                Some("memory_updated") => {
+                    let mut details = format!("{agent}  memory_updated");
+                    for update in record["updates"].as_array().into_iter().flatten() {
+                        let edit = &update["change"]["edit"];
+                        let status = update["status"].as_str().unwrap_or("?");
+                        details.push_str(&format!("  {status}"));
+                        if let Some(scope) = edit["scope"].as_str() {
+                            details.push_str(&format!(" ({scope})"));
+                        }
+                        if verbose && let Some(id) = update["id"].as_str() {
+                            details.push_str(&format!(" id={id}"));
+                        }
+                        let mut append = |prefix: &str, text: &str| {
+                            details.push_str(prefix);
+                            details.extend(text.chars().filter(|c| !c.is_control()).take(80));
+                        };
+                        match (edit["before"].as_str(), edit["after"].as_str()) {
+                            (Some(before), Some(after)) => {
+                                append(" ", before);
+                                append(" → ", after);
+                            }
+                            (Some(before), None) => append(" remove ", before),
+                            (None, Some(after)) => append(" ", after),
+                            (None, None) => {}
+                        }
+                        if verbose && let Some(reason) = update["detail"].as_str() {
+                            append(" · ", reason);
+                        }
+                    }
+                    details
+                }
+                _ => String::new(),
+            }
+        }
         "turn.cancelled" | "turn.interrupted" => {
             let conversation = value
                 .get("conversation")
@@ -283,6 +291,29 @@ pub fn derive_final_output_for_conversation(
 mod tests {
     use super::{derive_final_output, render_event_brief};
     use kuku::event::{EventPayload, StoredEvent};
+
+    #[test]
+    fn memory_event_brief_distinguishes_saves_from_proposals_and_removals() {
+        let event = StoredEvent {
+            id: 5,
+            payload: EventPayload::Unknown(serde_json::json!({
+                "kind":"runtime.operation",
+                "record":{"operation":"memory_updated","address":"main","updates":[
+                    {"status":"saved","id":"a","change":{"edit":{"scope":"project","after":"Include median"}}},
+                    {"status":"suggested","id":"b","detail":"Check preference",
+                     "change":{"edit":{"scope":"global","before":"Concise","after":"Detailed"}}},
+                    {"status":"saved","id":"c","change":{"edit":{"scope":"project","before":"Old note"}}}
+                ]}
+            })),
+        };
+        let brief = render_event_brief(&event, false);
+        assert!(brief.contains("main  memory_updated  saved (project) Include median"));
+        assert!(brief.contains("suggested (global) Concise → Detailed"));
+        assert!(brief.contains("saved (project) remove Old note"));
+        let verbose = render_event_brief(&event, true);
+        assert!(verbose.contains("id=a"));
+        assert!(verbose.contains("Check preference"));
+    }
 
     #[test]
     fn render_skill_catalog_reference_without_guessing_inventory_size() {

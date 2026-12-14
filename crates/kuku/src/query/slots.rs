@@ -17,8 +17,9 @@ pub(crate) fn workspace_access(tool_name: &str) -> WorkspaceAccess {
         "read_file" | "stat_file" | "find_files" | "search_text" | "view_image" => {
             WorkspaceAccess::Read
         }
-        "run_js" | "remove_file" | "edit_file" | "write_file" | "remember_memory"
-        | "forget_memory" | "run_command" => WorkspaceAccess::Exclusive,
+        "run_js" | "remove_file" | "edit_file" | "write_file" | "run_command" | "update_memory" => {
+            WorkspaceAccess::Exclusive
+        }
         _ => WorkspaceAccess::Independent,
     }
 }
@@ -41,7 +42,6 @@ pub(crate) fn spawn_simple_slot(
     args: serde_json::Value,
     summary: String,
     workspace: PathBuf,
-    kuku_home: PathBuf,
     prior_events: Vec<StoredEvent>,
     event_tx: mpsc::Sender<(String, SlotEvent)>,
     config: std::sync::Arc<crate::config::Config>,
@@ -100,7 +100,7 @@ pub(crate) fn spawn_simple_slot(
                 biased;
                 _ = cancel_clone.notified() => cancelled_slot("cancelled"),
                 r = crate::tool::dispatch::dispatch(
-                    &tool_name,&args,&workspace,&kuku_home,&dispatch_conversation,&prior_events,
+                    &tool_name,&args,&workspace,&dispatch_conversation,&prior_events,
                     0,Some(&dispatch_tool_call_id),&config,&catalog,&events_path,&limits,&capacity,
                 ) => SlotEvent::Done(r),
             }
@@ -387,7 +387,6 @@ pub(crate) struct SlotDispatchArgs {
     pub(crate) args: serde_json::Value,
     pub(crate) summary: String,
     pub(crate) workspace: PathBuf,
-    pub(crate) kuku_home: PathBuf,
     pub(crate) prior_events: Vec<StoredEvent>,
     pub(crate) event_tx: mpsc::Sender<(String, SlotEvent)>,
     pub(crate) config: std::sync::Arc<crate::config::Config>,
@@ -474,7 +473,6 @@ pub(crate) fn dispatch_tool_slot(args: SlotDispatchArgs) -> (ExecSlot, ToolKind)
             args.args,
             args.summary,
             args.workspace,
-            args.kuku_home,
             args.prior_events,
             args.event_tx,
             args.config,
@@ -651,7 +649,6 @@ mod tests {
                 files_read: Vec::new(),
                 files_changed: Vec::new(),
                 commands_run: Vec::new(),
-                memory_changed: None,
                 structured: Some(serde_json::json!({
                     "kind": "file_content",
                     "canonical_path": canonical.to_string_lossy(),
@@ -681,13 +678,7 @@ mod tests {
                 "{tool_name}"
             );
         }
-        for tool_name in [
-            "edit_file",
-            "write_file",
-            "remember_memory",
-            "forget_memory",
-            "run_command",
-        ] {
+        for tool_name in ["edit_file", "write_file", "run_command"] {
             assert_eq!(
                 workspace_access(tool_name),
                 WorkspaceAccess::Exclusive,
@@ -728,7 +719,6 @@ mod tests {
             args.clone(),
             "edit".to_string(),
             workspace.clone(),
-            dir.path().to_path_buf(),
             vec![main_read.clone()],
             event_tx.clone(),
             test_config(),
@@ -753,7 +743,6 @@ mod tests {
             args,
             "edit".to_string(),
             workspace,
-            dir.path().to_path_buf(),
             vec![main_read, review_read],
             event_tx,
             test_config(),

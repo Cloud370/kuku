@@ -278,11 +278,45 @@ pub(super) enum Record {
     QuestionRequested {
         address: String,
         request: QuestionRequest,
+        guidance: String,
+    },
+    QuestionWaiting {
+        address: String,
+        turn: u64,
+    },
+    QuestionExtended {
+        command: Command,
+        address: String,
+        request_id: String,
+        deadline_ms: u64,
+    },
+    QuestionDefaulted {
+        request_id: String,
+        turn: u64,
+        input: Input,
     },
     QuestionReplied {
+        turn: u64,
         fingerprint: String,
         request_id: String,
         input: Input,
+    },
+    MemoryPublishing {
+        #[serde(flatten)]
+        publication: Box<super::memory::Publication>,
+    },
+    MemoryUpdated {
+        address: String,
+        turn: u64,
+        tool_call_id: Option<String>,
+        updates: Vec<crate::memory::MemoryUpdate>,
+        command: Option<Command>,
+    },
+    MemoryMode {
+        address: String,
+        mode: crate::memory::MemoryMode,
+        workspace: Option<PathBuf>,
+        command: Command,
     },
     SessionClosed,
 }
@@ -327,11 +361,13 @@ pub(super) struct ManualCompaction {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct AgentState {
+    pub(super) memory_versions: super::memory::Versions,
+    pub(super) memory_origin: Option<u64>,
+    #[serde(skip)]
+    pub(super) pending_memory: Option<(u64, Box<serde_json::Result<super::usage::MemoryPrelude>>)>,
     pub(super) snapshot: AgentSnapshot,
     pub(super) inbox: VecDeque<QueuedDelivery>,
     pub(super) accepted: Vec<QueuedDelivery>,
-    pub(super) last_question_turn: Option<u64>,
-    question_replies: HashSet<String>,
     #[serde(skip)]
     pub(super) reply_preview: Option<ReplyPreview>,
     #[serde(skip)]
@@ -348,6 +384,10 @@ pub(super) struct AgentState {
 }
 
 impl AgentState {
+    pub(super) fn continuing_turn(&self) -> bool {
+        !self.accepted.is_empty()
+    }
+
     pub(super) fn discard_on_resume(&self) -> bool {
         self.stopped_at.is_some() && self.discard_cancelled_turn
     }
@@ -360,10 +400,7 @@ impl AgentState {
     pub(super) fn submitted_inputs(&self) -> usize {
         self.inbox
             .iter()
-            .filter(|entry| {
-                !entry.input.source.is_outcome()
-                    && !self.question_replies.contains(&entry.input.command_id)
-            })
+            .filter(|entry| !entry.input.source.is_outcome())
             .count()
     }
 
@@ -400,15 +437,11 @@ impl AgentState {
             .inbox
             .iter()
             .rev()
-            .filter(|entry| !self.question_replies.contains(&entry.input.command_id))
             .filter(|entry| !entry.input.source.is_outcome())
             .find_map(|entry| task_preview(&entry.input.text));
     }
 
     pub(super) fn queued_message_position(&self, command_id: &str) -> Option<usize> {
-        if self.question_replies.contains(command_id) {
-            return None;
-        }
         self.inbox
             .iter()
             .position(|entry| entry.input.command_id == command_id)
@@ -417,6 +450,12 @@ impl AgentState {
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct State {
+    pub(super) memory_mode: crate::memory::MemoryMode,
+    pub(super) memory_publication: Option<Box<super::memory::Publication>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) memory_rewinds: BTreeSet<String>,
+    #[serde(skip)]
+    pub(super) memory_command: Option<String>,
     pub(super) agents: BTreeMap<String, AgentState>,
     pub(super) turns: TurnIndex,
     pub(super) commands: HashMap<String, (String, Receipt)>,
@@ -440,6 +479,7 @@ pub(super) struct State {
     pub(super) script_permissions: BTreeMap<String, crate::query::PermissionRequest>,
     #[serde(default)]
     pub(super) recoverable_scripts: BTreeSet<(u64, String, String)>,
+    pub(super) inline_calls: Vec<super::recovery::InlineCall>,
 }
 
 impl State {
@@ -475,6 +515,12 @@ impl State {
             EventPayload::Unknown(data) => data["ts"].as_str(),
             _ => None,
         };
+        if let Record::MessageRewind { address, .. }
+        | Record::HistoryJump { address, .. }
+        | Record::CompactionReverted { address, .. } = &record
+        {
+            self.memory_rewinds.insert(address.clone());
+        }
         self.reduce_at(event.id, record, ts)
     }
 
@@ -491,6 +537,40 @@ impl State {
     ) -> Result<Vec<String>> {
         let wake = self.settle_delegations(event_id, ts, &record)?;
         match record {
+            Record::MemoryMode {
+                address,
+                workspace,
+                mode,
+                command,
+            } => {
+                self.set_memory_mode(workspace.as_deref(), mode);
+                self.remember_command(command, event_id, address);
+            }
+            Record::MemoryPublishing { publication } => {
+                self.memory_publication = Some(publication);
+            }
+            Record::MemoryUpdated {
+                address,
+                turn,
+                tool_call_id,
+                updates,
+                command,
+            } => {
+                if let Some(id) = tool_call_id {
+                    self.inline_receipt(event_id, "update_memory", &address, turn, &id);
+                }
+                let publication = self.memory_publication.take();
+                let agent = self.agent_mut(&address)?;
+                for update in updates {
+                    if let Some(intent) = &publication {
+                        agent.memory_versions.observe(intent, update.status);
+                    }
+                    std::sync::Arc::make_mut(&mut agent.snapshot.memory).update(update);
+                }
+                if let Some(command) = command {
+                    self.remember_command(command, event_id, address);
+                }
+            }
             Record::SessionClaimed { claim } => self.creation = Some(claim),
             Record::ContextLimitChanged {
                 command,
@@ -519,6 +599,9 @@ impl State {
                 self.agents.insert(
                     address.clone(),
                     AgentState {
+                        memory_versions: Default::default(),
+                        memory_origin: None,
+                        pending_memory: None,
                         snapshot: AgentSnapshot {
                             address: address.clone(),
                             creation_event_id: event_id,
@@ -541,14 +624,16 @@ impl State {
                             last_error: None,
                             resume_blocked: false,
                             job_cleanup_reviews: Vec::new(),
+                            memory: std::sync::Arc::new(crate::memory::MemorySnapshot {
+                                mode: self.memory_mode,
+                                ..Default::default()
+                            }),
                             permission: None,
-                            question: None,
+                            questions: Vec::new(),
                             usage: UsageTotals::default(),
                         },
                         inbox: VecDeque::new(),
                         accepted: Vec::new(),
-                        last_question_turn: None,
-                        question_replies: HashSet::new(),
                         reply_preview: None,
                         tool_io: HashMap::new(),
                         permission_reply: None,
@@ -641,7 +726,6 @@ impl State {
                     agent
                         .inbox
                         .retain(|entry| entry.input.command_id != input_command_id);
-                    agent.question_replies.remove(&input_command_id);
                     agent.update_inbox();
                 }
             }
@@ -678,6 +762,7 @@ impl State {
             Record::MessageRewind {
                 command,
                 address,
+                target_turn,
                 removed_input_ids,
                 abandoned_turn,
                 warnings,
@@ -686,6 +771,7 @@ impl State {
             } => {
                 let removed = {
                     let agent = self.agent_mut(&address)?;
+                    agent.snapshot.questions.retain(|q| q.turn < target_turn);
                     agent.snapshot.last_output = None;
                     agent.snapshot.usage.latest_context = None;
                     if abandoned_turn.is_some() {
@@ -718,9 +804,6 @@ impl State {
                                 true
                             }
                         });
-                        for id in &removed {
-                            agent.question_replies.remove(id);
-                        }
                         if !removed.is_empty() {
                             agent.snapshot.admitted_task = None;
                         }
@@ -757,6 +840,7 @@ impl State {
                 let agent = self.agent_mut(&address)?;
                 agent.accepted.clear();
                 let snapshot = &mut agent.snapshot;
+                snapshot.questions.retain(|q| q.turn <= target_turn);
                 snapshot.turn = Some(target_turn);
                 snapshot.last_output = None;
                 snapshot.usage.latest_context = None;
@@ -769,7 +853,7 @@ impl State {
                 let agent = self.agent_mut(&address)?;
                 agent.reply_preview = None;
                 agent.tool_io.clear();
-                if agent.permission_reply.is_none() || agent.snapshot.active_config.is_none() {
+                if !agent.continuing_turn() || agent.snapshot.active_config.is_none() {
                     agent.set_active_config(Some(agent.snapshot.config.clone()));
                 }
                 let snapshot = &mut agent.snapshot;
@@ -782,7 +866,7 @@ impl State {
                 let agent = self.agent_mut(&address)?;
                 agent.snapshot.status = AgentStatus::Idle;
                 agent.snapshot.execution_id = None;
-                if agent.permission_reply.is_none() {
+                if !agent.continuing_turn() {
                     agent.set_active_config(None);
                 }
             }
@@ -843,8 +927,7 @@ impl State {
                     } else {
                         input.accepted_turn.get_or_insert(admitted_turn);
                     }
-                    let question_reply = agent.question_replies.remove(&id);
-                    if !question_reply && !input.input.source.is_outcome() {
+                    if !input.input.source.is_outcome() {
                         if let Some(preview) = task_preview(&input.input.text) {
                             if turn_preview.is_none() {
                                 turn_preview = Some(preview.clone());
@@ -904,22 +987,20 @@ impl State {
                 turn,
                 usage: _,
             } => {
-                if matches!(status, AgentStatus::Idle | AgentStatus::Waiting) {
+                if status == AgentStatus::Idle {
                     self.recoverable_scripts.retain(|(script_turn, owner, _)| {
                         owner != &address || Some(*script_turn) != turn
                     });
                 }
-                if !matches!(status, AgentStatus::Waiting | AgentStatus::Interrupted) {
+                if status != AgentStatus::Interrupted {
                     self.values
                         .release_turn(&address, turn.or(self.agent(&address)?.snapshot.turn));
                 }
                 let agent = self.agent_mut(&address)?;
                 agent.reply_preview = None;
                 agent.snapshot.status = status;
-                if status != AgentStatus::Waiting {
-                    agent.snapshot.execution_id = None;
-                    agent.set_active_config(None);
-                }
+                agent.snapshot.execution_id = None;
+                agent.set_active_config(None);
                 if status == AgentStatus::Stopped {
                     agent.stopped_at.get_or_insert(event_id);
                 }
@@ -960,7 +1041,16 @@ impl State {
                     agent.set_active_config(None);
                     agent.accepted.clear();
                 }
-                agent.snapshot.question = None;
+                agent.snapshot.questions.clear();
+                let mut withdrawn = Vec::new();
+                agent.inbox.retain(|entry| {
+                    if entry.input.source.is_question_resolution() {
+                        withdrawn.push(entry.input.command_id.clone());
+                        return false;
+                    }
+                    true
+                });
+                agent.update_inbox();
                 agent.snapshot.permission = None;
                 agent.permission_reply = None;
                 // A later Stop can revoke the queue wake without undoing the
@@ -969,6 +1059,9 @@ impl State {
                     agent.discard_on_resume() || mode != StopMode::Cancel;
                 agent.stopped_at = Some(event_id);
                 agent.continue_queued = mode == StopMode::Interrupt;
+                for id in withdrawn {
+                    self.deliveries.insert(id, InputStatus::Withdrawn);
+                }
             }
             Record::AgentResumed {
                 address,
@@ -1105,28 +1198,76 @@ impl State {
                 self.agent_mut(&address)?.snapshot.last_error = Some(message.clone());
                 self.cleanup_failures.insert(address, message);
             }
-            Record::QuestionRequested { address, request } => {
+            Record::QuestionRequested {
+                address, request, ..
+            } => {
+                self.inline_receipt(
+                    event_id,
+                    "ask_user",
+                    &address,
+                    request.turn,
+                    &request.tool_call_id,
+                );
+                self.agent_mut(&address)?.snapshot.questions.push(request);
+            }
+            Record::QuestionWaiting { address, .. } => {
                 let agent = self.agent_mut(&address)?;
-                agent.last_question_turn = Some(request.turn);
-                agent.snapshot.question = Some(request);
+                agent.reply_preview = None;
+                agent.snapshot.permission = None;
+                agent.permission_reply = None;
+                agent.snapshot.status = AgentStatus::Waiting;
+            }
+            Record::QuestionExtended {
+                command,
+                address,
+                request_id,
+                deadline_ms,
+            } => {
+                let question = self
+                    .agent_mut(&address)?
+                    .snapshot
+                    .questions
+                    .iter_mut()
+                    .find(|q| q.id == request_id)
+                    .ok_or(Error::QuestionRequestNotPending(request_id))?;
+                question.extended = true;
+                question.deadline_ms = Some(deadline_ms);
+                self.remember_command(command, event_id, address);
             }
             Record::QuestionReplied {
                 fingerprint,
-                request_id: _,
+                request_id,
                 input,
+                ..
             } => {
-                let agent = self.agent_mut(&input.target)?;
-                agent.question_replies.insert(input.command_id.clone());
-                agent.snapshot.question = None;
-                if agent.snapshot.permission.is_some() {
-                    agent.snapshot.status = AgentStatus::Waiting;
-                } else if agent.snapshot.status != AgentStatus::Running {
-                    agent.snapshot.status = AgentStatus::Idle;
-                }
-                self.deliver(event_id, ts, fingerprint, input, Vec::new())?;
+                self.resolve_question(event_id, ts, fingerprint, request_id, input)?;
+            }
+            Record::QuestionDefaulted {
+                request_id, input, ..
+            } => {
+                self.resolve_question(event_id, ts, String::new(), request_id, input)?;
             }
         }
         Ok(wake)
+    }
+
+    fn resolve_question(
+        &mut self,
+        event_id: u64,
+        ts: Option<&str>,
+        fingerprint: String,
+        request_id: String,
+        input: Input,
+    ) -> Result<()> {
+        let agent = self.agent_mut(&input.target)?;
+        let position = agent
+            .snapshot
+            .questions
+            .iter()
+            .position(|q| q.id == request_id)
+            .ok_or(Error::QuestionRequestNotPending(request_id))?;
+        agent.snapshot.questions.remove(position);
+        self.deliver(event_id, ts, fingerprint, input, Vec::new())
     }
 
     pub(super) fn agent_mut(&mut self, address: &str) -> Result<&mut AgentState> {
@@ -1185,6 +1326,7 @@ impl State {
             agents: self.snapshots(),
             cursor,
             pending_inputs: self.pending_inputs(address)?,
+            pending_question_wakes: self.pending_question_wakes(),
         })
     }
 
@@ -1247,6 +1389,9 @@ impl State {
     }
 
     pub(super) fn retry(&self, command_id: &str, fingerprint: &str) -> Result<Option<Receipt>> {
+        if self.memory_command.as_deref() == Some(command_id) {
+            return Err(Error::CommandConflict(command_id.into()));
+        }
         match self.commands.get(command_id) {
             Some((original, receipt)) if original == fingerprint => Ok(Some(receipt.clone())),
             Some(_) => Err(Error::CommandConflict(command_id.into())),
@@ -1299,12 +1444,7 @@ impl State {
             values,
             accepted_turn: None,
         };
-        // Continue the task that asked the question before starting another assignment.
-        if agent.question_replies.contains(&delivery.input.command_id) {
-            agent.inbox.push_front(delivery);
-        } else {
-            agent.inbox.push_back(delivery);
-        }
+        agent.inbox.push_back(delivery);
         agent.update_inbox();
         Ok(())
     }

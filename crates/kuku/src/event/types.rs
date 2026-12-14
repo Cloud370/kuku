@@ -136,7 +136,6 @@ pub enum EventPayload {
         files_read: Vec<String>,
         files_changed: Vec<String>,
         commands_run: Vec<String>,
-        memory_changed: Option<Value>,
         structured: Option<Value>,
     },
     Handoff {
@@ -364,7 +363,6 @@ impl EventPayload {
                 files_read: vec_string_field(object, "files_read"),
                 files_changed: vec_string_field(object, "files_changed"),
                 commands_run: vec_string_field(object, "commands_run"),
-                memory_changed: object.get("memory_changed").cloned(),
                 structured: object.get("structured").cloned(),
             }),
             "handoff" => Some(Self::Handoff {
@@ -745,7 +743,6 @@ impl EventPayload {
                 files_read,
                 files_changed,
                 commands_run,
-                memory_changed,
                 structured,
             } => {
                 let mut map = Map::new();
@@ -769,9 +766,6 @@ impl EventPayload {
                 }
                 if !commands_run.is_empty() {
                     map.insert("commands_run".into(), serde_json::to_value(commands_run)?);
-                }
-                if let Some(memory_changed) = memory_changed {
-                    map.insert("memory_changed".into(), memory_changed.clone());
                 }
                 if let Some(structured) = structured {
                     map.insert("structured".into(), structured.clone());

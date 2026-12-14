@@ -24,7 +24,9 @@ mod composer_panel;
 mod contextual;
 mod delivery;
 mod header;
+mod memory;
 mod model_default_confirmation;
+mod questions;
 mod rewind_picker;
 mod transcript_body;
 pub(crate) use activity::{ActivityClock, ActivityFrame};
@@ -58,6 +60,7 @@ pub(crate) fn render_at(
     let outer = frame.area();
     app.contextual_hits.clear();
     app.recipient_area = Rect::ZERO;
+    app.memory_area = Rect::ZERO;
     if outer.is_empty() {
         app.text_selection.clear();
         app.modal_selection.clear();
@@ -135,14 +138,25 @@ pub(crate) fn render_at(
     let hint_width = reading.as_ref().map_or(0, Line::width);
     let stats_width = content_width.saturating_sub(hint_width + usize::from(hint_width > 0));
     let expanded_request = app.pane().keyboard_focus == crate::app::KeyboardFocus::Request
-        && app.pane().question().is_none()
         && app.pane().permission().is_some();
+    let answering = app.question_prompt().is_some();
+    let question = questions::panel(
+        app,
+        width,
+        space_above_editor.min(if answering { 16 } else { 3 }),
+    );
     let request = delivery::request_lines(
         app,
         width,
-        space_above_editor.min(if expanded_request { 12 } else { 3 }),
+        if question.is_some() {
+            0
+        } else {
+            space_above_editor.min(if expanded_request { 12 } else { 3 })
+        },
     );
-    let request_height = request.lines.len() as u16;
+    let request_height = question
+        .as_ref()
+        .map_or(request.lines.len(), |panel| panel.lines.len()) as u16;
     app.pane_mut().request_detail_page_size = request.detail_page_size;
     let deliveries = delivery::lines(
         app,
@@ -192,6 +206,14 @@ pub(crate) fn render_at(
     if let Some(hint) = draft_hint.filter(|_| hint_rows > 0) {
         banner.push(Line::raw(shorten(hint, width)));
     }
+    let memory_row = if banner.len() < usize::from(banner_rows)
+        && let Some(line) = memory::banner(app, width)
+    {
+        banner.push(line);
+        Some(banner.len() as u16 - 1)
+    } else {
+        None
+    };
     let [
         transcript,
         banner_area,
@@ -242,6 +264,9 @@ pub(crate) fn render_at(
         &activity_frame,
         reading.as_ref().map(|_| stats_width),
     );
+    if let Some(row) = memory_row {
+        app.memory_area = Rect::new(banner_area.x, banner_area.y + row, banner_area.width, 1);
+    }
     frame.render_widget(Paragraph::new(banner), banner_area);
     let dock_inner = Rect::new(
         composer_content.x,
@@ -275,7 +300,17 @@ pub(crate) fn render_at(
             reading_area,
         );
     }
-    frame.render_widget(Paragraph::new(request.lines), request_area);
+    app.request_hit = if let Some(panel) = question {
+        let hit = panel.hit.clone();
+        questions::render(frame, request_area, app, panel);
+        Some(hit)
+    } else {
+        frame.render_widget(Paragraph::new(request.lines), request_area);
+        app.pane()
+            .pending_request_id()
+            .filter(|_| !request_area.is_empty())
+            .map(|id| (app.selection().target, id.to_owned()))
+    };
     frame.render_widget(Paragraph::new(deliveries.lines), delivery_area);
     if let Some((range, control)) = deliveries.action {
         app.contextual_hits.push(crate::contextual::ContextHit {
@@ -289,12 +324,6 @@ pub(crate) fn render_at(
         });
     }
     app.request_area = request_area;
-    let request_id = app.pane().pending_request_id().map(str::to_owned);
-    app.request_hit = if request_area.is_empty() {
-        None
-    } else {
-        request_id.map(|request_id| (app.selection().target, request_id))
-    };
     app.delivery_area = delivery_area;
     app.delivery_hits = deliveries.hits;
     app.permission_choice_areas =
@@ -436,7 +465,9 @@ pub(crate) fn render_at(
             Some((transcript_body, row_insets)),
         );
     }
-    let modal_area = if anchored {
+    let modal_area = if answering {
+        Some(request_area)
+    } else if anchored {
         composer_panel::render(frame, editor, composer_content.x, app)
     } else {
         render_modal(frame, outer, app)
@@ -689,11 +720,6 @@ fn waiting(app: &App, width: usize) -> Vec<Line<'static>> {
             emphasis(WARNING),
         )];
     }
-    // Questions have a dedicated request dock with the authoritative Agent,
-    // action and (when needed) text preview.
-    if app.pane().question().is_some() {
-        return Vec::new();
-    }
     let (action, request) = if let Some(permission) = app.pane().permission() {
         ("Review authorization", &permission.summary)
     } else {
@@ -752,14 +778,6 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Option<Rect
             inner
         }
         Modal::Prompt(prompt) => {
-            if matches!(prompt.kind, PromptKind::Question { .. }) {
-                let area = contextual::question_popup(area, prompt);
-                let inner = render_popup(frame, area, &prompt.title);
-                let (width, header) = contextual::render_question_prompt(frame, inner, prompt);
-                app.modal_editor_width = width;
-                app.modal_info_rows = header;
-                return Some(inner);
-            }
             if matches!(prompt.kind, PromptKind::HistoryJump(_)) {
                 let (inner, page) = rewind_picker::render_history_jump(
                     frame,
@@ -772,9 +790,8 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Option<Rect
             }
             let height = match prompt.kind {
                 PromptKind::Agent => SHORT_PROMPT_HEIGHT,
-                PromptKind::Question { .. }
-                | PromptKind::QueuedInput { .. }
-                | PromptKind::SavePaste => PICKER_HEIGHT,
+                PromptKind::Question { .. } => unreachable!("question rendered inline"),
+                PromptKind::QueuedInput { .. } | PromptKind::SavePaste => PICKER_HEIGHT,
                 PromptKind::SaveValue { .. } => SHORT_PROMPT_HEIGHT,
                 PromptKind::WithdrawAgentInput { .. } => SHORT_PROMPT_HEIGHT,
                 PromptKind::HistoryJump(_) => unreachable!("history switch rendered above"),
@@ -795,6 +812,20 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Option<Rect
             let area = popup(available, PICKER_WIDTH, STATUS_EDITOR_HEIGHT);
             let inner = render_popup(frame, area, "Status line settings");
             editor.render(frame, inner);
+            inner
+        }
+        Modal::Memory(panel) => {
+            let area = popup(area, PICKER_WIDTH, 25);
+            let title = if panel.changed
+                && matches!(panel.view, crate::interaction::memory::View::Browse)
+            {
+                "Memory · F4 Show latest changes"
+            } else {
+                "Memory"
+            };
+            let inner = render_popup(frame, area, title);
+            app.modal_editor_width = usize::from(inner.width);
+            memory::render(frame, inner, panel);
             inner
         }
         Modal::Notifications(editor) => {

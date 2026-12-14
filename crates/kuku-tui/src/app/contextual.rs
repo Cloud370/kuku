@@ -19,6 +19,12 @@ impl App {
                 request_id: request_id.to_owned(),
             });
         }
+        if let Some(request) = self.question_list().first() {
+            controls.push(ContextControl::Request {
+                target: self.question_target(request),
+                request_id: request.id.clone(),
+            });
+        }
         if let Some(request) = self.credential_failure() {
             controls.push(ContextControl::RepairCredentials { request });
         }

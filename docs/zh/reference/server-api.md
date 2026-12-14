@@ -22,6 +22,7 @@
 | `GET` | `/sessions/{id}/receipts/{command_id}` | 查找已提交的命令回执 |
 | `GET` | `/sessions/{id}/agents` | 查看工作区内该 Session 的 Agent 摘要 |
 | `GET` | `/sessions/{id}/snapshot` | 与已提交游标对应的 Agent 和队列状态 |
+| `GET` | `/sessions/{id}/memory` | 查看选中 Agent 当前可编辑的 Memory 文档 |
 | `GET` | `/sessions/{id}/history` | 读取游标之前或之后的对话条目 |
 | `GET` | `/sessions/{id}/history/destinations` | 列出可以编辑消息或继续对话的轮次 |
 | `GET` | `/sessions/{id}/history/destinations/{event_id}/files` | 预览已结束的轮次之后可核验的工作区改动 |
@@ -67,7 +68,7 @@
 }
 ```
 
-`create: {}` 使用 Session 默认值。要显式选择，在 `create` 中同时填写 `connection` 和精确 `model` ID，例如 `{"connection":"work","model":"your-model-id"}`。已有 Agent 可通过 `configure` 切换。Agent 的上下文和设置会跨客户端保留。[SDK 模型选择](sdk.md#操作)
+设置 `create: {}` 使用 Session 默认值。服务端默认给 `main` 开启 [Agent 记忆写入](../how-it-works/memory.md)。要显式选择，在 `create` 中同时填写 `connection` 和精确 `model` ID，例如 `{"connection":"work","model":"your-model-id"}`。已有 Agent 可通过 `configure` 切换。Agent 的上下文和设置会跨客户端保留。[SDK 模型选择](sdk.md#操作)
 
 | 命令 `type` | 其他字段 | 行为 |
 |---|---|---|
@@ -75,6 +76,8 @@
 | `create_agent` | `config` | 按地址创建拥有独立上下文的 Agent。 |
 | `configure` | `config` | 在安全边界修改模型或默认值。 |
 | `reply_question` | `request_id`、`text` | 回答精确的待决问题。 |
+| `extend_question` | `request_id` | 计时问题到期前可请求一次延期，由服务端提供时钟。 |
+| `memory` | `action` | 审核变更、编辑笔记或设置项目记忆模式。 |
 | `reply_permission` | `request_id`、`allow` | 决定精确的待决授权。 |
 | `withdraw` | `input_command_id` | 撤回排队输入或返回其当前状态。 |
 | `replace_queued` | `input_command_id`、`text`、可选 `image_markers` | 替换排队消息的文本和附件，保留队列位置和投递时机。 |
@@ -100,9 +103,23 @@
 
 客户端错误返回 `{"ok":false,"code":"...","message":"..."}`。无效请求返回 `400`，不存在的资源返回 `404`，冲突操作返回 `409`，执行名额耗尽返回 `429`。过期的执行标识或不匹配的回复会触发冲突。投递结果不确定时，保留原命令标识用于重试。
 
+### Memory 操作
+
+读取所选 Agent 快照里的 `agent.memory`。它包含已提供的文档 `supplied`、跳过的范围 `unavailable`、近期变更 `updates` 和项目模式 `mode`。每份文档包含 `scope`、`version`、过滤后的 `content` 和可检查的 `entries`。即使标为 `stale`，条目仍可保留原文、`origin` 和文件 `reference`。用 `content` 展示实际进入上下文的内容。每项变更含 `id`、`status`（`saved`、`suggested`、`rejected` 或 `undone`）、`change` 以及观察到的文档 `version`。工具操作错误见工具结果。
+
+通过 `GET /sessions/{id}/memory?workspace=...&agent=...` 按需读取当前可编辑文档。两个查询参数均为必填。响应为 `{"ok":true,"workspace":"...","documents":[...]}`。返回的 `workspace` 指向所选 Agent 的项目，可能与查询参数和命令外层的 Session 工作区不同。`main` 可查看全局和项目文档，其他 Agent 可查看各自的项目文档。编辑时使用对应文档的 `version`。
+
+使用常规命令结构，指定 `type` 为 `memory` 并提供一个 `action` 对象。执行 `edit` 或 `set_mode` 时，将文档响应中的 `workspace` 原样填入 `action.workspace`。若 Agent 已切换项目，即使文档版本相同，服务端也会拒绝改动。请重新加载文档并核对目标，再提交新命令。重用命令 ID 重试时，动作和目标都必须保持一致。
+
+| `action.kind` | 字段 |
+|---|---|
+| `set_mode` | `workspace` 和 `mode`，其中 `mode` 取 `auto`、`suggest` 或 `off` |
+| `accept`、`reject`、`undo` | 此 Agent 近期匹配变更的 `id` |
+| `edit` | `workspace`、`scope`（`project` 或 `global`）、`version`，以及不带列表标记的单行 `before` 和 `after`。`before: null` 表示新增，`after: null` 表示删除。新增时 `version` 可为 `""`。只有 `main` 能管理全局条目。 |
+
 ## 快照、历史与观察
 
-1. 请求 `/snapshot?workspace=...&agent=...`。JSON 响应包含 `session_id`、`workspace`、已提交 `cursor`、所选 `agent` 快照、`agents` 摘要、`pending` 输入和模型 `selection`。模型设置解析失败时返回 `selection_error`。Agent 快照可包含从已记录请求得到的 `last_model_route`。其中的端点以摘要表示。请求的服务档位已知时，`service_tier` 包含档位名称，由供应商使用默认档位时为 null。Agent 状态包含相应的执行标识以及待决问题或授权。每个 Agent 快照及摘要均包含持久 `creation_event_id`，客户端可以据此按创建顺序展示，不受名称和当前活动影响。每个待接纳条目都含有 `receipt` 和 `input`。Agent 不存在时返回 `404` 和 `agent_not_found`。`/agents?workspace=...` 可直接取得所有 Agent 摘要及游标。加上 `progress=true` 可请求快照游标处已观察到的执行阶段。`progress.phase` 可以是 `waiting_for_model`、`thinking`、`streaming`、`tool_arguments`、`running_tools`、`waiting_for_job`、`retrying_model`、`retry_stopped` 或 `retry_decision_unknown`。`waiting_for_job` 阶段带有 `job_id`，标明自动转入后台并影响下一次模型请求的前台工具。快照的 `reply_preview` 以及实时 `tool_arguments` 或 `reply_preview` 事件中的可选 `preparing_file_contents: true` 表示 provider 已识别文件写入工具，并不代表写入已开始。重试阶段会带有 `retry` 对象，包含持久化的尝试编号、失败类型或恢复原因、请求标识和可用策略元数据。停止重试时 `will_retry` 为 `false`。
+1. 请求 `/snapshot?workspace=...&agent=...`。JSON 响应包含 `session_id`、`workspace`、已提交 `cursor`、所选 `agent` 快照、`agents` 摘要、`pending` 输入和模型 `selection`。模型设置解析失败时返回 `selection_error`。Agent 快照可包含从已记录请求得到的 `last_model_route`。其中的端点以摘要表示。请求的服务档位已知时，`service_tier` 包含档位名称，由供应商使用默认档位时为 null。Agent 状态包含相应的执行标识、待答问题列表和待决授权。每个 Agent 快照及摘要均包含持久 `creation_event_id`，客户端可以据此按创建顺序展示，不受名称和当前活动影响。每个待接纳条目都含有 `receipt` 和 `input`。Agent 不存在时返回 `404` 和 `agent_not_found`。`/agents?workspace=...` 可直接取得所有 Agent 摘要及游标。加上 `progress=true` 可请求快照游标处已观察到的执行阶段。`progress.phase` 可以是 `waiting_for_model`、`thinking`、`streaming`、`tool_arguments`、`running_tools`、`waiting_for_job`、`retrying_model`、`retry_stopped` 或 `retry_decision_unknown`。`waiting_for_job` 阶段带有 `job_id`，标明自动转入后台并影响下一次模型请求的前台工具。快照的 `reply_preview` 以及实时 `tool_arguments` 或 `reply_preview` 事件中的可选 `preparing_file_contents: true` 表示 provider 已识别文件写入工具，并不代表写入已开始。重试阶段会带有 `retry` 对象，包含持久化的尝试编号、失败类型或恢复原因、请求标识和可用策略元数据。停止重试时 `will_retry` 为 `false`。
 
 对于原生文件 I/O 和保留输出读取，快照可带有以工具调用 ID 为键的 `tool_io`。阶段包括 `waiting_for_capacity`、`waiting_for_worker`、`executing` 和 `confirming_after_timeout`。实时 `tool_io` 事件携带同样的阶段及调用 `id`。派发记录本身只表明调用已经交给执行器。
 
@@ -140,7 +157,7 @@
 
 指定 Agent 且设置 `include_agent_activity=true` 时，观察流也可以发送 `event.type` 为 `reply_preview` 的 `live` 行。阶段放在 `event.phase`，前缀放在 `event.content`，截断标志放在 `event.truncated`。用该前缀替换对应的内存预览，再应用后续增量。取得前缀与开始接收新增量共用同一接入边界。在此订阅范围内，实时 `thinking` 与 `tool_arguments` 事件仅报告活动。工具从已提交的派发开始执行。续读游标只随已提交记录推进。
 
-历史条目包含持久的 `id`、Agent 地址、可选的 Turn 标识、在该 Agent 内的显示序号（已知时提供 `turn_number`），以及 `user`、`assistant`、`tool_call`、`tool_result`、`question`、`permission`、`question_reply`、`permission_reply`、`status` 或 `error` 等 `type`。工具结果可以包含摘要、结构化详情以及保留的 `output_id`。已提交条目也可以带有运行时 `operation` 或记录该轮结果的 `settlement`。
+历史条目包含持久的 `id`、Agent 地址、可选的 Turn 标识、在该 Agent 内的显示序号（已知时提供 `turn_number`），以及 `user`、`assistant`、`tool_call`、`tool_result`、`question`、`permission`、`question_reply`、`question_defaulted`、`permission_reply`、`status` 或 `error` 等 `type`。工具结果可以包含摘要、结构化详情以及保留的 `output_id`。已提交条目也可以带有运行时 `operation` 或记录该轮结果的 `settlement`。
 
 在 `user` 条目中，`agent` 标识接收者，`source` 记录[输入来源](events.md#输入来源)。`pending[].input` 与实时提交条目使用同一字段。只有 `source.kind: "user"` 表示用户本人输入。用 `source.identity.request` 关联两边对话中的委派任务和结果。
 
@@ -152,7 +169,11 @@
 
 已结算的轮次可以有 `turn_summary` 条目。显式打断轮次时，中断的 `status` 条目可以附带同样的摘要。`turn_summary` 对象的 `tool_calls` 是已提交的工具调用数，包括等待授权的调用。可用测量包括从接纳到结算的 `elapsed_ms`、所有模型请求均报告相应计数时的 `input_tokens` 或 `output_tokens`，以及按成对输入与缓存读取计数计算的 `cache_hit_percent`。
 
-Agent 快照和摘要可以包含 `admitted_task` 和 `queued_task`。这两个可为空的字符串分别摘录最近接纳的任务输入和仍在排队的最新任务输入，摘录长度有限。任务摘录不含问题回复。排队数量和待决事项分别读取 `pending_inputs`、`question` 和 `permission`。
+Agent 快照和摘要可以包含 `admitted_task` 和 `queued_task`。这两个可为空的字符串分别摘录最近接纳的任务输入和仍在排队的最新任务输入，摘录长度有限。任务摘录不含问题回复。排队数量和待决事项分别读取 `pending_inputs`、`questions` 和 `permission`。
+
+`questions` 按创建顺序列出未解决的请求。每项包含 `id`、`agent`、原 `turn`、`tool_call_id`、`text`、`options`、`if_unanswered`、可为空的 `deadline_ms`（Unix 毫秒值）和 `extended`。有待答问题的 Agent 仍可能在工作。重连时刷新快照并使用它的游标。请求尚未打开的 Session 快照时，服务端可以恢复计时。
+
+历史记录区分 `question_reply` 和 `question_defaulted` 假设。两者都带有原 `turn`、`request_id`、`question_text`、`command_id` 和 `text`。后续接纳不会再添加一条 `user` 记录。用户另发的同文消息仍是独立事件。[等待与回复](../how-it-works/sessions.md#等待与回复)
 
 所选 Agent 的 `resume_blocked:true` 表示有工具结果未确认，无法正常继续；具体原因见 `last_error`。已提交的 `interrupt` 或 `cancel` 即使后续清理失败，也返回命令回执；清理失败由快照单独报告。
 

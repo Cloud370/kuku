@@ -249,11 +249,21 @@ impl RunRenderer {
                     request.summary
                 );
             }
-            if let Some(request) = &report.question {
+            for request in &report.questions {
                 eprintln!(
-                    "pending question {} for {}: {}",
-                    request.id, request.agent, request.text
+                    "pending question {} for {} ({}): {}",
+                    request.id,
+                    request.agent,
+                    match request.if_unanswered {
+                        kuku_client::IfUnanswered::Wait => "waiting for your decision",
+                        kuku_client::IfUnanswered::UseFirst => "first option after timeout",
+                        kuku_client::IfUnanswered::Skip => "optional",
+                    },
+                    request.text
                 );
+                for (index, option) in request.options.iter().enumerate() {
+                    eprintln!("  {}. {option}", index + 1);
+                }
             }
             if self.verbose {
                 eprintln!(
@@ -372,6 +382,7 @@ pub(super) fn tool_record(entry: &HistoryEntry) -> Option<OutputLine> {
         | HistoryKind::Question
         | HistoryKind::Permission
         | HistoryKind::QuestionReply
+        | HistoryKind::QuestionDefaulted
         | HistoryKind::PermissionReply
         | HistoryKind::Error
         | HistoryKind::Status

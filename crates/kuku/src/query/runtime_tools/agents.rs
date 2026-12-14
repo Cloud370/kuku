@@ -315,7 +315,11 @@ fn listing(agent: AgentSnapshot) -> Value {
     if agent.permission.is_some() {
         item["needs_approval"] = true.into();
     }
-    if agent.question.is_some() {
+    if agent
+        .questions
+        .iter()
+        .any(|q| q.if_unanswered != crate::IfUnanswered::Skip)
+    {
         item["needs_reply"] = true.into();
     }
     if let Some(error) = agent.last_error {

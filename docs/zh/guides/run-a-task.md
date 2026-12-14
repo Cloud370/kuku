@@ -39,6 +39,8 @@ session_id="$(jq -er '.session_id' result.json)"
 
 要通过管道输入，并实时取得逐行 JSON，可运行 `cat task.txt | kuku run --stream-json --prompt-file -`。短任务可以把提示词作为位置参数，例如 `kuku run "检查这个项目"`。用 `--workspace PATH` 指定其他目录，或用 `--connection work --model your-model-id` 选择精确模型。[CLI 参数与退出码](../reference/cli.md#kuku-run)
 
+运行时，`main` 保存长期指示或经过验证的项目经验后，脚本可读取已提交的 `memory_updated` 操作。[Memory 机制](../how-it-works/memory.md) · [事件日志](../reference/events.md)
+
 ## 处理结果
 
 在脚本中检查 `kuku run` 的退出码。运行完成后可读取最终 `response`。遇到 `waiting`（退出码 3），先从 `question.id` 或 `permission.id` 读取请求 ID，再在同一工作区和数据目录运行 `kuku reply`。

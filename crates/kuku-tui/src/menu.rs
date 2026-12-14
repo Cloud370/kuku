@@ -98,6 +98,7 @@ impl ChoiceKind {
                     | CommandMenu::Thinking
                     | CommandMenu::Speed
                     | CommandMenu::StatusLine
+                    | CommandMenu::Memory
                     | CommandMenu::Save
                     | CommandMenu::Values
                     | CommandMenu::Server
@@ -650,8 +651,11 @@ pub(crate) enum RewindLoad {
 pub(crate) enum PromptKind {
     Agent,
     Question {
-        request_id: String,
+        request: Box<kuku_client::QuestionRequest>,
         target: Target,
+        choice: Option<usize>,
+        extending: bool,
+        defaulted: bool,
     },
     QueuedInput {
         input_command_id: String,

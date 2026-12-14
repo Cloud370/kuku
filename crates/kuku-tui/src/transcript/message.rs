@@ -139,6 +139,7 @@ pub(super) fn render_question(
     text: &str,
     color: Color,
     width: usize,
+    context: Option<&str>,
 ) -> Vec<Row> {
     let frame = CardFrame::timeline(width);
     let agent = agent.map(crate::text::single_line);
@@ -160,6 +161,12 @@ pub(super) fn render_question(
                 0,
             ));
         }
+    }
+    if let Some(question) = context {
+        rows.push(Row::plain(Line::styled(
+            shorten(&crate::text::single_line(question), frame.content_width()),
+            Style::new().fg(MUTED),
+        )));
     }
     rows.extend(render_rows(
         render_literal(text, Style::default()),

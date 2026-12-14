@@ -1,0 +1,661 @@
+use std::sync::Arc;
+
+use crossterm::event::{Event, KeyCode, KeyModifiers};
+use kuku_client::{
+    Action, HistoryPage, MemoryAction, MemoryChange, MemoryDocument, MemoryDocuments, MemoryEdit,
+    MemoryEntry, MemoryMode, MemoryOrigin, MemoryReference, MemoryScope, MemorySnapshot,
+    MemoryStatus, MemoryUpdate,
+};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use serde_json::json;
+
+use super::{app, click, event, key, render, saved_input, screen, snapshot, text_position};
+use crate::app::{App, Modal};
+use crate::jobs::{Job, Update};
+
+fn press(app: &mut App, code: KeyCode) {
+    key(app, code, KeyModifiers::NONE);
+}
+
+fn origin() -> MemoryOrigin {
+    MemoryOrigin {
+        id: "evidence-6".into(),
+        session: "source-session".into(),
+        agent: "reviewer".into(),
+        turn: 4,
+        event: 6,
+        excerpt: "Tool · Verified on Windows: run bench-fast first".into(),
+        model: "model-v1".into(),
+    }
+}
+
+fn document() -> MemoryDocument {
+    let content = "- Include p50\n- Source changed or unavailable: tools/bench.ini".into();
+    MemoryDocument {
+        scope: MemoryScope::Project,
+        content,
+        version: "version-a".into(),
+        entries: vec![
+            MemoryEntry {
+                text: "Include p50".into(),
+                heading: None,
+                origin: None,
+                reference: None,
+                stale: false,
+            },
+            MemoryEntry {
+                text: "Use bench-fast".into(),
+                heading: Some("Windows only".into()),
+                origin: Some(origin()),
+                reference: Some(MemoryReference {
+                    path: "tools/bench.ini".into(),
+                    hash: "hash-a".into(),
+                }),
+                stale: true,
+            },
+        ],
+    }
+}
+
+fn activity(status: MemoryStatus) -> MemoryUpdate {
+    MemoryUpdate {
+        workspace: Default::default(),
+        version: "version-a".into(),
+        id: "change-a".into(),
+        status,
+        change: MemoryChange {
+            edit: MemoryEdit {
+                scope: MemoryScope::Project,
+                heading: Some("Benchmarks".into()),
+                before: None,
+                after: Some("Include p50".into()),
+                reference: None,
+            },
+            origin: origin(),
+        },
+        detail: None,
+        turn: 4,
+        model: "model-v1".into(),
+    }
+}
+
+fn load(app: &mut App, memory: MemorySnapshot) {
+    let mut state = snapshot(app, "running", json!(null), json!(null));
+    state.agent.memory = Arc::new(memory);
+    app.update(Update::Loaded(
+        app.selection(),
+        state,
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        },
+    ));
+}
+
+fn documents_ticket(app: &App) -> u64 {
+    let Some(Job::MemoryDocuments(selection, ticket)) = app.effects.last() else {
+        panic!("opening memory should request editable notes");
+    };
+    assert_eq!(selection, &app.selection());
+    *ticket
+}
+
+fn on_disk(app: &mut App, document: MemoryDocument) {
+    press(app, KeyCode::Tab);
+    app.update(Update::MemoryDocuments(
+        app.selection(),
+        documents_ticket(app),
+        Ok(MemoryDocuments {
+            workspace: app.workspace.clone(),
+            documents: vec![document],
+        }),
+    ));
+}
+
+fn action(app: &App) -> MemoryAction {
+    let command = saved_input(app);
+    assert_eq!(command.target, app.selection().target);
+    let Action::Memory { action } = command.action else {
+        panic!("expected a memory command");
+    };
+    action
+}
+
+#[test]
+fn memory_banner_and_evidence_distinguish_supplied_path_from_previous_text() {
+    let mut app = app();
+    app.active.agent = "reviewer".into();
+    app.panes.insert(app.active.clone(), Default::default());
+    load(
+        &mut app,
+        MemorySnapshot {
+            supplied: vec![document()],
+            ..Default::default()
+        },
+    );
+    app.pane_mut().draft.insert("unfinished task");
+    let mut terminal = Terminal::new(TestBackend::new(95, 29)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let target = text_position(buffer, "F4 Memory · 2 supplied to reviewer");
+    click(&mut app, buffer, target);
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    click(&mut app, buffer, text_position(buffer, "2  Project"));
+    let details = screen(&mut app, 95, 29);
+    for label in [
+        "Supplied to reviewer (2)",
+        "Windows only",
+        "only the path",
+        "tools/bench.ini",
+        "hash-a",
+        "Evidence · reviewer",
+        "Verified on Windows",
+        "Proposed by main · model-v1",
+        "source-session",
+    ] {
+        assert!(details.contains(label), "{label}: {details}");
+    }
+    press(&mut app, KeyCode::Char('v'));
+    let raw = screen(&mut app, 95, 29);
+    assert!(
+        raw.contains("tools/bench.ini") && !raw.contains("Use bench-fast"),
+        "{raw}"
+    );
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.pane().draft.text(), "unfinished task");
+    assert!(app.pending.is_empty());
+}
+
+#[test]
+fn memory_correction_pins_selected_text_and_version_while_new_evidence_arrives() {
+    let mut app = app();
+    load(
+        &mut app,
+        MemorySnapshot {
+            supplied: vec![document()],
+            ..Default::default()
+        },
+    );
+    press(&mut app, KeyCode::F(4));
+    let mut disk = document();
+    disk.version = "current-version".into();
+    disk.entries[1].text = "Use bench-current".into();
+    on_disk(&mut app, disk);
+    press(&mut app, KeyCode::Down);
+    let mut next = snapshot(&app, "running", json!(null), json!(null));
+    next.cursor += 1;
+    let mut changed = document();
+    changed.entries.reverse();
+    changed.version = "version-b".into();
+    next.agent.memory = Arc::new(MemorySnapshot {
+        supplied: vec![changed],
+        ..Default::default()
+    });
+    app.update(Update::Refreshed(app.selection(), Ok(next)));
+    assert!(screen(&mut app, 90, 22).contains("F4 Show latest changes"));
+    press(&mut app, KeyCode::Char('e'));
+    key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    event(&mut app, Event::Paste("Use bench-next".into()));
+    press(&mut app, KeyCode::Enter);
+    let review = screen(&mut app, 90, 22);
+    assert!(
+        review.contains("− Use bench-current") && review.contains("+ Use bench-next"),
+        "{review}"
+    );
+    assert!(app.pending.is_empty());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        action(&app),
+        MemoryAction::Edit {
+            workspace: app.workspace.clone(),
+            scope: MemoryScope::Project,
+            before: Some("Use bench-current".into()),
+            after: Some("Use bench-next".into()),
+            version: "current-version".into(),
+        }
+    );
+}
+
+#[test]
+fn memory_changes_need_explicit_review_and_keep_the_original_draft() {
+    for (status, label, shortcut, expected) in [
+        (
+            MemoryStatus::Saved,
+            "Saved · Project · Include p50",
+            'u',
+            MemoryAction::Undo {
+                id: "change-a".into(),
+            },
+        ),
+        (
+            MemoryStatus::Suggested,
+            "Suggested · Project",
+            'a',
+            MemoryAction::Accept {
+                id: "change-a".into(),
+            },
+        ),
+        (
+            MemoryStatus::Suggested,
+            "Suggested · Project",
+            'd',
+            MemoryAction::Reject {
+                id: "change-a".into(),
+            },
+        ),
+    ] {
+        let mut app = app();
+        app.pane_mut().draft.insert("keep typing");
+        load(
+            &mut app,
+            MemorySnapshot {
+                updates: vec![activity(status)],
+                ..Default::default()
+            },
+        );
+        assert!(app.modal.is_none() && app.composer_focused());
+        let rendered = screen(&mut app, 90, 26);
+        assert!(rendered.contains(label), "{rendered}");
+        press(&mut app, KeyCode::F(4));
+        press(&mut app, KeyCode::Char(shortcut));
+        let review = screen(&mut app, 90, 26);
+        assert!(review.contains("Enter Confirm"));
+        if status == MemoryStatus::Saved {
+            assert!(review.contains("− Include p50"), "{review}");
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.pending.is_empty());
+        press(&mut app, KeyCode::Char(shortcut));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.pane().draft.text(), "keep typing");
+        assert_eq!(action(&app), expected);
+        assert!(app.modal.is_none());
+    }
+}
+
+#[test]
+fn memory_is_quiet_after_no_change_and_mode_is_explicit() {
+    let mut app = app();
+    load(&mut app, MemorySnapshot::default());
+    assert!(!screen(&mut app, 80, 24).contains("F4 Memory"));
+    app.update(Update::Observation(
+        app.selection(),
+        serde_json::from_value(json!({
+            "type": "committed", "id": 57, "agent": "main", "kind": "runtime.operation",
+            "operation": "memory_updated", "state_changed": true
+        }))
+        .unwrap(),
+    ));
+    assert!(app.effects.iter().any(|job| matches!(job, Job::Refresh(_))));
+    let mut next = snapshot(&app, "idle", json!(null), json!(null));
+    next.cursor = 57;
+    app.update(Update::Refreshed(app.selection(), Ok(next)));
+    assert!(!screen(&mut app, 80, 24).contains("F4 Memory"));
+    app.pane_mut().draft.insert("/memory");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::Memory(_))));
+    press(&mut app, KeyCode::Char('m'));
+    press(&mut app, KeyCode::Down);
+    let settings = screen(&mut app, 80, 24);
+    assert!(settings.contains("Suggest only") && settings.contains("Agent writes off"));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        action(&app),
+        MemoryAction::SetMode {
+            workspace: app.workspace.clone(),
+            mode: MemoryMode::Suggest
+        }
+    );
+}
+
+#[test]
+fn memory_add_and_forget_show_scope_and_never_use_composer_text() {
+    for (shortcut, before, after, version) in [
+        ('f', Some("Include p50"), None, "version-a"),
+        ('n', None, Some("Ship on Mondays"), ""),
+    ] {
+        let mut app = app();
+        load(
+            &mut app,
+            MemorySnapshot {
+                mode: MemoryMode::Off,
+                supplied: vec![document()],
+                ..Default::default()
+            },
+        );
+        app.pane_mut().draft.insert("temporary request");
+        press(&mut app, KeyCode::F(4));
+        if before.is_some() {
+            on_disk(&mut app, document());
+        }
+        press(&mut app, KeyCode::Char(shortcut));
+        if let Some(text) = after {
+            event(&mut app, Event::Paste(text.to_owned()));
+            press(&mut app, KeyCode::Enter);
+        }
+        assert!(screen(&mut app, 80, 24).contains("Project"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            action(&app),
+            MemoryAction::Edit {
+                workspace: app.workspace.clone(),
+                scope: MemoryScope::Project,
+                before: before.map(str::to_owned),
+                after: after.map(str::to_owned),
+                version: version.into(),
+            }
+        );
+        assert_eq!(app.pane().draft.text(), "temporary request");
+    }
+}
+
+#[test]
+fn memory_panel_pins_the_agent_workspace_and_rejects_a_different_document_target() {
+    let mut app = app();
+    let project = app.workspace.join("peer");
+    let mut loaded = snapshot(&app, "idle", json!(null), json!(null));
+    loaded.agent.config.workspace = Some(project.clone());
+    app.update(Update::Loaded(
+        app.selection(),
+        loaded,
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        },
+    ));
+    press(&mut app, KeyCode::F(4));
+    on_disk(&mut app, document());
+    for key in ['n', 'm', 'f'] {
+        press(&mut app, KeyCode::Char(key));
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app, 90, 24).contains("workspace changed"));
+    }
+    assert!(app.pending.is_empty());
+    press(&mut app, KeyCode::F(4));
+    app.update(Update::MemoryDocuments(
+        app.selection(),
+        documents_ticket(&app),
+        Ok(MemoryDocuments {
+            workspace: project.clone(),
+            documents: vec![document()],
+        }),
+    ));
+    press(&mut app, KeyCode::Char('f'));
+    assert!(screen(&mut app, 90, 24).contains("peer"));
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(action(&app), MemoryAction::Edit { workspace, .. } if workspace == project));
+}
+
+#[test]
+fn memory_disk_reload_disregards_an_older_result_and_preserves_read_only_supplied_text() {
+    let mut app = app();
+    load(
+        &mut app,
+        MemorySnapshot {
+            supplied: vec![document()],
+            ..Default::default()
+        },
+    );
+    assert!(
+        !app.effects
+            .iter()
+            .any(|job| matches!(job, Job::MemoryDocuments(..)))
+    );
+    press(&mut app, KeyCode::F(4));
+    let old = documents_ticket(&app);
+    for code in ['e', 'f'] {
+        press(&mut app, KeyCode::Char(code));
+        assert!(screen(&mut app, 90, 24).contains("Tab On disk to edit"));
+    }
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::F(4));
+    let current = documents_ticket(&app);
+    app.update(Update::MemoryDocuments(
+        app.selection(),
+        old,
+        Ok(MemoryDocuments {
+            workspace: app.workspace.clone(),
+            documents: vec![document()],
+        }),
+    ));
+    assert!(screen(&mut app, 90, 24).contains("Loading notes"));
+    app.update(Update::MemoryDocuments(
+        app.selection(),
+        current,
+        Err(kuku_client::Error::Protocol("disk error".into())),
+    ));
+    let panel = screen(&mut app, 90, 24);
+    assert!(
+        panel.contains("disk error") && !panel.contains("E Correct"),
+        "{panel}"
+    );
+    press(&mut app, KeyCode::Left);
+    let supplied = screen(&mut app, 90, 24);
+    assert!(
+        supplied.contains("Include p50") && !supplied.contains("disk error"),
+        "{supplied}"
+    );
+    assert!(app.pending.is_empty());
+}
+
+#[test]
+fn dismissed_changes_are_visible_without_save_or_undo_actions() {
+    for (status, label) in [
+        (MemoryStatus::Undone, "Undone · Project · Include p50"),
+        (MemoryStatus::Rejected, "Rejected · Project · Include p50"),
+    ] {
+        let mut app = app();
+        load(
+            &mut app,
+            MemorySnapshot {
+                updates: vec![activity(status)],
+                ..Default::default()
+            },
+        );
+        let banner = screen(&mut app, 90, 24);
+        assert!(
+            banner.contains(label) && !banner.contains("/ Undo"),
+            "{banner}"
+        );
+        press(&mut app, KeyCode::F(4));
+        let panel = screen(&mut app, 90, 24);
+        assert!(
+            panel.contains(label) && !panel.contains("U Undo"),
+            "{panel}"
+        );
+        for code in ['a', 'd', 'u'] {
+            press(&mut app, KeyCode::Char(code));
+            press(&mut app, KeyCode::Enter);
+        }
+        assert!(app.pending.is_empty());
+    }
+}
+
+#[test]
+fn memory_open_before_first_save_shows_the_result_without_a_second_open() {
+    let mut app = app();
+    load(&mut app, MemorySnapshot::default());
+    press(&mut app, KeyCode::F(4));
+    assert!(screen(&mut app, 48, 20).contains("No memory supplied"));
+    let mut next = snapshot(&app, "idle", json!(null), json!(null));
+    next.cursor += 1;
+    next.agent.memory = Arc::new(MemorySnapshot {
+        updates: vec![activity(MemoryStatus::Saved)],
+        ..Default::default()
+    });
+    app.update(Update::Refreshed(app.selection(), Ok(next)));
+    let latest = screen(&mut app, 48, 20);
+    assert!(
+        latest.contains("U Undo") && latest.contains("Include p50"),
+        "{latest}"
+    );
+    for (width, height) in [(12, 4), (22, 9), (40, 12), (80, 24)] {
+        screen(&mut app, width, height);
+    }
+    assert!(app.pending.is_empty());
+}
+
+#[test]
+fn memory_unreadable_scope_is_visible_but_never_counted_as_supplied() {
+    let mut app = app();
+    load(
+        &mut app,
+        MemorySnapshot {
+            unavailable: vec![MemoryScope::Project],
+            ..Default::default()
+        },
+    );
+    let status = screen(&mut app, 80, 24);
+    assert!(
+        status.contains("F4 Memory · Could not read memory · Project"),
+        "{status}"
+    );
+    assert!(!status.contains("supplied to main"));
+    press(&mut app, KeyCode::F(4));
+    let panel = screen(&mut app, 80, 24);
+    assert!(
+        panel.contains("Supplied to main (0)") && panel.contains("Could not read memory · Project"),
+        "{panel}"
+    );
+}
+
+#[test]
+fn memory_result_and_banner_report_each_change_once_and_leave_no_op_quiet() {
+    for (result, status, expected) in [
+        ("saved", Some(MemoryStatus::Saved), Some("Saved · Project")),
+        (
+            "suggested",
+            Some(MemoryStatus::Suggested),
+            Some("Suggested · Project"),
+        ),
+        ("unchanged", None, None),
+    ] {
+        for paged in [false, true] {
+            let mut app = app();
+            let mut state = snapshot(&app, "idle", json!(null), json!(null));
+            state.agent.memory = Arc::new(MemorySnapshot {
+                updates: status.into_iter().map(activity).collect(),
+                ..Default::default()
+            });
+            let call = json!({
+                "id": 1, "agent": "main", "turn": 1, "type": "tool_call",
+                "tool": "update_memory", "tool_call_id": "edit", "args": {"text": "Include p50"}
+            });
+            let outcome = json!({
+                "id": 2, "agent": "main", "turn": 1, "type": "tool_result",
+                "tool_call_id": "edit", "status": "ok", "summary": "Include p50",
+                "structured": {"tool": "update_memory", "status": result}
+            });
+            let entries = [call, outcome]
+                .into_iter()
+                .skip(usize::from(paged))
+                .map(|entry| serde_json::from_value(entry).unwrap())
+                .collect();
+            app.update(Update::Loaded(
+                app.selection(),
+                state,
+                HistoryPage {
+                    entries,
+                    rewind_groups: vec![],
+                    next_before: paged.then_some(2),
+                },
+            ));
+            let view = screen(&mut app, 100, 24);
+            assert_eq!(
+                view.matches("Include p50").count(),
+                usize::from(expected.is_some()),
+                "{view}"
+            );
+            if let Some(label) = expected {
+                assert!(view.contains(label), "{view}");
+            } else {
+                assert!(!view.contains("F4 Memory"), "{view}");
+            }
+            assert!(
+                !view.contains("Update memory") && !view.contains("update_memory"),
+                "{view}"
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_permission_review_shows_effect_and_replies_once_without_saving_a_second_command() {
+    let mut app = app();
+    let permission = json!({
+        "id":"p-1", "conversation":"main", "turn":1, "tool_call_id":"edit",
+        "tool":"update_memory", "risk":"high", "summary":r#"Update project memory · replace "Include p50" with "Include p95""#,
+        "candidate":"{\"before\":\"Include p50\",\"text\":\"Include p95\"}", "source":"tool"
+    });
+    let state = snapshot(&app, "waiting", json!(null), permission);
+    app.update(Update::Loaded(
+        app.selection(),
+        state,
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        },
+    ));
+    app.pane_mut().draft.insert("draft");
+    let preview = screen(&mut app, 96, 28);
+    assert!(
+        preview.contains(r#"Update project memory · replace "Include p50" with "Include p95""#),
+        "{preview}"
+    );
+    press(&mut app, KeyCode::F(2));
+    assert!(screen(&mut app, 96, 28).contains("Allow once"));
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&saved_input(&app).action, Action::ReplyPermission { request_id, allow: true } if request_id == "p-1")
+    );
+    assert_eq!(
+        app.effects
+            .iter()
+            .filter(|job| matches!(job, Job::Save(_)))
+            .count(),
+        1
+    );
+    assert_eq!(app.pane().draft.text(), "draft");
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn memory_expired_suggestion_can_be_dismissed_without_applying_it() {
+    let mut app = app();
+    load(
+        &mut app,
+        MemorySnapshot {
+            updates: vec![activity(MemoryStatus::Suggested)],
+            ..Default::default()
+        },
+    );
+    press(&mut app, KeyCode::F(4));
+    let mut disk = document();
+    disk.version = "newer".to_owned();
+    app.update(Update::MemoryDocuments(
+        app.selection(),
+        documents_ticket(&app),
+        Ok(MemoryDocuments {
+            workspace: app.workspace.clone(),
+            documents: vec![disk],
+        }),
+    ));
+    let view = screen(&mut app, 90, 24);
+    assert!(
+        view.contains("Suggestion expired") && !view.contains("A Accept"),
+        "{view}"
+    );
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.pending.is_empty());
+    press(&mut app, KeyCode::Char('d'));
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(action(&app), MemoryAction::Reject { .. }));
+}

@@ -29,6 +29,16 @@ Before merging, confirm the selected ready-PR checks pass for the intended revis
 
 Run Windows checks for native file, process, service and console changes. Add macOS for its process and directory implementations, terminal backend or platform dependencies. Test portable acceptance scripts once on Linux and desktop-specific behavior on the affected platform. Weekly runs cover the full platform matrix. The [release workflow](release.md) runs its own contracts and archive acceptance for the candidate.
 
+## Performance and cache checks
+
+Select checks for the changed path. Reuse the existing [acceptance fixtures and measurements](testing-advanced.md). Keep routine CI deterministic and offline with respect to model services.
+
+- **Context changes.** Capture consecutive provider requests for the same Agent. Compare stable instructions, ordered tool definitions and the previously submitted messages, including tool results. Exercise the next Turn after a background update and after reopening. Fail on an unnecessary rewrite even if the segment ID changed. For a required reset, check its reason and the retained prefix. [Cache continuity](../architecture/core-direction.md#durable-facts-and-cache-continuity)
+- **Model cost.** For changes affecting requests, count foreground and background calls, including child Agents and retries. Separate uncached input, cache reads, cache writes and output. Compare a warm continuation with the cost of a cold miss. Label estimates and missing measurements. Actual provider hit rates belong in live evidence.
+- **Hot paths.** Compare the same workload before and after. Choose the relevant measures, such as first paint, input latency, large Session recovery, slow-disk reads and writes, peak memory or idle CPU. Check how work grows with history size or Agent count. Preserve durability and permission checks.
+
+Report the result and any remaining trade-off in the PR. For dependency changes, include the relevant [graph comparison](code-style.md#dependencies).
+
 ## Installed client acceptance
 
 During development, select a relevant scenario. Omit `--cases` for the complete controlled terminal suite.

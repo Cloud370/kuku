@@ -150,10 +150,10 @@ class ProviderToolResultTests(unittest.TestCase):
 class PendingQuestionRestartTests(unittest.TestCase):
     def test_visible_question_waits_for_settlement_before_restart(self):
         client = MagicMock()
-        question = {"id": "pending-question", "text": "Which durable answer should I use?"}
+        question = {"id": "pending-question", "text": "Which durable answer should I use?", "if_unanswered": "wait"}
         client.snapshot.side_effect = [
-            {"status": "running", "question": question},
-            {"status": "waiting", "question": question},
+            {"status": "running", "questions": [question]},
+            {"status": "waiting", "questions": [question]},
         ]
 
         class RestartObserved(Exception):
@@ -172,7 +172,7 @@ class PendingQuestionRestartTests(unittest.TestCase):
 
     def test_unsettled_question_times_out_without_restarting_or_resubmitting(self):
         client = MagicMock()
-        client.snapshot.return_value = {"status": "running", "question": None}
+        client.snapshot.return_value = {"status": "running", "questions": []}
         with (
             patch("interactive_fixture.time.monotonic", side_effect=[0, 31]),
             self.assertRaisesRegex(AssertionError, "pending question to settle"),

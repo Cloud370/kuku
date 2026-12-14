@@ -55,6 +55,9 @@ pub(crate) enum Command {
         request_id: String,
         text: String,
     },
+    ExtendQuestion {
+        request_id: String,
+    },
     ReplyPermission {
         request_id: String,
         allow: bool,
@@ -81,6 +84,9 @@ pub(crate) enum Command {
     SetContextLimit {
         session: bool,
         tokens: Option<std::num::NonZeroU32>,
+    },
+    Memory {
+        action: kuku::memory::MemoryAction,
     },
     Compact,
     RestoreContext,
@@ -243,7 +249,7 @@ pub(crate) fn agent_summary(agent: &AgentSnapshot) -> Value {
         "execution_id": agent.execution_id,
         "turn": agent.turn,
         "permission": agent.permission,
-        "question": agent.question,
+        "questions": agent.questions,
         "last_output_preview": agent.last_output.as_deref().map(agent_preview),
         "last_error_preview": agent.last_error.as_deref().map(agent_preview),
     })
@@ -269,6 +275,13 @@ pub(crate) fn history_entry_for_agent(
             images,
             ..
         } => {
+            // The linked decision already has its own history entry at delivery.
+            if matches!(
+                source,
+                kuku::InputSource::QuestionReply { .. } | kuku::InputSource::QuestionDefault { .. }
+            ) {
+                return None;
+            }
             let mut entry = json!({"ts":ts,"type":"user","turn":turn,"text":text,"source":source});
             if let Some(delivery) = delivery
                 && !delivery.values.is_empty()
@@ -548,6 +561,10 @@ pub(crate) fn committed_frame(
                 value["turn"] = record["turn"].clone();
                 value["request_id"] = record["request_id"].clone();
             }
+            EventPayload::Unknown(_) if kind == "runtime.context_segment" => {
+                // The selected Agent's frozen memory may have changed.
+                value["state_changed"] = json!(true);
+            }
             EventPayload::Unknown(record) if kind == "runtime.tool_dispatched" => {
                 value["tool_call_id"] = record["tool_call_id"].clone();
             }
@@ -566,10 +583,25 @@ pub(crate) fn committed_frame(
         }
     }
     if let EventPayload::Unknown(payload) = &event.payload {
-        if kind == "runtime.operation" && payload["record"]["operation"] != "session_closed" {
+        // A publication intent reserves a file change. Refresh observers only
+        // once the corresponding memory_updated receipt is durable.
+        if kind == "runtime.operation"
+            && !matches!(
+                payload["record"]["operation"].as_str(),
+                Some("session_closed" | "memory_publishing")
+            )
+        {
             value["state_changed"] = json!(true);
             let record = &payload["record"];
             value["operation"] = record["operation"].clone();
+            if (matches || include_agent_activity)
+                && matches!(
+                    record["operation"].as_str(),
+                    Some("question_replied" | "question_defaulted")
+                )
+            {
+                value["request_id"] = record["request_id"].clone();
+            }
             if matches {
                 match record["operation"].as_str() {
                     Some("message_rewind" | "history_jump") => {
@@ -734,10 +766,13 @@ fn interaction_entry(record: &Value) -> Option<Value> {
             "text":request["summary"],
             "request":request,
         })),
-        "question_replied" => Some(json!({
-            "type":"question_reply",
+        "question_replied" | "question_defaulted" => Some(json!({
+            "type":if record["operation"] == "question_replied" { "question_reply" } else { "question_defaulted" },
+            "turn":record["turn"],
             "request_id":record["request_id"],
             "text":record["input"]["text"],
+            "command_id":record["input"]["command_id"],
+            "question_text":record["input"]["source"]["identity"]["question"],
         })),
         "permission_replied" | "script_permission_replied" => Some(json!({
             "type":"permission_reply",
@@ -813,6 +848,28 @@ mod retry_tests {
     }
 
     #[test]
+    fn peer_question_activity_closes_the_exact_request_without_exposing_answer_text() {
+        let turns = TurnLookup::Closed(Arc::default());
+        for operation in ["question_replied", "question_defaulted"] {
+            let event = StoredEvent {
+                id: 12,
+                payload: EventPayload::Unknown(json!({
+                    "kind":"runtime.operation",
+                    "record":{"operation":operation,"request_id":"q-9","turn":9,
+                        "input":{"target":"worker","text":"private choice"}}
+                })),
+            };
+            let peer = super::committed_frame(&event, Some("main"), true, &turns);
+            assert_eq!("worker", peer["agent"]);
+            assert_eq!("q-9", peer["request_id"]);
+            assert!(!peer.to_string().contains("private choice"));
+            let selected = super::committed_frame(&event, Some("worker"), true, &turns);
+            assert_eq!("private choice", selected["entry"]["text"]);
+            assert_eq!(9, selected["entry"]["turn"]);
+        }
+    }
+
+    #[test]
     fn history_preserves_author_and_purpose_including_job_notifications() {
         let turns = TurnLookup::Closed(Arc::default());
         let message = |source| StoredEvent {
@@ -885,6 +942,31 @@ mod retry_tests {
         assert_eq!(entry["command"]["exit_code"], 0);
         assert_eq!(entry["output_id"], "output-23");
         assert!(entry["command"].get("output_preview").is_none());
+    }
+
+    #[test]
+    fn memory_publication_advances_the_cursor_but_only_the_receipt_refreshes_the_view() {
+        let frame = |id, operation: &str| {
+            let event = StoredEvent {
+                id,
+                payload: EventPayload::Unknown(json!({
+                    "kind":"runtime.operation", "record":{"operation":operation,"address":"reviewer"}
+                })),
+            };
+            super::committed_frame(
+                &event,
+                Some("reviewer"),
+                false,
+                &TurnLookup::Closed(Arc::default()),
+            )
+        };
+        let intent = frame(10, "memory_publishing");
+        assert_eq!(10, intent["id"]);
+        assert_eq!("reviewer", intent["agent"]);
+        assert!(intent.get("state_changed").is_none());
+        let receipt = frame(11, "memory_updated");
+        assert_eq!("memory_updated", receipt["operation"]);
+        assert_eq!(true, receipt["state_changed"]);
     }
 
     #[test]

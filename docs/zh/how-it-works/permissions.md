@@ -16,6 +16,12 @@
 
 用 `Session::pending_permissions` 查看请求，用 `Session::reply_permission` 回复。CLI 可用 `kuku reply SESSION_ID REQUEST_ID --agent AGENT --allow` 或 `--deny`。批准绑定到已准备的动作，派发前重新校验目标和生效策略。操作系统级隔离由宿主负责。[服务端 API](../reference/server-api.md)
 
+## Memory
+
+宿主为 `main` 开启 Agent 写入后，Agent 才能调用 [`update_memory`](../reference/tools.md#update_memory)。全开放模式遵循项目的 Memory 策略。询问模式下，包括创建建议在内的工具操作须经审批。只读模式拦截此工具。宿主也可以拒绝操作或发起审批。在仅建议模式下，用户在 Memory 面板接受建议后，改动才写入笔记。用户可以在该面板操作和直接编辑 Markdown，这两种方式独立于 Agent 写入权限。[管理 Memory](../guides/manage-memory.md)
+
+文件编辑、写入和删除工具会保护 [kuku 数据目录](../reference/file-layout.md)中的托管笔记、元数据、策略和锁文件，包括 `run_js` 内的同类操作。命令所需的操作系统级隔离由宿主提供。
+
 ## `run_js` 与后台 Job
 
 宿主分别检查外层 `run_js` 和每个宿主动作。工作区模式作用于脚本内的每个动作。需要批准时，脚本暂停在对应的 `await`。批准后运行时执行已准备的动作一次，原脚本继续。拒绝时结果以 `blocked` 返回，其他 Agent 在等待期间可以继续工作。

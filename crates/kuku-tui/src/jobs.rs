@@ -92,6 +92,7 @@ pub(crate) enum Job {
         mode: Option<kuku_client::PermissionMode>,
     },
     PendingApprovals(Selection),
+    MemoryDocuments(Selection, u64),
     Observe(Selection),
     ObserveWorkspacePermissions(Selection),
     StopObserving,
@@ -173,6 +174,7 @@ pub(crate) enum Update {
         result: Result<Option<kuku_client::PermissionMode>, Error>,
     },
     PendingApprovals(Selection, Result<Vec<kuku_client::PendingApproval>, Error>),
+    MemoryDocuments(Selection, u64, Result<kuku_client::MemoryDocuments, Error>),
     Loaded(Selection, Box<Snapshot>, HistoryPage),
     WatchConnected(Selection),
     WatchReconnecting(Selection, String),
@@ -406,7 +408,7 @@ impl Jobs {
                 }
             }
             Job::ClosePicker => Self::abort(&mut self.finder),
-            history @ (Job::RewindSource(..) | Job::HistoryJump(..)) => {
+            history @ (Job::RewindSource(..) | Job::HistoryJump(..) | Job::MemoryDocuments(..)) => {
                 Self::abort(&mut self.finder);
                 if let Some(connection) = self.connection.clone() {
                     self.finder = Some(self.spawn(run_connected(history, connection, None)));
@@ -621,6 +623,10 @@ async fn run_connected(
         Job::PendingApprovals(selection) => {
             let result = client.pending_approvals(&selection.target).await;
             Update::PendingApprovals(selection, result)
+        }
+        Job::MemoryDocuments(selection, ticket) => {
+            let result = client.memory_documents(&selection.target).await;
+            Update::MemoryDocuments(selection, ticket, result)
         }
         Job::Refresh(selection) => {
             let result = client.snapshot(&selection.target).await.map(Box::new);

@@ -294,10 +294,7 @@ fn assemble_context_inner(
                 .iter()
                 .any(|name| has_tool(name)),
         ),
-        (
-            "memory",
-            input.enable_memory && (has_tool("remember_memory") || has_tool("forget_memory")),
-        ),
+        ("memory", input.enable_memory),
     ];
     let global_memory_text = input
         .global_memory
@@ -473,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn assembles_six_layer_prelude_with_memory_enabled() {
+    fn assembles_prelude_with_memory_enabled_and_no_memory_tool() {
         let assembly = assemble_context(
             ContextInput {
                 environment: EnvironmentSource {
@@ -491,8 +488,8 @@ mod tests {
                 project_memory: None,
                 history: vec![CanonicalMessage::user_text("hello")],
                 tools: vec![ToolSchema {
-                    name: "remember_memory".into(),
-                    description: "r".into(),
+                    name: "read_file".into(),
+                    description: "Read a file.".into(),
                     input_schema: json!({"type": "object"}),
                 }],
                 models: vec![],

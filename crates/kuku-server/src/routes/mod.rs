@@ -32,6 +32,7 @@ pub(crate) fn interactive() -> Router<Arc<AppState>> {
         .route("/sessions/{id}/agents", get(sessions::agents))
         .route("/sessions/{id}/permissions", get(sessions::permissions))
         .route("/sessions/{id}/snapshot", get(sessions::snapshot))
+        .route("/sessions/{id}/memory", get(sessions::memory_documents))
         .route("/sessions/{id}/history", get(events::history))
         .route(
             "/sessions/{id}/history/destinations",
@@ -113,6 +114,12 @@ struct WorkspaceQuery {
     workspace: PathBuf,
 }
 
+#[derive(Deserialize)]
+struct AgentTarget {
+    workspace: PathBuf,
+    agent: String,
+}
+
 struct SessionTarget {
     workspace: PathBuf,
     path: PathBuf,
@@ -159,6 +166,7 @@ fn session_options(state: &AppState, workspace: PathBuf, id: String) -> SessionO
     let mut options =
         SessionOptions::new(workspace, &state.kuku_home, (**state.config.load()).clone());
     options.session_id = Some(id);
+    options.allow_memory_writes = true;
     options.model_config_updates = Some(state.config.clone());
     options.managed_cli = state.managed_cli.clone();
     options.authorizer = state.authorizer.clone();

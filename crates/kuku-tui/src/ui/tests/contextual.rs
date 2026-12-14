@@ -40,11 +40,11 @@ fn load_snapshot(app: &mut crate::app::App, status: &str, with_input: bool) {
 }
 
 #[test]
-fn answer_popup_separates_scrolling_question_focused_editor_and_actions() {
+fn inline_answer_separates_scrolling_question_focused_editor_and_actions() {
     let mut app = app();
     let text = "Which target?\nReview the proposed approach.\nConfirm each necessary check.\nKeep any existing local changes.\nDo not modify unrelated files.\nPlease choose the final verification.\nFinal check?";
     let request =
-        json!({"id":"question-popup","agent":"main","turn":1,"tool_call_id":"ask","text":text});
+        json!({"id":"question-inline","agent":"main","turn":1,"tool_call_id":"ask","text":text});
     let waiting = super::snapshot(&app, "waiting", request.clone(), json!(null));
     let history = serde_json::from_value(json!({
         "id":42,"agent":"main","turn":1,"type":"question","request":request,"text":text
@@ -62,7 +62,10 @@ fn answer_popup_separates_scrolling_question_focused_editor_and_actions() {
     app.pane_mut().draft.insert("independent main draft");
     let pending = screen(&mut app, 82, 28);
     assert_eq!(1, pending.matches("Final check?").count(), "{pending}");
-    assert!(pending.contains("Waiting · main · F2 Reply"), "{pending}");
+    assert!(
+        pending.contains("main · Decision required · F2 Reply"),
+        "{pending}"
+    );
 
     let mut terminal = Terminal::new(TestBackend::new(82, 28)).unwrap();
     let buffer = terminal
@@ -72,7 +75,7 @@ fn answer_popup_separates_scrolling_question_focused_editor_and_actions() {
     let point = (app.request_area.x, app.request_area.y);
     click(&mut app, buffer, point);
     assert!(
-        matches!(&app.modal, Some(Modal::Prompt(prompt)) if matches!(&prompt.kind, crate::menu::PromptKind::Question { request_id, .. } if request_id == "question-popup"))
+        matches!(&app.modal, Some(Modal::Prompt(prompt)) if matches!(&prompt.kind, crate::menu::PromptKind::Question { request, .. } if request.id == "question-inline"))
     );
     let wide = screen(&mut app, 82, 28);
     for marker in [
@@ -101,7 +104,7 @@ fn answer_popup_separates_scrolling_question_focused_editor_and_actions() {
         "Your reply",
         "Enter reply",
         "Esc back",
-        "PgUp/PgDn question",
+        "PgUp/PgDn",
     ] {
         assert!(narrow.contains(marker), "{marker} missing in\n{narrow}");
     }
@@ -142,7 +145,7 @@ fn answer_popup_separates_scrolling_question_focused_editor_and_actions() {
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(app.effects.iter().any(|effect| matches!(effect,
         Job::Save(command) if matches!(&command.action, Action::ReplyQuestion { request_id, text }
-            if request_id == "question-popup" && text == "a")
+            if request_id == "question-inline" && text == "a")
     )));
     assert_eq!("independent main draft", app.pane().draft.text());
 }

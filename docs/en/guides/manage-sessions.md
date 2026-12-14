@@ -26,7 +26,11 @@ kuku run --continue "continue"
 
 Pass `--agent reviewer` to create or address another Agent in the same Session. New Agents start with independent context; reopening an existing address keeps its own context and model settings.
 
-When an Agent is waiting for an answer or permission, reply with its exact `request_id`:
+In the terminal UI, a question appears without taking focus. Press **F2** to answer, or **Shift+F2** to go directly to questions when tool approvals are pending. Use **Tab** or **Shift+Tab** to switch between requests across Agents. Check the Agent and the [unanswered policy](../how-it-works/sessions.md#waiting-and-replies).
+
+With the answer field empty, choose an option with **↑/↓** or type your own answer. **Enter** submits. **Esc** keeps unsent text in this client under that request, separate from the ordinary message draft. Switching questions also keeps the text. Typing can extend a timed question once. If the first option takes effect or someone else answers first, the draft cannot replace that decision. Send a separate correction if needed.
+
+In the CLI, use the exact request ID and Agent for a question or approval.
 
 ```bash
 kuku reply <session-id> <request-id> --agent reviewer --answer "the requested information"

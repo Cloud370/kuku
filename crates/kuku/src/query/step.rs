@@ -121,7 +121,7 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
             "kind": "runtime.model_usage", "ts": now_timestamp()?,
             "agent": pending.conversation.as_str(), "turn": pending.turn,
             "request_id": request_id, "attempt": provider_attempt, "usage": usage, "elapsed_us": elapsed_us, "cost": cost,
-            "generation_us": generation_us,
+            "generation_us": generation_us, "thinking_duration_ms": thinking_duration_ms,
         }));
         super::provider::runtime_session(&pending, execution)?.commit_model_facts(
             pending.conversation.as_str(),
@@ -285,27 +285,38 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
 
         if !has_tool_calls {
             drop(store);
-            // A text-only response can report progress before the requested work arrives.
-            // Keep the same turn and let Run wait with its cancellation state intact.
-            if let Some(execution) = pending.query.runtime_execution
-                && super::provider::runtime_session(&pending, execution)?
-                    .has_pending_delegations(conversation.as_str())?
-            {
-                pending.waiting_for_delegation = true;
-                return Ok(PendingStep::Pending {
-                    pending: Box::new(pending),
-                    slot: None,
-                    event: None,
-                });
+            if let Some(execution) = pending.query.runtime_execution {
+                use crate::session::runtime::TextBoundary;
+                let session = super::provider::runtime_session(&pending, execution)?;
+                let skills = pending
+                    .skill_registry
+                    .as_ref()
+                    .map_or(&[][..], |registry| registry.names());
+                match session.text_boundary(
+                    conversation.as_str(),
+                    execution,
+                    pending.turn,
+                    skills,
+                )? {
+                    TextBoundary::Finish => {}
+                    TextBoundary::Paused => {
+                        pending.flush_runtime_logs();
+                        return Ok(PendingStep::QuestionPaused);
+                    }
+                    boundary @ (TextBoundary::Continue | TextBoundary::WaitForDelegation) => {
+                        pending.waiting_for_delegation =
+                            matches!(boundary, TextBoundary::WaitForDelegation);
+                        return Ok(PendingStep::Pending {
+                            pending: Box::new(pending),
+                            slot: None,
+                            event: None,
+                        });
+                    }
+                }
             }
             append_turn_completed(&pending.events_path, &conversation, pending.turn)?;
             pending.flush_runtime_logs();
-            let total_usage = Some(crate::provider::types::ProviderUsage {
-                input_tokens: pending.cumulative.input_tokens,
-                output_tokens: pending.cumulative.output_tokens,
-                cache_read_input_tokens: pending.cumulative.cache_read_input_tokens,
-                cache_creation_input_tokens: pending.cumulative.cache_creation_input_tokens,
-            });
+            let total_usage = Some(pending.cumulative.clone());
             return Ok(PendingStep::Done(
                 super::types::RunOutput {
                     session_id: pending.session_id.clone(),
@@ -461,9 +472,6 @@ pub(super) async fn advance_pending(
             .await;
     }
 
-    if pending.query.runtime.is_some() && super::runtime_tools::should_yield(&pending)? {
-        return super::runtime_tools::yield_step(pending);
-    }
     super::provider::call_provider_step(pending).await
 }
 

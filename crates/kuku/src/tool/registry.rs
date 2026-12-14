@@ -152,37 +152,6 @@ fn registry(skills_enabled: bool, session: bool) -> Vec<ToolDefinition> {
             1_000,
             "edit",
         ),
-        tool(
-            "remember_memory",
-            "Append one natural-language bullet to global or project memory under a supported section.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "scope": {"type": "string", "enum": ["global", "project"], "description": "Which memory file to update."},
-                    "kind": {"type": "string", "enum": ["how_to_work", "what_is_true", "where_to_look"], "description": "Which memory section to append to."},
-                    "text": {"type": "string", "description": "Natural-language bullet text without the leading '- '."}
-                },
-                "required": ["scope", "kind", "text"]
-            }),
-            false,
-            20_000,
-            "edit",
-        ),
-        tool(
-            "forget_memory",
-            "Remove exactly one matching bullet from global or project memory by exact text.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "scope": {"type": "string", "enum": ["global", "project"], "description": "Which memory file to update."},
-                    "text": {"type": "string", "description": "Exact natural-language bullet text to remove, without the leading '- '."}
-                },
-                "required": ["scope", "text"]
-            }),
-            false,
-            20_000,
-            "edit",
-        ),
         run_command_definition(&shells, session),
         tool(
             "fetch_url",
@@ -453,8 +422,6 @@ mod tests {
                 "edit_file",
                 "write_file",
                 "remove_file",
-                "remember_memory",
-                "forget_memory",
                 "run_command",
                 "fetch_url",
                 "fetch_web",
@@ -469,20 +436,6 @@ mod tests {
             registry_hash(&registry),
             registry_hash(&builtin_registry(false))
         );
-
-        let remember = registry
-            .iter()
-            .find(|tool| tool.name == "remember_memory")
-            .expect("remember_memory registered");
-        assert!(!remember.read_only);
-        assert_eq!(remember.risk, "edit");
-
-        let forget = registry
-            .iter()
-            .find(|tool| tool.name == "forget_memory")
-            .expect("forget_memory registered");
-        assert!(!forget.read_only);
-        assert_eq!(forget.risk, "edit");
     }
 
     #[test]

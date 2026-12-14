@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde_json::json;
 
 use crate::event::{EventPayload, EventStore};
@@ -18,7 +20,7 @@ fn context_batch(
     let mut facts = Vec::new();
     let predecessor = cursor.segment.as_ref().map(|segment| segment.id);
     if context.new_segment {
-        context.segment.id = first_id;
+        Arc::make_mut(&mut context.segment).id = first_id;
         facts.push(EventPayload::Unknown(json!({"kind":"runtime.context_segment","ts":now_timestamp()?,"agent":pending.conversation.as_str(),
             "signature":context.segment.signature,"predecessor":predecessor,"configuration":context.segment.configuration,"handoff":context.segment.handoff,"reason":context.reason,"checkpointed_messages":context.checkpointed_messages,
             "connection":context.segment.connection,"protocol":context.segment.protocol,"model":context.segment.model,"endpoint":context.segment.endpoint,
@@ -26,6 +28,7 @@ fn context_batch(
             "system_prompt":context.segment.system_prompt,"prelude":context.segment.prelude,"tools":context.segment.tools,"catalog":context.segment.catalog,
             "behavior":context.segment.behavior,"identity_slot":context.segment.identity_slot,"handoff_prelude":context.segment.handoff_prelude,"workspace":context.segment.workspace,
             "project_instruction_sources":context.segment.project_instruction_sources,
+            "memory":context.segment.memory, "memory_unavailable":context.segment.memory_unavailable, "memory_reused":context.memory_reused,
             "checkpoint_files":context.segment.checkpoint_files,
             "checkpoint_files_omitted":context.segment.checkpoint_files_omitted})));
         context.checkpoint_file_delta.append_events(
@@ -75,8 +78,10 @@ pub(super) fn commit_context(
     confirmation: serde_json::Value,
     optional: bool,
 ) -> Result<Option<u64>> {
-    if let Some(url) = confirmation["url"].as_str() {
-        context.segment.last_request_url = Some(url.to_owned());
+    if let Some(url) = confirmation["url"].as_str()
+        && context.segment.last_request_url.as_deref() != Some(url)
+    {
+        Arc::make_mut(&mut context.segment).last_request_url = Some(url.to_owned());
     }
     let execution = pending
         .query

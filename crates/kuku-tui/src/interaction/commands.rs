@@ -195,6 +195,7 @@ impl App {
             CommandMenu::StatusLine => self.open_statusline(),
             CommandMenu::Notifications => self.open_notifications(),
             CommandMenu::Permissions => self.open_permissions(),
+            CommandMenu::Memory => self.open_memory(),
             CommandMenu::Save => self.open_value_save(),
             CommandMenu::Values => self.open_values(),
             CommandMenu::Server => self.open_server(),

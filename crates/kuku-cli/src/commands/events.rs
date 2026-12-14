@@ -6,7 +6,7 @@ use kuku_client::Connection;
 
 use crate::cli_args::{ConnectionArgs, EventsArgs};
 use crate::commands::CliResult;
-use crate::display::{event_conversation, render_event_brief};
+use crate::display::render_event_brief;
 
 const PAGE: usize = 64;
 
@@ -85,7 +85,7 @@ impl<W: Write> View<'_, W> {
         if args
             .conversation
             .as_deref()
-            .is_some_and(|agent| event_conversation(&event.payload).unwrap_or("main") != agent)
+            .is_some_and(|agent| event.payload.agent_address().unwrap_or("main") != agent)
             || args
                 .kind
                 .as_deref()

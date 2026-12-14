@@ -424,8 +424,17 @@ fn assert_context_and_retained_results(report: &Value) {
 async fn example_reports_waiting_as_incomplete_and_releases_the_session_writer() {
     let server = MockServer::start_async().await;
     let workspace = Workspace::new("waiting-is-not-success", &server);
-    let question = fixture(&server, "/writer/chat/completions", |_| true, json!({"tool_calls":[tool("question", "ask_user", json!({"question":"Which result is approved?"}))]}), "tool_calls").await;
+    let question = fixture(&server, "/writer/chat/completions", |request| tool_count(request) == 0, json!({"tool_calls":[tool("question", "ask_user", json!({"question":"Which result is approved?","options":["First","Second"],"if_unanswered":"wait"}))]}), "tool_calls").await;
+    let pause = fixture(
+        &server,
+        "/writer/chat/completions",
+        |request| tool_count(request) == 1,
+        json!({"content":"waiting"}),
+        "stop",
+    )
+    .await;
     assert!(!example::execute(workspace.arguments()).await.unwrap());
+    pause.assert_hits_async(1).await;
     let report = workspace.report();
     assert_eq!(false, report["runtime_completed"]);
     assert_eq!(true, report["cleanup"]["closed"]);
@@ -450,7 +459,7 @@ async fn example_reports_waiting_as_incomplete_and_releases_the_session_writer()
         AgentStatus::Waiting,
         reopened.agent("writer").unwrap().status
     );
-    assert!(reopened.agent("writer").unwrap().question.is_some());
+    assert!(!reopened.agent("writer").unwrap().questions.is_empty());
     reopened.close().await.unwrap();
     question.assert_hits_async(1).await;
 }

@@ -64,7 +64,7 @@ pub enum Observation {
         turn: Option<u64>,
         /// Wall-clock time of this Turn's initial admission, in milliseconds since the Unix epoch.
         turn_started_at_ms: Option<u64>,
-        /// Provider request associated with the fact, when applicable.
+        /// Provider request or resolved question associated with this fact, when applicable.
         request_id: Option<String>,
         /// Tool invocation associated with a durable dispatch, when available.
         tool_call_id: Option<String>,

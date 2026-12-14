@@ -36,6 +36,8 @@ On `message.user`, `conversation` identifies the recipient. When present, `deliv
 | `source.kind` | `source.identity` |
 |---|---|
 | `user` | Omitted for human input |
+| `question_reply` | Object with `request`, original `turn` and `question` for a user's answer |
+| `question_default` | Same correlation for a runtime assumption after the deadline |
 | `host`, `external` | Host or external source name |
 | `agent` | Sender's Session address for an ordinary message |
 | `job` | Background Job ID |
@@ -43,6 +45,8 @@ On `message.user`, `conversation` identifies the recipient. When present, `deliv
 | `result` | Object with the responding `agent`, matching `request` ID and `status` (`completed`, `failed`, `cancelled` or `withdrawn`) |
 
 For example, `{"kind":"result","identity":{"agent":"reviewer","request":"r1","status":"completed"}}` identifies the answer to `r1`. A completed Turn still needs a check of the actual work.
+
+Question operations in `runtime.operation` include `question_requested`, `question_extended`, `question_waiting`, `question_replied` and `question_defaulted`. The subsequent `message.user` admission retains the source. Render a linked answer once. Memory uses `memory_updated` and `memory_mode`. Inspect `record.updates` in a `memory_updated` operation for saved changes and suggestions. Inspect the `update_memory` tool result for a failed tool action.
 
 ## `runtime.model_retry` payload
 

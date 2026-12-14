@@ -1269,3 +1269,84 @@ fn a_completed_compaction_without_token_estimates_stops_the_clock() {
     assert!(open.contains("28 messages summarized"));
     assert!(open.contains("Keep editing the documentation."));
 }
+
+#[test]
+fn question_default_is_an_assumption_and_an_identical_user_message_survives_reopen() {
+    let entries = [
+        json!({"id":1,"agent":"main","turn":3,"turn_number":1,"type":"question","request":{"id":"q-a","tool_call_id":"ask"},"text":"Use which build?"}),
+        json!({"id":2,"agent":"main","turn":3,"turn_number":1,"type":"question_defaulted","request_id":"q-a","text":"beta"}),
+        json!({"id":3,"agent":"main","turn":7,"turn_number":2,"type":"user","source":{"kind":"user"},"text":"beta"}),
+    ].into_iter().map(|entry| serde_json::from_value(entry).unwrap()).collect();
+    let mut transcript = Transcript::default();
+    transcript.replace_recent(HistoryPage {
+        entries,
+        rewind_groups: vec![],
+        next_before: None,
+    });
+    let view = transcript
+        .project(80, 50)
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        view.contains("Default applied")
+            && view.contains("Assumed · Turn 1")
+            && !view.contains("Answered"),
+        "{view}"
+    );
+    assert_eq!(view.matches("beta").count(), 2, "{view}");
+}
+
+#[test]
+fn old_question_reply_explains_its_origin_across_turns_without_copying_adjacent_questions() {
+    let entries = [
+        json!({"id":1,"agent":"reviewer","turn":3,"turn_number":1,"type":"question","request":{"id":"q1","tool_call_id":"ask"},"text":"Future language?"}),
+        json!({"id":2,"agent":"reviewer","turn":8,"turn_number":2,"type":"question","request":{"id":"q2","tool_call_id":"ask-next"},"text":"Format?"}),
+        json!({"id":3,"agent":"reviewer","turn":8,"turn_number":2,"type":"question_reply","request_id":"q2","text":"CSV","question_text":"Format?"}),
+        json!({"id":4,"agent":"reviewer","turn":3,"turn_number":1,"type":"question_reply","request_id":"q1","text":"English","question_text":"Future language?"}),
+    ].into_iter().map(|entry| serde_json::from_value(entry).unwrap()).collect();
+    let mut transcript = Transcript::default();
+    transcript.replace_recent(HistoryPage {
+        entries,
+        rewind_groups: vec![],
+        next_before: None,
+    });
+    let view = transcript
+        .project(80, 50)
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(view.matches("Format?").count(), 1, "{view}");
+    let late = view.split_once("Answered · Turn 1 · reviewer").unwrap().1;
+    assert!(
+        late.contains("Future language?") && late.contains("English"),
+        "{view}"
+    );
+}
+
+#[test]
+fn memory_permission_denial_and_tool_errors_remain_visible() {
+    for (status, reason) in [
+        ("blocked", "permission denied"),
+        ("error", "source changed"),
+    ] {
+        let mut transcript = Transcript::default();
+        for entry in [
+            json!({"id":1, "agent":"main", "turn":1, "type":"tool_call",
+                   "tool_call_id":"edit", "tool":"update_memory", "args":{"text":"Include p50"}}),
+            json!({"id":2, "agent":"main", "turn":1, "type":"tool_result",
+                   "tool_call_id":"edit", "status":status, "summary":reason}),
+        ] {
+            transcript.apply(serde_json::from_value(entry).unwrap(), None);
+        }
+        let view = rows(&mut transcript).join("\n");
+        assert!(
+            view.contains("Update memory") && view.contains(reason) && view.contains(status),
+            "{view}"
+        );
+    }
+}

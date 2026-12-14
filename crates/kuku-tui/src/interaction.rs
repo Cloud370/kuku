@@ -3,7 +3,7 @@ use std::ops::Range;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
-use kuku_client::{Action, AgentConfig, Error, Target, Timing};
+use kuku_client::{Action, AgentConfig, Error, Timing};
 use ratatui::buffer::Buffer;
 
 use crate::app::{Address, App, Modal, PendingItem, PendingStage};
@@ -18,9 +18,11 @@ mod contextual;
 mod inline;
 mod input;
 mod inspect;
+pub(crate) mod memory;
 mod messages;
 mod picker;
 mod pointer;
+mod questions;
 mod rewind;
 mod rewound;
 mod thinking;
@@ -115,21 +117,6 @@ impl App {
         }
     }
 
-    fn restore_question_composer(&mut self, target: &Target) {
-        let address = Address::new(target.session_id.clone(), target.agent.clone());
-        if let Some(pane) = self.panes.get_mut(&address) {
-            pane.keyboard_focus = crate::app::KeyboardFocus::Composer;
-            pane.focused_request = None;
-        }
-    }
-    fn save_question_draft(&mut self, target: &Target, request_id: &str, editor: Editor) {
-        let address = Address::new(target.session_id.clone(), target.agent.clone());
-        if let Some(pane) = self.panes.get_mut(&address) {
-            pane.question_drafts.insert(request_id.to_owned(), editor);
-            pane.keyboard_focus = crate::app::KeyboardFocus::Composer;
-            pane.focused_request = None;
-        }
-    }
     fn wheel(&mut self, amount: isize) {
         if self.modal.is_some() {
             self.modal_selection.cancel_drag();
@@ -166,6 +153,7 @@ impl App {
                 prompt.instructions_top = prompt.instructions_top.saturating_add_signed(amount)
             }
             Some(Modal::StatusLineEditor(editor)) => editor.move_selection(amount),
+            Some(Modal::Memory(panel)) => panel.scroll(amount),
             Some(Modal::Notifications(editor)) => editor.move_selection(amount),
             Some(Modal::Permissions(editor)) => editor.move_selection(amount),
             None => self.scroll(amount),
@@ -323,6 +311,10 @@ impl App {
             prompt.instructions_top = prompt.instructions_top.saturating_add_signed(amount);
             return;
         }
+        if matches!(prompt.kind, PromptKind::Question { .. }) {
+            self.question_key(key);
+            return;
+        }
         if matches!(prompt.kind, PromptKind::HistoryJump(_)) {
             if Shortcut::ENTER.matches(key)
                 && key.kind == KeyEventKind::Press
@@ -399,35 +391,7 @@ impl App {
             let content = prompt.editor.text();
             match prompt.kind {
                 PromptKind::Agent => self.begin_agent_setup(content.trim().to_owned()),
-                PromptKind::Question { request_id, target } => {
-                    if self.selection().target == target && self.pane().request_state_unconfirmed()
-                    {
-                        self.save_question_draft(&target, &request_id, prompt.editor);
-                        self.problem("Request state is unconfirmed · answer draft kept · Ctrl+R to reconnect");
-                    } else if self.selection().target != target
-                        || !self
-                            .pane()
-                            .question()
-                            .is_some_and(|request| request.id == request_id)
-                    {
-                        self.save_question_draft(&target, &request_id, prompt.editor);
-                        self.problem("This question is no longer waiting for this Agent");
-                    } else if self.request_reply_pending(&self.active, &request_id) {
-                        self.save_question_draft(&target, &request_id, prompt.editor);
-                        self.problem("A reply to this question is already pending · draft kept");
-                    } else if !self.require_service() {
-                        self.save_question_draft(&target, &request_id, prompt.editor);
-                    } else {
-                        self.restore_question_composer(&target);
-                        self.issue(
-                            self.active.clone(),
-                            Action::ReplyQuestion {
-                                request_id,
-                                text: content.to_owned(),
-                            },
-                        );
-                    }
-                }
+                PromptKind::Question { .. } => unreachable!("questions handled inline"),
                 PromptKind::SavePaste => self.name_paste(content.to_owned()),
                 PromptKind::SaveValue { .. } => unreachable!("saved value handled above"),
                 PromptKind::QueuedInput { .. } => unreachable!("queued input edited above"),
@@ -686,33 +650,6 @@ impl App {
         self.search(true);
     }
 
-    fn answer_question(&mut self) {
-        let Some(request) = self.pane().question() else {
-            self.problem("No request is waiting for this Agent");
-            return;
-        };
-        let request_id = request.id.clone();
-        if self.request_reply_pending(&self.active, &request_id) {
-            self.problem("A reply to this question is already pending");
-            return;
-        }
-        let target = self.selection().target;
-        let title = format!("Question · {}", request.agent);
-        let instructions = request.text.clone();
-        let editor = self
-            .pane_mut()
-            .question_drafts
-            .remove(&request_id)
-            .unwrap_or_default();
-        self.modal = Some(Modal::Prompt(Box::new(Prompt {
-            kind: PromptKind::Question { request_id, target },
-            title,
-            instructions,
-            instructions_top: 0,
-            editor,
-        })));
-    }
-
     pub(crate) fn route_config(&self) -> AgentConfig {
         let mut config = self.pane().config().clone();
         config.connection = None;
@@ -936,9 +873,11 @@ fn pending_label(item: &PendingItem) -> String {
         Action::CreateAgent { .. } => "Create Agent".to_owned(),
         Action::Configure { .. } => "Change settings".to_owned(),
         Action::SetContextLimit { .. } => "Change context input limit".to_owned(),
+        Action::ExtendQuestion { .. } => "Extend question".to_owned(),
         Action::ReplyQuestion { .. } => "Answer question".to_owned(),
         Action::ReplyPermission { .. } => "Respond to authorization".to_owned(),
         Action::Withdraw { .. } => "Remove input from queue".to_owned(),
+        Action::Memory { action } => memory::action_label(action).to_owned(),
         Action::Compact => "Compact context".to_owned(),
         Action::RestoreContext => "Restore context".to_owned(),
         Action::HistoryJump { .. } => "Switch conversation branch".to_owned(),

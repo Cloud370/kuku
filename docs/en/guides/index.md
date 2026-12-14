@@ -6,7 +6,7 @@ Task-focused walkthroughs once kuku is installed and configured.
 - [Manage Sessions](manage-sessions.md) — resume, branch history, reply to requests, save values
 - [Use Agents](use-agents.md) — multi-Agent delegation and Markdown presets
 - [Use Skills](use-skills.md) — built-in usage help, personal and workspace Skills, discovery, and slash invocation
-- [Manage Memory](manage-memory.md) — global and project Memory files
+- [Manage Memory](manage-memory.md) — inspect saved notes and sources, correct entries and undo changes
 - [Run the server](run-the-server.md) — managed local service and remote servers
 - [Debug CLI runs](debug-cli.md) — inspect snapshots, events, token usage, and provider traces
 - [Upgrade kuku](upgrade-kuku.md) — update binaries and reconnect the managed service

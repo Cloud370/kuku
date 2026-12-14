@@ -592,7 +592,7 @@ impl Session {
                 }
                 Ok(())
             },
-            input = self.wait_for_step_input(agent, skill_names, Some(job_id)) => input.map(|_| ()),
+            input = self.wait_for_step_input(agent, skill_names, super::StepWait::Job(job_id)) => input.map(|_| ()),
         }
     }
 
@@ -611,8 +611,10 @@ impl Session {
         if agent.snapshot.turn != Some(request.turn) {
             return Err(Error::ExecutionNotActive(request.execution_id));
         }
-        let steered =
-            request.blocks_next_step && agent.admissible_step_input(skills, None).is_some();
+        let steered = request.blocks_next_step
+            && agent
+                .admissible_step_input(skills, super::StepWait::Foreground)
+                .is_some();
         let envelope = self.register_job(&mut state, &request)?;
         let id = job_id(state.jobs.sequence);
         let worker_id = id.clone();
@@ -766,7 +768,6 @@ impl Session {
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: envelope.structured.clone(),
         })?;
         state.jobs.register(&event)?;

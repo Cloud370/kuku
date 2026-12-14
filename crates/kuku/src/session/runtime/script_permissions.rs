@@ -36,7 +36,9 @@ pub(super) struct ScriptWaiter {
 impl ScriptOwner {
     fn should_yield(&self, agent: &AgentState, skills: &[String]) -> bool {
         if !self.detached.load(Ordering::Acquire)
-            && agent.admissible_step_input(skills, None).is_some()
+            && agent
+                .admissible_step_input(skills, super::StepWait::Foreground)
+                .is_some()
         {
             self.steered.store(true, Ordering::Release);
         }

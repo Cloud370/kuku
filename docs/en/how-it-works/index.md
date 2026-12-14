@@ -7,7 +7,7 @@ Mental model and runtime behavior behind kuku.
 - [Agent loop](agent-loop.md) — Turns, Steps, tool batches, waiting, and handoff
 - [Sessions](sessions.md) — delivery, Background Jobs, journal sealing, compaction, rewind, and cleanup
 - [Performance](performance.md) — measured install, idle memory, reopen latency, and ARM64 numbers
-- [Memory](memory.md) — global and project Memory files and when Agents see edits
+- [Memory](memory.md) — how Agents save project and global notes and when those notes enter context
 - [Agents and Skills](agents-and-skills.md) — when to load a Skill vs. delegate to another Agent
 - [Tool permissions](permissions.md) — `ToolAuthorizer`, deferred approval, `run_command`, and `run_js`
 

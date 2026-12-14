@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
@@ -9,21 +8,15 @@ use kuku::{AgentConfig, Session};
 use serde::{Deserialize, Serialize};
 
 use super::commands::validate_agent_workspace;
-use super::{Params, SessionTarget, manager, session_options};
+use super::{AgentTarget, Params, SessionTarget, manager, session_options};
 use crate::AppState;
 use crate::error_mapping::{ApiError, Result};
 use crate::run_manager::SaveValue as SaveValueIntent;
 
 #[derive(Deserialize)]
-pub(super) struct ValueTarget {
-    workspace: PathBuf,
-    agent: String,
-}
-
-#[derive(Deserialize)]
 pub(super) struct SaveValue {
     #[serde(flatten)]
-    target: ValueTarget,
+    target: AgentTarget,
     source: NamedValueSource,
     #[serde(default)]
     replace: bool,
@@ -38,7 +31,7 @@ pub(super) struct Values {
 pub(super) async fn list(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Params(query): Params<ValueTarget>,
+    Params(query): Params<AgentTarget>,
 ) -> Result<Json<Values>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;

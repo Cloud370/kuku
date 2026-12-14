@@ -74,7 +74,8 @@ impl Deliveries {
             .pending
             .iter()
             .filter(|entry| {
-                self.starting.contains_key(&entry.receipt.command_id)
+                resolution(entry)
+                    || self.starting.contains_key(&entry.receipt.command_id)
                     || self.settled.contains(&entry.receipt.command_id)
             })
             .count()
@@ -185,6 +186,7 @@ impl Deliveries {
         let mut queue: HashMap<_, _> = snapshot
             .pending
             .iter()
+            .filter(|entry| !resolution(entry))
             .filter(|entry| !self.starting.contains_key(&entry.receipt.command_id))
             .map(|entry| (entry.receipt.command_id.as_str(), entry))
             .collect();
@@ -335,6 +337,14 @@ impl Deliveries {
             }
         });
     }
+}
+
+// These inputs already have durable cards on the original question's Turn.
+fn resolution(entry: &QueuedInput) -> bool {
+    matches!(
+        entry.input.source,
+        InputSource::QuestionReply { .. } | InputSource::QuestionDefault { .. }
+    )
 }
 
 pub(super) fn input_timing(entry: &QueuedInput) -> Timing {

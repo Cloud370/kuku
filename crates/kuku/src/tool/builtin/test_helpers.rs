@@ -44,7 +44,6 @@ pub(crate) fn stored_read_event(
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: Some(structured),
         },
     }
@@ -74,7 +73,6 @@ pub(crate) fn read_snapshot_event(
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: Some(serde_json::json!({
                 "kind": "file_content",
                 "path": path,

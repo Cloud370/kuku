@@ -14,6 +14,7 @@ from urllib.parse import urlencode, urlsplit
 
 from interactive_composer import agent_setup, composer_actions, startup_info
 from interactive_permissions import workspace_permissions
+from interactive_questions import expect_decision, inline_questions, question_timeout
 from interactive_stream import profile_markdown_stream
 from interactive_script import delegated_json, remote_authorization_and_script_json
 from interactive_review import dense_transcript, release_review, replay_release_review, write_renderings
@@ -613,22 +614,22 @@ def wait_restart_and_recover_crash(client, workspace, session, title):
     with client.terminal(workspace) as terminal:
         terminal.resume(title)
         terminal.submit(question_prompt)
-        client.provider.next(question_prompt).tool("ask_user", "waiting-fixture", question=question)
+        client.provider.ask(client.provider.next(question_prompt), "waiting-fixture", question, ["First", "Second"])
         terminal.expect(question)
         terminal.exit_cleanly()
     waiting = eventually("the pending question to settle before restart", lambda: (
         snapshot if (snapshot := client.snapshot(workspace, session))["status"] == "waiting" else None
     ))
-    assert waiting["question"]["text"] == question
-    request_id = waiting["question"]["id"]
+    request, = waiting["questions"]
+    assert request["text"] == question and request["if_unanswered"] == "wait"
     original = client.connection()
     client.cli(workspace, "server", "restart")
     restarted = client.connection()
     assert restarted["instance_id"] != original["instance_id"]
-    assert client.snapshot(workspace, session)["question"]["id"] == request_id
+    assert client.snapshot(workspace, session)["questions"] == [request]
     client.provider.assert_idle(duration=0.2)
 
-    with client.command(workspace, "reply", session, request_id, "--answer", "answer after restart") as process:
+    with client.command(workspace, "reply", session, request["id"], "--answer", "answer after restart") as process:
         client.provider.next("answer after restart").text("durable answer restored")
         client.finish(process)
 
@@ -731,7 +732,30 @@ def lost_first_receipt(client):
         )
         client.verify_tool(workspace)
         client.provider.assert_idle(duration=0.2)
-    print("Relaunched client recovered its lost first receipt and ran the tool just once")
+        question_prompt = "Choose how to display the result"
+        with client.command(workspace, "run", "--json", "--session", session, question_prompt) as process:
+            client.provider.ask(client.provider.next(question_prompt), "display", "Which display?", ["Table", "List"])
+            stdout, _ = client.finish(process, success=False)
+            question, = json.loads(stdout)["questions"]
+        committed.clear()
+        partitioned = True
+        answer = "Compact view"
+        args = ("--remote", proxy, "--workspace", str(workspace), "reply", session, question["id"],
+                "--answer", answer, "--command-id", "display-answer")
+        with client.command(workspace, *args, token=connection["token"]) as process:
+            continued = client.provider.next(answer)
+            expect_decision(continued, question, answer)
+            continued.text("Displayed once.")
+            client.finish(process, success=False)
+        eventually("decision committed before relaunch",
+                   lambda: client.snapshot(workspace, session)["last_output"] == "Displayed once.")
+        partitioned = False
+        stdout, _ = client.cli(workspace, *args, token=connection["token"])
+        replayed = json.loads(stdout)
+        assert replayed["replayed"] and replayed["receipt"] == committed[0]["receipt"]
+        assert replayed["state"]["turn"] == question["turn"] and not replayed["state"]["questions"]
+        client.provider.assert_idle(duration=0.2)
+    print("Relaunched clients recovered a lost initial receipt and a lost reply receipt without repeating either.")
 
 
 def send_status_and_recovery(client):
@@ -1103,6 +1127,139 @@ def skill_real_path(client):
     print("The CLI loaded one Skill and read two real reference paths in one tool batch.")
 
 
+def project_memory(client):
+    workspace = client.workspace("work-memory", permissions="ask")
+    provider = client.provider
+    f2, f4, down = "\x1bOQ", "\x1bOS", "\x1b[B"
+    first = "Always include the median in build reports"
+    proposal = "Always include the build count"
+    rejected = "Always include the oldest build"
+    replacement = "Always include p95 in build reports"
+
+    def on_disk(note):
+        paths = [client.home / "memory.md", *(client.home / "p").rglob("memory.md")]
+        return any(path.is_file() and note in path.read_text(encoding="utf-8") for path in paths)
+
+    def update(terminal, call_id, note, *, suffix="", approval=None, blocked=False):
+        terminal.submit(note + suffix)
+        call = provider.next(note + suffix)
+        assert any(tool["name"] == "update_memory" for tool in call.request["tools"])
+        call.tool("update_memory", call_id, text=note, quote=note)
+        if approval:
+            terminal.expect("Tool approvals (1) · F2 Review")
+            terminal.press(f2)
+            terminal.expect("Allow once", also=("Deny", "update_memory", note))
+            assert not on_disk(note)
+            terminal.press(approval)
+        result = provider.next(call_id)
+        if approval == "y":
+            terminal.type("keep my draft")
+        result.tool_result(call_id, error=blocked)
+        if blocked:
+            assert not on_disk(note)
+        result.text(f"Processed {call_id}.")
+        terminal.expect(f"Processed {call_id}.")
+
+    def confirm(terminal, keys, title, *details):
+        terminal.press(f4 + keys)
+        terminal.expect(title, also=("Enter Confirm", *details))
+        terminal.press("\r")
+
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        update(terminal, "deny-note", "Always include the branch", approval="n", blocked=True)
+        terminal.submit("/perm read-only")
+        terminal.expect("Permissions · Read-only")
+        update(terminal, "read-only-note", "Always include elapsed time", blocked=True)
+        terminal.submit("/perm ask")
+        terminal.expect("Permissions · Ask")
+        update(terminal, "save-note", first, suffix=". Add the maximum today.", approval="y")
+        terminal.expect("Saved · Project · " + first, also=("F4",))
+        saved = client.snapshot(workspace, client.session(workspace))["memory"]["updates"][-1]
+        origin = saved["change"]["origin"]
+        assert origin["agent"] == "main" and "maximum today" in origin["excerpt"]
+        terminal.press(f4)
+        terminal.expect("Evidence · main", also=("maximum today", "U Undo"))
+        terminal.press("m")
+        terminal.expect("Suggest only")
+        terminal.press(down + "\r")
+        terminal.expect("F4 Memory", also=("keep my draft", "Suggest only"), absent=("Enter Apply",))
+        terminal.press("\x03")
+        terminal.expect("Processed save-note.", absent=("keep my draft",))
+        terminal.submit("/perm full")
+        terminal.expect("Permissions · Full access")
+        update(terminal, "reject-note", rejected)
+        terminal.expect("Suggested · Project · " + rejected)
+        assert not on_disk(rejected)
+        confirm(terminal, "d", "Reject suggestion", rejected)
+        terminal.expect("Rejected · Project · " + rejected)
+        update(terminal, "accept-note", proposal)
+        terminal.expect("Suggested · Project · " + proposal)
+        assert not on_disk(proposal)
+        confirm(terminal, "a", "Save suggestion", proposal)
+        terminal.expect("Saved · Project · " + proposal)
+        assert on_disk(proposal)
+        confirm(terminal, "u", "Undo saved change", proposal)
+        terminal.expect("Undone · Project · " + proposal)
+        terminal.exit_cleanly()
+
+    follow_up = "Compare these builds"
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        terminal.submit(follow_up)
+        call = provider.next(follow_up)
+        payload = json.dumps(call.request)
+        assert first in payload and all(text not in payload for text in (
+            proposal, rejected, "maximum today", "Always include the branch"))
+        call.text("Compared the builds.")
+        terminal.expect("1 supplied to main", also=("Compared the builds.",))
+        terminal.press(f4)
+        terminal.expect("Supplied to main (1)", also=(first, "Evidence · main", "maximum today", "Suggest only"))
+        terminal.press("\t")
+        terminal.expect("On disk", also=(first, "E Correct", "F Forget"))
+        terminal.press("e\x03")
+        terminal.submit(replacement)
+        terminal.expect("Correct memory", also=(first, replacement, "Enter Confirm"))
+        terminal.press("\r")
+        terminal.expect("Corrected · Project · " + replacement)
+        terminal.exit_cleanly()
+
+    client.cli(workspace, "server", "restart")
+    with client.terminal(workspace) as terminal:
+        terminal.resume(follow_up)
+        terminal.expect("Corrected · Project · " + replacement)
+        terminal.press("/new\r")
+        terminal.expect("New session", state="Ready")
+        terminal.submit("Read current report preferences")
+        call = provider.next("Read current report preferences")
+        payload = json.dumps(call.request)
+        assert replacement in payload and first not in payload and proposal not in payload
+        call.text("Current preference confirmed.")
+        terminal.expect("Current preference confirmed.", also=("1 supplied to main",))
+        terminal.press(f4 + "\t")
+        terminal.expect("On disk", also=(replacement, "F Forget"))
+        terminal.press("f")
+        terminal.expect("Forget memory", also=(replacement, "Enter Confirm"))
+        terminal.press("\r")
+        terminal.expect("Forgotten · Project · " + replacement)
+        assert not on_disk(replacement)
+        terminal.press(f4 + "m")
+        terminal.expect("Suggest only · current", also=("Agent writes off",))
+        terminal.press(down + "\r")
+        terminal.expect("F4 Memory", also=("Agent writes off",), absent=("Enter Apply",))
+        update(terminal, "disabled-note", "Always include the author", blocked=True)
+        terminal.press(f4 + "n")
+        terminal.expect("Add project memory")
+        terminal.submit(replacement)
+        terminal.expect("Enter Confirm", also=(replacement,))
+        terminal.press("\r")
+        terminal.expect("Saved · Project · " + replacement)
+        assert on_disk(replacement)
+        terminal.exit_cleanly()
+    provider.assert_idle()
+    print("Verified memory permissions, evidence, drafts, suggestions, undo, restart and manual edits.")
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1174,6 +1331,8 @@ def main():
                  ("fast-stream", fast_markdown_stream),
                  ("statusline", configure_statusline),
                  ("permissions", workspace_permissions),
+                 ("memory", project_memory),
+                 ("questions", inline_questions),
                  ("startup-info", startup_info),
                  ("composer-actions", composer_actions),
                  ("agent-setup", agent_setup),
@@ -1205,6 +1364,8 @@ def main():
 
     if options.cases is not None:
         available = dict([*cases, *lifecycle, ("browser", browser)])
+        # The real 60-second deadline is a focused installed check, outside the default suite.
+        available["question-timeout"] = lambda: native("question-timeout", question_timeout)
         names = list(dict.fromkeys(options.cases.split(",")))
         unknown = [name for name in names if name not in available]
         if unknown:

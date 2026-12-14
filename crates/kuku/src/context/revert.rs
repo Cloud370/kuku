@@ -26,7 +26,7 @@ pub use message_plan::compute_message_rewind_plan;
 pub(crate) use message_plan::plan_file_rewind;
 pub use message_plan::{FileRewindChange, FileRewindPreview};
 
-const REVERTABLE_KINDS: &[&str] = &["file_edit", "file_write", "memory_write", "forget_memory"];
+const REVERTABLE_KINDS: &[&str] = &["file_edit", "file_write"];
 
 /// Plan for reverting files to their state before a target turn.
 pub struct RevertPlan {

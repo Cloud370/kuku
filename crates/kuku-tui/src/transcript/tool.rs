@@ -341,6 +341,7 @@ impl Tool {
             &self.question_text,
             WARNING,
             width,
+            None,
         ))
     }
 
@@ -1026,8 +1027,6 @@ pub(super) fn tool_title(name: &str) -> Cow<'_, str> {
         "fetch_url" => "Download URL",
         "fetch_web" => "Fetch web page",
         "query_session" => "Query Session",
-        "remember_memory" => "Save memory",
-        "forget_memory" => "Remove memory",
         "use_skill" => "Use skill",
         "list_skills" => "List skills",
         "search_skills" => "Search skills",
@@ -1036,6 +1035,7 @@ pub(super) fn tool_title(name: &str) -> Cow<'_, str> {
         "list_agents" => "List Agents",
         "send_message" => "Send message",
         "ask_user" => "Ask user",
+        "update_memory" => "Update memory",
         name => return Cow::Owned(single_line(name)),
     })
 }

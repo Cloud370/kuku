@@ -10,6 +10,7 @@ pub mod error;
 pub mod event;
 pub mod execution;
 pub mod log;
+pub mod memory;
 pub(crate) mod notice;
 pub mod permission;
 pub mod plugin;
@@ -57,8 +58,8 @@ pub use query::{
 };
 pub use session::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, ContextUsage,
-    DelegationStatus, Input, InputSource, InputStatus, InputTiming, JobResult, JobSnapshot,
-    JobStatus, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, ModelUsageSample, NamedValue,
+    DelegationStatus, IfUnanswered, Input, InputSource, InputStatus, InputTiming, JobResult,
+    JobSnapshot, JobStatus, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, ModelUsageSample, NamedValue,
     NamedValueKind, NamedValueSource, Observation, OutputChunk, OutputRead, OutputSegment,
     OutputStream, PendingInput, QuestionRequest, Receipt, ReplyPreview, RuntimeLimits, Session,
     SessionObserver, SessionOptions, TurnSummary, UsageTotals, Withdrawal,

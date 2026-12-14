@@ -34,8 +34,14 @@ impl Session {
         let agent = state.agent(address)?;
         if matches!(
             agent.snapshot.status,
-            AgentStatus::Stopped | AgentStatus::Interrupted | AgentStatus::Waiting
-        ) {
+            AgentStatus::Stopped | AgentStatus::Interrupted
+        ) || agent.snapshot.status == AgentStatus::Waiting
+            && (agent.snapshot.permission.is_some()
+                || !agent
+                    .inbox
+                    .iter()
+                    .any(|entry| entry.input.timing == super::InputTiming::NextStep))
+        {
             return Ok(());
         }
         if agent.active_epoch.is_some() {
@@ -179,6 +185,18 @@ impl Session {
                     }
                 };
                 let Some((event, faults)) = event else {
+                    // A question pause relinquishes this worker at the durable text boundary.
+                    if self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .agent(address)?
+                        .active_epoch
+                        != Some(epoch)
+                    {
+                        return Ok(());
+                    }
                     if cancelling {
                         settle_cancelled()?;
                         return cleanup_failure
@@ -223,7 +241,11 @@ impl Session {
                     return Err(DriveFailure::Cleanup(error));
                 }
                 match event {
-                    UiEvent::Done { output, .. } => {
+                    UiEvent::Done {
+                        output,
+                        usage: reported_usage,
+                        ..
+                    } => {
                         let (delegated_preview, mut retained) =
                             self.delegated_preview(address, &output.text).await?;
                         let mut state = self.inner.state.lock().unwrap();
@@ -235,7 +257,6 @@ impl Session {
                             drop(state);
                             return settle_cancelled();
                         }
-                        let waiting = state.agents[address].snapshot.question.is_some();
                         let usage = state.agents[address]
                             .model_usage
                             .turn_totals(Some(output.turn));
@@ -244,11 +265,7 @@ impl Session {
                             Record::TurnSettled {
                                 delegated_preview,
                                 address: address.into(),
-                                status: if waiting {
-                                    AgentStatus::Waiting
-                                } else {
-                                    AgentStatus::Idle
-                                },
+                                status: AgentStatus::Idle,
                                 output: Some(output.text.clone()),
                                 error: None,
                                 resume_blocked: false,
@@ -266,16 +283,15 @@ impl Session {
                             turn,
                             UiEvent::Done {
                                 output,
-                                usage: None,
+                                usage: reported_usage,
                                 turn,
                             },
                         );
                         let pending = &state.agents[address].inbox;
-                        if waiting
-                            || state.agents[address]
-                                .snapshot
-                                .job_needing_review()
-                                .is_some()
+                        if state.agents[address]
+                            .snapshot
+                            .job_needing_review()
+                            .is_some()
                             || !pending
                                 .iter()
                                 .any(|entry| entry.input.activation == Activation::Wake)
@@ -377,6 +393,7 @@ impl Session {
         query.input_skills.extend(bootstrap);
         query.runtime_execution = Some(work.execution);
         query.turn_override = Some(work.turn);
+        query.resume_turn = work.resume_turn;
         query.skip_user_message = work.skip_user_message;
         query.input_delivery = work.delivery;
         query.input_images = work.images;
@@ -427,7 +444,7 @@ impl Session {
         }
         query.agent_instructions = config.instructions.clone();
         query.tool_registry_override =
-            Some(self.selected_tools(&config, &self.resolve_model(&config)?)?);
+            Some(self.selected_tools(address, &config, &self.resolve_model(&config)?)?);
         Ok(query)
     }
 

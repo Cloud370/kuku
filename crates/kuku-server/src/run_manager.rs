@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
 use kuku::permission::PermissionMode;
@@ -25,6 +25,16 @@ use crate::wire::{Command, CommandResult};
 
 const RELEASE_INTERVAL: Duration = Duration::from_millis(100);
 const CLOSED_HISTORY_LIMIT: usize = 4;
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
 
 /// Own the Sessions and concurrent execution allowance of one HTTP service.
 #[derive(Clone)]
@@ -105,7 +115,8 @@ struct Slot {
 
 struct OpenSession {
     session: Session,
-    permits: HashMap<String, OwnedSemaphorePermit>,
+    reschedule: watch::Sender<()>,
+    permits: HashMap<String, Arc<OwnedSemaphorePermit>>,
 }
 
 struct SessionOperation<'a>(&'a AtomicBool);
@@ -138,7 +149,7 @@ impl RunManager {
         }
     }
 
-    /// Return identities of active Session commands, executions, Jobs, and tool cleanup.
+    /// Return identities of active Session commands, executions, Jobs and cleanup.
     pub fn active_run_ids(&self) -> Vec<String> {
         let slots = self.inner.slots.lock().unwrap();
         let mut ids = Vec::new();
@@ -408,36 +419,157 @@ impl RunManager {
                 None if exists => Session::open(options).await?,
                 None => return Err(ApiError::session_not_found()),
             };
-            self.publish_session_permissions(slot, &session);
-            *open = Some(OpenSession {
-                session,
-                permits: permit
-                    .into_iter()
-                    .map(|permit| (request.address.into(), permit))
-                    .collect(),
-            });
-            self.monitor(path.to_owned(), slot.clone());
-            self.inner.changed.send_replace(());
+            let mut entry = self.track(path, slot, session);
+            if let Some(permit) = permit {
+                entry
+                    .permits
+                    .insert(request.address.into(), Arc::new(permit));
+            }
+            *open = Some(entry);
         }
         let open = open.as_mut().expect("Session is open");
         if let Some((config, input)) = creation {
             open.session
                 .verify_creation(input, config, initial_prompts.as_deref())?;
         }
-        self.execute_command(open, request).await
+        let result = self.execute_command(open, request).await;
+        open.reschedule.send_replace(());
+        result
     }
 
-    fn monitor(&self, path: PathBuf, slot: Arc<Slot>) {
+    /// Reopen a Session with timed questions or a queued resolution before its first snapshot.
+    pub(crate) async fn restore_session(
+        &self,
+        path: &Path,
+        mut options: SessionOptions,
+    ) -> Result<Session> {
+        let id = options.session_id.as_deref().expect("explicit Session ID");
+        let slot = self.slot(path, &options.workspace, id);
+        let mut open = slot.open.lock().await;
+        if let Some(entry) = open.as_ref() {
+            return Ok(entry.session.clone());
+        }
+        if !path.is_file() {
+            self.release_slot(path, &slot);
+            return Err(ApiError::session_not_found());
+        }
+        let _operation = SessionOperation::begin(&slot.active_operation);
+        if let Some(mode) = self
+            .workspace_permission(&options.data_dir, &options.workspace)
+            .inspect_err(|_| self.release_slot(path, &slot))?
+        {
+            options.permission_mode = mode;
+        }
+        let session = Session::open(options)
+            .await
+            .inspect_err(|_| self.release_slot(path, &slot))?;
+        *open = Some(self.track(path, &slot, session.clone()));
+        Ok(session)
+    }
+
+    fn track(&self, path: &Path, slot: &Arc<Slot>, session: Session) -> OpenSession {
+        self.publish_session_permissions(slot, &session);
+        let (reschedule, changed) = watch::channel(());
+        self.monitor(path.to_owned(), slot.clone(), changed);
+        self.inner.changed.send_replace(());
+        OpenSession {
+            session,
+            reschedule,
+            permits: HashMap::new(),
+        }
+    }
+
+    fn monitor(&self, path: PathBuf, slot: Arc<Slot>, mut changed: watch::Receiver<()>) {
         let manager = self.clone();
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(RELEASE_INTERVAL).await;
+            let mut delay = RELEASE_INTERVAL;
+            let mut reserved = None;
+            let mut timer_failed = false;
+            let mut recovering = true;
+            'monitor: loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = changed.changed() => { timer_failed = false; }
+                }
                 let mut open = slot.open.lock().await;
-                let Some(entry) = open.as_mut() else {
+                // The sender belongs to this opening of the Session. A close
+                // or deletion retires the timer even if the slot was reused.
+                if changed.has_changed().is_err() {
                     manager.release_slot(&path, &slot);
                     break;
-                };
-                if entry.release_idle_permits() || entry.session.has_active_jobs() {
+                }
+                let entry = open.as_mut().expect("live Session monitor");
+                let busy = entry.release_idle_permits() || entry.session.has_active_jobs();
+                let mut next_check = busy.then_some(RELEASE_INTERVAL);
+                let mut permit = reserved.take();
+                let mut needs_permit = false;
+                if !timer_failed {
+                    // Only on opening: a crash can leave a reply committed just
+                    // before the worker starts. Use the same permit queue as timers.
+                    if recovering {
+                        recovering = false;
+                        for receipt in entry.session.pending_question_wakes() {
+                            recovering = true;
+                            if !entry.reserve_question_permit(&receipt.agent, &mut permit) {
+                                needs_permit = true;
+                                continue;
+                            }
+                            let _operation = SessionOperation::begin(&slot.active_operation);
+                            if let Err(error) = entry.session.wake_question_reply(&receipt) {
+                                tracing::warn!(%error, session = %slot.session_id, agent = %receipt.agent, "Cannot activate queued reply");
+                                timer_failed = true;
+                            }
+                            delay = Duration::ZERO;
+                            continue 'monitor;
+                        }
+                    }
+                    let mut deadlines = entry.session.question_deadlines();
+                    deadlines.sort_by_key(|(_, _, deadline)| *deadline);
+                    let now = now_ms();
+                    for (agent, request, deadline) in deadlines {
+                        if deadline > now {
+                            let remaining = Duration::from_millis(deadline - now);
+                            next_check =
+                                Some(next_check.map_or(remaining, |delay| remaining.min(delay)));
+                            break;
+                        }
+                        if entry.session.agent(&agent).is_ok_and(|snapshot| {
+                            matches!(
+                                snapshot.status,
+                                kuku::AgentStatus::Waiting | kuku::AgentStatus::Idle
+                            ) && snapshot.permission.is_none()
+                        }) && !entry.reserve_question_permit(&agent, &mut permit)
+                        {
+                            // A later delegation may already own the only permit.
+                            // Let it finish before queuing for the earlier deadline.
+                            needs_permit = true;
+                            continue;
+                        }
+                        let _operation = SessionOperation::begin(&slot.active_operation);
+                        if let Err(error) = entry.session.expire_question(&agent, &request, now) {
+                            tracing::warn!(%error, session = %slot.session_id, %agent, "Cannot apply question deadline");
+                            timer_failed = true;
+                        }
+                        delay = Duration::ZERO;
+                        continue 'monitor;
+                    }
+                }
+                if needs_permit {
+                    // No Session lock while waiting. A command, close or a newly
+                    // due question can change which continuation may advance.
+                    drop(open);
+                    tokio::select! {
+                        _ = changed.changed() => {}
+                        _ = tokio::time::sleep(next_check.unwrap_or_default()), if next_check.is_some() => {}
+                        acquired = manager.inner.permits.clone().acquire_owned() => {
+                            reserved = acquired.ok();
+                        }
+                    }
+                    delay = Duration::ZERO;
+                    continue;
+                }
+                if let Some(next) = next_check {
+                    delay = next;
                     continue;
                 }
                 let history = entry.session.history_snapshot().ok();
@@ -522,6 +654,66 @@ impl RunManager {
 }
 
 impl OpenSession {
+    fn reserve_question_permit(
+        &mut self,
+        address: &str,
+        reserved: &mut Option<OwnedSemaphorePermit>,
+    ) -> bool {
+        if self.reuse_execution_permit(address) {
+            return true;
+        }
+        let Some(permit) = reserved.take() else {
+            return false;
+        };
+        self.permits.insert(address.to_owned(), Arc::new(permit));
+        true
+    }
+
+    // A delegated worker starts inside the sender's execution allowance. Its
+    // continuation must not compete with that same sender waiting for the result.
+    // Check both ends of every admitted request in one snapshot. Queued tasks,
+    // former assignments and unrelated Agents never qualify.
+    fn reuse_execution_permit(&mut self, address: &str) -> bool {
+        if self.permits.contains_key(address) {
+            return true;
+        }
+        if self.permits.is_empty() {
+            return false;
+        }
+        let agents = self.session.agents();
+        let mut current = address;
+        for _ in 0..agents.len() {
+            let Some(assignment) = agents
+                .iter()
+                .find(|agent| agent.address == current)
+                .and_then(|agent| agent.assignment.as_ref())
+            else {
+                break;
+            };
+            let Some(sender) = agents
+                .iter()
+                .find(|agent| agent.address == assignment.sender)
+            else {
+                break;
+            };
+            if sender
+                .pending_delegations
+                .get(&assignment.request)
+                .map(String::as_str)
+                != Some(current)
+            {
+                break;
+            }
+            if let Some(permit) = self.permits.get(&sender.address).cloned() {
+                // Retain a share until this worker also pauses or settles.
+                self.permits.insert(address.to_owned(), permit);
+                return true;
+            }
+            current = &sender.address;
+        }
+        false
+    }
+
     fn release_idle_permits(&mut self) -> bool {
         let active = self.session.active_executions();
         self.permits

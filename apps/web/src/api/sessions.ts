@@ -28,6 +28,11 @@ export interface AgentConfig {
 
 export type InputSource =
   | { kind: "user" }
+  | {
+      kind: "question_reply";
+      identity: { request: string; turn: number; question: string; if_unanswered: QuestionRequest["if_unanswered"] };
+    }
+  | { kind: "question_default"; identity: { request: string; turn: number; question: string } }
   | { kind: "host" | "external" | "agent" | "job"; identity: string }
   | { kind: "delegation"; identity: { agent: string; request: string } }
   | {
@@ -43,6 +48,10 @@ export function inputLabel(source: InputSource): string {
   switch (source.kind) {
     case "user":
       return "You";
+    case "question_reply":
+      return `Answer · ${source.identity.request}`;
+    case "question_default":
+      return `Assumption · ${source.identity.request}`;
     case "host":
       return `Host ${source.identity}`;
     case "external":
@@ -63,6 +72,7 @@ export type SendTiming = "steer" | "next_turn";
 export type Command =
   | { type: "send"; text: string; timing: SendTiming; create?: AgentConfig }
   | { type: "create_agent" | "configure"; config: AgentConfig }
+  | { type: "extend_question"; request_id: string }
   | { type: "reply_question"; request_id: string; text: string }
   | { type: "reply_permission"; request_id: string; allow: boolean }
   | { type: "withdraw"; input_command_id: string }
@@ -95,6 +105,13 @@ export interface PermissionRequest {
 
 export interface QuestionRequest {
   id: string;
+  agent: string;
+  turn: number;
+  tool_call_id: string;
+  options: string[];
+  if_unanswered: "wait" | "use_first" | "skip";
+  deadline_ms: number | null;
+  extended: boolean;
   text: string;
 }
 
@@ -106,6 +123,7 @@ export interface AgentSummary {
   execution_id: number | null;
   pending_inputs: number;
   pending_delegations: Record<string, string>;
+  questions: QuestionRequest[];
 }
 
 type RequestedOutput = "text" | "image";
@@ -170,7 +188,7 @@ export interface Snapshot {
     pending_delegations?: Record<string, string>;
     last_error: string | null;
     permission: PermissionRequest | null;
-    question: QuestionRequest | null;
+    questions: QuestionRequest[];
     usage: { input_tokens: number | null; output_tokens: number | null };
   };
   pending: {
@@ -207,7 +225,7 @@ export type Entry = EntryBase &
     | ToolCall
     | ToolResult
     | { type: "question" | "permission"; text?: string | null }
-    | { type: "question_reply"; request_id: string; text: string }
+    | { type: "question_reply" | "question_defaulted"; request_id: string; question_text: string; text: string }
     | { type: "permission_reply"; request_id: string; allow: boolean }
     | {
         type: "status";

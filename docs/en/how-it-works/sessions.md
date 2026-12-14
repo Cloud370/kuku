@@ -23,7 +23,7 @@ Creation, configuration, input delivery, replies, and targeted cancellation all 
 
 Each [`delegate`](../reference/tools.md#session-coordination-tools) call starts a separate request within the Session. The delegating Agent can keep working. If it finishes its own steps first, the runtime keeps that Turn open and waits without polling the model or holding a model slot. Ordinary messages and independent background Jobs add no such dependency.
 
-The recipient answers normally. The runtime delivers one terminal result per request to its delegating Agent, even when different Agents reuse the same recipient. It matches the request ID across nested work and reopen. Failure, cancellation and withdrawal have distinct outcomes. A pending question or approval leaves the request open. The matching answer has its own place even when the ordinary queue is full. Once committed, it cannot be withdrawn or replaced as a queued message. On recovery, the Agent resumes the admitted work before taking another assignment. Retrying a failed execution does not send another result for the settled request. Abandoning interrupted work by switching history cancels its assignment.
+The recipient answers normally. The runtime delivers one terminal result per request to its delegating Agent, even when different Agents reuse the same recipient. It matches the request ID across nested work and reopen. Failure, cancellation and withdrawal have distinct outcomes. A required decision or pending approval keeps the request open. The matching answer has its own place even when the ordinary queue is full. Once committed, it cannot be withdrawn or replaced as a queued message. On recovery, the Agent resumes the admitted work before taking another assignment. Retrying a failed execution does not send another result for the settled request. Abandoning interrupted work by switching history cancels its assignment.
 
 The result enters the delegator's inbox for admission at a safe boundary and wakes an eligible idle Agent. An explicit stop, a pending decision or host-controlled scheduling still applies. Reopening restores saved results and leaves activation to the host.
 
@@ -74,10 +74,17 @@ Optional file restore reverts only verifiable edits made *after* the chosen Turn
 
 ## Waiting and replies
 
-- Pending permission: answer with `reply_permission` using the exact `request_id` and Agent. [Tool permissions](permissions.md)
-- `ask_user`: persists the question once, yields after the current tool batch, and resumes only on a matching `reply_question`.
+[`ask_user`](../reference/tools.md#session-coordination-tools) records a question and returns immediately. The asking Agent can continue independent work. At a response without tool calls, an unresolved required choice keeps the original Turn and delegation open. If there is no eligible input to process, the Agent waits without polling the model or holding a model slot. Other Agents can keep working.
 
-Waiting Agents do not poll the model or hold a model concurrency permit. Unrelated, conflicting, or stale replies never authorize actions.
+| `if_unanswered` | Effect on the task |
+|---|---|
+| `wait` | Wait for the user's decision. No timeout can choose on their behalf. |
+| `use_first` | After 30 seconds the host can commit the first option as an assumption. Starting a free-text answer in the TUI requests one extra 30 seconds before expiry. |
+| `skip` | The task can finish with the question still open. No deadline, automatic choice or wakeup. |
+
+Reply with the original Agent and request ID. The first committed answer or assumption wins, even across clients. Retry a lost acknowledgement with the same command ID. A separate ordinary message remains independent even when its text matches the answer. Only a matching `reply_permission` decides a [tool approval](permissions.md).
+
+An answer enters the asking Agent's context once at a safe boundary. A required answer continues the open Turn. A late optional reply retains the original question and Turn identity even if the Agent is handling a new assignment. It can wake an eligible idle Agent without sending another result for a completed delegation. Explicit stops still apply. Reopening restores outstanding questions. The server restores eligible deadlines when it reattaches. [Answer in the terminal](../guides/manage-sessions.md) · [SDK timers](../reference/sdk.md)
 
 ## Output and cleanup
 
@@ -87,4 +94,4 @@ Agents can bind captures to [named Session values](../reference/tools.md#named-s
 
 Cancellation cleans up process trees via Unix process groups and Windows Job objects (deliberate sandbox escape is outside the trusted local boundary; inherited pipes have a cleanup deadline). Incomplete cleanup is persisted. Job cancellation returns the affected Job. Session close reports Jobs whose cleanup could not be confirmed while closing.
 
-`Session::close().await` cancels live Jobs, waits for cleanup, and releases the writer lock. Reopening never auto-wakes Agents or replays interrupted side effects. Provider traces are optional diagnostic logs stored separately from Session facts.
+`Session::close().await` cancels live Jobs, waits for cleanup, and releases the writer lock. Opening the SDK Session alone neither advances an Agent nor repeats interrupted side effects. Provider traces are optional diagnostic logs stored separately from Session facts.

@@ -37,6 +37,7 @@ mod navigation;
 mod notice;
 mod pending;
 pub(crate) mod permissions;
+mod questions;
 mod reading;
 mod rewind;
 pub(crate) mod send_route;
@@ -115,7 +116,6 @@ pub(crate) struct Pane {
     pub(crate) draft: Editor,
     edited_draft: Option<rewind::EditedDraft>,
     edit_source: Option<(crate::menu::Ticket, u64)>,
-    pub(crate) question_drafts: HashMap<String, Editor>,
     pub(crate) draft_revision: u64,
     pub(crate) transcript: Transcript,
     pub(crate) deliveries: Deliveries,
@@ -128,7 +128,6 @@ pub(crate) struct Pane {
     pub(crate) request_scroll: usize,
     pub(crate) request_detail_page_size: usize,
     pub(crate) snapshot: Option<Box<Snapshot>>,
-    question_state_floor: u64,
     permission_state_floor: u64,
     // A cache may have missed request changes while a different observer was
     // attached. Require a fresh selected snapshot before accepting replies.
@@ -177,22 +176,6 @@ impl Pane {
         self.request_state_unconfirmed
     }
 
-    pub(crate) fn question(&self) -> Option<&kuku_client::QuestionRequest> {
-        self.snapshot
-            .as_ref()
-            .filter(|snapshot| {
-                !self.request_state_unconfirmed
-                    && snapshot.cursor >= self.question_state_floor
-                    && matches!(
-                        snapshot.agent.status,
-                        AgentStatus::Running | AgentStatus::Waiting
-                    )
-            })?
-            .agent
-            .question
-            .as_ref()
-    }
-
     pub(crate) fn permission(&self) -> Option<&kuku_client::PermissionRequest> {
         self.snapshot
             .as_ref()
@@ -207,29 +190,12 @@ impl Pane {
     }
 
     pub(crate) fn pending_request_id(&self) -> Option<&str> {
-        self.question()
-            .map(|request| request.id.as_str())
-            .or_else(|| self.permission().map(|request| request.id.as_str()))
+        self.permission().map(|request| request.id.as_str())
     }
 
     // A request can already have changed in the durable observation stream
     // while the corresponding snapshot refresh is still in flight.
-    fn note_request_state_change(
-        &mut self,
-        id: u64,
-        operation: Option<&str>,
-        settled_status: Option<AgentStatus>,
-    ) {
-        if matches!(
-            operation,
-            Some("question_requested" | "question_replied" | "agent_stopped")
-        ) || operation == Some("turn_settled")
-            && settled_status.is_some_and(|status| {
-                !matches!(status, AgentStatus::Running | AgentStatus::Waiting)
-            })
-        {
-            self.question_state_floor = self.question_state_floor.max(id);
-        }
+    fn note_permission_change(&mut self, id: u64, operation: Option<&str>) {
         if matches!(
             operation,
             Some("permission_waiting" | "permission_replied" | "agent_stopped" | "turn_settled")
@@ -410,6 +376,7 @@ pub(crate) enum Modal {
     StatusLineEditor(StatusLineEditor),
     Notifications(crate::notifications::NotificationEditor),
     Permissions(permissions::PermissionEditor),
+    Memory(Box<crate::interaction::memory::MemoryPanel>),
     Approvals(permissions::ApprovalEditor),
     ExitConfirmation,
     SendRouteConfirmation(Box<send_route::SendRouteConfirmation>),
@@ -424,6 +391,7 @@ impl Modal {
             | Self::Prompt(_)
             | Self::Output(_)
             | Self::StatusLineEditor(_)
+            | Self::Memory(_)
             | Self::Notifications(_) => false,
             Self::Permissions(_) | Self::Approvals(_) => false,
         }
@@ -434,6 +402,7 @@ pub(crate) struct App {
     pub(crate) active: Address,
     pub(crate) panes: HashMap<Address, Pane>,
     pub(crate) related_agents: AgentActivities,
+    pub(crate) questions: questions::Questions,
     pub(crate) workspace: PathBuf,
     pub(crate) startup_skills: StartupSkills,
     pub(crate) input_history: input_history::InputHistory,
@@ -470,6 +439,7 @@ pub(crate) struct App {
     pub(crate) transcript_area: (usize, usize),
     pub(crate) delivery_area: Rect,
     pub(crate) delivery_hits: Vec<(Range<u16>, String)>,
+    pub(crate) memory_area: Rect,
     pub(crate) request_area: Rect,
     pub(crate) request_hit: Option<(Target, String)>,
     pub(crate) permission_choice_areas: [Rect; 2],
@@ -513,6 +483,7 @@ impl App {
         Self {
             panes: HashMap::from([(active.clone(), Pane::default())]),
             related_agents: AgentActivities::default(),
+            questions: questions::Questions::default(),
             cached: VecDeque::from([active.clone()]),
             active,
             workspace,
@@ -549,6 +520,7 @@ impl App {
             transcript_area: (80, 16),
             delivery_area: Rect::ZERO,
             delivery_hits: Vec::new(),
+            memory_area: Rect::ZERO,
             request_area: Rect::ZERO,
             request_hit: None,
             permission_choice_areas: [Rect::ZERO; 2],
@@ -729,6 +701,7 @@ impl App {
             .into_iter()
             .chain(self.alias_hint.as_ref().and_then(Notice::deadline))
             .chain(self.pane().cleanup_at)
+            .chain(self.questions.countdown_at)
             .chain(self.image_countdown_deadline(Instant::now()))
             .chain(
                 self.model_editor
@@ -754,7 +727,11 @@ impl App {
             .model_editor
             .as_mut()
             .is_some_and(|editor| editor.poll_probes());
-        self.tick_image_countdown(now) || expired || alias_expired || probes
+        let countdown = self.questions.countdown_at.is_some_and(|at| at <= now);
+        if countdown {
+            self.questions.countdown_at = None;
+        }
+        self.tick_image_countdown(now) || countdown || expired || alias_expired || probes
     }
 
     pub(crate) fn update(&mut self, update: Update) {
@@ -790,7 +767,22 @@ impl App {
             }
             Update::Loaded(selection, snapshot, page) if selection == self.selection() => {
                 self.loaded(snapshot, page);
+                self.refresh_memory_view();
                 self.refresh_approvals();
+            }
+            Update::MemoryDocuments(selection, ticket, result) => {
+                if selection == self.selection()
+                    && let Some(Modal::Memory(panel)) = &mut self.modal
+                    && panel.ticket == ticket
+                {
+                    panel.documents = Some(match result {
+                        Ok(current) if current.workspace == panel.workspace => {
+                            Ok(current.documents)
+                        }
+                        Ok(_) => Err("Agent workspace changed".into()),
+                        Err(error) => Err(error.to_string()),
+                    });
+                }
             }
             Update::PendingApprovals(selection, result) => {
                 self.approvals_loaded(selection, result);
@@ -819,7 +811,8 @@ impl App {
                 self.observe(event)
             }
             Update::Refreshed(selection, result) if selection == self.selection() => {
-                self.refreshed(result)
+                self.refreshed(result);
+                self.refresh_memory_view();
             }
             Update::History(selection, request, result) => {
                 self.apply_history_update(selection, request, result);
@@ -1037,6 +1030,7 @@ impl App {
             return;
         }
         self.related_agents.invalidate(snapshot.cursor);
+        self.questions.confirm(&snapshot);
         self.related_agents.snapshot_roster(&snapshot);
         self.related_agents
             .snapshot_activity(&snapshot, &active.agent);
@@ -1139,6 +1133,7 @@ impl App {
             && snapshot.agent.address == active.agent
             && snapshot.workspace == self.workspace
         {
+            self.questions.confirm(snapshot);
             self.related_agents.snapshot_roster(snapshot);
             if matches!(self.pane().watch, Watch::Connected | Watch::Connecting) {
                 self.related_agents

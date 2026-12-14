@@ -70,15 +70,29 @@ Run `cargo run` to print the model's reply. An Agent without an explicit selecti
 | `read_output(output_id, &OutputRead)` | Bounded range, literal search, or incremental output |
 | `reply_permission(command_id, address, request_id, allow)` | Exact pending-action reply |
 | `reply_question(command_id, address, request_id, text)` | Exact question reply delivered as correlated input |
+| `question_deadlines()` | Read host timers as (Agent address, request ID, Unix deadline in milliseconds) |
+| `extend_question(command_id, address, request_id, now_ms)` | Extend a pending timed question once before its deadline |
+| `expire_question(address, request_id, now_ms)` | Commit a due first-option assumption. Early or stale callbacks return `false` |
+| `pending_question_wakes()` | Find queued replies or first-option assumptions ready to run after reopen. Returns at most one `Receipt` per Agent |
+| `wake_question_reply(&receipt)` | Recheck the queued delivery and activate its Agent. Returns `false` if the receipt is stale or the Agent cannot run |
+| `manage_memory(command_id, address, action).await` | Submit a `kuku::memory::MemoryAction` and receive a durable receipt |
 | `cancel(address).await` / `close().await` | Await owned cleanup and durable settlement |
 | `cancel_execution(command_id, address, execution_id).await` | Stop the particular observed execution, await owned cleanup, and pause its queue |
 | `interrupt_execution(command_id, address, execution_id).await` | Interrupt the observed execution, then continue existing eligible queued inputs after successful cleanup; do not retry the interrupted Turn |
 | `Session::read_agents(events_path)` | Offline recovery snapshots without runtime resources |
 | `Session::read_view(events_path, address)` / `Session::read_receipt(events_path, command_id)` | Read the selected Agent view or command receipt from a closed Session |
 
+Use `AgentSnapshot.questions` to find open requests. An embedded host schedules [question timers](../how-it-works/sessions.md#waiting-and-replies), including after reopen. Read deadlines again after extensions and pass Unix milliseconds from the host clock. A reply uses the original Agent and request ID.
+
+A crash can leave a reply or timeout decision in the inbox before its worker starts. `AgentView.pending_question_wakes` lists these receipts across the Session. Opening the Session leaves scheduling to the host. After reopening, call `pending_question_wakes()`, reserve execution capacity for each eligible Agent and call `wake_question_reply(&receipt)` without sending the input again. This cannot bypass a pending permission or Job review, restart stopped or interrupted work, or deliver a reply twice. The server handles this recovery when it reopens the Session.
+
+Set `SessionOptions.allow_memory_writes = true` to make [`update_memory`](tools.md#update_memory) available to `main` when selected by its tool configuration. It defaults to `false`. Permission mode, host authorization and project policy apply to the tool. Read `AgentSnapshot.memory` for supplied documents, recent updates and project mode. Read `Session::read_memory_documents(data_dir, workspace, &agent)` for the current on-disk documents and `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` for the on-disk policy. For user-directed management through `manage_memory`, pass the workspace used to read the documents in both `Edit` and `SetMode`. Use `agent.config.workspace` from that snapshot or the canonical Session workspace when unset. Pass the document version in `Edit`. Use the stable change ID for `Accept`, `Reject` and `Undo`. [Wire fields](server-api.md#memory-actions)
+
 The lower-level `Query` `Run` exposes host events through the non-exhaustive `UiEvent` and `ToolEvent` enums; keep a fallback match arm for each. `UiEvent` includes `ModelRequest` and `ModelRecovery`. `ModelRequest` carries the request ID and ordinal, while `ModelRecovery` carries request IDs and bounded retry information. See [Agent loop](../how-it-works/agent-loop.md) for their behavior.
 
 `SessionOptions::new(workspace, data_dir, config)` accepts resolved configuration. Options add Prompt assets, resource limits, and a host `ToolAuthorizer`. Set both `AgentConfig.connection` and `AgentConfig.model` for an explicit selection. With neither set, kuku uses the preset's pair if one is configured, then the Session default. Read the retained starting pair with `Session::default_model()`.
+
+When you supply an `AgentConfig.workspace`, kuku resolves it to an absolute path during configuration. Changing the target of a symbolic link later cannot redirect a pending approval.
 
 `AgentConfig` can also set a preset, reasoning effort, service tier, output tokens, instructions, working directory, and Skill options. `AgentConfig.tools` overrides the preset's tool selection. The resolved preset instructions, model pair, and tools are stored when creating or configuring the Agent. Later file edits take effect when the preset is applied again. [Session lifecycle and receipts](../how-it-works/sessions.md)
 

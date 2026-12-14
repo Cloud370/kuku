@@ -282,17 +282,8 @@ impl Run {
         Ok(Some((event, ToolFaults::default())))
     }
 
-    pub(super) fn job_wait_required(&self) -> Result<bool> {
-        let RunState::Pending(pending) = &self.state else {
-            return Ok(false);
-        };
-        if pending.waiting_for_job_input.is_none() {
-            return Ok(false);
-        }
-        if self.slots.is_empty() && pending.queued_tool_calls.is_empty() {
-            return runtime_tools::should_yield(pending).map(|yield_turn| !yield_turn);
-        }
-        Ok(true)
+    pub(super) fn job_wait_required(&self) -> bool {
+        matches!(&self.state, RunState::Pending(pending) if pending.waiting_for_job_input.is_some())
     }
 
     async fn wait_for_slot(&mut self, wait_for_input: bool) -> Result<SlotProgress> {
@@ -344,7 +335,7 @@ impl Run {
                     let Some((session, agent, skills, _)) = &boundary else { return pending().await };
                     tokio::select! {
                         _ = sleep_until(expires) => Ok::<(), crate::Error>(()),
-                        input = session.wait_for_step_input(agent, skills, None) => {
+                        input = session.wait_for_step_input(agent, skills, crate::session::runtime::StepWait::Foreground) => {
                             input?;
                             if let Some(steered) = steered {
                                 steered.store(true, Ordering::Release);

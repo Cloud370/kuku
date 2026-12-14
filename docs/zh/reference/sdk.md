@@ -70,15 +70,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `read_output(output_id, &OutputRead)` | 有界范围、字面搜索、增量输出 |
 | `reply_permission(command_id, address, request_id, allow)` | 精确待决动作回复 |
 | `reply_question(command_id, address, request_id, text)` | 以关联输入投递精确问题回复 |
+| `question_deadlines()` | 读取宿主计时信息，每项包括 Agent 地址、请求 ID 和 Unix 毫秒截止时间 |
+| `extend_question(command_id, address, request_id, now_ms)` | 到期前为计时问题延长一次 |
+| `expire_question(address, request_id, now_ms)` | 到期后提交第一项假设，过早或已失效的回调返回 `false` |
+| `pending_question_wakes()` | 查询重开后可继续处理的已入箱答复或第一项假设。每个 Agent 至多返回一个 `Receipt` |
+| `wake_question_reply(&receipt)` | 复核入箱记录并激活对应 Agent。回执失效或 Agent 当前无法运行时返回 `false` |
+| `manage_memory(command_id, address, action).await` | 提交 `kuku::memory::MemoryAction`，取得持久回执 |
 | `cancel(address).await` / `close().await` | 等待所属清理与持久结算 |
 | `cancel_execution(command_id, address, execution_id).await` | 停止所观察到的执行，等待所属清理并暂停队列 |
 | `interrupt_execution(command_id, address, execution_id).await` | 打断所观察到的执行，成功清理后继续已有符合条件的排队输入，不重试被打断的 Turn |
 | `Session::read_agents(events_path)` | 不创建运行资源的离线恢复快照 |
 | `Session::read_view(events_path, address)` / `Session::read_receipt(events_path, command_id)` | 从关闭的 Session 读取 Agent 视图或命令回执 |
 
+通过 `AgentSnapshot.questions` 查找待答请求。嵌入式宿主负责安排[问题计时](../how-it-works/sessions.md#等待与回复)，包括重开后的计时。延期后重新读取截止时间，使用宿主时钟传入 Unix 毫秒值。答复使用原 Agent 和请求 ID。
+
+答复或超时决定入箱后，进程可能在启动执行前退出。`AgentView.pending_question_wakes` 列出整个 Session 中这类待处理的回执。打开 Session 后仍由宿主调度。重开后调用 `pending_question_wakes()`，为符合条件的 Agent 取得执行名额，再调用 `wake_question_reply(&receipt)`，无需重发输入。该操作不能跳过待决授权或 Job 审阅，不会重启已停止或已中断的工作，也不会重复投递答复。服务端重开 Session 时会自动处理这类恢复。
+
+设 `SessionOptions.allow_memory_writes = true` 后，`main` 的工具配置可以启用 [`update_memory`](tools.md#update_memory)。默认值为 `false`。该工具受权限模式、宿主授权和项目策略约束。用 `AgentSnapshot.memory` 读取已提供的文档、近期改动和项目模式。用 `Session::read_memory_documents(data_dir, workspace, &agent)` 读取磁盘上的当前文档，用 `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` 读取当前策略。用户通过 `manage_memory` 管理笔记时，`Edit` 与 `SetMode` 均须传入读取文档时的工作区。使用该快照的 `agent.config.workspace`，未设置时使用 Session 工作区的规范绝对路径。`Edit` 还需传入文档版本。`Accept`、`Reject` 和 `Undo` 使用稳定的变更 ID。[协议字段](server-api.md#memory-操作)
+
 较低层的 `Query` `Run` 通过 non-exhaustive 的 `UiEvent` 和 `ToolEvent` 枚举提供宿主事件；两者匹配时都应保留兜底分支。`UiEvent` 包含 `ModelRequest` 和 `ModelRecovery` 变体；`ModelRequest` 携带请求 ID 和序号，`ModelRecovery` 携带失败／重试请求 ID 与有界重试信息。行为说明见 [Agent 执行循环](../how-it-works/agent-loop.md)。
 
 `SessionOptions::new(workspace, data_dir, config)` 接收解析完成的配置，还可设置 Prompt 资源、限额与宿主 `ToolAuthorizer`。显式选模型时，同时填写 `AgentConfig.connection` 和 `AgentConfig.model`。两项都留空时，先用预设指定的模型，再用 Session 默认值。可用 `Session::default_model()` 查询保留的初始默认值。
+
+配置 `AgentConfig.workspace` 时，kuku 会解析符号链接并保存绝对路径。此后即使改变链接目标，待审批的操作仍指向原工作区。
 
 `AgentConfig` 还可设置预设、思考强度、服务档位、输出 token、指令、工作目录和 Skill 选项。`AgentConfig.tools` 覆盖预设的工具选择。创建或配置 Agent 时会解析并保存预设指令、连接与模型以及工具。重新应用预设时，文件上的修改才会生效。[Session 生命周期和回执](../how-it-works/sessions.md)
 

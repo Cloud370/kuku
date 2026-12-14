@@ -64,8 +64,11 @@ pub(super) async fn call_provider_step(mut pending: PendingRun) -> Result<Pendin
     let (handoff_summary, history) = rebuild_history(&existing_events, &pending.conversation);
     let max_bytes = pending.query.runtime_limits.workspace_io.context_file_bytes;
     let project_instructions = load_project_instruction_sources(&pending.workspace, max_bytes)?;
-    let (global_memory, project_memory) =
-        load_memory_sources(&pending.kuku_home, &pending.workspace, max_bytes)?;
+    let super::helpers::Notes {
+        global: global_memory,
+        project: project_memory,
+        ..
+    } = load_memory_sources(&pending).await?;
     let platform = platform_label().to_string();
     let current_date = current_date_string();
 
@@ -747,6 +750,17 @@ pub(super) fn render_tool_descriptions(
     tools: &mut [crate::context::ToolSchema],
     catalog: &crate::prompt::PromptCatalog,
 ) -> Result<()> {
+    for (name, template) in [
+        ("ask_user", "tools/ask-user.md"),
+        ("update_memory", "tools/update-memory.md"),
+    ] {
+        if let Some(tool) = tools.iter_mut().find(|tool| tool.name == name) {
+            tool.description = catalog
+                .render(template, minijinja::context! {})?
+                .trim()
+                .to_owned();
+        }
+    }
     if let Some(index) = tools.iter().position(|tool| tool.name == "run_js") {
         let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
         let description = catalog.render(

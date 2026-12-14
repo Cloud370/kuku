@@ -16,11 +16,23 @@ impl App {
             self.message_edit_navigation_key(key);
             return;
         }
+        if self.modal.is_none() && Shortcut::MEMORY.matches(key) && key.kind == KeyEventKind::Press
+        {
+            self.open_memory();
+            return;
+        }
         if self.modal.is_none()
             && Shortcut::PERMISSIONS.matches(key)
             && key.kind == KeyEventKind::Press
         {
             self.open_permissions();
+            return;
+        }
+        if self.modal.is_none()
+            && Shortcut::QUESTIONS.matches(key)
+            && key.kind == KeyEventKind::Press
+            && self.first_question()
+        {
             return;
         }
         if self.modal.is_none()
@@ -70,6 +82,7 @@ impl App {
             Some(Modal::Output(_)) => self.output_key(key),
             Some(Modal::StatusLineEditor(_)) => self.statusline_key(key),
             Some(Modal::Notifications(_)) => self.notification_key(key),
+            Some(Modal::Memory(_)) => self.memory_key(key),
             Some(Modal::Permissions(_)) => self.permission_mode_key(key),
             Some(Modal::Approvals(_)) => self.approval_key(key),
             Some(Modal::ExitConfirmation) => self.exit_confirmation_key(key),
@@ -115,6 +128,11 @@ impl App {
     }
 
     fn escape_modal(&mut self) {
+        if let Some(Modal::Memory(panel)) = &mut self.modal
+            && panel.back()
+        {
+            return;
+        }
         if self.back_from_thinking_confirmation()
             || self.back_from_agent_setup()
             || self.back_from_history_jump()
@@ -139,10 +157,12 @@ impl App {
         self.modal_selection.clear();
         match self.modal.take() {
             Some(Modal::Prompt(prompt)) => {
-                if let PromptKind::Question { target, request_id } = prompt.kind {
-                    self.save_question_draft(&target, &request_id, prompt.editor);
+                if matches!(prompt.kind, PromptKind::Question { .. }) {
+                    self.save_question_draft(prompt);
+                    self.pane_mut().contextual_focus.cursor = None;
+                } else {
+                    self.effects.push(Job::ClosePicker);
                 }
-                self.effects.push(Job::ClosePicker);
             }
             Some(Modal::Picker(picker)) if matches!(picker.kind, PickerKind::Messages) => {
                 self.deactivate_context_focus();
@@ -170,7 +190,9 @@ impl App {
         }
         let address = self.active.clone();
         let draft = self.pane().draft.content_revision();
-        if let Some(Modal::Picker(picker)) = &mut self.modal {
+        if let Some(Modal::Memory(panel)) = &mut self.modal {
+            panel.paste(text);
+        } else if let Some(Modal::Picker(picker)) = &mut self.modal {
             if picker.kind.searchable() {
                 picker.query.insert(&text.replace(['\r', '\n'], " "));
                 self.picker_query_changed();
@@ -180,6 +202,7 @@ impl App {
                 return;
             } else if prompt.kind.multiline() {
                 prompt.editor.insert(text);
+                self.question_edited();
             } else {
                 prompt.editor.insert(&text.replace(['\r', '\n'], " "));
             }

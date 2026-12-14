@@ -975,7 +975,7 @@ fn pending_question_does_not_mask_active_sibling_tools() {
         );
     }
     let question = json!({"id":"q-1","agent":"main","turn":5,
-        "tool_call_id":"ask","text":"Which branch?"});
+        "tool_call_id":"ask","text":"Which branch?","options":["main"],"if_unanswered":"wait","extended":false});
     committed(
         &mut app,
         11,
@@ -989,15 +989,21 @@ fn pending_question_does_not_mask_active_sibling_tools() {
     assert_eq!(None, app.pane().waiting_kind(&[]));
     assert_eq!(Activity::RunningTools, app.pane().activity());
     let mut current = snapshot(&app, 12, "running", Some(5), 0, Value::Null, None);
-    current.agent.question = Some(serde_json::from_value(question.clone()).unwrap());
+    current
+        .agent
+        .questions
+        .push(serde_json::from_value(question.clone()).unwrap());
     app.update(Update::Refreshed(app.selection(), Ok(current)));
-    assert!(app.pane().question().is_some());
+    assert!(app.open_questions().next().is_some());
     assert_eq!(None, app.pane().waiting_kind(&[]));
     assert_eq!(Activity::RunningTools, app.pane().activity());
     tool_result(&mut app, 13, "sibling");
-    assert_eq!(Some(WaitKind::Question), app.pane().waiting_kind(&[]));
+    assert_eq!(None, app.pane().waiting_kind(&[]));
     let mut waiting = snapshot(&app, 15, "waiting", None, 0, Value::Null, None);
-    waiting.agent.question = Some(serde_json::from_value(question).unwrap());
+    waiting
+        .agent
+        .questions
+        .push(serde_json::from_value(question).unwrap());
     app.update(Update::Refreshed(app.selection(), Ok(waiting)));
     assert_eq!(Activity::Waiting, app.pane().activity());
     assert_eq!(Some(WaitKind::Question), app.pane().waiting_kind(&[]));

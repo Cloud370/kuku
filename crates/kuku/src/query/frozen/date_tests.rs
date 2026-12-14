@@ -66,6 +66,8 @@ fn custom_policy_date_ignores_incidental_memory_dates_in_both_prelude_orders() {
         (vec![guidance, behavior, policy, memory, incidental], 1),
     ] {
         let segment = FrozenSegment {
+            memory: Default::default(),
+            memory_unavailable: Vec::new(),
             id: 1,
             signature: String::new(),
             configuration: 0,

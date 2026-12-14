@@ -340,7 +340,7 @@ async fn assert_prepared_handoff_after_rewind(target_before_handoff: bool, expec
         "endpoint":"https://example.test", "behavior":"", "identity_slot":1,
         "handoff_prelude":0, "workspace":directory.path().display().to_string(),
         "capabilities": crate::ProviderCapabilities::default(), "route_selectors": {},
-        "project_instruction_sources": [], "checkpoint_files":crate::context::runtime::CheckpointFileChanges::default(), "checkpoint_files_omitted": false
+        "project_instruction_sources": [], "memory":[], "memory_unavailable":[], "checkpoint_files":crate::context::runtime::CheckpointFileChanges::default(), "checkpoint_files_omitted": false
     });
     let segment_event = writer
         .append(EventPayload::Unknown(segment_value.clone()))
@@ -383,7 +383,7 @@ async fn assert_prepared_handoff_after_rewind(target_before_handoff: bool, expec
     let mut cursor = crate::context::runtime::ContextCursor::default();
     cursor.after = rewind.id;
     cursor.handoff = Some(handoff);
-    cursor.segment = Some(segment);
+    cursor.segment = Some(segment.into());
     cursor.observe(rewind, "main", 1024 * 1024).unwrap();
     assert!(cursor.segment.is_none());
     assert_eq!(expect_summary, cursor.handoff.is_some());

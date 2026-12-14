@@ -112,11 +112,20 @@ function transcriptMessage(entry: Entry) {
           {entry.text}
         </TurnCard>
       );
+    case "question_defaulted":
+      return (
+        <TurnCard role="agent" className="whitespace-pre-wrap">
+          {entry.text}
+          <p className="text-xs text-[var(--color-text-muted)]">
+            Assumed first option after timeout · {entry.question_text} · {entry.request_id}
+          </p>
+        </TurnCard>
+      );
     case "question_reply":
       return (
         <TurnCard role="user" className="whitespace-pre-wrap">
           {entry.text}
-          <p className="text-xs text-[var(--color-text-muted)]">Answer · {entry.request_id}</p>
+          <p className="text-xs text-[var(--color-text-muted)]">Answer · {entry.question_text} · {entry.request_id}</p>
         </TurnCard>
       );
     case "permission_reply":

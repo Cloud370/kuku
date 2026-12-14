@@ -1,6 +1,8 @@
 mod common;
 #[path = "session_interactive/message_rewind_tests.rs"]
 mod message_rewind_tests;
+#[path = "session_interactive/questions.rs"]
+mod questions;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,6 +113,12 @@ impl ModelAdapter for Model {
                     });
                 }
             }
+            events.push(ModelEvent::StreamUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                cache_read_input_tokens: Some(30),
+                cache_creation_input_tokens: Some(5),
+            });
             events.push(ModelEvent::StreamEnd);
             Ok(Box::pin(tokio_stream::iter(events.into_iter().map(Ok))) as ModelStream)
         })
@@ -1334,14 +1342,21 @@ async fn queue_second_review(
         .response
         .send(Reply::Tool(
             "ask_user",
-            serde_json::json!({"question":"Which report?"}),
+            serde_json::json!({"question":"Which report?","options":["First","Second"],"if_unanswered":"wait"}),
         ))
+        .unwrap();
+    next_call(calls)
+        .await
+        .response
+        .send(Reply::Text("waiting for the choice"))
         .unwrap();
     let question = session
         .wait_for_agent("reviewer")
         .await
         .unwrap()
-        .question
+        .questions
+        .into_iter()
+        .next()
         .unwrap();
 
     // A second sender queues a task for the same recipient while it awaits a reply.
@@ -1502,8 +1517,16 @@ async fn reopen_in_flight(
     session: Session,
 ) -> (Session, mpsc::UnboundedReceiver<Call>) {
     // Keep exactly the committed journal before shutdown, while the model is in flight.
-    let path = session.events_path().to_owned();
     let lines = session.events(0, 512).unwrap().len();
+    reopen_through(root, session, lines).await
+}
+
+async fn reopen_through(
+    root: &tempfile::TempDir,
+    session: Session,
+    lines: usize,
+) -> (Session, mpsc::UnboundedReceiver<Call>) {
+    let path = session.events_path().to_owned();
     let mut options =
         SessionOptions::new(root.path(), root.path().join("data"), common::test_config());
     options.session_id = Some(session.id().into());
@@ -1602,7 +1625,8 @@ async fn recovery_resumes_the_admitted_reply_ahead_of_an_earlier_queued_assignme
     session.advance("reviewer").unwrap();
     let first = next_call(&mut calls).await;
     let body = first.request.body.to_string();
-    assert!(body.contains("use the first report") && !body.contains("second independent review"));
+    assert_eq!(body.matches("use the first report").count(), 1);
+    assert!(!body.contains("second independent review"));
     first.response.send(Reply::Text("first recovered")).unwrap();
     let second = next_call(&mut calls).await;
     assert!(

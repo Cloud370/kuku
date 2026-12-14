@@ -99,13 +99,7 @@ pub(crate) fn dispatch_workspace_file(
 pub(crate) fn uses_prior_events(name: &str) -> bool {
     matches!(
         name,
-        "read_file"
-            | "edit_file"
-            | "write_file"
-            | "remove_file"
-            | "remember_memory"
-            | "forget_memory"
-            | "run_command"
+        "read_file" | "edit_file" | "write_file" | "remove_file" | "run_command"
     )
 }
 
@@ -146,7 +140,6 @@ pub(crate) async fn dispatch(
     name: &str,
     args: &Value,
     workspace: &Path,
-    kuku_home: &Path,
     conversation: &crate::conversation::address::ConversationAddress,
     prior_events: &[StoredEvent],
     result_event_id: u64,
@@ -176,23 +169,9 @@ pub(crate) async fn dispatch(
             "the agent tool can only be invoked through the normal agent loop".to_string(),
         ),
         "fetch_web" => builtin::fetch_web(args, host, config, catalog).await,
-        "remember_memory" | "forget_memory" | "run_command"
-            if has_denied_permission(prior_events, tool_call_id) =>
-        {
+        "run_command" if has_denied_permission(prior_events, tool_call_id) => {
             permission_denied(name)
         }
-        "remember_memory" => builtin::remember_memory_with_home(
-            args,
-            workspace,
-            kuku_home,
-            limits.workspace_io.context_file_bytes,
-        ),
-        "forget_memory" => builtin::forget_memory_with_home(
-            args,
-            workspace,
-            kuku_home,
-            limits.workspace_io.context_file_bytes,
-        ),
         "run_command" => builtin::run_command(args, workspace, None, None).await,
         "query_session" => {
             builtin::query_session(args, events_path, limits.workspace_io, &|| false)
@@ -236,7 +215,6 @@ mod tests {
         name: &str,
         args: &Value,
         workspace: &Path,
-        kuku_home: &Path,
         prior_events: &[StoredEvent],
         result_event_id: u64,
         tool_call_id: Option<&str>,
@@ -248,7 +226,6 @@ mod tests {
             name,
             args,
             workspace,
-            kuku_home,
             &crate::conversation::address::ConversationAddress::MAIN,
             prior_events,
             result_event_id,
@@ -290,7 +267,6 @@ mod tests {
                 files_read: Vec::new(),
                 files_changed: Vec::new(),
                 commands_run: Vec::new(),
-                memory_changed: None,
                 structured: Some(serde_json::json!({
                     "kind": "file_content",
                     "path": path,
@@ -367,7 +343,6 @@ mod tests {
             "find_files",
             &serde_json::json!({"path": "."}),
             dir.path(),
-            dir.path(),
             &[],
             1,
             None,
@@ -382,7 +357,6 @@ mod tests {
         let read = dispatch(
             "read_file",
             &serde_json::json!({"path": "a.txt"}),
-            dir.path(),
             dir.path(),
             &[],
             2,
@@ -400,7 +374,6 @@ mod tests {
             "search_text",
             &serde_json::json!({"pattern": "needle", "view": "lines"}),
             dir.path(),
-            dir.path(),
             &[],
             3,
             None,
@@ -417,7 +390,6 @@ mod tests {
             "run_command",
             &serde_json::json!({"program": "cargo", "args": ["test"], "cwd": ".", "timeout": 1, "brief": "run tests"}),
             dir.path(),
-            dir.path(),
             &[denied],
             4,
             Some("tool_command"),
@@ -432,7 +404,6 @@ mod tests {
         let unknown = dispatch(
             "missing_tool",
             &serde_json::json!({}),
-            dir.path(),
             dir.path(),
             &[],
             5,
@@ -458,7 +429,6 @@ mod tests {
             "edit_file",
             &serde_json::json!({"path": "a.txt", "old_text": "world", "new_text": "kuku", "brief": "edit a.txt"}),
             dir.path(),
-            dir.path(),
             std::slice::from_ref(&read),
             18,
             None,
@@ -478,7 +448,6 @@ mod tests {
         let written = dispatch(
             "write_file",
             &serde_json::json!({"path": "a.txt", "content": "done\n", "brief": "write done"}),
-            dir.path(),
             dir.path(),
             &[read_after_edit],
             20,
@@ -508,7 +477,6 @@ mod tests {
             "edit_file",
             &serde_json::json!({"path": "a.txt", "old_text": "world", "new_text": "kuku", "brief": "edit a.txt"}),
             dir.path(),
-            dir.path(),
             &[read, denied],
             18,
             Some("tool_edit"),
@@ -522,99 +490,5 @@ mod tests {
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "hello\nworld\n"
         );
-
-        // remember_memory denial
-        let memory_denied = denied_event("tool_memory");
-        let remember = dispatch(
-            "remember_memory",
-            &serde_json::json!({"scope": "project", "kind": "how_to_work", "text": "Keep answers concise"}),
-            dir.path(),
-            dir.path(),
-            &[memory_denied],
-            19,
-            Some("tool_memory"),
-            &config,
-            &catalog,
-            dir.path(),
-        )
-        .await;
-        assert_eq!(remember.status, "blocked");
-        assert!(remember.model_content.contains("permission gate denied"));
-
-        // forget_memory denial
-        let memory_denied2 = denied_event("tool_memory");
-        let forget = dispatch(
-            "forget_memory",
-            &serde_json::json!({"scope": "project", "text": "Keep answers concise"}),
-            dir.path(),
-            dir.path(),
-            &[memory_denied2],
-            20,
-            Some("tool_memory"),
-            &config,
-            &catalog,
-            dir.path(),
-        )
-        .await;
-        assert_eq!(forget.status, "blocked");
-        assert!(forget.model_content.contains("permission gate denied"));
-    }
-
-    #[test]
-    fn dispatch_uses_the_captured_home_for_memory_tools() {
-        if !crate::test_process::isolate_test(
-            module_path!(),
-            stringify!(dispatch_uses_the_captured_home_for_memory_tools),
-            |command| {
-                let runtime_home = tempfile::tempdir().unwrap();
-                command.env("KUKU_HOME", runtime_home.path());
-                runtime_home
-            },
-        ) {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let session_home = tempfile::tempdir().unwrap();
-        let runtime_home = std::path::PathBuf::from(std::env::var_os("KUKU_HOME").unwrap());
-        let workspace = Path::new(dir.path());
-        let args = serde_json::json!({"scope": "project", "kind": "how_to_work", "text": "Keep answers concise"});
-        let expected_path = crate::session::project_memory_path(
-            session_home.path(),
-            &std::fs::canonicalize(workspace).unwrap(),
-        )
-        .unwrap();
-        let unexpected_path = crate::session::project_memory_path(
-            &runtime_home,
-            &std::fs::canonicalize(workspace).unwrap(),
-        )
-        .unwrap();
-
-        let (config, catalog) = test_config_and_catalog();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let result = runtime.block_on(async {
-            dispatch(
-                "remember_memory",
-                &args,
-                workspace,
-                session_home.path(),
-                &[],
-                1,
-                None,
-                &config,
-                &catalog,
-                workspace,
-            )
-            .await
-        });
-        assert_eq!(result.status, "ok");
-        assert!(
-            std::fs::read_to_string(&expected_path)
-                .unwrap()
-                .contains("Keep answers concise")
-        );
-        assert!(!unexpected_path.exists());
     }
 }

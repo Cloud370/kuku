@@ -60,7 +60,6 @@ fn tool_result_read_with_flags(
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: Some(json!({
                 "kind": "file_content",
                 "canonical_path": path,
@@ -87,7 +86,6 @@ fn tr(id: u64, turn: u64, tc: &str, kind: &str, path: &str, content: &str) -> St
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: Some(
                 json!({"kind": kind, "canonical_path": path, "raw_text_after": content}),
             ),

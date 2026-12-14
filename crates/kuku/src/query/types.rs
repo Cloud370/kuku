@@ -52,6 +52,7 @@ pub struct Query {
     pub(crate) runtime: Option<std::sync::Weak<crate::session::runtime::SessionInner>>,
     pub(crate) runtime_execution: Option<u64>,
     pub(crate) turn_override: Option<u64>,
+    pub(crate) resume_turn: bool,
     pub(crate) events_path_override: Option<PathBuf>,
     pub(crate) skip_user_message: bool,
     pub(crate) input_delivery: Option<crate::event::types::MessageDelivery>,
@@ -337,13 +338,7 @@ impl RunState {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct CumulativeUsage {
-    pub(super) input_tokens: Option<u64>,
-    pub(super) output_tokens: Option<u64>,
-    pub(super) cache_read_input_tokens: Option<u64>,
-    pub(super) cache_creation_input_tokens: Option<u64>,
-}
+pub(super) type CumulativeUsage = crate::provider::types::ProviderUsage;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ToolSummary {
@@ -464,9 +459,9 @@ impl PendingRun {
         self.tool_denied += 1;
     }
 
-    pub(super) fn record_tool_error(&mut self, name: &str) {
+    pub(super) fn record_inline_tool(&mut self, name: &str, status: &str) {
         self.record_tool_call(name);
-        self.tool_errors += 1;
+        self.tool_errors += u64::from(status == "error");
     }
 
     pub(super) fn take_resumed_permission_request(
@@ -527,6 +522,7 @@ pub(super) enum PendingStep {
         slot: Option<ExecSlot>,
         event: Option<UiEvent>,
     },
+    QuestionPaused,
     NeedPermission(Box<PendingPermission>),
     Streaming(Box<StreamingChunkState>),
     #[allow(
@@ -733,6 +729,7 @@ impl Query {
             runtime: None,
             runtime_execution: None,
             turn_override: None,
+            resume_turn: false,
             events_path_override: None,
             skip_user_message: false,
             input_delivery: None,

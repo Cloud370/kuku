@@ -13,6 +13,8 @@ function describe(intent: Intent) {
   switch (command.type) {
     case "send":
       return command.text;
+    case "extend_question":
+      return "Extend the response window";
     case "reply_question":
       return command.text;
     case "reply_permission":

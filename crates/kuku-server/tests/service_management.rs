@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::get;
-use common::mock_provider::{ControlledProvider, tool_response};
+use common::mock_provider::{ControlledProvider, text_response, tool_response};
 use kuku::session::{AgentStatus, Session, SessionOptions};
 use kuku_server::server_args::ServerArgs;
 use serde_json::{Value, json};
@@ -342,8 +342,12 @@ async fn restart_defers_during_execution_and_releases_a_durable_wait() {
     call.reply(tool_response(
         "ask_user",
         "ask-name",
-        json!({"question":"Which name?"}),
+        json!({"question":"Which name?","options":["Ada","Ren"],"if_unanswered":"wait"}),
     ));
+    provider
+        .next()
+        .await
+        .reply(text_response("Waiting for a name."));
 
     let home = home.path().canonicalize().unwrap();
     let log = kuku::session::session_events_path(&home, &canonical, "restart-wait").unwrap();
@@ -380,7 +384,7 @@ async fn restart_defers_during_execution_and_releases_a_durable_wait() {
     let reopened = Session::open(options).await.unwrap();
     let agent = reopened.agent("main").unwrap();
     assert_eq!(AgentStatus::Waiting, agent.status);
-    assert_eq!("Which name?", agent.question.unwrap().text);
+    assert_eq!("Which name?", agent.questions[0].text);
     reopened.close().await.unwrap();
     provider.assert_idle();
 }

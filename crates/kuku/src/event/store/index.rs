@@ -13,6 +13,11 @@ use crate::{Error, Result};
 pub(crate) struct SegmentMark {
     pub(crate) id: u64,
     pub(crate) turn: Option<u64>,
+    /// An edit landed after the request selected its input and before this segment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_updates_after: Option<u64>,
+    /// Segment that introduced the active memory prelude, across checkpoints.
+    pub(crate) memory_origin: u64,
     confirmed: u64,
     checkpoint: bool,
 }
@@ -23,6 +28,7 @@ pub(crate) struct ContextMarks {
     pub(crate) checkpoint: Option<u64>,
     pub(crate) configurations: BTreeMap<u64, RouteSelectors>,
     pub(crate) hidden: Vec<Range<u64>>,
+    pub(crate) hidden_corrections: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -121,6 +127,9 @@ impl JournalSummary {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct JournalIndex {
     pub(super) summary: JournalSummary,
+    // Only committed replacements, removals and undo can supersede frozen notes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    memory_corrections: Vec<u64>,
     agents: HashMap<String, AgentFacts>,
     rewinds: Vec<StoredEvent>,
     turn_owners: TurnOwnerIndex,
@@ -139,6 +148,8 @@ struct AgentFacts {
     confirmed_segments: Vec<SegmentMark>,
     compaction_reverts: Vec<(u64, u64)>,
     invalid_rewind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_memory_rewind: bool,
 }
 
 impl JournalIndex {
@@ -151,9 +162,7 @@ impl JournalIndex {
         {
             if matches!(
                 value["kind"].as_str(),
-                Some(
-                    "file_content" | "file_edit" | "file_write" | "memory_write" | "forget_memory"
-                )
+                Some("file_content" | "file_edit" | "file_write")
             ) {
                 self.files.push(FileFact {
                     location: EventOffset {
@@ -337,6 +346,25 @@ impl JournalIndex {
                 })
         });
         let segment = segments.next().copied();
+        // The first request after a history cut must recover durable changes
+        // even when the message or tool result that carried them disappeared.
+        let mut hidden_corrections = Vec::new();
+        if agent.pending_memory_rewind
+            && let Some(segment) = segment
+        {
+            for range in &hidden {
+                if range.end <= segment.id {
+                    continue;
+                }
+                let first = self
+                    .memory_corrections
+                    .partition_point(|id| *id < range.start);
+                let end = self
+                    .memory_corrections
+                    .partition_point(|id| *id < range.end);
+                hidden_corrections.extend_from_slice(&self.memory_corrections[first..end]);
+            }
+        }
         let checkpoint = segment
             .filter(|mark| mark.checkpoint)
             .or_else(|| segments.find(|mark| mark.checkpoint).copied())
@@ -350,6 +378,7 @@ impl JournalIndex {
             segment,
             checkpoint,
             hidden: hidden_history(jumps, address),
+            hidden_corrections,
             configurations: agent
                 .configurations
                 .iter()
@@ -371,9 +400,21 @@ impl JournalIndex {
             Some("runtime.context_segment") => {
                 if let Some(address) = value["agent"].as_str() {
                     let agent = self.agent(address);
+                    let memory_origin = if value["memory_reused"] == true
+                        && let Some(previous) = value["predecessor"].as_u64()
+                        && let Ok(index) = agent
+                            .confirmed_segments
+                            .binary_search_by_key(&previous, |mark| mark.id)
+                    {
+                        agent.confirmed_segments[index].memory_origin
+                    } else {
+                        id
+                    };
                     agent.candidate = Some(SegmentMark {
                         id,
+                        memory_origin,
                         turn: agent.turn,
+                        memory_updates_after: None,
                         confirmed: 0,
                         checkpoint: false,
                     });
@@ -388,10 +429,18 @@ impl JournalIndex {
                     .as_str()
                     .and_then(|address| self.agents.get_mut(address))
                 {
+                    agent.pending_memory_rewind = false;
                     if let Some(mut candidate) = agent
                         .candidate
                         .filter(|segment| value["segment"] == segment.id)
                     {
+                        // A checkpoint normally has usage events between its input and
+                        // the successor. Seek back only if that gap can contain an edit.
+                        candidate.memory_updates_after =
+                            value["source_head"].as_u64().filter(|head| {
+                                *head < candidate.id - 1
+                                    && self.memory_corrections.last().is_some_and(|id| id > head)
+                            });
                         candidate.checkpoint = checkpoint;
                         candidate.confirmed = id;
                         agent.confirmed_segments.push(candidate);
@@ -418,6 +467,17 @@ impl JournalIndex {
             return;
         };
         match operation {
+            "memory_updated" => {
+                if record["updates"].as_array().is_some_and(|updates| {
+                    updates.iter().any(|update| {
+                        update["status"] == "undone"
+                            || (update["status"] == "saved"
+                                && update["change"]["edit"]["before"].is_string())
+                    })
+                }) {
+                    self.memory_corrections.push(id);
+                }
+            }
             "agent_created" | "agent_configured" => {
                 self.agent(address)
                     .remember_configuration(id, &record["config"]);
@@ -433,7 +493,9 @@ impl JournalIndex {
             "inputs_accepted" => self.agent(address).admissions.push(id),
             "message_rewind" | "history_jump" => {
                 let target = record["target_event_id"].as_u64();
+                let has_corrections = !self.memory_corrections.is_empty();
                 let agent = self.agent(address);
+                agent.pending_memory_rewind = has_corrections;
                 agent.discard_candidate(target, "history change has no target event");
                 if let Some(target_event_id) = target {
                     self.rewinds.push(StoredEvent {
@@ -447,7 +509,11 @@ impl JournalIndex {
                 }
             }
             "compaction_reverted" => {
+                // The checkpoint may have been the first admission of an
+                // earlier history cut's corrections.
+                let has_corrections = !self.memory_corrections.is_empty();
                 let agent = self.agent(address);
+                agent.pending_memory_rewind = has_corrections;
                 let target = record["segment"].as_u64();
                 agent.discard_candidate(target, "compaction rewind has no segment");
                 if let Some(target) = target {
@@ -494,6 +560,37 @@ mod tests {
             "turn":turn,"text":text,"source":source
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn only_corrections_and_undo_grow_the_rewind_index() {
+        let mut index = JournalIndex::default();
+        let initial = serde_json::to_vec(&index).unwrap().len();
+        let observe = |index: &mut JournalIndex, id: u64, status: &str, before: Option<&str>| {
+            index.observe_operation(
+                id,
+                &json!({
+                    "operation":"memory_updated","address":"main","updates":[{
+                        "status":status, "change":{"edit":{"before":before, "after":"entry"}}
+                    }]
+                }),
+            );
+        };
+        for id in 1..=512 {
+            observe(&mut index, id, "saved", None);
+        }
+        observe(&mut index, 513, "suggested", Some("old"));
+        observe(&mut index, 514, "rejected", Some("old"));
+        assert_eq!(initial, serde_json::to_vec(&index).unwrap().len());
+        observe(&mut index, 515, "saved", Some("old"));
+        observe(&mut index, 516, "undone", None);
+        let encoded = serde_json::to_vec(&index).unwrap();
+        assert_eq!(
+            encoded.len() - initial,
+            br#","memory_corrections":[515,516]"#.len()
+        );
+        let recovered: JournalIndex = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(recovered.memory_corrections, [515, 516]);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 ## 创建上下文段
 
-首次准备时，SDK 加载 Prompt 目录、Agent 指令、工作区指令文件、全局与项目 Memory，以及工具定义。使用选定的资源渲染系统提示和前置消息。内置项目策略不包含当前日期；冻结的 Session 准备会在首次使用以及日期变化时将日期作为持久化运行时消息追加。静态 Agent 目录不包含变化中的对话数量；每轮通知仍保留在后缀中。启用 Skill 工具时，初始前置消息包含发现指引和完整的 [Skill 名称目录](../reference/skill-format.md#运行时快照)。目录变化追加到后缀，不改写冻结的前置消息。发现工具读取当前 Turn 固定的目录。Skill 是否可以复用，取决于实际纳入上下文的正文，而不是单独的“已加载”标记。日志在 `runtime.context_segment` 中记录 Prompt 目录、渲染结果和工具 schema。为不同工作目录准备上下文段时，会重新读取对应目录。[Step 准备与上下文段创建](../../../crates/kuku/src/query/frozen.rs) · [Prompt 资源](../../../crates/kuku/prompts)
+首次准备时，SDK 加载 Prompt 目录、Agent 指令、工作区指令文件、[该 Agent 可用的 Memory](../how-it-works/memory.md)，以及工具定义。使用选定的资源渲染系统提示和前置消息。内置项目策略不包含当前日期；冻结的 Session 准备会在首次使用以及日期变化时将日期作为持久化运行时消息追加。静态 Agent 目录不包含变化中的对话数量；每轮通知仍保留在后缀中。启用 Skill 工具时，初始前置消息包含发现指引和完整的 [Skill 名称目录](../reference/skill-format.md#运行时快照)。目录变化追加到后缀，不改写冻结的前置消息。发现工具读取当前 Turn 固定的目录。Skill 是否可以复用，取决于实际纳入上下文的正文，而不是单独的“已加载”标记。日志在 `runtime.context_segment` 中记录 Prompt 目录、渲染结果和工具 schema。为不同工作目录准备上下文段时，会重新读取对应目录。[Step 准备与上下文段创建](../../../crates/kuku/src/query/frozen.rs) · [Prompt 资源](../../../crates/kuku/prompts)
 
 所选工作区根目录下可读取且含有非空白内容的 `AGENTS.override.md` 是该目录唯一的项目指令来源，即使 Git 忽略了它也会加载。否则 kuku 按顺序加载可读取的 `AGENTS.md`、`CLAUDE.md`。查找仅限所选根目录。更改在重新组装上下文时生效，恢复 Session 时沿用已提交的前置消息。
 
@@ -16,7 +16,7 @@
 
 ## 准备下一个 Step
 
-新渲染的冻结前置消息先放入选定的工具指引，然后依次放入 Agent 行为、项目策略以及全局和项目 Memory。项目策略包含工作区指令与工作区、平台事实。配置中的模型目录通过 `list_models` 按需查询，不依赖冻结前置消息。工具指引取决于 Agent 的可用工具。行为放在工作区策略之前，使采用同一 Agent 定义的工作区能共用这段前缀。恢复或后继上下文段复用已记录的前置消息时，保留其原顺序。
+新渲染的冻结前置消息先放入选定的工具指引，然后依次放入 Agent 行为、项目策略以及[该 Agent 可用的 Memory](../how-it-works/memory.md)。项目策略包含工作区指令与工作区、平台事实。配置中的模型目录通过 `list_models` 按需查询，不依赖冻结前置消息。工具指引取决于 Agent 的可用工具。行为放在工作区策略之前，使采用同一 Agent 定义的工作区能共用这段前缀。恢复或后继上下文段复用已记录的前置消息时，保留其原顺序。
 
 1. 活跃游标读取该 Agent 新提交的事件，保留先前已接纳的前缀。
 2. 新选入的用户输入、模型消息、工具结果视图和运行时消息记入 `runtime.context_admitted`。大工具输出通过有界视图进入模型，调用者仍可读取保留下来的完整范围。
@@ -24,7 +24,7 @@
 
 接纳输入和回放时，上下文装配都使用[已记录的输入来源](../reference/events.md#输入来源)。普通用户文本保持原样。其他来源通过 `kuku_host_message`、`kuku_external_event`、`kuku_job_result` 或 `kuku_agent_message` 标签呈现给模型。Agent 消息带有 `from`。委派任务和结果还带有 `kind`（`request` 或 `result`）以及相同的请求 ID `request`。结果附带 `status`。正文里引用的来源标签会转义。[上下文渲染](../../../crates/kuku/src/context/replay.rs)
 
-之后编辑工作区指令或 Memory 文件，模型已经看过的文本保持原样。交接或不兼容的路线变更会建立后继上下文段。切换路线会移除不兼容的 provider 原生续接数据。模型服务的缓存命中取决于具体端点和它返回的用量。[模块契约](module-contracts.md) · [重开与工具输出测试](../../../crates/kuku/tests/context_runtime.rs)
+普通记忆保存沿用已提交的前置消息。需要让现有上下文接收纠正、忘记或撤销时，运行时把局部 `<kuku_memory_update>` 消息追加到末尾，以更新对应笔记。直接编辑工作区指令或 Memory 文件会在新建上下文时生效。交接或不兼容的路线变更会建立后继上下文段。切换路线会移除不兼容的 provider 原生续接数据。模型服务的缓存命中取决于具体端点和它返回的用量。[模块契约](module-contracts.md) · [重开与工具输出测试](../../../crates/kuku/tests/context_runtime.rs)
 
 在 provider 边界，只有当 OpenRouter Chat 的模型 ID 以 `anthropic/claude-` 开头时，Kuku 才会通过顶层 ephemeral 标记请求自动提示缓存。Anthropic Messages 适配器保留其独立的顶层标记行为。这些标记只是缓存请求；模型资格、最小前缀长度、上游路由以及实际缓存读写仍取决于具体 provider，应检查返回的用量。此 OpenRouter Chat 规则不适用于任意 Claude 兼容网关，Kuku 也不会在共享前置消息边界添加显式缓存断点。DeepSeek Chat 使用 provider 自身的自动缓存，不使用此标记。
 

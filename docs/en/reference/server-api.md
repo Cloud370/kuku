@@ -22,6 +22,7 @@ Public `GET /health` returns `ok: true` and the server build in `version`. Clien
 | `GET` | `/sessions/{id}/receipts/{command_id}` | Look up a committed command receipt |
 | `GET` | `/sessions/{id}/agents` | Summarize Agents in the workspace's Session |
 | `GET` | `/sessions/{id}/snapshot` | Current Agent and queue state at a committed cursor |
+| `GET` | `/sessions/{id}/memory` | Look up the selected Agent’s current editable Memory documents |
 | `GET` | `/sessions/{id}/history` | Read conversation entries before or after a cursor |
 | `GET` | `/sessions/{id}/history/destinations` | List Turns available for editing a message or continuing the conversation |
 | `GET` | `/sessions/{id}/history/destinations/{event_id}/files` | Preview verified workspace changes after a finished Turn |
@@ -67,7 +68,7 @@ Each entry in the optional `images` array on `send` contains `label`, `offset`, 
 }
 ```
 
-Use `create: {}` for the Session default. For an explicit selection, pass both `connection` and the exact `model` ID in `create`, for example `{"connection":"work","model":"your-model-id"}`. Send a `configure` command to select a different pair on an existing Agent. An Agent keeps its own context and settings across clients. [SDK selection](sdk.md#operations)
+Use `create: {}` for the Session default. The service enables [Agent Memory writes](../how-it-works/memory.md) for `main` by default. For an explicit selection, pass both `connection` and the exact `model` ID in `create`, for example `{"connection":"work","model":"your-model-id"}`. Send a `configure` command to select a different pair on an existing Agent. An Agent keeps its own context and settings across clients. [SDK selection](sdk.md#operations)
 
 | Command `type` | Additional fields | Effect |
 |---|---|---|
@@ -75,6 +76,8 @@ Use `create: {}` for the Session default. For an explicit selection, pass both `
 | `create_agent` | `config` | Create the addressed Agent with independent context. |
 | `configure` | `config` | Change model or defaults at a safe boundary. |
 | `reply_question` | `request_id`, `text` | Answer the exact pending question. |
+| `extend_question` | `request_id` | Request one extension for a timed question before expiry. The server supplies the clock. |
+| `memory` | `action` | Review a change, edit a note or set the project Memory mode. |
 | `reply_permission` | `request_id`, `allow` | Decide the exact pending authorization. |
 | `withdraw` | `input_command_id` | Withdraw a queued input or return its current status. |
 | `replace_queued` | `input_command_id`, `text`, optional `image_markers` | Replace queued text and attachments while preserving the queue position and timing. |
@@ -100,9 +103,23 @@ If a response is lost, query the receipt endpoint with `workspace`. A missing re
 
 Client errors use `{"ok":false,"code":"...","message":"..."}`. Invalid requests return `400`, absent resources `404`, conflicting operations `409`, and an exhausted execution limit `429`. A stale execution identity or mismatched reply is a conflict. Retain the original command identity when retrying an uncertain delivery.
 
+### Memory actions
+
+Read `agent.memory` in the selected Agent's snapshot. It includes `supplied` documents, skipped scopes in `unavailable`, recent `updates`, and project `mode`. Each supplied document has `scope`, `version`, filtered `content` and inspectable `entries`. An entry can retain its original text, `origin` and file `reference` even when `stale`. Use `content` to show what entered context. Each update has its `id`, `status` (`saved`, `suggested`, `rejected` or `undone`), `change` and the observed document `version`. Tool errors appear in the tool result.
+
+To read the current editable documents on demand, use `GET /sessions/{id}/memory?workspace=...&agent=...`. Both query parameters are required. The response is `{"ok":true,"workspace":"...","documents":[...]}`. The returned `workspace` identifies the selected Agent’s project. It can differ from the Session workspace in the query and command envelope. The documents follow the Agent’s scope, global and project for `main` and project for other Agents. Use each document’s `version` when editing.
+
+Set `type` to `memory` and pass one `action` object in the normal command envelope. For `edit` and `set_mode`, copy the returned `workspace` into `action.workspace`. If the Agent has switched projects, the server rejects the change even when the documents have identical versions. Reload the documents and review the target before submitting a new command. Retry the same command ID only with the same action and target.
+
+| `action.kind` | Fields |
+|---|---|
+| `set_mode` | `workspace` and `mode`, where `mode` is `auto`, `suggest` or `off` |
+| `accept`, `reject`, `undo` | `id` of a matching recent update on this Agent |
+| `edit` | `workspace`, `scope` (`project` or `global`), `version`, and single-line `before` and `after` without list markers. Use `before: null` to add, `after: null` to delete. For a new entry `version` can be `""`. Only `main` manages global entries. |
+
 ## Snapshot, history and observation
 
-1. Request `/snapshot?workspace=...&agent=...`. The JSON response includes `session_id`, `workspace`, the committed `cursor`, a selected `agent` snapshot, an `agents` summary, `pending` inputs and the model `selection`. A selection failure appears as `selection_error`. The Agent snapshot can include `last_model_route` from its recorded request. Its endpoint is represented by a digest. When the request’s service tier is known, `service_tier` contains the tier name or is null for the provider default. Agent state carries the execution identity and pending question or permission where applicable. Each Agent snapshot and summary includes its durable `creation_event_id`; clients can use it to present creation order independently of names and activity. Each pending item includes its `receipt` and `input`. A missing Agent returns `404` with `agent_not_found`. `/agents?workspace=...` provides all Agent summaries and a cursor without selecting a recipient. Add `progress=true` to request the observed phase at the snapshot cursor. `progress.phase` can be `waiting_for_model`, `thinking`, `streaming`, `tool_arguments`, `running_tools`, `waiting_for_job`, `retrying_model`, `retry_stopped` or `retry_decision_unknown`. The `waiting_for_job` phase includes the `job_id` of an automatically promoted foreground tool holding the next model step. An optional `preparing_file_contents: true` in the snapshot `reply_preview` and live `tool_arguments` or `reply_preview` events indicates that the provider has identified a file-writing tool, not that a write has started. Retry phases include a `retry` object with the durable attempt, failure kind or recovery reason, request identity and available policy metadata. A stopped retry has `will_retry:false`.
+1. Request `/snapshot?workspace=...&agent=...`. The JSON response includes `session_id`, `workspace`, the committed `cursor`, a selected `agent` snapshot, an `agents` summary, `pending` inputs and the model `selection`. A selection failure appears as `selection_error`. The Agent snapshot can include `last_model_route` from its recorded request. Its endpoint is represented by a digest. When the request’s service tier is known, `service_tier` contains the tier name or is null for the provider default. Agent state carries the execution identity and open questions and any pending permission. Each Agent snapshot and summary includes its durable `creation_event_id`; clients can use it to present creation order independently of names and activity. Each pending item includes its `receipt` and `input`. A missing Agent returns `404` with `agent_not_found`. `/agents?workspace=...` provides all Agent summaries and a cursor without selecting a recipient. Add `progress=true` to request the observed phase at the snapshot cursor. `progress.phase` can be `waiting_for_model`, `thinking`, `streaming`, `tool_arguments`, `running_tools`, `waiting_for_job`, `retrying_model`, `retry_stopped` or `retry_decision_unknown`. The `waiting_for_job` phase includes the `job_id` of an automatically promoted foreground tool holding the next model step. An optional `preparing_file_contents: true` in the snapshot `reply_preview` and live `tool_arguments` or `reply_preview` events indicates that the provider has identified a file-writing tool, not that a write has started. Retry phases include a `retry` object with the durable attempt, failure kind or recovery reason, request identity and available policy metadata. A stopped retry has `will_retry:false`.
 2. Request `/history?workspace=...&agent=...&before=CURSOR_PLUS_ONE&limit=...` for the most recent page through that snapshot, in ascending order. Use the returned `next_before` for an earlier page. `before` is exclusive. `entries` contains only active conversation history; `rewind_groups` is a separate, default-empty list of summaries with `rewind_event_id`, original-position `target_event_id`, `agent`, and optional display `turn_number`. Group headers are paginated with active entries at the target's original timeline position and count toward the page's entry and byte bounds. Retry decisions and model recoveries appear as `type:"retry"` entries with a structured `retry` object; completed history does not imply that a retry is still active. When available, `ts` is the recorded event timestamp in RFC 3339.
 3. Expand a group on demand with `/history/rewinds/{rewind_event_id}?workspace=...&agent=...&before=...&limit=...`. `agent` is required and must match the group. `before` is an optional exclusive cursor; `limit` is bounded like `/history`. The response has `entries` and `next_before`, and reuses the normal display-entry projection. Overlapping ranges assign each entry to the first applicable rewind for the same Agent. These read-only pages never add hidden entries to active history or model context; later rewinds do not make earlier group pages disappear.
 
@@ -139,7 +156,7 @@ The selected reply preview and matching `reply_preview` event include `output_by
 
 On an Agent-scoped attachment with `include_agent_activity=true`, the stream can also send a `live` line with `event.type` set to `reply_preview`, the phase in `event.phase`, the prefix in `event.content` and the limit flag in `event.truncated`. Replace the matching in-memory preview with this prefix, then apply later deltas. The stream captures the prefix and begins following new deltas at the same attachment boundary. In this scope, live `thinking` and `tool_arguments` events indicate activity only. Tool execution begins at committed dispatch. Only committed records advance the resume cursor.
 
-History entries carry a durable `id`, Agent address, optional Turn identity, its per-Agent display ordinal (`turn_number`) when known, and a `type` such as `user`, `assistant`, `tool_call`, `tool_result`, `question`, `permission`, `question_reply`, `permission_reply`, `status` or `error`. A tool result can include a summary, structured details and a retained `output_id`. A committed frame can also carry the runtime `operation` or a `settlement` with the Turn result.
+History entries carry a durable `id`, Agent address, optional Turn identity, its per-Agent display ordinal (`turn_number`) when known, and a `type` such as `user`, `assistant`, `tool_call`, `tool_result`, `question`, `permission`, `question_reply`, `question_defaulted`, `permission_reply`, `status` or `error`. A tool result can include a summary, structured details and a retained `output_id`. A committed frame can also carry the runtime `operation` or a `settlement` with the Turn result.
 
 In a `user` entry, `agent` identifies the recipient and `source` carries the [input source](events.md#input-sources). Read the same field on `pending[].input` and on committed entries. Only `source.kind: "user"` denotes human input. For a delegated task and its result, match `source.identity.request` across the two conversations.
 
@@ -151,7 +168,11 @@ If the provider stream fails after emitting text, its `turn.interrupted` history
 
 A settled Turn can have a `turn_summary` entry. When a Turn is explicitly interrupted, its interrupted `status` entry can carry the same summary. The `turn_summary` object has `tool_calls`, the count of committed tool calls including calls awaiting authorization. Available measurements include `elapsed_ms` from admission to settlement, `input_tokens` and `output_tokens` when all model requests reported the corresponding count, and `cache_hit_percent` over requests with paired cache-read and input counts.
 
-Agent snapshots and summaries can include `admitted_task` and `queued_task`. These nullable strings are bounded excerpts of the latest admitted task input and the latest task input still queued, respectively. Replies to questions are excluded from task excerpts. Use `pending_inputs`, `question` and `permission` for queue and decision state.
+Agent snapshots and summaries can include `admitted_task` and `queued_task`. These nullable strings are bounded excerpts of the latest admitted task input and the latest task input still queued, respectively. Replies to questions are excluded from task excerpts. Use `pending_inputs`, `questions` and `permission` for queue and decision state.
+
+`questions` lists unresolved requests in creation order. Each carries `id`, `agent`, original `turn`, `tool_call_id`, `text`, `options`, `if_unanswered`, nullable `deadline_ms` (Unix milliseconds) and `extended`. An open question alone does not mean the Agent is waiting. On reconnect, refresh the snapshot and use its cursor. The server can restore timers for an unopened Session when a snapshot is requested.
+
+History distinguishes `question_reply` from a `question_defaulted` assumption. Both carry the original `turn`, `request_id`, `question_text`, `command_id` and `text`. The subsequent admission does not add another `user` entry. A separate message with identical text is still a separate event. [Waiting and replies](../how-it-works/sessions.md#waiting-and-replies)
 
 A selected Agent with `resume_blocked:true` has an unconfirmed tool result that prevents normal advancement. Inspect `last_error` for the reason. A committed `interrupt` or `cancel` returns its command receipt even if later cleanup fails; the snapshot reports that failure separately.
 

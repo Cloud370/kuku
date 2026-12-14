@@ -462,6 +462,7 @@ fn entry_text(entry: &HistoryEntry) -> Option<String> {
         ),
         HistoryKind::Question => format!("Status · Question · {text}"),
         HistoryKind::Permission => format!("Status · Permission · {text}"),
+        HistoryKind::QuestionDefaulted => format!("Status · Assumed · {text}"),
         HistoryKind::QuestionReply => format!("Status · Answer · {text}"),
         HistoryKind::PermissionReply => format!("Status · Decision · {text}"),
         HistoryKind::TurnSummary => "Status · Turn summary".to_owned(),

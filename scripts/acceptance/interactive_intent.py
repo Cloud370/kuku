@@ -12,7 +12,7 @@ import shutil
 import sys
 from urllib.parse import urlencode
 
-from interactive_fixture import EXE, InstalledClient, eventually, install, scratch_directory, serve
+from interactive_fixture import EXE, InstalledClient, eventually, history, install, scratch_directory, serve
 from interactive_review import (
     APPROVAL, AUDIT, CLOSE, DELEGATE, EDIT, LOCATE, replay_release_review, review_workspace, verify_workspace,
 )
@@ -45,11 +45,6 @@ def files_at(workspace):
 
 def expected_files(contents):
     return {name: {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()} for name, body in contents.items()}
-
-
-def history(client, workspace, session, agent="main"):
-    params = urlencode({"workspace": workspace, "agent": agent, "limit": 128})
-    return client.request("GET", f"/sessions/{session}/history?{params}").as_json()["entries"]
 
 
 def tool_facts(entries):
@@ -328,12 +323,14 @@ def live_release_review(client, boundary, folder, secret_values):
             session, agent = wait_for_turn(client, workspace, previous)
             previous = agent["turn"]
             turns.append({"phase": name, "turn": previous, "status": agent["status"]})
-            if agent.get("question"):
+            if agent["questions"]:
+                question, = agent["questions"]
                 boundary.phase = "answer"
                 answer = "是，只提交代码和测试，将财务审批保留为发布前置条件。"
-                with client.command(workspace, "reply", session, agent["question"]["id"], "--answer", answer) as process:
+                with client.command(workspace, "reply", session, question["id"], "--answer", answer) as process:
                     client.finish(process)
-                session, agent = wait_for_turn(client, workspace, previous)
+                agent = client.snapshot(workspace, session)
+                assert agent["turn"] == question["turn"] == previous
                 previous = agent["turn"]
                 turns.append({"phase": "answer", "turn": previous, "status": agent["status"]})
             assert agent["status"] == "idle", f"{name} settled as {agent['status']}"

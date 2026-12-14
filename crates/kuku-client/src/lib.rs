@@ -18,13 +18,17 @@ pub use kuku::execution::{
     InputImage, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES, OutputReference, ReportedTests,
     TestReportFormat,
 };
+pub use kuku::memory::{
+    MemoryAction, MemoryChange, MemoryDocument, MemoryEdit, MemoryEntry, MemoryMode, MemoryOrigin,
+    MemoryReference, MemoryScope, MemorySnapshot, MemoryStatus, MemoryUpdate,
+};
 pub use kuku::permission::PermissionMode;
 pub use kuku::query::{ModelPhase, ToolIoPhase};
 pub use kuku::session::runtime::SessionCostSummary;
 pub use kuku::session::{FileRewindChange, FileRewindPreview};
 pub use kuku::{
     AgentAssignment, AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, DelegationStatus,
-    Input, InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus,
+    IfUnanswered, Input, InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus,
     MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource,
     OutputChunk, OutputSegment, OutputStream, PendingInput as QueuedInput, PermissionRequest,
     QuestionRequest, Receipt, TurnSummary, UsageTotals, WorkspaceScriptActionFacts,
@@ -36,9 +40,10 @@ pub use subscription::{InputDelivery, Observation, Subscription, SubscriptionUpd
 pub use types::{
     Acknowledgement, Action, AgentProgress, AgentSettlement, AgentSummary, ApiError, Command,
     EventPage, ForwardHistoryPage, HistoryDestination, HistoryDestinations, HistoryEntry,
-    HistoryKind, HistoryPage, ImageAttachment, MessageDraft, ModelDefaultPlan, ReplyPreview,
-    RetryFailureKind, RetryMetadata, RetryPhase, RetrySource, RetryStopReason, RewindGroup,
-    RewindGroupPage, ServiceStatus, SessionStatus, SessionSummary, Snapshot, Target, Timing,
+    HistoryKind, HistoryPage, ImageAttachment, MemoryDocuments, MessageDraft, ModelDefaultPlan,
+    ReplyPreview, RetryFailureKind, RetryMetadata, RetryPhase, RetrySource, RetryStopReason,
+    RewindGroup, RewindGroupPage, ServiceStatus, SessionStatus, SessionSummary, Snapshot, Target,
+    Timing,
 };
 pub use workspace::{ConnectionSummary, ModelCatalog, ModelSummary, SkillSummary};
 

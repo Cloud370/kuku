@@ -290,7 +290,6 @@ impl Session {
                 && !removed_input_ids.is_empty()
                 && agent.snapshot.permission.is_none()
                 && agent.permission_reply.is_none()
-                && agent.snapshot.question.is_none()
                 && agent.stopped_at.is_none()
                 && !state.cleanup_failures.contains_key(address)
         });
@@ -717,13 +716,13 @@ impl Session {
         for (id, (tool, harmless)) in open {
             match dispatched.get(&id) {
                 None => cancellable.push((id, "pending action cancelled before dispatch")),
-                // A read-only view precedes writable reopen, which settles these scripts
-                // from durable action receipts before advance checks this turn again.
+                // Writable reopen settles these calls before advance checks the Turn again.
                 Some(dispatched)
-                    if tool == "run_js"
-                        && dispatched == &tool
+                    if dispatched == &tool
                         && recovering_scripts.is_some_and(|scripts| {
-                            scripts.contains(&(turn, address.to_owned(), id.clone()))
+                            matches!(tool.as_str(), "update_memory" | "ask_user")
+                                || tool == "run_js"
+                                    && scripts.contains(&(turn, address.to_owned(), id.clone()))
                         }) => {}
                 Some(dispatched) => match harmless.filter(|_| dispatched == &tool) {
                     Some(reason) => cancellable.push((id, reason)),
@@ -787,10 +786,8 @@ impl Session {
             let epoch = agent.active_epoch;
             let waiting_turn = agent
                 .snapshot
-                .permission
-                .as_ref()
-                .filter(|_| epoch.is_none())
-                .map(|request| request.turn);
+                .turn
+                .filter(|_| epoch.is_none() && agent.snapshot.status == AgentStatus::Waiting);
             let interruption = agent
                 .snapshot
                 .execution_id
@@ -1031,7 +1028,6 @@ pub(super) fn cancelled_tool_result(
         files_read: Vec::new(),
         files_changed: Vec::new(),
         commands_run: Vec::new(),
-        memory_changed: None,
         structured: result.structured,
     })
 }

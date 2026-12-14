@@ -26,7 +26,11 @@ kuku run --continue "continue"
 
 加上 `--agent reviewer` 可以在同一 Session 里创建或继续另一个 Agent。新 Agent 从独立上下文开始，重开已有地址则保留它自己的上下文与模型配置。
 
-Agent 暂停等待回答或授权时，用精确的 `request_id` 回复：
+TUI 中出现问题时不会抢走输入焦点。按 **F2** 作答。有工具审批在等待时，按 **Shift+F2** 直达问题。用 **Tab** 或 **Shift+Tab** 在不同 Agent 的提问之间切换，注意核对提问者和[未答时的处理方式](../how-it-works/sessions.md#等待与回复)。
+
+答复框为空时按 **↑/↓** 选一项，也可以直接输入自己的答案。按 **Enter** 提交，按 **Esc** 收起。未发送的文字按请求保存在当前客户端，与普通消息草稿分开。切换问题也会保留文字。输入答复可以为计时问题申请一次延期。若第一项已生效或其他人已抢先作答，草稿无法覆盖已提交的决定。需要更正时请另发消息。
+
+CLI 答复问题或审批请求时，请使用精确的请求 ID 和 Agent。
 
 ```bash
 kuku reply <session-id> <request-id> --agent reviewer --answer "the requested information"

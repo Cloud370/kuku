@@ -11,8 +11,9 @@ use crate::local::{LocalError, LocalService};
 use crate::subscription::SubscriptionScope;
 use crate::{
     Acknowledgement, AgentConfig, AgentSummary, ApiError, Command, EventPage, HistoryDestinations,
-    HistoryPage, JobSnapshot, MessageDraft, ModelDefaultPlan, NamedValue, NamedValueSource,
-    OutputChunk, RewindGroupPage, ServiceStatus, SessionSummary, Snapshot, Subscription, Target,
+    HistoryPage, JobSnapshot, MemoryDocuments, MessageDraft, ModelDefaultPlan, NamedValue,
+    NamedValueSource, OutputChunk, RewindGroupPage, ServiceStatus, SessionSummary, Snapshot,
+    Subscription, Target,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -274,6 +275,15 @@ impl Client {
                 agent: &target.agent,
                 progress: true,
             },
+        )
+        .await
+    }
+
+    /// Read the selected Agent's current editable notes independently of its frozen snapshot.
+    pub async fn memory_documents(&self, target: &Target) -> Result<MemoryDocuments, Error> {
+        self.get(
+            ["sessions", &target.session_id, "memory"],
+            &TargetQuery::new(target),
         )
         .await
     }

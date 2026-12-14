@@ -64,7 +64,7 @@ impl App {
             || NamedValueSource::Text(pane.draft.text().to_owned()),
             NamedValueSource::Output,
         );
-        let create = (!pane.exists).then(|| pane.initial_config.clone());
+        let create = pane.session_creation_config();
         self.pane_mut().value_saving = true;
         self.effects.push(Job::SaveValue(
             self.selection(),

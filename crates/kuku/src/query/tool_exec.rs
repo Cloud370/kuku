@@ -72,7 +72,6 @@ pub(crate) fn write_tool_result(
         files_read: Vec::new(),
         files_changed: Vec::new(),
         commands_run: Vec::new(),
-        memory_changed: None,
         structured: structured.clone(),
     };
     let stored = if let Some(session) = job_control {
@@ -322,7 +321,6 @@ pub(super) async fn execute_tool_call(
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: result.structured.clone(),
         })?;
         return Ok(result);
@@ -334,7 +332,6 @@ pub(super) async fn execute_tool_call(
         &tool_call.name,
         &tool_call.args,
         &pending.workspace,
-        &pending.kuku_home,
         &pending.conversation,
         &prior_events,
         result_event_id,
@@ -360,7 +357,6 @@ pub(super) async fn execute_tool_call(
         files_read: Vec::new(),
         files_changed: Vec::new(),
         commands_run: Vec::new(),
-        memory_changed: None,
         structured,
     })?;
     let mut result = result;

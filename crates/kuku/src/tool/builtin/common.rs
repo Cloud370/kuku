@@ -12,14 +12,14 @@ use crate::util::path::{is_blocked_relative_path, normalize_path_sep};
 mod file_io;
 mod snapshot;
 
-pub(super) use file_io::WorkspaceCommitError;
 pub(crate) use file_io::{
     FILE_BUFFER_BYTES, FILE_SCAN_BYTES, FileCancellation, IoLimit, LimitedReader, ScanDeadline,
     StableFile, Utf8Reader, WorkspaceFiles, append_text, charge_entry, content_hash, ensure_active,
     file_read_error, file_version, file_version_with_text, format_content_hash, invalid_utf8,
-    is_cancellation, is_io_limit, mutation_preview, path_lock, publish_file, read_context_file,
+    is_cancellation, is_io_limit, mutation_preview, publish_file, read_context_file,
     read_file_as_utf8_bounded, remove_observed_file, valid_utf8_prefix, write_atomically,
 };
+pub(crate) use file_io::{Publication, WorkspaceCommitError};
 #[cfg(test)]
 use snapshot::find_write_snapshot;
 pub(crate) use snapshot::{ExecutorObservation, ExecutorObservationSource};
@@ -92,13 +92,19 @@ pub(crate) fn prepare_file_target(
     data_dir: &Path,
 ) -> Result<(), ToolResultEnvelope> {
     if let Some(path) = prepare_workspace_path(name, args, workspace)? {
-        if matches!(name, "edit_file" | "write_file" | "remove_file")
-            && crate::skill::bundle::is_managed_path(data_dir, &path)
-        {
-            return Err(ToolResultEnvelope::blocked(
-                "built-in Skill files are read-only",
-                "bundled Skill files are managed by kuku and cannot be changed with file tools",
-            ));
+        if matches!(name, "edit_file" | "write_file" | "remove_file") {
+            if crate::skill::bundle::is_managed_path(data_dir, &path) {
+                return Err(ToolResultEnvelope::blocked(
+                    "built-in Skill files are read-only",
+                    "bundled Skill files are managed by kuku and cannot be changed with file tools",
+                ));
+            }
+            if managed_memory_file(data_dir, &path) {
+                return Err(ToolResultEnvelope::blocked(
+                    "memory files are read-only to file tools",
+                    "Only an authorized memory action can change these files.",
+                ));
+            }
         }
         let relative = path.strip_prefix(workspace).unwrap_or(&path);
         let target = relative.to_str().ok_or_else(|| {
@@ -107,6 +113,36 @@ pub(crate) fn prepare_file_target(
         args["path"] = if target.is_empty() { "." } else { target }.into();
     }
     Ok(())
+}
+
+fn managed_memory_file(home: &Path, target: &Path) -> bool {
+    let Some(name) = target.file_name() else {
+        return false;
+    };
+    if ![
+        "memory.md",
+        "memory.json",
+        "memory.lock",
+        "memory.mode",
+        "memory.mode.lock",
+    ]
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    {
+        return false;
+    }
+    let Ok(home) = home.canonicalize() else {
+        return false;
+    };
+    target
+        .parent()
+        .and_then(|dir| dir.strip_prefix(home).ok())
+        .is_some_and(|relative| {
+            relative
+                .components()
+                .next()
+                .is_none_or(|part| part.as_os_str().eq_ignore_ascii_case("p"))
+        })
 }
 
 pub(crate) fn changed_file_target(
@@ -729,6 +765,38 @@ mod tests {
             let outside = serde_json::json!({"path":"outside/uncreated/deeper.txt"});
             let result = prepare_workspace_path(tool, &outside, workspace.path()).unwrap_err();
             assert_eq!("blocked", result.status);
+        }
+    }
+
+    #[test]
+    fn only_managed_memory_files_require_a_memory_action() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let project = crate::session::project_home(data.path(), workspace.path()).unwrap();
+        for path in [
+            data.path().join("memory.md"),
+            project.join("memory.json"),
+            project.join("memory.mode"),
+            project.join("memory.lock"),
+            project.join("memory.mode.lock"),
+        ] {
+            let mut args = serde_json::json!({"path":path});
+            let block = prepare_file_target("write_file", &mut args, workspace.path(), data.path())
+                .unwrap_err();
+            assert_eq!(block.status, "blocked");
+        }
+        let path = data.path().join("memory.md");
+        std::fs::write(&path, "keep").unwrap();
+        for tool in ["edit_file", "remove_file"] {
+            let mut args = serde_json::json!({"path":path});
+            assert!(prepare_file_target(tool, &mut args, workspace.path(), data.path()).is_err());
+        }
+        for path in [
+            workspace.path().join("memory.md"),
+            data.path().join("prompts/blocks/memory.md"),
+        ] {
+            let mut args = serde_json::json!({"path":path});
+            prepare_file_target("write_file", &mut args, workspace.path(), data.path()).unwrap();
         }
     }
 

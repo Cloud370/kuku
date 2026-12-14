@@ -24,8 +24,8 @@ pub mod runtime;
 
 pub use runtime::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, ContextUsage,
-    DelegationStatus, FileRewindChange, FileRewindPreview, HistoryPoint, Input, InputSource,
-    InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES,
+    DelegationStatus, FileRewindChange, FileRewindPreview, HistoryPoint, IfUnanswered, Input,
+    InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES,
     MAX_VALUE_NAME_BYTES, MessageRewind, ModelUsageSample, NamedValue, NamedValueKind,
     NamedValueSource, Observation, OutputChunk, OutputRead, OutputSegment, OutputStream,
     PendingInput, QuestionRequest, Receipt, ReplyPreview, ReplyPreviews, RuntimeLimits, Session,

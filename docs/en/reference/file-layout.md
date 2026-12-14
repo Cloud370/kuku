@@ -9,6 +9,9 @@ $KUKU_HOME/
 ├── config.toml
 ├── credentials/
 ├── memory.md
+├── memory.json
+├── memory.lock
+├── memory.mode
 ├── packages/
 ├── agents/
 ├── skills/
@@ -28,9 +31,15 @@ kuku keys Sessions, project Memory, and policy by the canonical path of the work
 ```text
 $KUKU_HOME/p/code/my-app/
 ├── memory.md
+├── memory.json
+├── memory.lock
+├── memory.mode
+├── memory.mode.lock
 ├── permission-mode.json
 └── sessions/
 ```
+
+`memory.md` contains the editable notes. kuku keeps evidence and undo information in `memory.json` and coordinates writes with `memory.lock`. The optional `memory.mode` contains `auto`, `suggest` or `off`. A project setting takes precedence over the home setting. The project’s `memory.mode.lock` coordinates policy changes with Agent writes. An unreadable setting disables Agent writes. Treat metadata and Session logs as private because they can retain excerpts after a note is removed. [Manage Memory](../guides/manage-memory.md)
 
 ## Session layout
 

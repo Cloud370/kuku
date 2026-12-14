@@ -85,7 +85,7 @@ pub(in crate::query) async fn control(
                 biased;
                 _ = cancel.notified() => return Ok(ToolResultEnvelope::cancelled("Job wait cancelled")),
                 result = session.wait_job_observation(&owner, id) => result?,
-                input = session.wait_for_step_input(&owner, &skills, Some(id)) => {
+                input = session.wait_for_step_input(&owner, &skills, crate::session::runtime::StepWait::Job(id)) => {
                     let (source, job) = input?;
                     let observed = session.job(&owner, id)?;
                     return Ok(wait_yielded(serde_json::json!({"job_id":id,"status":observed.status,"elapsed_ms":observed.elapsed_ms}),

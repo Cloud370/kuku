@@ -127,7 +127,6 @@ fn tool_result_projection_keeps_the_wire_view_in_every_protocol() {
                         files_read: vec!["read".into()],
                         files_changed: vec!["changed".into()],
                         commands_run: vec!["command".into()],
-                        memory_changed: Some(json!({"diagnostic":true})),
                         structured: Some(json!({"diagnostic":"x".repeat(65_536)})),
                     },
                 },
@@ -187,7 +186,7 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
             "tools":[], "catalog":catalog, "connection":"", "protocol":"", "model":"",
             "endpoint":"", "behavior":"", "identity_slot":1, "workspace":"",
             "capabilities":ProviderCapabilities::default(), "route_selectors":{},
-            "project_instruction_sources":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
+            "project_instruction_sources":[], "memory":[], "memory_unavailable":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
         })))
         .unwrap()
         .id;
@@ -236,7 +235,6 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
             files_read: Vec::new(),
             files_changed: Vec::new(),
             commands_run: Vec::new(),
-            memory_changed: None,
             structured: None,
         })
         .unwrap()
@@ -371,7 +369,7 @@ fn reopened_cursor_drops_rewound_handoff_summary_and_frozen_prelude() {
             "tools":[], "catalog":catalog, "connection":"", "protocol":"", "model":"",
             "endpoint":"", "behavior":"", "identity_slot":1, "workspace":"",
             "capabilities":ProviderCapabilities::default(), "route_selectors":{},
-            "project_instruction_sources":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
+            "project_instruction_sources":[], "memory":[], "memory_unavailable":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
         })))
         .unwrap()
         .id;
@@ -450,7 +448,7 @@ fn reopened_cursor_preserves_handoff_summary_before_rewind_target() {
             "tools":[], "catalog":catalog, "connection":"", "protocol":"", "model":"",
             "endpoint":"", "behavior":"", "identity_slot":1, "workspace":"",
             "capabilities":ProviderCapabilities::default(), "route_selectors":{},
-            "project_instruction_sources":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
+            "project_instruction_sources":[], "memory":[], "memory_unavailable":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
         })))
         .unwrap()
         .id;
@@ -588,8 +586,78 @@ fn segment(agent: &str, system: &str) -> EventPayload {
         "system_prompt":system,"prelude":[],"tools":[],"catalog":crate::prompt::builtin_prompt_catalog(),
         "connection":"fixture", "protocol":"openai-chat", "model":"fixture", "endpoint":"https://example.test", "behavior":"", "identity_slot":0, "workspace":"",
         "capabilities":ProviderCapabilities::default(), "route_selectors":{},
-            "project_instruction_sources":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false}),
+            "project_instruction_sources":[], "memory":[], "memory_unavailable":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false}),
     )
+}
+
+#[test]
+fn checkpoint_reopen_keeps_a_correction_published_after_its_input_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut writer = EventStore::open(&path).unwrap();
+    let source = writer.append(segment("main", "initial")).unwrap();
+    let edit = writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.operation", "record":{"operation":"memory_updated", "address":"main",
+                "command":{"command_id":"edit"}, "updates":[{"id":"correction","status":"undone"}]}
+        })))
+        .unwrap();
+    let checkpoint = writer.append(segment("main", "checkpoint")).unwrap();
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.compaction_finished", "agent":"main", "status":"completed",
+            "segment":checkpoint.id, "context_head":0, "source_head":source.id
+        })))
+        .unwrap();
+    let mut cursor = ContextCursor::default();
+    cursor.refresh(&path, "main", 4096).unwrap();
+    assert_eq!(
+        cursor
+            .memory_updates()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        [edit.id]
+    );
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.step_prepared", "agent":"main", "segment":checkpoint.id,
+            "context_head":0, "source_head":edit.id
+        })))
+        .unwrap();
+    cursor.refresh(&path, "main", 4096).unwrap();
+    assert_eq!(0, cursor.memory_updates().count());
+}
+
+#[test]
+fn checkpoint_reopen_skips_usage_events_when_no_correction_was_pending() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut writer = EventStore::open(&path).unwrap();
+    let previous = writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.operation", "record":{"operation":"memory_updated", "address":"main",
+                "command":{"command_id":"edit"}, "updates":[{"id":"already supplied","status":"undone"}]}
+        })))
+        .unwrap();
+    for kind in ["runtime.compaction_started", "runtime.model_usage"] {
+        writer
+            .append(EventPayload::Unknown(json!({"kind":kind, "agent":"main"})))
+            .unwrap();
+    }
+    let checkpoint = writer.append(segment("main", "checkpoint")).unwrap();
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.compaction_finished", "agent":"main", "status":"completed",
+            "segment":checkpoint.id, "context_head":0, "source_head":previous.id
+        })))
+        .unwrap();
+    let mut cursor = ContextCursor::default();
+    cursor.refresh(&path, "main", 4096).unwrap();
+    assert_eq!(
+        2, cursor.events_read,
+        "only the segment and its confirmation"
+    );
+    assert_eq!(0, cursor.memory_updates().count());
 }
 
 #[test]
@@ -779,7 +847,7 @@ fn append_read(writer: &mut EventStore, turn: u64, file: u64, cached: bool) {
         })
         .unwrap();
     writer.append(EventPayload::ToolResult { ts: "ts".into(), conversation: Some("main".into()), turn, tool_call_id: format!("read-{turn}"), status: "ok".into(), summary: "read".into(), model_content: "model view".into(), truncated: false,
-        files_read: Vec::new(), files_changed: Vec::new(), commands_run: Vec::new(), memory_changed: None,
+        files_read: Vec::new(), files_changed: Vec::new(), commands_run: Vec::new(),
         structured: Some(json!({"kind":"file_content","canonical_path":format!("/fixture/{file}.txt"),"start_line":1,"raw_text":"x".repeat(4096),"cached":cached})) }).unwrap();
 }
 
@@ -898,7 +966,7 @@ fn startup_keeps_only_write_confirmations_in_the_prepared_context() {
         source_head = writer.append(EventPayload::ToolResult {
             ts: String::new(), conversation: Some("main".into()), turn, tool_call_id: file.into(),
             status: "ok".into(), summary: "written".into(), model_content: "confirmation".into(), truncated: false,
-            files_read: vec![], files_changed: vec![], commands_run: vec![], memory_changed: None,
+            files_read: vec![], files_changed: vec![], commands_run: vec![],
             structured: Some(json!({"kind":"file_write","canonical_path":file,"commit_state":"committed",
                 "supplied_full_write":true,"content_hash_after":"written","raw_text_after":"x".repeat(16_384)})),
         }).unwrap().id;

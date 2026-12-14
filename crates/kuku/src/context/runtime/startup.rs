@@ -340,7 +340,6 @@ impl Selection {
                 files_read,
                 files_changed,
                 commands_run,
-                memory_changed,
                 ..
             } = &mut event.payload
             {
@@ -361,7 +360,6 @@ impl Selection {
                 files_read.clear();
                 files_changed.clear();
                 commands_run.clear();
-                *memory_changed = None;
             }
             self.current_bytes +=
                 serde_json::to_vec(&event)?.len() + usize::from(!self.current.is_empty());

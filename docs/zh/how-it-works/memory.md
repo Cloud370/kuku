@@ -1,20 +1,29 @@
 # Memory 机制
 
-Memory 用纯 Markdown 保存可复用的习惯、事实和线索：
+Memory 用可编辑的 Markdown 保存跨 Session 沿用的长期偏好、项目约定和权威文件路径。别在这里存放凭据、聊天记录、一次性要求或审批决定。记忆不会授予任何操作权限。
 
-- **全局 Memory**：`$KUKU_HOME/memory.md`
-- **项目 Memory**：`$KUKU_HOME/p/<workspace>/memory.md`（仅作用于对应工作区）
+## Agent 收到哪些内容
 
-## 文件分区
+`main` 的新上下文依次加载全局 Memory 和项目 Memory。其他 Agent 只收到各自工作区的项目 Memory。这个范围约束自动装配的上下文。共用操作系统账号的进程拥有该账号的访问权限。[文件布局](../reference/file-layout.md) · [权限](permissions.md)
 
-| 分区 | 用途 |
+**Supplied to** 显示 kuku 装配选中 Agent 的当前上下文时提供的笔记。**Activity** 显示后续保存、建议和编辑。如果条目记录了来源文件，kuku 在加载笔记时会对比工作区文件与当时的哈希。文件发生变化或无法在读取限额内核实时，提供给模型的文本只提示路径，省略该条旧值。使用会变化的事实前，请核对当前工作区。
+
+普通保存、其他 Session 的更新和直接编辑文件的结果，会在新建上下文时读取。在已有上下文中，Agent 通过工具结果看到自己的操作。本 Session 中的纠正、忘记或撤销可以按适用范围追加到已有上下文，供后续请求使用。之前的请求和 Session 历史保留各自记录的内容。重开和技术重试复用已记录的前缀。[Prompt 装配](../architecture/prompt-assembly.md)
+
+每个作用域的条目连同来源在编码后最多占 128 KiB，包含正文和条目的完整上下文文档最多占 160 KiB。保存或撤销前，kuku 会为来源失效后替换笔记的路径提示预留空间。外部编辑导致超限时，可精简对应的 Markdown 文件，让笔记重新可用。
+
+## 如何保存笔记
+
+正常工作时，`main` 可以用 [`update_memory`](../reference/tools.md#update_memory) 保存明确的长期指示及经过验证、可复用的项目经验。子 Agent 可以提供可核验的项目经验。工具在当前 Turn 内运行，Agent 在普通工具结果中收到执行结果。如果同一版本的文件已被用作写入依据，再次引用它并换一种说法时，kuku 会交给用户确认，撤销后同样如此。撤销由用户消息产生的记忆后，引用同一条消息改写的建议也需要用户确认。完全相同的操作重放不会修改文件。
+
+笔记默认保存在当前项目。全局笔记需要用户明确表达跨项目使用的意图。推断出的偏好和冲突交给用户审阅。以用户直接指示判定其意图，以可核验的文件依据支持项目经验。翻译、改写或测试材料时，只保存用户另外向 Agent 提出的长期指示。临时例外只适用于当前任务。
+
+服务端和普通 CLI 为 `main` 开启 Agent 写入。嵌入宿主通过 [`SessionOptions.allow_memory_writes`](../reference/sdk.md#操作) 显式开启。项目策略、[工具权限](permissions.md#memory)和宿主授权同时生效。
+
+| 项目模式 | Agent 行为 |
 |---|---|
-| `how_to_work` | 协作偏好和工作规则 |
-| `what_is_true` | 影响判断的长期事实 |
-| `where_to_look` | 关键文件或资源的入口指针 |
+| `auto`（默认） | 自动保存符合条件的改动，保留不确定的建议供审核。 |
+| `suggest` | 保留建议供用户审阅，接受后才保存。 |
+| `off` | 关闭 Agent 写入与建议。 |
 
-## Agent 何时看到改动
-
-新起的 Agent 上下文会按顺序读取全局 Memory 和项目 Memory。编辑文件会影响之后新建的上下文，但已经运行的 Agent 会保留其上下文段当初接纳的版本（重开后亦然）。如果想让某个已有 Agent 立刻知道改动，直接发消息告诉它即可。
-
-`remember_memory` 和 `forget_memory` 会修改对应文件并在 Session 里记录工具结果，你也可以随时手动改文件。[管理 Memory](../guides/manage-memory.md) · [Prompt 装配](../architecture/prompt-assembly.md)
+所有项目模式均可读取已有笔记，并由用户在终端手动管理。[管理 Memory](../guides/manage-memory.md)

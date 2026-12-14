@@ -52,6 +52,7 @@ Choose a connection and a model. Type `Inspect the files in this directory` and 
 ## Documentation
 
 - [Start in the terminal](docs/en/start/quickstart.md) to set up a model and send a message.
+- [Inspect and manage Memory](docs/en/guides/manage-memory.md) to see what the Agent saved and what it received.
 - [Run from a script](docs/en/guides/run-a-task.md) to configure and submit a headless task, then read its result.
 - [Embed the Rust SDK](docs/en/reference/sdk.md#first-request) to open a Session and make a first request.
 

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::context::{CanonicalMessage, MessageBlock, Role, ToolSchema};
@@ -46,6 +48,8 @@ pub(crate) struct FrozenSegment {
     pub(crate) handoff_prelude: Option<usize>,
     pub(crate) workspace: String,
     pub(crate) project_instruction_sources: Vec<crate::context::FileSource>,
+    pub(crate) memory: Arc<Vec<crate::memory::MemoryDocument>>,
+    pub(crate) memory_unavailable: Vec<crate::memory::MemoryScope>,
     pub(crate) checkpoint_files: CheckpointFileChanges,
     pub(crate) checkpoint_files_omitted: bool,
 }
@@ -61,6 +65,7 @@ pub(crate) enum MessageOrigin {
     Input,
     Response,
     ToolResults,
+    Memory,
     Runtime,
     Checkpoint,
 }
@@ -124,8 +129,7 @@ impl PrefixEncoding {
 #[derive(Debug, Default)]
 pub(crate) struct ContextCursor {
     pub(crate) after: u64,
-    pub(crate) catalog: Option<PromptCatalog>,
-    pub(crate) segment: Option<FrozenSegment>,
+    pub(crate) segment: Option<Arc<FrozenSegment>>,
     pub(crate) admitted: Vec<AdmittedMessage>,
     pub(crate) configuration: u64,
     pub(crate) configured: u64,
@@ -171,6 +175,7 @@ impl ContextCursor {
 
     pub(crate) fn refresh(&mut self, path: &Path, agent: &str, max_bytes: usize) -> Result<()> {
         let mut hidden = Vec::new();
+        let mut hidden_corrections = Vec::new();
         if self.after == 0 {
             let marks = EventStore::context_marks(path, agent)?;
             self.configuration = marks
@@ -179,12 +184,28 @@ impl ContextCursor {
                 .map_or(0, |(id, _)| *id);
             self.configurations = marks.configurations;
             hidden = marks.hidden;
+            hidden_corrections = marks.hidden_corrections;
             if let Some(segment) = marks.segment {
                 self.after = segment.id;
                 self.approved_segment = segment.id;
                 self.latest_turn = segment.turn;
                 self.observe(read_indexed_event(path, segment.id)?, agent, max_bytes)?;
                 self.events_read += 1;
+                // Human edits may commit while a checkpoint request is in
+                // flight. Its successor only admitted facts through source_head.
+                if let Some(head) = segment.memory_updates_after {
+                    EventStore::visit_committed(path, head, |event| {
+                        let id = event.id;
+                        if matches!(&event.payload, EventPayload::Unknown(value)
+                            if value["kind"] == "runtime.operation"
+                                && value["record"]["operation"] == "memory_updated")
+                        {
+                            self.observe(event, agent, max_bytes)?;
+                        }
+                        self.events_read += 1;
+                        Ok(id < segment.id - 1)
+                    })?;
+                }
             }
         }
         let mut after = self.after;
@@ -209,6 +230,26 @@ impl ContextCursor {
         }
         self.after = EventStore::visit_after_path(path, after, observe)?;
         self.events_read += seen;
+        if !hidden_corrections.is_empty() {
+            let retained: BTreeSet<_> = self
+                .admitted
+                .iter()
+                .filter(|entry| entry.origin == MessageOrigin::Memory)
+                .map(|entry| entry.admitted_at)
+                .collect();
+            for id in hidden_corrections {
+                if retained.contains(&id) {
+                    continue;
+                }
+                // A hidden tool result no longer informs its own Agent, so
+                // recover the committed change for that Agent as well.
+                let event = read_indexed_event(path, id)?;
+                self.tail_bytes += self.charge_event(&event, max_bytes)?;
+                self.tail.push(event);
+                self.events_read += 1;
+            }
+            self.tail.sort_unstable_by_key(|event| event.id);
+        }
         Ok(())
     }
 
@@ -271,7 +312,7 @@ impl ContextCursor {
                     }
                     Some("agent_configured") if record["address"] == agent => {
                         self.observe_configuration(event.id, &record["config"]);
-                        if route_selectors_changed(self.segment.as_ref(), &record["config"]) {
+                        if route_selectors_changed(self.segment.as_deref(), &record["config"]) {
                             self.configured = event.id;
                         }
                     }
@@ -279,7 +320,7 @@ impl ContextCursor {
                         if record["input"]["target"] == agent && record["config"].is_object() =>
                     {
                         self.observe_configuration(event.id, &record["config"]);
-                        if route_selectors_changed(self.segment.as_ref(), &record["config"]) {
+                        if route_selectors_changed(self.segment.as_deref(), &record["config"]) {
                             self.configured = event.id;
                         }
                     }
@@ -297,10 +338,9 @@ impl ContextCursor {
                             .as_ref()
                             .is_none_or(|segment| segment.id != event.id)
                         {
-                            let mut segment: FrozenSegment = serde_json::from_value(value.clone())?;
+                            let mut segment = FrozenSegment::deserialize(value)?;
                             segment.id = event.id;
-                            self.catalog = Some(segment.catalog.clone());
-                            self.segment = Some(segment);
+                            self.segment = Some(Arc::new(segment));
                             self.admitted.clear();
                             self.measured_input = None;
                             self.tail.clear();
@@ -361,8 +401,9 @@ impl ContextCursor {
                         self.confirm_admissions(value, source_head)?;
                         if let (Some(segment), Some(url)) =
                             (&mut self.segment, value["url"].as_str())
+                            && segment.last_request_url.as_deref() != Some(url)
                         {
-                            segment.last_request_url = Some(url.to_owned());
+                            Arc::make_mut(segment).last_request_url = Some(url.to_owned());
                         }
                         self.drop_consumed_tail(source_head)?;
                         return Ok(());
@@ -392,6 +433,23 @@ impl ContextCursor {
             self.tail.push(event);
         }
         Ok(())
+    }
+
+    /// A confirmed Step consumes these records with the same source watermark
+    /// as messages and tool results, including when replaying after reopen.
+    pub(crate) fn memory_updates(&self) -> impl Iterator<Item = (u64, &serde_json::Value)> {
+        self.tail.iter().flat_map(|event| {
+            let updates = match &event.payload {
+                EventPayload::Unknown(value) if value["kind"] == "runtime.operation" => {
+                    value["record"]["updates"].as_array()
+                }
+                _ => None,
+            };
+            updates
+                .into_iter()
+                .flatten()
+                .map(move |update| (event.id, update))
+        })
     }
 
     pub(crate) fn history(&self, conversation: &ConversationAddress) -> Vec<AdmittedMessage> {
@@ -492,7 +550,7 @@ impl ContextCursor {
 
     pub(crate) fn commit(
         &mut self,
-        segment: FrozenSegment,
+        segment: Arc<FrozenSegment>,
         admitted: Vec<AdmittedMessage>,
         source_head: u64,
     ) -> Result<()> {
@@ -512,7 +570,6 @@ impl ContextCursor {
             self.admitted_encoding.append(&message.message)?;
         }
         self.approved_segment = segment.id;
-        self.catalog = Some(segment.catalog.clone());
         self.segment = Some(segment);
         self.admitted = admitted;
         self.pending_admissions.clear();
@@ -575,14 +632,14 @@ pub(crate) fn latest_checkpoint_segment(path: &Path, agent: &str) -> Result<Opti
     Ok(EventStore::context_marks(path, agent)?.checkpoint)
 }
 
-fn read_indexed_event(path: &Path, id: u64) -> Result<StoredEvent> {
+pub(crate) fn read_indexed_event(path: &Path, id: u64) -> Result<StoredEvent> {
     EventStore::read_page(path, id - 1, 1)?
         .pop()
         .filter(|event| event.id == id)
         .ok_or_else(|| Error::InvalidEventStream(format!("indexed context event {id} is missing")))
 }
 
-fn context_confirmation(value: &serde_json::Value) -> bool {
+pub(crate) fn context_confirmation(value: &serde_json::Value) -> bool {
     value["kind"] == "runtime.step_prepared"
         || (value["kind"] == "runtime.compaction_finished" && value["status"] == "completed")
 }
@@ -629,7 +686,12 @@ fn project_source(
             conversation, turn, ..
         } => belongs(conversation.as_deref(), *turn, agent, latest_turn),
         EventPayload::Unknown(value) => {
-            value["kind"] == "runtime.provider_replay" && value["agent"] == agent
+            let record = &value["record"];
+            (value["kind"] == "runtime.provider_replay" && value["agent"] == agent)
+                || (value["kind"] == "runtime.operation"
+                    && record["operation"] == "memory_updated"
+                    // The originating Agent already receives its own tool result.
+                    && (!record["command"].is_null() || record["address"] != agent))
         }
         _ => false,
     };
@@ -650,7 +712,6 @@ fn project_source(
         files_read,
         files_changed,
         commands_run,
-        memory_changed,
         ..
     } = &mut event.payload
     {
@@ -661,7 +722,6 @@ fn project_source(
         files_read.clear();
         files_changed.clear();
         commands_run.clear();
-        *memory_changed = None;
     }
     Some(event)
 }

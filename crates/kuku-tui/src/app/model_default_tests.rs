@@ -68,7 +68,8 @@ fn snapshot(selection: AgentSelection, pending_selection: Option<AgentSelection>
         resume_blocked: false,
         job_cleanup_reviews: Vec::new(),
         permission: None,
-        question: None,
+        questions: Vec::new(),
+        memory: Default::default(),
         usage: UsageTotals::default(),
     };
     let summary = AgentSummary {
@@ -82,7 +83,7 @@ fn snapshot(selection: AgentSelection, pending_selection: Option<AgentSelection>
         pending_delegations: Default::default(),
         admitted_task: Some("unchanged task".into()),
         queued_task: None,
-        question: None,
+        questions: Vec::new(),
         permission: None,
         last_output_preview: None,
         last_error_preview: None,

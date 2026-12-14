@@ -37,6 +37,8 @@ pub(crate) fn input_label(source: &kuku_client::InputSource, user: &str) -> Stri
     use kuku_client::InputSource;
     match source {
         InputSource::User => user.to_owned(),
+        InputSource::QuestionReply { .. } => "Answer".to_owned(),
+        InputSource::QuestionDefault { .. } => "Assumption".to_owned(),
         InputSource::Host(name) => format!("Host {}", single_line(name)),
         InputSource::External(name) => format!("External {}", single_line(name)),
         InputSource::Job(id) => format!("Job {}", single_line(id)),

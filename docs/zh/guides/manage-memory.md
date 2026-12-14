@@ -1,30 +1,20 @@
 # 管理 Memory
 
-Memory 是以纯 Markdown 存在磁盘上的长期上下文，会自动注入后续的 Session。
+在已打开的对话里按 **F4** 或输入 `/memory`。按 **Tab** 在 **Activity**（动态）、**Supplied to**（已提供内容）和 **On disk**（磁盘文件）之间切换。用 **↑/↓** 选中一行，按 **PgUp/PgDn** 翻阅详情。浏览面板时按 **F4** 重新载入。若面板打开期间 Agent 切换了项目，请重新载入并核对显示的工作区，再编辑笔记或更改模式。
 
-## 两种作用域
+## 核对保存的内容
 
-- **全局 Memory**：`$KUKU_HOME/memory.md` — 对所有 Session 生效。
-- **项目 Memory**：`$KUKU_HOME/p/<workspace>/memory.md` — 仅对单个工作区生效。
+1. 正常工作时说明长期要求，例如“以后本项目的基准报告默认附上中位数”。保存成功时，对话会显示内容和适用范围。
+2. 打开 **Activity**，查看已保存的改动和建议。详情可以包含提供依据的 Agent、对应的 Session 和 Turn、摘录及关联文件。手写笔记可能没有来源记录。
+3. 按 **U** 撤销已保存的改动，按 **A** 接受建议，按 **D** 拒绝。看清影响后按 **Enter** 确认，或按 **Esc** 返回。若建议标为 **Suggestion expired**（建议已过期），按 **D** 拒绝这条建议，或按 **F4** 重新载入当前状态。
+4. 在同一工作区新开对话，发送任务后打开选中 Agent 的 **Supplied to**。按 **V** 查看实际提供的 Markdown。过期条目的详情仍可展示旧值，模型收到的可能只有文件路径提示。
 
-这两个文件都是普通文本，随时可以直接打开查看或手动编辑。[文件布局](../reference/file-layout.md)
+## 纠正或忘记一条记忆
 
-## 让 Agent 自动维护 Memory
+按 **N** 新增项目笔记。在 **On disk** 里选择列表项，按 **E** 纠正或 **F** 忘记。新增或纠正时，先按 **Enter** 预览，再按 **Enter** 确认。管理全局笔记时请选择 `main`。也可以请正在工作的 Agent 纠正或忘记一条明确指定的笔记，操作受项目模式及工具权限约束。
 
-运行时提供两个内置工具：
+也可以直接编辑 [Markdown 文件](../reference/file-layout.md)。要在终端逐条管理，请把每项写成内容唯一的单行无序列表项。标题可选。局部修改会保留无关文本，包括表格和引用。变更何时进入 Agent 上下文见 [Agent 收到哪些内容](../how-it-works/memory.md#agent-收到哪些内容)。
 
-- `remember_memory`
-- `forget_memory`
+## 控制 Agent 写入
 
-具体参数定义见 [工具参考](../reference/tools.md)。
-
-## 保持精简
-
-Memory 只适合放稳定的习惯偏好、长期成立的项目事实，以及真正影响后续判断的线索。不要往里塞：
-
-- 一次性任务笔记
-- Session 对话记录
-- 密钥或凭据
-- 已经写在 `AGENTS.md` 或 `CLAUDE.md` 里的规则
-
-延伸阅读：[Memory 机制](../how-it-works/memory.md) · [术语表](../reference/glossary.md)
+按 **M**，选择 **Auto-save**（自动保存）、**Suggest only**（仅建议）或 **Agent writes off**（关闭 Agent 写入），再按 **Enter**。项目策略跨 Agent 和模型保存。所有模式都可以手动管理笔记。若有待审批的工具请求，请按 **F2**。[记忆模式](../how-it-works/memory.md#如何保存笔记) · [权限](../how-it-works/permissions.md#memory)

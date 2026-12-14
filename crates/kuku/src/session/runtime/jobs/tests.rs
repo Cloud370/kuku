@@ -194,7 +194,6 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
                 files_read: Vec::new(),
                 files_changed: Vec::new(),
                 commands_run: Vec::new(),
-                memory_changed: None,
                 structured: Some(json!({"kind": "job", "job_id": "job-42", "tool": "run_command"})),
             })
             .unwrap();
