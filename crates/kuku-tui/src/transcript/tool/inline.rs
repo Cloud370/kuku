@@ -1,15 +1,24 @@
-//! A disclosure belongs to the call line. Show the outcome before its source,
-//! using the same code surface as the surrounding Markdown.
+//! Tool evidence precedes the source in the conversation. The page owns
+//! the header and uses the same code renderer as Markdown.
 use super::{MAX_DETAIL_BYTES, MAX_INSPECTION_ROWS, Row, Tool, script};
 use crate::i18n::ui;
-use crate::markup::{file_source, render_literal, wrap_bounded, wrap_numbered};
+use crate::markup::{render_literal, wrap_bounded};
 use crate::text::cap;
-use crate::theme::{CardFrame, MUTED, SURFACE_TEXT, WARNING};
+use crate::theme::{MUTED, SURFACE_TEXT, WARNING};
 use crate::transcript::MAX_VISUAL_ROWS;
 use ratatui::style::{Color, Style};
 use serde_json::Value;
 
 impl Tool {
+    pub(in crate::transcript) fn inline_target(&self) -> &str {
+        match self.name() {
+            "run_command" => self.command_activity_title(),
+            "run_js" if !self.request_title.is_empty() => &self.request_title,
+            _ if self.activity_target().is_empty() => self.summary(),
+            _ => self.activity_target(),
+        }
+    }
+
     pub(in crate::transcript) fn inline_rows(
         &self,
         width: usize,
@@ -33,7 +42,14 @@ impl Tool {
                 let result = match value {
                     Value::String(s) => s.clone(),
                     _ if technical => script.pretty_value().unwrap_or_default(),
-                    _ => value.to_string(),
+                    _ => {
+                        let formatted = script.pretty_value().unwrap_or_default();
+                        formatted
+                            .lines()
+                            .map(str::trim)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }
                 };
                 text(&mut rows, &result, width, SURFACE_TEXT);
             }
@@ -82,26 +98,17 @@ impl Tool {
             text(&mut rows, ui().tool_no_lines(), width, MUTED);
         }
 
-        if !self.script_source.is_empty() {
-            let frame = CardFrame::open_code(width);
-            let lines = file_source(&self.script_source, "javascript");
-            rows.push(Row::plain(
-                frame.code_title(Some("javascript"), self.script_source_lines),
-            ));
-            let body = if technical {
-                wrap_numbered(lines, frame.content_width(), MAX_VISUAL_ROWS, 1, 0)
-            } else {
-                wrap_bounded(lines, frame.content_width(), MAX_VISUAL_ROWS)
-            };
-            rows.extend(body.into_iter().map(|line| Row::plain(frame.line(line))));
-        } else if let Some(command) = command {
+        if let Some(command) = command {
             let invocation = self
                 .program_preview()
                 .unwrap_or_else(|| command.invocation());
             if invocation != self.command_activity_title() || technical {
                 text(&mut rows, &format!("$ {invocation}"), width, MUTED);
             }
-        } else if !self.arguments.is_empty() && (technical || super::is_session_read(self.name())) {
+        } else if self.script_source.is_empty()
+            && !self.arguments.is_empty()
+            && (technical || super::is_session_read(self.name()))
+        {
             text(
                 &mut rows,
                 &format!("{}  {}", self.name(), self.arguments),

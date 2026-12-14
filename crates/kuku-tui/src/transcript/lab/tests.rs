@@ -274,7 +274,7 @@ fn prompts_are_continuous_and_replies_have_no_header_or_box() {
 
 #[test]
 fn opening_a_call_keeps_one_diagnostic_and_paints_the_entire_code_block() {
-    use crate::theme::{BACKGROUND, CODE_BACKGROUND};
+    use crate::theme::{CODE_BACKGROUND, PANEL};
     use ratatui::buffer::CellWidth;
     let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
     let _ = screen(&mut lab, 146, 56);
@@ -295,18 +295,19 @@ fn opening_a_call_keeps_one_diagnostic_and_paints_the_entire_code_block() {
             .collect::<Vec<_>>();
         let pos = |label: &str| rows.iter().position(|s| s.contains(label)).unwrap() as u16;
         let head = pos("定位耗时断言");
-        let source = pos("javascript");
+        let source = pos("const matches");
         let next = pos("按用例汇总失败项");
         let section = rows[head as usize..next as usize].join("\n");
-        for text in ["定位耗时断言", "部分完成", "read_output", "javascript"] {
+        for text in ["定位耗时断言", "部分完成", "read_output", "run_js"] {
             assert_eq!(section.matches(text).count(), 1, "{section}");
         }
         assert!(pos("read_output") < source);
         assert!(!section.contains(['╭', '╰', '│']), "{section}");
-        let left = width.saturating_sub(124) / 2 + 6;
-        assert_eq!(b[(left, head)].bg, BACKGROUND);
+        let left = width.saturating_sub(124) / 2;
+        assert_eq!(b[(left, head)].bg, PANEL);
+        assert_eq!(b[(left, pos("read_output"))].bg, PANEL);
         assert!(next >= source + 6);
-        for y in source..next - 1 {
+        for y in source - 1..next - 1 {
             let mut x = left;
             while x < width - left {
                 let cell = &b[(x, y)];

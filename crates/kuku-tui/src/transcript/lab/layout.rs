@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 
 use super::super::{Body, Key, Record, Tool, ToolDetails, Transcript, turn_summary};
 use crate::i18n::{Locale, ui};
-use crate::markup::{conversation_markdown, file_source, render_literal, wrap};
+use crate::markup::{CodeLayout, conversation_markdown, file_source, render_literal, wrap};
 use crate::text::{cap, shorten_middle, single_line};
 use crate::theme::{
     ACCENT, BACKGROUND, CODE_BACKGROUND, ERROR, FOCUS, INPUT, MODEL, MUTED, PANEL, SURFACE_TEXT,
@@ -277,6 +277,14 @@ impl Viewer {
         }
     }
 
+    fn code_layout(&self) -> CodeLayout {
+        match self.style {
+            TERMINAL => CodeLayout::Numbered,
+            READER => CodeLayout::Ruled,
+            _ => CodeLayout::Inset,
+        }
+    }
+
     fn markdown(&mut self, r: &Record, text: &str, width: usize) -> Vec<Line<'static>> {
         if let Some(doc) = self
             .docs
@@ -285,7 +293,12 @@ impl Viewer {
         {
             return doc.lines.clone();
         }
-        let lines = conversation_markdown(text, width, super::super::MAX_VISUAL_ROWS);
+        let lines = conversation_markdown(
+            text,
+            width,
+            super::super::MAX_VISUAL_ROWS,
+            self.code_layout(),
+        );
         self.docs.retain(|d| d.key != r.key);
         if self.docs.len() >= 8 {
             self.docs.pop_front();
@@ -398,14 +411,26 @@ impl Viewer {
             } else {
                 ("·", TURN_RULE)
             };
-            let bg = if selected && !open { FOCUS } else { BACKGROUND };
+            let inset = open && self.style == FLOW;
+            let bg = if inset {
+                PANEL
+            } else if selected && !open {
+                FOCUS
+            } else {
+                BACKGROUND
+            };
             page.mark(Target::Call(r.key.clone()));
             let technical = self.style == TERMINAL;
-            let mut line = action(
-                tool,
-                page.width,
-                technical && !(open && tool.name() == "run_command"),
-            );
+            let mut line = if open && matches!(tool.name(), "run_js" | "run_command") && !technical
+            {
+                detail_heading(tool, page.width)
+            } else {
+                action(
+                    tool,
+                    page.width,
+                    technical && !(open && tool.name() == "run_command"),
+                )
+            };
             if problem || running {
                 let state = if problem {
                     status.to_string()
@@ -419,7 +444,16 @@ impl Viewer {
                         Style::new().fg(SURFACE_TEXT),
                     );
                 }
-                line.push_span(Span::styled(format!("   {state}"), Style::new().fg(ink)));
+                let gap = if inset {
+                    page.width
+                        .saturating_sub(line.width() + Line::raw(&state).width())
+                } else {
+                    3
+                };
+                line.push_span(Span::styled(
+                    format!("{}{state}", " ".repeat(gap)),
+                    Style::new().fg(ink),
+                ));
             }
             let marker = if open {
                 "⌄"
@@ -430,7 +464,11 @@ impl Viewer {
             };
             page.row(marker, if selected { ACCENT } else { ink }, line, bg);
             if open {
-                let width = page.width.saturating_sub(2).max(1);
+                let width = if inset {
+                    page.width
+                } else {
+                    page.width.saturating_sub(2).max(1)
+                };
                 let action = self
                     .actions
                     .iter()
@@ -440,7 +478,29 @@ impl Viewer {
                     if let Some(index) = row.script_detail.and_then(|part| part.action()) {
                         page.mark(Target::Action(r.key.clone(), index));
                     }
-                    page.detail(row.line, width);
+                    if inset {
+                        page.row("", MUTED, row.line, PANEL);
+                    } else {
+                        page.detail(row.line, width);
+                    }
+                }
+                let (source, _) = tool.script_input();
+                if !source.is_empty() {
+                    let width = if inset {
+                        usize::from(page.area.width)
+                    } else {
+                        width
+                    };
+                    for line in
+                        self.code_layout()
+                            .script(source, width, super::super::MAX_VISUAL_ROWS)
+                    {
+                        if inset {
+                            page.lines.push(line);
+                        } else {
+                            page.detail(line, width);
+                        }
+                    }
                 }
                 page.space();
                 continue;
@@ -643,22 +703,32 @@ const FLOW: u8 = 1;
 const TERMINAL: u8 = 2;
 const READER: u8 = 3;
 
+fn detail_heading(tool: &Tool, width: usize) -> Line<'static> {
+    let title = tool.inline_target();
+    if title.is_empty() || title == tool.name() {
+        return Line::styled(tool.name().to_owned(), emphasis(SURFACE_TEXT));
+    }
+    let title = shorten_middle(&single_line(cap(title, 512)), width);
+    let mut heading = Line::from(Span::styled(title, emphasis(SURFACE_TEXT)));
+    if heading.width() + tool.name().len() + 3 <= width {
+        heading.push_span(Span::styled(
+            format!("   {}", tool.name()),
+            Style::new().fg(MUTED),
+        ));
+    }
+    heading
+}
+
 fn action(tool: &Tool, width: usize, technical: bool) -> Line<'static> {
     let program = technical.then(|| tool.program_preview()).flatten();
-    let target = match tool.name() {
-        "run_command" => program
-            .as_deref()
-            .unwrap_or_else(|| tool.command_activity_title()),
-        _ if tool.activity_target().is_empty() => tool.summary(),
-        _ => tool.activity_target(),
-    };
+    let target = program.as_deref().unwrap_or_else(|| tool.inline_target());
     if !technical && tool.name() == "run_command" {
         return Line::styled(
             shorten_middle(&single_line(cap(target, 512)), width),
             Style::new().fg(MUTED),
         );
     }
-    let title = if technical || tool.name() == "run_js" && tool.activity_needs_attention() {
+    let title = if technical || tool.name() == "run_js" {
         tool.name().into()
     } else {
         super::super::tool::tool_title(tool.name())

@@ -18,6 +18,8 @@ mod stream;
 pub(crate) use stream::MarkdownStream;
 mod table;
 
+#[cfg(feature = "ui-lab")]
+pub(crate) use code::CodeLayout;
 pub(crate) use code::file_source;
 use code::{CodeBlock, SyntaxBudget};
 use table::Table;
@@ -32,12 +34,17 @@ pub(crate) fn render_markdown(text: &str, width: usize, limit: usize) -> Vec<Lin
 
 /// Keep the same parser and syntax budget as the transcript. The lab varies block chrome only.
 #[cfg(feature = "ui-lab")]
-pub(crate) fn conversation_markdown(text: &str, width: usize, limit: usize) -> Vec<Line<'static>> {
+pub(crate) fn conversation_markdown(
+    text: &str,
+    width: usize,
+    limit: usize,
+    layout: CodeLayout,
+) -> Vec<Line<'static>> {
     let mut md = Markdown {
         width: width.max(1),
         limit,
         preview_documents: true,
-        open_blocks: true,
+        code_layout: Some(layout),
         ..Markdown::default()
     };
     md.parse(&document::repair_fences(&clean_markdown(text)));
@@ -213,7 +220,7 @@ fn truncated(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
 #[derive(Default)]
 struct Markdown {
     #[cfg(feature = "ui-lab")]
-    open_blocks: bool,
+    code_layout: Option<CodeLayout>,
     width: usize,
     limit: usize,
     preview_documents: bool,
@@ -443,7 +450,7 @@ impl Markdown {
         let table = self.table.take().expect("table end");
         let (width, limit, inset) = self.block_area();
         #[cfg(feature = "ui-lab")]
-        if self.open_blocks {
+        if self.code_layout.is_some() {
             self.append_block(table.open(width, limit), &inset);
             return;
         }
@@ -453,15 +460,16 @@ impl Markdown {
     fn finish_code(&mut self) {
         let code = self.code.take().expect("code block end");
         let (width, limit, inset) = self.block_area();
-        let rows = match code.markdown() {
-            Some(source) if self.preview_documents => self.render_document(source, width, limit),
+        let rows = if let Some(source) = code.markdown().filter(|_| self.preview_documents) {
+            self.render_document(source, width, limit)
+        } else {
             #[cfg(feature = "ui-lab")]
-            _ if self.open_blocks => code.render_in(
-                crate::theme::CardFrame::open_code(width),
-                limit,
-                &mut self.syntax_budget,
-            ),
-            Some(_) | None => code.render(width, limit, &mut self.syntax_budget),
+            if let Some(layout) = self.code_layout {
+                let rows = code.conversation(layout, width, limit, &mut self.syntax_budget);
+                self.append_block(rows, &inset);
+                return;
+            }
+            code.render(width, limit, &mut self.syntax_budget)
         };
         self.append_block(rows, &inset);
     }
@@ -484,7 +492,7 @@ impl Markdown {
                 width,
                 limit: limit - 1,
                 #[cfg(feature = "ui-lab")]
-                open_blocks: self.open_blocks,
+                code_layout: self.code_layout,
                 syntax_budget: std::mem::take(&mut self.syntax_budget),
                 link_layout: self.link_layout.take(),
                 ..Markdown::default()

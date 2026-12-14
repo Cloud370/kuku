@@ -69,7 +69,25 @@ impl CodeBlock {
         self.render_in(CardFrame::new(width), limit, budget)
     }
 
-    pub(super) fn render_in(
+    #[cfg(feature = "ui-lab")]
+    pub(super) fn conversation(
+        self,
+        layout: CodeLayout,
+        width: usize,
+        limit: usize,
+        budget: &mut SyntaxBudget,
+    ) -> Vec<Line<'static>> {
+        layout.render(
+            &self.text,
+            self.language.as_deref(),
+            width,
+            limit,
+            budget,
+            false,
+        )
+    }
+
+    fn render_in(
         self,
         frame: CardFrame,
         limit: usize,
@@ -113,6 +131,122 @@ impl CodeBlock {
             output.push(frame.border('╰', '╯'));
         }
         output
+    }
+}
+
+/// Source and Markdown share highlighting, wrapping and surface geometry in the lab.
+#[cfg(feature = "ui-lab")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodeLayout {
+    Inset,
+    Numbered,
+    Ruled,
+}
+
+#[cfg(feature = "ui-lab")]
+impl CodeLayout {
+    pub(crate) fn script(self, source: &str, width: usize, limit: usize) -> Vec<Line<'static>> {
+        let clean = crate::text::replace_tabs(&crate::text::terminal_text(source));
+        self.render(
+            &clean,
+            Some("javascript"),
+            width,
+            limit,
+            &mut SyntaxBudget::default(),
+            true,
+        )
+    }
+
+    fn render(
+        self,
+        text: &str,
+        language: Option<&str>,
+        width: usize,
+        limit: usize,
+        budget: &mut SyntaxBudget,
+        script: bool,
+    ) -> Vec<Line<'static>> {
+        use crate::text::shorten;
+        use crate::theme::{BACKGROUND, MUTED, TURN_RULE};
+        use ratatui::style::Style;
+        let width = width.max(1);
+        let numbered = self == Self::Numbered;
+        let ruled = self == Self::Ruled;
+        let frame = CardFrame::open_code(width, if script && self == Self::Inset { 4 } else { 2 });
+        let room = frame.content_width();
+        let limit = limit.saturating_add(1);
+        let mut syntax = language
+            .filter(|_| !text.is_empty())
+            .and_then(Highlighter::new);
+        let source: Vec<_> = text
+            .split_inclusive('\n')
+            .take(limit)
+            .map(|line| source_line(&mut syntax, budget, line))
+            .collect();
+        let count = source.len();
+        let name = match language.unwrap_or("") {
+            "javascript" | "js" => "JavaScript",
+            "typescript" | "ts" => "TypeScript",
+            "python" | "py" => "Python",
+            "bash" => "Bash",
+            "rust" => "Rust",
+            "json" => "JSON",
+            name => name,
+        };
+        let label = shorten(name, room);
+        let mut rows = Vec::new();
+        let muted = Style::new().fg(MUTED);
+        let edge = Style::new().fg(TURN_RULE);
+        let mut body = if numbered && count > 1 {
+            super::wrap_numbered(source, room, limit, 1, 0)
+        } else {
+            super::wrap_bounded(source, room, limit)
+        };
+        let multiline = body.len() > 1;
+        if body.len() == 1
+            && !script
+            && !label.is_empty()
+            && Line::raw(&label).width() + 3 + body[0].width() <= room
+        {
+            body[0]
+                .spans
+                .insert(0, Span::styled(format!("{label}   "), muted));
+        } else if ruled {
+            let mut line = Line::from(Span::styled(label, muted));
+            let fill = width.saturating_sub(line.width() + 2);
+            if fill > 0 {
+                line.push_span(Span::styled(format!("  {}", "─".repeat(fill)), edge));
+            }
+            rows.push(line);
+        } else if numbered || !script && !label.is_empty() {
+            let mut heading = Line::from(Span::styled(label, muted));
+            if numbered && count > 1 {
+                crate::theme::append_line_count(&mut heading, room, count);
+            }
+            rows.push(frame.line(heading));
+        } else if multiline {
+            rows.push(frame.line(Line::default()));
+        }
+        for line in body {
+            if rows.len() >= limit {
+                break;
+            }
+            let mut line = frame.line(line);
+            if ruled {
+                for span in &mut line.spans {
+                    span.style = span.style.bg(BACKGROUND);
+                }
+            }
+            rows.push(line);
+        }
+        if rows.len() < limit && multiline {
+            rows.push(if ruled {
+                Line::styled("─".repeat(width), edge)
+            } else {
+                frame.line(Line::default())
+            });
+        }
+        rows
     }
 }
 
