@@ -51,8 +51,10 @@ class AcceptanceTests(unittest.TestCase):
                     response = connection.getresponse()
                     self.assertEqual(200, response.status)
                     self.assertEqual("application/x-ndjson", response.getheader("Content-Type"))
+                    # The client can read flushed bytes before the upstream thread
+                    # signals the pause. Keep the final line gated while checking.
+                    self.assertTrue(pause.arrived.wait(timeout=3))
                     self.assertEqual(first, response.readline())
-                    self.assertTrue(pause.arrived.is_set())
                     self.assertFalse(pause.release.is_set())
                     pause.release.set()
                     self.assertEqual(last, response.read())
