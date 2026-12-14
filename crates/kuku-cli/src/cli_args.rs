@@ -96,6 +96,22 @@ impl ConnectionArgs {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Compare transcript layouts on local samples or an explicit live client
+    #[cfg(feature = "ui-lab")]
+    Lab {
+        /// Use the real service and model instead of offline samples
+        #[arg(long, conflicts_with_all = ["scene","frame"])]
+        live: bool,
+        /// Start at a named offline scene
+        #[arg(long)]
+        scene: Option<String>,
+        /// Stop at a one-based frame for repeatable visual checks
+        #[arg(long)]
+        frame: Option<usize>,
+        /// Presentation 1-3 or 0 for the product view
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(0..=3))]
+        style: u8,
+    },
     /// Execute an agent task (non-interactive)
     Run(RunArgs),
     /// Reply to one durable question or authorization request

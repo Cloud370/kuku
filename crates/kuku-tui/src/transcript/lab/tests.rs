@@ -1,0 +1,290 @@
+use super::*;
+use kuku_client::HistoryKind;
+use ratatui::{Terminal, backend::TestBackend};
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+fn assert_arguments(name: &str, args: &Value, schema: &Value) {
+    let fields = &schema["properties"];
+    for (key, value) in args.as_object().unwrap() {
+        assert!(fields.get(key).is_some(), "{name}: unknown field {key}");
+        if let Some(choices) = fields[key]["enum"].as_array() {
+            assert!(choices.contains(value), "{name}.{key} = {value}");
+        }
+    }
+    let complete = |rule: &Value| {
+        rule["required"]
+            .as_array()
+            .is_none_or(|keys| keys.iter().all(|k| args.get(k.as_str().unwrap()).is_some()))
+    };
+    assert!(complete(schema), "{name} requires {}", schema["required"]);
+    if let Some(choices) = schema["oneOf"].as_array() {
+        assert_eq!(
+            choices.iter().filter(|rule| complete(rule)).count(),
+            1,
+            "{name} requires exactly one of {choices:?}"
+        );
+    }
+}
+
+#[test]
+fn fixtures_follow_the_registered_tools_and_script_operations() {
+    let schemas = kuku::test_support::workspace_tool_schemas();
+    let mut calls = BTreeSet::new();
+    let mut actions = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    for scene in scenes::all() {
+        assert!(ids.insert(scene.id));
+        let mut transcript = Transcript::default();
+        for step in &scene.steps {
+            step.apply(&mut transcript);
+            let Step::Commit(entry) = step else {
+                continue;
+            };
+            assert_ne!(entry.kind, HistoryKind::Other);
+            if entry.kind == HistoryKind::ToolCall {
+                let name = entry.details["tool"].as_str().unwrap();
+                assert_arguments(name, &entry.details["args"], &schemas[name]);
+                calls.insert(name.to_owned());
+            }
+            if let Some(facts) = entry.details.get("structured") {
+                match facts["kind"].as_str() {
+                    Some("workspace_script_result") => {
+                        let script = kuku::WorkspaceScriptFacts::from_structured(facts).unwrap();
+                        for action in script.actions {
+                            actions.insert(action.tool.name());
+                            if action.tool == kuku::WorkspaceScriptOperation::RunCommand {
+                                kuku::execution::CommandExecutionFacts::from_structured(
+                                    &action.result,
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                    Some("file_write" | "file_edit" | "file_remove") => {
+                        kuku::execution::FileMutationFacts::from_structured(facts).unwrap();
+                    }
+                    Some("command_result") => {
+                        kuku::execution::CommandExecutionFacts::from_structured(facts).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let visible = transcript
+            .recent
+            .records
+            .iter()
+            .filter_map(|r| r.tool())
+            .count();
+        assert_eq!(
+            visible,
+            scene
+                .steps
+                .iter()
+                .filter(|s| matches!(s,Step::Commit(e) if e.kind==HistoryKind::ToolCall))
+                .count(),
+            "{} lost a tool",
+            scene.id
+        );
+    }
+    assert_eq!(calls, schemas.into_keys().collect());
+    assert_eq!(
+        actions,
+        kuku::test_support::workspace_script_operations().collect()
+    );
+}
+
+fn row_text(row: &[ratatui::buffer::Cell]) -> String {
+    use ratatui::buffer::CellWidth;
+    let mut text = String::new();
+    let mut x = 0;
+    while let Some(cell) = row.get(x) {
+        text.push_str(cell.symbol());
+        x += usize::from(cell.cell_width().max(1));
+    }
+    text
+}
+
+fn screen(lab: &mut Lab, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|frame| lab.draw_sample(frame)).unwrap();
+    let b = term.backend().buffer();
+    b.content
+        .chunks(w as usize)
+        .map(row_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn press(lab: &mut Lab, key: KeyCode) {
+    assert!(lab.input(&Event::Key(key.into())));
+}
+
+#[test]
+fn compare_same_frame_in_every_layout_and_step_backward() {
+    let mut lab = Lab::new(false, Some("stream"), Some(18), 1).unwrap();
+    let mut views = BTreeSet::new();
+    for style in ['0', '1', '2', '3'] {
+        press(&mut lab, KeyCode::Char(style));
+        let text = screen(&mut lab, 145, 46);
+        assert!(text.contains("DictReader"), "{style} lost streaming code");
+        views.insert(text);
+        assert_eq!(lab.replay.as_ref().unwrap().cursor, 18);
+    }
+    assert_eq!(views.len(), 4);
+    let text = screen(&mut lab, 145, 46);
+    press(&mut lab, KeyCode::Char(']'));
+    press(&mut lab, KeyCode::Char('['));
+    assert_eq!(text, screen(&mut lab, 145, 46));
+    press(&mut lab, KeyCode::Char(' '));
+    assert!(lab.next_frame().is_some());
+    lab.advance();
+    press(&mut lab, KeyCode::Char('1'));
+    assert!(lab.next_frame().is_none());
+    assert_eq!(lab.replay.as_ref().unwrap().cursor, 19);
+}
+
+#[test]
+fn offline_catalog_and_live_input_have_separate_ownership() {
+    let mut lab = Lab::new(false, None, None, 1).unwrap();
+    let text = screen(&mut lab, 160, 65);
+    assert!(text.contains("read_output") && text.contains("run_js"));
+    for c in "/edit_file".chars() {
+        press(&mut lab, KeyCode::Char(c));
+    }
+    assert!(screen(&mut lab, 130, 25).contains("files"));
+    press(&mut lab, KeyCode::Enter);
+    assert_eq!(lab.replay.as_ref().unwrap().scene().id, "files");
+    let files = screen(&mut lab, 132, 64);
+    assert!(files.contains("+1") && files.contains("-1"), "{files}");
+    for c in "/append_output".chars() {
+        press(&mut lab, KeyCode::Char(c));
+    }
+    press(&mut lab, KeyCode::Enter);
+    assert_eq!(lab.replay.unwrap().scene().id, "scripts");
+    let mut live = Lab::new(true, None, None, 1).unwrap();
+    assert!(live.replay.is_none());
+    for key in [
+        KeyCode::Char('1'),
+        KeyCode::Char(' '),
+        KeyCode::Char('q'),
+        KeyCode::Enter,
+        KeyCode::Tab,
+    ] {
+        assert!(!live.live_input(&Event::Key(key.into())));
+    }
+    assert!(live.live_input(&Event::Key(KeyCode::F(8).into())));
+    assert_eq!(live.view.style, 2);
+    assert!(live.live_input(&Event::Key(KeyCode::F(9).into())));
+    assert_eq!(live.view.style, 0);
+}
+
+#[test]
+fn every_scene_renders_expanded_and_compact() {
+    let mut lab = Lab::new(false, None, None, 1).unwrap();
+    for _ in 0..lab.replay.as_ref().unwrap().scenes.len() {
+        for style in ['0', '1', '2', '3'] {
+            press(&mut lab, KeyCode::Char(style));
+            let _ = screen(&mut lab, 38, 12);
+            press(&mut lab, KeyCode::Char('a'));
+            let _ = screen(&mut lab, 120, 42);
+            press(&mut lab, KeyCode::Char('a'));
+            press(&mut lab, KeyCode::Char('t'));
+            press(&mut lab, KeyCode::Char('d'));
+            press(&mut lab, KeyCode::Char('l'));
+        }
+        press(&mut lab, KeyCode::Right);
+    }
+}
+
+#[test]
+fn compare_colors_preserves_the_tool_and_the_current_frame() {
+    let mut lab = Lab::new(false, Some("agents"), None, 3).unwrap();
+    let original = screen(&mut lab, 143, 50);
+    assert!(original.contains("@tests  ·  消息") && original.contains("@tests  ·  失败"));
+    assert!(!original.contains("原始结果"));
+    let cursor = lab.replay.as_ref().unwrap().cursor;
+    for i in 1..=2 {
+        press(&mut lab, KeyCode::Char('p'));
+        let board = screen(&mut lab, 143, 50);
+        for name in ["海盐", "石墨"] {
+            assert!(board.contains(name));
+        }
+        assert_eq!(board.matches("@tests  ·  失败").count(), 2);
+        press(&mut lab, KeyCode::Char('t'));
+        press(&mut lab, KeyCode::Char((b'0' + i) as char));
+        let chosen = screen(&mut lab, 143, 50);
+        assert!(chosen.contains("@audit") && chosen.contains("job-19"));
+        assert_eq!(lab.view.style, 3);
+        assert_eq!(lab.replay.as_ref().unwrap().cursor, cursor);
+    }
+    press(&mut lab, KeyCode::Char('p'));
+    let _ = screen(&mut lab, 40, 12);
+    press(&mut lab, KeyCode::Char('1'));
+    assert_eq!(original, screen(&mut lab, 143, 50));
+    press(&mut lab, KeyCode::BackTab);
+    press(&mut lab, KeyCode::Enter);
+    let inspected = screen(&mut lab, 143, 50);
+    assert!(inspected.contains("query_session") && !inspected.contains("原始结果"));
+}
+
+#[test]
+fn comparison_wraps_the_entire_reply_identically_in_both_columns() {
+    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    press(&mut lab, KeyCode::Char('p'));
+    let mut term = Terminal::new(TestBackend::new(145, 64)).unwrap();
+    term.draw(|frame| lab.draw_sample(frame)).unwrap();
+    let b = term.backend().buffer();
+    let mut reply = String::new();
+    for row in b.content.chunks(145).skip(1).take(62) {
+        let (lhs, rhs) = row.split_at(72);
+        assert_eq!(row_text(lhs), row_text(&rhs[1..]));
+        reply.push_str(row_text(lhs).trim());
+    }
+    assert!(
+        reply.contains("原始日志保留在out_42。") || reply.contains("原始日志保留在 out_42。"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn prompts_are_continuous_and_replies_have_no_header_or_box() {
+    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    let mut term = Terminal::new(TestBackend::new(146, 52)).unwrap();
+    term.draw(|frame| lab.locale.using(|| lab.draw(frame)))
+        .unwrap();
+    let b = term.backend().buffer();
+    let rows = b.content.chunks(146).map(row_text).collect::<Vec<_>>();
+    let first = rows
+        .iter()
+        .position(|s| s.contains("跑一下报告测试"))
+        .unwrap() as u16;
+    for y in first - 1..=first + 1 {
+        assert_eq!(b[(13, y)].bg, crate::theme::INPUT);
+        assert_eq!(b[(132, y)].bg, crate::theme::INPUT);
+    }
+    let page = rows.join("\n");
+    for forbidden in ["助手", "可以查看思考过程", "工具调用", "╭─", "┌─"] {
+        assert!(!page.contains(forbidden), "{forbidden}: {page}");
+    }
+    assert!(page.contains("read_output") && page.contains("python3 -m unittest"));
+}
+
+#[test]
+fn script_shortcut_uses_the_visible_tool_and_switches_once() {
+    let mut lab = Lab::new(false, Some("scripts"), None, 3).unwrap();
+    let _ = screen(&mut lab, 164, 58);
+    press(&mut lab, KeyCode::Tab);
+    press(&mut lab, KeyCode::Enter);
+    let source = screen(&mut lab, 164, 58);
+    assert!(source.contains("tools.read_file"), "{source}");
+    press(&mut lab, KeyCode::Char('i'));
+    let result = screen(&mut lab, 164, 58);
+    assert!(
+        !result.contains("tools.read_file") && result.contains("retry"),
+        "{result}"
+    );
+    press(&mut lab, KeyCode::Char('i'));
+    assert_eq!(source, screen(&mut lab, 164, 58));
+}

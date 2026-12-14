@@ -56,6 +56,8 @@ Without a network flag, `login` uses the saved account setting or follows the en
 
 ## Terminal interface
 
+Developer builds with `ui-lab` also support `kuku lab [--scene ID] [--frame N] [--style 0–3]` and `kuku lab --live [--style 0–3]`. See [TUI lab](../contributing/testing-advanced.md#tui-lab).
+
 ### Sending, editing, and stopping
 
 | Action | How |

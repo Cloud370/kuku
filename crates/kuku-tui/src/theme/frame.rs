@@ -31,6 +31,15 @@ impl CardFrame {
         }
     }
 
+    #[cfg(feature = "ui-lab")]
+    pub(crate) fn open_code(width: usize) -> Self {
+        Self {
+            bordered: false,
+            padding: Padding::horizontal(u16::from(width >= 8)),
+            ..Self::new(width)
+        }
+    }
+
     pub(crate) fn timeline(width: usize) -> Self {
         Self {
             width,

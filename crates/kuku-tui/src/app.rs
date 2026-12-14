@@ -411,6 +411,8 @@ impl Modal {
 }
 
 pub(crate) struct App {
+    #[cfg(feature = "ui-lab")]
+    pub(crate) lab: Option<Box<crate::transcript::lab::Lab>>,
     pub(crate) sidebar: crate::ui::sidebar::Sidebar,
     pub(crate) background: background_jobs::Browser,
     pub(crate) palette: crate::theme::Palette,
@@ -499,6 +501,8 @@ impl App {
         let remote = endpoint.is_some();
         Self {
             language: Default::default(),
+            #[cfg(feature = "ui-lab")]
+            lab: None,
             palette: Default::default(),
             sidebar: Default::default(),
             background: Default::default(),

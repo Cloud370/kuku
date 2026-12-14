@@ -17,6 +17,70 @@ from interactive_fixture import (
 from interactive_responses import responses_reasoning
 
 
+def ui_lab(client):
+    """Check the opt-in binary against a controlled provider, including an in-flight reply."""
+    workspace = client.workspace("work-lab")
+    with client.terminal(workspace, "lab", "--scene", "review", "--style", "2") as terminal:
+        terminal.request("resize", rows=46, cols=154)
+        terminal.expect("run_js", also=("tools.search_text", "read_output", "review"))
+        terminal.press("p")
+        compare = terminal.expect("海盐", also=("石墨", "read_output"))["screen"]
+        assert compare.count("定位耗时断言") == 2, compare
+        terminal.press("t2")
+        terminal.expect("石墨", also=("tools.search_text",))
+        terminal.press("1")
+        screen = terminal.expect("provide exactly one", absent=("test_parse ... ok",))["screen"]
+        terminal.click_text(screen, "run_js")
+        terminal.expect("matches.output_ref")
+        terminal.press("/stream\r")
+        terminal.expect("DictReader")
+        terminal.press("r ")
+        terminal.expect("帧 1/", absent=("DictReader",))
+        terminal.press("]")
+        terminal.expect("帧 2/", also=("stream",))
+        terminal.exit_cleanly("q")
+    assert not client.discovery.exists(), "offline replay started a managed service"
+    client.provider.assert_idle(0.15)
+    prompt = "Check the lab preview"
+    draft = "keep 1234 in the editor"
+    first, last = "## First marker\n\nMidstream text", "\n\nFinal marker."
+    with client.terminal(workspace, "lab", "--live") as terminal:
+        terminal.request("resize", rows=38, cols=128)
+        terminal.expect("Ready", also=("UI LAB", "Live", "1 Flow"))
+        terminal.submit(prompt)
+        (workspace / "tests.csv").write_text("name,status,ms\nretry,failed,600\n", encoding="utf-8")
+        client.provider.next(prompt).tool(
+            "run_js", "lab-script", title="Check the sample",
+            code='const file = await tools.read_file({path:"tests.csv"});\n'
+                 'if (file.status !== "ok") throw new Error(file.error);\n'
+                 'return {failed: file.result.raw_text.split("\\n")[1]};',
+        )
+        call = client.provider.next("lab-script").expect_tool_output("lab-script", "retry,failed,600")
+        with call.streaming_text(first, last):
+            terminal.expect("Midstream text")
+            terminal.press("\x1b[21~")
+            terminal.expect("tools.read_file", also=("tests.csv",))
+            terminal.press("\x1bc")
+            terminal.expect("Alt+C Graphite", also=("Midstream text",))
+            terminal.press("\x1bt")
+            terminal.expect("Alt+T Light", also=("Midstream text",))
+            terminal.type(draft)
+            for name in ("2 Terminal", "3 Reader", "1 Flow"):
+                terminal.press("\x1b[19~")
+                terminal.expect(name, also=(draft, "Midstream text"))
+            terminal.press("\x1b[20~")
+            terminal.expect("0 Current", also=(draft, "Midstream text"))
+            client.provider.assert_idle(0.15)
+        terminal.expect("Final marker.", state="Finished", also=(draft,))
+        terminal.press("\x1b[19~")
+        screen = terminal.expect("1 Flow", also=("Final marker.", draft))["screen"]
+        assert screen.count("Final marker.") == 1, screen
+        assert client.snapshot(workspace, client.session(workspace))["last_output"].strip() == first + last
+        terminal.press("\x03")
+        terminal.exit_cleanly()
+    client.provider.assert_idle(0.15)
+
+
 def select_message_action(terminal, screen, action):
     choice = re.compile(r"(?P<selected>› | {2})(?P<label>Copy|Source|Thinking|Expand|Full output)(?= · | {2}|$)")
 

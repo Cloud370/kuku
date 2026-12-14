@@ -25,6 +25,7 @@ from interactive_rendering import (
     operate_on_assistant,
     reading_activity_history,
     rendering_cases,
+    ui_lab,
 )
 from interactive_fixture import (
     InstalledClient, MarkdownDocument, TOOL_OUTPUT, TOOL_PROGRAM, eventually, http_fixture, install,
@@ -1369,6 +1370,7 @@ def main():
     if options.cases is not None:
         available = dict([*cases, *lifecycle, ("browser", browser)])
         # The real 60-second deadline is a focused installed check, outside the default suite.
+        available["ui-lab"] = lambda: native("ui-lab", ui_lab)
         available["question-timeout"] = lambda: native("question-timeout", question_timeout)
         names = list(dict.fromkeys(options.cases.split(",")))
         unknown = [name for name in names if name not in available]

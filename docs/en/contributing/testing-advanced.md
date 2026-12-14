@@ -2,6 +2,39 @@
 
 Use [Testing](testing.md) to select the routine checks. Run the recipes below only when the change needs that evidence. Use the checkout under test and a unique `--run-id` for each paid attempt. The [selector](../../../scripts/acceptance/run.py) provides `--help` for each subcommand.
 
+## TUI lab
+
+The lab replays fictional events locally. It never submits a sample, starts a service or needs a key. Start with a single reproducible frame.
+
+```bash
+cargo run --locked -p kuku-app --features ui-lab -- lab --scene stream --frame 18 --style 3
+```
+
+Use `target/debug/kuku lab` for further previews from the same build. Omit `--frame` to see the completed scene. The counter starts at 1. Use `--scene review` for a failed call followed by recovery, `scripts` for nested `run_js` operations, `stream` for partial Markdown, `agents` for a delegation, and `files` for changes and conflicts. Press `/` to find all scenes by ID, title, tool or script operation.
+
+| Compare | Controls |
+| --- | --- |
+| Playback | `←` `→` change scene, `R` replays, Space plays or pauses, `[` `]` move one frame, `Q` exits |
+| Layout | `1` Flow uses concise action labels, `2` Terminal shows the commands and calls, `3` Reader folds routine work, `0` shows the native transcript. Switching pauses playback. |
+| Details | Click a tool or use Tab and Enter. `A` expands or collapses all. `I` alternates script input and output. Press `?` to show the shortcuts below the conversation. |
+| Color | `C` swaps Sea Salt and Graphite. `P` compares the same frame in both colors. Pick `1` or `2` or press Esc to return. `T` switches light and dark, `D` cycles terminal depth and `L` switches labels. |
+
+For a real conversation, start `target/debug/kuku lab --live` from the intended workspace with the usual [connection options](../reference/cli.md). This uses the normal client, model, permissions and history. Sending a prompt can incur charges and execute tools. F8 cycles layouts, F9 restores the native transcript, F10 toggles details, and Alt+C or Alt+T previews colors. The lab only changes the display. It never saves these choices to user settings. Use F9 to navigate the full history and open retained outputs.
+
+### Iterate on one component
+
+1. Record the revision, scene ID, frame, layout, palette, depth, language and terminal dimensions. Name the visible problem and what should stay stable. Use the same frame for the comparison.
+2. Put new facts in the [scene catalog](../../../crates/kuku-tui/src/transcript/lab/scenes.rs). Reuse the transcript reducer, Markdown parser, highlighting and tool inspection. Include a stable ID, realistic arguments, structured results and a visible assertion. Cover progress, partial or failed work and recovery where applicable. Keep credentials, private reasoning and real user records out of fixtures.
+3. Change [layout](../../../crates/kuku-tui/src/transcript/lab/layout.rs), [semantic colors](../../../crates/kuku-tui/src/theme/lab.toml) or the relevant production component. Keep interaction and presentation experiments independent. Compare wide and narrow screens, both languages and basic and unstyled terminals. To reuse an experimental palette, copy the chosen section body under `[theme.colors]` and set the matching [theme base](../reference/config.md#terminal-preferences).
+4. Run the smallest useful check below. Use the installed client to verify input delivery, permissions and execution. A replay only proves presentation.
+
+```bash
+cargo test --locked -p kuku-tui --features ui-lab --lib transcript::lab
+python3 scripts/acceptance/run.py interactive --cases ui-lab
+```
+
+The first check compares examples with the registered Session tools, input fields and script operations. The second builds the opt-in binary, exercises offline controls, then uses a local provider to run `run_js` and pause a streamed reply. It checks draft retention, absence of extra submissions and the final answer. Normal builds and routine acceptance exclude the lab.
+
 ## Installed client recipes
 
 When you supply neither `--binary` nor `--archive`, the [installed-client selector](testing.md#installed-client-acceptance) builds the debug client and PTY helper together. Only browser scenarios need the repository's Node version and embedded Web assets. The selector uses a separate installation, service data directory, and workspace outside the checkout. Use `--scratch-base` to choose that location. The run record includes the binary hash, terminal type, and selected cases.

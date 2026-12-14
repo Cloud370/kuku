@@ -66,7 +66,15 @@ impl CodeBlock {
         limit: usize,
         budget: &mut SyntaxBudget,
     ) -> Vec<Line<'static>> {
-        let frame = CardFrame::new(width);
+        self.render_in(CardFrame::new(width), limit, budget)
+    }
+
+    pub(super) fn render_in(
+        self,
+        frame: CardFrame,
+        limit: usize,
+        budget: &mut SyntaxBudget,
+    ) -> Vec<Line<'static>> {
         let limit = limit.saturating_add(1);
         let mut output = match self.language.as_deref() {
             None if self.text.is_empty() => return Vec::new(),

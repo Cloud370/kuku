@@ -31,7 +31,7 @@ mod model_review;
 mod questions;
 mod rewind_picker;
 pub(crate) mod sidebar;
-mod transcript_body;
+pub(crate) mod transcript_body;
 pub(crate) use activity::{ActivityClock, ActivityFrame};
 
 const MAX_BANNER_ROWS: u16 = 5;
@@ -559,6 +559,12 @@ fn render_transcript(
         app.transcript_area = (usize::from(area.width).max(1), 1);
         return (area, Vec::new(), None);
     }
+    #[cfg(feature = "ui-lab")]
+    let area = if let Some(lab) = &mut app.lab {
+        lab.live_header(frame, area)
+    } else {
+        area
+    };
     let [header, body] = Layout::vertical([
         Constraint::Length(header::session_rows(app, area.height)),
         Constraint::Min(0),
@@ -578,6 +584,14 @@ fn render_transcript(
             .iter()
             .map(|agent| (agent.address, agent.status, agent.preview)),
     );
+    #[cfg(feature = "ui-lab")]
+    if let Some(lab) = &mut app.lab
+        && lab.draw_live(frame, body, transcript, &app.active)
+    {
+        let messages = header::render_session(frame, header, app, true, None);
+        app.text_selection.set_messages_area(messages);
+        return (body, Vec::new(), None);
+    }
     let mut view = transcript.project(width, height);
     let dock = dock_width
         .and_then(|width| transcript.turn_dock_unless_visible(width, &view.visible_turn_summaries));

@@ -30,6 +30,20 @@ pub(crate) fn render_markdown(text: &str, width: usize, limit: usize) -> Vec<Lin
     parse_markdown(text, width, limit, None).lines
 }
 
+/// Keep the same parser and syntax budget as the transcript. The lab varies block chrome only.
+#[cfg(feature = "ui-lab")]
+pub(crate) fn conversation_markdown(text: &str, width: usize, limit: usize) -> Vec<Line<'static>> {
+    let mut md = Markdown {
+        width: width.max(1),
+        limit,
+        preview_documents: true,
+        open_blocks: true,
+        ..Markdown::default()
+    };
+    md.parse(&document::repair_fences(&clean_markdown(text)));
+    wrap_bounded(md.lines, width, limit)
+}
+
 pub(crate) fn linked_markdown(
     text: &str,
     width: usize,
@@ -198,6 +212,8 @@ fn truncated(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
 
 #[derive(Default)]
 struct Markdown {
+    #[cfg(feature = "ui-lab")]
+    open_blocks: bool,
     width: usize,
     limit: usize,
     preview_documents: bool,
@@ -426,6 +442,11 @@ impl Markdown {
     fn finish_table(&mut self) {
         let table = self.table.take().expect("table end");
         let (width, limit, inset) = self.block_area();
+        #[cfg(feature = "ui-lab")]
+        if self.open_blocks {
+            self.append_block(table.open(width, limit), &inset);
+            return;
+        }
         self.append_block(table.render(width, limit), &inset);
     }
 
@@ -434,6 +455,12 @@ impl Markdown {
         let (width, limit, inset) = self.block_area();
         let rows = match code.markdown() {
             Some(source) if self.preview_documents => self.render_document(source, width, limit),
+            #[cfg(feature = "ui-lab")]
+            _ if self.open_blocks => code.render_in(
+                crate::theme::CardFrame::open_code(width),
+                limit,
+                &mut self.syntax_budget,
+            ),
             Some(_) | None => code.render(width, limit, &mut self.syntax_budget),
         };
         self.append_block(rows, &inset);
@@ -456,6 +483,8 @@ impl Markdown {
             let mut document = Markdown {
                 width,
                 limit: limit - 1,
+                #[cfg(feature = "ui-lab")]
+                open_blocks: self.open_blocks,
                 syntax_budget: std::mem::take(&mut self.syntax_budget),
                 link_layout: self.link_layout.take(),
                 ..Markdown::default()

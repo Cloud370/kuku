@@ -11,6 +11,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+ui-lab = []
+
 [dependencies]
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
 base64 = "0.22"

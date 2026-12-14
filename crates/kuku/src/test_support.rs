@@ -18,6 +18,22 @@ pub fn read_active_journal(path: &Path) -> crate::Result<Vec<u8>> {
     crate::event::EventStore::read_active_journal_for_test(path)
 }
 
+/// Input schemas for all built-in Session tools before route and authorization filters.
+pub fn workspace_tool_schemas() -> std::collections::BTreeMap<String, Value> {
+    crate::tool::registry::session_registry(true)
+        .into_iter()
+        .chain(crate::query::runtime_tool_definitions())
+        .map(|definition| (definition.name, definition.input_schema))
+        .collect()
+}
+
+/// Workspace methods available to run_js independently of the model-facing tool list.
+pub fn workspace_script_operations() -> impl Iterator<Item = &'static str> {
+    crate::WorkspaceScriptOperation::ALL
+        .into_iter()
+        .map(crate::WorkspaceScriptOperation::name)
+}
+
 struct RuntimeBoundaryPauseState {
     events_path: PathBuf,
     reached: Barrier,

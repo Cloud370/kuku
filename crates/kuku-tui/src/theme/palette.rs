@@ -19,7 +19,7 @@ enum Base {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Depth {
+pub(crate) enum Depth {
     #[default]
     Auto,
     Rgb,
@@ -95,6 +95,27 @@ pub(crate) struct Palette {
 }
 
 impl Theme {
+    #[cfg(feature = "ui-lab")]
+    pub(crate) fn sample(graphite: bool, light: bool, depth: Depth) -> Self {
+        use std::collections::BTreeMap;
+        use std::sync::OnceLock;
+        type Charts = BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>;
+        static CHARTS: OnceLock<Charts> = OnceLock::new();
+        let base = if light { "light" } else { "dark" };
+        let mut theme = Self {
+            base: if light { Base::Light } else { Base::Dark },
+            depth,
+            ..Self::default()
+        };
+        if graphite {
+            let charts = CHARTS.get_or_init(|| {
+                toml::from_str(include_str!("lab.toml")).expect("built-in lab palettes")
+            });
+            theme.colors = charts["graphite"][base].clone();
+        }
+        theme
+    }
+
     pub(crate) fn resolve(&self) -> Result<Palette, String> {
         let term = std::env::var("TERM").unwrap_or_default();
         let hint = std::env::var("COLORTERM").unwrap_or_default();
@@ -228,6 +249,33 @@ mod tests {
                         .any(|other| other.bg == cell.bg),
                     "{depth:?} at {index}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ui-lab")]
+    fn comparison_surfaces_remain_distinct_at_256_colors() {
+        for light in [false, true] {
+            let theme = Theme::sample(true, light, Depth::Indexed);
+            assert_eq!(theme.colors.len(), ROLES.len());
+            for depth in [Depth::Rgb, Depth::Indexed] {
+                let palette = theme.palette(depth).unwrap();
+                let surfaces = [
+                    Slot::Background,
+                    Slot::Panel,
+                    Slot::Sidebar,
+                    Slot::CodeBackground,
+                    Slot::Input,
+                    Slot::Focus,
+                ]
+                .map(|role| palette.colors[role as usize]);
+                for (i, color) in surfaces.iter().enumerate() {
+                    assert!(
+                        !surfaces[..i].contains(color),
+                        "graphite light={light} depth={depth:?} repeated {color:?}"
+                    );
+                }
             }
         }
     }

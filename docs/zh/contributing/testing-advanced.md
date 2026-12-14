@@ -2,6 +2,39 @@
 
 日常检查按[测试指南](testing.md)选择。改动需要对应证据时再运行本页场景。使用待测 checkout，每次付费尝试使用唯一的 `--run-id`。[验收脚本](../../../scripts/acceptance/run.py)用各子命令的 `--help` 列出参数。
 
+## TUI 试验场
+
+离线回放使用虚构事件，不提交样例、不启动服务，也不需要密钥。先固定一帧。
+
+```bash
+cargo run --locked -p kuku-app --features ui-lab -- lab --scene stream --frame 18 --style 3
+```
+
+同一次构建可以反复运行 `target/debug/kuku lab`。省略 `--frame` 查看场景终态，帧号从 1 开始。用 `--scene review` 看调用失败与修正，`scripts` 看 `run_js` 子操作，`stream` 看未闭合的 Markdown，`agents` 看委派，`files` 看文件改动和冲突。按 `/` 输入场景 ID、标题、工具名或脚本操作名，能找到其余场景。
+
+| 比较项 | 操作 |
+| --- | --- |
+| 回放 | `←` `→` 切场景，`R` 重播，空格播放或暂停，`[` `]` 逐帧，`Q` 退出 |
+| 排版 | `1` 对话用短句提示进展，`2` 终端展示命令与调用，`3` 阅读折叠常规步骤，`0` 正式对话区。切排版会暂停回放。 |
+| 详情 | 点击工具，或用 Tab 和 Enter。`A` 展开或收起全部。`I` 切换脚本输入和输出。`?` 在对话下方展开快捷键。 |
+| 配色 | `C` 在海盐和石墨间切换。`P` 比较同一帧的两种配色，按 `1` 或 `2` 选用，Esc 返回。`T` 切深浅，`D` 切色深，`L` 切界面语言。 |
+
+真实对话在目标工作区运行 `target/debug/kuku lab --live`，支持常用[连接参数](../reference/cli.md)。它沿用正式客户端、模型、权限与会话历史，发送消息可能扣费和执行工具。F8 轮换排版，F9 返回正式对话区，F10 切换详情，Alt+C 和 Alt+T 预览配色与深浅。试验选项只改变显示，不写入用户配置。翻阅完整历史和打开已保存输出时用 F9。
+
+### 快速迭代一个组件
+
+1. 记录版本、场景 ID、帧、排版、配色、色深、语言和终端尺寸。写清问题以及应保持不变的内容。对照时停在同一帧。
+2. 在[场景目录](../../../crates/kuku-tui/src/transcript/lab/scenes.rs)补事实，复用正式会话记录处理、Markdown、代码高亮和工具详情。保留稳定 ID、真实参数、结构化结果和可见断言。按需覆盖进行中、部分完成、失败和恢复。禁止把密钥、私有推理和真实用户记录放进样例。
+3. 修改[排版](../../../crates/kuku-tui/src/transcript/lab/layout.rs)、[语义色](../../../crates/kuku-tui/src/theme/lab.toml)或对应正式组件。交互和视觉方案独立比较。复查宽窄屏、中英文、基础色和无色终端。复用实验配色时，把对应小节的内容复制到 `[theme.colors]` 下，设置相应的[深浅底色](../reference/config.md#终端偏好)。
+4. 按改动选择下面的短测。回放只验证呈现。输入投递、授权和执行用安装客户端验收。
+
+```bash
+cargo test --locked -p kuku-tui --features ui-lab --lib transcript::lab
+python3 scripts/acceptance/run.py interactive --cases ui-lab
+```
+
+第一条检查注册的会话工具、输入字段和脚本操作是否有对应样例。第二条构建试验版，验收离线操作，再用本地模拟 Provider 执行真实 `run_js`，暂停在流式回复中途，检查切换时草稿保留、请求不重复、最终回答一致。常规构建和日常验收不包含试验场。
+
 ## 安装验收操作
 
 未指定 `--binary` 或 `--archive` 时，[安装验收入口](testing.md#安装客户端验收)一次构建调试版客户端和 PTY 辅助程序。仅浏览器场景需要仓库指定的 Node 版本和内嵌 Web 资源。安装位置、服务数据目录和工作区都在 checkout 之外，可通过 `--scratch-base` 选择位置。运行记录包含二进制哈希、终端类型和实际选择的场景。

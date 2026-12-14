@@ -6,7 +6,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::theme::transcript_background;
 
-pub(super) fn render(
+pub(crate) fn render(
     frame: &mut Frame<'_>,
     body: Rect,
     lines: Vec<Line<'static>>,

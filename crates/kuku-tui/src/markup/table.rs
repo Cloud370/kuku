@@ -49,6 +49,31 @@ impl Table {
         }
     }
 
+    #[cfg(feature = "ui-lab")]
+    pub(super) fn open(self, width: usize, limit: usize) -> Vec<Line<'static>> {
+        let Some(columns) = self.column_widths(width) else {
+            return self.render_stacked(width, limit.saturating_add(1));
+        };
+        let mut lines = Vec::new();
+        for (i, row) in self.rows.into_iter().enumerate() {
+            if i == 1 && lines.len() <= limit {
+                lines.push(render_border(&columns, [" ", " ", " "]));
+            }
+            if lines.len() > limit {
+                break;
+            }
+            lines.extend(render_grid_row(
+                row,
+                &columns,
+                &self.alignments,
+                i == 0,
+                limit + 1 - lines.len(),
+                " ",
+            ));
+        }
+        lines
+    }
+
     fn column_widths(&self, width: usize) -> Option<Vec<usize>> {
         let budget = width.checked_sub(self.alignments.len() * COLUMN_PADDING_AND_EDGE + 1)?;
         let mut natural = vec![1; self.alignments.len()];
@@ -99,6 +124,7 @@ impl Table {
                 &self.alignments,
                 row_index == 0,
                 remaining,
+                "│",
             ));
         }
         if lines.len() < limit {
@@ -152,6 +178,7 @@ fn render_grid_row(
     alignments: &[Alignment],
     header: bool,
     limit: usize,
+    separator: &'static str,
 ) -> Vec<Line<'static>> {
     let mut row = row.into_iter();
     let wrapped: Vec<_> = columns
@@ -162,7 +189,7 @@ fn render_grid_row(
     (0..height.min(limit))
         .map(|line| {
             let border_style = Style::default().fg(MUTED);
-            let mut spans = vec![Span::styled("│", border_style)];
+            let mut spans = vec![Span::styled(separator, border_style)];
             for (index, (&width, &alignment)) in columns.iter().zip(alignments).enumerate() {
                 let content = wrapped[index].get(line);
                 let padding = width - content.map_or(0, Line::width);
@@ -187,7 +214,7 @@ fn render_grid_row(
                     &" ".repeat(padding - left + 1),
                     Style::default(),
                 );
-                append(&mut spans, "│", border_style);
+                append(&mut spans, separator, border_style);
             }
             Line::from(spans)
         })

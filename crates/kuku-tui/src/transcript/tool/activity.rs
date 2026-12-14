@@ -94,7 +94,7 @@ impl Tool {
         ))
     }
 
-    pub(super) fn activity_diagnostic(&self) -> &str {
+    pub(in crate::transcript) fn activity_diagnostic(&self) -> &str {
         if let Some(command) = self
             .state
             .outcome()

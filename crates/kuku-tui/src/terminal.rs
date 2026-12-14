@@ -187,7 +187,63 @@ fn apply_update(
     paint.request(!delta);
 }
 
+#[cfg(feature = "ui-lab")]
+/// Compare the same presentations against local examples or an explicitly chosen live connection.
+pub async fn run_lab(
+    options: ConnectionOptions,
+    build: &'static str,
+    live: bool,
+    scene: Option<&str>,
+    frame: Option<usize>,
+    style: u8,
+) -> io::Result<()> {
+    use crate::transcript::lab::Lab;
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            ui().service_terminal(),
+        ));
+    }
+    let lab = Lab::new(live, scene, frame, style)?;
+    if live {
+        let mut app = connected_app(&options);
+        app.lab = Some(Box::new(lab));
+        return run_session(app, options, build).await;
+    }
+    // No Jobs, preferences, connection or effect dispatch in the replay loop.
+    let mut screen = Screen::new(Address::main(String::new()))?;
+    let mut lab = lab;
+    let mut resized = false;
+    loop {
+        if resized {
+            let size = screen.terminal.size()?;
+            screen.terminal.resize(size.into())?;
+            screen.wide_cells.spans.clear();
+            resized = false;
+        }
+        screen.terminal.draw(|frame| {
+            lab.draw_sample(frame);
+            screen.wide_cells.repair(frame.buffer_mut());
+        })?;
+        if let Some(wait) = lab.next_frame()
+            && !event::poll(wait)?
+        {
+            lab.advance();
+            continue;
+        }
+        let input = event::read()?;
+        resized |= matches!(input, Event::Resize(..));
+        if !lab.input(&input) {
+            return Ok(());
+        }
+    }
+}
+
 pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::Result<()> {
+    run_session(connected_app(&options), options, build).await
+}
+
+fn connected_app(options: &ConnectionOptions) -> App {
     let workspace = options
         .workspace
         .clone()
@@ -195,8 +251,16 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
         .unwrap_or_default();
     let mut app = App::new(workspace, options.remote.clone());
     app.remote |= options.token.is_some();
-    app.input_history = crate::app::input_history::InputHistory::new(&options);
-    app.preferences(crate::config::Preferences::load(&options));
+    app.input_history = crate::app::input_history::InputHistory::new(options);
+    app.preferences(crate::config::Preferences::load(options));
+    app
+}
+
+async fn run_session(
+    mut app: App,
+    options: ConnectionOptions,
+    build: &'static str,
+) -> io::Result<()> {
     let mut jobs = Jobs::new(options, build);
     let mut terminal = Screen::new(app.active.clone())?;
     #[cfg(not(windows))]
@@ -348,7 +412,14 @@ impl Screen {
         let wide_cells = &mut self.wide_cells;
         let frame = self.terminal.draw(|frame| {
             activity_visible = ui::render_at(frame, app, activity);
-            app.palette.apply(frame.buffer_mut());
+            let palette = &app.palette;
+            #[cfg(feature = "ui-lab")]
+            let palette = app
+                .lab
+                .as_deref()
+                .and_then(crate::transcript::lab::Lab::live_palette)
+                .unwrap_or(palette);
+            palette.apply(frame.buffer_mut());
             wide_cells.repair(frame.buffer_mut());
         })?;
         Ok((frame, activity_visible))

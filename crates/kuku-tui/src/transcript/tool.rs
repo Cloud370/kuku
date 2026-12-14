@@ -845,7 +845,7 @@ impl Tool {
         }
     }
 
-    fn status_line(&self) -> (Line<'static>, Color) {
+    pub(super) fn status_line(&self) -> (Line<'static>, Color) {
         use kuku_client::ToolIoPhase;
         let (status, color) = self.state.label();
         let (status, color) = match self.io_phase {
@@ -938,6 +938,11 @@ impl Tool {
         }
     }
 
+    #[cfg(feature = "ui-lab")]
+    pub(super) fn script_input(&self) -> (&str, usize) {
+        (&self.script_source, self.script_source_lines)
+    }
+
     pub(super) fn activity_target(&self) -> &str {
         // Never substitute the full argument JSON or script source on the
         // composer line: the target must come from the requested call.
@@ -968,7 +973,7 @@ impl Tool {
         }
     }
 
-    fn summary(&self) -> &str {
+    pub(super) fn summary(&self) -> &str {
         self.state
             .outcome()
             .map_or(self.start_summary.as_str(), |outcome| {

@@ -109,6 +109,9 @@ fn main() {
     let (mut english, mut chinese) = (String::new(), String::new());
     let mut ids = std::collections::BTreeSet::new();
     for file in paths {
+        if file == "tui/lab.ftl" && env::var_os("CARGO_FEATURE_UI_LAB").is_none() {
+            continue;
+        }
         let en = read(&Path::new("../../locales/en").join(&file), &mut english);
         let zh = read(&Path::new("../../locales/zh-CN").join(&file), &mut chinese);
         assert!(

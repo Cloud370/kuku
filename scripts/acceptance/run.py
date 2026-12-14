@@ -725,9 +725,11 @@ def run_interactive(args, directory, record):
                 shutil.copy2(args.binary, binary)
         else:
             features = ["kuku-app/embedded-web-assets"] if record["browser"] or args.embedded_web_assets else []
+            if "ui-lab" in cases:
+                features.append("kuku-app/ui-lab")
             record["input"] = {"type": "source_install", "features": features,
                                "profile": "debug", "target_dir": str(ROOT / "target")}
-            if features and not args.embedded_web_assets:
+            if record["browser"] and not args.embedded_web_assets:
                 web = ROOT / "apps" / "web"
                 npm = "npm.cmd" if os.name == "nt" else "npm"
                 checked([npm, "ci"], "web-dependencies", cwd=web)

@@ -34,6 +34,8 @@ mod ui;
 
 pub use setup::SubscriptionSettings;
 pub use terminal::read_hidden_line;
+#[cfg(feature = "ui-lab")]
+pub use terminal::run_lab;
 
 /// Run the interactive Session client using the supplied connection and workspace selection.
 pub async fn run(options: ConnectionOptions, build: &'static str) -> io::Result<()> {

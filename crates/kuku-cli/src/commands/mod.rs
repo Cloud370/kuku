@@ -29,6 +29,24 @@ pub fn exit_status(error: &(dyn std::error::Error + 'static)) -> i32 {
 /// Dispatch a script or local configuration command from either binary.
 pub async fn dispatch(command: Command, target: &ConnectionArgs) -> CliResult {
     match command {
+        #[cfg(feature = "ui-lab")]
+        Command::Lab {
+            live,
+            scene,
+            frame,
+            style,
+        } => {
+            kuku_tui::run_lab(
+                target.options(),
+                kuku_server::BUILD_VERSION,
+                live,
+                scene.as_deref(),
+                frame,
+                style,
+            )
+            .await?;
+            Ok(())
+        }
         Command::Run(args) => run::run(args, target).await,
         Command::Reply(args) => run::reply(args, target).await,
         Command::Show(args) => show::run(args, target).await,
