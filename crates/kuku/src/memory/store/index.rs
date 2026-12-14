@@ -45,8 +45,14 @@ struct Pending {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Receipt {
     Saved(Box<Revision>),
-    Undone(Option<MemoryReference>),
+    Undone(Source),
     Skipped,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Source {
+    File(MemoryReference),
+    Input { session: String, event: u64 },
 }
 
 // No rendered document or Session history lives here. Keys bind provenance to exact
@@ -87,8 +93,14 @@ impl Index {
                 let Some(Receipt::Saved(record)) = self.receipts.remove(&id) else {
                     return Err(invalid("missing memory revision for undo"));
                 };
-                self.receipts
-                    .insert(id, Receipt::Undone(record.change.edit.reference));
+                let source = match record.change.edit.reference {
+                    Some(reference) => Source::File(reference),
+                    None => Source::Input {
+                        session: record.change.origin.session,
+                        event: record.change.origin.event,
+                    },
+                };
+                self.receipts.insert(id, Receipt::Undone(source));
                 if let Some(text) = &record.change.edit.after {
                     self.active.remove(&content_hash(text.as_bytes()));
                 }
@@ -178,14 +190,28 @@ impl Snapshot {
         self.index.receipts.get(id)
     }
 
-    // Two Agents may describe the same observation differently. Exact replays
-    // match the receipt ID. Reusing the evidence with new wording needs review.
-    pub fn used_source(&self, source: &MemoryReference) -> bool {
-        self.index.receipts.values().any(|receipt| match receipt {
-            Receipt::Saved(record) => record.change.edit.reference.as_ref() == Some(source),
-            Receipt::Undone(reference) => reference.as_ref() == Some(source),
-            Receipt::Skipped => false,
-        })
+    // Rewording a note or shortening a quote changes the edit ID, never the
+    // source. A single user input may still contain several distinct requests.
+    pub fn review_reason(&self, change: &MemoryChange) -> Option<&'static str> {
+        self.index
+            .receipts
+            .values()
+            .find_map(|receipt| match (receipt, &change.edit.reference) {
+                (Receipt::Undone(Source::Input { session, event }), None)
+                    if *session == change.origin.session && *event == change.origin.event =>
+                {
+                    Some("An edit from this user message was undone")
+                }
+                (Receipt::Undone(Source::File(previous)), Some(file)) if previous == file => {
+                    Some("An edit from this file version was undone")
+                }
+                (Receipt::Saved(record), Some(file))
+                    if record.change.edit.reference.as_ref() == Some(file) =>
+                {
+                    Some("A previous edit used this file version")
+                }
+                _ => None,
+            })
     }
 
     pub fn skip(&mut self, id: &str) -> Result<()> {

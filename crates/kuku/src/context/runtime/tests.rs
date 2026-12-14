@@ -599,7 +599,7 @@ fn checkpoint_reopen_keeps_a_correction_published_after_its_input_boundary() {
     let edit = writer
         .append(EventPayload::Unknown(json!({
             "kind":"runtime.operation", "record":{"operation":"memory_updated", "address":"main",
-                "command":{"command_id":"edit"}, "updates":[{"id":"correction"}]}
+                "command":{"command_id":"edit"}, "updates":[{"id":"correction","status":"undone"}]}
         })))
         .unwrap();
     let checkpoint = writer.append(segment("main", "checkpoint")).unwrap();
@@ -636,7 +636,7 @@ fn checkpoint_reopen_skips_usage_events_when_no_correction_was_pending() {
     let previous = writer
         .append(EventPayload::Unknown(json!({
             "kind":"runtime.operation", "record":{"operation":"memory_updated", "address":"main",
-                "command":{"command_id":"edit"}, "updates":[{"id":"already supplied"}]}
+                "command":{"command_id":"edit"}, "updates":[{"id":"already supplied","status":"undone"}]}
         })))
         .unwrap();
     for kind in ["runtime.compaction_started", "runtime.model_usage"] {

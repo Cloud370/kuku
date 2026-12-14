@@ -186,7 +186,7 @@ impl Fixture {
                 _ => None,
             })
             .unwrap();
-        if matches!(expected, "error" | "blocked") {
+        if matches!(expected, "error" | "blocked" | "cancelled") {
             assert_eq!(status, expected, "{id}: {content}");
         } else {
             assert_eq!(status, "ok", "{id}: {content}");
@@ -209,12 +209,15 @@ async fn settled(session: &Session, agent: &str) -> Arc<MemorySnapshot> {
     snapshot.memory
 }
 
-async fn set_mode(session: &Session, mode: MemoryMode) {
+async fn set_mode(f: &Fixture, session: &Session, mode: MemoryMode) {
     session
         .manage_memory(
             &format!("mode-{mode:?}"),
             "main",
-            MemoryAction::SetMode { mode },
+            MemoryAction::SetMode {
+                workspace: f.options.workspace.canonicalize().unwrap(),
+                mode,
+            },
         )
         .await
         .unwrap();
@@ -288,12 +291,22 @@ async fn save_links_the_user_event_and_undo_blocks_repeat_calls_and_replay() {
         .unwrap();
     // A different tool call ID in the same Turn still cites the same user evidence.
     repeated.save("repeat", MEDIAN);
-    f.result(&session, "repeat", "unchanged")
+    let next = f.result(&session, "repeat", "unchanged").await;
+    next.tool(
+        "paraphrase",
+        UPDATE,
+        json!({
+            "quote": MEDIAN.trim_end_matches('.'),
+            "text": "Include median latency in every benchmark report."
+        }),
+    );
+    f.result(&session, "paraphrase", "suggested")
         .await
         .text("Done.");
     let final_state = settled(&session, "main").await;
-    assert_eq!(final_state.updates.len(), 1);
+    assert_eq!(final_state.updates.len(), 2);
     assert_eq!(final_state.updates[0].status, MemoryStatus::Undone);
+    assert_eq!(final_state.updates[1].status, MemoryStatus::Suggested);
     let session = f.reopen(session).await;
     assert_eq!(session.agent("main").unwrap().memory, final_state);
     assert_eq!(
@@ -305,9 +318,19 @@ async fn save_links_the_user_event_and_undo_blocks_repeat_calls_and_replay() {
     again.save("old-quote", MEDIAN);
     f.result(&session, "old-quote", "error").await.text("Done.");
     settled(&session, "main").await;
-    assert_eq!(session.agent("main").unwrap().usage.model_requests, 6);
+    assert_eq!(session.agent("main").unwrap().usage.model_requests, 7);
     assert!(
         !fs::read_to_string(f.project_path())
+            .unwrap()
+            .contains("median")
+    );
+    f.turn(&session, "new-instruction", MEDIAN)
+        .await
+        .save("restore", MEDIAN);
+    f.result(&session, "restore", "saved").await.text("Done.");
+    settled(&session, "main").await;
+    assert!(
+        fs::read_to_string(f.project_path())
             .unwrap()
             .contains(MEDIAN)
     );
@@ -383,9 +406,10 @@ async fn manual_edits_survive_interrupted_receipts_even_with_agent_writes_off() 
     let mut f = Fixture::new();
     let session = f.open().await;
     let log = session.events_path().to_owned();
-    set_mode(&session, MemoryMode::Off).await;
+    set_mode(&f, &session, MemoryMode::Off).await;
     let before = fs::metadata(&log).unwrap().len();
     let edit = MemoryAction::Edit {
+        workspace: f.options.workspace.canonicalize().unwrap(),
         scope: MemoryScope::Project,
         before: None,
         after: Some(MEDIAN.into()),
@@ -466,7 +490,7 @@ async fn a_forged_call_cannot_bypass_sdk_tool_host_or_project_restrictions() {
             session.configure_agent("tools", "main", config).unwrap();
         }
         if policy == "off" {
-            set_mode(&session, MemoryMode::Off).await;
+            set_mode(&f, &session, MemoryMode::Off).await;
         }
         let call = f.turn(&session, "prompt", MEDIAN).await;
         if matches!(policy, "default" | "explicit-tools") {
@@ -502,7 +526,7 @@ async fn approval_is_bound_to_one_action_and_cannot_relax_a_pending_suggestion()
             f.options.authorizer = Arc::new(Host(AuthorizationDecision::Defer));
         }
         let session = f.open().await;
-        set_mode(&session, mode).await;
+        set_mode(&f, &session, mode).await;
         f.turn(&session, "prompt", MEDIAN)
             .await
             .save("write", MEDIAN);
@@ -516,7 +540,7 @@ async fn approval_is_bound_to_one_action_and_cannot_relax_a_pending_suggestion()
         assert!(waiting.memory.updates.is_empty() && !f.project_path().exists());
         let session = f.reopen(session).await;
         if mode == MemoryMode::Suggest {
-            set_mode(&session, MemoryMode::Auto).await;
+            set_mode(&f, &session, MemoryMode::Auto).await;
         }
         let approve = || {
             session
@@ -921,24 +945,29 @@ async fn a_previous_approval_request_does_not_grant_a_reopened_host_write_access
     session.close().await.unwrap();
 }
 
-async fn lose_publication_receipt(session: Session, options: &SessionOptions) -> Session {
+async fn crash_after(session: Session, options: &SessionOptions, operation: &str) -> Session {
     let mut options = options.clone();
     options.session_id = Some(session.id().into());
     let log = session.events_path().to_owned();
     session.close().await.unwrap();
     drop(session);
-    // Simulate a crash after publishing the Markdown but before appending its Session receipt.
     let journal = fs::read_to_string(&log).unwrap();
     let mut prefix = 0;
     let mut boundary = None;
     for line in journal.split_inclusive('\n') {
         prefix += line.len();
         let event: Value = serde_json::from_str(line).unwrap();
-        if event["record"]["operation"] == "memory_publishing" {
+        if event["record"]["operation"] == operation || event["kind"] == operation {
             boundary = Some(prefix);
         }
     }
-    fs::write(log, &journal[..boundary.unwrap()]).unwrap();
+    fs::write(&log, &journal[..boundary.unwrap()]).unwrap();
+    assert!(
+        !Session::read_view(&log, "main")
+            .unwrap()
+            .snapshot
+            .resume_blocked
+    );
     Session::open(options).await.unwrap()
 }
 
@@ -952,9 +981,28 @@ async fn interrupted_foreground_publication_and_undo_recover_without_another_mod
     f.result(&session, "write", "saved").await.text("Saved.");
     let before = settled(&session, "main").await;
 
-    let session = lose_publication_receipt(session, &f.options).await;
+    let session = crash_after(session, &f.options, "memory_publishing").await;
     let recovered = session.agent("main").unwrap().memory;
     assert_eq!(recovered.updates, before.updates);
+    // Lose the ToolResult a second time, now with the Session receipt durable.
+    let session = crash_after(session, &f.options, "memory_updated").await;
+    let session = f.reopen(session).await;
+    assert!(!session.agent("main").unwrap().resume_blocked);
+    assert!(f.calls.try_recv().is_err());
+    assert_eq!(
+        session
+            .events(0, 128)
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(
+                &e.payload, EventPayload::ToolResult { tool_call_id, .. } if tool_call_id == "write"
+            ))
+            .count(),
+        1
+    );
+    session.advance("main").unwrap();
+    f.result(&session, "write", "saved").await.text("Saved.");
+    settled(&session, "main").await;
     assert_eq!(
         fs::read_to_string(f.project_path())
             .unwrap()
@@ -970,7 +1018,7 @@ async fn interrupted_foreground_publication_and_undo_recover_without_another_mod
         .await
         .unwrap();
 
-    let session = lose_publication_receipt(session, &f.options).await;
+    let session = crash_after(session, &f.options, "memory_publishing").await;
     assert_eq!(
         session.manage_memory("undo", "main", undo).await.unwrap(),
         receipt
@@ -985,6 +1033,62 @@ async fn interrupted_foreground_publication_and_undo_recover_without_another_mod
     );
     session.close().await.unwrap();
     assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn interrupted_foreground_approval_never_replays_an_effect() {
+    for (boundary, result) in [
+        ("runtime.tool_dispatched", "cancelled"),
+        ("memory_publishing", "error"),
+        ("memory_updated", "suggested"),
+    ] {
+        let mut f = Fixture::enabled();
+        f.options.permission_mode = PermissionMode::Ask;
+        let session = f.open().await;
+        let suggest = result == "suggested";
+        f.turn(&session, "prompt", MEDIAN).await.tool(
+            "write",
+            UPDATE,
+            json!({"text":MEDIAN,"quote":MEDIAN,"suggest":suggest}),
+        );
+        let permission = session
+            .wait_for_agent("main")
+            .await
+            .unwrap()
+            .permission
+            .unwrap();
+        session
+            .reply_permission("approve", "main", &permission.id, true)
+            .unwrap();
+        f.result(
+            &session,
+            "write",
+            if suggest { "suggested" } else { "saved" },
+        )
+        .await
+        .text("Acknowledged.");
+        settled(&session, "main").await;
+        if !suggest {
+            // Dispatch alone cannot change Markdown. Losing the store receipt
+            // after publication must not invent success or publish twice.
+            fs::remove_file(f.project_path().with_extension("json")).unwrap();
+            if result == "cancelled" {
+                fs::remove_file(f.project_path()).unwrap();
+            }
+        }
+        let session = crash_after(session, &f.options, boundary).await;
+        let agent = session.agent("main").unwrap();
+        assert!(!agent.resume_blocked && agent.permission.is_none());
+        assert_eq!(agent.memory.updates.len(), usize::from(suggest));
+        session.advance("main").unwrap();
+        f.result(&session, "write", result)
+            .await
+            .text("Acknowledged.");
+        settled(&session, "main").await;
+        assert_eq!(f.project_path().exists(), result == "error");
+        assert!(!f.project_path().with_extension("json").exists());
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

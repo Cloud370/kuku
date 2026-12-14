@@ -157,7 +157,7 @@ pub(super) async fn snapshot(
             SnapshotSource::Open(session)
         } else {
             let view = read?;
-            if view.agents.iter().any(needs_recovery) {
+            if !view.pending_question_wakes.is_empty() || view.agents.iter().any(needs_recovery) {
                 let options = super::session_options(&state, target.workspace.clone(), id.clone());
                 SnapshotSource::Open(manager.restore_session(&target.path, options).await?)
             } else {
@@ -181,6 +181,7 @@ fn needs_recovery(agent: &AgentSnapshot) -> bool {
 #[derive(Serialize)]
 pub(super) struct MemoryDocuments {
     ok: bool,
+    workspace: PathBuf,
     documents: Vec<MemoryDocument>,
 }
 
@@ -204,6 +205,7 @@ pub(super) async fn memory_documents(
             Session::read_memory_documents(&state.kuku_home, &target.workspace, &agent)?;
         Ok(Json(MemoryDocuments {
             ok: true,
+            workspace: agent.config.workspace.unwrap_or(target.workspace),
             documents,
         }))
     })

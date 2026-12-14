@@ -716,13 +716,13 @@ impl Session {
         for (id, (tool, harmless)) in open {
             match dispatched.get(&id) {
                 None => cancellable.push((id, "pending action cancelled before dispatch")),
-                // A read-only view precedes writable reopen, which settles these scripts
-                // from durable action receipts before advance checks this turn again.
+                // Writable reopen settles these calls before advance checks the Turn again.
                 Some(dispatched)
-                    if tool == "run_js"
-                        && dispatched == &tool
+                    if dispatched == &tool
                         && recovering_scripts.is_some_and(|scripts| {
-                            scripts.contains(&(turn, address.to_owned(), id.clone()))
+                            matches!(tool.as_str(), "update_memory" | "ask_user")
+                                || tool == "run_js"
+                                    && scripts.contains(&(turn, address.to_owned(), id.clone()))
                         }) => {}
                 Some(dispatched) => match harmless.filter(|_| dispatched == &tool) {
                     Some(reason) => cancellable.push((id, reason)),

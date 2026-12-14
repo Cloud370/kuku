@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::event::{EventPayload, EventStore};
+use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::provider::RequestCost;
 use crate::{Error, ProviderUsage, Result};
 
@@ -319,14 +319,63 @@ impl Session {
             ) {
                 state.agent_mut(address)?.reply_preview = None;
             }
-            reduce_model_fact(state, &event.payload)?;
+            reduce_model_fact(state, &event)?;
         }
         Ok(())
     }
 }
 
-pub(super) fn reduce_model_fact(state: &mut State, payload: &EventPayload) -> Result<()> {
-    let EventPayload::Unknown(value) = payload else {
+#[derive(Debug, Default, serde::Deserialize)]
+pub(super) struct MemoryPrelude {
+    workspace: String,
+    memory: Vec<crate::memory::MemoryDocument>,
+    memory_unavailable: Vec<crate::memory::MemoryScope>,
+}
+
+impl MemoryPrelude {
+    fn apply(self, agent: &mut super::record::AgentState, origin: Option<u64>) {
+        agent.memory_origin = origin;
+        agent.memory_versions =
+            super::memory::Versions::from_context(&self.workspace, &self.memory);
+        let memory = std::sync::Arc::make_mut(&mut agent.snapshot.memory);
+        memory.supplied = self.memory;
+        memory.unavailable = self.memory_unavailable;
+    }
+}
+
+impl State {
+    /// History controls can select a different confirmed prelude. A checkpoint
+    /// that kept the same one also keeps the Agent's observed write versions.
+    pub(super) fn restore_memory_views(&mut self, events: &std::path::Path) -> Result<()> {
+        for address in std::mem::take(&mut self.memory_rewinds) {
+            let agent = self.agent_mut(&address)?;
+            agent.pending_memory = None;
+            let origin = EventStore::context_marks(events, &address)?
+                .segment
+                .map(|mark| mark.memory_origin);
+            if origin == agent.memory_origin {
+                continue;
+            }
+            let prelude = match origin {
+                Some(id) => {
+                    let event = crate::context::runtime::read_indexed_event(events, id)?;
+                    let EventPayload::Unknown(value) = event.payload else {
+                        return Err(Error::InvalidEventStream("missing memory prelude".into()));
+                    };
+                    serde_json::from_value(value)?
+                }
+                None => MemoryPrelude::default(),
+            };
+            prelude.apply(agent, origin);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn reduce_model_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
+    use serde::Deserialize;
+
+    let EventPayload::Unknown(value) = &event.payload else {
         return Ok(());
     };
     if value["kind"] == "runtime.context_segment" {
@@ -336,19 +385,22 @@ pub(super) fn reduce_model_fact(state: &mut State, payload: &EventPayload) -> Re
         {
             agent.snapshot.usage.latest_context = None;
             agent.model_usage.totals.latest_context = None;
-            if value["memory_reused"] != true
-                && let Some(documents) = value.get("memory")
-            {
-                let memory = std::sync::Arc::make_mut(&mut agent.snapshot.memory);
-                memory.supplied = serde_json::from_value(documents.clone())?;
-                memory.unavailable = serde_json::from_value(value["memory_unavailable"].clone())?;
-                agent.memory_versions = super::memory::Versions::from_context(
-                    value["workspace"].as_str().unwrap_or_default(),
-                    &memory.supplied,
-                );
-            }
+            // An interrupted batch may end here. Publish only on a matching
+            // Step or completed checkpoint, just like the context cursor.
+            agent.pending_memory = (value["memory_reused"] != true
+                && value.get("memory").is_some())
+            .then(|| (event.id, Box::new(MemoryPrelude::deserialize(value))));
         }
         return Ok(());
+    }
+    if crate::context::runtime::context_confirmation(value)
+        && let Some(agent) = value["agent"]
+            .as_str()
+            .and_then(|address| state.agents.get_mut(address))
+        && let Some((id, prelude)) = agent.pending_memory.take()
+        && value["segment"] == id
+    {
+        (*prelude)?.apply(agent, Some(id));
     }
     let Some(
         kind @ ("runtime.step_prepared"
@@ -473,7 +525,7 @@ pub(super) fn recover_compaction(writer: &mut EventStore, state: &mut State) -> 
         if let Some(summary) = summary {
             let event = writer
                 .append(summary.terminal(&address, UnfinishedSummary::Interrupted(reason))?)?;
-            reduce_model_fact(state, &event.payload)?;
+            reduce_model_fact(state, &event)?;
         }
         if let Some((execution, status, finished)) = manual {
             let record = Record::CompactionSettled {

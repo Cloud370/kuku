@@ -481,8 +481,7 @@ pub(super) fn load_memory_sources(
                 if !main {
                     document.redact_private_excerpts();
                 }
-                if crate::util::json::write_bounded_json(&document, 160 * 1024, Vec::new()).is_err()
-                {
+                if document.check_context_size().is_err() {
                     unavailable.push(scope);
                     return Ok(None);
                 }

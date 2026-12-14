@@ -5,6 +5,24 @@ use common::mock_provider::{self, ControlledProvider, text_response, tool_respon
 use httpmock::Method;
 use serde_json::{Value, json};
 
+// Reproduce the durable prefix after accepting a reply or a timeout but before
+// starting its continuation. Keep the real SDK event IDs and input provenance.
+async fn interrupt_question_wake(server: &mut TestServer, id: &str, operation: &str) {
+    server.restart().await;
+    let path = server.events_path(id);
+    let journal = std::fs::read_to_string(&path).unwrap();
+    let mut end = 0;
+    for line in journal.split_inclusive('\n') {
+        end += line.len();
+        let event: Value = serde_json::from_str(line).unwrap();
+        if event["record"]["operation"] == operation {
+            std::fs::write(path, &journal[..end]).unwrap();
+            return;
+        }
+    }
+    panic!("missing {operation}");
+}
+
 #[tokio::test]
 async fn simultaneous_question_replies_commit_once_through_durable_routing() {
     let mut provider = ControlledProvider::start().await;
@@ -69,6 +87,25 @@ async fn simultaneous_question_replies_commit_once_through_durable_routing() {
         json!([]),
         server.snapshot(id, "reviewer").await["agent"]["questions"]
     );
+    interrupt_question_wake(&mut server, id, "question_replied").await;
+    let retried = server.submit(id, command.clone()).await;
+    assert_eq!(true, retried["replayed"]);
+    assert_eq!(winner["receipt"], retried["receipt"]);
+    let restored = provider.next().await;
+    assert_eq!(
+        1,
+        restored.request["messages"]
+            .to_string()
+            .matches(answer)
+            .count()
+    );
+    restored.reply(text_response("Recovered the original reply."));
+    let completed = server
+        .wait_for_snapshot(id, "reviewer", |snapshot| {
+            snapshot["agent"]["last_output"] == "Recovered the original reply."
+        })
+        .await;
+    assert_eq!(waiting["agent"]["turn"], completed["agent"]["turn"]);
     server.restart().await;
     server
         .submit(
@@ -348,6 +385,23 @@ async fn extended_question_deadline_survives_restart_and_commits_one_assumption(
             snapshot["agent"]["last_output"] == "Assumed SVG."
         })
         .await;
+    interrupt_question_wake(&mut server, id, "question_defaulted").await;
+    let (_, _) = tokio::join!(server.snapshot(id, "main"), server.snapshot(id, "main"));
+    let restored = provider.next().await;
+    assert_eq!(
+        1,
+        restored.request["messages"]
+            .to_string()
+            .matches("</kuku_question_default>")
+            .count()
+    );
+    restored.reply(text_response("Recovered the original assumption."));
+    let completed = server
+        .wait_for_snapshot(id, "main", |snapshot| {
+            snapshot["agent"]["last_output"] == "Recovered the original assumption."
+        })
+        .await;
+    assert_eq!(question["turn"], completed["agent"]["turn"]);
     let stale = server
         .command(
             id,

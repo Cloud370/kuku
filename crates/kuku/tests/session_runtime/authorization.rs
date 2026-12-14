@@ -202,6 +202,12 @@ async fn question_reply_waits_in_inbox_until_prior_authorization_is_settled() {
     let restored = session.agent("main").unwrap();
     assert_eq!(Some(task), restored.admitted_task.as_deref());
     assert_eq!(None, restored.queued_task);
+    assert!(session.pending_question_wakes().is_empty());
+    assert!(!session.wake_question_reply(&receipt).unwrap());
+    assert_eq!(
+        session.agent("main").unwrap().permission.as_ref(),
+        Some(&permission)
+    );
     let mut observer = session.observe(0);
     session
         .reply_permission("allow", "main", &permission.id, true)
@@ -209,6 +215,7 @@ async fn question_reply_waits_in_inbox_until_prior_authorization_is_settled() {
     let done = settled(&session, "main").await;
     assert_eq!(AgentStatus::Idle, done.status, "{:?}", done.last_error);
     assert_eq!(Some("answer accepted"), done.last_output.as_deref());
+    assert!(!session.wake_question_reply(&receipt).unwrap());
     let mut completions = 0;
     while let Some(observation) = observer.try_next().unwrap() {
         if let kuku::Observation::Live { event, .. } = observation

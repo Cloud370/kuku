@@ -5,6 +5,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::memory::MemoryOrigin;
+use crate::session::project_memory_path;
 
 impl MemoryStore {
     fn apply(&self, change: &MemoryChange, version: &str) -> Result<bool> {
@@ -407,6 +408,43 @@ fn each_markdown_terminator_and_mixed_endings_preserve_every_other_line() {
             format!("{updated}- New{third}")
         );
     }
+}
+
+#[test]
+fn a_write_must_fit_both_the_inspector_and_the_next_context() {
+    let mut f = Fixture::new();
+    f.store.max_bytes = 256 * 1024;
+    for scope in [MemoryScope::Project, MemoryScope::Global] {
+        let first = change(scope, "short", None, Some("Report sample size."));
+        f.apply(&first).unwrap();
+        let before = f.store.read(scope).unwrap();
+        for size in [90, 140] {
+            let large = change(scope, "long", None, Some(&"x".repeat(size * 1024)));
+            assert!(f.apply(&large).is_err());
+            assert_eq!(f.store.read(scope).unwrap(), before);
+            assert!(f.store.receipt(scope, "long").unwrap().is_none());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_bound_workspace_by_a_symlink_cannot_redirect_a_decision() {
+    let f = Fixture::new();
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().canonicalize().unwrap().join("workspace");
+    fs::create_dir(&original).unwrap();
+    let store = MemoryStore::new(&f.store.home, &original, f.store.max_bytes);
+    let scope = MemoryScope::Project;
+    let version = store.read(scope).unwrap().version;
+    fs::rename(&original, root.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&f.store.workspace, &original).unwrap();
+    let note = change(scope, "accept", None, Some("Use the first project only."));
+    assert!(store.apply(&note, &version).is_err());
+    assert!(store.set_mode(MemoryMode::Off).is_err());
+    assert!(store.read(scope).is_err());
+    assert!(!f.path(scope).exists());
+    assert!(!f.store.mode_path().unwrap().exists());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # Manage Memory
 
-In an open conversation, press **F4** or enter `/memory`. Use **Tab** to cycle through **Activity**, **Supplied to** and **On disk**. Use **↑/↓** to select a row and **PgUp/PgDn** to read its details. While browsing the panel, press **F4** to reload it.
+In an open conversation, press **F4** or enter `/memory`. Use **Tab** to cycle through **Activity**, **Supplied to** and **On disk**. Use **↑/↓** to select a row and **PgUp/PgDn** to read its details. While browsing the panel, press **F4** to reload it. If the Agent switches projects while the panel is open, reload and check the displayed workspace before editing notes or changing the mode.
 
 ## Check what was saved
 

@@ -1,10 +1,11 @@
 //! Only a text boundary with an unresolved required choice can pause a Turn.
 //! The host owns timers. Resolution, extension and cancellation share the Session writer.
 
-use super::record::{AgentState, Record};
+use super::record::{AgentState, Record, State};
 use super::{
     AgentStatus, IfUnanswered, Input, InputSource, QuestionRequest, Receipt, Session, ensure_open,
 };
+use crate::tool::ToolResultEnvelope;
 use crate::{Error, Result};
 
 const WINDOW_MS: u64 = 30_000;
@@ -32,6 +33,53 @@ impl AgentState {
             .iter()
             .find(|question| question.id == id)
     }
+
+    // Resolution and its wake intent are one durable delivery. Nothing here
+    // authorizes resuming a stopped or interrupted execution, or bypassing a
+    // permission request. A worker accepts all eligible replies at its boundary.
+    fn pending_question_wake(&self) -> Option<&Receipt> {
+        if !matches!(
+            self.snapshot.status,
+            AgentStatus::Idle | AgentStatus::Waiting
+        ) || self.active_epoch.is_some()
+            || self.snapshot.permission.is_some()
+            || self.snapshot.job_needing_review().is_some()
+        {
+            return None;
+        }
+        self.inbox.iter().find_map(|entry| {
+            (entry.accepted_turn.is_none()
+                && entry.input.activation == super::Activation::Wake
+                && entry.input.source.is_question_resolution())
+            .then_some(&entry.receipt)
+        })
+    }
+}
+
+impl State {
+    pub(super) fn pending_question_wakes(&self) -> Vec<Receipt> {
+        self.agents
+            .values()
+            .filter_map(AgentState::pending_question_wake)
+            .cloned()
+            .collect()
+    }
+}
+
+impl QuestionRequest {
+    pub(super) fn tool_result(&self, guidance: &str) -> Result<ToolResultEnvelope> {
+        let receipt = serde_json::json!({
+            "id": self.id, "status": "pending", "if_unanswered": self.if_unanswered,
+            "deadline_ms": self.deadline_ms, "guidance": guidance,
+        });
+        let mut structured = serde_json::to_value(self)?;
+        structured["status"] = "pending".into();
+        Ok(ToolResultEnvelope::ok(
+            "question submitted",
+            serde_json::to_string(&receipt)?,
+            structured,
+        ))
+    }
 }
 
 impl Session {
@@ -42,7 +90,8 @@ impl Session {
         turn: u64,
         tool_call_id: &str,
         args: AskUser,
-    ) -> Result<QuestionRequest> {
+        guidance: &str,
+    ) -> Result<ToolResultEnvelope> {
         let AskUser {
             question,
             options,
@@ -102,14 +151,16 @@ impl Session {
             deadline_ms,
             extended: false,
         };
+        let result = request.tool_result(guidance)?;
         self.commit(
             &mut state,
             Record::QuestionRequested {
                 address: address.into(),
-                request: request.clone(),
+                request,
+                guidance: guidance.into(),
             },
         )?;
-        Ok(request)
+        Ok(result)
     }
 
     pub(crate) fn text_boundary(
@@ -162,6 +213,24 @@ impl Session {
             return Ok(TextBoundary::WaitForDelegation);
         }
         Ok(TextBoundary::Finish)
+    }
+
+    /// After reopening, find replies or deadline assumptions delivered just
+    /// before a crash but still awaiting activation. At most one per Agent.
+    pub fn pending_question_wakes(&self) -> Vec<Receipt> {
+        self.inner.state.lock().unwrap().pending_question_wakes()
+    }
+
+    /// Activate one queued resolution after the host obtains execution capacity.
+    /// A stale receipt cannot activate a different delivery or override a stop.
+    pub fn wake_question_reply(&self, receipt: &Receipt) -> Result<bool> {
+        let mut state = self.inner.state.lock().unwrap();
+        ensure_open(&state)?;
+        if state.agent(&receipt.agent)?.pending_question_wake() != Some(receipt) {
+            return Ok(false);
+        }
+        self.schedule_locked(&mut state, &receipt.agent)?;
+        Ok(true)
     }
 
     /// Return (agent, request ID, Unix deadline in milliseconds) for host timers.

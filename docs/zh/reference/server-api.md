@@ -107,15 +107,15 @@
 
 读取所选 Agent 快照里的 `agent.memory`。它包含已提供的文档 `supplied`、跳过的范围 `unavailable`、近期变更 `updates` 和项目模式 `mode`。每份文档包含 `scope`、`version`、过滤后的 `content` 和可检查的 `entries`。即使标为 `stale`，条目仍可保留原文、`origin` 和文件 `reference`。用 `content` 展示实际进入上下文的内容。每项变更含 `id`、`status`（`saved`、`suggested`、`rejected` 或 `undone`）、`change` 以及观察到的文档 `version`。工具操作错误见工具结果。
 
-通过 `GET /sessions/{id}/memory?workspace=...&agent=...` 按需读取当前可编辑文档。两个查询参数均为必填。响应为 `{"ok":true,"documents":[...]}`。`main` 可查看全局和项目文档，其他 Agent 可查看各自的项目文档。编辑时使用对应文档的 `version`。
+通过 `GET /sessions/{id}/memory?workspace=...&agent=...` 按需读取当前可编辑文档。两个查询参数均为必填。响应为 `{"ok":true,"workspace":"...","documents":[...]}`。返回的 `workspace` 指向所选 Agent 的项目，可能与查询参数和命令外层的 Session 工作区不同。`main` 可查看全局和项目文档，其他 Agent 可查看各自的项目文档。编辑时使用对应文档的 `version`。
 
-使用常规命令结构，指定 `type` 为 `memory` 并提供一个 `action` 对象。重用命令 ID 重试时，动作和目标都必须保持一致。
+使用常规命令结构，指定 `type` 为 `memory` 并提供一个 `action` 对象。执行 `edit` 或 `set_mode` 时，将文档响应中的 `workspace` 原样填入 `action.workspace`。若 Agent 已切换项目，即使文档版本相同，服务端也会拒绝改动。请重新加载文档并核对目标，再提交新命令。重用命令 ID 重试时，动作和目标都必须保持一致。
 
 | `action.kind` | 字段 |
 |---|---|
-| `set_mode` | `mode` 取 `auto`、`suggest` 或 `off` |
+| `set_mode` | `workspace` 和 `mode`，其中 `mode` 取 `auto`、`suggest` 或 `off` |
 | `accept`、`reject`、`undo` | 此 Agent 近期匹配变更的 `id` |
-| `edit` | `scope`（`project` 或 `global`）、`version`，以及不带列表标记的单行 `before` 和 `after`。`before: null` 表示新增，`after: null` 表示删除。新增时 `version` 可为 `""`。只有 `main` 能管理全局条目。 |
+| `edit` | `workspace`、`scope`（`project` 或 `global`）、`version`，以及不带列表标记的单行 `before` 和 `after`。`before: null` 表示新增，`after: null` 表示删除。新增时 `version` 可为 `""`。只有 `main` 能管理全局条目。 |
 
 ## 快照、历史与观察
 

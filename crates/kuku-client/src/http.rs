@@ -11,7 +11,7 @@ use crate::local::{LocalError, LocalService};
 use crate::subscription::SubscriptionScope;
 use crate::{
     Acknowledgement, AgentConfig, AgentSummary, ApiError, Command, EventPage, HistoryDestinations,
-    HistoryPage, JobSnapshot, MemoryDocument, MessageDraft, ModelDefaultPlan, NamedValue,
+    HistoryPage, JobSnapshot, MemoryDocuments, MessageDraft, ModelDefaultPlan, NamedValue,
     NamedValueSource, OutputChunk, RewindGroupPage, ServiceStatus, SessionSummary, Snapshot,
     Subscription, Target,
 };
@@ -280,18 +280,12 @@ impl Client {
     }
 
     /// Read the selected Agent's current editable notes independently of its frozen snapshot.
-    pub async fn memory_documents(&self, target: &Target) -> Result<Vec<MemoryDocument>, Error> {
-        #[derive(Deserialize)]
-        struct Documents {
-            documents: Vec<MemoryDocument>,
-        }
-        let response: Documents = self
-            .get(
-                ["sessions", &target.session_id, "memory"],
-                &TargetQuery::new(target),
-            )
-            .await?;
-        Ok(response.documents)
+    pub async fn memory_documents(&self, target: &Target) -> Result<MemoryDocuments, Error> {
+        self.get(
+            ["sessions", &target.session_id, "memory"],
+            &TargetQuery::new(target),
+        )
+        .await
     }
 
     /// List Agent states in an existing Session.

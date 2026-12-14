@@ -13,7 +13,7 @@ use crate::interaction::memory::{
     Item, MODES, MemoryPanel, Tab, View, action_label, mode_label, supplied_count,
 };
 use crate::markup::{render_literal, wrap};
-use crate::text::{shorten, single_line};
+use crate::text::{shorten, single_line, single_line_path};
 use crate::theme::{ACCENT, ERROR, MUTED, WARNING, emphasis, focused_row};
 
 fn scope(value: MemoryScope) -> &'static str {
@@ -352,12 +352,18 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
             {
                 lines.insert(0, Line::styled(problem, emphasis(WARNING)));
             }
-            footer.push(
-                "↑↓ Select · Tab Switch · N Add · M Mode · PgUp/Dn Source · Esc Close".into(),
-            );
+            let controls = if panel.documents_failed() {
+                "F4 Reload notes"
+            } else {
+                "N Add · M Mode"
+            };
+            footer.push(format!(
+                "↑↓ Select · Tab Switch · {controls} · PgUp/Dn Source · Esc Close"
+            ));
         }
         View::Mode(selected) => {
             lines.push(Line::raw("Agent memory writes in this project"));
+            lines.push(Line::raw(single_line_path(&panel.workspace)));
             for (index, value) in MODES.iter().copied().enumerate() {
                 let current = if panel.snapshot.mode == value {
                     " · current"
@@ -386,11 +392,19 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
             match action {
                 MemoryAction::Edit {
                     scope: target,
+                    workspace,
                     before,
                     after,
                     ..
                 } => {
-                    lines.push(Line::raw(scope(*target)));
+                    if *target == MemoryScope::Project {
+                        lines.push(Line::raw(format!(
+                            "Project · {}",
+                            single_line_path(workspace)
+                        )));
+                    } else {
+                        lines.push(Line::raw(scope(*target)));
+                    }
                     difference(&mut lines, before, after);
                 }
                 _ => {

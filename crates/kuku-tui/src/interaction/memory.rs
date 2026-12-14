@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
@@ -43,6 +44,7 @@ impl Tab {
 #[derive(Debug)]
 pub(crate) struct MemoryPanel {
     pub(crate) selection: Selection,
+    pub(crate) workspace: PathBuf,
     // Keep the exact order and document versions the user opened, even when
     // another Agent supplies evidence or a new request starts in the meantime.
     pub(crate) snapshot: Arc<MemorySnapshot>,
@@ -96,6 +98,10 @@ pub(crate) fn action_label(action: &MemoryAction) -> &'static str {
 }
 
 impl MemoryPanel {
+    pub(crate) fn documents_failed(&self) -> bool {
+        matches!(self.documents, Some(Err(_)))
+    }
+
     pub(super) fn hit(&self, point: Position) -> Option<usize> {
         let (area, start) = self.rows;
         (matches!(self.view, View::Browse) && area.contains(point))
@@ -208,6 +214,7 @@ impl MemoryPanel {
                     *index = index.saturating_add_signed(amount).min(MODES.len() - 1);
                 } else if enter {
                     return Some(MemoryAction::SetMode {
+                        workspace: self.workspace.clone(),
                         mode: MODES[*index],
                     });
                 }
@@ -223,6 +230,7 @@ impl MemoryPanel {
                 }
                 let action = if *new {
                     MemoryAction::Edit {
+                        workspace: self.workspace.clone(),
                         scope: MemoryScope::Project,
                         version: String::new(),
                         before: None,
@@ -237,7 +245,7 @@ impl MemoryPanel {
                     if after == entry.text {
                         return None;
                     }
-                    edit_entry(document, entry, Some(after))
+                    self.edit_entry(document, entry, Some(after))
                 };
                 self.view = View::Confirm(action);
                 self.top = 0;
@@ -271,13 +279,15 @@ impl MemoryPanel {
 
     fn choose(&mut self, key: char) {
         self.view = match (key, self.item(self.selected)) {
-            ('m', _) => View::Mode(
+            // Both actions target the workspace pinned when F4 opened. They
+            // need no document contents, so accept the next key immediately.
+            ('m', _) if !self.documents_failed() => View::Mode(
                 MODES
                     .iter()
                     .position(|mode| *mode == self.snapshot.mode)
                     .unwrap_or(0),
             ),
-            ('n', _) => View::Edit {
+            ('n', _) if !self.documents_failed() => View::Edit {
                 new: true,
                 editor: Box::default(),
             },
@@ -288,7 +298,7 @@ impl MemoryPanel {
                 View::Edit { new: false, editor }
             }
             ('f', Some(Item::Document(Tab::OnDisk, document, Some(entry)))) => {
-                View::Confirm(edit_entry(document, entry, None))
+                View::Confirm(self.edit_entry(document, entry, None))
             }
             (_, Some(Item::Update(update))) => {
                 let id = update.id.clone();
@@ -304,19 +314,30 @@ impl MemoryPanel {
             _ => return,
         };
     }
+
+    fn edit_entry(
+        &self,
+        document: &MemoryDocument,
+        entry: &MemoryEntry,
+        after: Option<String>,
+    ) -> MemoryAction {
+        MemoryAction::Edit {
+            workspace: self.workspace.clone(),
+            scope: document.scope,
+            version: document.version.clone(),
+            before: Some(entry.text.clone()),
+            after,
+        }
+    }
 }
 
-fn edit_entry(
-    document: &MemoryDocument,
-    entry: &MemoryEntry,
-    after: Option<String>,
-) -> MemoryAction {
-    MemoryAction::Edit {
-        scope: document.scope,
-        version: document.version.clone(),
-        before: Some(entry.text.clone()),
-        after,
-    }
+fn memory_workspace(snapshot: &kuku_client::Snapshot) -> &Path {
+    snapshot
+        .agent
+        .config
+        .workspace
+        .as_deref()
+        .unwrap_or(&snapshot.workspace)
 }
 
 impl App {
@@ -329,6 +350,7 @@ impl App {
             return;
         };
         let memory = Arc::clone(&snapshot.agent.memory);
+        let workspace = memory_workspace(snapshot).to_owned();
         let tab = match &self.modal {
             Some(Modal::Memory(panel)) if !panel.changed => panel.tab,
             _ if memory.updates.is_empty() => Tab::Supplied,
@@ -340,6 +362,7 @@ impl App {
             .push(Job::MemoryDocuments(selection.clone(), ticket));
         self.modal = Some(Modal::Memory(Box::new(MemoryPanel {
             selection,
+            workspace,
             ticket,
             documents: None,
             tab,
@@ -360,6 +383,10 @@ impl App {
         let Some(snapshot) = self.panes[&self.active].snapshot.as_ref() else {
             return;
         };
+        if panel.workspace != memory_workspace(snapshot) {
+            panel.changed = true;
+            return;
+        }
         let memory = &snapshot.agent.memory;
         if panel.tab != Tab::OnDisk && panel.count() == 0 && matches!(panel.view, View::Browse) {
             if panel.snapshot.updates.is_empty() && !memory.updates.is_empty() {
@@ -386,8 +413,22 @@ impl App {
             return;
         };
         let selection = panel.selection.clone();
+        let workspace = panel.workspace.clone();
+        let failed = panel.documents_failed()
+            && matches!(
+                action,
+                MemoryAction::Edit { .. } | MemoryAction::SetMode { .. }
+            );
         self.close_picker();
-        if selection != self.selection() || self.pane().request_state_unconfirmed() {
+        if failed
+            || selection != self.selection()
+            || self.pane().request_state_unconfirmed()
+            || self
+                .pane()
+                .snapshot
+                .as_deref()
+                .is_none_or(|snapshot| memory_workspace(snapshot) != workspace)
+        {
             self.problem("Memory view changed · F4 to review again");
             return;
         }

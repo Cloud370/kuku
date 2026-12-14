@@ -1517,8 +1517,16 @@ async fn reopen_in_flight(
     session: Session,
 ) -> (Session, mpsc::UnboundedReceiver<Call>) {
     // Keep exactly the committed journal before shutdown, while the model is in flight.
-    let path = session.events_path().to_owned();
     let lines = session.events(0, 512).unwrap().len();
+    reopen_through(root, session, lines).await
+}
+
+async fn reopen_through(
+    root: &tempfile::TempDir,
+    session: Session,
+    lines: usize,
+) -> (Session, mpsc::UnboundedReceiver<Call>) {
+    let path = session.events_path().to_owned();
     let mut options =
         SessionOptions::new(root.path(), root.path().join("data"), common::test_config());
     options.session_id = Some(session.id().into());

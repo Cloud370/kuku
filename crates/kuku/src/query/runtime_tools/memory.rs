@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::memory::{MemoryMode, MemoryRequest, MemoryScope, MemoryStatus};
+use crate::memory::{MemoryMode, MemoryRequest, MemoryScope, MemoryStatus, MemoryUpdate};
 use crate::query::types::{PendingRun, QueuedToolCall};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Error, Result, Session};
@@ -76,6 +76,7 @@ pub(super) async fn prepare(pending: &mut PendingRun, queued: &mut QueuedToolCal
 pub(super) async fn execute(
     session: &Session,
     pending: &mut PendingRun,
+    tool_call_id: &str,
     args: &Value,
 ) -> Result<ToolResultEnvelope> {
     let update = session
@@ -83,34 +84,41 @@ pub(super) async fn execute(
             pending.conversation.as_str(),
             pending.query.runtime_execution.expect("session execution"),
             pending.turn,
+            tool_call_id,
             request(args)?,
         )
         .await?;
-    let (summary, mut receipt) = match update {
-        Some(update) => {
-            let summary = match update.status {
-                MemoryStatus::Suggested => "memory suggestion pending review",
-                MemoryStatus::Saved => "memory saved",
-                _ => {
-                    return Err(Error::InvalidEventStream(
-                        "unexpected memory outcome".into(),
-                    ));
-                }
-            };
-            let edit = update.change.edit;
-            (
-                summary,
-                json!({
-                    "status": update.status, "id": update.id, "scope": edit.scope,
-                    "before": edit.before, "text": edit.after,
-                }),
-            )
-        }
-        None => ("memory unchanged", json!({"status": "unchanged"})),
-    };
-    let content = serde_json::to_string(&receipt)?;
-    receipt["tool"] = "update_memory".into();
-    Ok(ToolResultEnvelope::ok(summary, content, receipt))
+    MemoryUpdate::tool_result(update.as_ref())
+}
+
+impl MemoryUpdate {
+    pub(crate) fn tool_result(update: Option<&Self>) -> Result<ToolResultEnvelope> {
+        let (summary, mut receipt) = match update {
+            Some(update) => {
+                let summary = match update.status {
+                    MemoryStatus::Suggested => "memory suggestion pending review",
+                    MemoryStatus::Saved => "memory saved",
+                    _ => {
+                        return Err(Error::InvalidEventStream(
+                            "unexpected memory outcome".into(),
+                        ));
+                    }
+                };
+                let edit = &update.change.edit;
+                (
+                    summary,
+                    json!({
+                        "status": update.status, "id": update.id, "scope": edit.scope,
+                        "before": edit.before, "text": edit.after,
+                    }),
+                )
+            }
+            None => ("memory unchanged", json!({"status": "unchanged"})),
+        };
+        let content = serde_json::to_string(&receipt)?;
+        receipt["tool"] = "update_memory".into();
+        Ok(ToolResultEnvelope::ok(summary, content, receipt))
+    }
 }
 
 #[cfg(test)]

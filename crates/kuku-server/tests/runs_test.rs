@@ -37,20 +37,23 @@ async fn memory_commands_replay_once_and_refresh_the_selected_agent() {
         .wait_for_snapshot(id, "main", |view| view["agent"]["status"] == "idle")
         .await;
     assert_eq!(1, initial["agent"]["usage"]["model_requests"]);
+    let target = Target {
+        workspace: server.workspace.path().to_owned(),
+        session_id: id.into(),
+        agent: "main".into(),
+    };
+    let client = memory_client(&server);
+    let current = client.memory_documents(&target).await.unwrap();
     let mut command = Command {
-        target: Target {
-            workspace: server.workspace.path().to_owned(),
-            session_id: id.into(),
-            agent: "main".into(),
-        },
+        target,
         command_id: "suggest-only".into(),
         action: Action::Memory {
             action: MemoryAction::SetMode {
+                workspace: current.workspace.clone(),
                 mode: MemoryMode::Suggest,
             },
         },
     };
-    let client = memory_client(&server);
     let ack = client.submit(&command).await.unwrap();
     assert!(!ack.replayed);
     assert_eq!(None, ack.status);
@@ -82,6 +85,7 @@ async fn memory_commands_replay_once_and_refresh_the_selected_agent() {
     assert_eq!(ack.receipt, recovered.receipt);
     command.action = Action::Memory {
         action: MemoryAction::SetMode {
+            workspace: current.workspace.clone(),
             mode: MemoryMode::Off,
         },
     };
@@ -98,16 +102,15 @@ async fn memory_commands_replay_once_and_refresh_the_selected_agent() {
     client.submit(&command).await.unwrap();
     let disabled = client.snapshot(&command.target).await.unwrap();
     assert_eq!(MemoryMode::Off, disabled.agent.memory.mode);
-    let document = client
-        .memory_documents(&command.target)
-        .await
-        .unwrap()
+    let document = current
+        .documents
         .into_iter()
         .find(|doc| doc.scope == MemoryScope::Project)
         .unwrap();
     command.command_id = "add".into();
     command.action = Action::Memory {
         action: MemoryAction::Edit {
+            workspace: current.workspace.clone(),
             scope: MemoryScope::Project,
             before: None,
             after: Some("Include the median in reports.".into()),
@@ -120,6 +123,7 @@ async fn memory_commands_replay_once_and_refresh_the_selected_agent() {
     command.command_id = "stale-edit".into();
     command.action = Action::Memory {
         action: MemoryAction::Edit {
+            workspace: current.workspace.clone(),
             scope: MemoryScope::Project,
             before: Some("Include the median in reports.".into()),
             after: None,
@@ -192,7 +196,7 @@ async fn memory_write_requires_one_approval_and_preserves_the_supplied_snapshot(
     );
     assert_eq!(0, operations(&server, id, "memory_updated"));
     let before = client.memory_documents(&target).await.unwrap();
-    assert!(before.iter().all(|doc| doc.entries.is_empty()));
+    assert!(before.documents.iter().all(|doc| doc.entries.is_empty()));
     provider.assert_idle();
 
     server.restart().await;
@@ -217,8 +221,9 @@ async fn memory_write_requires_one_approval_and_preserves_the_supplied_snapshot(
     let client = memory_client(&server);
     let head = EventStore::read_head(server.events_path(id)).unwrap();
     let current = client.memory_documents(&target).await.unwrap();
-    assert_eq!(2, current.len());
+    assert_eq!(2, current.documents.len());
     let project = current
+        .documents
         .iter()
         .find(|doc| doc.scope == MemoryScope::Project)
         .unwrap();
@@ -226,6 +231,80 @@ async fn memory_write_requires_one_approval_and_preserves_the_supplied_snapshot(
     assert_eq!(note, project.entries[0].text);
     assert_eq!("main", project.entries[0].origin.as_ref().unwrap().agent);
     assert_eq!(head, EventStore::read_head(server.events_path(id)).unwrap());
+    provider.assert_idle();
+}
+
+#[tokio::test]
+async fn memory_commands_reject_a_workspace_switch_even_for_identical_empty_documents() {
+    let mut provider = ControlledProvider::start().await;
+    let config = mock_provider::make_test_config(provider.port());
+    let server = TestServer::start(config.clone()).await;
+    let other = tempfile::tempdir().unwrap();
+    let id = "memory-target";
+    let target = Target {
+        workspace: server.workspace.path().to_owned(),
+        session_id: id.into(),
+        agent: "main".into(),
+    };
+    let mut options = SessionOptions::new(&target.workspace, server.home.path(), config);
+    options.session_id = Some(id.into());
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    session.close().await.unwrap();
+
+    let client = memory_client(&server);
+    let opened = client.memory_documents(&target).await.unwrap();
+    server
+        .submit(
+            id,
+            json!({"type":"configure","command_id":"switch",
+        "config":{"workspace":other.path()}}),
+        )
+        .await;
+    let current = client.memory_documents(&target).await.unwrap();
+    assert_eq!(opened.documents, current.documents);
+    assert_ne!(opened.workspace, current.workspace);
+    for (key, action) in [
+        (
+            "add",
+            MemoryAction::Edit {
+                workspace: opened.workspace.clone(),
+                scope: MemoryScope::Project,
+                before: None,
+                after: Some("Keep reports short.".into()),
+                version: String::new(),
+            },
+        ),
+        (
+            "mode",
+            MemoryAction::SetMode {
+                workspace: opened.workspace,
+                mode: MemoryMode::Off,
+            },
+        ),
+    ] {
+        let command = Command {
+            target: target.clone(),
+            command_id: key.into(),
+            action: Action::Memory { action },
+        };
+        let error = client.submit(&command).await.unwrap_err();
+        assert_eq!(Some("invalid_request"), error.code());
+        assert!(error.to_string().contains("workspace changed"), "{error}");
+    }
+    for workspace in [target.workspace.as_path(), other.path()] {
+        assert_eq!(
+            MemoryMode::Auto,
+            MemoryMode::for_workspace(server.home.path(), workspace).unwrap()
+        );
+        assert!(
+            !kuku::session::project_memory_path(server.home.path(), workspace)
+                .unwrap()
+                .exists()
+        );
+    }
     provider.assert_idle();
 }
 
@@ -250,7 +329,7 @@ async fn memory_mode_follows_the_selected_workspace_without_reopening_idle_sessi
     server.restart().await;
     let path = server.events_path("reader");
     let cursor = EventStore::read_head(&path).unwrap();
-    server.submit("editor", json!({"type":"memory","command_id":"change","action":{"kind":"set_mode","mode":"suggest"}})).await;
+    server.submit("editor", json!({"type":"memory","command_id":"change","action":{"kind":"set_mode","workspace":server.workspace.path().canonicalize().unwrap(),"mode":"suggest"}})).await;
     assert_eq!(
         "suggest",
         server.snapshot("reader", "main").await["agent"]["memory"]["mode"]
@@ -271,6 +350,8 @@ async fn memory_mode_follows_the_selected_workspace_without_reopening_idle_sessi
         .memory_documents(&peer)
         .await
         .unwrap();
+    assert_eq!(other.path().canonicalize().unwrap(), documents.workspace);
+    let documents = documents.documents;
     assert_eq!(1, documents.len());
     assert_eq!(MemoryScope::Project, documents[0].scope);
     assert_eq!("Reviewer only", documents[0].entries[0].text);

@@ -775,7 +775,13 @@ impl App {
                     && let Some(Modal::Memory(panel)) = &mut self.modal
                     && panel.ticket == ticket
                 {
-                    panel.documents = Some(result.map_err(|error| error.to_string()));
+                    panel.documents = Some(match result {
+                        Ok(current) if current.workspace == panel.workspace => {
+                            Ok(current.documents)
+                        }
+                        Ok(_) => Err("Agent workspace changed".into()),
+                        Err(error) => Err(error.to_string()),
+                    });
                 }
             }
             Update::PendingApprovals(selection, result) => {

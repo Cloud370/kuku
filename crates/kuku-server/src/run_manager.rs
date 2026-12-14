@@ -437,7 +437,7 @@ impl RunManager {
         result
     }
 
-    /// Reopen a Session with timed questions before returning its first snapshot.
+    /// Reopen a Session with timed questions or a queued resolution before its first snapshot.
     pub(crate) async fn restore_session(
         &self,
         path: &Path,
@@ -485,6 +485,7 @@ impl RunManager {
             let mut delay = RELEASE_INTERVAL;
             let mut reserved = None;
             let mut timer_failed = false;
+            let mut recovering = true;
             'monitor: loop {
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
@@ -503,6 +504,25 @@ impl RunManager {
                 let mut permit = reserved.take();
                 let mut needs_permit = false;
                 if !timer_failed {
+                    // Only on opening: a crash can leave a reply committed just
+                    // before the worker starts. Use the same permit queue as timers.
+                    if recovering {
+                        recovering = false;
+                        for receipt in entry.session.pending_question_wakes() {
+                            recovering = true;
+                            if !entry.reserve_question_permit(&receipt.agent, &mut permit) {
+                                needs_permit = true;
+                                continue;
+                            }
+                            let _operation = SessionOperation::begin(&slot.active_operation);
+                            if let Err(error) = entry.session.wake_question_reply(&receipt) {
+                                tracing::warn!(%error, session = %slot.session_id, agent = %receipt.agent, "Cannot activate queued reply");
+                                timer_failed = true;
+                            }
+                            delay = Duration::ZERO;
+                            continue 'monitor;
+                        }
+                    }
                     let mut deadlines = entry.session.question_deadlines();
                     deadlines.sort_by_key(|(_, _, deadline)| *deadline);
                     let now = now_ms();
@@ -518,15 +538,12 @@ impl RunManager {
                                 snapshot.status,
                                 kuku::AgentStatus::Waiting | kuku::AgentStatus::Idle
                             ) && snapshot.permission.is_none()
-                        }) && !entry.reuse_execution_permit(&agent)
+                        }) && !entry.reserve_question_permit(&agent, &mut permit)
                         {
-                            let Some(permit) = permit.take() else {
-                                // A later delegation may already own the only permit.
-                                // Let it finish before queuing for the earlier deadline.
-                                needs_permit = true;
-                                continue;
-                            };
-                            entry.permits.insert(agent.clone(), Arc::new(permit));
+                            // A later delegation may already own the only permit.
+                            // Let it finish before queuing for the earlier deadline.
+                            needs_permit = true;
+                            continue;
                         }
                         let _operation = SessionOperation::begin(&slot.active_operation);
                         if let Err(error) = entry.session.expire_question(&agent, &request, now) {
@@ -637,6 +654,21 @@ impl RunManager {
 }
 
 impl OpenSession {
+    fn reserve_question_permit(
+        &mut self,
+        address: &str,
+        reserved: &mut Option<OwnedSemaphorePermit>,
+    ) -> bool {
+        if self.reuse_execution_permit(address) {
+            return true;
+        }
+        let Some(permit) = reserved.take() else {
+            return false;
+        };
+        self.permits.insert(address.to_owned(), Arc::new(permit));
+        true
+    }
+
     // A delegated worker starts inside the sender's execution allowance. Its
     // continuation must not compete with that same sender waiting for the result.
     // Check both ends of every admitted request in one snapshot. Queued tasks,

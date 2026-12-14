@@ -107,15 +107,15 @@ Client errors use `{"ok":false,"code":"...","message":"..."}`. Invalid requests 
 
 Read `agent.memory` in the selected Agent's snapshot. It includes `supplied` documents, skipped scopes in `unavailable`, recent `updates`, and project `mode`. Each supplied document has `scope`, `version`, filtered `content` and inspectable `entries`. An entry can retain its original text, `origin` and file `reference` even when `stale`. Use `content` to show what entered context. Each update has its `id`, `status` (`saved`, `suggested`, `rejected` or `undone`), `change` and the observed document `version`. Tool errors appear in the tool result.
 
-To read the current editable documents on demand, use `GET /sessions/{id}/memory?workspace=...&agent=...`. Both query parameters are required. The response is `{"ok":true,"documents":[...]}`. The documents follow the Agent’s scope, global and project for `main` and project for other Agents. Use each document’s `version` when editing.
+To read the current editable documents on demand, use `GET /sessions/{id}/memory?workspace=...&agent=...`. Both query parameters are required. The response is `{"ok":true,"workspace":"...","documents":[...]}`. The returned `workspace` identifies the selected Agent’s project. It can differ from the Session workspace in the query and command envelope. The documents follow the Agent’s scope, global and project for `main` and project for other Agents. Use each document’s `version` when editing.
 
-Set `type` to `memory` and pass one `action` object in the normal command envelope. Retry the same command ID only with the same action and target.
+Set `type` to `memory` and pass one `action` object in the normal command envelope. For `edit` and `set_mode`, copy the returned `workspace` into `action.workspace`. If the Agent has switched projects, the server rejects the change even when the documents have identical versions. Reload the documents and review the target before submitting a new command. Retry the same command ID only with the same action and target.
 
 | `action.kind` | Fields |
 |---|---|
-| `set_mode` | `mode` is `auto`, `suggest` or `off` |
+| `set_mode` | `workspace` and `mode`, where `mode` is `auto`, `suggest` or `off` |
 | `accept`, `reject`, `undo` | `id` of a matching recent update on this Agent |
-| `edit` | `scope` (`project` or `global`), `version`, and single-line `before` and `after` without list markers. Use `before: null` to add, `after: null` to delete. For a new entry `version` can be `""`. Only `main` manages global entries. |
+| `edit` | `workspace`, `scope` (`project` or `global`), `version`, and single-line `before` and `after` without list markers. Use `before: null` to add, `after: null` to delete. For a new entry `version` can be `""`. Only `main` manages global entries. |
 
 ## Snapshot, history and observation
 

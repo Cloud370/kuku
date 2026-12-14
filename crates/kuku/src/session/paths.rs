@@ -39,9 +39,25 @@ pub fn project_home(kuku_home: &Path, workspace: &Path) -> Result<PathBuf> {
         return Err(Error::InvalidWorkspacePath(workspace.display().to_string()));
     }
     let resolved = workspace.canonicalize().ok();
+    Ok(project_directory(
+        kuku_home,
+        resolved.as_deref().unwrap_or(workspace),
+    ))
+}
+
+/// A pending decision names an already resolved workspace. Do not redirect it
+/// through a newly created alias, even if another project's contents match.
+pub(crate) fn bound_project_home(kuku_home: &Path, workspace: &Path) -> Result<PathBuf> {
+    if workspace.canonicalize()? != workspace {
+        return Err(Error::InvalidWorkspacePath(workspace.display().to_string()));
+    }
+    Ok(project_directory(kuku_home, workspace))
+}
+
+fn project_directory(kuku_home: &Path, workspace: &Path) -> PathBuf {
     let mut path = kuku_home.join("p");
 
-    for component in resolved.as_deref().unwrap_or(workspace).components() {
+    for component in workspace.components() {
         match component {
             Component::Prefix(prefix) => push_prefix(&mut path, &prefix),
             Component::Normal(part) => path.push(part),
@@ -49,7 +65,7 @@ pub fn project_home(kuku_home: &Path, workspace: &Path) -> Result<PathBuf> {
         }
     }
 
-    Ok(path)
+    path
 }
 
 /// Reconstruct a workspace path from a project_home directory.

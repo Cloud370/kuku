@@ -1124,7 +1124,7 @@ impl App {
                 if active {
                     if !ack.warnings.is_empty() {
                         self.problem(ack.warnings.join(" · "));
-                    } else if let kuku_client::MemoryAction::SetMode { mode } = action {
+                    } else if let kuku_client::MemoryAction::SetMode { mode, .. } = action {
                         self.confirmation(format!(
                             "Project memory · {}",
                             crate::interaction::memory::mode_label(mode)

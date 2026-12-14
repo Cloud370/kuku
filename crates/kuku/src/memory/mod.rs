@@ -128,6 +128,8 @@ pub struct MemorySnapshot {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MemoryAction {
     SetMode {
+        /// Effective Agent workspace observed when opening the memory controls.
+        workspace: std::path::PathBuf,
         mode: MemoryMode,
     },
     Accept {
@@ -140,6 +142,8 @@ pub enum MemoryAction {
         id: String,
     },
     Edit {
+        /// Effective Agent workspace used to read the editable document.
+        workspace: std::path::PathBuf,
         scope: MemoryScope,
         before: Option<String>,
         after: Option<String>,

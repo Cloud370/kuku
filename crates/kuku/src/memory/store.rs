@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::session::{global_memory_path, project_home, project_memory_path};
+use crate::session::{global_memory_path, paths::bound_project_home, project_home};
 use crate::tool::builtin::common::{
     FILE_SCAN_BYTES, LimitedReader, WorkspaceFiles, content_hash, format_content_hash,
 };
@@ -29,6 +29,14 @@ const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 const MAX_SOURCE_FILES: usize = 32;
 const MAX_ENTRIES_BYTES: usize = 128 * 1024;
 const MODE_LIMIT: usize = 64;
+
+impl MemoryDocument {
+    pub(crate) fn check_context_size(&self) -> Result<()> {
+        write_bounded_json(self, 160 * 1024, io::sink())
+            .map(|_| ())
+            .map_err(|_| invalid("memory document exceeds the context budget"))
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WriteOutcome {
@@ -98,13 +106,15 @@ impl MemoryStore {
     fn open(&self, scope: MemoryScope, write: bool) -> Result<Snapshot> {
         let path = match scope {
             MemoryScope::Global => global_memory_path(&self.home),
-            MemoryScope::Project => project_memory_path(&self.home, &self.workspace)?,
+            MemoryScope::Project => {
+                bound_project_home(&self.home, &self.workspace)?.join("memory.md")
+            }
         };
         Snapshot::open(path, self.max_bytes, write)
     }
 
     fn mode_path(&self) -> Result<PathBuf> {
-        Ok(project_home(&self.home, &self.workspace)?.join("memory.mode"))
+        Ok(bound_project_home(&self.home, &self.workspace)?.join("memory.mode"))
     }
 
     pub(crate) fn set_mode(&self, mode: MemoryMode) -> Result<()> {
@@ -136,26 +146,43 @@ impl MemoryStore {
 
     pub(crate) fn read(&self, scope: MemoryScope) -> Result<MemoryDocument> {
         let snapshot = self.open(scope, false)?;
-        let parsed = Markdown::parse(&snapshot.raw);
         let mut sources = HashMap::new();
         let mut remaining = 4 * MAX_SOURCE_BYTES;
+        Self::document(scope, &snapshot.raw, &snapshot, None, |reference| {
+            let path = &reference.path;
+            if sources.len() < MAX_SOURCE_FILES && !sources.contains_key(path) {
+                sources.insert(path.clone(), self.source_hash(path, &mut remaining).ok());
+            }
+            sources.get(path).and_then(Option::as_ref) != Some(&reference.hash)
+        })
+    }
+
+    // Apply the same inspection budget to real reads and projected versions.
+    // Checking a local change never needs to reopen every referenced source.
+    fn document(
+        scope: MemoryScope,
+        raw: &str,
+        snapshot: &Snapshot,
+        replacement: Option<&MemoryChange>,
+        mut is_stale: impl FnMut(&MemoryReference) -> bool,
+    ) -> Result<MemoryDocument> {
+        let parsed = Markdown::parse(raw);
         let mut entries = Vec::new();
         let mut entry_budget = MAX_ENTRIES_BYTES - 2; // JSON array delimiters
         let mut encoded = Vec::new();
         let mut content = String::new();
         let mut offset = 0;
         for bullet in parsed.bullets {
-            let change = snapshot.active(bullet.text).map(|r| &r.change);
+            let change = replacement
+                .filter(|change| change.edit.after.as_deref() == Some(bullet.text))
+                .or_else(|| snapshot.active(bullet.text).map(|r| &r.change));
             let reference = change.and_then(|change| change.edit.reference.as_ref());
             let mut stale = false;
             if let Some(reference) = reference {
                 let path = &reference.path;
-                if sources.len() < MAX_SOURCE_FILES && !sources.contains_key(path) {
-                    sources.insert(path, self.source_hash(path, &mut remaining).ok());
-                }
-                if sources.get(path).and_then(Option::as_ref) != Some(&reference.hash) {
+                if is_stale(reference) {
                     stale = true;
-                    content.push_str(&snapshot.raw[offset..bullet.body.start]);
+                    content.push_str(&raw[offset..bullet.body.start]);
                     content.push_str(&format!("Source changed or unavailable ({path})"));
                     offset = bullet.body.end;
                 }
@@ -177,11 +204,11 @@ impl MemoryStore {
             entry_budget = entry_budget.saturating_sub(encoded.len() + 1);
             entries.push(entry);
         }
-        content.push_str(&snapshot.raw[offset..]);
+        content.push_str(&raw[offset..]);
         Ok(MemoryDocument {
             scope,
             content,
-            version: snapshot.version,
+            version: snapshot.version.clone(),
             entries,
         })
     }
@@ -207,12 +234,7 @@ impl MemoryStore {
                     MemoryMode::Off => return Err(invalid("Agent memory writes are off")),
                     MemoryMode::Suggest => Some("Project policy requires review"),
                     MemoryMode::Auto if suggest => Some("Agent requested review"),
-                    MemoryMode::Auto => change
-                        .edit
-                        .reference
-                        .as_ref()
-                        .filter(|source| snapshot.used_source(source))
-                        .map(|_| "A previous edit used this file version"),
+                    MemoryMode::Auto => snapshot.review_reason(change),
                 }
             }
         };
@@ -267,13 +289,17 @@ impl MemoryStore {
             return Ok(WriteOutcome::Unchanged);
         };
         let updated = patch.apply(&snapshot.raw)?;
+        if updated.len() > self.max_bytes {
+            return Err(invalid("memory edit exceeds the file budget"));
+        }
+        let check = Self::document(edit.scope, &updated, &snapshot, Some(change), |_| false)?;
+        check.check_context_size()?;
         if let Some(text) = &edit.after {
-            let check = Markdown::parse(&updated);
-            let mut matches = check.bullets.iter().filter(|b| b.text == text);
+            let mut matches = check.entries.iter().filter(|b| b.text == *text);
             if !matches.next().is_some_and(|bullet| {
                 edit.heading
                     .as_deref()
-                    .is_none_or(|h| Some(h) == bullet.heading)
+                    .is_none_or(|h| Some(h) == bullet.heading.as_deref())
             }) || matches.next().is_some()
             {
                 return Err(invalid(
@@ -282,9 +308,6 @@ impl MemoryStore {
             }
         }
         if let Some(reason) = review {
-            if updated.len() > self.max_bytes {
-                return Err(invalid("memory edit exceeds the file budget"));
-            }
             return Ok(WriteOutcome::Suggest {
                 version: snapshot.version,
                 reason,
@@ -348,6 +371,14 @@ impl MemoryStore {
                 .ok_or_else(|| invalid("memory undo no longer matches"))?
                 .apply(&snapshot.raw)?
         };
+        let previous = record
+            .previous
+            .as_deref()
+            .and_then(|id| match snapshot.receipt(id) {
+                Some(Receipt::Saved(previous)) => Some(&previous.change),
+                _ => None,
+            });
+        Self::document(scope, &updated, &snapshot, previous, |_| false)?.check_context_size()?;
         intent(&snapshot.version, &content_hash(updated.as_bytes()))?;
         snapshot.commit(Action::Undo(id.to_owned()), &updated, self.max_bytes)
     }

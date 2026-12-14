@@ -174,11 +174,7 @@ pub(crate) enum Update {
         result: Result<Option<kuku_client::PermissionMode>, Error>,
     },
     PendingApprovals(Selection, Result<Vec<kuku_client::PendingApproval>, Error>),
-    MemoryDocuments(
-        Selection,
-        u64,
-        Result<Vec<kuku_client::MemoryDocument>, Error>,
-    ),
+    MemoryDocuments(Selection, u64, Result<kuku_client::MemoryDocuments, Error>),
     Loaded(Selection, Box<Snapshot>, HistoryPage),
     WatchConnected(Selection),
     WatchReconnecting(Selection, String),

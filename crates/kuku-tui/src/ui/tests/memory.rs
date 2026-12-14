@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use kuku_client::{
-    Action, HistoryPage, MemoryAction, MemoryChange, MemoryDocument, MemoryEdit, MemoryEntry,
-    MemoryMode, MemoryOrigin, MemoryReference, MemoryScope, MemorySnapshot, MemoryStatus,
-    MemoryUpdate,
+    Action, HistoryPage, MemoryAction, MemoryChange, MemoryDocument, MemoryDocuments, MemoryEdit,
+    MemoryEntry, MemoryMode, MemoryOrigin, MemoryReference, MemoryScope, MemorySnapshot,
+    MemoryStatus, MemoryUpdate,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -107,7 +107,10 @@ fn on_disk(app: &mut App, document: MemoryDocument) {
     app.update(Update::MemoryDocuments(
         app.selection(),
         documents_ticket(app),
-        Ok(vec![document]),
+        Ok(MemoryDocuments {
+            workspace: app.workspace.clone(),
+            documents: vec![document],
+        }),
     ));
 }
 
@@ -208,6 +211,7 @@ fn memory_correction_pins_selected_text_and_version_while_new_evidence_arrives()
     assert_eq!(
         action(&app),
         MemoryAction::Edit {
+            workspace: app.workspace.clone(),
             scope: MemoryScope::Project,
             before: Some("Use bench-current".into()),
             after: Some("Use bench-next".into()),
@@ -302,6 +306,7 @@ fn memory_is_quiet_after_no_change_and_mode_is_explicit() {
     assert_eq!(
         action(&app),
         MemoryAction::SetMode {
+            workspace: app.workspace.clone(),
             mode: MemoryMode::Suggest
         }
     );
@@ -324,7 +329,9 @@ fn memory_add_and_forget_show_scope_and_never_use_composer_text() {
         );
         app.pane_mut().draft.insert("temporary request");
         press(&mut app, KeyCode::F(4));
-        on_disk(&mut app, document());
+        if before.is_some() {
+            on_disk(&mut app, document());
+        }
         press(&mut app, KeyCode::Char(shortcut));
         if let Some(text) = after {
             event(&mut app, Event::Paste(text.to_owned()));
@@ -335,6 +342,7 @@ fn memory_add_and_forget_show_scope_and_never_use_composer_text() {
         assert_eq!(
             action(&app),
             MemoryAction::Edit {
+                workspace: app.workspace.clone(),
                 scope: MemoryScope::Project,
                 before: before.map(str::to_owned),
                 after: after.map(str::to_owned),
@@ -343,6 +351,44 @@ fn memory_add_and_forget_show_scope_and_never_use_composer_text() {
         );
         assert_eq!(app.pane().draft.text(), "temporary request");
     }
+}
+
+#[test]
+fn memory_panel_pins_the_agent_workspace_and_rejects_a_different_document_target() {
+    let mut app = app();
+    let project = app.workspace.join("peer");
+    let mut loaded = snapshot(&app, "idle", json!(null), json!(null));
+    loaded.agent.config.workspace = Some(project.clone());
+    app.update(Update::Loaded(
+        app.selection(),
+        loaded,
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        },
+    ));
+    press(&mut app, KeyCode::F(4));
+    on_disk(&mut app, document());
+    for key in ['n', 'm', 'f'] {
+        press(&mut app, KeyCode::Char(key));
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app, 90, 24).contains("workspace changed"));
+    }
+    assert!(app.pending.is_empty());
+    press(&mut app, KeyCode::F(4));
+    app.update(Update::MemoryDocuments(
+        app.selection(),
+        documents_ticket(&app),
+        Ok(MemoryDocuments {
+            workspace: project.clone(),
+            documents: vec![document()],
+        }),
+    ));
+    press(&mut app, KeyCode::Char('f'));
+    assert!(screen(&mut app, 90, 24).contains("peer"));
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(action(&app), MemoryAction::Edit { workspace, .. } if workspace == project));
 }
 
 #[test]
@@ -372,7 +418,10 @@ fn memory_disk_reload_disregards_an_older_result_and_preserves_read_only_supplie
     app.update(Update::MemoryDocuments(
         app.selection(),
         old,
-        Ok(vec![document()]),
+        Ok(MemoryDocuments {
+            workspace: app.workspace.clone(),
+            documents: vec![document()],
+        }),
     ));
     assert!(screen(&mut app, 90, 24).contains("Loading notes"));
     app.update(Update::MemoryDocuments(
@@ -593,7 +642,10 @@ fn memory_expired_suggestion_can_be_dismissed_without_applying_it() {
     app.update(Update::MemoryDocuments(
         app.selection(),
         documents_ticket(&app),
-        Ok(vec![disk]),
+        Ok(MemoryDocuments {
+            workspace: app.workspace.clone(),
+            documents: vec![disk],
+        }),
     ));
     let view = screen(&mut app, 90, 24);
     assert!(

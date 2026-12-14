@@ -70,6 +70,93 @@ async fn reopen(
 }
 
 #[tokio::test]
+async fn interrupted_foreground_question_recovers_the_pending_result() {
+    let (root, session, mut calls, _) = open_model().await;
+    let question = pause(&session, &mut calls, "main", "wait").await;
+    let events = session.events(0, 128).unwrap();
+    let boundary = events
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.payload, EventPayload::Unknown(value)
+                    if value["record"]["operation"] == "question_requested"
+            )
+        })
+        .unwrap();
+    let results = |session: &Session| {
+        session
+            .events(0, 128)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                EventPayload::ToolResult {
+                    tool_call_id,
+                    status,
+                    model_content,
+                    structured,
+                    ..
+                } if tool_call_id == question.tool_call_id => {
+                    Some((status, model_content, structured))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = results(&session);
+    assert_eq!(expected.len(), 1);
+    let (session, _) = reopen_through(&root, session, boundary + 1).await;
+    assert_eq!(results(&session), expected);
+    let (session, mut calls) = reopen(&root, session).await;
+    assert_eq!(results(&session), expected);
+    let agent = session.agent("main").unwrap();
+    assert_eq!(agent.questions, std::slice::from_ref(&question));
+    assert!(!agent.resume_blocked);
+    session.advance("main").unwrap();
+    let next = next_call(&mut calls).await;
+    let resumed_turn = next.request.turn;
+    assert!(
+        next.request
+            .body
+            .to_string()
+            .contains("Continue independent work now")
+    );
+    next.response.send(Reply::Text("waiting")).unwrap();
+    assert_eq!(
+        session.wait_for_agent("main").await.unwrap().status,
+        AgentStatus::Waiting
+    );
+    session
+        .reply_question("answer", "main", &question.id, "UTC")
+        .unwrap();
+    let next = next_call(&mut calls).await;
+    assert_eq!(next.request.turn, resumed_turn);
+    assert!(next.request.body.to_string().contains(&question.id));
+    next.response.send(Reply::Text("done")).unwrap();
+    assert_eq!(
+        session.wait_for_agent("main").await.unwrap().status,
+        AgentStatus::Idle
+    );
+    assert_eq!(results(&session), expected);
+    let events = session.events(0, 128).unwrap();
+    let mut messages = events.iter().filter_map(|event| match &event.payload {
+        EventPayload::MessageUser {
+            turn, source, text, ..
+        } => Some((*turn, source, text.as_str())),
+        _ => None,
+    });
+    assert!(
+        matches!(messages.next(), Some((turn, InputSource::User, "prepare report"))
+        if turn == question.turn)
+    );
+    assert!(matches!(messages.next(), Some((
+        turn, InputSource::QuestionReply { request, turn: asked, .. }, "UTC"
+    )) if turn == resumed_turn && *asked == question.turn && request == &question.id));
+    assert!(messages.next().is_none());
+    assert!(calls.try_recv().is_err());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn wait_releases_capacity_and_resumes_only_the_matching_turn_once() {
     let (root, session, mut calls, _) = open_authorized(
         Arc::new(TrustedLocal),

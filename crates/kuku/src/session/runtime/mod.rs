@@ -259,6 +259,7 @@ impl Session {
             }),
         };
         session.recover_memory_publication()?;
+        session.recover_inline_results()?;
         session.recover_jobs()?;
         jobs.settle_unanswered_controls(&session)?;
         session.recover_script_permissions()?;
@@ -1137,11 +1138,19 @@ impl Session {
             .ok_or_else(|| Error::InvalidArgument("session resources are closed".into()))?;
         let event = writer.append(record.payload()?)?;
         state.turns.observe(&event, Some(&record));
-        let wake = state.reduce_stored(&event, record).map_err(|error| {
-            let failure = self.remember_journal_failure(error);
-            writer.changed().notify_waiters();
-            failure
-        })?;
+        let wake = state
+            .reduce_stored(&event, record)
+            .and_then(|wake| {
+                if !state.memory_rewinds.is_empty() {
+                    state.restore_memory_views(self.events_path())?;
+                }
+                Ok(wake)
+            })
+            .map_err(|error| {
+                let failure = self.remember_journal_failure(error);
+                writer.changed().notify_waiters();
+                failure
+            })?;
         drop(guard);
         if !state.closing && !state.closed {
             for recipient in wake {
@@ -1182,7 +1191,8 @@ fn reduce_event(
     if let Some(record) = record {
         state.reduce_stored(&event, record)?;
     }
+    state.observe_inline(&event.payload);
     state.observe_script_dispatch(&event.payload);
     job_replay.observe(state, &event)?;
-    usage::reduce_model_fact(state, &event.payload)
+    usage::reduce_model_fact(state, &event)
 }

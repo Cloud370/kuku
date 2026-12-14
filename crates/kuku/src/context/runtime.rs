@@ -175,6 +175,7 @@ impl ContextCursor {
 
     pub(crate) fn refresh(&mut self, path: &Path, agent: &str, max_bytes: usize) -> Result<()> {
         let mut hidden = Vec::new();
+        let mut hidden_corrections = Vec::new();
         if self.after == 0 {
             let marks = EventStore::context_marks(path, agent)?;
             self.configuration = marks
@@ -183,6 +184,7 @@ impl ContextCursor {
                 .map_or(0, |(id, _)| *id);
             self.configurations = marks.configurations;
             hidden = marks.hidden;
+            hidden_corrections = marks.hidden_corrections;
             if let Some(segment) = marks.segment {
                 self.after = segment.id;
                 self.approved_segment = segment.id;
@@ -228,6 +230,26 @@ impl ContextCursor {
         }
         self.after = EventStore::visit_after_path(path, after, observe)?;
         self.events_read += seen;
+        if !hidden_corrections.is_empty() {
+            let retained: BTreeSet<_> = self
+                .admitted
+                .iter()
+                .filter(|entry| entry.origin == MessageOrigin::Memory)
+                .map(|entry| entry.admitted_at)
+                .collect();
+            for id in hidden_corrections {
+                if retained.contains(&id) {
+                    continue;
+                }
+                // A hidden tool result no longer informs its own Agent, so
+                // recover the committed change for that Agent as well.
+                let event = read_indexed_event(path, id)?;
+                self.tail_bytes += self.charge_event(&event, max_bytes)?;
+                self.tail.push(event);
+                self.events_read += 1;
+            }
+            self.tail.sort_unstable_by_key(|event| event.id);
+        }
         Ok(())
     }
 
@@ -610,14 +632,14 @@ pub(crate) fn latest_checkpoint_segment(path: &Path, agent: &str) -> Result<Opti
     Ok(EventStore::context_marks(path, agent)?.checkpoint)
 }
 
-fn read_indexed_event(path: &Path, id: u64) -> Result<StoredEvent> {
+pub(crate) fn read_indexed_event(path: &Path, id: u64) -> Result<StoredEvent> {
     EventStore::read_page(path, id - 1, 1)?
         .pop()
         .filter(|event| event.id == id)
         .ok_or_else(|| Error::InvalidEventStream(format!("indexed context event {id} is missing")))
 }
 
-fn context_confirmation(value: &serde_json::Value) -> bool {
+pub(crate) fn context_confirmation(value: &serde_json::Value) -> bool {
     value["kind"] == "runtime.step_prepared"
         || (value["kind"] == "runtime.compaction_finished" && value["status"] == "completed")
 }

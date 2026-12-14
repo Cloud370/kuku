@@ -6,12 +6,13 @@ use serde_json::value::RawValue;
 
 use crate::Result;
 use crate::context::runtime::StartupCache;
-use crate::event::EventStore;
 use crate::event::store::{JournalSummary, Replay};
+use crate::event::{EventPayload, EventStore};
+use crate::tool::ToolResultEnvelope;
 
 use super::jobs::JobReplay;
-use super::record::{AgentState, State};
-use super::{InputStatus, reduce_event, retention};
+use super::record::{AgentState, Record, State};
+use super::{InputStatus, Session, reduce_event, retention};
 
 // Packed projections are rebuilt from the journal when their derived fields change.
 const PROJECTION_VERSION: u8 = 1;
@@ -78,6 +79,7 @@ pub(super) fn open(
 ) -> Result<(EventStore, Projection)> {
     let mut checkpoint = Projection::new(output_dir, id, max_bytes)?;
     let writer = EventStore::open_replaying(events, |replay| checkpoint.observe(replay, None))?;
+    checkpoint.state.restore_memory_views(events)?;
     checkpoint.startup = checkpoint.startup.at_limit(max_bytes);
     Ok((writer, checkpoint))
 }
@@ -86,6 +88,7 @@ pub(super) fn pack(writer: EventStore, events: &Path, id: &str, max_bytes: usize
     let output_dir = retention::output_dir(events)?;
     let mut checkpoint = Projection::new(&output_dir, id, max_bytes)?;
     let head = writer.visit_recovery(|replay| checkpoint.observe(replay, Some(max_bytes)))?;
+    checkpoint.state.restore_memory_views(events)?;
     writer.pack_closed(head, &checkpoint)?;
     Ok(())
 }
@@ -180,8 +183,151 @@ fn recover_state(
             JournalSummary::default(),
         )
     };
+    state.restore_memory_views(events)?;
     state.mark_interrupted();
     Ok((state, cursor, summary))
+}
+
+// Replay retains only open calls and event IDs. A confirmed effect can outlive
+// the worker that normally appends its ToolResult, including across a checkpoint.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct InlineCall {
+    agent: String,
+    turn: u64,
+    id: String,
+    tool: String,
+    dispatched: bool,
+    receipt: Option<u64>,
+}
+
+impl State {
+    pub(super) fn observe_inline(&mut self, payload: &EventPayload) {
+        match payload {
+            EventPayload::ToolCall {
+                turn,
+                conversation: Some(agent),
+                tool_call_id,
+                tool,
+                ..
+            } if matches!(tool.as_str(), "ask_user" | "update_memory") => {
+                self.inline_calls.push(InlineCall {
+                    agent: agent.clone(),
+                    turn: *turn,
+                    id: tool_call_id.clone(),
+                    tool: tool.clone(),
+                    dispatched: false,
+                    receipt: None,
+                });
+            }
+            EventPayload::Unknown(data) if data["kind"] == "runtime.tool_dispatched" => {
+                let Some(call) = self.inline_calls.iter_mut().find(|c| {
+                    data["agent"] == c.agent
+                        && data["turn"] == c.turn
+                        && data["tool_call_id"] == c.id
+                        && data["tool"] == c.tool
+                }) else {
+                    return;
+                };
+                call.dispatched = true;
+                // The dispatch consumed this approval. Don't replay run.decide.
+                if let Some(agent) = self.agents.get_mut(&call.agent)
+                    && agent
+                        .snapshot
+                        .permission
+                        .as_ref()
+                        .is_some_and(|p| p.turn == call.turn && p.tool_call_id == call.id)
+                {
+                    agent.snapshot.permission = None;
+                    agent.permission_reply = None;
+                }
+            }
+            EventPayload::ToolResult {
+                turn,
+                conversation: Some(agent),
+                tool_call_id,
+                ..
+            } => self
+                .inline_calls
+                .retain(|c| c.agent != *agent || c.turn != *turn || c.id != *tool_call_id),
+            EventPayload::TurnCompleted {
+                conversation, turn, ..
+            }
+            | EventPayload::TurnCancelled {
+                conversation, turn, ..
+            }
+            | EventPayload::TurnInterrupted {
+                conversation, turn, ..
+            } => {
+                self.inline_calls
+                    .retain(|c| c.dispatched || c.turn != *turn || c.agent != *conversation);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn inline_receipt(
+        &mut self,
+        event: u64,
+        tool: &str,
+        agent: &str,
+        turn: u64,
+        id: &str,
+    ) {
+        if let Some(call) = self.inline_calls.iter_mut().find(|call| {
+            call.dispatched
+                && call.agent == agent
+                && call.turn == turn
+                && call.id == id
+                && call.tool == tool
+        }) {
+            call.receipt = Some(event);
+        }
+    }
+}
+
+impl Session {
+    pub(super) fn recover_inline_results(&self) -> Result<()> {
+        let calls = std::mem::take(&mut self.inner.state.lock().unwrap().inline_calls);
+        for call in calls.into_iter().filter(|call| call.dispatched) {
+            let result = if let Some(id) = call.receipt {
+                let page = EventStore::read_page(self.events_path(), id - 1, 1)?;
+                let receipt = page
+                    .first()
+                    .filter(|e| e.id == id)
+                    .map(Record::from_event)
+                    .transpose()?
+                    .flatten();
+                match receipt {
+                    Some(Record::QuestionRequested {
+                        request, guidance, ..
+                    }) => request.tool_result(&guidance)?,
+                    Some(Record::MemoryUpdated { updates, .. }) => match updates.as_slice() {
+                        [update] => crate::memory::MemoryUpdate::tool_result(Some(update))?,
+                        _ => ToolResultEnvelope::error(
+                            "memory update unconfirmed",
+                            "The write could not be confirmed. Inspect memory before retrying.",
+                        ),
+                    },
+                    _ => {
+                        return Err(crate::Error::InvalidEventStream(format!(
+                            "missing inline tool receipt at event {id}"
+                        )));
+                    }
+                }
+            } else {
+                // No question or publication intent was journaled before the
+                // crash. Neither tool can have taken effect without that record.
+                let reason = format!("{} interrupted before taking effect", call.tool);
+                let mut result = ToolResultEnvelope::cancelled(&reason);
+                result.model_content = reason;
+                result
+            };
+            EventStore::open(self.events_path())?.append(
+                super::controls::cancelled_tool_result(&call.agent, call.turn, &call.id, result)?,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

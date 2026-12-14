@@ -44,6 +44,15 @@ pub struct Target {
     pub agent: String,
 }
 
+/// Editable documents and the exact project they were read from.
+#[derive(Debug, Deserialize)]
+pub struct MemoryDocuments {
+    /// Effective Agent workspace to send back when editing or changing mode.
+    pub workspace: PathBuf,
+    /// Current files, independent of the Agent's frozen context.
+    pub documents: Vec<crate::MemoryDocument>,
+}
+
 /// An immutable command, kept intact until its durable receipt is confirmed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {

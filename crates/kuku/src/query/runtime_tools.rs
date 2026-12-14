@@ -670,7 +670,7 @@ pub(super) async fn execute(
         "delegate" => return agents::delegate(&session, agent, pending.turn, call),
         "send_message" => agents::send_message(&session, agent, pending.turn, call)?,
         "list_agents" => agents::list(&session, &call.args)?,
-        "update_memory" => return memory::execute(&session, pending, &call.args).await,
+        "update_memory" => return memory::execute(&session, pending, &call.id, &call.args).await,
         "ask_user" => {
             let args: crate::session::runtime::AskUser = serde_json::from_value(call.args.clone())
                 .map_err(|error| {
@@ -680,7 +680,7 @@ pub(super) async fn execute(
                 "runtime/question-pending.md",
                 minijinja::context! { optional => args.if_unanswered == crate::IfUnanswered::Skip },
             )?;
-            let request = session.request_question(
+            return session.request_question(
                 agent,
                 pending
                     .query
@@ -689,18 +689,8 @@ pub(super) async fn execute(
                 pending.turn,
                 &call.id,
                 args,
-            )?;
-            let receipt = serde_json::json!({
-                "id": request.id, "status": "pending", "if_unanswered": request.if_unanswered,
-                "deadline_ms": request.deadline_ms, "guidance": guidance.trim(),
-            });
-            let mut structured = serde_json::to_value(request)?;
-            structured["status"] = "pending".into();
-            return Ok(ToolResultEnvelope::ok(
-                "question submitted",
-                serde_json::to_string(&receipt)?,
-                structured,
-            ));
+                guidance.trim(),
+            );
         }
         _ => {
             return Err(Error::InvalidArgument(format!(

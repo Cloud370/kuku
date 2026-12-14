@@ -1070,6 +1070,8 @@ pub struct AgentView {
     pub cursor: u64,
     /// Selected agent's retractable deliveries in receipt order.
     pub pending_inputs: Vec<PendingInput>,
+    /// Queued question resolutions eligible for host activation across this Session.
+    pub pending_question_wakes: Vec<Receipt>,
 }
 
 /// Monetary usage across all retained Agents at one Session snapshot cursor.

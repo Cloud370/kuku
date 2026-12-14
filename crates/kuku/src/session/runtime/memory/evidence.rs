@@ -359,12 +359,14 @@ impl Session {
         address: &str,
         execution: u64,
         turn: u64,
+        tool_call_id: &str,
         request: MemoryRequest,
     ) -> Result<Option<MemoryUpdate>> {
         let session = self.clone();
         let address = address.to_owned();
+        let tool_call_id = tool_call_id.to_owned();
         tokio::task::spawn_blocking(move || {
-            session.update_memory_blocking(&address, execution, turn, request)
+            session.update_memory_blocking(&address, execution, turn, tool_call_id, request)
         })
         .await
         .map_err(std::io::Error::other)?
@@ -375,6 +377,7 @@ impl Session {
         address: &str,
         execution: u64,
         turn: u64,
+        tool_call_id: String,
         request: MemoryRequest,
     ) -> Result<Option<MemoryUpdate>> {
         request.validate()?;
@@ -494,6 +497,7 @@ impl Session {
             update,
             Decision::Agent {
                 execution,
+                tool_call_id,
                 suggest: request.suggest,
             },
         )

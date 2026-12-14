@@ -157,6 +157,7 @@ pub(crate) fn render_input(
             // tag in a pasted message must remain distinguishable from an envelope.
             if [
                 "<kuku_question_",
+                "<kuku_memory_update",
                 "<kuku_agent_message",
                 "<kuku_host_message",
                 "<kuku_external_event",

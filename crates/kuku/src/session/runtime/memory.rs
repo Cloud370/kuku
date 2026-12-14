@@ -159,6 +159,20 @@ impl Session {
         let workspace = configured_workspace
             .clone()
             .unwrap_or_else(|| self.inner.options.workspace.clone());
+        if let MemoryAction::Edit {
+            workspace: expected,
+            ..
+        }
+        | MemoryAction::SetMode {
+            workspace: expected,
+            ..
+        } = &action
+            && *expected != workspace
+        {
+            return Err(invalid(
+                "Agent workspace changed. Reopen memory before editing",
+            ));
+        }
         let store = self.memory_store(&workspace);
         let find = |id: &str, status| {
             let update = current.find(id, status)?;
@@ -168,7 +182,7 @@ impl Session {
             Ok(update)
         };
         let update = match action {
-            MemoryAction::SetMode { mode } => {
+            MemoryAction::SetMode { mode, .. } => {
                 store.set_mode(mode)?;
                 let mut state = self.inner.state.lock().unwrap();
                 self.commit(
@@ -187,6 +201,7 @@ impl Session {
                 before,
                 after,
                 version,
+                ..
             } => {
                 if scope == MemoryScope::Global && address != "main" {
                     return Err(invalid("private notes are managed from the main Agent"));
@@ -258,9 +273,9 @@ impl Session {
         mut update: MemoryUpdate,
         decision: Decision,
     ) -> Result<Option<MemoryUpdate>> {
-        let command = match &decision {
-            Decision::User(command) => Some(command.clone()),
-            Decision::Agent { .. } => None,
+        let (command, tool_call_id) = match &decision {
+            Decision::User(command) => (Some(command.clone()), None),
+            Decision::Agent { tool_call_id, .. } => (None, Some(tool_call_id.clone())),
         };
         let change = &update.change;
         let scope = change.edit.scope;
@@ -271,6 +286,7 @@ impl Session {
             let publication = Box::new(Publication {
                 address: address.to_owned(),
                 command: command.clone(),
+                tool_call_id: tool_call_id.clone(),
                 workspace: update.workspace.clone(),
                 scope,
                 id: id.clone(),
@@ -336,7 +352,7 @@ impl Session {
                 return Err(error);
             }
         }
-        self.memory_receipt(address, command, turn, Some(update.clone()))?;
+        self.memory_receipt(address, command, turn, tool_call_id, Some(update.clone()))?;
         Ok(Some(update))
     }
 
@@ -345,6 +361,7 @@ impl Session {
         address: &str,
         command: Option<Command>,
         turn: u64,
+        tool_call_id: Option<String>,
         update: Option<MemoryUpdate>,
     ) -> Result<()> {
         let mut state = self.inner.state.lock().unwrap();
@@ -354,6 +371,7 @@ impl Session {
                 address: address.into(),
                 command,
                 turn,
+                tool_call_id,
                 updates: update.into_iter().collect(),
             },
         )?;
@@ -403,14 +421,24 @@ impl Session {
         } else {
             None
         };
-        self.memory_receipt(&intent.address, command, intent.turn, update.clone())?;
+        self.memory_receipt(
+            &intent.address,
+            command,
+            intent.turn,
+            intent.tool_call_id,
+            update.clone(),
+        )?;
         Ok(update)
     }
 }
 
 enum Decision {
     User(Command),
-    Agent { execution: u64, suggest: bool },
+    Agent {
+        execution: u64,
+        tool_call_id: String,
+        suggest: bool,
+    },
 }
 
 /// Only one publication can be in flight. Its intent contains no copy of the note.
@@ -418,6 +446,7 @@ enum Decision {
 pub(super) struct Publication {
     address: String,
     command: Option<Command>,
+    tool_call_id: Option<String>,
     workspace: PathBuf,
     scope: MemoryScope,
     id: String,
@@ -495,6 +524,7 @@ mod tests {
             address: "main".into(),
             workspace,
             command: None,
+            tool_call_id: None,
             scope: MemoryScope::Project,
             id: "change".into(),
             turn: 1,

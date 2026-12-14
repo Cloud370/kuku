@@ -278,6 +278,7 @@ pub(super) enum Record {
     QuestionRequested {
         address: String,
         request: QuestionRequest,
+        guidance: String,
     },
     QuestionWaiting {
         address: String,
@@ -307,6 +308,7 @@ pub(super) enum Record {
     MemoryUpdated {
         address: String,
         turn: u64,
+        tool_call_id: Option<String>,
         updates: Vec<crate::memory::MemoryUpdate>,
         command: Option<Command>,
     },
@@ -360,6 +362,9 @@ pub(super) struct ManualCompaction {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct AgentState {
     pub(super) memory_versions: super::memory::Versions,
+    pub(super) memory_origin: Option<u64>,
+    #[serde(skip)]
+    pub(super) pending_memory: Option<(u64, Box<serde_json::Result<super::usage::MemoryPrelude>>)>,
     pub(super) snapshot: AgentSnapshot,
     pub(super) inbox: VecDeque<QueuedDelivery>,
     pub(super) accepted: Vec<QueuedDelivery>,
@@ -447,6 +452,8 @@ impl AgentState {
 pub(super) struct State {
     pub(super) memory_mode: crate::memory::MemoryMode,
     pub(super) memory_publication: Option<Box<super::memory::Publication>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) memory_rewinds: BTreeSet<String>,
     #[serde(skip)]
     pub(super) memory_command: Option<String>,
     pub(super) agents: BTreeMap<String, AgentState>,
@@ -472,6 +479,7 @@ pub(super) struct State {
     pub(super) script_permissions: BTreeMap<String, crate::query::PermissionRequest>,
     #[serde(default)]
     pub(super) recoverable_scripts: BTreeSet<(u64, String, String)>,
+    pub(super) inline_calls: Vec<super::recovery::InlineCall>,
 }
 
 impl State {
@@ -507,6 +515,12 @@ impl State {
             EventPayload::Unknown(data) => data["ts"].as_str(),
             _ => None,
         };
+        if let Record::MessageRewind { address, .. }
+        | Record::HistoryJump { address, .. }
+        | Record::CompactionReverted { address, .. } = &record
+        {
+            self.memory_rewinds.insert(address.clone());
+        }
         self.reduce_at(event.id, record, ts)
     }
 
@@ -537,10 +551,14 @@ impl State {
             }
             Record::MemoryUpdated {
                 address,
+                turn,
+                tool_call_id,
                 updates,
                 command,
-                ..
             } => {
+                if let Some(id) = tool_call_id {
+                    self.inline_receipt(event_id, "update_memory", &address, turn, &id);
+                }
                 let publication = self.memory_publication.take();
                 let agent = self.agent_mut(&address)?;
                 for update in updates {
@@ -582,6 +600,8 @@ impl State {
                     address.clone(),
                     AgentState {
                         memory_versions: Default::default(),
+                        memory_origin: None,
+                        pending_memory: None,
                         snapshot: AgentSnapshot {
                             address: address.clone(),
                             creation_event_id: event_id,
@@ -1178,7 +1198,16 @@ impl State {
                 self.agent_mut(&address)?.snapshot.last_error = Some(message.clone());
                 self.cleanup_failures.insert(address, message);
             }
-            Record::QuestionRequested { address, request } => {
+            Record::QuestionRequested {
+                address, request, ..
+            } => {
+                self.inline_receipt(
+                    event_id,
+                    "ask_user",
+                    &address,
+                    request.turn,
+                    &request.tool_call_id,
+                );
                 self.agent_mut(&address)?.snapshot.questions.push(request);
             }
             Record::QuestionWaiting { address, .. } => {
@@ -1297,6 +1326,7 @@ impl State {
             agents: self.snapshots(),
             cursor,
             pending_inputs: self.pending_inputs(address)?,
+            pending_question_wakes: self.pending_question_wakes(),
         })
     }
 

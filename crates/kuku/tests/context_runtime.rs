@@ -271,6 +271,188 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
     }
 }
 
+fn memory_notices(body: &Value) -> Vec<Value> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| {
+            m["content"]
+                .as_str()?
+                .strip_prefix("<kuku_memory_update>\n")
+        })
+        .map(|text| {
+            serde_json::from_str::<Value>(text.strip_suffix("\n</kuku_memory_update>").unwrap())
+                .unwrap()
+        })
+        .collect::<Vec<_>>()
+}
+
+#[tokio::test]
+async fn memory_changes_outlive_rewound_messages_and_hidden_tool_results() {
+    use kuku::memory::{MemoryAction, MemoryScope};
+
+    const GLOBAL: &str = "Use the private release alias.";
+    const PROJECT: &str = "Default to the debug package.";
+    const CHANGE: &str = "Please forget the project note: Default to the debug package.";
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut config, path) = options(&server, workspace.path(), data.path());
+    config.allow_memory_writes = true;
+    let session = Session::open(config.clone()).await.unwrap();
+    for address in ["main", "reader"] {
+        session
+            .create_agent(&format!("create-{address}"), address, agent())
+            .unwrap();
+    }
+    for (scope, text) in [
+        (MemoryScope::Global, GLOBAL),
+        (MemoryScope::Project, PROJECT),
+    ] {
+        session
+            .manage_memory(
+                text,
+                "main",
+                MemoryAction::Edit {
+                    workspace: workspace.path().canonicalize().unwrap(),
+                    scope,
+                    before: None,
+                    after: Some(text.into()),
+                    version: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let tool = server.mock_async(|when, then| {
+        when.method(POST).path(&path).matches(common::capture_http_request)
+            .matches(|request| {
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                body["messages"].as_array().unwrap().last().unwrap()["content"] == CHANGE
+            });
+        let call = json!({"id":"remove", "type":"function", "function":{
+            "name":"update_memory", "arguments":json!({"quote":CHANGE,"before":PROJECT,"text":null}).to_string()
+        }});
+        then.status(200).body(response(json!({"tool_calls":[call]}), "tool_calls"));
+    }).await;
+    let _answer = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"done"}), "stop"));
+        })
+        .await;
+    async fn send(session: &Session, address: &str, text: &str) {
+        session
+            .send(Input::new(format!("{address}-{text}"), address, text))
+            .unwrap();
+        idle(session, address).await;
+    }
+    send(&session, "main", "base").await;
+    send(&session, "reader", "base").await;
+    let main_point = session.history_points("main", u64::MAX, 1).pop().unwrap();
+    let reader_point = session.history_points("reader", u64::MAX, 1).pop().unwrap();
+    send(&session, "reader", "discard reader work").await;
+    send(&session, "main", CHANGE).await;
+    tool.assert_hits_async(1).await;
+    let memory = session.agent("main").unwrap().memory;
+    assert_eq!(
+        memory.updates.last().unwrap().change.edit.before.as_deref(),
+        Some(PROJECT)
+    );
+    session
+        .manage_memory(
+            "forget",
+            "main",
+            MemoryAction::Edit {
+                workspace: workspace.path().canonicalize().unwrap(),
+                scope: MemoryScope::Global,
+                before: Some(GLOBAL.into()),
+                after: None,
+                version: memory
+                    .supplied
+                    .iter()
+                    .find(|doc| doc.scope == MemoryScope::Global)
+                    .unwrap()
+                    .version
+                    .clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let id = session
+        .agent("main")
+        .unwrap()
+        .memory
+        .updates
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    let target = session.events(0, 256).unwrap().into_iter().find(|event|
+        matches!(&event.payload, EventPayload::MessageUser { text, .. } if text == CHANGE)
+    ).unwrap();
+    session
+        .rewind_message("rewind", "main", target.id, CHANGE, false)
+        .unwrap();
+    session
+        .jump_history("jump-reader", "reader", reader_point.event_id)
+        .unwrap();
+    let bases = common::take_http_requests(&path);
+    send(&session, "main", "revised").await;
+    send(&session, "reader", "revised").await;
+    let revised = common::take_http_requests(&path);
+    let expected = [
+        json!({"scope":"project","before":PROJECT,"after":null}),
+        json!({"scope":"global","before":GLOBAL,"after":null}),
+        json!({"scope":"global","before":null,"after":GLOBAL}),
+    ];
+    for (index, body) in revised.iter().enumerate() {
+        assert_eq!(body["tools"], bases[index]["tools"]);
+        assert!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .starts_with(bases[index]["messages"].as_array().unwrap())
+        );
+        assert!(!body["messages"].to_string().contains(CHANGE));
+        assert_eq!(memory_notices(body), expected[..2 - index]);
+    }
+    assert!(!revised[1].to_string().contains(GLOBAL));
+    session
+        .manage_memory("undo", "main", MemoryAction::Undo { id })
+        .await
+        .unwrap();
+    send(&session, "main", "admit undo").await;
+    session
+        .jump_history("jump-main", "main", main_point.event_id)
+        .unwrap();
+    config.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let session = Session::open(config).await.unwrap();
+    send(&session, "main", "resume").await;
+    send(&session, "main", "again").await;
+    let requests = common::take_http_requests(&path);
+    assert_eq!(3, requests.len());
+    for body in &requests {
+        assert_eq!(memory_notices(body), expected);
+    }
+    assert!(!requests[1]["messages"].to_string().contains("admit undo"));
+    assert_eq!(
+        1,
+        facts(
+            &session.events(0, 512).unwrap(),
+            "runtime.context_segment",
+            "main"
+        )
+        .len()
+    );
+    session.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn memory_save_correction_undo_and_forget_only_extend_the_wire_prefix() {
     use kuku::memory::{MemoryAction, MemoryScope};
@@ -355,6 +537,7 @@ async fn memory_save_correction_undo_and_forget_only_extend_the_wire_prefix() {
             "unrelated",
             "main",
             MemoryAction::Edit {
+                workspace: workspace.path().canonicalize().unwrap(),
                 scope: MemoryScope::Project,
                 before: None,
                 after: Some("EXTERNAL_ADDITION".into()),
@@ -365,6 +548,7 @@ async fn memory_save_correction_undo_and_forget_only_extend_the_wire_prefix() {
         .unwrap();
     other.close().await.unwrap();
     let manual = |after: Option<&str>| MemoryAction::Edit {
+        workspace: workspace.path().canonicalize().unwrap(),
         scope: MemoryScope::Global,
         before: Some(BEFORE.into()),
         after: after.map(str::to_owned),
@@ -443,22 +627,6 @@ async fn memory_save_correction_undo_and_forget_only_extend_the_wire_prefix() {
         assert_eq!("saved", receipt["status"], "{receipt}");
         assert_eq!(text, receipt["text"]);
     }
-    let notices = |body: &Value| {
-        body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|m| {
-                m["content"]
-                    .as_str()?
-                    .strip_prefix("<kuku_memory_update>\n")
-            })
-            .map(|text| {
-                serde_json::from_str::<Value>(text.strip_suffix("\n</kuku_memory_update>").unwrap())
-                    .unwrap()
-            })
-            .collect::<Vec<_>>()
-    };
     let expected = [
         json!({"scope":"project","before":NOTE,"after":REPLACE}),
         json!({"scope":"global","before":BEFORE,"after":AFTER}),
@@ -467,7 +635,10 @@ async fn memory_save_correction_undo_and_forget_only_extend_the_wire_prefix() {
     ];
     for (index, body) in requests.iter().enumerate() {
         assert!(!body.to_string().contains("EXTERNAL_ADDITION"));
-        assert_eq!(notices(body), &expected[1..1 + index.saturating_sub(3)]);
+        assert_eq!(
+            memory_notices(body),
+            &expected[1..1 + index.saturating_sub(3)]
+        );
     }
 
     // Only the explicit checkpoint may shorten history. It cannot revive a
@@ -486,7 +657,7 @@ async fn memory_save_correction_undo_and_forget_only_extend_the_wire_prefix() {
             .to_string()
             .contains("<kuku_checkpoint>")
     );
-    assert_eq!(notices(&requests[1]), expected);
+    assert_eq!(memory_notices(&requests[1]), expected);
 }
 
 #[tokio::test]
@@ -872,10 +1043,19 @@ async fn unprepared_catalog_does_not_freeze_the_first_model_request() {
         .unwrap()
         .append(EventPayload::Unknown(json!({
             "kind":"runtime.context_segment", "agent":"main", "catalog":catalog,
+            "workspace":workspace.path(),
+            "memory":[{"scope":"global","content":"UNPREPARED_MEMORY","entries":[],"version":"unconfirmed"}],
+            "memory_unavailable":["project"],
         })))
         .unwrap();
     std::fs::write(prompts.path().join("system.md"), "CURRENT_SYSTEM").unwrap();
-    let session = Session::open(original).await.unwrap();
+    let unopened = Session::read_view(&events_path, "main")
+        .unwrap()
+        .snapshot
+        .memory;
+    assert!(unopened.supplied.is_empty() && unopened.unavailable.is_empty());
+    let session = Session::open(original.clone()).await.unwrap();
+    assert_eq!(unopened, session.agent("main").unwrap().memory);
     session
         .send(Input::new("first", "main", "first request"))
         .unwrap();
@@ -889,6 +1069,94 @@ async fn unprepared_catalog_does_not_freeze_the_first_model_request() {
     let prepared = facts(&events, "runtime.step_prepared", "main");
     assert_eq!(1, prepared.len());
     assert_ne!(json!(orphan.id), prepared[0]["segment"]);
+
+    // A truncated successor cannot replace an already confirmed memory view.
+    let mut successor = facts(&events, "runtime.context_segment", "main")
+        .pop()
+        .unwrap();
+    successor["memory"] = json!([{"scope":"project","content":"UNPREPARED_MEMORY","entries":[],"version":"unconfirmed"}]);
+    successor["memory_unavailable"] = json!(["global"]);
+    EventStore::open(&events_path)
+        .unwrap()
+        .append(EventPayload::Unknown(successor))
+        .unwrap();
+    let session = Session::open(original).await.unwrap();
+    let memory = session.agent("main").unwrap().memory;
+    assert!(memory.supplied.is_empty() && memory.unavailable.is_empty());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn history_selects_the_confirmed_memory_prelude_before_another_request() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut original, path) = options(&server, workspace.path(), data.path());
+    let model = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path);
+            then.status(200)
+                .body(response(json!({"content":"done"}), "stop"));
+        })
+        .await;
+    let notes = kuku::session::global_memory_path(data.path());
+    std::fs::write(&notes, "- FIRST_VIEW\n").unwrap();
+    let session = Session::open(original.clone()).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    session.send(Input::new("one", "main", "first")).unwrap();
+    idle(&session, "main").await;
+    let first = session.agent("main").unwrap().memory;
+    let first_point = session.history_points("main", u64::MAX, 1).pop().unwrap();
+    std::fs::write(&notes, "- SECOND_VIEW\n").unwrap();
+    session
+        .configure_agent(
+            "tools",
+            "main",
+            AgentConfig {
+                tools: Some(Vec::new()),
+                ..agent()
+            },
+        )
+        .unwrap();
+    session.send(Input::new("two", "main", "second")).unwrap();
+    idle(&session, "main").await;
+    let second = session.agent("main").unwrap().memory;
+    let second_point = session.history_points("main", u64::MAX, 1).pop().unwrap();
+    assert!(first.supplied[0].content.contains("FIRST_VIEW"));
+    assert!(second.supplied[0].content.contains("SECOND_VIEW"));
+    std::fs::write(&notes, "- UNSEEN_EDIT\n").unwrap();
+    session
+        .jump_history("first-view", "main", first_point.event_id)
+        .unwrap();
+    assert_eq!(
+        first.supplied,
+        session.agent("main").unwrap().memory.supplied
+    );
+    let path = session.events_path().to_owned();
+    original.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    assert_eq!(
+        first.supplied,
+        Session::read_view(&path, "main")
+            .unwrap()
+            .snapshot
+            .memory
+            .supplied
+    );
+    let session = Session::open(original).await.unwrap();
+    assert_eq!(
+        first.supplied,
+        session.agent("main").unwrap().memory.supplied
+    );
+    session
+        .jump_history("second-view", "main", second_point.event_id)
+        .unwrap();
+    assert_eq!(
+        second.supplied,
+        session.agent("main").unwrap().memory.supplied
+    );
+    session.close().await.unwrap();
+    model.assert_hits_async(2).await;
 }
 
 #[tokio::test]
