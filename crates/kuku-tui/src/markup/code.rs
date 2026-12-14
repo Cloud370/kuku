@@ -138,7 +138,7 @@ impl CodeBlock {
 #[cfg(feature = "ui-lab")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CodeLayout {
-    Inset,
+    Framed,
     Numbered,
     Ruled,
 }
@@ -172,8 +172,6 @@ impl CodeLayout {
         let width = width.max(1);
         let numbered = self == Self::Numbered;
         let ruled = self == Self::Ruled;
-        let frame = CardFrame::open_code(width, if script && self == Self::Inset { 4 } else { 2 });
-        let room = frame.content_width();
         let limit = limit.saturating_add(1);
         let mut syntax = language
             .filter(|_| !text.is_empty())
@@ -193,6 +191,11 @@ impl CodeLayout {
             "json" => "JSON",
             name => name,
         };
+        if self == Self::Framed {
+            return flow_code(source, if script { "" } else { name }, width, limit);
+        }
+        let frame = CardFrame::open_code(width);
+        let room = frame.content_width();
         let label = shorten(name, room);
         let mut rows = Vec::new();
         let muted = Style::new().fg(MUTED);
@@ -218,14 +221,12 @@ impl CodeLayout {
                 line.push_span(Span::styled(format!("  {}", "─".repeat(fill)), edge));
             }
             rows.push(line);
-        } else if numbered || !script && !label.is_empty() {
+        } else {
             let mut heading = Line::from(Span::styled(label, muted));
             if numbered && count > 1 {
                 crate::theme::append_line_count(&mut heading, room, count);
             }
             rows.push(frame.line(heading));
-        } else if multiline {
-            rows.push(frame.line(Line::default()));
         }
         for line in body {
             if rows.len() >= limit {
@@ -248,6 +249,78 @@ impl CodeLayout {
         }
         rows
     }
+}
+
+/// Keep short commands on the text baseline. Multiline excerpts use a
+/// small set of widths so adjacent snippets align as more output arrives.
+#[cfg(feature = "ui-lab")]
+fn flow_code(
+    mut source: Vec<Line<'static>>,
+    language: &str,
+    width: usize,
+    limit: usize,
+) -> Vec<Line<'static>> {
+    use crate::theme::MUTED;
+    use unicode_width::UnicodeWidthStr;
+
+    if source.is_empty() {
+        return source;
+    }
+    let muted = Style::new().fg(MUTED);
+    if let [line] = source.as_mut_slice() {
+        let prefix = match language {
+            "" => String::new(),
+            "Bash" | "shell" | "sh" | "zsh" => {
+                let text = line.to_string();
+                if text.starts_with("$ ") || text.starts_with("# ") {
+                    String::new()
+                } else {
+                    "$ ".to_owned()
+                }
+            }
+            _ => format!("{language}   "),
+        };
+        if prefix.width() + line.width() <= width {
+            line.style.bg = None;
+            for span in &mut line.spans {
+                span.style.bg = None;
+            }
+            if !prefix.is_empty() {
+                line.spans.insert(0, Span::styled(prefix, muted));
+            }
+            return source;
+        }
+    }
+    let longest = source.iter().map(Line::width).max().unwrap_or_default();
+    let frame = [40, 72, 96]
+        .into_iter()
+        .take_while(|&size| size < width)
+        .map(CardFrame::new)
+        .find(|frame| longest <= frame.content_width())
+        .unwrap_or_else(|| CardFrame::new(width));
+    let mut rows = Vec::new();
+    if frame.bordered() {
+        rows.push(if language.is_empty() {
+            frame.border('╭', '╮')
+        } else {
+            let label =
+                crate::text::shorten(language, frame.title_width().min(frame.content_width()));
+            frame.title_line(Line::styled(label, muted))
+        });
+    }
+    let room = limit.saturating_sub(rows.len());
+    if room > 0 {
+        rows.extend(
+            wrap_bounded(source, frame.content_width(), room)
+                .into_iter()
+                .take(room)
+                .map(|line| frame.line(line)),
+        );
+    }
+    if frame.bordered() && rows.len() < limit {
+        rows.push(frame.border('╰', '╯'));
+    }
+    rows
 }
 
 fn source_line(

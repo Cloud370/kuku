@@ -269,13 +269,12 @@ fn prompts_are_continuous_and_replies_have_no_header_or_box() {
     for forbidden in ["助手", "可以查看思考过程", "工具调用", "╭─", "┌─"] {
         assert!(!page.contains(forbidden), "{forbidden}: {page}");
     }
-    assert!(page.contains("read_output") && page.contains("python3 -m unittest"));
+    assert!(page.contains("read_output") && page.contains("$ python3 -m unittest"));
 }
 
 #[test]
-fn opening_a_call_keeps_one_diagnostic_and_paints_the_entire_code_block() {
-    use crate::theme::{CODE_BACKGROUND, PANEL};
-    use ratatui::buffer::CellWidth;
+fn opening_a_call_separates_the_result_and_frames_only_the_source() {
+    use crate::theme::{BACKGROUND, CODE_BACKGROUND};
     let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
     let _ = screen(&mut lab, 146, 56);
     for _ in 0..5 {
@@ -301,19 +300,29 @@ fn opening_a_call_keeps_one_diagnostic_and_paints_the_entire_code_block() {
         for text in ["定位耗时断言", "部分完成", "read_output", "run_js"] {
             assert_eq!(section.matches(text).count(), 1, "{section}");
         }
-        assert!(pos("read_output") < source);
-        assert!(!section.contains(['╭', '╰', '│']), "{section}");
-        let left = width.saturating_sub(124) / 2;
-        assert_eq!(b[(left, head)].bg, PANEL);
-        assert_eq!(b[(left, pos("read_output"))].bg, PANEL);
-        assert!(next >= source + 6);
-        for y in source - 1..next - 1 {
-            let mut x = left;
-            while x < width - left {
-                let cell = &b[(x, y)];
-                assert_eq!(cell.bg, CODE_BACKGROUND, "width {width}, ({x}, {y})");
-                x += cell.cell_width().max(1);
-            }
+        let result = pos("read_output");
+        let start = source - 1;
+        let end = next - 2;
+        assert!(head + 1 < result && result + 1 < start && source < end);
+        for y in [head + 1, start - 1, end + 1] {
+            assert!(rows[y as usize].trim().is_empty(), "{section}");
+        }
+        let margin = width.saturating_sub(124) / 2;
+        for y in [head, result, source] {
+            assert_eq!(b[(margin, y)].bg, BACKGROUND);
+        }
+        let top = &rows[start as usize];
+        let left = top.find('╭').unwrap() as u16;
+        let right = left + top.matches('─').count() as u16 + 1;
+        assert!(left > margin && right < width - margin - 1);
+        assert_eq!(b[(right, start)].symbol(), "╮");
+        assert_eq!(b[(left, end)].symbol(), "╰");
+        assert_eq!(b[(right, end)].symbol(), "╯");
+        for y in source..end {
+            assert_eq!(b[(left, y)].symbol(), "│");
+            assert_eq!(b[(right, y)].symbol(), "│");
+            assert_eq!(b[(left + 1, y)].bg, CODE_BACKGROUND);
+            assert_eq!(b[(right + 1, y)].bg, BACKGROUND);
         }
     }
     let open = screen(&mut lab, 146, 56);

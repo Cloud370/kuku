@@ -32,10 +32,10 @@ impl CardFrame {
     }
 
     #[cfg(feature = "ui-lab")]
-    pub(crate) fn open_code(width: usize, inset: u16) -> Self {
+    pub(crate) fn open_code(width: usize) -> Self {
         Self {
             bordered: false,
-            padding: Padding::horizontal(usize::from(inset).min(width.saturating_sub(1) / 2) as u16),
+            padding: Padding::horizontal(2.min(width.saturating_sub(1) / 2) as u16),
             ..Self::new(width)
         }
     }

@@ -7,6 +7,7 @@ use crate::text::cap;
 use crate::theme::{MUTED, SURFACE_TEXT, WARNING};
 use crate::transcript::MAX_VISUAL_ROWS;
 use ratatui::style::{Color, Style};
+use ratatui::text::Line;
 use serde_json::Value;
 
 impl Tool {
@@ -103,6 +104,9 @@ impl Tool {
                 .program_preview()
                 .unwrap_or_else(|| command.invocation());
             if invocation != self.command_activity_title() || technical {
+                if !technical && !rows.is_empty() {
+                    rows.push(Row::plain(Line::default()));
+                }
                 text(&mut rows, &format!("$ {invocation}"), width, MUTED);
             }
         } else if self.script_source.is_empty()

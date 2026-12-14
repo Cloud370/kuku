@@ -281,7 +281,7 @@ impl Viewer {
         match self.style {
             TERMINAL => CodeLayout::Numbered,
             READER => CodeLayout::Ruled,
-            _ => CodeLayout::Inset,
+            _ => CodeLayout::Framed,
         }
     }
 
@@ -411,26 +411,10 @@ impl Viewer {
             } else {
                 ("·", TURN_RULE)
             };
-            let inset = open && self.style == FLOW;
-            let bg = if inset {
-                PANEL
-            } else if selected && !open {
-                FOCUS
-            } else {
-                BACKGROUND
-            };
+            let bg = if selected && !open { FOCUS } else { BACKGROUND };
             page.mark(Target::Call(r.key.clone()));
             let technical = self.style == TERMINAL;
-            let mut line = if open && matches!(tool.name(), "run_js" | "run_command") && !technical
-            {
-                detail_heading(tool, page.width)
-            } else {
-                action(
-                    tool,
-                    page.width,
-                    technical && !(open && tool.name() == "run_command"),
-                )
-            };
+            let mut line = action(tool, page.width, technical, open);
             if problem || running {
                 let state = if problem {
                     status.to_string()
@@ -444,16 +428,7 @@ impl Viewer {
                         Style::new().fg(SURFACE_TEXT),
                     );
                 }
-                let gap = if inset {
-                    page.width
-                        .saturating_sub(line.width() + Line::raw(&state).width())
-                } else {
-                    3
-                };
-                line.push_span(Span::styled(
-                    format!("{}{state}", " ".repeat(gap)),
-                    Style::new().fg(ink),
-                ));
+                line.push_span(Span::styled(format!("   {state}"), Style::new().fg(ink)));
             }
             let marker = if open {
                 "⌄"
@@ -464,11 +439,10 @@ impl Viewer {
             };
             page.row(marker, if selected { ACCENT } else { ink }, line, bg);
             if open {
-                let width = if inset {
-                    page.width
-                } else {
-                    page.width.saturating_sub(2).max(1)
-                };
+                let width = page.width.saturating_sub(2).max(1);
+                if self.style == FLOW {
+                    page.space();
+                }
                 let action = self
                     .actions
                     .iter()
@@ -478,28 +452,18 @@ impl Viewer {
                     if let Some(index) = row.script_detail.and_then(|part| part.action()) {
                         page.mark(Target::Action(r.key.clone(), index));
                     }
-                    if inset {
-                        page.row("", MUTED, row.line, PANEL);
-                    } else {
-                        page.detail(row.line, width);
-                    }
+                    page.detail(row.line, width);
                 }
                 let (source, _) = tool.script_input();
                 if !source.is_empty() {
-                    let width = if inset {
-                        usize::from(page.area.width)
-                    } else {
-                        width
-                    };
+                    if self.style == FLOW {
+                        page.space();
+                    }
                     for line in
                         self.code_layout()
                             .script(source, width, super::super::MAX_VISUAL_ROWS)
                     {
-                        if inset {
-                            page.lines.push(line);
-                        } else {
-                            page.detail(line, width);
-                        }
+                        page.detail(line, width);
                     }
                 }
                 page.space();
@@ -703,29 +667,22 @@ const FLOW: u8 = 1;
 const TERMINAL: u8 = 2;
 const READER: u8 = 3;
 
-fn detail_heading(tool: &Tool, width: usize) -> Line<'static> {
-    let title = tool.inline_target();
-    if title.is_empty() || title == tool.name() {
-        return Line::styled(tool.name().to_owned(), emphasis(SURFACE_TEXT));
-    }
-    let title = shorten_middle(&single_line(cap(title, 512)), width);
-    let mut heading = Line::from(Span::styled(title, emphasis(SURFACE_TEXT)));
-    if heading.width() + tool.name().len() + 3 <= width {
-        heading.push_span(Span::styled(
-            format!("   {}", tool.name()),
-            Style::new().fg(MUTED),
-        ));
-    }
-    heading
-}
-
-fn action(tool: &Tool, width: usize, technical: bool) -> Line<'static> {
-    let program = technical.then(|| tool.program_preview()).flatten();
+fn action(tool: &Tool, width: usize, technical: bool, open: bool) -> Line<'static> {
+    let program = (technical && !open)
+        .then(|| tool.program_preview())
+        .flatten();
     let target = program.as_deref().unwrap_or_else(|| tool.inline_target());
+    let subject = if open && matches!(tool.name(), "run_js" | "run_command") {
+        emphasis(SURFACE_TEXT)
+    } else if technical {
+        Style::new().fg(SURFACE_TEXT)
+    } else {
+        Style::new().fg(MUTED)
+    };
     if !technical && tool.name() == "run_command" {
         return Line::styled(
             shorten_middle(&single_line(cap(target, 512)), width),
-            Style::new().fg(MUTED),
+            subject,
         );
     }
     let title = if technical || tool.name() == "run_js" {
@@ -759,10 +716,7 @@ fn action(tool: &Tool, width: usize, technical: bool) -> Line<'static> {
             &single_line(cap(target, 512)),
             width.saturating_sub(line.width()),
         );
-        line.push_span(Span::styled(
-            target,
-            Style::new().fg(if technical { SURFACE_TEXT } else { MUTED }),
-        ));
+        line.push_span(Span::styled(target, subject));
     }
     line
 }
