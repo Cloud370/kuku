@@ -2,15 +2,13 @@
 
 ## Status and reading contract
 
-This is the canonical target for the rewrite, not shipped behavior. Existing guides and code describe the current release.
-
-Read this page first, then only task-relevant code and [Evolution](evolution.md). Keep this page under 100 lines and replace superseded decisions instead of appending discussion history. English is canonical; keep the Chinese structure aligned. Documentation approval does not start implementation.
+This page defines the target. Guides and code describe shipped behavior. Read this page first, then only task-relevant code and [Evolution](evolution.md). Keep it under 100 lines, replace superseded decisions and mirror the English source in Chinese. Documentation approval alone does not start implementation.
 
 ## Product and design test
 
 kuku is an **embeddable, file-native Rust Agent SDK with a usable default Harness**. A small, complete execution runtime supports interactive work, independent subagents, Teams, and event-driven long-running work. Embedded callers use the public SDK directly. For the interactive product, the server owns execution through that SDK and the CLI and TUI use a common client protocol. [Interactive clients](interactive-clients.md)
 
-Give reliability, low resource use, and low human/model cognitive cost equal weight. A mechanism needs a concrete job and one owner. The default Harness supplies working prompts, tools, model selection, and delegation; callers need not assemble an agent platform. Custom Harnesses choose recipients, context, scheduling, and work completion through explicit SDK operations, without replacing persistence, authorization, or execution.
+**High performance, low resource use, reliability and ease of use for people and models are core requirements.** Prioritize first paint, keystroke response and large Session recovery on slow storage. Keep work proportional to new or requested data. Each mechanism needs a concrete job and one owner. The default Harness supplies prompts, tools, model selection and delegation. Custom Harnesses control recipients, context, scheduling and completion through the SDK while preserving persistence, authorization and execution.
 
 The default Harness follows the user’s intended stage of work, including exploration, drafts and delivery. Evaluation callers own benchmark budgets, scoring and unattended scheduling. A normal turn follows the conversation and tool results to completion. A caller with an execution budget can enforce it independently.
 
@@ -66,7 +64,8 @@ Resolve the input limit at each new request from the configured route's availabl
 - Define durable barriers before acknowledging input, dispatching effects, and confirming results. Save referenced output before confirming its reference. Recovery reconstructs facts, not suspended async stacks. Unknown effects are not automatically repeated; persistence failure stops dependent work. Record necessary facts, not every internal transition.
 - Stream tool output with bounded buffers and explicit quotas. First model admission uses a rule-based structured summary or bounded fallback with readable references and visible filtering/incompleteness. Preserve that exact view. Short calls and Jobs share execution/output; later Job completion is not a second result for the original ToolCall. No hidden command rewriting, global shell hooks, or default summarizer LLM.
 - Provide one bounded output reader for summary/range/search/incremental access; UI reads do not consume model output. Retain references for their promised lifetime, not OS temporary-file expiry. Do not introduce a generic Artifact platform.
-- **Submitted provider-visible prefixes stay immutable within a context segment.** Store admitted content once and reference it, rather than copying full history per Step. Never rerender history from today's templates/config/files or retroactively prune admitted results. Capacity or incompatible changes use a committed successor segment and recorded handoff. Cache reuse remains a first-class goal, not a reason to force shared Agent histories or promise provider cache retention.
+- **Maximize prefix reuse for each Agent across Steps, Turns and reopens.** Within a segment the submitted system instructions, tools, prelude and admitted history are immutable. Store admitted content once. Never regenerate it from changed templates, configuration or files, or prune earlier results. Append relevant changes at the end. Routine memory writes, catalog refreshes and background activity must preserve the reusable prefix, including across segment boundaries.
+- Rebuild only when keeping the prefix would violate a constraint such as capacity, protocol compatibility or access scope. Commit the successor segment, reason and any handoff. Preserve the longest valid prefix and verify the reset. A new segment alone never justifies invalidation. Providers control cache retention. Agents keep independent histories. [Performance and cache checks](../contributing/testing.md#performance-and-cache-checks)
 
 The default Harness learns durable coding guidance asynchronously from attributed evidence. Keep editable Markdown, preserve unrelated bytes and expose the entries supplied to each Agent, their sources and reversible changes. Recheck mutable facts against the current workspace. Keep private preferences scoped, separate learning from foreground execution and preserve frozen request history.
 
@@ -75,7 +74,7 @@ The default Harness learns durable coding guidance asynchronously from attribute
 Questions belong to the asking Agent and its original work. Allow independent work while a question is open. At a dependency, wait for a decision or use an explicitly permitted first choice after the response window. An optional question may outlive delivery. Admit each reply once at a safe boundary. Preserve drafts and keep assumptions, replies and authorization distinct. Persist request, action and reply correlation. Resume only a matching live request after revalidation. Never infer approval or replay arbitrary in-flight processes.
 
 Distinguish waiting, canceling current execution, and closing live resources. Cancellation stops new dispatch and cleans up owned work; asynchronous close awaits cleanup and durable writes and reports failures. Reopening restores pending facts for explicit Harness scheduling. Timers, external event intake, cross-Session assistant routing, and outgoing delivery policies belong to the Harness/host.
-Bound model requests, tool processes, inbox admission, output, and observer queues separately. Dormant Agents need no polling model calls, dedicated OS threads/processes, or permanent full-history copies. Share immutable assets and suitable clients; keep only needed active context. Waiting for a person consumes no model-execution slot. Measure local memory/I/O separately from cache-aware model cost and user-visible latency.
+Bound model requests, tool processes, inbox admission, output and observer queues separately. Dormant Agents need no polling, dedicated OS threads or processes, or permanent full-history copies. Share immutable assets and suitable clients. Waiting for a person consumes no model-execution slot. Background work must leave capacity for interactive work and have bounded cost even on a cache miss.
 
 ## Workspace, trust, and scope
 
@@ -91,7 +90,7 @@ Do not start with all-plugin composition, hot-swappable loops, generic event mid
 
 **Support only the current version of kuku.** Design SDK APIs, CLI commands, tool schemas, HTTP and streaming protocols, addresses, configuration and Session formats without backward compatibility constraints. Replace superseded behavior directly. Omit legacy aliases, compatibility wrappers, fallback readers, dual writes and migration code for older versions.
 
-Remove the old implementation and any code or dependencies it leaves unused in the same change. Update in-tree callers, prompts, examples, tests and documentation together. Preserve coverage of current behavior, user files and verification evidence. The SDK stages and acceptance conditions live in [Evolution](evolution.md#delivery-plan-public-sdk-execution-slice).
+Keep the SDK independently embeddable. Isolate client, platform and optional integration dependencies in their owning layers. [Review dependency costs](../contributing/code-style.md#dependencies) and remove superseded code and unused dependencies in the same change. Update callers, prompts, examples, tests and documentation together. Preserve user files, verification evidence and coverage of current behavior. [SDK delivery stages](evolution.md#delivery-plan-public-sdk-execution-slice)
 
 Deliver real single-Agent work through the public SDK and a thin CLI first, then early independent Agents using different providers, then durable waiting and small external-orchestration examples. Choose a few mature benchmark cases with their original verifiers, plus focused contract tests. Do not build a benchmark platform or demand an architecture-proof phase before useful execution.
 
