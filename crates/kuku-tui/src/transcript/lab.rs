@@ -1,6 +1,7 @@
 //! A local view over the same transcript reducer as the normal client.
 //! Playback has no transport. The live path can change view state only.
 mod colors;
+mod draft;
 mod layout;
 mod scenes;
 #[cfg(test)]
@@ -40,6 +41,7 @@ struct Replay {
     scenes: Vec<Scene>,
     index: usize,
     transcript: Transcript,
+    draft: draft::Draft,
     cursor: usize,
     deadline: Option<Instant>,
     search: Option<Search>,
@@ -67,6 +69,7 @@ impl Replay {
             scenes,
             index,
             transcript: Transcript::default(),
+            draft: draft::Draft::default(),
             cursor: 0,
             deadline: None,
             search: None,
@@ -183,7 +186,7 @@ impl Lab {
             } else {
                 Some(Locale::Zh.using(|| Replay::new(id, frame))?)
             },
-            view: Viewer::new(style, live),
+            view: Viewer::new(style),
             address: None,
             locale: Locale::Zh,
             colors: colors::Colors::default(),
@@ -217,6 +220,11 @@ impl Lab {
     fn sample_input(&mut self, input: &Event) -> bool {
         use KeyCode::*;
         let r = self.replay.as_mut().unwrap();
+        if r.search.is_none() && !self.colors.compare && r.draft.input(input) {
+            r.deadline = None;
+            self.help = false;
+            return true;
+        }
         let key = match input {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 if k.code == Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
@@ -302,6 +310,11 @@ impl Lab {
             return true;
         }
         match key {
+            Char('e') => {
+                r.draft.focused = true;
+                self.help = false;
+                r.deadline = None;
+            }
             Esc if self.help => self.help = false,
             Char('?') => {
                 self.help = !self.help;
@@ -352,6 +365,10 @@ impl Lab {
                 self.locale.using(|| r.seek(cursor));
                 self.view.invalidate();
             }
+            Up | Down if !self.colors.compare && self.view.can_select() => {
+                r.deadline = None;
+                self.view.key(if key == Up { BackTab } else { Tab }, None);
+            }
             _ => {
                 r.deadline = None;
                 self.view.key(key, Some(&mut r.transcript));
@@ -367,11 +384,6 @@ impl Lab {
                     KeyCode::Char('c') if key.modifiers == KeyModifiers::ALT => self.colors.cycle(),
                     KeyCode::Char('t') if key.modifiers == KeyModifiers::ALT => {
                         self.colors.switch_light()
-                    }
-                    KeyCode::Char('i')
-                        if key.modifiers == KeyModifiers::ALT && self.view.style != 0 =>
-                    {
-                        self.view.key(KeyCode::Char('i'), None)
                     }
                     KeyCode::F(8) => self.view.change(self.view.style % 3 + 1),
                     KeyCode::F(9) => self.view.change(0),
@@ -452,7 +464,7 @@ impl Lab {
             if self.colors.compare {
                 let r = self.replay.as_mut().expect("offline comparison");
                 self.colors
-                    .board(frame, &mut self.view, &mut r.transcript, &mut self.buttons);
+                    .board(frame, &mut self.view, r, &mut self.buttons);
             } else {
                 self.draw(frame);
                 self.colors
@@ -544,7 +556,15 @@ impl Lab {
             return;
         }
 
-        self.view.draw(frame, content, &mut r.transcript);
+        r.draw_body(frame, content, &mut self.view);
+        if r.draft.focused {
+            frame.render_widget(
+                Paragraph::new(format!("  {}", t.lab_editing()))
+                    .style(Style::new().fg(MUTED).bg(SIDEBAR)),
+                foot,
+            );
+            return;
+        }
         if self.help {
             let mode = if self.colors.light {
                 t.lab_light()
@@ -561,10 +581,10 @@ impl Lab {
                 (Char(']'), "[]", t.lab_step()),
                 (Char('r'), "R", t.lab_replay()),
                 (Char('/'), "/", t.lab_find()),
-                (Tab, "Tab", t.lab_select()),
+                (Tab, "↑↓/Tab", t.lab_select()),
                 (Enter, "Enter", t.lab_inspect()),
                 (Char('a'), "A", self.view.all_label()),
-                (Char('i'), "I", t.lab_io()),
+                (Char('e'), "E", t.lab_try_draft()),
                 (Char('p'), "P", t.lab_compare()),
                 (Char('t'), "T", mode),
                 (Char('d'), "D", self.colors.depth_label()),

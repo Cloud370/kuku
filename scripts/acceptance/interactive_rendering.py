@@ -32,18 +32,30 @@ def ui_lab(client):
         # Only Flow has hidden the inline Terminal preview. Wait for its hit targets.
         screen = terminal.expect("provide exactly one", also=("运行报告测试",),
                                  absent=("tools.search_text", "test_parse ... ok"))["screen"]
+        def line_of(screen, marker):
+            return next(i for i, line in enumerate(screen.splitlines()) if marker in line)
+
         terminal.click_text(screen, "run_js")
-        detail = terminal.expect("matches.output_ref", also=("查看输出",))["screen"]
+        detail = terminal.expect("matches.output_ref", also=("provide exactly one", "试写消息"))["screen"]
+        for marker in ("定位耗时断言", "试写消息"):
+            assert line_of(screen, marker) == line_of(detail, marker), detail
         for label in ("定位耗时断言", "部分完成", "provide exactly one"):
             assert detail.count(label) == 1, detail
-        terminal.click_text(detail, "查看输出")
-        output = terminal.expect("invalid argument", also=("查看输入",),
-                                 absent=("matches.output_ref",))["screen"]
-        assert output.count("provide exactly one") == 1, output
-        terminal.press("i")
-        terminal.expect("matches.output_ref", absent=("invalid argument",))
+        assert line_of(detail, "provide exactly one") < line_of(detail, "tools.search_text")
         terminal.press("\r")
-        terminal.expect("provide exactly one", absent=("matches.output_ref",))
+        closed = terminal.expect("provide exactly one", absent=("matches.output_ref",))["screen"]
+        assert line_of(screen, "定位耗时断言") == line_of(closed, "定位耗时断言")
+        terminal.click_text(closed, "按用例汇总失败项")
+        second = terminal.expect("tools.read_file", absent=("matches.output_ref",))["screen"]
+        terminal.click_text(second, "定位耗时断言")
+        both = terminal.expect("matches.output_ref", also=("tools.read_file",))["screen"]
+        assert line_of(second, "定位耗时断言") == line_of(both, "定位耗时断言")
+        assert line_of(both, '"total"') < line_of(both, "tools.read_file")
+        terminal.click_text(both, "试写消息")
+        terminal.expect("Enter 换行")
+        terminal.type("offline i/q 321")
+        terminal.press("\x1b")
+        terminal.expect("offline i/q 321", absent=("Enter 换行",))
         terminal.press("/stream\r")
         terminal.expect("DictReader")
         terminal.press("r ")
@@ -71,11 +83,7 @@ def ui_lab(client):
         with call.streaming_text(first, last):
             terminal.expect("Midstream text")
             terminal.press("\x1b[21~")
-            terminal.expect("tools.read_file", also=("tests.csv", "Alt+I"))
-            terminal.press("\x1bi")
-            terminal.expect("retry,failed,600", absent=("tools.read_file",))
-            terminal.press("\x1bi")
-            terminal.expect("tools.read_file", also=("tests.csv",))
+            terminal.expect("tools.read_file", also=("tests.csv", "retry,failed,600"))
             terminal.press("\x1bc")
             terminal.expect("Alt+C Graphite", also=("Midstream text",))
             terminal.press("\x1bt")

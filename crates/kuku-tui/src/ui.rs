@@ -147,13 +147,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &mut App, activity_frame: Activi
     } else {
         MUTED
     };
-    let mut composer = Block::new().style(surface());
-    if area.width >= 4 {
-        composer = composer
-            .borders(Borders::LEFT)
-            .border_style(Style::default().fg(composer_edge))
-            .padding(padding);
-    }
+    let composer = composer_block(area, composer_edge);
     let composer_content = composer.inner(area);
     let content_width = usize::from(composer_content.width);
     let hint_limit = if content_width >= 70 {
@@ -1293,7 +1287,18 @@ fn render_editor(
     render_editor_view(frame, area, view, focused, placeholder);
 }
 
-fn render_editor_view(
+pub(crate) fn composer_block(area: Rect, edge: ratatui::style::Color) -> Block<'static> {
+    let mut composer = Block::new().style(surface());
+    if area.width >= 4 {
+        composer = composer
+            .borders(Borders::LEFT)
+            .border_style(Style::new().fg(edge))
+            .padding(composer_padding(area));
+    }
+    composer
+}
+
+pub(crate) fn render_editor_view(
     frame: &mut Frame<'_>,
     area: Rect,
     view: EditorView,

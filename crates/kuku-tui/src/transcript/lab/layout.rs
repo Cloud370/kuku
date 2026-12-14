@@ -8,7 +8,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use super::super::{Body, Key, Record, ScriptDetail, Tool, ToolDetails, Transcript, turn_summary};
+use super::super::{Body, Key, Record, Tool, ToolDetails, Transcript, turn_summary};
 use crate::i18n::{Locale, ui};
 use crate::markup::{conversation_markdown, file_source, render_literal, wrap};
 use crate::text::{cap, shorten_middle, single_line};
@@ -34,11 +34,19 @@ impl Scroll {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Target {
     Call(Key),
-    Section(Key, ScriptDetail),
+    Action(Key, usize),
     Group(Vec<Key>),
+}
+
+// A disclosure changes the lines below its header. Preserve its screen row
+// even if the old viewport was following the end of the conversation.
+struct Pin {
+    target: Target,
+    offset: Option<usize>,
+    opening: bool,
 }
 
 struct Doc {
@@ -52,29 +60,27 @@ struct Doc {
 #[derive(Default)]
 pub(super) struct Viewer {
     pub style: u8,
-    live: bool,
     main: Scroll,
     hits: Vec<(Rect, Target)>,
-    calls: Vec<(Key, ScriptDetail)>,
+    calls: Vec<Key>,
     selected: Option<Key>,
-    section: Option<(Key, ScriptDetail)>,
+    actions: Vec<(Key, usize)>,
     expanded: Vec<Key>,
     all: bool,
-    reveal: bool,
+    pin: Option<Pin>,
     docs: VecDeque<Doc>,
 }
 
 impl Viewer {
-    pub fn new(style: u8, live: bool) -> Self {
+    pub fn new(style: u8) -> Self {
         Self {
             style,
-            live,
             ..Self::default()
         }
     }
 
     pub fn reset(&mut self) {
-        *self = Self::new(self.style, self.live);
+        *self = Self::new(self.style);
     }
 
     pub fn invalidate(&mut self) {
@@ -83,7 +89,9 @@ impl Viewer {
 
     pub fn change(&mut self, style: u8) {
         self.style = style;
-        self.reveal = self.selected.is_some();
+        if let Some(key) = self.selected.clone() {
+            self.pin(Target::Call(key), false);
+        }
         self.hits.clear();
         self.main.top = None;
         self.invalidate();
@@ -91,6 +99,7 @@ impl Viewer {
 
     pub fn follow(&mut self) {
         self.main.top = None;
+        self.pin = None;
         self.selected = None;
     }
 
@@ -106,23 +115,33 @@ impl Viewer {
         self.all ^ self.expanded.contains(key)
     }
 
-    fn section(&self, key: &Key, initial: ScriptDetail) -> ScriptDetail {
-        self.section
-            .as_ref()
-            .filter(|(k, _)| k == key)
-            .map_or(initial, |(_, section)| *section)
+    fn pin(&mut self, target: Target, opening: bool) {
+        let offset = self
+            .hits
+            .iter()
+            .find(|(_, t)| *t == target)
+            .map(|(r, _)| usize::from(r.y.saturating_sub(self.main.area.y)));
+        self.pin = Some(Pin {
+            target,
+            offset,
+            opening,
+        });
     }
 
-    fn focus(&mut self, key: Key, open: bool) {
-        if open {
+    pub fn can_select(&self) -> bool {
+        self.style != 0 && !self.calls.is_empty()
+    }
+
+    fn focus(&mut self, key: Key, toggle: bool) {
+        if toggle {
             if let Some(i) = self.expanded.iter().position(|k| *k == key) {
                 self.expanded.remove(i);
             } else {
                 self.expanded.push(key.clone());
             }
         }
+        self.pin(Target::Call(key.clone()), toggle && self.open(&key));
         self.selected = Some(key);
-        self.reveal = true;
     }
 
     pub fn live_mouse(&mut self, m: &MouseEvent) -> bool {
@@ -141,19 +160,18 @@ impl Viewer {
             if let Some((_, target)) = self.hits.iter().find(|(area, _)| area.contains(point)) {
                 match target.clone() {
                     Target::Call(key) => self.focus(key, true),
-                    Target::Section(key, part) => {
-                        self.selected = Some(key.clone());
-                        let next = if matches!(part, ScriptDetail::Action(_))
-                            && self.section.as_ref() == Some(&(key.clone(), part))
-                        {
-                            ScriptDetail::Source
-                        } else {
-                            part
-                        };
-                        self.section = Some((key, next));
+                    Target::Action(key, index) => {
+                        let open = !self.actions.contains(&(key.clone(), index));
+                        self.actions.retain(|(k, _)| k != &key);
+                        if open {
+                            self.actions.push((key.clone(), index));
+                        }
+                        self.pin(Target::Action(key.clone(), index), open);
+                        self.selected = Some(key);
                     }
                     Target::Group(keys) => {
                         let expand = !keys.iter().all(|k| self.open(k));
+                        self.pin(Target::Group(keys.clone()), expand);
                         self.expanded.retain(|k| !keys.contains(k));
                         if expand != self.all {
                             self.expanded.extend(keys);
@@ -196,21 +214,15 @@ impl Viewer {
     }
 
     fn active(&self) -> Option<&Key> {
+        let mut visible = self.hits.iter().filter_map(|(_, target)| match target {
+            Target::Call(key) | Target::Action(key, _) => Some(key),
+            Target::Group(_) => None,
+        });
         self.selected
             .as_ref()
-            .or_else(|| self.calls.last().map(|(key, _)| key))
-    }
-
-    fn toggle_section(&mut self, key: &Key) {
-        let Some((_, initial)) = self.calls.iter().find(|(k, _)| k == key) else {
-            return;
-        };
-        let next = if self.section(key, *initial) == ScriptDetail::Return {
-            ScriptDetail::Source
-        } else {
-            ScriptDetail::Return
-        };
-        self.section = Some((key.clone(), next));
+            .or_else(|| visible.clone().find(|k| self.open(k)))
+            .or_else(|| visible.next())
+            .or_else(|| self.calls.first())
     }
 
     pub fn key(&mut self, key: KeyCode, native: Option<&mut Transcript>) {
@@ -219,25 +231,18 @@ impl Viewer {
             .unwrap_or(1)
             .max(1);
         match key {
-            Char('i') if self.style != 0 => {
-                if let Some(key) = self.active().cloned() {
-                    self.toggle_section(&key);
-                    let expand = !self.open(&key);
-                    self.focus(key, expand);
-                }
-            }
             Tab | BackTab if self.style != 0 && !self.calls.is_empty() => {
                 let index = self
                     .calls
                     .iter()
-                    .position(|(k, _)| Some(k) == self.selected.as_ref());
+                    .position(|k| Some(k) == self.selected.as_ref());
                 let n = self.calls.len();
                 let i = if key == Tab {
                     index.map_or(0, |i| (i + 1) % n)
                 } else {
                     index.map_or(n - 1, |i| (i + n - 1) % n)
                 };
-                self.focus(self.calls[i].0.clone(), false);
+                self.focus(self.calls[i].clone(), false);
             }
             Enter if self.style != 0 => {
                 if let Some(k) = self.active() {
@@ -250,9 +255,11 @@ impl Viewer {
                 {
                     self.all = native.toggle_details();
                 } else {
+                    if let Some(key) = self.active().cloned() {
+                        self.pin(Target::Call(key), !self.all);
+                    }
                     self.all = !self.all;
                     self.expanded.clear();
-                    self.reveal = true;
                 }
             }
             _ => {
@@ -314,14 +321,15 @@ impl Viewer {
             .collect();
         self.calls = records
             .iter()
-            .filter_map(|r| r.tool().map(|tool| (r.key.clone(), tool.initial_part())))
+            .filter(|r| r.tool().is_some())
+            .map(|r| r.key.clone())
             .collect();
-        self.expanded
-            .retain(|k| self.calls.iter().any(|(key, _)| key == k));
+        self.actions.retain(|(k, _)| self.calls.contains(k));
+        self.expanded.retain(|k| self.calls.contains(k));
         if self
             .selected
             .as_ref()
-            .is_some_and(|k| !self.calls.iter().any(|(key, _)| key == k))
+            .is_some_and(|k| !self.calls.contains(k))
         {
             self.selected = None;
         }
@@ -341,8 +349,7 @@ impl Viewer {
             self.activity(&mut page, group);
             rest = tail;
         }
-        page.display(frame, &mut self.main, &mut self.hits, self.reveal);
-        self.reveal = false;
+        page.display(frame, &mut self.main, &mut self.hits, self.pin.take());
     }
 
     fn activity(&self, page: &mut Page, group: &[&Record]) {
@@ -350,7 +357,7 @@ impl Viewer {
         if reader {
             let expanded = group.iter().all(|r| self.open(&r.key));
             let keys = group.iter().map(|r| r.key.clone()).collect();
-            page.mark(Target::Group(keys), false);
+            page.mark(Target::Group(keys));
             let title = if expanded {
                 ui().lab_close()
             } else {
@@ -392,12 +399,13 @@ impl Viewer {
                 ("·", TURN_RULE)
             };
             let bg = if selected && !open { FOCUS } else { BACKGROUND };
-            if reader && open {
-                page.space();
-            }
-            page.mark(Target::Call(r.key.clone()), selected);
+            page.mark(Target::Call(r.key.clone()));
             let technical = self.style == TERMINAL;
-            let mut line = action(tool, page.width, technical);
+            let mut line = action(
+                tool,
+                page.width,
+                technical && !(open && tool.name() == "run_command"),
+            );
             if problem || running {
                 let state = if problem {
                     status.to_string()
@@ -423,11 +431,14 @@ impl Viewer {
             page.row(marker, if selected { ACCENT } else { ink }, line, bg);
             if open {
                 let width = page.width.saturating_sub(2).max(1);
-                let part = self.section(&r.key, tool.initial_part());
-                let shortcut = if self.live { "Alt+I" } else { "I" };
-                for row in tool.inline_rows(width, part, technical, shortcut) {
-                    if let Some(part) = row.script_detail {
-                        page.mark(Target::Section(r.key.clone(), part), false);
+                let action = self
+                    .actions
+                    .iter()
+                    .find(|(k, _)| k == &r.key)
+                    .map(|(_, i)| *i);
+                for row in tool.inline_rows(width, technical, action) {
+                    if let Some(index) = row.script_detail.and_then(|part| part.action()) {
+                        page.mark(Target::Action(r.key.clone(), index));
                     }
                     page.detail(row.line, width);
                 }
@@ -691,36 +702,37 @@ struct Page {
     width: usize,
     lines: Vec<Line<'static>>,
     markers: Vec<(usize, Target)>,
-    focus: Option<usize>,
+}
+
+pub(super) fn column(mut area: Rect, style: u8) -> Rect {
+    let max = match style {
+        FLOW => 124,
+        TERMINAL => 160,
+        READER => 94,
+        _ => area.width,
+    };
+    let margin = area.width.saturating_sub(max) / 2;
+    area.x += margin;
+    area.width -= margin * 2;
+    area
 }
 
 impl Page {
-    fn new(mut area: Rect, style: u8) -> Self {
-        let max = match style {
-            FLOW => 124,
-            TERMINAL => 160,
-            _ => 94,
-        };
-        let margin = area.width.saturating_sub(max) / 2;
-        area.x += margin;
-        area.width -= margin * 2;
+    fn new(area: Rect, style: u8) -> Self {
+        let area = column(area, style);
         let width = usize::from(area.width.saturating_sub(6)).max(1);
         let mut page = Self {
             area,
             width,
             lines: vec![],
             markers: vec![],
-            focus: None,
         };
         if area.height > 12 {
             page.lines.push(Line::default());
         }
         page
     }
-    fn mark(&mut self, target: Target, active: bool) {
-        if active {
-            self.focus = Some(self.lines.len());
-        }
+    fn mark(&mut self, target: Target) {
         self.markers.push((self.lines.len(), target));
     }
     fn space(&mut self) {
@@ -784,13 +796,20 @@ impl Page {
         frame: &mut Frame<'_>,
         scroll: &mut Scroll,
         hits: &mut Vec<(Rect, Target)>,
-        reveal: bool,
+        pin: Option<Pin>,
     ) {
         let area = self.area;
         let height = usize::from(area.height);
+        let previous = scroll.top.unwrap_or(scroll.max);
         scroll.max = self.lines.len().saturating_sub(height);
-        if reveal && let Some(row) = self.focus {
-            scroll.top = Some(row.saturating_sub(2));
+        if let Some(pin) = pin
+            && let Some(&(line, _)) = self.markers.iter().find(|(_, t)| *t == pin.target)
+        {
+            let room = if pin.opening { (height / 3).min(4) } else { 0 };
+            let last = height.saturating_sub(room + 1);
+            let offset = pin.offset.unwrap_or_else(|| line.saturating_sub(previous));
+            let top = line.saturating_sub(offset.min(last));
+            scroll.top = (top < scroll.max).then_some(top);
         }
         let start = scroll.top.unwrap_or(scroll.max).min(scroll.max);
         for (row, target) in self.markers {

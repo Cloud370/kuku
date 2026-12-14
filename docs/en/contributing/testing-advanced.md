@@ -16,12 +16,14 @@ Use `target/debug/kuku lab` for further previews from the same build. Omit `--fr
 | --- | --- |
 | Playback | `←` `→` change scene, `R` replays, Space plays or pauses, `[` `]` move one frame, `Q` exits |
 | Layout | `1` Flow uses concise action labels, `2` Terminal shows the commands and calls, `3` Reader folds routine work, `0` shows the native transcript. Switching pauses playback. |
-| Details | Click a tool or use Tab and Enter. `A` expands or collapses all. `I` switches between tool input and output. Press `?` to show the shortcuts below the conversation. |
+| Details | Click a tool or use ↑↓ or Tab to select it and Enter to toggle it. Use PgUp/PgDn or the wheel to read the surrounding conversation. `A` expands or collapses all. Press `?` to show the shortcuts below the conversation. |
 | Color | `C` swaps Sea Salt and Graphite. `P` compares the same frame in both colors. Pick `1` or `2` or press Esc to return. `T` switches light and dark, `D` cycles terminal depth and `L` switches labels. |
 
-For a real conversation, start `target/debug/kuku lab --live` from the intended workspace with the usual [connection options](../reference/cli.md). This uses the normal client, model, permissions and history. Sending a prompt can incur charges and execute tools. F8 cycles layouts, F9 restores the native transcript, F10 toggles details and Alt+C or Alt+T previews colors. Click the input or output heading or press Alt+I to switch between them. Plain I still types in the composer. The lab only changes the display. It never saves these choices to user settings. Use F9 to navigate the full history and open retained outputs.
+For a real conversation, start `target/debug/kuku lab --live` from the intended workspace with the usual [connection options](../reference/cli.md). This uses the normal client, model, permissions and history. Sending a prompt can incur charges and execute tools. F8 cycles layouts, F9 restores the native transcript, F10 toggles details and Alt+C or Alt+T previews colors. The lab only changes the display. It never saves these choices to user settings. Use F9 to navigate the full history and open retained outputs.
 
-Keep an expanded call in the conversation. Keep its title and outcome in place, show each diagnostic once and put code on one continuous surface, including blank lines and wrapped lines. Expose input and output on demand. Check the failed script in `review` with a pointer and a keyboard. Closing it should restore the exact surrounding messages.
+One click or Enter reveals the result or failure reason, followed by the script or command. Use the conversation’s code styling. Keep the tool heading, state and diagnostic visible once. Opening and closing details keeps the selected line in place when space allows. Expand two calls, close the first and check that the other stays open.
+
+Click the composer or press E to try a draft in replay. Enter inserts a line and Esc returns to the controls. The draft stays in memory until exit and cannot submit a request. Switch scenes and layouts to check that the draft is still there.
 
 ### Iterate on one component
 

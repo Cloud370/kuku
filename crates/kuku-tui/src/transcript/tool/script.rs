@@ -831,7 +831,7 @@ fn action_count(action: &WorkspaceScriptActionFacts) -> u64 {
     }
 }
 
-pub(super) fn completed(action: &WorkspaceScriptActionFacts) -> bool {
+fn completed(action: &WorkspaceScriptActionFacts) -> bool {
     if action.status != WorkspaceScriptActionStatus::Ok {
         return false;
     }

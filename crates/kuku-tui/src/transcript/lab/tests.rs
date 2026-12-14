@@ -295,13 +295,14 @@ fn opening_a_call_keeps_one_diagnostic_and_paints_the_entire_code_block() {
             .collect::<Vec<_>>();
         let pos = |label: &str| rows.iter().position(|s| s.contains(label)).unwrap() as u16;
         let head = pos("定位耗时断言");
-        let source = pos("查看输出");
+        let source = pos("javascript");
         let next = pos("按用例汇总失败项");
         let section = rows[head as usize..next as usize].join("\n");
-        for text in ["定位耗时断言", "部分完成", "read_output", "search_text  "] {
+        for text in ["定位耗时断言", "部分完成", "read_output", "javascript"] {
             assert_eq!(section.matches(text).count(), 1, "{section}");
         }
-        assert!(!section.contains(['│', '─', '╭']), "{section}");
+        assert!(pos("read_output") < source);
+        assert!(!section.contains(['╭', '╰', '│']), "{section}");
         let left = width.saturating_sub(124) / 2 + 6;
         assert_eq!(b[(left, head)].bg, BACKGROUND);
         assert!(next >= source + 6);
@@ -314,28 +315,74 @@ fn opening_a_call_keeps_one_diagnostic_and_paints_the_entire_code_block() {
             }
         }
     }
-    press(&mut lab, KeyCode::Char('i'));
-    let output = screen(&mut lab, 146, 56);
-    assert_eq!(output.matches("provide exactly one").count(), 1);
-    assert!(output.contains("invalid argument") && !output.contains("matches.output_ref"));
+    let open = screen(&mut lab, 146, 56);
+    assert_eq!(open.matches("provide exactly one").count(), 1);
+    assert!(open.contains("matches.output_ref"));
     press(&mut lab, KeyCode::Enter);
     assert_eq!(screen(&mut lab, 146, 56), collapsed);
 }
 
 #[test]
-fn script_shortcut_uses_the_visible_tool_and_switches_once() {
-    let mut lab = Lab::new(false, Some("scripts"), None, 3).unwrap();
-    let _ = screen(&mut lab, 164, 58);
-    press(&mut lab, KeyCode::Tab);
+fn calls_expand_independently_and_keep_their_headers_in_place() {
+    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    let snapshot = |lab: &mut Lab| screen(lab, 135, 40);
+    let row = |text: &str, label: &str| text.lines().position(|l| l.contains(label)).unwrap();
+    let _ = snapshot(&mut lab);
+    for _ in 0..6 {
+        press(&mut lab, KeyCode::Down);
+    }
+    let lower = "按用例汇总失败项";
+    let upper = "定位耗时断言";
+    let original = snapshot(&mut lab);
     press(&mut lab, KeyCode::Enter);
-    let source = screen(&mut lab, 164, 58);
-    assert!(source.contains("tools.read_file"), "{source}");
-    press(&mut lab, KeyCode::Char('i'));
-    let result = screen(&mut lab, 164, 58);
+    let first = snapshot(&mut lab);
+    assert_eq!(row(&original, lower), row(&first, lower));
+    assert!(row(&first, "\"total\"") < row(&first, "tools.read_file"));
+    press(&mut lab, KeyCode::Up);
+    let before = snapshot(&mut lab);
+    press(&mut lab, KeyCode::Enter);
+    let both = snapshot(&mut lab);
+    assert_eq!(row(&before, upper), row(&both, upper));
+    assert!(both.contains("matches.output_ref") && both.contains("\"total\""));
+    for style in ['2', '3', '1'] {
+        press(&mut lab, KeyCode::Char(style));
+        let text = snapshot(&mut lab);
+        assert!(
+            text.contains("tools.search_text") && text.contains("tools.read_file"),
+            "{text}"
+        );
+        assert_eq!(row(&original, "试写消息"), row(&text, "试写消息"));
+    }
+    let before_close = snapshot(&mut lab);
+    press(&mut lab, KeyCode::Enter);
+    let closed = snapshot(&mut lab);
+    assert_eq!(row(&before_close, upper), row(&closed, upper));
+    assert!(!closed.contains("matches.output_ref") && closed.contains("\"total\""));
+}
+
+#[test]
+fn offline_editor_owns_shortcuts_and_keeps_the_draft_across_views() {
+    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    let _ = screen(&mut lab, 128, 38);
+    let cursor = lab.replay.as_ref().unwrap().cursor;
+    press(&mut lab, KeyCode::Char('e'));
+    for c in "i 3?/q".chars() {
+        press(&mut lab, KeyCode::Char(c));
+    }
+    press(&mut lab, KeyCode::Enter);
+    assert!(lab.input(&Event::Paste("保留草稿".to_owned())));
+    let editing = screen(&mut lab, 128, 38);
     assert!(
-        !result.contains("tools.read_file") && result.contains("retry"),
-        "{result}"
+        editing.contains("i 3?/q")
+            && editing.contains("保留草稿")
+            && editing.contains("Enter 换行")
     );
-    press(&mut lab, KeyCode::Char('i'));
-    assert_eq!(source, screen(&mut lab, 164, 58));
+    assert_eq!(lab.view.style, 1);
+    assert_eq!(lab.replay.as_ref().unwrap().cursor, cursor);
+    press(&mut lab, KeyCode::Esc);
+    press(&mut lab, KeyCode::Char('2'));
+    press(&mut lab, KeyCode::Right);
+    assert!(screen(&mut lab, 85, 29).contains("保留草稿"));
+    press(&mut lab, KeyCode::Char('p'));
+    assert_eq!(screen(&mut lab, 144, 40).matches("保留草稿").count(), 2);
 }

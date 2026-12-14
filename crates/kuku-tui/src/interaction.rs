@@ -923,7 +923,7 @@ fn is_text(key: KeyEvent) -> bool {
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
 }
 
-fn edit(editor: &mut Editor, key: KeyEvent, width: usize, multiline: bool) -> bool {
+pub(crate) fn edit(editor: &mut Editor, key: KeyEvent, width: usize, multiline: bool) -> bool {
     if Shortcut::CLEAR.matches(key) {
         return !editor.take_text().is_empty();
     }
