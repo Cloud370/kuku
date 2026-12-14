@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -37,9 +38,9 @@ impl ThinkingRead {
             0
         };
         let label = if self.in_timeline || width < 35 {
-            "Thinking ▾"
+            ui().history_thinking_open()
         } else {
-            "Assistant   Thinking ▾"
+            ui().history_assistant_thinking()
         };
         let mut title = Line::from(vec![
             Span::raw(" ".repeat(usize::from(indent))),

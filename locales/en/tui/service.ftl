@@ -1,0 +1,107 @@
+service-url = Expected an HTTP or HTTPS URL
+service-browser = Could not launch the system browser
+service-large = Original image exceeds 1 MiB
+service-pixels = Clipboard image exceeds the pixel limit
+service-dimensions = Clipboard image has invalid dimensions
+service-file = Clipboard file must be a regular image file up to 32 MiB
+service-limit = Clipboard image file exceeds 32 MiB
+service-type = Clipboard file must be PNG or JPEG
+service-path = The client data directory is unavailable
+service-statusline = statusline must be a table
+service-notifications = notifications must be a table
+service-stalled = history cursor did not advance
+service-reconnect = Reconnect with Ctrl+R
+service-workspace = Workspace path
+service-active = Active
+service-done = Done
+service-values = No saved values · /save to name pasted text
+service-removed = Removed connection
+service-missing = the selected message is missing from history
+service-bytes = Bytes
+service-output = Saved output
+service-not-running = No managed local kuku service is running. Use Ctrl+R to connect.
+service-changed = The kuku service changed. Use Ctrl+R to reconnect.
+service-draining = Draining work
+service-read-output = Reading saved output…
+service-retry = Retry decision recorded
+service-recovery = Model recovery
+service-scheduled = Retry scheduled
+service-retrying = Retry request started
+service-auto = Automatic retry
+service-esc = Esc stop
+service-decision = Automatic retry decision
+service-authentication = Authentication error
+service-permission = Permission denied
+service-quota = Quota exhausted
+service-context = Context too large
+service-provider = Provider unavailable
+service-transport = Transport error
+service-timeout = Request timed out
+service-invalid-request = Invalid request
+service-invalid-reply = Invalid model response
+service-execution = Execution error
+service-credentials = Check credentials via /model.
+service-check-access = Check provider permissions and credentials via /model.
+service-check-quota = Check provider quota or choose another model.
+service-reduce = Reduce context or change model.
+service-network = Wait/check service/network; then Continue.
+service-resume = Fix the cause, then Continue.
+service-incomplete = incomplete response
+service-bad-reply = invalid response
+service-filtered = filtered response
+service-response = model response
+service-auth-failed = Authentication failed
+service-bad-response = Invalid response
+service-non-retry = failure is not retryable
+service-attempts = attempt limit reached
+service-budget = request budget reached
+service-disabled = automatic retries disabled
+service-started = Reply already started
+service-no-retry = no further automatic retry
+service-no-stream-retry = Reply already started; no automatic retry
+service-due = Retry due
+service-countdown = Retry in
+service-wait-time = Scheduled wait
+service-terminal = hidden input requires a terminal
+service-too-long = input is too long
+service-cancel = input cancelled
+service-copied = Copied to clipboard
+service-clipboard = Sent text to terminal clipboard
+service-env = { $statusline_env } must be Unicode
+service-locate = Locate { $file_name } · { $error }
+service-skill = Skill · { $name }
+service-session = { $id } · { $state } · { $time } · { $count } Turns
+service-default = New Sessions default · { $model } · { $connection }
+service-remote = Remote { $endpoint }
+    Workspace { $workspace }
+    Build { $version }
+    { $state }
+service-local = Local { $endpoint }
+    Workspace { $workspace }
+    Config { $path }
+    Build { $version }
+    { $state }
+service-stopped = Local service stopped
+    Workspace { $path }
+    Data { $data }
+service-size = { $kind } · { $bytes } bytes
+service-busy = Busy · { $tasks }
+service-output-scroll = { $name }{ $up }/{ $down } Scroll · { $key } { $action }
+service-output-keys = { $page } · { $name } Name · { $paging } · { $refresh } Refresh · { $key } { $action }
+service-range = { $from }–{ $to } / { $total } bytes
+service-no-auto = No automatic retry · { $reason }
+service-attempt-limit = attempt { $attempt }/{ $maximum }
+service-attempt = attempt { $attempt }
+service-copy-error = Clipboard · { $error }
+service-new-default = New Sessions default
+service-output-name = S Name
+service-truncated = capture truncated
+service-incomplete-cleanup = cleanup incomplete
+service-capturing = capturing
+service-replaced = decoding replaced bytes
+service-question = Question pending
+service-approval = Approval pending
+service-questions = { $count } questions
+service-more = +{ $count } more
+service-color-role = theme.colors.{ $name } · unknown color role
+service-color-value = theme.colors.{ $name } · expected #RRGGBB

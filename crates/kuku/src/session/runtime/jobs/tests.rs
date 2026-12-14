@@ -209,6 +209,7 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
                     tool: "run_command".into(),
                     output_activity: Default::default(),
                     output_id: std::sync::Arc::new(std::sync::OnceLock::from("out_1".to_owned())),
+                    command: None,
                     summary: "interrupted command".into(),
                     started: Instant::now(),
                     cancelling: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -254,7 +255,10 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
     assert_eq!(None, offline.result);
     assert_eq!(None, offline.output_id);
     assert_eq!(None, offline.elapsed_ms);
-    assert_eq!(vec![offline], Session::read_jobs(&path, "main").unwrap());
+    assert_eq!(
+        vec![offline],
+        Session::read_jobs(&path, Some("main"), None).unwrap().jobs
+    );
 
     let session = Session::open(options.clone()).await.unwrap();
     let records = session.events(0, 128).unwrap();
@@ -268,7 +272,7 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
             ))
             .count()
     );
-    assert_eq!(1, session.jobs("main").unwrap().len());
+    assert_eq!(1, session.jobs(Some("main"), None).unwrap().jobs.len());
     let terminal = session.job("main", "job-1").unwrap();
     assert_eq!(JobStatus::Interrupted, terminal.status);
     assert_eq!(None, terminal.elapsed_ms);
@@ -307,6 +311,7 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
             tool: "run_command".into(),
             output_activity: Default::default(),
             output_id: Default::default(),
+            command: None,
             summary: call.into(),
             started: Instant::now(),
             cancelling: Default::default(),
@@ -483,4 +488,48 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
         reopened.pending_inputs("main").unwrap().len()
     );
     reopened.close().await.unwrap();
+}
+
+#[test]
+fn host_job_pages_merge_owners_without_broadening_agent_reads() {
+    let mut index = super::JobIndex::default();
+    for seq in 1..=70_u64 {
+        let agent = if seq % 2 == 0 { "review" } else { "main" };
+        let running = seq <= 2;
+        let jobs = index.agents.entry(agent.into()).or_default();
+        if running {
+            jobs.running.insert(seq);
+        }
+        jobs.jobs.insert(
+            seq,
+            serde_json::from_value(json!({
+                "id":format!("job-{seq}"),"agent":agent,"turn":seq,"tool_call_id":"call",
+                "tool":"run_command","title":"same command","summary":"sample",
+                "started_at":seq*3,"finished_at":(!running).then_some(seq*3+1),
+                "status":if running {"running"} else {"completed"}
+            }))
+            .unwrap(),
+        );
+    }
+    let first = index.summaries(None, None);
+    assert_eq!(first.jobs.len(), 66);
+    assert_eq!(first.jobs[0].id, "job-2");
+    assert_eq!(first.jobs[1].id, "job-1");
+    assert_eq!(first.jobs[2].id, "job-70");
+    let rest = index.summaries(None, first.next_before);
+    assert_eq!(
+        rest.jobs
+            .iter()
+            .map(|job| job.id.as_str())
+            .collect::<Vec<_>>(),
+        ["job-6", "job-5", "job-4", "job-3"]
+    );
+    assert!(rest.next_before.is_none());
+    let scoped = index.summaries(Some("review"), None);
+    assert_eq!(scoped.jobs.len(), 35);
+    assert!(scoped.jobs.iter().all(|job| job.agent == "review"));
+    assert!(matches!(
+        index.get("review", "job-1"),
+        Err(Error::JobNotFound { .. })
+    ));
 }

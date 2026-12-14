@@ -6,6 +6,8 @@
 |---|---|
 | `KUKU_HOME` | Override the default data directory (`~/.kuku`) |
 | `KUKU_TUI_STATUSLINE` | Comma-separated status-line fields for this TUI launch (`none` hides it). [Terminal preferences](config.md#terminal-preferences) |
+| `NO_COLOR`, `TERM` | Disable color with `NO_COLOR` or `TERM=dumb`. In automatic mode `TERM` containing `256color` requests the indexed palette. |
+| `COLORTERM`, `WT_SESSION` | In automatic mode `truecolor`, `24bit`, a Windows Terminal session or a `-direct` terminal selects RGB. Other terminals fall back to basic ANSI. [Terminal preferences](config.md#terminal-preferences) |
 | `KUKU_TOKEN` | Bearer token for connecting to an explicit `--remote` server |
 | `KUKU_SERVER_PASSWORD` | Bearer token required by a server started via `kuku server` |
 | `KUKU_PROVIDER_TRACE` | `0` disables provider traces; full traces are on by default (`1`) |

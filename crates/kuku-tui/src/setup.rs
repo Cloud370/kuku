@@ -5,6 +5,7 @@ mod editor;
 mod models;
 mod probes;
 mod recovery;
+pub(crate) mod removal;
 mod repair;
 mod repair_backend;
 pub(crate) mod service_tier;
@@ -12,6 +13,7 @@ mod state;
 mod subscription;
 mod ui;
 
+use crate::i18n::ui;
 use std::io;
 
 use kuku::config::{ProviderFormat, ProviderProfile, SubscriptionChannel};
@@ -73,7 +75,7 @@ impl ProviderPreset {
         match self {
             Self::Anthropic => "Anthropic",
             Self::OpenAi => "OpenAI",
-            Self::DeepSeek => "DeepSeek official",
+            Self::DeepSeek => ui().setup_deepseek(),
             Self::OpenRouter => "OpenRouter",
         }
     }

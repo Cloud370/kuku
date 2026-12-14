@@ -1,10 +1,8 @@
+use crate::i18n::ui;
 use crate::jobs::Selection;
 use crate::text::{shorten, single_line};
 
-use super::{
-    Anchor, AnchorLine, AssistantView, Body, DISPLAY_LIMIT_NOTICE, DetailKey, Reading, ToolView,
-    Transcript,
-};
+use super::{Anchor, AnchorLine, AssistantView, Body, DetailKey, Reading, ToolView, Transcript};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MessageId {
@@ -90,25 +88,29 @@ impl Transcript {
                     } => (
                         crate::text::input_label(
                             source,
-                            if *steering { "User · Steer" } else { "User" },
+                            if *steering {
+                                ui().history_steer()
+                            } else {
+                                ui().history_user()
+                            },
                         ),
                         text.clone(),
                     ),
                     Body::Interrupted(text) if text.trim().is_empty() => return None,
                     Body::Assistant(text) | Body::Interrupted(text) => {
                         let detail = if text.is_empty() {
-                            "Thinking available".to_owned()
+                            ui().history_thinking_available().to_owned()
                         } else {
                             text.clone()
                         };
-                        ("Assistant".into(), detail)
+                        (ui().history_assistant().into(), detail)
                     }
                     Body::Tool(tool) => {
                         let view = tool.view();
                         let label = if view.name.is_empty() {
-                            "Tool".to_owned()
+                            ui().actions_tool().to_owned()
                         } else {
-                            format!("Tool · {}", view.name)
+                            ui().history_tool_name(view.name)
                         };
                         let detail = if view.details.is_empty() {
                             view.summary
@@ -117,7 +119,7 @@ impl Transcript {
                         };
                         (label, detail)
                     }
-                    Body::Job(job) => (job.label(), job.text.clone()),
+                    Body::Job(job) => (job.label(), job.text()),
                     Body::Notice(..)
                     | Body::ModelError { .. }
                     | Body::Retry { .. }
@@ -127,7 +129,7 @@ impl Transcript {
                 let turn = record
                     .turn_number
                     .or(record.turn)
-                    .map_or_else(String::new, |turn| format!(" · Turn {turn}"));
+                    .map_or_else(String::new, |turn| format!(" · {}", ui().shell_turn(turn)));
                 let label = format!("{label}{turn}");
                 let detail = shorten(&single_line(&detail), 96);
                 Some(MessageEntry { id, label, detail })
@@ -150,7 +152,7 @@ impl Transcript {
                     .iter()
                     .map(|value| ToolView {
                         name: value.id.clone(),
-                        summary: format!("{} bytes", value.bytes),
+                        summary: ui().history_bytes(value.bytes),
                         output_id: Some(value.id.clone()),
                         output_range: Some(value.offset..value.offset.saturating_add(value.bytes)),
                         ..ToolView::default()
@@ -162,7 +164,7 @@ impl Transcript {
                 MessageKind::Assistant,
                 text.clone(),
                 Vec::new(),
-                text.ends_with(DISPLAY_LIMIT_NOTICE),
+                record.reply_truncated,
             ),
             Body::Interrupted(text) if text.trim().is_empty() => return None,
             Body::Interrupted(text) => (MessageKind::Assistant, text.clone(), Vec::new(), false),

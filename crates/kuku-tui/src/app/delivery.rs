@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::{HashMap, VecDeque};
 
 use kuku_client::{
@@ -385,13 +386,13 @@ impl App {
     pub(crate) fn request_queue_action(&mut self, id: String, action: QueueAction) {
         self.pending_queue_action = None;
         if self.queue_mutation_pending(&id) {
-            self.problem("A change to this queued input is already pending");
+            self.problem(ui().app_change_pending());
             return;
         }
         if let Some(entry) = self.listed_queued_input(&id) {
             match action {
                 QueueAction::Edit if entry.input.source.is_user() => self.edit_queued(id),
-                QueueAction::Edit => self.problem("Only your messages can be edited"),
+                QueueAction::Edit => self.problem(ui().app_edit_owner()),
                 QueueAction::Withdraw => self.withdraw_queued(id),
             }
             return;
@@ -403,12 +404,12 @@ impl App {
                 draft_revision: self.pane().draft_revision,
                 action,
             });
-            self.confirmation("Reading queued input…");
+            self.confirmation(ui().app_reading_queued());
             self.request_refresh(SnapshotRefresh::AfterCommit(receipt));
         } else {
             self.focus_composer();
             self.pane_mut().selected_queue_input = None;
-            self.problem("Selected input is no longer queued");
+            self.problem(ui().shell_queue_gone());
         }
     }
 
@@ -465,14 +466,14 @@ impl App {
 
     pub(crate) fn edit_queued(&mut self, input_command_id: String) {
         if self.queue_mutation_pending(&input_command_id) {
-            self.problem("A change to this queued input is already pending");
+            self.problem(ui().app_change_pending());
             return;
         }
         let text = self
             .editable_queued_input(&input_command_id)
             .map(|entry| entry.input.clone());
         let Some(input) = text else {
-            self.problem("Input has already left the queue");
+            self.problem(ui().app_queue_left());
             return;
         };
         if input.images.is_empty() {
@@ -498,8 +499,8 @@ impl App {
                 input_command_id,
                 images: draft.images,
             },
-            "Edit queued input",
-            "Enter replaces the queued text · Shift+Enter adds a line · Esc keeps the queued input",
+            ui().app_edit_queue(),
+            ui().app_replace(),
         );
         if let Some(Modal::Prompt(prompt)) = &mut self.modal
             && let PromptKind::QueuedInput { images, .. } = &prompt.kind
@@ -517,11 +518,11 @@ impl App {
         draft_images: Vec<kuku_client::ImageAttachment>,
     ) -> bool {
         if self.editable_queued_input(&input_command_id).is_none() {
-            self.problem("Selected input is no longer queued");
+            self.problem(ui().shell_queue_gone());
             return false;
         }
         if self.queue_mutation_pending(&input_command_id) {
-            self.problem("A change to this queued input is already pending");
+            self.problem(ui().app_change_pending());
             return false;
         }
         if !self.require_service() {
@@ -535,7 +536,7 @@ impl App {
                     if pending == &input_command_id)
                 && !matches!(item.stage, PendingStage::Rejected(_))
         }) {
-            self.problem("Check the pending change with delivery recovery before submitting another edit");
+            self.problem(ui().app_check_queue());
             return false;
         }
         self.issue(

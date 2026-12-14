@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{Action, Error, FileRewindPreview, HistoryDestination, HistoryDestinations};
 
 use super::{App, Modal};
@@ -10,11 +11,11 @@ impl App {
     pub(crate) fn open_history_jump(&mut self) {
         let pane = self.pane();
         if pane.original_message().is_some() {
-            self.problem("Send the edited draft or press Esc before switching branches");
+            self.problem(ui().app_branches());
             return;
         }
         if !pane.exists {
-            self.problem("Open a Session before switching conversation history");
+            self.problem(ui().app_open_session());
             return;
         }
         if !self.require_service() {
@@ -36,7 +37,7 @@ impl App {
             },
             window_limited: false,
         });
-        picker.header = "Loading recent turns…".into();
+        picker.header = ui().app_loading_recent().into();
         let ticket = picker.begin_search();
         self.effects.push(Job::HistoryJump(selection, ticket, None));
     }
@@ -63,7 +64,7 @@ impl App {
                         .as_deref()
                         .map_or_else(String::new, crate::text::single_line);
                     Choice::new(
-                        format!("Turn {}", destination.point.number),
+                        ui().app_turn(destination.point.number),
                         preview,
                         ChoiceKind::HistoryJumpReview(destination),
                     )
@@ -84,7 +85,7 @@ impl App {
         let selection = self.selection();
         let existing_draft =
             !self.pane().draft.text().is_empty() || !self.pane().value_attachments.is_empty();
-        let title = format!("Switch to Turn {}", destination.point.number);
+        let title = ui().app_jump(destination.point.number);
         let previous = match self.modal.take() {
             Some(Modal::Picker(picker)) => Some(picker),
             _ => None,
@@ -223,7 +224,7 @@ impl<T> Preview<T> {
         if matches!(self, Self::Loading(current) if *current == ticket) {
             *self = match result {
                 Ok(value) => Self::Ready(value),
-                Err(error) => Self::Failed(error.to_string()),
+                Err(error) => Self::Failed(crate::feedback::message(&error)),
             };
         }
     }

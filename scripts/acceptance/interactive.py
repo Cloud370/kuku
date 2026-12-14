@@ -104,6 +104,7 @@ def two_workspaces_and_disconnect(client):
             right.expect("Service status", also=(f"Build {status['version']}", "Local ", "Workspace "))
             right.press("\x1b")
             right.expect("New session", state="Ready", absent=("Service status",))
+            right.press("\x1b[17~")  # Use the full 180 columns for the detailed status line.
             right.submit("right workspace check")
             client.provider.next("right workspace check").tool(
                 "write_file", "write-right-marker", path="right-marker.txt",
@@ -200,6 +201,7 @@ def two_workspaces_and_disconnect(client):
         assert screen.count(final) == 1, (
             f"Restored terminal must show one durable response (count={screen.count(final)})\n{screen}"
         )
+        reopened.press("\x1b[17~")  # Inspect all usage fields at full width.
         compact = reopened.expect("TPS")["screen"].splitlines()[-1]
         assert "main" in compact and "Context" in compact and "Cache hit 0%" in compact, compact
         for direction in ("in", "out"):
@@ -237,7 +239,7 @@ def fast_markdown_stream(client):
 def configure_statusline(client):
     workspace = client.workspace("work-statusline")
     settings = client.home / "tui.toml"
-    initial = '# Terminal preferences\n[statusline]\nfields = ["agent", "workspace"]\n'
+    initial = '# Terminal preferences\nlanguage = "en"\n[statusline]\nfields = ["agent", "workspace"]\n'
     settings.write_text(initial, encoding="utf-8")
 
     def footer(terminal, predicate):
@@ -246,7 +248,7 @@ def configure_statusline(client):
         def read():
             nonlocal last
             rows = terminal.request("screen")["screen"].splitlines()
-            last = rows[-1].strip() if rows else ""
+            last = rows[-1].partition("│")[0].strip() if rows else ""
             return last if predicate(last) else None
 
         try:
@@ -294,6 +296,8 @@ def configure_statusline(client):
                 "cache_creation_input_tokens": 0, "output_tokens": 205,
             })
             restored.expect(reply, state="Finished")
+            footer(restored, lambda line: "Ctx 92%" in line and "Cache 75%" in line)
+            restored.press("\x1b[17~")  # F6 returns the full width to the transcript.
             footer(restored, lambda line: "Context 178K/193K (92%)" in line and "Cache hit 75%" in line)
             followup = "Measure a second request."
             prefix = "Streaming the next measurement."
@@ -435,8 +439,8 @@ def isolated_job_cleanup(client):
             assert client.request("DELETE", job_path).as_json() == a_result
             focus_action(terminal, "Review job cleanup")
             terminal.press("\r")
-            terminal.expect("Review cleanup", also=("Partial output saved", "Read saved output"))
-            terminal.press("\x1b[B\r")
+            terminal.expect("V Review cleanup", also=("Partial output saved", "saved before cancel"))
+            terminal.press("v")
             terminal.expect("Continue after review", also=("Keep paused",))
             client.provider.assert_idle(duration=0.2)
             terminal.press("\x1b[B\r")

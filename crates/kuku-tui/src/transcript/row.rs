@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::borrow::Cow;
 
 use ratatui::style::{Color, Style};
@@ -108,9 +109,9 @@ impl Row {
 
     pub(super) fn arguments_label(open: bool) -> &'static str {
         if open {
-            "Hide arguments"
+            ui().history_hide_args()
         } else {
-            "View arguments"
+            ui().history_show_args()
         }
     }
 
@@ -122,7 +123,7 @@ impl Row {
     pub(super) fn metric(
         label: impl Into<Cow<'static, str>>,
         value: String,
-        unit: &'static str,
+        unit: impl Into<Cow<'static, str>>,
         tone: TranscriptTone,
     ) -> Line<'static> {
         let muted = TranscriptTone::Label.style();
@@ -211,8 +212,14 @@ impl Row {
     }
 
     pub(super) fn read(path: &str, summary: Line<'static>, width: usize) -> Self {
-        Self::action("Read ", path, "", tool_operation_color("read_file"), width)
-            .with_summary(summary, width)
+        Self::action(
+            &format!("{} ", ui().history_read()),
+            path,
+            "",
+            tool_operation_color("read_file"),
+            width,
+        )
+        .with_summary(summary, width)
     }
 
     pub(super) fn with_summary(mut self, summary: Line<'static>, width: usize) -> Self {

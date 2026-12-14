@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::io::{self, IsTerminal, Stdout, Write};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -8,7 +9,6 @@ use crossterm::event::EventStream;
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
-use crossterm::style::Colored;
 use crossterm::terminal::{
     BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -19,11 +19,9 @@ use kuku_client::{ConnectionOptions, Observation};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::{Buffer, Cell, CellDiffOption, CellWidth};
 use ratatui::layout::{Position, Rect, Size};
-use ratatui::style::Color;
 use ratatui::{CompletedFrame, Terminal};
 
 use crate::app::{Address, App};
-use crate::config::{load_notifications, load_statusline};
 use crate::jobs::{Job, Jobs, Update};
 use crate::ui::{self, ActivityClock, ActivityFrame};
 
@@ -40,7 +38,7 @@ pub fn read_hidden_line(prompt: &str, max_bytes: usize) -> io::Result<String> {
     if !io::stdin().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "hidden input requires a terminal",
+            ui().service_terminal(),
         ));
     }
     let mode = HiddenInput::enter()?;
@@ -107,14 +105,14 @@ fn read_hidden_events(max_bytes: usize) -> io::Result<String> {
                 KeyCode::Enter if too_long => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "input is too long",
+                        ui().service_too_long(),
                     ));
                 }
                 KeyCode::Enter => return Ok(value),
                 KeyCode::Esc => {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
-                        "input cancelled",
+                        ui().service_cancel(),
                     ));
                 }
                 KeyCode::Backspace => {
@@ -123,7 +121,7 @@ fn read_hidden_events(max_bytes: usize) -> io::Result<String> {
                 KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
-                        "input cancelled",
+                        ui().service_cancel(),
                     ));
                 }
                 KeyCode::Char(character)
@@ -198,18 +196,7 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
     let mut app = App::new(workspace, options.remote.clone());
     app.remote |= options.token.is_some();
     app.input_history = crate::app::input_history::InputHistory::new(&options);
-    let (settings, problem) = load_statusline(&options);
-    app.statusline_settings = settings;
-    if let Some(problem) = problem {
-        app.problem(format!("Using the default status line · {problem}"));
-    }
-    let (settings, problem) = load_notifications(&options);
-    app.notification_settings = settings;
-    if let Some(problem) = problem {
-        app.problem(format!(
-            "Using the default terminal notifications · {problem}"
-        ));
-    }
+    app.preferences(crate::config::Preferences::load(&options));
     let mut jobs = Jobs::new(options, build);
     let mut terminal = Screen::new(app.active.clone())?;
     #[cfg(not(windows))]
@@ -258,7 +245,7 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
                 }
             },
             _ = tokio::time::sleep_until(wake.unwrap_or(next_animation).into()), if wake.is_some() => {
-                if app.tick() {
+                if app.locale().using(||app.tick()) {
                     paint.request(true);
                 }
                 let start = Instant::now();
@@ -294,10 +281,10 @@ fn dispatch(app: &mut App, jobs: &mut Jobs, clipboard: &mut Clipboard) {
         if let Job::Copy(text) = effect {
             match clipboard.copy(text) {
                 Ok(method) => app.confirmation(method),
-                Err(error) => app.problem(format!("Clipboard · {error}")),
+                Err(error) => app.problem(ui().service_copy_error(error.to_string())),
             }
         } else {
-            jobs.start(effect);
+            app.locale().using(|| jobs.start(effect));
         }
     }
 }
@@ -332,7 +319,8 @@ impl Screen {
         let authorization_link = match &app.model_editor {
             Some(editor) => {
                 let size = self.terminal.size()?;
-                editor.authorization_link(Rect::new(0, 0, size.width, size.height))
+                app.locale()
+                    .using(|| editor.authorization_link(Rect::new(0, 0, size.width, size.height)))
             }
             None => None,
         };
@@ -352,19 +340,10 @@ impl Screen {
         let wide_cells = &mut self.wide_cells;
         let frame = self.terminal.draw(|frame| {
             activity_visible = ui::render_at(frame, app, activity);
-            if Colored::ansi_color_disabled_memoized() {
-                strip_cell_colors(frame.buffer_mut());
-            }
+            app.palette.apply(frame.buffer_mut());
             wide_cells.repair(frame.buffer_mut());
         })?;
         Ok((frame, activity_visible))
-    }
-}
-
-fn strip_cell_colors(buffer: &mut Buffer) {
-    // Crossterm 0.29 writes empty SGR parameters for suppressed colors, resetting attributes.
-    for cell in &mut buffer.content {
-        cell.set_fg(Color::Reset).set_bg(Color::Reset);
     }
 }
 
@@ -407,17 +386,17 @@ impl WideCells {
 
 pub(crate) struct AuthorizationLink {
     url: String,
+    pub(crate) label: &'static str,
     label_position: Position,
     area: Rect,
     first_row: usize,
 }
 
 impl AuthorizationLink {
-    pub(crate) const LABEL: &str = "[Open authorization link]";
-
     pub(crate) fn new(url: &str, label_position: Position, area: Rect, first_row: usize) -> Self {
         let mut link = Self {
             url: url.to_owned(),
+            label: ui().auth_open(),
             label_position,
             area,
             first_row,
@@ -460,8 +439,7 @@ impl AuthorizationLink {
         write!(
             commands,
             "\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\",
-            self.url,
-            Self::LABEL
+            self.url, self.label
         )?;
         if self.last_page_start() == 0 {
             queue!(commands, MoveTo(self.area.x, self.area.y))?;
@@ -667,11 +645,11 @@ impl Clipboard {
         }
         if let Some(clipboard) = &mut self.native {
             if clipboard.set_text(text.as_str()).is_ok() {
-                return Ok("Copied to clipboard");
+                return Ok(ui().service_copied());
             }
         }
         send_to_terminal_clipboard(&text)?;
-        Ok("Sent text to terminal clipboard")
+        Ok(ui().service_clipboard())
     }
 }
 
@@ -689,7 +667,6 @@ mod tests {
 
     use super::{
         AuthorizationLink, Duration, FRAME_INTERVAL, FrameBackend, Instant, PaintSchedule,
-        strip_cell_colors,
     };
 
     #[test]
@@ -713,7 +690,11 @@ mod tests {
             "Y",
             Style::new().fg(Color::Green).bg(Color::Blue).underlined(),
         );
-        strip_cell_colors(&mut buffer);
+        toml::from_str::<crate::theme::Theme>("depth = 'mono'")
+            .unwrap()
+            .resolve()
+            .unwrap()
+            .apply(&mut buffer);
 
         let mut backend = FrameBackend::new(Vec::new());
         backend
@@ -779,7 +760,7 @@ mod tests {
         let output = String::from_utf8(backend.output).unwrap();
         let hyperlink = format!(
             "\x1b[2;2H\x1b]8;;{url}\x1b\\{}\x1b]8;;\x1b\\",
-            AuthorizationLink::LABEL
+            "[Open authorization link]"
         );
         assert!(output.contains(&hyperlink));
         assert!(output.contains(&format!("\x1b[4;2H{url}")));

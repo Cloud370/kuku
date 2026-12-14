@@ -1,60 +1,127 @@
-use serde::Deserialize;
+use crate::i18n::ui;
 use serde_json::Value;
 
 use crate::text::{cap, shorten, single_line};
 
-const MAX_SCAN_BYTES: usize = 32 * 1024;
 const MAX_LABEL_BYTES: usize = 200;
 const MAX_AGENTS_SCANNED: usize = 256;
 const MAX_AGENTS_SHOWN: usize = 3;
 const MAX_EVENT_ROWS: usize = 128;
 
 #[derive(Debug, Clone)]
-pub(super) struct Observation {
-    tool: &'static str,
-    pub(super) caption: String,
-    pub(super) detail: String,
-    pub(super) attention: bool,
-    participants: Vec<String>,
+pub(super) enum Observation {
+    Agents {
+        count: usize,
+        attention: usize,
+        shown: Vec<AgentFact>,
+        participants: Vec<String>,
+    },
+    Query {
+        count: usize,
+        counts: [usize; EventKind::ALL.len()],
+        truncated: bool,
+    },
 }
 
 impl Observation {
-    pub(super) fn from_result(
-        structured: &Value,
-        summary: &str,
-        content: &str,
-        truncated: bool,
-    ) -> Option<Self> {
-        if let Some(count) = summary.strip_suffix(" events returned") {
-            return Some(query(count.parse().ok()?, content, truncated));
-        }
-        if summary == "session operation committed" {
-            if let Some(agents) = structured.as_array() {
-                return listing(agents);
+    pub(super) fn from_result(structured: &Value, truncated: bool) -> Option<Self> {
+        if let Some(events) = structured.get("events").and_then(Value::as_array) {
+            let mut counts = [0; EventKind::ALL.len()];
+            for event in events.iter().take(MAX_EVENT_ROWS) {
+                if let Some(kind) = event.get("kind").and_then(Value::as_str) {
+                    counts[EventKind::parse(kind) as usize] += 1;
+                }
             }
-            if content.len() <= MAX_SCAN_BYTES && content.trim_start().starts_with('[') {
-                let agents: Vec<Value> = serde_json::from_str(content).ok()?;
-                return listing(&agents);
+            return Some(Self::Query {
+                count: events.len(),
+                counts,
+                truncated,
+            });
+        }
+        listing(structured.as_array()?)
+    }
+
+    pub(super) fn attention(&self) -> bool {
+        match self {
+            Self::Agents { attention, .. } => *attention > 0,
+            Self::Query { counts, .. } => {
+                counts[EventKind::Error as usize] + counts[EventKind::Retry as usize] > 0
             }
         }
-        None
+    }
+
+    pub(super) fn caption(&self) -> String {
+        let t = ui();
+        match self {
+            Self::Agents {
+                count, attention, ..
+            } => {
+                let label = if *count == 1 {
+                    t.tool_single_agent().to_owned()
+                } else {
+                    t.tool_agents(*count)
+                };
+                if *attention == 0 {
+                    return label;
+                }
+                let count = if *count > MAX_AGENTS_SCANNED {
+                    format!("{attention}+")
+                } else {
+                    attention.to_string()
+                };
+                t.tool_agent_attention(label, count)
+            }
+            Self::Query {
+                count,
+                counts,
+                truncated,
+            } => {
+                let mut label = if *count == 1 {
+                    t.tool_event().to_owned()
+                } else {
+                    t.tool_query_count(*count)
+                };
+                if *truncated || counts.iter().sum::<usize>() != *count {
+                    label.push_str(" · ");
+                    label.push_str(t.tool_truncated());
+                }
+                label
+            }
+        }
+    }
+
+    pub(super) fn detail(&self) -> String {
+        match self {
+            Self::Agents { count, shown, .. } => {
+                let mut detail = shown.iter().map(AgentFact::label).collect::<Vec<_>>();
+                if *count > shown.len() {
+                    detail.push(ui().service_more(count - shown.len()));
+                }
+                detail.join(" · ")
+            }
+            Self::Query { counts, .. } => EventKind::ALL
+                .into_iter()
+                .zip(*counts)
+                .filter(|&(_, n)| n > 0)
+                .map(|(kind, n)| format!("{n} {}", kind.label(n)))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        }
     }
 
     pub(super) fn checks_delegation(&self, sender: &str, recipient: &str) -> bool {
-        !self.attention
-            && self.participants.iter().any(|name| name == recipient)
-            && self
-                .participants
-                .iter()
-                .all(|name| name == sender || name == recipient)
+        matches!(self,Self::Agents{attention:0,participants,..} if participants.iter().any(|name|name==recipient) && participants.iter().all(|name|name==sender||name==recipient))
     }
 
-    pub(super) fn single_agent(&self) -> Option<&str> {
-        (self.tool == "list_agents" && self.participants.len() == 1).then_some(&self.detail)
+    pub(super) fn single_agent(&self) -> Option<String> {
+        matches!(self, Self::Agents { count: 1, .. }).then(|| self.detail())
     }
 
     pub(super) fn is_for(&self, tool: &str) -> bool {
-        self.tool == tool
+        matches!(
+            (self, tool),
+            (Self::Agents { .. }, "list_agents") | (Self::Query { .. }, "query_session")
+        )
     }
 }
 
@@ -85,24 +152,10 @@ fn listing(agents: &[Value]) -> Option<Observation> {
             shown.truncate(MAX_AGENTS_SHOWN);
         }
     }
-    let caption = match agents.len() {
-        1 => "1 agent".to_owned(),
-        count => format!("{count} agents"),
-    };
-    let unshown = agents.len() - shown.len();
-    let mut detail = shown.into_iter().map(AgentFact::label).collect::<Vec<_>>();
-    if unshown > 0 {
-        detail.push(format!("+{unshown} more"));
-    }
-    let caption = if attention == 0 {
-        caption
-    } else if agents.len() > MAX_AGENTS_SCANNED {
-        format!("{caption} · {attention}+ need attention")
-    } else {
-        format!("{caption} · {attention} need attention")
-    };
-    Some(Observation {
-        tool: "list_agents",
+    Some(Observation::Agents {
+        count: agents.len(),
+        attention,
+        shown,
         participants: if agents.len() <= 2 {
             agents
                 .iter()
@@ -111,9 +164,6 @@ fn listing(agents: &[Value]) -> Option<Observation> {
         } else {
             Vec::new()
         },
-        caption,
-        detail: detail.join(" · "),
-        attention: attention > 0,
     })
 }
 
@@ -163,20 +213,21 @@ impl AgentState {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Approval => "Waiting for approval",
-            Self::Reply => "Waiting for reply",
-            Self::Waiting => "Waiting",
-            Self::Interrupted => "Interrupted",
-            Self::Stopped => "Stopped",
-            Self::Failed => "Last run failed",
-            Self::Running => "Running",
-            Self::Idle => "Idle",
-            Self::Unknown => "Status unknown",
+            Self::Approval => ui().shell_waiting_approval(),
+            Self::Reply => ui().tool_reply(),
+            Self::Waiting => ui().activity_waiting(),
+            Self::Interrupted => ui().activity_interrupted(),
+            Self::Stopped => ui().activity_stopped(),
+            Self::Failed => ui().tool_failed(),
+            Self::Running => ui().activity_running(),
+            Self::Idle => ui().tool_idle(),
+            Self::Unknown => ui().tool_unknown(),
         }
     }
 }
 
-struct AgentFact {
+#[derive(Debug, Clone)]
+pub(super) struct AgentFact {
     address: String,
     state: AgentState,
     reply: bool,
@@ -184,13 +235,14 @@ struct AgentFact {
 }
 
 impl AgentFact {
-    fn label(self) -> String {
+    fn label(&self) -> String {
         let mut facts = self.state.label().to_owned();
         if self.reply {
-            facts.push_str(", reply available");
+            facts.push_str(", ");
+            facts.push_str(ui().tool_agent_reply());
         }
         if self.queued > 0 {
-            facts.push_str(&format!(", {} queued", self.queued));
+            facts.push_str(&format!(", {}", ui().shell_queue(self.queued)));
         }
         format!("{} ({facts})", self.address)
     }
@@ -200,53 +252,9 @@ fn has_text(value: &Value) -> bool {
     value.as_str().is_some_and(|text| !text.is_empty())
 }
 
-fn query(count: usize, content: &str, truncated: bool) -> Observation {
-    let mut caption = if count == 1 {
-        "1 event matched".to_owned()
-    } else {
-        format!("{count} events matched")
-    };
-    let content = cap(content, MAX_SCAN_BYTES).trim();
-    let mut counts = [0; EventKind::ALL.len()];
-    if let Some(lines) = content.strip_prefix("[\n") {
-        for line in lines.lines().take(MAX_EVENT_ROWS) {
-            if let Ok(event) = serde_json::from_str::<QueryEvent>(line.trim().trim_end_matches(','))
-            {
-                counts[event.kind() as usize] += 1;
-            }
-        }
-    } else if let Ok(events) = serde_json::from_str::<Vec<QueryEvent>>(content) {
-        for event in events.iter().take(MAX_EVENT_ROWS) {
-            counts[event.kind() as usize] += 1;
-        }
-    }
-    let detail = EventKind::ALL
-        .into_iter()
-        .zip(counts)
-        .filter(|&(_, n)| n > 0)
-        .map(|(kind, n)| format!("{n} {}", kind.label(n)))
-        .collect::<Vec<_>>();
-    if truncated || counts.iter().sum::<usize>() != count {
-        caption.push_str(" · Preview incomplete");
-    }
-    let attention = counts[EventKind::Error as usize] + counts[EventKind::Retry as usize] > 0;
-    Observation {
-        tool: "query_session",
-        participants: Vec::new(),
-        caption,
-        detail: detail.join(" · "),
-        attention,
-    }
-}
-
-#[derive(Deserialize)]
-struct QueryEvent {
-    kind: String,
-}
-
-impl QueryEvent {
-    fn kind(&self) -> EventKind {
-        match self.kind.as_str() {
+impl EventKind {
+    fn parse(kind: &str) -> Self {
+        match kind {
             "model.recovery" | "runtime.model_retry" => EventKind::Retry,
             "model.error" => EventKind::Error,
             value if value.starts_with("message.") => EventKind::Message,
@@ -285,21 +293,21 @@ impl EventKind {
 
     fn label(self, count: usize) -> &'static str {
         match (self, count == 1) {
-            (Self::Error, true) => "model error",
-            (Self::Error, false) => "model errors",
-            (Self::Retry, true) => "retry",
-            (Self::Retry, false) => "retries",
-            (Self::Message, true) => "message",
-            (Self::Message, false) => "messages",
-            (Self::Model, true) => "model event",
-            (Self::Model, false) => "model events",
-            (Self::Tool, true) => "tool event",
-            (Self::Tool, false) => "tool events",
-            (Self::Permission, true) => "permission event",
-            (Self::Permission, false) => "permission events",
-            (Self::Turn, true) => "turn event",
-            (Self::Turn, false) => "turn events",
-            (Self::Other, _) => "other",
+            (Self::Error, true) => ui().tool_model_error(),
+            (Self::Error, false) => ui().tool_model_errors(),
+            (Self::Retry, true) => ui().tool_retry(),
+            (Self::Retry, false) => ui().tool_retries(),
+            (Self::Message, true) => ui().tool_message(),
+            (Self::Message, false) => ui().tool_messages(),
+            (Self::Model, true) => ui().tool_model_event(),
+            (Self::Model, false) => ui().tool_model_events(),
+            (Self::Tool, true) => ui().tool_tool_event(),
+            (Self::Tool, false) => ui().tool_tool_events(),
+            (Self::Permission, true) => ui().tool_permission_event(),
+            (Self::Permission, false) => ui().tool_permission_events(),
+            (Self::Turn, true) => ui().tool_turn_event(),
+            (Self::Turn, false) => ui().tool_turn_events(),
+            (Self::Other, _) => ui().tool_other(),
         }
     }
 }
@@ -314,21 +322,21 @@ pub(super) fn query_target(args: &Value) -> String {
     }
     if let Some(kind) = args["kind"].as_str().filter(|value| !value.is_empty()) {
         let label = match kind {
-            "message.user" => "User messages".to_owned(),
-            "message.assistant" => "Assistant messages".to_owned(),
-            "tool.call" => "Tool calls".to_owned(),
-            "tool.result" => "Tool results".to_owned(),
-            "model.response" => "Model replies".to_owned(),
-            "model.error" => "Model errors".to_owned(),
-            other => format!("Kind {}", clip(other, 22)),
+            "message.user" => ui().tool_user().to_owned(),
+            "message.assistant" => ui().tool_assistant().to_owned(),
+            "tool.call" => ui().tool_calls().to_owned(),
+            "tool.result" => ui().tool_results().to_owned(),
+            "model.response" => ui().tool_replies().to_owned(),
+            "model.error" => ui().tool_errors().to_owned(),
+            other => ui().tool_kind(clip(other, 22)),
         };
         terms.push(label);
     }
     if let Some(term) = args["search"].as_str().filter(|value| !value.is_empty()) {
-        terms.push(format!("Search ‘{}’", clip(term, 26)));
+        terms.push(ui().tool_search_term(clip(term, 26)));
     }
     if let Some(after) = args["after"].as_u64().filter(|&after| after > 0) {
-        terms.push(format!("After #{after}"));
+        terms.push(ui().tool_after(after.to_string()));
     }
     terms.join(" · ")
 }

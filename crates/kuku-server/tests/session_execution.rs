@@ -603,13 +603,28 @@ async fn jobs_are_scoped_cancellable_and_readable_after_server_restart() {
     observed["elapsed_ms"] = first_elapsed.into();
     assert_eq!(job, observed);
     assert_eq!(
-        (200, json!({"jobs":[]})),
+        (200, json!({"jobs":[],"next_before":null})),
         job_request(&server, get.clone(), id, "jobs", "main").await
     );
+    let session_jobs: Value = server
+        .request(get.clone(), &format!("/sessions/{id}/jobs"))
+        .query(&[("workspace", server.workspace.path().to_str().unwrap())])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session_jobs["jobs"][0]["agent"], "reviewer");
+    assert_eq!(session_jobs["jobs"][0]["id"], job_id);
     for method in [get.clone(), delete.clone()] {
         let (status, response) = job_request(&server, method, id, &path, "main").await;
         assert_eq!(404, status, "{response}");
         assert_eq!("job_not_found", response["code"]);
+        assert_eq!(
+            response["parameters"],
+            json!({"agent":"main","job_id":job_id})
+        );
     }
 
     let (status, cancelled) = tokio::time::timeout_at(

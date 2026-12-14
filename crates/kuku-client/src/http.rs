@@ -11,7 +11,7 @@ use crate::local::{LocalError, LocalService};
 use crate::subscription::SubscriptionScope;
 use crate::{
     Acknowledgement, AgentConfig, AgentSummary, ApiError, Command, EventPage, HistoryDestinations,
-    HistoryPage, JobSnapshot, MemoryDocuments, MessageDraft, ModelDefaultPlan, NamedValue,
+    HistoryPage, JobPage, JobSnapshot, MemoryDocuments, MessageDraft, ModelDefaultPlan, NamedValue,
     NamedValueSource, OutputChunk, RewindGroupPage, ServiceStatus, SessionSummary, Snapshot,
     Subscription, Target,
 };
@@ -40,6 +40,8 @@ pub enum Error {
         code: String,
         /// Diagnostic from the service.
         error_message: String,
+        /// Named, code-specific arguments. Never infer these from the diagnostic.
+        parameters: std::collections::BTreeMap<String, String>,
     },
     /// The endpoint returned an HTTP failure without a valid service error envelope.
     #[error("service returned HTTP {0} without a protocol error")]
@@ -307,19 +309,29 @@ impl Client {
         Ok(response.agents)
     }
 
-    /// List background Jobs owned by the selected Agent.
-    pub async fn jobs(&self, target: &Target) -> Result<Vec<JobSnapshot>, Error> {
-        #[derive(Deserialize)]
-        struct Jobs {
-            jobs: Vec<JobSnapshot>,
+    /// Browse Session Jobs as a host, optionally restricted to one owner.
+    pub async fn jobs(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        agent: Option<&str>,
+        before: Option<u64>,
+    ) -> Result<JobPage, Error> {
+        #[derive(Serialize)]
+        struct Query<'a> {
+            workspace: &'a Path,
+            agent: Option<&'a str>,
+            before: Option<u64>,
         }
-        let response: Jobs = self
-            .get(
-                ["sessions", &target.session_id, "jobs"],
-                &TargetQuery::new(target),
-            )
-            .await?;
-        Ok(response.jobs)
+        self.get(
+            ["sessions", session_id, "jobs"],
+            &Query {
+                workspace,
+                agent,
+                before,
+            },
+        )
+        .await
     }
 
     /// List unresolved approvals for every Agent in a Session.
@@ -970,6 +982,7 @@ fn service_error(status: u16, error: ApiError) -> Error {
         status,
         code: error.code,
         error_message: error.message,
+        parameters: error.parameters,
     }
 }
 

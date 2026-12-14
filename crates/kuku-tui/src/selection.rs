@@ -17,6 +17,7 @@ pub(crate) enum ClickTarget {
     Agent(kuku_client::Target),
     Link(String),
     Picker(PickerHit),
+    Shortcut(crate::menu::Ticket, usize, crate::keys::Shortcut),
     QueueInput(String),
     Contextual(ContextControl),
     Request {

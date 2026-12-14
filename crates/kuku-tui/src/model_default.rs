@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,18 +7,8 @@ use kuku_client::local::ServiceIdentity;
 use kuku_client::{Connection, ConnectionOptions, ModelDefaultPlan};
 use toml_edit::DocumentMut;
 
-use crate::local_settings::{
-    LOCAL_SERVICE_REQUIRED, active_service, ensure_same_service, wait_for_config,
-};
+use crate::local_settings::{active_service, ensure_same_service, wait_for_config};
 use crate::setup::{model_entry, set_default_model};
-
-const CONFIG_UNAVAILABLE: &str = "Cannot read the active config; reopen /model and try again.";
-const CONFIG_INVALID: &str = "The active config is invalid; no changes were made.";
-const ROUTE_UNUSABLE: &str =
-    "The active service cannot use this connection and model as a default.";
-const CONFIG_CHANGED: &str =
-    "The config changed or could not be saved; reopen /model and try again.";
-pub(crate) const SAVE_SCOPE: &str = "Sets the starting model for new Sessions.";
 
 pub(crate) struct PreparedDefaultSave {
     route: ModelRef,
@@ -34,12 +25,13 @@ impl PreparedDefaultSave {
     }
 
     pub(crate) fn confirmation_header(&self) -> String {
-        format!(
-            "Model: {}\nConnection: {}\nConfig: {}",
-            self.route.model,
-            self.route.connection,
-            self.config_path.display(),
-        )
+        let t = ui();
+        [
+            t.models_default_model(crate::text::single_line(&self.route.model)),
+            t.models_default_provider(crate::text::single_line(&self.route.connection)),
+            t.models_default_config(crate::text::single_line_path(&self.config_path)),
+        ]
+        .join("\n")
     }
 }
 
@@ -49,28 +41,28 @@ pub(crate) async fn prepare(
     route: ModelRef,
 ) -> Result<PreparedDefaultSave, String> {
     let service = active_service(options, connection).await?;
-    let connection = connection.ok_or_else(|| LOCAL_SERVICE_REQUIRED.to_owned())?;
+    let connection = connection.ok_or_else(|| ui().models_service_required().to_owned())?;
     let path = service.config_path.clone();
     let (original_bytes, original_permissions) =
-        tokio::task::spawn_blocking(move || read_active_config(&path))
+        crate::i18n::blocking(move || read_active_config(&path))
             .await
-            .map_err(|_| CONFIG_UNAVAILABLE.to_owned())??;
+            .map_err(|_| ui().models_config_unavailable().to_owned())??;
     let config_sha256 = config_sha256(&original_bytes);
     let server_plan = connection
         .client
         .model_default_plan(&route.connection, &route.model, &config_sha256)
         .await
         .map_err(|error| match error.code() {
-            Some("config_changed") => CONFIG_CHANGED.to_owned(),
-            Some("model_default_unusable") => ROUTE_UNUSABLE.to_owned(),
-            _ => CONFIG_INVALID.to_owned(),
+            Some("config_changed") => ui().models_config_changed().to_owned(),
+            Some("model_default_unusable") => ui().models_default_unusable().to_owned(),
+            _ => ui().models_config_invalid().to_owned(),
         })?;
     let bytes = original_bytes.clone();
     let route_for_edit = route.clone();
     let updated_bytes =
-        tokio::task::spawn_blocking(move || edited_config(&bytes, &route_for_edit, &server_plan))
+        crate::i18n::blocking(move || edited_config(&bytes, &route_for_edit, &server_plan))
             .await
-            .map_err(|_| CONFIG_INVALID.to_owned())??;
+            .map_err(|_| ui().models_config_invalid().to_owned())??;
     Ok(PreparedDefaultSave {
         route,
         config_path: service.config_path.clone(),
@@ -82,11 +74,11 @@ pub(crate) async fn prepare(
 }
 
 fn read_active_config(path: &Path) -> Result<(Vec<u8>, fs::Permissions), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| CONFIG_UNAVAILABLE)?;
+    let metadata = fs::symlink_metadata(path).map_err(|_| ui().models_config_unavailable())?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(CONFIG_UNAVAILABLE.into());
+        return Err(ui().models_config_unavailable().into());
     }
-    let original_bytes = fs::read(path).map_err(|_| CONFIG_UNAVAILABLE)?;
+    let original_bytes = fs::read(path).map_err(|_| ui().models_config_unavailable())?;
     Ok((original_bytes, metadata.permissions()))
 }
 
@@ -100,11 +92,11 @@ pub(crate) async fn save(
     let hash = tokio::task::spawn_blocking(move || {
         if plan.updated_bytes == plan.original_bytes {
             if read_active_config(&plan.config_path)
-                .map_err(|_| CONFIG_CHANGED)?
+                .map_err(|_| ui().models_config_changed())?
                 .0
                 != plan.original_bytes
             {
-                return Err(CONFIG_CHANGED);
+                return Err(ui().models_config_changed());
             }
         } else {
             publish_config(
@@ -114,13 +106,13 @@ pub(crate) async fn save(
                 &plan.updated_bytes,
                 || {},
             )
-            .map_err(|_| CONFIG_CHANGED)?;
+            .map_err(|_| ui().models_config_changed())?;
         }
         Ok(config_sha256(&plan.updated_bytes))
     })
     .await
-    .map_err(|_| CONFIG_CHANGED.to_owned())?
-    .map_err(|_| CONFIG_CHANGED.to_owned())?;
+    .map_err(|_| ui().models_config_changed().to_owned())?
+    .map_err(|_| ui().models_config_changed().to_owned())?;
     Ok(wait_for_config(connection, &current, &hash).await)
 }
 
@@ -130,15 +122,17 @@ fn edited_config(
     plan: &ModelDefaultPlan,
 ) -> Result<Vec<u8>, String> {
     if plan.config_sha256 != config_sha256(original_bytes) {
-        return Err(CONFIG_CHANGED.into());
+        return Err(ui().models_config_changed().into());
     }
     if plan.already_default {
         return Ok(original_bytes.to_vec());
     }
-    let raw = std::str::from_utf8(original_bytes).map_err(|_| CONFIG_INVALID)?;
-    let mut document = raw.parse::<DocumentMut>().map_err(|_| CONFIG_INVALID)?;
+    let raw = std::str::from_utf8(original_bytes).map_err(|_| ui().models_config_invalid())?;
+    let mut document = raw
+        .parse::<DocumentMut>()
+        .map_err(|_| ui().models_config_invalid())?;
     if let Some(previous) = &plan.register_previous_default {
-        model_entry(&mut document, previous).map_err(|_| CONFIG_INVALID)?;
+        model_entry(&mut document, previous).map_err(|_| ui().models_config_invalid())?;
     }
     set_default_model(&mut document, route);
     Ok(document.to_string().into_bytes())

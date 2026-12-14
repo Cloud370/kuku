@@ -25,12 +25,12 @@ pub mod runtime;
 pub use runtime::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, ContextUsage,
     DelegationStatus, FileRewindChange, FileRewindPreview, HistoryPoint, IfUnanswered, Input,
-    InputSource, InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES,
-    MAX_VALUE_NAME_BYTES, MessageRewind, ModelUsageSample, NamedValue, NamedValueKind,
-    NamedValueSource, Observation, OutputChunk, OutputRead, OutputSegment, OutputStream,
-    PendingInput, QuestionRequest, Receipt, ReplyPreview, ReplyPreviews, RuntimeLimits, Session,
-    SessionHistory, SessionObserver, SessionOptions, TurnIndex, TurnSummary, UsageTotals,
-    UserMessagePreview, Withdrawal,
+    InputSource, InputStatus, InputTiming, JobPage, JobResult, JobSnapshot, JobStatus,
+    MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, MessageRewind, ModelUsageSample, NamedValue,
+    NamedValueKind, NamedValueSource, Observation, OutputChunk, OutputRead, OutputSegment,
+    OutputStream, PendingInput, QuestionRequest, Receipt, ReplyPreview, ReplyPreviews,
+    RuntimeLimits, Session, SessionHistory, SessionObserver, SessionOptions, TurnIndex,
+    TurnSummary, UsageTotals, UserMessagePreview, Withdrawal,
 };
 
 pub use id::{new_session_id, validate_session_id};

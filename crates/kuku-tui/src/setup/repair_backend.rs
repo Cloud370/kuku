@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,12 +16,6 @@ use url::Url;
 use crate::local_settings::{active_service, ensure_same_service};
 
 use super::config::{Settings, save_credential};
-
-const CHANGED: &str =
-    "The failed request, model, or local service changed; reopen credential repair.";
-const ROUTE_UNAVAILABLE: &str = "The failed request has no complete recorded route. Inspect the service connection settings on its host before retrying; no credential was saved.";
-const SAVE_FAILED: &str = "The credential could not be saved. No settings were changed; reopen credential repair and try again.";
-const SAVED_NOT_APPLIED: &str = "Credentials were saved, but application to this Session is not confirmed. No request was retried.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CredentialRepairRequest {
@@ -96,12 +91,12 @@ pub(crate) async fn prepare(
     connection: Option<&Connection>,
     request: CredentialRepairRequest,
 ) -> Result<PreparedCredentialRepair, String> {
-    let connection = connection.ok_or_else(|| CHANGED.to_owned())?;
+    let connection = connection.ok_or_else(|| ui().models_repair_changed().to_owned())?;
     let snapshot = connection
         .client
         .observation_snapshot(&request.target)
         .await
-        .map_err(|_| CHANGED)?;
+        .map_err(|_| ui().models_repair_changed())?;
     verify_failure(&snapshot, &request)?;
     let route = failed_route(connection, &request, snapshot.cursor).await?;
     verify_route(&snapshot, &route)?;
@@ -110,26 +105,25 @@ pub(crate) async fn prepare(
     }
     let service = active_service(options, Some(connection))
         .await
-        .map_err(|_| CHANGED)?;
+        .map_err(|_| ui().models_repair_changed())?;
     let environment = |name: &str| std::env::var(name);
     let settings = Settings::load_with_status(
         options.clone(),
         Some(service.config_path.clone()),
         &environment,
     )
-    .map_err(|_| CHANGED)?;
+    .map_err(|_| ui().models_repair_changed())?;
     if let Some(account) = settings
         .provider(&route.connection)
         .and_then(|provider| provider.options.subscription.as_ref())
     {
-        return Err(format!(
-            "Sign in again on the service host with kuku auth login {} {}.",
+        return Err(ui().models_login_again(
             account.channel().as_str(),
-            account.name().unwrap_or("ACCOUNT")
+            account.name().unwrap_or("ACCOUNT"),
         ));
     }
     if !settings.can_store_key() || settings.provider(&route.connection).is_none() {
-        return Err("Private credential storage is unavailable for this connection. Correct the service configuration on its host and restart it before retrying.".into());
+        return Err(ui().setup_repair_storage().into());
     }
     verify_config_route(&settings, &route)?;
     Ok(PreparedCredentialRepair::Local(Arc::new(
@@ -149,16 +143,16 @@ pub(crate) async fn save(
     plan: Arc<CredentialRepairPlan>,
     key: String,
 ) -> Result<CredentialRepairApplied, String> {
-    let connection = connection.ok_or_else(|| CHANGED.to_owned())?;
+    let connection = connection.ok_or_else(|| ui().models_repair_changed().to_owned())?;
     let current = active_service(options, Some(connection))
         .await
-        .map_err(|_| CHANGED)?;
-    ensure_same_service(&plan.service, &current).map_err(|_| CHANGED)?;
+        .map_err(|_| ui().models_repair_changed())?;
+    ensure_same_service(&plan.service, &current).map_err(|_| ui().models_repair_changed())?;
     let snapshot = connection
         .client
         .observation_snapshot(&plan.request.target)
         .await
-        .map_err(|_| CHANGED)?;
+        .map_err(|_| ui().models_repair_changed())?;
     verify_failure(&snapshot, &plan.request)?;
     verify_route(&snapshot, &plan.route)?;
     let service = plan.service.clone();
@@ -166,8 +160,8 @@ pub(crate) async fn save(
         save_credential(&plan.settings, &plan.route.connection, &key)
     })
     .await
-    .map_err(|_| SAVE_FAILED)?
-    .map_err(|_| SAVE_FAILED)?;
+    .map_err(|_| ui().models_repair_failed())?
+    .map_err(|_| ui().models_repair_failed())?;
     Ok(apply(
         options,
         SavedCredentialRepair {
@@ -182,8 +176,13 @@ pub(crate) async fn apply(
     options: &ConnectionOptions,
     saved: SavedCredentialRepair,
 ) -> CredentialRepairApplied {
-    let changed =
-        || CredentialRepairApplied::SavedTargetChanged(format!("{SAVED_NOT_APPLIED}\n{CHANGED}"));
+    let changed = || {
+        CredentialRepairApplied::SavedTargetChanged(format!(
+            "{}\n{}",
+            ui().models_repair_pending(),
+            ui().models_repair_changed()
+        ))
+    };
     if verify_saved_config(&saved).is_err() {
         return changed();
     }
@@ -198,26 +197,27 @@ pub(crate) async fn apply(
                 changed()
             };
         }
-        Ok(RestartOutcome::Deferred(_)) => {
-            "Other work is still active. Finish it, then choose Restart local service here."
-        }
+        Ok(RestartOutcome::Deferred(_)) => ui().setup_repair_busy(),
         Err(LocalError::ServiceChanged) => return changed(),
-        Err(_) => "Restart failed; use the local service restart action when it is idle.",
+        Err(_) => ui().setup_repair_failed(),
     };
-    CredentialRepairApplied::SavedNotApplied(saved, format!("{SAVED_NOT_APPLIED}\n{reason}"))
+    CredentialRepairApplied::SavedNotApplied(
+        saved,
+        format!("{}\n{reason}", ui().models_repair_pending()),
+    )
 }
 
 fn verify_saved_config(saved: &SavedCredentialRepair) -> Result<(), String> {
-    let bytes = fs::read(&saved.service.config_path).map_err(|_| CHANGED)?;
+    let bytes = fs::read(&saved.service.config_path).map_err(|_| ui().models_repair_changed())?;
     if format!("{:x}", Sha256::digest(bytes)) != saved.config_sha256 {
-        return Err(CHANGED.into());
+        return Err(ui().models_repair_changed().into());
     }
     Ok(())
 }
 
 fn verify_failure(snapshot: &Snapshot, request: &CredentialRepairRequest) -> Result<(), String> {
     if authentication_failure(snapshot).as_ref() != Some(request) {
-        return Err(CHANGED.into());
+        return Err(ui().models_repair_changed().into());
     }
     Ok(())
 }
@@ -234,16 +234,18 @@ fn verify_route(snapshot: &Snapshot, route: &FailedRoute) -> Result<(), String> 
             .as_ref()
             .is_some_and(|selection| !same_route(selection))
     {
-        return Err(CHANGED.into());
+        return Err(ui().models_repair_changed().into());
     }
     Ok(())
 }
 
 fn verify_config_route(settings: &Settings, route: &FailedRoute) -> Result<(), String> {
-    let provider = settings.provider(&route.connection).ok_or(CHANGED)?;
-    let endpoint = Url::parse(&provider.base_url).map_err(|_| CHANGED)?;
+    let provider = settings
+        .provider(&route.connection)
+        .ok_or(ui().models_repair_changed())?;
+    let endpoint = Url::parse(&provider.base_url).map_err(|_| ui().models_repair_changed())?;
     if provider.format != route.protocol || endpoint != route.endpoint {
-        return Err(CHANGED.into());
+        return Err(ui().models_repair_changed().into());
     }
     Ok(())
 }
@@ -266,7 +268,7 @@ async fn failed_route(
                 256,
             )
             .await
-            .map_err(|_| CHANGED)?;
+            .map_err(|_| ui().models_repair_changed())?;
         for event in page.events {
             let EventPayload::Unknown(record) = event.payload else {
                 continue;
@@ -280,13 +282,15 @@ async fn failed_route(
                 selected = Some((
                     record["connection"]
                         .as_str()
-                        .ok_or(ROUTE_UNAVAILABLE)?
+                        .ok_or(ui().models_repair_route())?
                         .to_owned(),
                     record["model"]
                         .as_str()
-                        .ok_or(ROUTE_UNAVAILABLE)?
+                        .ok_or(ui().models_repair_route())?
                         .to_owned(),
-                    record["segment"].as_u64().ok_or(ROUTE_UNAVAILABLE)?,
+                    record["segment"]
+                        .as_u64()
+                        .ok_or(ui().models_repair_route())?,
                 ));
             }
         }
@@ -295,7 +299,7 @@ async fn failed_route(
         }
         after = page.next_after;
     }
-    let (name, model, segment) = selected.ok_or(ROUTE_UNAVAILABLE)?;
+    let (name, model, segment) = selected.ok_or(ui().models_repair_route())?;
     let page = connection
         .client
         .events(
@@ -306,7 +310,7 @@ async fn failed_route(
             1,
         )
         .await
-        .map_err(|_| ROUTE_UNAVAILABLE)?;
+        .map_err(|_| ui().models_repair_route())?;
     let record = page
         .events
         .into_iter()
@@ -322,13 +326,20 @@ async fn failed_route(
             }
             _ => None,
         })
-        .ok_or(ROUTE_UNAVAILABLE)?;
-    let protocol = match record["protocol"].as_str().ok_or(ROUTE_UNAVAILABLE)? {
+        .ok_or(ui().models_repair_route())?;
+    let protocol = match record["protocol"]
+        .as_str()
+        .ok_or(ui().models_repair_route())?
+    {
         "openai-compatible" => ProviderFormat::OpenAiChat,
-        protocol => protocol.parse().map_err(|_| ROUTE_UNAVAILABLE)?,
+        protocol => protocol.parse().map_err(|_| ui().models_repair_route())?,
     };
-    let endpoint = Url::parse(record["endpoint"].as_str().ok_or(ROUTE_UNAVAILABLE)?)
-        .map_err(|_| ROUTE_UNAVAILABLE)?;
+    let endpoint = Url::parse(
+        record["endpoint"]
+            .as_str()
+            .ok_or(ui().models_repair_route())?,
+    )
+    .map_err(|_| ui().models_repair_route())?;
     Ok(FailedRoute {
         connection: name,
         model,

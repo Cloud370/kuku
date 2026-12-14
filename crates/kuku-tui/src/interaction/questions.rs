@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::KeyEvent;
 use kuku_client::{Action, IfUnanswered, Target};
 
@@ -29,7 +30,7 @@ impl App {
             .into_iter()
             .find(|request| request.id == id && self.question_target(request) == *target)
         else {
-            self.problem("Question no longer available");
+            self.problem(ui().actions_question_gone());
             return false;
         };
         let request = Box::new(request.clone());
@@ -39,7 +40,7 @@ impl App {
             .remove(&(target.clone(), id.to_owned()))
             .unwrap_or_else(|| {
                 Box::new(Prompt {
-                    title: format!("Question · {}", request.agent),
+                    title: ui().actions_question(request.agent.as_str()),
                     instructions: String::new(),
                     kind: PromptKind::Question {
                         request,
@@ -207,9 +208,9 @@ impl App {
         // next one must not submit the unrelated draft underneath this reply.
         self.wait_for_enter_release = true;
         if self.pane().request_state_unconfirmed() {
-            self.problem("Request state is unconfirmed · answer draft kept · Ctrl+R to reconnect");
+            self.problem(ui().actions_draft());
         } else if !current {
-            self.problem("Question closed · no reply sent");
+            self.problem(ui().actions_closed());
         } else {
             self.issue(address, Action::ReplyQuestion { request_id, text });
         }

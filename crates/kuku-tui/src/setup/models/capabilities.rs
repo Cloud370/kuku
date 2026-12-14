@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::{KeyCode, KeyEvent};
 use kuku::ProviderCapabilities;
 use kuku::config::{ModelConfig, ModelRef, ProviderConfig, ThinkLevel};
@@ -294,7 +295,7 @@ impl SetupState {
             if self.models.cursor == CUSTOM_TIERS_ROW {
                 let values: Vec<String> = list.unwrap_or_default();
                 if !values.iter().all(|tier| valid_tier(tier)) {
-                    self.problem = Some("Enter tier names separated by commas.".into());
+                    self.problem = Some(ui().setup_tiers_format().into());
                     return;
                 }
                 let tiers = self.models.custom_services.entry(id).or_default();

@@ -1,0 +1,463 @@
+use crate::{
+    app::{
+        App,
+        background_jobs::{Browser, Control, Operation},
+    },
+    feedback,
+    i18n::ui,
+    jobs::background::console,
+    markup::{render_literal, wrap},
+    output::stream_style,
+    text::{format_duration_ms, shorten, single_line},
+    theme::*,
+};
+use kuku_client::{JobSnapshot, JobStatus};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::{Clear, Paragraph},
+};
+use unicode_width::UnicodeWidthStr;
+
+pub(crate) fn status(status: JobStatus) -> (&'static str, &'static str, Color) {
+    let t = ui();
+    match status {
+        JobStatus::Running => (t.job_running(), "◌", ACCENT),
+        JobStatus::Completed => (t.job_done(), "✓", SUCCESS),
+        JobStatus::Failed => (t.job_failed(), "×", ERROR),
+        JobStatus::TimedOut => (t.job_expired(), "!", WARNING),
+        JobStatus::Interrupted => (t.job_interrupted(), "!", WARNING),
+        JobStatus::Cancelled => (t.job_cancelled(), "−", MUTED),
+    }
+}
+
+pub(crate) fn title(job: &JobSnapshot) -> String {
+    single_line(if job.title.trim().is_empty() {
+        &job.tool
+    } else {
+        &job.title
+    })
+}
+
+pub(crate) fn elapsed(fetched_at: Option<std::time::Instant>, job: &JobSnapshot) -> String {
+    let Some(ms) = job.elapsed_ms else {
+        return String::new();
+    };
+    let extra = if job.status == JobStatus::Running {
+        fetched_at.map_or(0, |at| at.elapsed().as_secs() * 1000)
+    } else {
+        0
+    };
+    format_duration_ms(ms.saturating_add(extra))
+}
+
+fn metadata(job: &JobSnapshot) -> Line<'static> {
+    let t = ui();
+    let mut info = Line::default();
+    if let Some(result) = &job.result {
+        if let Some(data) = &result.structured {
+            if let Some(signal) = data["signal"].as_i64() {
+                info.push_span(Span::styled(t.job_signal(signal), emphasis(ERROR)));
+            } else if let Some(code) = data["exit_code"].as_i64() {
+                info.push_span(Span::styled(
+                    t.job_exit(code),
+                    emphasis(if code == 0 { SUCCESS } else { ERROR }),
+                ));
+            }
+        }
+        if result.output_persistence_failed {
+            info.push_span(Span::styled(
+                format!("  {}", t.job_output_failed()),
+                emphasis(WARNING),
+            ));
+        } else if result
+            .structured
+            .as_ref()
+            .is_some_and(|v| v["capture_complete"] == false)
+        {
+            info.push_span(Span::styled(
+                format!("  {}", t.job_truncated()),
+                emphasis(WARNING),
+            ));
+        }
+    }
+    if let Some(timeout) = job.timeout_ms
+        && job.status == JobStatus::Running
+    {
+        info.push_span(t.job_limit(format_duration_ms(timeout)));
+    }
+    if let (Some(bytes), Some(age)) = (job.output_bytes, job.last_output_age_ms) {
+        info.push_span(format!(
+            "  {}",
+            t.job_output_stats(bytes, format_duration_ms(age))
+        ));
+    }
+    info.style(Style::new().fg(MUTED))
+}
+
+fn controls(frame: &mut Frame<'_>, b: &mut Browser, area: Rect, items: &[(Control, &str)]) {
+    let mut x = area.x;
+    let abbreviate = items
+        .iter()
+        .map(|(c, v)| c.key().len() + v.width() + 4)
+        .sum::<usize>()
+        > usize::from(area.width) + 3;
+    for &(action, label) in items {
+        let key = match action {
+            Control::Move(_) => "↑↓",
+            Control::Scroll(_) => "PgUp/Dn",
+            _ => action.key(),
+        };
+        let full =
+            !abbreviate || matches!(action, Control::Cancel | Control::Review | Control::Owner);
+        let caption = if full {
+            format!("{key} {label}")
+        } else {
+            key.to_owned()
+        };
+        let len = caption.width() as u16;
+        if area.right().saturating_sub(x) < len {
+            break;
+        }
+        let hit = Rect::new(x, area.y, len, 1);
+        frame.render_widget(
+            Paragraph::new(caption).style(Style::new().fg(if action == Control::Cancel {
+                WARNING
+            } else {
+                MUTED
+            })),
+            hit,
+        );
+        if matches!(action, Control::Move(_)) {
+            b.hits.push((Rect::new(x, area.y, 1, 1), Control::Move(-1)));
+        }
+        b.hits.push((hit, action));
+        x = x.saturating_add(len + if abbreviate { 2 } else { 3 });
+    }
+}
+
+pub(crate) fn preview(frame: &mut Frame<'_>, editor: Rect, text_x: u16, app: &mut App) -> Rect {
+    let t = ui();
+    let review = app.job_needing_review().map(str::to_owned);
+    let active = &app.active.agent;
+    let b = &mut app.background;
+    let full = frame.area();
+    let height = (full.height.saturating_mul(3) / 5).max(12).min(editor.y);
+    let area = if b.zoom {
+        full
+    } else {
+        Rect::new(editor.x, editor.y - height, editor.width, height)
+    };
+    b.area = area;
+    b.hits.clear();
+    if area.is_empty() {
+        return area;
+    }
+    frame.render_widget(Clear, area);
+    let indent = if b.zoom {
+        horizontal_gutter(area.width) + 1
+    } else {
+        text_x.saturating_sub(area.x)
+    };
+    let indent = indent.min(area.width / 5);
+    let x = area.x + indent;
+    let w = area.width.saturating_sub(indent * 2).max(1);
+    let width = usize::from(w);
+    let mut y = area.y;
+    let bottom = area.bottom() - 1;
+    if area.height >= 10 {
+        frame.render_widget(
+            Paragraph::new("─".repeat(width)).style(Style::new().fg(TURN_RULE)),
+            Rect::new(x, y, w, 1),
+        );
+        y += 1;
+    }
+    let count = b.matching().count();
+    let index = b
+        .matching()
+        .position(|j| b.selected.as_ref().is_some_and(|k| k.matches(j)));
+    let mut header = Line::from(vec![
+        Span::styled(t.jobs_title(), emphasis(ACCENT)),
+        Span::styled(
+            format!(
+                "   {}   ",
+                if b.current_only {
+                    format!("@{active}")
+                } else {
+                    t.jobs_all().into()
+                }
+            ),
+            Style::new().fg(MUTED),
+        ),
+    ]);
+    if let Some(i) = index {
+        header.push_span(format!("{} / {count}", i + 1));
+    }
+    if b.previous() || b.next_before.is_some() {
+        header.push_span(Span::styled(
+            format!(
+                "  {} {}",
+                if b.previous() { "←" } else { "" },
+                if b.next_before.is_some() { "→" } else { "" }
+            ),
+            emphasis(ACCENT),
+        ));
+    }
+    if b.searching || !b.query.is_empty() {
+        header.push_span(Span::styled(
+            format!("   /{}{}", b.query, if b.searching { "▏" } else { "" }),
+            emphasis(ACCENT),
+        ));
+    }
+    let row = |at| Rect::new(x, at, w, 1);
+    if y < bottom {
+        frame.render_widget(header, row(y));
+        y += 1;
+    }
+    let mut actions = Vec::new();
+    let help;
+    if let Some(job) = b.selected() {
+        let (mut state, symbol, mut color) = status(job.status);
+        if b.cancelling.as_ref().is_some_and(|k| k.matches(job)) {
+            state = t.job_cancelling();
+            color = WARNING;
+        }
+        let duration = elapsed(b.observed_at.or(b.fetched_at), job);
+        let identity = format!("{}  @{}", single_line(&job.id), single_line(&job.agent));
+        let right = format!("{state}  {duration}");
+        if y < bottom {
+            let space = if width >= right.width() + identity.width().min(14) + 4 {
+                width - right.width() - 2
+            } else {
+                width
+            };
+            let left = shorten(&identity, space.saturating_sub(2));
+            let line = Line::from(vec![
+                Span::styled(format!("{symbol} "), emphasis(color)),
+                Span::styled(left, emphasis(SURFACE_TEXT)),
+            ]);
+            frame.render_widget(line, row(y));
+            if space < width {
+                frame.render_widget(
+                    Paragraph::new(right).right_aligned().style(emphasis(color)),
+                    Rect::new(x + space as u16, y, w - space as u16, 1),
+                );
+            }
+            y += 1;
+        }
+        let command = job
+            .command
+            .as_ref()
+            .map(|cmd| single_line(&crate::transcript::render_invocation(cmd)))
+            .unwrap_or_else(|| title(job));
+        let clean = job.result.as_ref().is_some_and(|r| r.cleanup_incomplete)
+            || job.status == JobStatus::Interrupted && job.finished_at.is_none();
+        let detail = metadata(job);
+        let mut heading = wrap(render_literal(&command, Style::new().fg(MODEL)), width);
+        let max_title = if b.zoom {
+            usize::from(area.height / 3).max(1)
+        } else {
+            2
+        };
+        if heading.len() > max_title {
+            heading.truncate(max_title);
+            if let Some(line) = heading.last_mut() {
+                *line = Line::styled(
+                    format!("{}…", shorten(&line.to_string(), width.saturating_sub(1))),
+                    Style::new().fg(MODEL),
+                );
+            }
+        }
+        for line in heading {
+            if y + 2 >= bottom {
+                break;
+            }
+            frame.render_widget(line, row(y));
+            y += 1;
+        }
+        if clean && y < bottom {
+            frame.render_widget(Line::styled(t.job_cleanup(), emphasis(WARNING)), row(y));
+            y += 1;
+        }
+        if detail.width() > 0 && y + 1 < bottom {
+            frame.render_widget(detail, row(y));
+            y += 1;
+        }
+        if job.agent != *active {
+            help = t.jobs_owner(job.agent.as_str());
+            actions.push((Control::Owner, help.as_str()));
+        } else if review.as_deref() == Some(&job.id) {
+            actions.push((Control::Review, t.job_review()));
+        } else if b.can_cancel() && b.cancelling.is_none() {
+            actions.push((Control::Cancel, t.job_cancel()));
+        }
+        if console(job).is_some() {
+            actions.push((
+                Control::Output,
+                if b.console {
+                    t.job_output()
+                } else {
+                    t.job_console()
+                },
+            ));
+        }
+    }
+    if let Some(c) = &b.confirm {
+        let question = if c.action == Operation::Cancel {
+            t.job_cancel_title(c.key.id.as_str(), c.key.agent.as_str())
+        } else {
+            format!("{} · {}", t.job_review(), c.key.id)
+        };
+        let impact = if c.action == Operation::Cancel {
+            t.job_cancel_effects()
+        } else {
+            t.job_cleanup()
+        };
+        let labels = if c.action == Operation::Cancel {
+            [t.job_keep(), t.job_cancel()]
+        } else {
+            [t.job_pause(), t.job_continue()]
+        };
+        let limit = bottom.saturating_sub(1);
+        let mut lines = wrap(
+            vec![Line::styled(question, emphasis(WARNING)), Line::raw(impact)],
+            width,
+        );
+        let available = usize::from(limit.saturating_sub(y));
+        lines.truncate(available);
+        frame.render_widget(
+            Paragraph::new(lines),
+            Rect::new(x, y, w, limit.saturating_sub(y)),
+        );
+        let mut left = x;
+        for (n, caption) in labels.into_iter().enumerate() {
+            let selected = c.selected == (n == 1);
+            let text = format!("{} {caption}", if selected { "›" } else { " " });
+            let len = (text.width() as u16).min((x + w).saturating_sub(left));
+            let hit = Rect::new(left, bottom, len, 1);
+            frame.render_widget(
+                Paragraph::new(text).style(if selected {
+                    focused_row()
+                } else {
+                    Style::new()
+                }),
+                hit,
+            );
+            b.hits.push((hit, Control::Confirm(n == 1)));
+            left = left.saturating_add(len + 3);
+        }
+        return area;
+    }
+    if y + 4 < bottom {
+        y += 1;
+    }
+    if let Some(problem) = &b.problem {
+        let mut lines = wrap(
+            vec![Line::styled(
+                feedback::explanation(problem),
+                emphasis(ERROR),
+            )],
+            width,
+        );
+        if b.diagnostics {
+            lines.extend(wrap(
+                render_literal(&feedback::diagnostic(problem), Style::new().fg(MUTED)),
+                width,
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(lines),
+            Rect::new(x, y, w, bottom.saturating_sub(y)),
+        );
+        actions.insert(0, (Control::Details, t.jobs_info()));
+        actions.insert(0, (Control::Refresh, t.jobs_refresh()));
+    } else {
+        render_log(frame, b, Rect::new(x, y, w, bottom.saturating_sub(y)));
+    }
+    if count > 1 {
+        actions.insert(0, (Control::Move(1), t.jobs_switch()));
+    }
+    actions.push((
+        Control::Expand,
+        if b.zoom {
+            t.jobs_restore()
+        } else {
+            t.jobs_expand()
+        },
+    ));
+    actions.push((Control::Scope, t.jobs_scope()));
+    if !b.follow {
+        actions.push((Control::Tail, t.jobs_tail()));
+    }
+    if b.rows.len() > b.height {
+        actions.push((Control::Scroll(b.height as isize), t.jobs_scroll()));
+    }
+    actions.push((Control::Close, t.jobs_back()));
+    actions.push((Control::Search, t.jobs_search()));
+    controls(frame, b, row(bottom), &actions);
+    area
+}
+
+fn render_log(frame: &mut Frame<'_>, b: &mut Browser, area: Rect) {
+    let t = ui();
+    let width = usize::from(area.width);
+    let height = usize::from(area.height);
+    b.height = height;
+    if width == 0 || height == 0 {
+        return;
+    }
+    if b.output_width != width {
+        b.rows.clear();
+        if let Some(chunk) = &b.chunk {
+            let mut raw = Vec::new();
+            for segment in &chunk.segments {
+                raw.extend(render_literal(&segment.text, stream_style(segment.stream)));
+            }
+            if raw.last().is_some_and(|row| row.width() == 0) {
+                raw.pop();
+            }
+            b.rows = wrap(raw, width.saturating_sub(2).max(1));
+        }
+        b.output_width = width;
+    }
+    if b.rows.is_empty() {
+        let loading = b.list_ticket.is_some() || b.view_ticket.is_some();
+        let summary;
+        let text = if loading {
+            t.jobs_loading()
+        } else if let Some(job) = b.selected() {
+            if job.status == JobStatus::Running {
+                t.job_awaiting_output()
+            } else if !job.summary.is_empty() && job.summary != job.title {
+                summary = single_line(&job.summary);
+                &summary
+            } else {
+                t.job_no_output()
+            }
+        } else if !b.query.is_empty() {
+            t.jobs_none()
+        } else if b.current_only {
+            t.jobs_owner_empty()
+        } else {
+            t.jobs_empty()
+        };
+        frame.render_widget(
+            Paragraph::new(wrap(render_literal(text, Style::new().fg(MUTED)), width)),
+            area,
+        );
+        return;
+    }
+    let bottom = b.rows.len().saturating_sub(height);
+    b.top = if b.follow { bottom } else { b.top.min(bottom) };
+    for (index, line) in b.rows.iter().skip(b.top).take(height).enumerate() {
+        let row = area.y + index as u16;
+        frame
+            .buffer_mut()
+            .set_string(area.x, row, "│", Style::new().fg(TURN_RULE));
+        if width > 2 {
+            frame.render_widget(line, Rect::new(area.x + 2, row, area.width - 2, 1));
+        }
+    }
+}

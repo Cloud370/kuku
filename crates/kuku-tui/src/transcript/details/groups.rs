@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -12,7 +13,7 @@ use crate::transcript::agent::AgentCards;
 use crate::transcript::tool::{Tool, tool_title};
 use crate::transcript::{Key, Record, Row, render_rows};
 
-use super::inspection::{INSPECTIONS, inspection_composition};
+use super::inspection::{inspection_composition, inspections};
 use super::{GROUP_DETAIL_ROWS, activity};
 
 pub(in crate::transcript) fn compact_file_rows(records: &[Record]) -> Vec<bool> {
@@ -356,7 +357,7 @@ pub(in crate::transcript) fn groups(records: &[Record]) -> Vec<GroupSpan> {
             }
             let script_batch = name == "run_js"
                 && first.tool().is_some_and(|tool| {
-                    INSPECTIONS
+                    inspections()
                         .iter()
                         .map(|(operation, _, _)| tool.inspection_count(operation))
                         .fold(0, u64::saturating_add)
@@ -387,7 +388,7 @@ fn group_summary(first: &str, records: &[Record]) -> GroupSummary {
         .filter_map(group_name)
         .any(|name| name != first || name == "run_js");
     let title = if mixed {
-        format!("Read-only activity · {count} calls")
+        ui().tool_read_only(count.to_string())
     } else {
         group_title(first, records)
     };
@@ -427,9 +428,9 @@ fn group_title(name: &str, records: &[Record]) -> String {
             .filter_map(|record| record.tool()?.read_path())
             .collect();
         if unique.len() == count {
-            format!("Read {count} files")
+            ui().tool_files(count.to_string())
         } else {
-            format!("Read file ×{count}")
+            ui().tool_read_times(count.to_string())
         }
     } else {
         format!("{} ×{count}", tool_title(name))

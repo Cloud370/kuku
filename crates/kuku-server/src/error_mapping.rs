@@ -14,6 +14,7 @@ pub(crate) struct ApiError {
     pub(crate) status: StatusCode,
     pub(crate) code: &'static str,
     pub(crate) message: String,
+    parameters: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -22,6 +23,7 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            parameters: None,
         }
     }
 
@@ -45,8 +47,17 @@ impl ApiError {
         )
     }
 
+    pub(crate) fn job(mut self, agent: &str, id: &str) -> Self {
+        self.parameters = Some(json!({"agent":agent,"job_id":id}));
+        self
+    }
+
     pub(crate) fn value(&self) -> serde_json::Value {
-        json!({"ok": false, "code": self.code, "message": self.message})
+        let mut body = json!({"ok": false, "code": self.code, "message": self.message});
+        if let Some(parameters) = &self.parameters {
+            body["parameters"] = parameters.clone();
+        }
+        body
     }
 }
 
@@ -64,6 +75,10 @@ impl From<kuku::Error> for ApiError {
                 (StatusCode::CONFLICT, "session_creation_conflict")
             }
             Error::ExecutionNotActive(_) => (StatusCode::CONFLICT, "execution_not_active"),
+            Error::JobNotFound { agent, id } => {
+                return Self::new(StatusCode::NOT_FOUND, error.code(), "Job not found")
+                    .job(agent, id);
+            }
             Error::OutputUnavailable(_) => (StatusCode::NOT_FOUND, error.code()),
             Error::OutputQuotaExceeded { .. } => (StatusCode::INSUFFICIENT_STORAGE, error.code()),
             Error::PermissionRequestNotPending(_) | Error::QuestionRequestNotPending(_) => {

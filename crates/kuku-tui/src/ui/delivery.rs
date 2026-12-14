@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::ops::Range;
 
 use kuku_client::Timing;
@@ -71,10 +72,7 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
         let stale = selected_id.is_some_and(|id| !app.queue_input_available(id));
         return DeliveryView {
             lines: if stale {
-                vec![Line::styled(
-                    "Selected input is no longer queued",
-                    emphasis(ERROR),
-                )]
+                vec![Line::styled(ui().shell_queue_gone(), emphasis(ERROR))]
             } else {
                 vec![]
             },
@@ -97,32 +95,32 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
         .filter(|row| row.status == SubmissionStatus::Queued)
         .count();
     let state = if matches!(run, Some(ContextControl::ReviewJobCleanup { .. })) {
-        "Cleanup unconfirmed"
+        ui().shell_cleanup_pending()
     } else if matches!(run, Some(ContextControl::ReviewBlocked { .. })) {
-        "Tool result unknown"
+        ui().shell_unknown()
     } else if !online {
-        "Offline"
+        ui().service_disconnected()
     } else if app
         .pane()
         .snapshot
         .as_ref()
         .is_some_and(|snapshot| snapshot.cleaning_up)
     {
-        "Stopping"
+        ui().activity_stopping()
     } else if app.can_continue() {
-        "Paused"
+        ui().shell_paused()
     } else {
         ""
     };
     let compact_title = match (saved, state) {
         (0, state) => state.to_owned(),
-        (count, "") => format!("{count} saved"),
-        (count, state) => format!("{count} saved · {state}"),
+        (count, "") => ui().shell_queued_saved(count),
+        (count, state) => ui().shell_queued_state(count, state),
     };
     let full_title = if compact_title.is_empty() {
-        "Pending inputs".to_owned()
+        ui().shell_pending_inputs().to_owned()
     } else {
-        format!("Pending inputs · {compact_title}")
+        ui().shell_queued_compact(compact_title.as_str())
     };
     if limit == 1
         && let Some(control) = action_control
@@ -139,10 +137,7 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
     if limit == 1 {
         if stale_without_row {
             return DeliveryView {
-                lines: vec![Line::styled(
-                    "Selected input is no longer queued",
-                    emphasis(ERROR),
-                )],
+                lines: vec![Line::styled(ui().shell_queue_gone(), emphasis(ERROR))],
                 hits: Vec::new(),
                 action: None,
             };
@@ -173,15 +168,16 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
     });
     let shown = &rows[start..start + visible];
     let mut title = if stale_without_row {
-        format!("Selected input is no longer queued · {full_title}")
+        ui().shell_queued_old(full_title.as_str())
     } else {
         full_title
     };
     if rows.len() > visible {
         title.push_str(&format!(
-            " · {}–{} of {}",
+            " · {}–{} {} {}",
             start + 1,
             start + visible,
+            ui().tool_of(),
             rows.len()
         ));
     }
@@ -192,12 +188,13 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
                 || app.pane().draft.text().trim().is_empty()
                     && app.pane().value_attachments.is_empty())
         {
-            hints.push_str("Enter send queue · ");
+            hints.push_str(ui().shell_send_queue());
+            hints.push_str(" · ");
         }
         if selection_active {
-            hints.push_str("↑↓ select");
+            hints.push_str(ui().shell_select());
         } else {
-            hints.push_str(&format!("{} select", Shortcut::QUEUE.label));
+            hints.push_str(&ui().shell_select_key(Shortcut::QUEUE.label));
         }
         let selected = |row: &&DeliveryRow| {
             row.status == SubmissionStatus::Queued && selected_id.is_none_or(|id| id == row.id)
@@ -207,14 +204,16 @@ pub(super) fn lines(app: &App, width: usize, limit: u16) -> DeliveryView {
             .filter(selected)
             .any(|row| row.source.is_user() && app.queue_input_editable(&row.id))
         {
-            hints.push_str(" · E edit");
+            hints.push_str(" · ");
+            hints.push_str(ui().shell_edit_key());
         }
         if rows
             .iter()
             .filter(selected)
             .any(|row| kuku_client::can_withdraw_input(&row.source))
         {
-            hints.push_str(" · Del remove");
+            hints.push_str(" · ");
+            hints.push_str(ui().shell_remove_key());
         }
         if action_control.is_none() && !separate_hints {
             title.push_str(" · ");
@@ -257,10 +256,10 @@ fn action_title(
     let job_action;
     let name = match control {
         ContextControl::ReviewJobCleanup { job_id, .. } => {
-            job_action = format!("Review {job_id}");
+            job_action = ui().shell_review_job(job_id);
             &job_action
         }
-        ContextControl::ReviewBlocked { .. } if width < 42 => "View tool",
+        ContextControl::ReviewBlocked { .. } if width < 42 => ui().shell_tool(),
         other => super::contextual::action_label(other),
     };
     let separator = " · ";
@@ -314,22 +313,24 @@ fn message(
 ) -> Vec<Line<'static>> {
     let label = if let Some(status) = row.withdrawal {
         match status {
-            SubmissionStatus::Saving | SubmissionStatus::AwaitingReceipt => "Removing from queue",
-            SubmissionStatus::CheckingReceipt => "Checking if removed",
-            SubmissionStatus::ReceiptUnconfirmed => "Removal unconfirmed",
-            SubmissionStatus::ReceiptMissing => "No removal receipt",
-            SubmissionStatus::Rejected => "Could not remove",
+            SubmissionStatus::Saving | SubmissionStatus::AwaitingReceipt => ui().shell_removing(),
+            SubmissionStatus::CheckingReceipt => ui().shell_check_remove(),
+            SubmissionStatus::ReceiptUnconfirmed => ui().shell_remove_unknown(),
+            SubmissionStatus::ReceiptMissing => ui().shell_no_receipt(),
+            SubmissionStatus::Rejected => ui().shell_remove_failed(),
             status => status.label(),
         }
     } else {
         match (row.status, row.timing, row.replacement) {
             (SubmissionStatus::Saving | SubmissionStatus::AwaitingReceipt, _, true) => {
-                "Sending edit"
+                ui().shell_send_edit()
             }
-            (SubmissionStatus::Saving | SubmissionStatus::AwaitingReceipt, _, false) => "Sending",
-            (SubmissionStatus::Queued, Timing::Steer, _) => "Queued · next step",
-            (SubmissionStatus::Queued, Timing::NextTurn, _) => "Queued · next Turn",
-            (SubmissionStatus::Rejected, _, true) => "Edit rejected",
+            (SubmissionStatus::Saving | SubmissionStatus::AwaitingReceipt, _, false) => {
+                ui().delivery_sending()
+            }
+            (SubmissionStatus::Queued, Timing::Steer, _) => ui().shell_queued_step(),
+            (SubmissionStatus::Queued, Timing::NextTurn, _) => ui().shell_queued_turn(),
+            (SubmissionStatus::Rejected, _, true) => ui().shell_rejected_edit(),
             (status, _, _) => status.label(),
         }
     };
@@ -343,9 +344,9 @@ fn message(
     } else {
         emphasis(MUTED)
     };
-    let sender = crate::text::input_label(&row.source, "You");
+    let sender = crate::text::input_label(&row.source, ui().shell_you());
     let heading = if stale {
-        format!("{sender} · No longer queued")
+        ui().shell_queue_expired(sender)
     } else {
         format!("{}{sender} · {label}", if selected { "› " } else { "  " })
     };
@@ -394,17 +395,9 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
         };
     };
     let title = if focused {
-        format!(
-            "Permission · {} · {}",
-            single_line(&request.tool),
-            single_line(&request.risk)
-        )
+        ui().shell_permission(single_line(&request.tool), single_line(&request.risk))
     } else {
-        format!(
-            "Permission · {} · {} · F2 focus · ←/→ choose · Enter decide · Esc back",
-            single_line(&request.tool),
-            single_line(&request.risk)
-        )
+        ui().shell_permission_keys(single_line(&request.tool), single_line(&request.risk))
     };
     let choice = app.pane().permission_choice;
     let mut lines = vec![Line::styled(
@@ -414,17 +407,15 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
     let mut detail_page_size = 0;
     if focused {
         if limit > 2 {
-            lines.push(Line::raw(shorten(
-                "←/→ choose · Enter decide · Esc back · PgUp/PgDn details",
-                width,
-            )));
+            lines.push(Line::raw(shorten(ui().shell_choice(), width)));
         }
         let detail_height = usize::from(limit.saturating_sub(3));
         detail_page_size = detail_height;
         if detail_height > 0 {
             let details = format!(
-                "Summary: {}\nCandidate:\n{}",
-                single_line(&request.summary),
+                "{}\n{}\n{}",
+                ui().shell_summary(single_line(&request.summary)),
+                ui().shell_candidate(),
                 request.candidate
             );
             let offset = app.pane().request_scroll;
@@ -437,7 +428,7 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
         }
     } else if limit > 2 {
         lines.push(Line::raw(shorten(
-            &format!("Summary: {}", single_line(&request.summary)),
+            &ui().shell_summary(single_line(&request.summary)),
             width,
         )));
     }
@@ -454,14 +445,14 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
             "  "
         };
         let deny_start = deny_prefix.width();
-        let deny_range = deny_start..deny_start + "Deny".width();
+        let deny_range = deny_start..deny_start + ui().shell_deny().width();
         let allow_start = deny_range.end + "     ".width() + allow_prefix.width();
-        let allow_range = allow_start..allow_start + "Allow once".width();
+        let allow_range = allow_start..allow_start + ui().shell_allow().width();
         let row = lines.len();
         lines.push(Line::from(vec![
             Span::raw(deny_prefix),
             Span::styled(
-                "Deny",
+                ui().shell_deny(),
                 if focused && choice == Some(false) {
                     focused_row()
                 } else {
@@ -471,7 +462,7 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
             Span::raw("     "),
             Span::raw(allow_prefix),
             Span::styled(
-                "Allow once",
+                ui().shell_allow(),
                 if focused && choice == Some(true) {
                     focused_row()
                 } else {

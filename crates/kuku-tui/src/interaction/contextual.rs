@@ -1,5 +1,6 @@
 use crate::app::{App, KeyboardFocus};
 use crate::contextual::ContextControl;
+use crate::i18n::ui;
 use crate::keys::Shortcut;
 use crate::menu::{Choice, ChoiceKind, PickerKind};
 use crossterm::event::KeyEvent;
@@ -39,7 +40,7 @@ impl App {
 
     pub(crate) fn focus_context_control(&mut self, control: ContextControl) -> bool {
         if !self.contextual_controls().contains(&control) {
-            self.problem("This contextual control is no longer available");
+            self.problem(ui().actions_stale());
             return false;
         }
         if let ContextControl::Request { target, request_id } = &control {
@@ -92,7 +93,7 @@ impl App {
         };
         if !self.contextual_controls().contains(&control) {
             self.deactivate_context_focus();
-            self.problem("This contextual control is no longer available");
+            self.problem(ui().actions_stale());
             return;
         }
         self.deactivate_context_focus();
@@ -109,18 +110,16 @@ impl App {
                     .snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot.agent.last_error.clone())
-                    .unwrap_or_else(|| "A tool has no confirmed result.".into());
+                    .unwrap_or_else(|| ui().actions_unconfirmed().into());
                 self.picker(
                     PickerKind::ResumeBlocked,
                     vec![Choice::new(
-                        "Close",
-                        "Leave queued messages unchanged",
+                        ui().actions_close(),
+                        ui().actions_queued(),
                         ChoiceKind::Close,
                     )],
                 )
-                .header = format!(
-                    "{reason}\nCheck the tool's effects. In Messages, choose Rewind before message or open Conversation branches."
-                );
+                .header = ui().actions_check(reason.to_string());
             }
             ContextControl::PendingRecovery { ref commands }
                 if control.is_interrupt_recovery() && commands.len() == 1 =>

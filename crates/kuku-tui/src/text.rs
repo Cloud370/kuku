@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 #[cfg(windows)]
 use std::ffi::OsString;
 use std::path::Path;
@@ -37,8 +38,8 @@ pub(crate) fn input_label(source: &kuku_client::InputSource, user: &str) -> Stri
     use kuku_client::InputSource;
     match source {
         InputSource::User => user.to_owned(),
-        InputSource::QuestionReply { .. } => "Answer".to_owned(),
-        InputSource::QuestionDefault { .. } => "Assumption".to_owned(),
+        InputSource::QuestionReply { .. } => ui().shell_answer().to_owned(),
+        InputSource::QuestionDefault { .. } => ui().shell_assumption().to_owned(),
         InputSource::Host(name) => format!("Host {}", single_line(name)),
         InputSource::External(name) => format!("External {}", single_line(name)),
         InputSource::Job(id) => format!("Job {}", single_line(id)),
@@ -162,7 +163,7 @@ pub(crate) fn with_suffix(text: &str, suffix: &str, width: usize) -> String {
 pub(crate) fn effort_label(effort: Option<&str>) -> String {
     let default = kuku::config::ThinkLevel::ProviderDefault.as_str();
     let Some(effort) = effort.filter(|effort| *effort != default) else {
-        return "Default".into();
+        return ui().models_default().into();
     };
     let effort = single_line(effort);
     let mut chars = effort.chars();
@@ -175,8 +176,8 @@ pub(crate) fn service_tier_label(value: Option<&str>) -> String {
     match value {
         Some("priority" | "fast") => "Fast".into(),
         Some("ultrafast") => "Ultra Fast".into(),
-        Some("default" | "standard") => "Standard".into(),
-        None => "Default".into(),
+        Some("default" | "standard") => ui().shell_standard().into(),
+        None => ui().models_default().into(),
         Some(value) => effort_label(Some(value)),
     }
 }

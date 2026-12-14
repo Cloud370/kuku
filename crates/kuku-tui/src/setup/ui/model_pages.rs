@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::{Frame, layout::Rect};
 
 use crate::theme::{ACCENT, MUTED, WARNING};
@@ -16,7 +17,7 @@ pub(super) fn render_model_settings(
 ) {
     match state.step {
         SetupStep::Protocol => {
-            line(frame, area, row, "API type", ACCENT);
+            line(frame, area, row, ui().setup_api_type(), ACCENT);
             for (index, format) in PROTOCOLS.into_iter().enumerate() {
                 option(
                     frame,
@@ -28,7 +29,7 @@ pub(super) fn render_model_settings(
             }
         }
         SetupStep::Address => {
-            line(frame, area, row, "API URL", ACCENT);
+            line(frame, area, row, ui().setup_url(), ACCENT);
             if state.address.text().is_empty() {
                 let placeholder = if state.protocol_fixed {
                     state.default_base_url()
@@ -41,26 +42,26 @@ pub(super) fn render_model_settings(
                 field(frame, area, row, &mut state.address);
             }
             if !state.protocol_fixed && !state.recognized_request_url() {
-                line(frame, area, row, "API type · Auto", MUTED);
+                line(frame, area, row, ui().setup_api_auto(), MUTED);
             } else if let Ok(url) = state.request_url() {
                 line(
                     frame,
                     area,
                     row,
-                    &format!("Request · {}", super::super::probes::display_url(&url)),
+                    &ui().setup_request(super::super::probes::display_url(&url)),
                     MUTED,
                 );
             }
-            line(frame, area, row, "Paste your provider URL.", MUTED);
+            line(frame, area, row, ui().setup_paste_url(), MUTED);
         }
         SetupStep::AddressKind => {
-            line(frame, area, row, "Use this URL as", ACCENT);
+            line(frame, area, row, ui().setup_use_url(), ACCENT);
             let entered = state.address.text().trim();
             option(
                 frame,
                 area,
                 row,
-                &format!("Exact URL · {}", super::super::probes::display_url(entered)),
+                &ui().setup_exact(super::super::probes::display_url(entered)),
                 state.models.cursor == 0,
             );
             if let Ok(url) = kuku::config::resolve_request_url(state.protocol, entered, None) {
@@ -68,82 +69,65 @@ pub(super) fn render_model_settings(
                     frame,
                     area,
                     row,
-                    &format!("Base URL · {}", super::super::probes::display_url(&url)),
+                    &ui().setup_base(super::super::probes::display_url(&url)),
                     state.models.cursor == 1,
                 );
             }
         }
         SetupStep::Network => {
-            line(frame, area, row, "Use a proxy?", ACCENT);
-            for (index, name) in ["Use proxy from environment", "No proxy", "Enter proxy URL"]
-                .iter()
-                .enumerate()
+            line(frame, area, row, ui().setup_proxy(), ACCENT);
+            for (index, name) in [
+                ui().setup_proxy_env(),
+                ui().setup_proxy_off(),
+                ui().setup_proxy_url(),
+            ]
+            .iter()
+            .enumerate()
             {
                 option(frame, area, row, name, index == state.models.cursor);
             }
         }
         SetupStep::ProxyAddress => {
-            line(frame, area, row, "Proxy address", ACCENT);
+            line(frame, area, row, ui().setup_proxy_address(), ACCENT);
             field(frame, area, row, &mut state.proxy_address);
             line(frame, area, row, "HTTP · http://127.0.0.1:7890", MUTED);
             if state.enrollment.is_none() {
-                line(
-                    frame,
-                    area,
-                    row,
-                    "SOCKS5 · socks5://127.0.0.1:1080 · local DNS",
-                    MUTED,
-                );
+                line(frame, area, row, ui().setup_socks_local(), MUTED);
             }
-            line(
-                frame,
-                area,
-                row,
-                "SOCKS5H · socks5h://127.0.0.1:1080 · proxy DNS",
-                MUTED,
-            );
-            line(frame, area, row, "Set proxy login in config.toml.", MUTED);
+            line(frame, area, row, ui().setup_socks_remote(), MUTED);
+            line(frame, area, row, ui().setup_proxy_login(), MUTED);
         }
         SetupStep::ModelSource => {
             if state.discovery.rows().is_empty() {
-                line(frame, area, row, "Find models", ACCENT);
+                line(frame, area, row, ui().setup_find(), ACCENT);
             } else {
                 super::super::probes::render(
                     frame,
                     area,
                     row,
-                    "Finding models",
+                    ui().setup_discover(),
                     &state.proxy,
                     &state.discovery,
                     0..4,
                 );
             }
-            for (index, name) in state.source_choices().iter().enumerate() {
-                option(frame, area, row, name, index == state.models.cursor);
+            for (index, item) in state.source_choices().iter().enumerate() {
+                option(frame, area, row, item.label(), index == state.models.cursor);
             }
         }
         SetupStep::Discover => {
-            line(frame, area, row, "Choose models", ACCENT);
+            line(frame, area, row, ui().setup_select(), ACCENT);
             trial_usage(frame, area, row, state);
             if state.discovery.pending() {
                 let progress = super::super::probes::progress(&state.discovery);
-                line(
-                    frame,
-                    area,
-                    row,
-                    &format!("Model lists · {progress}"),
-                    MUTED,
-                );
+                line(frame, area, row, &ui().setup_progress(progress), MUTED);
             }
             field(frame, area, row, &mut state.models.query);
             line(
                 frame,
                 area,
                 row,
-                &format!(
-                    "{} selected · Type to search · Space to select",
-                    state.models.selected.len()
-                ),
+                &ui().setup_selected(state.models.selected.len()),
                 MUTED,
             );
             let visible = usize::from(area.height.saturating_sub(*row + 1));
@@ -177,13 +161,13 @@ pub(super) fn render_model_settings(
                 frame,
                 area,
                 row,
-                "Checking API type",
+                ui().setup_checking(),
                 &state.proxy,
                 &state.trials,
                 0..state.trials.rows().len(),
             );
             if !state.trials.pending() {
-                line(frame, area, row, "Enter to choose API type", ACCENT);
+                line(frame, area, row, ui().setup_enter_choose(), ACCENT);
             }
         }
         SetupStep::TrialResults => {
@@ -200,7 +184,7 @@ pub(super) fn render_model_settings(
                 let url = super::super::probes::display_url(&url);
                 let url =
                     crate::text::shorten_middle(&url, usize::from(area.width.saturating_sub(10)));
-                line(frame, area, row, &format!("API URL · {url}"), MUTED);
+                line(frame, area, row, &ui().setup_api_url(url), MUTED);
             }
             if let Some(cost) = super::super::probes::cost_summary(&state.trials) {
                 line(frame, area, row, &cost, MUTED);
@@ -210,7 +194,7 @@ pub(super) fn render_model_settings(
             render_recovery(frame, area, row, state);
         }
         SetupStep::DefaultModel => {
-            line(frame, area, row, "Choose the default model", ACCENT);
+            line(frame, area, row, ui().setup_default_model(), ACCENT);
             let visible = usize::from(area.height.saturating_sub(*row + 1));
             let start = state
                 .models
@@ -227,7 +211,7 @@ pub(super) fn render_model_settings(
             }
         }
         SetupStep::Thinking => {
-            line(frame, area, row, "Thinking", ACCENT);
+            line(frame, area, row, ui().setup_thinking(), ACCENT);
             let capabilities = state.capabilities(settings);
             if let Some(test) = capabilities
                 .as_ref()
@@ -238,13 +222,7 @@ pub(super) fn render_model_settings(
                     .iter()
                     .filter(|level| !test.rejected.contains(level))
                     .count();
-                line(
-                    frame,
-                    area,
-                    row,
-                    &format!("{usable} usable · See Model tests"),
-                    MUTED,
-                );
+                line(frame, area, row, &ui().setup_see_tests(usable), MUTED);
             }
             if let Some(default) = state
                 .capabilities(settings)
@@ -254,25 +232,21 @@ pub(super) fn render_model_settings(
                     frame,
                     area,
                     row,
-                    &format!(
-                        "Upstream default · {} ({})",
-                        default.value,
-                        source_label(default.source)
-                    ),
+                    &ui().setup_upstream(default.value, source_label(default.source)),
                     MUTED,
                 );
             }
             for (index, effort) in state.thinking_choices(settings).iter().enumerate() {
                 let label = match effort.as_str() {
-                    "provider-default" => "Provider default · omit effort",
-                    "none" => "none · send to provider",
+                    "provider-default" => ui().setup_omit(),
+                    "none" => ui().setup_send_none(),
                     _ => effort,
                 };
                 option(frame, area, row, label, index == state.models.cursor);
             }
         }
         SetupStep::Service => {
-            line(frame, area, row, "Service tier", ACCENT);
+            line(frame, area, row, ui().setup_tier(), ACCENT);
             let subscription = state.subscription.is_some();
             if subscription {
                 let account = crate::text::shorten_middle(
@@ -292,7 +266,7 @@ pub(super) fn render_model_settings(
             for (index, tier) in state.service_choices(settings).iter().enumerate() {
                 let tier = tier.as_deref();
                 let mut label = tier.map_or_else(
-                    || "Provider default".to_owned(),
+                    || ui().setup_provider_default().to_owned(),
                     |tier| crate::text::service_tier_label(Some(tier)),
                 );
                 let advertised = listed_tiers
@@ -302,54 +276,58 @@ pub(super) fn render_model_settings(
                     && !advertised
                     && matches!(tier, Some("fast" | "priority" | "ultrafast"))
                 {
-                    label.push_str(" · Availability unconfirmed");
+                    label.push_str(" · ");
+                    label.push_str(ui().setup_availability());
                 }
                 option(frame, area, row, &label, index == state.models.cursor);
             }
         }
         SetupStep::Output => {
-            line(frame, area, row, "Agent requested output", ACCENT);
-            option(frame, area, row, "Text", state.models.cursor == 0);
-            option(frame, area, row, "Image", state.models.cursor == 1);
-            line(
+            line(frame, area, row, ui().setup_requested_output(), ACCENT);
+            option(
                 frame,
                 area,
                 row,
-                "Built-in runtime supports text only.",
-                MUTED,
+                ui().setup_text(),
+                state.models.cursor == 0,
             );
+            option(
+                frame,
+                area,
+                row,
+                ui().setup_image(),
+                state.models.cursor == 1,
+            );
+            line(frame, area, row, ui().setup_text_only(), MUTED);
         }
         SetupStep::Pricing => {
-            line(frame, area, row, "Cost and rates", ACCENT);
+            line(frame, area, row, ui().setup_rates(), ACCENT);
             if let Some(model) = state.primary_model() {
                 line(frame, area, row, &model, MUTED);
             }
-            for (index, name) in ["Automatic", "Configured USD rates", "Usage only"]
-                .iter()
-                .enumerate()
+            for (index, name) in [
+                ui().setup_auto(),
+                ui().setup_configured_rates(),
+                ui().setup_usage(),
+            ]
+            .iter()
+            .enumerate()
             {
                 option(frame, area, row, name, index == state.models.cursor);
             }
-            line(
-                frame,
-                area,
-                row,
-                "Provider receipts take precedence over estimates.",
-                MUTED,
-            );
+            line(frame, area, row, ui().setup_receipts(), MUTED);
         }
         SetupStep::Rates => {
-            line(frame, area, row, "USD per million tokens", ACCENT);
-            line(
-                frame,
-                area,
-                row,
-                "Blank leaves an unknown rate. Enter moves to the next field.",
-                MUTED,
-            );
-            for (index, name) in ["Input", "Output", "Cache read", "Cache write"]
-                .iter()
-                .enumerate()
+            line(frame, area, row, ui().setup_usd(), ACCENT);
+            line(frame, area, row, ui().setup_blank(), MUTED);
+            for (index, name) in [
+                ui().setup_input(),
+                ui().setup_output(),
+                ui().setup_cache_read(),
+                ui().setup_cache_write(),
+            ]
+            .iter()
+            .enumerate()
             {
                 let value = state.rate_fields[index].text();
                 option(
@@ -360,37 +338,27 @@ pub(super) fn render_model_settings(
                     index == state.models.cursor,
                 );
             }
-            option(frame, area, row, "Apply rates", state.models.cursor == 4);
-            line(
+            option(
                 frame,
                 area,
                 row,
-                "Duration-specific cache rates use the config file.",
-                MUTED,
+                ui().setup_apply_rate(),
+                state.models.cursor == 4,
             );
+            line(frame, area, row, ui().setup_duration(), MUTED);
         }
         SetupStep::Advanced => {
-            line(
-                frame,
-                area,
-                row,
-                "Manual model capability overrides",
-                ACCENT,
-            );
+            line(frame, area, row, ui().setup_override(), ACCENT);
             let caps = state.capabilities(settings);
-            let reasoning = caps
-                .as_ref()
-                .and_then(|caps| caps.reasoning_source)
-                .map(|source| {
+            let reasoning = caps.as_ref().and_then(|caps| {
+                caps.reasoning_source.map(|source| {
                     format!(
                         "{} ({})",
-                        caps.as_ref()
-                            .expect("known reasoning")
-                            .reasoning_efforts
-                            .join(", "),
+                        caps.reasoning_efforts.join(", "),
                         source_label(source)
                     )
-                });
+                })
+            });
             let default = caps
                 .as_ref()
                 .and_then(|caps| caps.reasoning_default.as_ref())
@@ -420,7 +388,7 @@ pub(super) fn render_model_settings(
                     caps.as_ref()
                         .filter(|caps| !caps.custom_service_tiers.is_empty())
                         .map_or_else(
-                            || "None".into(),
+                            || ui().setup_none().into(),
                             |caps| {
                                 caps.custom_service_tiers
                                     .keys()
@@ -431,7 +399,7 @@ pub(super) fn render_model_settings(
                         ),
                 ),
             ];
-            for (index, (label, value)) in ADVANCED_LABELS.iter().zip(values).enumerate() {
+            for (index, (label, value)) in advanced_labels().iter().zip(values).enumerate() {
                 let value = value.as_deref().unwrap_or("unknown");
                 option(
                     frame,
@@ -447,7 +415,7 @@ pub(super) fn render_model_settings(
                 frame,
                 area,
                 row,
-                ADVANCED_LABELS[state.models.cursor],
+                advanced_labels()[state.models.cursor],
                 ACCENT,
             );
             line(
@@ -455,9 +423,9 @@ pub(super) fn render_model_settings(
                 area,
                 row,
                 if state.models.cursor == CUSTOM_TIERS_ROW {
-                    "Tier names · comma-separated · blank removes custom tiers"
+                    ui().setup_tiers()
                 } else {
-                    "Manual values · comma-separated · blank uses declarations"
+                    ui().setup_manual_values()
                 },
                 MUTED,
             );
@@ -479,7 +447,7 @@ pub(super) fn render_model_settings(
 fn render_recovery(frame: &mut Frame<'_>, area: Rect, row: &mut u16, state: &SetupState) {
     let (title, choices) = match state.step {
         SetupStep::RecoveryModels => (
-            "Choose a model to fix",
+            ui().setup_to_repair(),
             state
                 .failed_models()
                 .into_iter()
@@ -489,9 +457,9 @@ fn render_recovery(frame: &mut Frame<'_>, area: Rect, row: &mut u16, state: &Set
                 })
                 .collect::<Vec<_>>(),
         ),
-        SetupStep::RecoveryDefault => ("Use another default", state.verified_defaults()),
+        SetupStep::RecoveryDefault => (ui().setup_other(), state.verified_defaults()),
         SetupStep::RecoveryActions => (
-            "Fix model",
+            ui().setup_fix(),
             state
                 .recovery_actions()
                 .iter()
@@ -524,22 +492,24 @@ fn render_recovery(frame: &mut Frame<'_>, area: Rect, row: &mut u16, state: &Set
     }
 }
 
-const ADVANCED_LABELS: [&str; CUSTOM_TIERS_ROW + 1] = [
-    "Native efforts",
-    "Default effort",
-    "Input modalities",
-    "Output modalities",
-    "Advertised interfaces",
-    "Custom service tiers",
-];
+fn advanced_labels() -> [&'static str; CUSTOM_TIERS_ROW + 1] {
+    [
+        ui().setup_efforts(),
+        ui().setup_default_effort(),
+        ui().setup_modal_in(),
+        ui().setup_modal_out(),
+        ui().setup_interfaces(),
+        ui().setup_custom_tier(),
+    ]
+}
 
 fn source_label(source: kuku::CapabilitySource) -> &'static str {
     match source {
-        kuku::CapabilitySource::ModelList => "model list",
-        kuku::CapabilitySource::ProtocolModelList => "protocol model list",
+        kuku::CapabilitySource::ModelList => ui().setup_list(),
+        kuku::CapabilitySource::ProtocolModelList => ui().setup_declared(),
         kuku::CapabilitySource::Manual => "manual",
-        kuku::CapabilitySource::ProtocolManual => "protocol manual",
-        kuku::CapabilitySource::AdapterProfile => "adapter profile",
-        kuku::CapabilitySource::ImageProbe => "image test",
+        kuku::CapabilitySource::ProtocolManual => ui().setup_manual_api(),
+        kuku::CapabilitySource::AdapterProfile => ui().setup_adapter(),
+        kuku::CapabilitySource::ImageProbe => ui().setup_image_test(),
     }
 }

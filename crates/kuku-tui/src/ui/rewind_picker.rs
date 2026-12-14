@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -11,7 +12,7 @@ use crate::markup::render_literal;
 use crate::menu::{ChoiceKind, Picker, Prompt, PromptKind};
 use crate::text::{shorten, single_line};
 use crate::theme::{
-    ACCENT, ERROR, MUTED, TURN_CARD, TURN_RULE, WARNING, emphasis, focused_row, panel,
+    ACCENT, ERROR, MUTED, SUCCESS, TURN_CARD, TURN_RULE, WARNING, emphasis, focused_row, panel,
     panel_padding,
 };
 
@@ -54,8 +55,8 @@ pub(super) fn render(
     let muted = Style::new().fg(MUTED);
     frame.render_widget(
         Paragraph::new(message_row(
-            "  Branch    Message",
-            "Turn",
+            &format!("  {}", ui().rewind_branch()),
+            ui().history_turn(),
             width,
             muted,
             muted,
@@ -80,12 +81,16 @@ pub(super) fn render(
         let (message, turn) = match &choice.kind {
             ChoiceKind::HistoryJumpReview(destination) => {
                 let branch = if destination.current_branch {
-                    "Current"
+                    ui().label_current()
                 } else {
-                    "Saved"
+                    ui().memory_saved()
                 };
                 (
-                    format!("{branch:8}  {}", choice.detail),
+                    format!(
+                        "{branch}{}{}",
+                        " ".repeat(10usize.saturating_sub(branch.width())),
+                        choice.detail
+                    ),
                     destination.point.number.to_string(),
                 )
             }
@@ -102,9 +107,9 @@ pub(super) fn render(
     }
     if rows.is_empty() {
         let placeholder = if picker.loading {
-            "Loading turns…"
+            ui().rewind_loading()
         } else {
-            "No finished Turns"
+            ui().rewind_empty()
         };
         rows.push(Line::styled(shorten(placeholder, width), muted));
     }
@@ -140,7 +145,7 @@ pub(super) fn render(
 }
 
 fn render_preview(frame: &mut Frame<'_>, preview: Rect, turn: u64, text: &str) {
-    let body = message_card(frame, preview, &format!("Preview  ·  Turn {turn}"));
+    let body = message_card(frame, preview, &ui().rewind_title(turn.to_string()));
     let end = text
         .char_indices()
         .nth(512)
@@ -181,7 +186,7 @@ pub(super) fn render_history_jump(
     let PromptKind::HistoryJump(review) = &prompt.kind else {
         unreachable!("history switch requires a selected Turn");
     };
-    let sizing = super::popup(area, SWITCH_WIDTH, 15);
+    let sizing = super::reading_area(area, SWITCH_WIDTH, 15);
     let padding = panel_padding(sizing);
     let width = sizing
         .width
@@ -201,14 +206,14 @@ pub(super) fn render_history_jump(
     let intro_rows = intro.line_count(width).min(3) as u16;
     let files = file_restore_description(review, usize::from(width));
     let files_rows = files.line_count(width).min(u16::MAX as usize) as u16;
-    let popup = super::popup(
+    let popup = super::reading_area(
         area,
         SWITCH_WIDTH,
         (card_rows + intro_rows + 4)
             .saturating_add(files_rows)
             .saturating_add(padding.top + padding.bottom),
     );
-    let inner = super::render_popup(frame, popup, &prompt.title);
+    let inner = super::reading_panel(frame, popup, &prompt.title);
     let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
     let card_rows = card_rows.min(body.height.saturating_sub(intro_rows + 3));
     let [card, intro_area, _gap, files_area] = Layout::vertical([
@@ -219,7 +224,7 @@ pub(super) fn render_history_jump(
     ])
     .areas(body);
     if let Some(preview) = preview.filter(|_| card.height >= 2) {
-        let body = message_card(frame, card, "Original message");
+        let body = message_card(frame, card, ui().rewind_original());
         frame.render_widget(preview, body);
     }
     frame.render_widget(intro, intro_area);
@@ -235,22 +240,22 @@ pub(super) fn render_history_jump(
     let mut keys = Vec::new();
     if review.ready() {
         keys.push(if wait_for_enter_release {
-            "Tab then Enter Switch"
+            ui().rewind_arm()
         } else {
-            "Enter Switch"
+            ui().rewind_switch()
         });
     }
     if review.can_restore_files() {
         keys.push(if review.file_restore_selected() {
-            "Space Keep files"
+            ui().rewind_keep()
         } else {
-            "Space Preview files"
+            ui().rewind_preview()
         });
     }
     if can_scroll {
-        keys.push("PgUp/PgDn Files");
+        keys.push(ui().rewind_page());
     }
-    keys.push("Esc Back");
+    keys.push(ui().models_blocked());
     frame.render_widget(
         Paragraph::new(Line::styled(
             shorten(&keys.join("   "), usize::from(inner.width)),
@@ -263,14 +268,14 @@ pub(super) fn render_history_jump(
 
 fn switch_description(review: &HistoryJumpPrompt) -> Paragraph<'static> {
     let text = if review.existing_draft {
-        "Your draft stays in the input box."
+        ui().rewind_draft()
     } else {
-        "Conversation and tool results through this turn."
+        ui().rewind_scope()
     };
     let mode = if review.destination.current_branch {
-        "Current history"
+        ui().rewind_live()
     } else {
-        "Saved history"
+        ui().rewind_saved()
     };
     Paragraph::new(vec![
         Line::styled(mode, emphasis(ACCENT)),
@@ -283,66 +288,54 @@ fn file_restore_description(review: &HistoryJumpPrompt, width: usize) -> Paragra
     let mut lines = Vec::new();
     if review.can_restore_files() {
         let (label, accent) = if review.file_restore_selected() {
-            ("[x] Restore files changed after this turn", WARNING)
+            (format!("[x] {}", ui().rewind_restore()), WARNING)
         } else {
-            ("[ ] Restore files changed after this turn", ACCENT)
+            (format!("[ ] {}", ui().rewind_restore()), ACCENT)
         };
         lines.push(Line::styled(label, emphasis(accent)));
-        lines.push(Line::styled(
-            "Built-in write_file and edit_file only.",
-            Style::new().fg(MUTED),
-        ));
-        lines.push(Line::styled(
-            "Script and shell changes stay as they are.",
-            Style::new().fg(MUTED),
-        ));
+        lines.push(Line::styled(ui().rewind_builtins(), Style::new().fg(MUTED)));
+        lines.push(Line::styled(ui().rewind_scripts(), Style::new().fg(MUTED)));
     } else {
-        lines.push(Line::styled("Keep current files", emphasis(ACCENT)));
+        lines.push(Line::styled(ui().rewind_retain(), emphasis(ACCENT)));
     }
     match &review.files {
-        Some(Preview::Loading(_)) => lines.push(Line::styled(
-            "Checking file versions…",
-            Style::new().fg(MUTED),
-        )),
+        Some(Preview::Loading(_)) => {
+            lines.push(Line::styled(ui().rewind_checking(), Style::new().fg(MUTED)))
+        }
         Some(Preview::Failed(error)) => lines.push(Line::styled(
-            format!("{error} · Space to keep files"),
+            ui().rewind_error(error.as_str()),
             Style::new().fg(ERROR),
         )),
         Some(Preview::Ready(plan)) => {
             let title = if plan.changes.is_empty() {
-                "No files to restore. Current files will stay as they are.".to_owned()
+                ui().rewind_unchanged().to_owned()
             } else {
-                format!(
-                    "{} {} to restore",
-                    plan.changes.len(),
-                    if plan.changes.len() == 1 {
-                        "file"
-                    } else {
-                        "files"
-                    }
-                )
+                ui().rewind_count(plan.changes.len())
             };
             lines.extend([Line::default(), Line::styled(title, emphasis(ACCENT))]);
             for change in &plan.changes {
-                let action = if change.remove { "Remove" } else { "Restore" };
-                let count = change.lines.map_or_else(
-                    || "line count unavailable".to_owned(),
-                    |(added, removed)| format!("+{added} −{removed}"),
-                );
-                lines.push(file_row(
-                    &change.path,
-                    &format!("{action}   {count}"),
-                    width,
-                    WARNING,
-                ));
+                let action = if change.remove {
+                    ui().rewind_remove()
+                } else {
+                    ui().rewind_recover()
+                };
+                let mut status = Line::styled(action, emphasis(WARNING));
+                match change.lines {
+                    Some((added, removed)) => {
+                        status.push_span(Span::styled(format!("   +{added}"), emphasis(SUCCESS)));
+                        status.push_span(Span::styled(format!(" −{removed}"), emphasis(ERROR)));
+                    }
+                    None => status.push_span(Span::styled(
+                        format!("   {}", ui().rewind_unknown()),
+                        Style::new().fg(MUTED),
+                    )),
+                }
+                lines.push(file_row(&change.path, status, width));
             }
             if !plan.skipped.is_empty() {
-                lines.push(Line::styled(
-                    "Skipped · file version could not be verified",
-                    emphasis(MUTED),
-                ));
+                lines.push(Line::styled(ui().rewind_skipped(), emphasis(MUTED)));
                 for path in &plan.skipped {
-                    lines.push(file_row(path, "", width, MUTED));
+                    lines.push(file_row(path, Line::default(), width));
                 }
             }
         }
@@ -351,39 +344,48 @@ fn file_restore_description(review: &HistoryJumpPrompt, width: usize) -> Paragra
     Paragraph::new(lines).wrap(Wrap { trim: true })
 }
 
-fn file_row(path: &str, status: &str, width: usize, color: ratatui::style::Color) -> Line<'static> {
-    let status_width = status.width();
-    let path_width = width.saturating_sub(status_width + 4);
-    Line::from(vec![
+fn file_row(path: &str, status: Line<'static>, width: usize) -> Line<'static> {
+    let path_width = width.saturating_sub(status.width() + 4);
+    let mut line = Line::from(vec![
         Span::raw("  "),
         Span::raw(shorten(&single_line(path), path_width)),
-        Span::styled(
-            if status.is_empty() {
-                String::new()
-            } else {
-                format!("  {status}")
-            },
-            Style::new().fg(color),
-        ),
-    ])
+    ]);
+    if status.width() > 0 {
+        line.push_span("  ");
+        line.extend(status.spans);
+    }
+    line
 }
 
 fn controls(width: usize, has_previous: bool) -> Line<'static> {
     let keys = emphasis(ACCENT);
     let muted = Style::new().fg(MUTED);
-    if width < "↑↓ Select   Enter Switch   Space Files   Esc Close".width() {
-        return Line::styled(shorten("Enter Switch · Space Files · Esc", width), muted);
+    let local = ui();
+    let mut line = Line::default();
+    for (key, label) in [
+        ("↑↓", local.rewind_select()),
+        ("Enter", local.models_switch()),
+        ("Space", local.rewind_files()),
+        (
+            "Esc",
+            if has_previous {
+                local.setup_back()
+            } else {
+                local.actions_close()
+            },
+        ),
+    ] {
+        if !line.spans.is_empty() {
+            line.push_span("   ");
+        }
+        line.push_span(Span::styled(key, keys));
+        line.push_span(Span::styled(format!(" {label}"), muted));
     }
-    Line::from(vec![
-        Span::styled("↑↓", keys),
-        Span::styled(" Select   ", muted),
-        Span::styled("Enter", keys),
-        Span::styled(" Switch   ", muted),
-        Span::styled("Space", keys),
-        Span::styled(" Files   ", muted),
-        Span::styled("Esc", keys),
-        Span::styled(if has_previous { " Back" } else { " Close" }, muted),
-    ])
+    if line.width() > width {
+        Line::styled(shorten(local.rewind_short(), width), muted)
+    } else {
+        line
+    }
 }
 
 fn message_row(

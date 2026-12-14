@@ -246,6 +246,25 @@ custom = "https://example.com/latest.json"
 
 TUI 在本地和远程连接下均从本地客户端数据目录（`--data-dir` → `KUKU_HOME` → `~/.kuku`）读取 `tui.toml`；执行相关配置仍在 `config.toml` 中。
 
+首次交互启动先选语言，再配置模型。通过 `/language` 在当前窗口预览，按 Enter 保存。`auto` 跟随系统，简体中文区域显示中文，其他语言回退到英文。也可指定 `zh-CN` 或 `en`。Agent 指令、回复、工具 ID、路径和日志保持原文。
+
+```toml
+language = "auto"
+
+[theme]
+base = "dark"
+depth = "auto"
+
+[theme.colors]
+accent = "#79cbc4"
+input = "#323f4a"
+selection = "#405969"
+```
+
+修改文件后重开 TUI。`base` 可选 `dark`（海盐深色）和 `light`（浅色）。`depth` 使用字符串，可选 `auto`、`rgb`、`256`、`16` 和 `mono`。自动模式会读取[终端颜色设置](environment-variables.md#运行时变量)。RGB 直接使用 `#RRGGBB`，256 色选择相近的颜色。基础 ANSI 和无色模式使用终端安全的样式，保留焦点和状态标记。
+
+可覆盖的颜色有 `background`、`text`、`muted`、`accent`、`input`、`agent_input`、`panel`、`selection`、`border`、`turn`、`surface`、`success`、`warning`、`error`、`model`、`agent`、`activity`、`execution`、`thinking`、`usage`、`emphasis`、`code_background`、`code`、`comment`、`keyword`、`string`、`literal`、`field`、`read`、`execute`、`edit`。省略 `theme.colors` 即使用主题默认值。
+
 未设置 `tui.toml` 或 `statusline.fields` 时，默认顺序为 `model,agent,workspace,context,cache,tps,tokens_in,tokens_out,cost`。显式列出 `model` 可在空间允许时显示路由。可选字段 `connection` 也会在连接正常时显示本地或远程连接状态。`execution` 为可选字段。
 
 可选字段 `permission_mode` 显示当前工作区的权限模式。

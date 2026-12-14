@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::fmt;
 use std::sync::Arc;
 
@@ -145,9 +146,7 @@ impl CredentialRepair {
     pub(crate) fn reconnect_failed(&mut self) {
         if self.stage == Stage::Reconnecting {
             self.stage = Stage::ReconnectFailed;
-            self.problem = Some(
-                "The service restarted, but reconnecting failed. Reconnect before retrying.".into(),
-            );
+            self.problem = Some(ui().setup_repair_reconnect().into());
         }
     }
 
@@ -167,7 +166,7 @@ impl CredentialRepair {
         self.plan = None;
         self.saved = None;
         self.stage = Stage::Failed;
-        self.problem = Some("The service or selected Session changed. Return and inspect its current state before repairing credentials. No retry was sent.".into());
+        self.problem = Some(ui().setup_repair_stale().into());
     }
 
     pub(crate) fn handle(&mut self, event: Event) -> CredentialRepairAction {
@@ -201,8 +200,7 @@ impl CredentialRepair {
         }
         if Shortcut::ENTER.matches(key) {
             if !self.usable && matches!(self.stage, Stage::Input | Stage::Confirm) {
-                self.problem =
-                    Some("Resize to at least 60 columns by 20 rows before saving.".into());
+                self.problem = Some(ui().setup_repair_small().into());
                 return CredentialRepairAction::None;
             }
             return match self.stage {
@@ -212,11 +210,7 @@ impl CredentialRepair {
                             self.problem = None;
                             self.stage = Stage::Confirm;
                         }
-                        Err(_) => {
-                            self.problem = Some(
-                                "Enter a new key as a single line of at most 4096 bytes.".into(),
-                            )
-                        }
+                        Err(_) => self.problem = Some(ui().setup_repair_key().into()),
                     }
                     CredentialRepairAction::None
                 }
@@ -271,13 +265,13 @@ impl CredentialRepair {
     pub(crate) fn render(&mut self, frame: &mut Frame<'_>) {
         let block = Block::default()
             .borders(Borders::ALL)
-            .title("Repair provider credentials")
+            .title(ui().setup_repair_title())
             .border_style(Style::default().fg(ACCENT));
         let inner = block.inner(frame.area());
         frame.render_widget(block, frame.area());
         self.usable = super::ui::usable(frame.area().width, frame.area().height);
         if !self.usable {
-            frame.render_widget(Paragraph::new("Terminal too small. Resize to at least 60 columns by 20 rows. Esc cancels before saving."), inner);
+            frame.render_widget(Paragraph::new(ui().setup_repair_resize()), inner);
             return;
         }
         let chunks = Layout::default()
@@ -288,53 +282,34 @@ impl CredentialRepair {
                 Constraint::Length(3),
             ])
             .split(inner);
-        let mut header = vec![Line::raw(format!(
-            "Agent: {} · existing Session",
-            self.request.target.agent
-        ))];
+        let mut header = vec![Line::raw(
+            ui().setup_agent(self.request.target.agent.as_str()),
+        )];
         if let Some(route) = &self.route {
-            header.push(Line::raw(format!(
-                "Failed connection/model: {}/{}",
-                route.connection, route.model
+            header.push(Line::raw(ui().setup_failed_route(
+                route.connection.as_str(),
+                route.model.as_str(),
             )));
         }
         if let Some(plan) = &self.plan {
-            header.push(Line::raw(format!("Config: {}", plan.config_path.display())));
+            header.push(Line::raw(
+                ui().setup_config(crate::text::single_line_path(&plan.config_path)),
+            ));
         }
         frame.render_widget(Paragraph::new(header), chunks[0]);
         let text = match self.stage {
-            Stage::Preparing => "Reading the failed request and active service settings…",
-            Stage::Input => {
-                "Paste a new key; every character is masked.\nSaved locally as plaintext, not encrypted. Only this connection's credential will change."
-            }
-            Stage::Confirm => {
-                "Save credentials and restart local service\n\nThe current Session, Agent, draft and input remain. Other active work can defer restart. No model request will be made."
-            }
-            Stage::Saving => {
-                "Saving credentials and restarting the local service…\nNo request is being retried."
-            }
-            Stage::SavedNotApplied if self.saved.is_some() => {
-                "Credentials saved; service not restarted\n\nRestart local service when its other work has finished. The saved credential is not confirmed as applied."
-            }
-            Stage::SavedNotApplied => {
-                "Credentials saved; service needs checking\n\nReturn to the Session, press Ctrl+R to reconnect, and inspect the active local service before reopening credential repair. No request was retried."
-            }
-            Stage::Restarting => "Restarting the local service…\nNo request is being retried.",
-            Stage::Reconnecting => {
-                "Credentials saved and local service restarted.\nReconnecting to the same Session…"
-            }
-            Stage::ReconnectFailed => {
-                "Local service restarted; reconnect before retrying.\n\nEnter reconnects. Esc returns without sending a request."
-            }
-            Stage::Ready => {
-                "Credentials saved and local service restarted.\n\nReturn to the Session. Press Enter in the empty composer to retry the retained input. No retry has been sent."
-            }
-            Stage::Guidance => {
-                "Correct credentials on the service host.\n\n1. Open `kuku` and use `/model`, or run `kuku config set` there.\n   For an environment reference, update the service's environment.\n2. Run `kuku server restart` there when idle.\n3. Reconnect here and press Enter in the empty composer to retry."
-            }
-            Stage::Failed => {
-                "Credential repair is unavailable for this view. No request was retried."
-            }
+            Stage::Preparing => ui().setup_repair_opening(),
+            Stage::Input => ui().setup_repair_paste(),
+            Stage::Confirm => ui().setup_repair_confirm(),
+            Stage::Saving => ui().setup_repair_saving(),
+            Stage::SavedNotApplied if self.saved.is_some() => ui().setup_repair_deferred(),
+            Stage::SavedNotApplied => ui().setup_repair_unsure(),
+            Stage::Restarting => ui().setup_repair_restarting(),
+            Stage::Reconnecting => ui().setup_repair_saved(),
+            Stage::ReconnectFailed => ui().setup_repair_offline(),
+            Stage::Ready => ui().setup_repair_retry(),
+            Stage::Guidance => ui().setup_repair_host(),
+            Stage::Failed => ui().setup_repair_blocked(),
         };
         let mut lines = text
             .lines()
@@ -354,19 +329,15 @@ impl CredentialRepair {
             super::ui::masked_field(frame, chunks[1], &mut row, &self.key);
         }
         let footer = match self.stage {
-            Stage::Input => "Enter reviews · Ctrl+A clears · Esc cancels without saving",
-            Stage::Confirm => "Enter saves and restarts · Esc edits the key",
-            Stage::SavedNotApplied if self.saved.is_some() => {
-                "Enter restarts local service · Esc returns without retrying"
-            }
-            Stage::SavedNotApplied => "Enter / Esc returns to Session · Ctrl+R reconnects there",
-            Stage::Saving | Stage::Restarting | Stage::Reconnecting => {
-                "Waiting for the local service · No retry sent"
-            }
-            Stage::Ready => "Enter returns to Session",
-            Stage::ReconnectFailed => "Enter reconnects · Esc returns without retrying",
-            Stage::Preparing => "Esc cancels without saving",
-            Stage::Guidance | Stage::Failed => "Enter / Esc returns to Session",
+            Stage::Input => ui().setup_repair_preview(),
+            Stage::Confirm => ui().setup_repair_apply(),
+            Stage::SavedNotApplied if self.saved.is_some() => ui().setup_repair_restart(),
+            Stage::SavedNotApplied => ui().setup_repair_connection(),
+            Stage::Saving | Stage::Restarting | Stage::Reconnecting => ui().setup_repair_wait(),
+            Stage::Ready => ui().setup_repair_return(),
+            Stage::ReconnectFailed => ui().setup_repair_back(),
+            Stage::Preparing => ui().setup_repair_cancel(),
+            Stage::Guidance | Stage::Failed => ui().setup_repair_close(),
         };
         frame.render_widget(
             Paragraph::new(Line::styled(

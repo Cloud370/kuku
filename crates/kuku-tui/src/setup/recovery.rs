@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::{KeyCode, KeyEvent};
 use kuku::ProviderFailureKind;
 use kuku::adapter::{Probe, ProbeBatch, ProbeProgress, SetupTextCheck};
@@ -19,11 +20,11 @@ pub(super) enum RecoveryAction {
 impl RecoveryAction {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Retry => "Retry this model",
-            Self::Skip => "Skip this model",
-            Self::ChangeKey => "Change API key",
-            Self::ChangeUrl => "Change API URL",
-            Self::SignIn => "Reauthorize account",
+            Self::Retry => ui().setup_retry_one(),
+            Self::Skip => ui().setup_skip_one(),
+            Self::ChangeKey => ui().setup_change_key(),
+            Self::ChangeUrl => ui().setup_change_url(),
+            Self::SignIn => ui().setup_reauthorize(),
         }
     }
 }
@@ -47,32 +48,32 @@ pub(super) fn text_problem(check: SetupTextCheck) -> &'static str {
         SetupTextCheck::Failed {
             kind: Some(ProviderFailureKind::Authentication),
             ..
-        } => "Key rejected",
+        } => ui().setup_rejected(),
         SetupTextCheck::Failed {
             kind: Some(ProviderFailureKind::PermissionDenied),
             ..
-        } => "Access denied",
+        } => ui().setup_denied(),
         SetupTextCheck::Failed {
             kind: Some(ProviderFailureKind::Timeout),
             ..
-        } => "Text timed out",
+        } => ui().setup_text_timeout(),
         SetupTextCheck::Failed {
             kind: Some(ProviderFailureKind::QuotaExhausted),
             ..
-        } => "Quota exceeded",
+        } => ui().setup_quota(),
         SetupTextCheck::Failed {
             kind: Some(ProviderFailureKind::RateLimited),
             ..
-        } => "Rate limited",
+        } => ui().setup_limited(),
         SetupTextCheck::Failed {
             status: Some(404 | 405),
             ..
-        } => "URL/model absent",
+        } => ui().setup_absent(),
         SetupTextCheck::Failed {
             kind: None,
             status: None,
-        } => "No text reply",
-        _ => "Text failed",
+        } => ui().setup_no_text(),
+        _ => ui().setup_failed(),
     }
 }
 
@@ -244,10 +245,9 @@ impl SetupState {
             }
             RecoveryAction::SignIn => {
                 if let Some(account) = &self.subscription {
-                    self.problem = Some(format!(
-                        "On the service host, run kuku auth login {} {}, then retry.",
+                    self.problem = Some(ui().setup_host_signin(
                         account.channel().as_str(),
-                        account.name().unwrap_or("ACCOUNT")
+                        account.name().unwrap_or("ACCOUNT"),
                     ));
                 }
             }

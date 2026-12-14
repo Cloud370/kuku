@@ -16,7 +16,7 @@ impl AgentDirection {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shortcut {
     code: KeyCode,
     modifiers: KeyModifiers,
@@ -29,6 +29,9 @@ impl Shortcut {
     pub(crate) const REPLY: Self = Self::plain(KeyCode::F(2), "F2");
     pub(crate) const QUESTIONS: Self = Self::new(KeyCode::F(2), KeyModifiers::SHIFT, "Shift+F2");
     pub(crate) const PERMISSIONS: Self = Self::plain(KeyCode::F(3), "F3");
+    pub(crate) const SIDEBAR: Self = Self::plain(KeyCode::F(6), "F6");
+    pub(crate) const SPLIT: Self = Self::plain(KeyCode::F(7), "F7");
+    pub(crate) const JOBS: Self = Self::plain(KeyCode::F(5), "F5");
     pub(crate) const MEMORY: Self = Self::plain(KeyCode::F(4), "F4");
     pub(crate) const ESCAPE: Self = Self::plain(KeyCode::Esc, "Esc");
     pub(crate) const ENTER: Self = Self::plain(KeyCode::Enter, "Enter");
@@ -56,6 +59,8 @@ impl Shortcut {
     pub(crate) const MODEL: Self = Self::control('l', "Ctrl+L");
     pub(crate) const MODEL_DEFAULT: Self =
         Self::new(KeyCode::Char('d'), KeyModifiers::ALT, "Alt+D");
+    pub(crate) const MODEL_ADD: Self = Self::new(KeyCode::Char('a'), KeyModifiers::ALT, "Alt+A");
+    pub(crate) const MODEL_REMOVE: Self = Self::new(KeyCode::Char('x'), KeyModifiers::ALT, "Alt+X");
     pub(crate) const MODEL_EDIT: Self = Self::new(KeyCode::Char('e'), KeyModifiers::ALT, "Alt+E");
     pub(crate) const CYCLE_THINKING: Self = Self::control('t', "Ctrl+T");
     pub(crate) const DETAILS: Self = Self::control('o', "Ctrl+O");
@@ -100,11 +105,15 @@ impl Shortcut {
                 && key.modifiers == KeyModifiers::CONTROL.union(KeyModifiers::SHIFT))
     }
 
+    pub(crate) fn event(self) -> KeyEvent {
+        KeyEvent::new(self.code, self.modifiers)
+    }
+
     pub(crate) fn matches(self, key: KeyEvent) -> bool {
         key.code == self.code && key.modifiers == self.modifiers
     }
 
-    const fn plain(code: KeyCode, label: &'static str) -> Self {
+    pub(crate) const fn plain(code: KeyCode, label: &'static str) -> Self {
         Self::new(code, KeyModifiers::NONE, label)
     }
 

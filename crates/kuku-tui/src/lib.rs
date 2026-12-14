@@ -10,6 +10,8 @@ mod clipboard;
 mod config;
 mod contextual;
 mod editor;
+mod feedback;
+mod i18n;
 mod interaction;
 mod jobs;
 mod keys;

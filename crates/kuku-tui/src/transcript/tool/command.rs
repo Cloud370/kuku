@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{CommandExecutionFacts, CommandInvocation, CommandShell, CommandTermination};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -36,14 +37,14 @@ impl BackgroundStart {
     pub(super) fn evidence(&self) -> String {
         self.elapsed_ms.map_or_else(
             || self.id.clone(),
-            |ms| format!("{} · Detached after {ms} ms", self.id),
+            |ms| ui().tool_background_ms(self.id.as_str(), ms),
         )
     }
 
     fn caption(&self) -> String {
         self.elapsed_ms.map_or_else(
             || self.id.clone(),
-            |ms| format!("{} · Detached after {}", self.id, format_duration_ms(ms)),
+            |ms| ui().tool_background(self.id.as_str(), format_duration_ms(ms)),
         )
     }
 }
@@ -65,29 +66,21 @@ impl CommandPreview {
     pub(super) fn label(&self) -> (&'static str, Color) {
         match self.facts.termination {
             CommandTermination::Exited => match self.facts.exit_code {
-                Some(0) if self.attention() => ("ok with warnings", WARNING),
+                Some(0) if self.attention() => (ui().tool_warning(), WARNING),
                 Some(0) => ("ok", SUCCESS),
-                Some(_) => ("failed", ERROR),
-                None if self.facts.signal.is_some() => ("terminated", WARNING),
-                None => ("exit status unavailable", WARNING),
+                Some(_) => (ui().tool_failed_state(), ERROR),
+                None if self.facts.signal.is_some() => (ui().tool_stopped_state(), WARNING),
+                None => (ui().tool_exit_missing(), WARNING),
             },
-            CommandTermination::TimedOut => ("timed out", WARNING),
-            CommandTermination::Cancelled => ("cancelled", WARNING),
-            CommandTermination::ProgramMissing => ("program missing", ERROR),
-            CommandTermination::StartFailed => ("could not start", ERROR),
+            CommandTermination::TimedOut => (ui().history_timeout(), WARNING),
+            CommandTermination::Cancelled => (ui().tool_cancelled(), WARNING),
+            CommandTermination::ProgramMissing => (ui().history_missing(), ERROR),
+            CommandTermination::StartFailed => (ui().history_start_failed(), ERROR),
         }
     }
 
     pub(super) fn invocation(&self) -> String {
-        match &self.facts.invocation {
-            CommandInvocation::Program { program, args } => {
-                let args = serde_json::to_value(args).unwrap_or_default();
-                render_program(program, &args)
-            }
-            CommandInvocation::Shell { shell, command } => {
-                render_shell(shell_name(*shell), command)
-            }
-        }
+        render_invocation(&self.facts.invocation)
     }
 
     pub(super) fn title(&self) -> &str {
@@ -104,7 +97,7 @@ impl CommandPreview {
     pub(super) fn exit_label(&self) -> &'static str {
         match self.facts.invocation {
             CommandInvocation::Program { .. } => "exit",
-            CommandInvocation::Shell { .. } => "shell exit",
+            CommandInvocation::Shell { .. } => ui().tool_shell_exit(),
         }
     }
 
@@ -143,9 +136,11 @@ impl CommandPreview {
             .reported_tests
             .iter()
             .map(|report| {
-                format!(
-                    "{:?} reported {} passed, {} failed, {} skipped",
-                    report.format, report.passed, report.failed, report.skipped,
+                ui().tool_tests_report(
+                    format!("{:?}", report.format),
+                    report.passed,
+                    report.failed,
+                    report.skipped,
                 )
             })
             .collect::<Vec<_>>()
@@ -155,9 +150,9 @@ impl CommandPreview {
     pub(super) fn notes(&self) -> String {
         let mut notes = self.capture_notes();
         if self.facts.output_summary.is_some() {
-            notes.push("Raw output retained");
+            notes.push(ui().tool_retained());
         } else if self.facts.output_preview_truncated {
-            notes.push("Output preview truncated");
+            notes.push(ui().tool_output_truncated());
         }
         notes.join("\n")
     }
@@ -165,15 +160,15 @@ impl CommandPreview {
     fn capture_notes(&self) -> Vec<&'static str> {
         let mut notes = Vec::new();
         if self.facts.quota_truncated {
-            notes.push("Capture truncated at the byte limit");
+            notes.push(ui().tool_byte_limit());
         } else if !self.facts.capture_complete {
-            notes.push("Capture incomplete");
+            notes.push(ui().tool_capture_incomplete());
         }
         if self.facts.cleanup_incomplete {
-            notes.push("Process or pipe cleanup incomplete");
+            notes.push(ui().tool_cleanup());
         }
         if self.facts.lossy_utf8 {
-            notes.push("Display replaced invalid UTF-8");
+            notes.push(ui().tool_encoding());
         }
         notes
     }
@@ -202,7 +197,7 @@ impl CommandPreview {
         if !invocation.is_empty() && invocation != title && !arguments.is_some_and(|(open, _)| open)
         {
             rows.extend(render_preview(
-                &format!("Command · {invocation}"),
+                &ui().tool_invocation(invocation.to_string()),
                 tool_operation_color("run_command"),
                 columns,
                 MAX_INVOCATION_ROWS,
@@ -220,7 +215,7 @@ impl CommandPreview {
         }
         if self.facts.duration_ms >= 1_000 {
             rows.extend(render_preview(
-                &format!("Duration · {} ms", self.facts.duration_ms),
+                &ui().tool_duration(self.facts.duration_ms),
                 MUTED,
                 columns,
                 MAX_WARNING_ROWS,
@@ -237,7 +232,7 @@ impl CommandPreview {
                     0,
                 ));
                 if !requested.is_empty() {
-                    rows.push(Row::caption("Requested arguments", "", MUTED, columns));
+                    rows.push(Row::caption(ui().tool_args(), "", MUTED, columns));
                     rows.extend(render_rows(
                         render_literal(requested, TranscriptTone::Text.style()),
                         columns,
@@ -271,12 +266,16 @@ impl CommandPreview {
                     || preview.len() > MAX_RESULT_ROWS
                     || cap(body, MAX_PREVIEW_BYTES).len() < body.len());
             let heading = if limited && inline_output.is_none() {
-                "Output preview"
+                ui().tool_preview()
             } else {
-                "Output"
+                ui().setup_output()
             };
             if lines > 0 {
-                let unit = if lines == 1 { " line" } else { " lines" };
+                let unit = if lines == 1 {
+                    format!(" {}", ui().shell_line())
+                } else {
+                    format!(" {}", ui().shell_lines())
+                };
                 let label = Row::metric(
                     format!("{heading} · "),
                     lines.to_string(),
@@ -323,11 +322,15 @@ impl CommandPreview {
         let mut rows =
             match &self.facts.invocation {
                 CommandInvocation::Program { program, args } => {
-                    let mut rows = vec![field("Program", display_argument(program))];
+                    let mut rows = vec![field(ui().tool_program(), display_argument(program))];
                     rows.extend(args.iter().take(MAX_VISUAL_ROWS).enumerate().map(
                         |(index, arg)| {
                             field(
-                                if index == 0 { "Arguments" } else { "" },
+                                if index == 0 {
+                                    ui().tool_arguments()
+                                } else {
+                                    ""
+                                },
                                 display_argument(arg),
                             )
                         },
@@ -336,19 +339,20 @@ impl CommandPreview {
                 }
                 CommandInvocation::Shell { shell, command } => vec![
                     field("Shell", shell_name(*shell).to_owned()),
-                    field("Command", display_argument(command)),
+                    field(ui().tool_command_label(), display_argument(command)),
                 ],
             };
-        rows.push(field("Directory", single_line(&self.facts.cwd)));
+        rows.push(field(ui().tool_dir(), single_line(&self.facts.cwd)));
         rows
     }
 
     pub(super) fn evidence(&self) -> String {
-        let mut lines = vec![format!(
-            "{} ms · {} stdout bytes · {} stderr bytes",
-            self.facts.duration_ms, self.facts.stdout_bytes, self.facts.stderr_bytes,
+        let mut lines = vec![ui().tool_stats(
+            self.facts.duration_ms,
+            self.facts.stdout_bytes,
+            self.facts.stderr_bytes,
         )];
-        lines.push(format!("Directory · {}", self.facts.cwd));
+        lines.push(ui().tool_cwd(single_line(&self.facts.cwd)));
         if let Some(error) = &self.facts.start_error {
             lines.push(error.clone());
         }
@@ -358,11 +362,11 @@ impl CommandPreview {
         }
         for report in &self.facts.reported_tests {
             if let Some(failure) = &report.first_failure {
-                lines.push(format!("First reported failure · {failure}"));
+                lines.push(ui().tool_failure(failure.to_string()));
             }
             lines.extend(report.evidence.iter().cloned());
             if report.evidence_truncated {
-                lines.push("Test report evidence truncated".into());
+                lines.push(ui().tool_report().into());
             }
         }
         lines.join("\n")
@@ -440,7 +444,7 @@ impl Tool {
             ));
             let body = command.body();
             if !body.is_empty() {
-                rows.push(Row::caption("Output", "", MUTED, width));
+                rows.push(Row::caption(ui().setup_output(), "", MUTED, width));
                 let limit = if command.concise() && body.lines().take(4).count() <= 3 {
                     3
                 } else {
@@ -471,7 +475,7 @@ impl Tool {
         let title = shorten(&single_line(self.command_title()), 40.min(width));
         if !invocation.is_empty() && invocation != title {
             rows.extend(render_preview(
-                &format!("Command · {invocation}"),
+                &ui().tool_invocation(invocation.to_string()),
                 tool_operation_color("run_command"),
                 width,
                 MAX_INVOCATION_ROWS,
@@ -513,7 +517,7 @@ impl Tool {
                 }
                 let result = self.result();
                 if !result.is_empty() && result != summary {
-                    rows.push(Row::caption("Output", "", MUTED, width));
+                    rows.push(Row::caption(ui().setup_output(), "", MUTED, width));
                     rows.extend(render_rows(
                         render_excerpt(result, |text| render_literal(text, Style::default())),
                         width,
@@ -521,7 +525,13 @@ impl Tool {
                         0,
                     ));
                 }
-            } else if self.invocation.is_empty() && self.command_title() == "Run command" {
+            } else if self.invocation.is_empty()
+                && self.command_subject.is_empty()
+                && self.request_title.is_empty()
+                && self.state.outcome().is_none_or(|result| {
+                    result.command_preview.is_none() && result.background_job.is_none()
+                })
+            {
                 // A page may contain the receipt but not the initiating call.
                 // In that case keep the server-provided task description visible.
                 rows.extend(render_preview(
@@ -545,7 +555,7 @@ impl Tool {
             }
             if inspecting && self.view().has_full_output() {
                 if background.is_some() {
-                    let mut receipt = Row::linked_label("View job receipt", width);
+                    let mut receipt = Row::linked_label(ui().tool_receipt(), width);
                     receipt.output = Some(OutputTarget::Tool);
                     rows.push(receipt);
                 } else {
@@ -622,7 +632,7 @@ impl Tool {
         if !self.command_subject.is_empty() {
             return &self.command_subject;
         }
-        "Run command"
+        ui().tool_command()
     }
 
     pub(super) fn command_activity_title(&self) -> &str {
@@ -696,6 +706,16 @@ pub(super) fn exit_metric(label: &str, code: i64) -> Line<'static> {
         TranscriptTone::Error
     };
     Row::metric(format!(" · {label} "), code.to_string(), "", tone)
+}
+
+pub(crate) fn render_invocation(invocation: &CommandInvocation) -> String {
+    match invocation {
+        CommandInvocation::Program { program, args } => {
+            let args = serde_json::to_value(args).unwrap_or_default();
+            render_program(program, &args)
+        }
+        CommandInvocation::Shell { shell, command } => render_shell(shell_name(*shell), command),
+    }
 }
 
 fn render_program(program: &str, args: &Value) -> String {

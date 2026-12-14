@@ -18,7 +18,7 @@ from interactive_responses import responses_reasoning
 
 
 def select_message_action(terminal, screen, action):
-    choice = re.compile(r"(?P<selected>› | {2})(?P<label>Copy|Source|Thinking|Expand|Full output)(?= {2}|$)")
+    choice = re.compile(r"(?P<selected>› | {2})(?P<label>Copy|Source|Thinking|Expand|Full output)(?= · | {2}|$)")
 
     def action_rows(value):
         lines = value.splitlines()
@@ -443,7 +443,8 @@ def targeted_delegation(client):
         parent, child, request = client.provider.delegate(call, "writer", task, tools=[])
         assert not child.request.get("tools"), "Reply-only delegation exposed tools"
         child_context = json.dumps(child.request["messages"])
-        assert "<kuku_memory_guidance>" not in child_context
+        # Shared memory policy stays in the frozen prefix, even with no tools.
+        assert "<kuku_memory_guidance>" in child_context
         parent.text("Waiting for the writer.")
         terminal.expect("Agent writer", also=("Waiting for the writer.", "Thinking · None"),
                         absent=("· Fast", "· Ultra Fast"))
@@ -463,8 +464,9 @@ def targeted_delegation(client):
                 code = next((row for row in screen.splitlines() if "╭─ python" in row and "╮" in row), "")
                 if not agent or not code:
                     return False
-                gutter = 1 if columns < 72 else 2 if columns < 110 else 3
-                transcript_width = columns - 2 * gutter
+                pane = len(agent.partition("│")[0]) if "│" in agent else columns
+                gutter = 1 if pane < 72 else 2 if pane < 110 else 3
+                transcript_width = pane - 2 * gutter
                 return (agent.index("╭") == gutter
                         and agent.index("→") == gutter + transcript_width - 3
                         and code.index("╭") == gutter + 2

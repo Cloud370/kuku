@@ -1,4 +1,5 @@
 use crate::app::{App, Modal};
+use crate::i18n::ui;
 use crate::jobs::Job;
 use crate::menu::{Choice, ChoiceKind, Picker, PickerKind, PromptKind};
 use crate::output::OutputViewer;
@@ -14,12 +15,12 @@ impl App {
             .into_iter()
             .map(|tool| {
                 let name = if tool.name.is_empty() {
-                    "Tool".to_owned()
+                    ui().actions_tool().to_owned()
                 } else {
                     tool.name.clone()
                 };
                 let detail = if tool.output_id.is_some() {
-                    format!("Saved output · {}", tool.summary)
+                    ui().actions_output(tool.summary.as_str())
                 } else {
                     tool.summary.clone()
                 };
@@ -28,7 +29,7 @@ impl App {
             .collect();
         let previous = self.take_picker();
         let picker = self.picker(PickerKind::Tools, choices);
-        picker.header = "Outputs for selected message".into();
+        picker.header = ui().actions_outputs().into();
         picker.previous = previous;
     }
 

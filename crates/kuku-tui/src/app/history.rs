@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::BTreeMap;
 
 use kuku_client::{Error, RewindGroupPage};
@@ -56,7 +57,7 @@ impl App {
                 picker.header = rewind_history_header(next_before, false, history.window_limited);
             }
             Ok(_) => {
-                picker.problem = Some("History did not advance · ↑ at the top retries".into());
+                picker.problem = Some(ui().app_history_stale().into());
                 picker.header =
                     rewind_history_header(history.next_before, false, history.window_limited);
             }
@@ -65,13 +66,13 @@ impl App {
                     rewind_history_header(history.next_before, false, history.window_limited);
                 if before.is_none() {
                     picker.set_local(vec![Choice::new(
-                        "Retry",
+                        ui().setup_retry(),
                         "",
                         ChoiceKind::OpenHistoryBranches,
                     )]);
-                    picker.problem = Some(format!("History · {error} · Enter retries"));
+                    picker.problem = Some(ui().app_history_enter(crate::feedback::message(&error)));
                 } else {
-                    picker.problem = Some(format!("History · {error} · ↑ at the top retries"));
+                    picker.problem = Some(ui().app_history_up(crate::feedback::message(&error)));
                 }
             }
         }
@@ -111,7 +112,7 @@ impl App {
                 }
                 Err(error) => {
                     self.pane_mut().transcript.edit_page_direction();
-                    self.problem(format!("History · {error} · scroll up to retry"));
+                    self.problem(ui().app_history_scroll(crate::feedback::message(&error)));
                 }
             }
         }
@@ -126,7 +127,7 @@ impl App {
         if selection != self.selection() {
             return;
         }
-        let result = result.map_err(|error| error.to_string());
+        let result = result.map_err(|error| crate::feedback::message(&error));
         self.pane_mut()
             .transcript
             .apply_rewind_group_page(&request, result);

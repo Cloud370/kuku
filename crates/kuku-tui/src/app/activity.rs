@@ -1,9 +1,10 @@
+use crate::i18n::ui;
 use std::collections::{HashMap, HashSet};
 
 use kuku_client::local::LocalError;
 use kuku_client::{
-    Action, AgentProgress, AgentStatus, Error, HistoryEntry, HistoryKind, InputStatus, ModelPhase,
-    Observation, ReplyPreview, RetryMetadata, RetryStopReason, ToolIoPhase,
+    Action, AgentProgress, AgentStatus, Error, HistoryEntry, InputStatus, ModelPhase, Observation,
+    ReplyPreview, RetryMetadata, RetryStopReason, ToolIoPhase,
 };
 use serde_json::Value;
 
@@ -23,13 +24,13 @@ pub(crate) enum ServiceStatus {
 impl ServiceStatus {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Connecting => "Connecting",
-            Self::SetupRequired => "Model setup required",
-            Self::Connected => "Connected",
-            Self::Reconnecting => "Reconnecting",
-            Self::Restarting => "Restarting",
-            Self::Offline => "Offline",
-            Self::UpdatesUnavailable => "Updates unavailable",
+            Self::Connecting => ui().service_connecting(),
+            Self::SetupRequired => ui().service_model_required(),
+            Self::Connected => ui().service_connected(),
+            Self::Reconnecting => ui().service_reconnecting(),
+            Self::Restarting => ui().service_restarting(),
+            Self::Offline => ui().service_disconnected(),
+            Self::UpdatesUnavailable => ui().service_stale(),
         }
     }
 }
@@ -77,23 +78,23 @@ pub(crate) enum Activity {
 impl Activity {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Ready => "Ready",
-            Self::Opening => "Opening",
-            Self::Configuration => "Configuration",
-            Self::Running => "Running",
-            Self::WaitingForModel => "Waiting for model",
-            Self::WaitingForJob => "Waiting for job",
-            Self::RetryingModel => "Retrying model",
-            Self::Thinking => "Thinking",
-            Self::Streaming => "Streaming reply",
-            Self::ToolArguments => "Writing tool arguments",
-            Self::RunningTools => "Running tools",
-            Self::Waiting => "Waiting",
-            Self::Stopping => "Stopping",
-            Self::Stopped => "Stopped",
-            Self::Interrupted => "Interrupted",
-            Self::Finished => "Finished",
-            Self::Failed => "Failed",
+            Self::Ready => ui().activity_ready(),
+            Self::Opening => ui().activity_opening(),
+            Self::Configuration => ui().activity_config(),
+            Self::Running => ui().activity_running(),
+            Self::WaitingForModel => ui().activity_model(),
+            Self::WaitingForJob => ui().activity_job(),
+            Self::RetryingModel => ui().activity_retry(),
+            Self::Thinking => ui().activity_thinking(),
+            Self::Streaming => ui().activity_streaming(),
+            Self::ToolArguments => ui().activity_arguments(),
+            Self::RunningTools => ui().activity_tools(),
+            Self::Waiting => ui().activity_waiting(),
+            Self::Stopping => ui().activity_stopping(),
+            Self::Stopped => ui().activity_stopped(),
+            Self::Interrupted => ui().activity_interrupted(),
+            Self::Finished => ui().activity_finished(),
+            Self::Failed => ui().activity_failed(),
         }
     }
 
@@ -536,18 +537,18 @@ pub(crate) enum SubmissionStatus {
 impl SubmissionStatus {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Saving => "Saving input",
-            Self::AwaitingReceipt => "Awaiting receipt",
-            Self::AwaitingAdmission => "Sending",
-            Self::CheckingReceipt => "Checking receipt",
-            Self::ReceiptUnconfirmed => "Receipt unconfirmed",
-            Self::ReceiptMissing => "Receipt missing",
-            Self::Rejected => "Send rejected",
-            Self::Discarding => "Discarding send",
-            Self::Queued => "Input queued",
-            Self::Accepted => "Input accepted",
-            Self::Withdrawn => "Removed from queue",
-            Self::Confirmed => "Receipt confirmed",
+            Self::Saving => ui().delivery_saving(),
+            Self::AwaitingReceipt => ui().delivery_awaiting(),
+            Self::AwaitingAdmission => ui().delivery_sending(),
+            Self::CheckingReceipt => ui().delivery_checking(),
+            Self::ReceiptUnconfirmed => ui().delivery_unconfirmed(),
+            Self::ReceiptMissing => ui().delivery_missing(),
+            Self::Rejected => ui().delivery_rejected(),
+            Self::Discarding => ui().delivery_discard(),
+            Self::Queued => ui().delivery_queued(),
+            Self::Accepted => ui().delivery_accepted(),
+            Self::Withdrawn => ui().delivery_removed(),
+            Self::Confirmed => ui().delivery_confirmed(),
         }
     }
 
@@ -680,15 +681,11 @@ impl App {
                         tool_call_id,
                     );
                 }
-                let mut jobs_changed =
-                    same_agent && operation.as_deref() == Some("job_output_published");
+                let jobs_changed = matches!(
+                    operation.as_deref(),
+                    Some("job_started" | "job_output_published" | "job_finished")
+                );
                 if let Some(entry) = entry.filter(|entry| entry.agent == active_agent) {
-                    jobs_changed |= entry.kind == HistoryKind::JobFinished
-                        || (entry.kind == HistoryKind::ToolResult
-                            && entry
-                                .details
-                                .get("structured")
-                                .is_some_and(|facts| facts["kind"] == "job"));
                     if entry.is_user_input() {
                         pane.record_submission(id, SubmissionStatus::Accepted);
                         pane.remember_history_entry(&entry);
@@ -755,19 +752,11 @@ impl App {
     pub(super) fn connect_failed(&mut self, error: Error) {
         self.connecting = matches!(error, Error::Local(LocalError::BuildDeferred { .. }));
         let notice = match error {
-            Error::Local(LocalError::BuildDeferred { .. }) => {
-                "Waiting for the previous version to finish.\nThis window will connect automatically."
-                    .into()
-            }
+            Error::Local(LocalError::BuildDeferred { .. }) => ui().app_version().into(),
             Error::Local(LocalError::BuildMismatch { running, .. }) => {
-                format!("kuku {running} is already running.\nOpen that version to continue.")
+                ui().app_running(running.to_string())
             }
-            _ if self.remote => format!(
-                "kuku service connection · {error}\nCheck the service URL and token, then press Ctrl+R"
-            ),
-            _ => format!(
-                "kuku service connection · {error}\nUse Ctrl+R to reconnect, /server for status, or /restart"
-            ),
+            _ => ui().app_local_error(crate::feedback::message(&error)),
         };
         self.connection_problem = Some(notice);
     }
@@ -777,9 +766,9 @@ impl App {
             self.drop_watch(Watch::Detached);
             self.connect_failed(error);
         } else {
-            self.drop_watch(Watch::Failed(format!(
-                "kuku service live updates unavailable · Ctrl+R to reconnect · {error}"
-            )));
+            self.drop_watch(Watch::Failed(
+                ui().app_updates(crate::feedback::message(&error)),
+            ));
         }
     }
 

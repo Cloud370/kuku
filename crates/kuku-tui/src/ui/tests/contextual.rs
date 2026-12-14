@@ -792,6 +792,7 @@ fn failed_configure_and_other_saved_action_open_recovery_without_a_send() {
         app.update(Update::Sent(
             command.command_id.clone(),
             Err(Error::Service {
+                parameters: Default::default(),
                 status: 503,
                 code: "provider_error".into(),
                 error_message: "provider failed before confirming the action".into(),
@@ -845,7 +846,13 @@ fn job_review_opens_exact_job_and_requires_explicit_confirmation() {
     assert!(view.contains("Enter queue only"), "{view}");
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(matches!(app.effects.last(), Some(Job::InspectBackground(_, id)) if id == "job-121"));
+    use crate::jobs::background::{Preview, Request, Response};
+    let Some(Job::Browse(ticket, selection, Request::Preview { key: job_key, .. })) =
+        app.effects.pop()
+    else {
+        panic!()
+    };
+    assert_eq!(job_key.id, "job-121");
 
     let job = serde_json::from_value(json!({
         "id": "job-121", "agent": "main", "turn": 49, "tool_call_id":"fixture",
@@ -855,12 +862,20 @@ fn job_review_opens_exact_job_and_requires_explicit_confirmation() {
             "truncated":false, "output_persistence_failed":false, "cleanup_incomplete":true}
     }))
     .unwrap();
-    app.update(Update::BackgroundJobInspected(app.selection(), Ok(job)));
+    app.update(Update::Browsed(
+        ticket,
+        selection,
+        Ok(Response::Preview(Box::new(Preview {
+            job,
+            output: Ok(None),
+            unchanged: false,
+        }))),
+    ));
     let detail = screen(&mut app, 90, 24);
     assert!(detail.contains("Cleanup unconfirmed"), "{detail}");
     assert!(detail.contains("Review cleanup"), "{detail}");
 
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
     assert!(!app.effects.iter().any(|job| matches!(job, Job::Save(_))));
     let confirm = screen(&mut app, 90, 24);
     assert!(

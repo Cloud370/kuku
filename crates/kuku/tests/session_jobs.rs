@@ -79,7 +79,13 @@ async fn commands_queued_past_the_admission_budget_do_not_become_jobs() {
     assert_eq!("error", status);
     assert!(summary.contains("before execution started"), "{summary}");
     assert_eq!(true, facts["timed_out"]);
-    assert!(queued_session.jobs(AGENT).unwrap().is_empty());
+    assert!(
+        queued_session
+            .jobs(Some(AGENT), None)
+            .unwrap()
+            .jobs
+            .is_empty()
+    );
     assert!(!queued.workspace.join("attempts.txt").exists());
     wait_until(|| queued_session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
     request.assert_hits_async(1).await;
@@ -697,7 +703,13 @@ async fn same_script_keeps_one_command_capture_across_foreground_and_automatic_j
     let fast_command = assert_script_output(&fast_session, &outcome);
     fast.assert_launch();
     assert_one_capture(&fast_session);
-    assert!(fast_session.jobs(AGENT).unwrap().is_empty());
+    assert!(
+        fast_session
+            .jobs(Some(AGENT), None)
+            .unwrap()
+            .jobs
+            .is_empty()
+    );
     wait_until(|| fast_session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
     fast_session.close().await.unwrap();
     fast_start.assert_hits_async(1).await;
@@ -719,7 +731,7 @@ async fn same_script_keeps_one_command_capture_across_foreground_and_automatic_j
     assert_eq!(start_cursor, started.started_at);
     assert_eq!(CALL, started.tool_call_id);
     assert!(started.result.is_none() && !slow.workspace.join("completed.txt").exists());
-    assert_eq!(id, slow_session.jobs(AGENT).unwrap()[0].id);
+    assert_eq!(id, slow_session.jobs(Some(AGENT), None).unwrap().jobs[0].id);
     wait_until(|| slow.workspace.join("attempts.txt").is_file()).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     slow_start.assert_hits_async(1).await;
@@ -842,7 +854,7 @@ async fn fast_background_failure_returns_the_command_result_directly() {
     submit(&session);
     let (_, result) = first_result(&mut observer).await;
     reported_exit(&CommandExecutionFacts::from_structured(&result).unwrap());
-    assert!(session.jobs(AGENT).unwrap().is_empty());
+    assert!(session.jobs(Some(AGENT), None).unwrap().jobs.is_empty());
     wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
     assert_eq!(2, wire_requests(route).len());
     start.assert_hits_async(1).await;
@@ -887,7 +899,7 @@ async fn host_process_deadline_applies_to_direct_and_script_commands() {
         let command = CommandExecutionFacts::from_structured(command).unwrap();
         assert_eq!(CommandTermination::TimedOut, command.termination);
         assert!(command.started && !command.cleanup_incomplete);
-        assert!(session.jobs(AGENT).unwrap().is_empty());
+        assert!(session.jobs(Some(AGENT), None).unwrap().jobs.is_empty());
         fixture.assert_launch();
         assert!(!fixture.workspace.join("completed.txt").exists());
         wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
@@ -924,6 +936,8 @@ async fn explicit_background_returns_before_foreground_deadline_and_can_be_cance
         assert_eq!(start_cursor, job.started_at);
         assert_eq!(tool, job.tool);
         assert_eq!(title, job.title);
+        let original = job.command.clone();
+        assert_eq!(tool == "run_command", original.is_some());
         assert_eq!(format!("{id} running: {title}"), job.summary);
         let running_ms = job.elapsed_ms.unwrap();
         assert!(running_ms >= 1_000);
@@ -965,6 +979,7 @@ async fn explicit_background_returns_before_foreground_deadline_and_can_be_cance
         let job = reopened.job(AGENT, id).unwrap();
         assert_eq!(JobStatus::Cancelled, job.status);
         assert_eq!(title, job.title);
+        assert_eq!(original, job.command);
         assert_eq!(Some(cancelled_ms), job.elapsed_ms);
         assert_one_completion(&reopened, id);
         reopened.close().await.unwrap();
@@ -980,6 +995,7 @@ async fn explicit_background_returns_before_foreground_deadline_and_can_be_cance
         assert_eq!(id, facts["job_id"]);
         assert_eq!("cancel", facts["on_session_close"]);
         assert_eq!(facts["completion_delivery"], "automatic");
+        assert!(facts.get("command").is_none());
         assert!(facts.get("wait_tool").is_none());
     }
 }

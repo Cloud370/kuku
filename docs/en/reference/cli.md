@@ -100,6 +100,9 @@ When `Enter` loads a past message or a result from **Input history**, release it
 | `Shift+F2` | Open questions across Agents even when an approval is waiting. [Answer a question](../guides/manage-sessions.md) |
 | `F3` | Open workspace permission modes. |
 | `F4` | Inspect supplied Memory, sources and activity for the current Agent. |
+| `F5` | Browse Jobs. Select a job for a live preview. |
+| `F6` | Toggle the Agent and Jobs sidebar. |
+| `F7` | Switch between one and two sidebar panes when space permits. |
 | `Ctrl+T` | Cycle supported thinking levels for the active model (applies on the next safe request boundary). |
 | **Repair credentials** | Shown after a matching auth failure to update the failing managed local connection and explicitly restart its service (remote connections show server-side instructions). [Recovering from an auth failure](../start/configuration.md#recover-an-authentication-failure) |
 | **Messages** (narrow: **Msg**) | Inspect user, assistant, and tool entries in the current Agent's transcript. Pick an entry, then choose an action (`Full output` opens retained output or full inline content; multi-output JS scripts let you pick individual actions). `Esc` takes you back to the previous panel and selection. |
@@ -133,8 +136,9 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 | `/input-history` | | Search and recall previously sent inputs. |
 | `/compact` | `/compress`, `/summarize` | Compact older context for the selected Agent once idle (also `/compact retry` and `/compact undo`). |
 | `/agents` | `/agent`, `/subagents` | Search Session Agents, switch recipients, or create an Agent. |
-| `/jobs` | `/job`, `/ps` | List background Jobs for the selected Agent, read live output, or cancel (`/jobs cancel <id>`). |
-| `/model` | `/models` | Type or paste immediately to filter; use ↑/↓ and Enter to select the connection and model for the current Agent. On a local service, `Alt+D` opens confirmation to save the highlighted route as the default for new Sessions, and `Alt+E` edits it. Esc closes the list. `Ctrl+L` opens the same list. |
+| `/jobs` | `/job`, `/ps` | [Browse background Jobs](#background-jobs) or review cancellation with `/jobs cancel <id>`. |
+| `/language` | | **语言 / Language**. Preview System, 简体中文 or English with ↑/↓. Enter saves locally and Esc restores the previous choice. |
+| `/model` | `/models` | Type to filter. Use ↑/↓ and Enter to switch the current Agent. Local actions include `Alt+A` add, `Alt+E` edit, `Alt+D` set default and `Alt+X` [review removal](../start/configuration.md#interactive-setup). |
 | `/speed [tier]` | `/fast`, `/ultra`, `/ultrafast` | Choose the selected Agent's service tier above the conversation input. The shortcuts choose `fast` or `ultrafast`. Select **Follow model default** to clear the override. Type to filter the available tiers and press Tab to complete the selection. An unknown tier can be added with an optional short probe. |
 | `/thinking` | `/think`, `/effort` | Pick a thinking level for the current Agent, choose **Use default** to clear the override, or press `D` + `Enter` on a writable local route to save as the model default. |
 | `/statusline` | `/status-line` | Preview, toggle, reorder, and save status-line fields to `tui.toml`. |
@@ -147,6 +151,21 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 | `/restart` | `/restart-service` | Confirm restarting the managed local service (deferred while busy). |
 | `/help` | `/hotkeys` | Show keyboard shortcuts and how to ask about kuku. |
 | `/quit` | `/exit`, `/q` | Exit the TUI (accepted work continues on the server). |
+
+### Background Jobs
+
+Wide windows show a sidebar by default. Click a tab to change the contents. Drag the vertical edge to resize it or the horizontal divider to redistribute space. Select an Agent to change your input target. Selecting a Job shows that owner's command, status and latest output while leaving the input target and draft in place. On small terminals use `F5` directly.
+
+| Control | Action |
+|---|---|
+| `A`, `/`, ↑/↓ | Switch between visible Jobs in this Session and the current Agent, filter the current page, or select a Job. |
+| ←/→ | Move between list pages. |
+| Wheel, `PgUp`, `PgDn`, `End` | Read bounded output pages. End follows the latest output. |
+| `Enter`, `Esc` | Expand or restore the preview. Esc returns to chat even from the expanded view. |
+| `G` | Switch explicitly to another Job's owner before managing it. |
+| `X` | Review cancellation. Keep running is selected initially. Select cancel and press Enter. Check the resulting status and any warning about cleanup. Written files remain on disk. |
+| `V` | After checking incomplete cleanup, review whether to resume the paused queue. |
+| `R`, `D` | Refresh or inspect available failure details. |
 
 ### Reading the transcript
 

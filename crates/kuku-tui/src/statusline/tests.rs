@@ -24,6 +24,7 @@ fn connected_app() -> App {
 
 fn connected_workspace(workspace: PathBuf) -> App {
     let mut app = App::new(workspace.clone(), None);
+    app.sidebar.show = Some(false); // Exercise the conversation at the requested width.
     app.update(Update::Connected {
         workspace,
         endpoint: "http://127.0.0.1:6789".into(),
@@ -155,29 +156,43 @@ fn status_line_setting_reports_duplicates_and_unknown_fields() {
 fn short_status_line_fits_complete_graphemes_and_keeps_urgent_segments() {
     let line = render_segments(
         vec![
-            Segment::workspace(Some(Path::new("/dir/开发👩‍💻/最后"))),
-            Segment::labels(vec!["Waiting".into()], WARNING, Priority::Attention),
-            Segment::labels(vec!["Offline".into()], ERROR, Priority::ConnectionProblem),
+            (
+                Field::Workspace,
+                Segment::workspace(Some(Path::new("/dir/开发👩‍💻/最后"))),
+            ),
+            (
+                Field::Cache,
+                Segment::labels(vec!["Waiting".into()], WARNING, Priority::Attention),
+            ),
+            (
+                Field::Connection,
+                Segment::labels(vec!["Offline".into()], ERROR, Priority::ConnectionProblem),
+            ),
         ],
         17,
         SEPARATOR,
     )
     .unwrap();
+    assert!(line.connection);
+    assert_eq!(Some((0, 7)), line.cache);
     assert_eq!(
         vec!["Waiting", SEPARATOR, "Offline"],
-        line.spans
+        line.line
+            .spans
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<Vec<_>>()
     );
     let line = render_segments(
-        vec![Segment::workspace(Some(Path::new(
-            "/dir/e\u{0301}e\u{0301}e\u{0301}/👩‍💻末",
-        )))],
+        vec![(
+            Field::Workspace,
+            Segment::workspace(Some(Path::new("/dir/e\u{0301}e\u{0301}e\u{0301}/👩‍💻末"))),
+        )],
         10,
         SEPARATOR,
     )
     .unwrap();
+    let line = line.line;
     assert!(line.width() <= 10);
     assert!(line.spans[0].content.ends_with("/👩‍💻末"));
 }
@@ -290,7 +305,10 @@ fn draft_receipt_and_copy_feedback_keep_the_footer_in_place() {
             .filter(|row| row.contains("Copied to clipboard"))
             .count()
     );
-    app.pane_mut().draft.insert("Second input");
+    app.event(
+        crossterm::event::Event::Paste("Second input".into()),
+        &ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 140, 24)),
+    );
     let rows = screen(&mut app, &statusline, 140, 24);
     assert_eq!(footer, rows[23]);
     assert!(rows[19].contains("Draft") && !rows[19].contains("Input accepted"));
@@ -476,7 +494,7 @@ fn default_model_field_keeps_the_resolved_identifier_first_at_every_width() {
             .is_some_and(|remaining| remaining.trim_start().starts_with('·'))
     );
     let lines = layout.render_rows(&app, 80, 20, app.pane().activity());
-    assert_eq!(Some(MODEL), lines[0].spans[0].style.fg);
+    assert_eq!(Some(MODEL), lines[0].line.spans[0].style.fg);
 
     let mut subscription = model;
     subscription.capabilities.subscription_channel =

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::time::{Duration, Instant};
 
 use super::{Address, App};
@@ -85,7 +86,7 @@ impl App {
 
     pub(crate) fn stopped_execution_notice(&mut self, address: Address, execution_id: u64) {
         self.notice = Some(Notice {
-            text: "Execution stopped · draft kept".into(),
+            text: ui().app_stopped().into(),
             error: false,
             lifetime: NoticeLifetime::ExecutionStart {
                 address,

@@ -99,6 +99,7 @@ pub(in crate::query) async fn control(
         let result = job.result.as_mut().ok_or_else(missing)?;
         let truncated = result.truncated;
         result.structured = None;
+        job.command=None;
         let mut value = serde_json::to_value(&job)?;
         value["kind"] = json!(control.result_kind());
         let mut envelope = ToolResultEnvelope::ok(job.summary, model_content, value);

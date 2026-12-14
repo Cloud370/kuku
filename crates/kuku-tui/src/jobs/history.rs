@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{Client, Error, ForwardHistoryPage, HistoryPage, Target};
 
 use crate::transcript::{HISTORY_PAGE, HistoryRequest};
@@ -22,7 +23,7 @@ pub(super) async fn load(
         HistoryRequest::Newer(after) => {
             let page = client.history_after(target, after, HISTORY_PAGE).await?;
             if page.next_after.is_some_and(|cursor| cursor <= after) {
-                return Err(Error::Protocol("history cursor did not advance".into()));
+                return Err(Error::Protocol(ui().service_stalled().into()));
             }
             Ok(LoadedHistory::After(page))
         }

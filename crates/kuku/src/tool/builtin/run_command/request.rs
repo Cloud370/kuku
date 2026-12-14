@@ -247,6 +247,21 @@ pub(super) fn run_command_request(
     })
 }
 
+/// Keep the original argument boundaries for host inspection. Do not duplicate
+/// large scripts or arbitrary tool input in the Job index.
+pub(crate) fn job_invocation(args: &Value) -> Option<CommandInvocation> {
+    const LIMIT: usize = 2048;
+    let mut remaining = LIMIT;
+    for value in [args.get("program"), args.get("command")]
+        .into_iter()
+        .flatten()
+        .chain(args["args"].as_array().into_iter().flatten())
+    {
+        remaining = remaining.checked_sub(value.as_str()?.len() + 1)?;
+    }
+    invocation(args).ok()
+}
+
 fn invocation(args: &Value) -> Result<CommandInvocation, ToolResultEnvelope> {
     if let Some(shell) = args.get("shell") {
         if args.get("program").is_some() || args.get("args").is_some() {

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -132,18 +133,18 @@ impl Tool {
         }
         let (mut status, mut color) = self.status_line();
         if self.activity_result_missing() {
-            status = Line::from(Span::styled("result not loaded", Style::new().fg(MUTED)));
+            status = Line::from(Span::styled(ui().details_pending(), Style::new().fg(MUTED)));
             color = MUTED;
         }
         let operation = match self.name() {
-            "read_file" => "Read",
-            "write_file" => "Write",
-            "edit_file" => "Edit",
-            "remove_file" => "Remove",
-            "run_command" => "Run",
-            "find_files" => "Find",
-            "search_text" => "Search",
-            _ => "Tool",
+            "read_file" => ui().history_read(),
+            "write_file" => ui().tool_write(),
+            "edit_file" => ui().models_edit(),
+            "remove_file" => ui().models_delete(),
+            "run_command" => ui().tool_run(),
+            "find_files" => ui().tool_find(),
+            "search_text" => ui().jobs_search(),
+            _ => ui().actions_tool(),
         };
         let diagnostic = if inspected_title.is_none() && matches!(color, ERROR | WARNING) {
             self.activity_diagnostic()

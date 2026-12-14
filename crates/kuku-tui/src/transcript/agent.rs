@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use kuku_client::Receipt;
@@ -197,7 +198,7 @@ impl AgentRequest {
                 args["to"]
                     .as_str()
                     .or_else(|| args["name"].as_str())
-                    .unwrap_or("(new)"),
+                    .unwrap_or(ui().history_new()),
                 "task",
             ),
             "send_message" => (AgentAction::Send, args["to"].as_str()?, "message"),
@@ -260,15 +261,15 @@ enum AgentAction {
 impl AgentAction {
     fn confirmed(self) -> &'static str {
         match self {
-            Self::Delegate => "Delegated",
-            Self::Send => "Message delivered",
+            Self::Delegate => ui().history_delegated(),
+            Self::Send => ui().history_delivered(),
         }
     }
 
     fn task_label(self) -> &'static str {
         match self {
-            Self::Delegate => "Requested task",
-            Self::Send => "Sent message",
+            Self::Delegate => ui().history_request(),
+            Self::Send => ui().history_sent(),
         }
     }
 }
@@ -319,7 +320,7 @@ impl AgentCard<'_> {
             }
         }
         let marker = if open { "▾" } else { "▸" };
-        let timeline = format!("{marker} Timeline · {} calls", checks + 1);
+        let timeline = ui().history_timeline(marker.to_string(), checks + 1);
         Row::pad_framed_body(&mut rows, &frame);
         if open {
             rows.push(Row::plain(frame.divider(&timeline)));
@@ -384,7 +385,7 @@ impl AgentCard<'_> {
                 && !self.task.trim().is_empty()
             {
                 rows.extend(render_rows(
-                    vec![Line::styled("Task", emphasis(MUTED))],
+                    vec![Line::styled(ui().history_task(), emphasis(MUTED))],
                     width,
                     1,
                     body_inset,
@@ -399,16 +400,16 @@ impl AgentCard<'_> {
                 );
             } else {
                 let (label, text) = if !self.error.is_empty() {
-                    ("Error", self.error)
+                    (ui().history_error(), self.error)
                 } else if !preview.is_empty() {
                     let label = if facts.is_some_and(|facts| facts.status == Activity::Failed) {
-                        "Error"
+                        ui().history_error()
                     } else {
-                        "Reply"
+                        ui().ask_reply()
                     };
                     (label, preview)
                 } else {
-                    ("Message", self.task)
+                    (ui().history_message(), self.task)
                 };
                 if let Some(excerpt) = first_content_line(text) {
                     let mut line = Line::from(Span::styled(format!("{label}  "), emphasis(MUTED)));
@@ -439,7 +440,7 @@ impl AgentCard<'_> {
             if matches!(self.kind, AgentAction::Delegate) {
                 render_section(
                     &mut rows,
-                    "Requested instructions",
+                    ui().history_instructions(),
                     self.instructions,
                     section_width,
                     body_inset,
@@ -447,9 +448,9 @@ impl AgentCard<'_> {
                 );
             } else {
                 let label = match facts.map(|facts| facts.status) {
-                    Some(Activity::Streaming) => "Live Agent reply",
-                    Some(Activity::Failed) => "Latest Agent error",
-                    _ => "Latest Agent reply",
+                    Some(Activity::Streaming) => ui().history_live(),
+                    Some(Activity::Failed) => ui().history_agent_error(),
+                    _ => ui().history_agent_reply(),
                 };
                 if rows.len() > summary_rows && !preview.trim().is_empty() {
                     rows.push(Row::plain(Line::default()));
@@ -481,9 +482,9 @@ impl AgentCard<'_> {
             framed.extend(rows.into_iter().map(|row| Row::plain(frame.line(row.line))));
             Row::pad_framed_body(&mut framed, &frame);
             let label = if expanded {
-                "▾ Details"
+                ui().history_fold()
             } else {
-                "▸ Details"
+                ui().history_details()
             };
             if details.is_empty() {
                 framed.push(Row::plain(frame.foot(label)));
@@ -517,7 +518,7 @@ impl AgentCard<'_> {
         inline.push_span(Span::styled(action.clone(), style));
         if let Some(facts) = facts {
             inline.push_span(Span::styled(
-                format!(" · Agent now {}", facts.status.label()),
+                format!(" · {}", ui().history_current(facts.status.label())),
                 activity_style(facts.status),
             ));
         }

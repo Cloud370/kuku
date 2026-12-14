@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -40,7 +41,7 @@ impl App {
         } else {
             self.rewind_armed = Some(now + DOUBLE_ESCAPE_WINDOW);
             self.notice = Some(crate::app::Notice::temporary(
-                "Press Esc again to edit a past message",
+                ui().actions_edit_key(),
                 now + DOUBLE_ESCAPE_WINDOW,
             ));
         }

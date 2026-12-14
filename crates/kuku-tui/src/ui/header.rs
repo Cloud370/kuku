@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -48,12 +49,13 @@ pub(super) fn render_session(
     }
     let area = Rect { height: 1, ..area };
     let width = usize::from(area.width);
+    let t = ui();
     let messages_label = if width >= 72 {
-        " Messages "
+        format!(" {} ", t.shell_messages())
     } else if width >= 28 {
-        " Msg "
+        format!(" {} ", t.shell_inbox())
     } else {
-        ""
+        String::new()
     };
     let messages_width = messages_label.width();
     let messages_area = (!messages_label.is_empty()).then(|| {
@@ -108,7 +110,7 @@ pub(super) fn render_session(
     }
     let id: String = single_line(&app.active.session).chars().take(8).collect();
     let identity = if content_width >= SESSION_PREFIX_WIDTH {
-        format!("Session {id}")
+        ui().shell_session(id)
     } else {
         id
     };
@@ -121,7 +123,7 @@ pub(super) fn render_session(
     let title = single_line(&app.pane().title);
     let room = content_width.saturating_sub(line.width() + TITLE_RESERVE);
     let primary_hint = following.then_some(tool_hint).flatten();
-    let switch_hint = "Alt+←/→ Switch · /agents";
+    let switch_hint = ui().hint_agent();
     let navigation = if switch_hint.width() <= room && app.agent_count() > 1 {
         switch_hint
     } else {
@@ -178,16 +180,21 @@ pub(super) fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &App, show_
     };
     let (width, height) = (usize::from(area.width), usize::from(area.height));
     let mut identity = wordmark(width >= 25);
-    append(&mut identity, "New session", width, emphasis(Color::Reset));
+    append(
+        &mut identity,
+        ui().welcome_new(),
+        width,
+        emphasis(Color::Reset),
+    );
     let mut lines = vec![identity];
     if let Some(notice) = empty_notice(app, width, show_problem).into_iter().next() {
         lines.push(notice);
     }
     let help = if !app.setup_required && lines.len() < height {
         let text = match width {
-            42.. => "Start a task or ask “How do I use kuku?”",
-            24.. => "Ask “How do I use kuku?”",
-            _ => "Ask about kuku",
+            42.. => ui().welcome_task(),
+            24.. => ui().help_question(),
+            _ => ui().help_ask(),
         };
         Some(Line::styled(
             shorten(text, width),
@@ -199,7 +206,10 @@ pub(super) fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &App, show_
     let actions = if app.setup_required && lines.len() < height {
         vec![Line::from(vec![
             Span::styled("/model", emphasis(ACCENT)),
-            Span::styled("  Set up a model", Style::default().fg(MUTED)),
+            Span::styled(
+                format!("  {}", ui().models_consent()),
+                Style::default().fg(MUTED),
+            ),
         ])]
     } else {
         welcome_actions(
@@ -235,7 +245,7 @@ fn welcome_details(app: &App, width: usize, rows: usize, separated: bool) -> Vec
     let content_width = width.saturating_sub(WELCOME_LABEL_WIDTH);
     let workspace = single_line_path(&app.workspace);
     let mut details = vec![welcome_field(
-        "Workspace",
+        ui().welcome_workspace(),
         Line::raw(shorten_middle(&workspace, content_width)),
     )];
     if app.setup_required {
@@ -248,7 +258,7 @@ fn welcome_details(app: &App, width: usize, rows: usize, separated: bool) -> Vec
         .or_else(|| pane.effective_model_label());
     if let Some(model) = model.filter(|_| rows >= 3) {
         details.push(welcome_field(
-            "Model",
+            ui().welcome_model(),
             Line::styled(
                 shorten_middle(&single_line(&model), content_width),
                 Style::new().fg(MODEL),
@@ -262,7 +272,10 @@ fn welcome_details(app: &App, width: usize, rows: usize, separated: bool) -> Vec
         if matches!(&app.startup_skills, StartupSkills::Ready(names) if !names.is_empty()) {
             title.push_span(Span::raw("   "));
             title.push_span(Span::styled("/skill:", emphasis(Color::Reset)));
-            title.push_span(Span::styled(" Browse", Style::new().fg(MUTED)));
+            title.push_span(Span::styled(
+                format!(" {}", ui().shell_browse_skill()),
+                Style::new().fg(MUTED),
+            ));
         }
         details.push(title);
     }
@@ -273,9 +286,9 @@ fn welcome_details(app: &App, width: usize, rows: usize, separated: bool) -> Vec
         content_width
     };
     let skills = match &app.startup_skills {
-        StartupSkills::Loading if app.available() || app.connecting => "Loading…".into(),
-        StartupSkills::Loading | StartupSkills::Unavailable => "Unavailable".into(),
-        StartupSkills::Ready(names) if names.is_empty() => "None found".into(),
+        StartupSkills::Loading if app.available() || app.connecting => ui().label_loading().into(),
+        StartupSkills::Loading | StartupSkills::Unavailable => ui().label_unavailable().into(),
+        StartupSkills::Ready(names) if names.is_empty() => ui().welcome_no_skills().into(),
         StartupSkills::Ready(names) => names
             .iter()
             .map(|name| single_line(name))
@@ -333,12 +346,12 @@ pub(super) fn empty_notice(app: &App, width: usize, show_problem: bool) -> Vec<L
         }
         (problem, WARNING)
     } else if app.pane().opening {
-        ("Opening the conversation…", MUTED)
+        (ui().welcome_opening(), MUTED)
     } else {
         match app.service_status() {
-            ServiceStatus::Connecting => ("Connecting to the kuku service…", MUTED),
-            ServiceStatus::Reconnecting => ("Reconnecting to the kuku service…", MUTED),
-            ServiceStatus::Restarting => ("Restarting the kuku service…", MUTED),
+            ServiceStatus::Connecting => (ui().welcome_connecting(), MUTED),
+            ServiceStatus::Reconnecting => (ui().welcome_reconnecting(), MUTED),
+            ServiceStatus::Restarting => (ui().welcome_restarting(), MUTED),
             ServiceStatus::Connected
             | ServiceStatus::SetupRequired
             | ServiceStatus::Offline
@@ -364,15 +377,19 @@ fn welcome_actions(width: usize, rows: usize) -> Vec<Line<'static>> {
     }
     let muted = Style::default().fg(MUTED);
     let action = Style::default().fg(Color::Reset);
-    let send = if width >= 31 {
-        " sends your first prompt"
-    } else {
-        " to send"
-    };
+    let t = ui();
+    let send = format!(
+        " {}",
+        if width >= 31 {
+            t.shell_first()
+        } else {
+            t.shell_send_short()
+        }
+    );
     let resume = if width >= 31 {
-        " opens a saved session"
+        format!(" {}", t.shell_resume())
     } else {
-        ""
+        String::new()
     };
     let mut input = Line::from(vec![
         Span::styled(Shortcut::ENTER.label, action),
@@ -386,10 +403,7 @@ fn welcome_actions(width: usize, rows: usize) -> Vec<Line<'static>> {
         input.push_span(caption);
         vec![input]
     } else if rows <= 1 {
-        vec![Line::styled(
-            shorten("Enter to send · /resume", width),
-            muted,
-        )]
+        vec![Line::styled(shorten(ui().welcome_send(), width), muted)]
     } else {
         vec![input, Line::from(vec![command, caption])]
     }
@@ -399,10 +413,10 @@ fn welcome_shortcuts() -> Line<'static> {
     let muted = Style::new().fg(MUTED);
     let mut line = Line::default();
     for (key, action) in [
-        ("/", "Actions"),
-        (Shortcut::MODEL.label, "Model"),
-        (Shortcut::CYCLE_THINKING.label, "Think"),
-        (Shortcut::ACTIONS.label, "Help"),
+        ("/", ui().welcome_actions()),
+        (Shortcut::MODEL.label, ui().welcome_model()),
+        (Shortcut::CYCLE_THINKING.label, ui().welcome_think()),
+        (Shortcut::ACTIONS.label, ui().welcome_help()),
     ] {
         if !line.spans.is_empty() {
             line.push_span(Span::styled(SEPARATOR, muted));

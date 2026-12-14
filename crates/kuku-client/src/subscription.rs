@@ -110,12 +110,12 @@ pub enum Observation {
 }
 
 /// An observation or an observed change to the subscription's HTTP connection.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum SubscriptionUpdate {
     /// The service accepted the observation stream.
     Connected,
     /// A retryable failure interrupted the stream or an attempt to open it.
-    Reconnecting(String),
+    Reconnecting(Error),
     /// A frame delivered by the subscription.
     Observation(Observation),
 }
@@ -244,7 +244,7 @@ impl Subscription {
         };
         self.failures += 1;
         self.retry_at = Some(Instant::now() + Duration::from_millis(*delay));
-        Ok(report.then(|| SubscriptionUpdate::Reconnecting(error.to_string())))
+        Ok(report.then(|| SubscriptionUpdate::Reconnecting(error)))
     }
 
     async fn connect(&mut self) -> Result<Reader, Error> {

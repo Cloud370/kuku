@@ -3,6 +3,7 @@ use serde_json::Value;
 
 use crate::theme::CardFrame;
 
+use super::NoticeKind;
 use super::agent::AgentCards;
 use super::details::{
     DetailRecord, Details, GroupHeading, GroupSummary, compact_file_rows, groups,
@@ -19,7 +20,7 @@ pub(super) const MAX_AUTO_GROUP_MEMBERS: usize = 8;
 #[derive(Debug, Default)]
 pub(super) struct RenderCache {
     pub(super) preview: Option<(super::PreviewLayout, Vec<Row>)>,
-    pub(super) source: Option<(usize, Vec<Row>)>,
+    pub(super) source: Option<((usize, crate::i18n::Locale), Vec<Row>)>,
     pub(super) streaming: Option<Box<super::stream::StreamingReply>>,
 }
 
@@ -232,7 +233,7 @@ impl Window {
         &self,
         key: &Key,
         turn: Option<u64>,
-    ) -> Option<(String, Option<u64>)> {
+    ) -> Option<(String, bool, Option<u64>)> {
         let turn = turn?;
         let request_ids = self
             .records
@@ -274,7 +275,9 @@ impl Window {
                     && matches!(&record.body, Body::Assistant(text) if !text.is_empty())
             })
             .and_then(|record| match &record.body {
-                Body::Assistant(text) => Some((text.clone(), record.before_event)),
+                Body::Assistant(text) => {
+                    Some((text.clone(), record.reply_truncated, record.before_event))
+                }
                 _ => None,
             })
     }
@@ -288,18 +291,16 @@ impl Window {
         let Some(execution) = execution else {
             return;
         };
-        let Some((text, before_event)) = self.stopped_retry_preview(&Key::Preview(execution), turn)
+        let Some((text, truncated, before_event)) =
+            self.stopped_retry_preview(&Key::Preview(execution), turn)
         else {
             return;
         };
         let Some(record) = record else { return };
         if let Body::Interrupted(interrupted) = &mut record.body {
-            if interrupted.is_empty() || interrupted == super::DISPLAY_LIMIT_NOTICE {
-                let truncated_notice = interrupted == super::DISPLAY_LIMIT_NOTICE;
+            if interrupted.is_empty() {
                 *interrupted = text;
-                if truncated_notice && !interrupted.ends_with(super::DISPLAY_LIMIT_NOTICE) {
-                    interrupted.push_str(super::DISPLAY_LIMIT_NOTICE);
-                }
+                record.reply_truncated |= truncated;
             }
             record.before_event = before_event;
         }
@@ -418,6 +419,7 @@ impl Window {
             question_origin: None,
             suppress_interruption: false,
             turn_summary: None,
+            reply_truncated: false,
             reasoning_preview: String::new(),
             rendered: RenderCache::default(),
         });
@@ -466,7 +468,7 @@ impl Window {
         let question_calls = window_records
             .iter()
             .filter_map(|record| {
-                if !matches!(&record.body, Body::Notice("Question", text, _) if !text.trim().is_empty()) {
+                if !matches!(&record.body, Body::Notice(NoticeKind::Question, text, _) if !text.trim().is_empty()) {
                     return None;
                 }
                 Some((
@@ -480,8 +482,8 @@ impl Window {
             .iter()
             .filter_map(|record| {
                 let outcome = match &record.body {
-                    Body::Notice("Answer", ..) => QuestionLink::Answered,
-                    Body::Notice("Assumed", ..) => QuestionLink::Defaulted,
+                    Body::Notice(NoticeKind::Answer, ..) => QuestionLink::Answered,
+                    Body::Notice(NoticeKind::Assumed, ..) => QuestionLink::Defaulted,
                     _ => return None,
                 };
                 Some((
@@ -661,10 +663,10 @@ impl Window {
                         QuestionLink::Recorded
                     }
                     // A later assignment may have intervened since this question.
-                    (Body::Notice("Answer" | "Assumed", ..), _) if new_turn => {
+                    (Body::Notice(NoticeKind::Answer | NoticeKind::Assumed, ..), _) if new_turn => {
                         QuestionLink::Detached
                     }
-                    (Body::Notice("Question", ..), _) => record
+                    (Body::Notice(NoticeKind::Question, ..), _) => record
                         .owner
                         .as_ref()
                         .zip(record.question_id.as_ref())
@@ -843,7 +845,7 @@ impl Window {
             .records
             .iter()
             .filter_map(|record| match &record.body {
-                Body::Notice("Execution interrupted", ..) => Some((
+                Body::Notice(NoticeKind::Interrupted, ..) => Some((
                     record.owner.as_ref()?.clone(),
                     record.turn?,
                     record.execution_id,
@@ -859,9 +861,6 @@ impl Window {
             match &mut record.body {
                 Body::ModelError {
                     request_id: Some(request_id),
-                    diagnostic,
-                    hint,
-                    fallback_hint,
                     retry_message,
                     reply_interrupted,
                     ..
@@ -884,15 +883,6 @@ impl Window {
                     let next_retry_message = message.cloned();
                     if retry_message != &next_retry_message {
                         *retry_message = next_retry_message;
-                        changed = true;
-                    }
-                    let next_hint = match message {
-                        Some(message) if message.as_str() == diagnostic.as_str() => String::new(),
-                        Some(message) => message.clone(),
-                        None => fallback_hint.clone(),
-                    };
-                    if hint.as_str() != next_hint {
-                        *hint = next_hint;
                         changed = true;
                     }
                     let next_reply_interrupted = correlated_errors.iter().any(
@@ -925,7 +915,7 @@ impl Window {
                         changed = true;
                     }
                 }
-                Body::Notice("Execution interrupted", ..) => {
+                Body::Notice(NoticeKind::Interrupted, ..) => {
                     let next_suppressed = correlated_errors.iter().any(
                         |(agent, error_turn, _, error_execution, error_position)| {
                             owner.as_ref() == Some(agent)

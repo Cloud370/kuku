@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{HistoryEntry, HistoryKind, HistoryPage, TurnSummary};
 use ratatui::text::Line;
 use serde_json::Value;
@@ -29,7 +30,7 @@ mod turn_summary;
 mod window;
 
 use self::agent::AgentCards;
-use self::body::Body;
+use self::body::{Body, NoticeKind};
 pub(crate) use self::details::{DetailKey, InlineOutputEffect};
 use self::details::{DetailRecord, Details, ScriptDetail};
 use self::job::JobNotice;
@@ -39,7 +40,7 @@ use self::rewound::RewindGroupState;
 pub(crate) use self::rewound::{RewindGroupAction, RewindGroupChoice, RewindGroupRequest};
 use self::timing::CardTiming;
 use self::tool::Tool;
-pub(crate) use self::tool::ToolView;
+pub(crate) use self::tool::{ToolView, render_invocation};
 use self::window::{AutoActivity, Block, Layout, RenderCache, Window};
 
 pub(crate) const HISTORY_PAGE: usize = 48;
@@ -48,7 +49,17 @@ pub(crate) const MAX_RECORDS: usize = HISTORY_PAGE * 3;
 const MAX_LIVE_RECORDS: usize = 32;
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_VISUAL_ROWS: usize = 768;
-const DISPLAY_LIMIT_NOTICE: &str = "\n… Display limit reached";
+fn limit_notice() -> String {
+    format!("\n… {}", ui().tool_display_limit())
+}
+
+fn reply_text(text: &str, truncated: bool) -> std::borrow::Cow<'_, str> {
+    if truncated {
+        format!("{text}{}", limit_notice()).into()
+    } else {
+        text.into()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Key {
@@ -153,7 +164,7 @@ impl Transcript {
             .records
             .iter()
             .any(|record| {
-                matches!(&record.body, Body::Notice("Question", text, _) if !text.trim().is_empty())
+                matches!(&record.body, Body::Notice(NoticeKind::Question, text, _) if !text.trim().is_empty())
                     && record.question_id.as_deref() == Some(request_id)
                     || record
                         .tool()
@@ -607,6 +618,8 @@ struct Record {
     question_tool_call_id: Option<String>,
     question_origin: Option<Box<str>>,
     suppress_interruption: bool,
+    // This is a property of the source, independent of translated display text.
+    reply_truncated: bool,
     reasoning_preview: String,
     turn_summary: Option<TurnSummary>,
     rendered: RenderCache,
@@ -628,6 +641,7 @@ impl Clone for Record {
             question_tool_call_id: self.question_tool_call_id.clone(),
             question_origin: self.question_origin.clone(),
             suppress_interruption: self.suppress_interruption,
+            reply_truncated: self.reply_truncated,
             reasoning_preview: self.reasoning_preview.clone(),
             turn_summary: self.turn_summary.clone(),
             rendered: RenderCache::default(),
@@ -638,7 +652,17 @@ impl Clone for Record {
 impl Record {
     fn from_entry(mut entry: HistoryEntry) -> Option<Self> {
         let mut key = Key::Event(entry.id);
-        let mut text = capped(entry.text.as_deref(), MAX_BODY_BYTES);
+        let raw = entry.text.as_deref().unwrap_or_default();
+        let reply = matches!(entry.kind, HistoryKind::Assistant)
+            || retry::interruption_execution(&entry).is_some();
+        let mut reply_truncated = reply
+            && (raw.len() > MAX_BODY_BYTES
+                || entry.details.get("truncated").and_then(Value::as_bool) == Some(true));
+        let text = if reply {
+            cap(raw, MAX_BODY_BYTES).to_owned()
+        } else {
+            capped(Some(raw), MAX_BODY_BYTES)
+        };
         let reasoning_preview = capped(
             entry
                 .details
@@ -692,17 +716,13 @@ impl Record {
                 Body::Tool(Box::new(Tool::from_entry(&entry)))
             }
             HistoryKind::JobFinished => Body::Job(JobNotice::from_entry(&entry)),
-            HistoryKind::Question => Body::Notice("Question", text, WARNING),
-            HistoryKind::Permission => Body::Notice("Permission", text, WARNING),
-            HistoryKind::QuestionReply => Body::Notice("Answer", text, ACCENT),
-            HistoryKind::QuestionDefaulted => Body::Notice("Assumed", text, WARNING),
+            HistoryKind::Question => Body::Notice(NoticeKind::Question, text, WARNING),
+            HistoryKind::Permission => Body::Notice(NoticeKind::Permission, text, WARNING),
+            HistoryKind::QuestionReply => Body::Notice(NoticeKind::Answer, text, ACCENT),
+            HistoryKind::QuestionDefaulted => Body::Notice(NoticeKind::Assumed, text, WARNING),
             HistoryKind::PermissionReply => {
-                let decision = match entry.details.get("allow").and_then(Value::as_bool) {
-                    Some(true) => "Allowed",
-                    Some(false) => "Denied",
-                    None => "Recorded",
-                };
-                Body::Notice("Decision", decision.to_owned(), ACCENT)
+                let allowed = entry.details.get("allow").and_then(Value::as_bool);
+                Body::Notice(NoticeKind::Decision(allowed), String::new(), ACCENT)
             }
             HistoryKind::Status
                 if entry
@@ -710,30 +730,19 @@ impl Record {
                     .get("partial_reply")
                     .is_some_and(Value::is_string) =>
             {
-                let mut partial = capped(
-                    entry.details.get("partial_reply").and_then(Value::as_str),
-                    MAX_BODY_BYTES,
-                );
-                if entry.details.get("truncated").and_then(Value::as_bool) == Some(true)
-                    && !partial.ends_with(DISPLAY_LIMIT_NOTICE)
-                {
-                    partial.push_str(DISPLAY_LIMIT_NOTICE);
-                }
-                Body::Interrupted(partial)
+                let partial = entry.details["partial_reply"].as_str().unwrap_or_default();
+                reply_truncated = partial.len() > MAX_BODY_BYTES
+                    || entry.details.get("truncated").and_then(Value::as_bool) == Some(true);
+                Body::Interrupted(cap(partial, MAX_BODY_BYTES).to_owned())
             }
             HistoryKind::Status if retry::interruption_execution(&entry).is_some() => {
-                if entry.details.get("truncated").and_then(Value::as_bool) == Some(true)
-                    && !text.ends_with(DISPLAY_LIMIT_NOTICE)
-                {
-                    text.push_str(DISPLAY_LIMIT_NOTICE);
-                }
                 Body::Interrupted(text)
             }
             HistoryKind::Status => {
                 if entry.details.get("status").and_then(Value::as_str) == Some("interrupted") {
-                    Body::Notice("Execution interrupted", text, WARNING)
+                    Body::Notice(NoticeKind::Interrupted, text, WARNING)
                 } else {
-                    Body::Notice("Execution stopped", text, MUTED)
+                    Body::Notice(NoticeKind::Stopped, text, MUTED)
                 }
             }
             HistoryKind::Error => retry::error_body(&entry, text),
@@ -764,6 +773,7 @@ impl Record {
                 .and_then(Value::as_str)
                 .map(|question| cap(question, 512).into()),
             suppress_interruption: false,
+            reply_truncated,
             reasoning_preview,
             turn_summary: entry.turn_summary,
             rendered: RenderCache::default(),
@@ -864,9 +874,16 @@ impl Record {
         };
         if let Some((text, interrupted)) = source_body {
             let source = &mut self.rendered.source;
-            if source.as_ref().is_none_or(|(cached, _)| *cached != width) {
-                let rows = render_assistant_source(text, width, interrupted);
-                *source = Some((width, rows));
+            if source
+                .as_ref()
+                .is_none_or(|(cached, _)| *cached != (width, ui()))
+            {
+                let rows = render_assistant_source(
+                    &reply_text(text, self.reply_truncated),
+                    width,
+                    interrupted,
+                );
+                *source = Some(((width, ui()), rows));
             }
             return (
                 &self.key,
@@ -878,7 +895,7 @@ impl Record {
             if !text.trim().is_empty() {
                 let thinking = !self.reasoning_preview.is_empty();
                 let stream = self.rendered.streaming.get_or_insert_with(Box::default);
-                let rows = stream.render(text, thinking, width);
+                let rows = stream.render(&reply_text(text, self.reply_truncated), thinking, width);
                 return (
                     &self.key,
                     rows,
@@ -911,6 +928,7 @@ impl Record {
         };
         let inline_output = items.inline_output(&self.key);
         let cache_key = PreviewLayout {
+            locale: ui(),
             width,
             mode,
             in_timeline: grouped,
@@ -941,18 +959,18 @@ impl Record {
                 } => {
                     let title = if *steering && source.is_user() {
                         self.turn_number.map_or_else(
-                            || "You · Steer".to_owned(),
-                            |number| format!("You · Steer · Turn {number}"),
+                            || ui().history_you_steer().to_owned(),
+                            |number| ui().history_steer_turn(number.to_string()),
                         )
                     } else {
-                        crate::text::input_label(source, "You")
+                        crate::text::input_label(source, ui().shell_you())
                     };
                     render_user(&title, text, width, user_turn.filter(|_| !steering))
                 }
                 Body::Assistant(_) if cache_key.in_timeline && self.reasoning_only() => {
                     render_rows(
                         vec![Line::styled(
-                            "View thinking ›",
+                            ui().history_show_thinking(),
                             crate::theme::emphasis(crate::theme::MODEL),
                         )],
                         width,
@@ -962,37 +980,41 @@ impl Record {
                     .collect()
                 }
                 Body::Assistant(text) => preview::render_assistant(
-                    text,
+                    &reply_text(text, self.reply_truncated),
                     !self.reasoning_preview.is_empty(),
                     matches!(self.key, Key::Preview(_)),
                     width,
                 ),
                 Body::Interrupted(text) if text.trim().is_empty() => {
-                    message::render_compact_status("Reply interrupted", WARNING, width)
+                    message::render_compact_status(
+                        message::interruption_title(width, true),
+                        WARNING,
+                        width,
+                    )
                 }
-                Body::Interrupted(text) => {
-                    message::render_markdown_record("Interrupted", WARNING, text, width)
-                }
-                Body::Notice("Execution interrupted", text, _) => {
+                Body::Interrupted(text) => message::render_markdown_record(
+                    ui().activity_interrupted(),
+                    WARNING,
+                    &reply_text(text, self.reply_truncated),
+                    width,
+                ),
+                Body::Notice(NoticeKind::Interrupted, text, _) => {
                     message::render_execution_interruption(text, WARNING, width)
                 }
-                Body::Notice("Question", text, _) => {
+                Body::Notice(NoticeKind::Question, text, _) => {
                     let (state, color) = match question_link {
-                        QuestionLink::Answered => ("Answered question", ACCENT),
-                        QuestionLink::Defaulted => ("Default applied", WARNING),
-                        _ => ("Question", WARNING),
+                        QuestionLink::Answered => (ui().history_resolved(), ACCENT),
+                        QuestionLink::Defaulted => (ui().history_applied(), WARNING),
+                        _ => (ui().history_question(), WARNING),
                     };
                     message::render_question(state, self.owner.as_deref(), text, color, width, None)
                 }
-                Body::Notice(kind @ ("Assumed" | "Answer"), text, color) => {
-                    let state = if *kind == "Answer" {
-                        "Answered"
-                    } else {
-                        "Assumed"
-                    };
-                    let title = self
-                        .turn_number
-                        .map_or_else(|| state.to_owned(), |turn| format!("{state} · Turn {turn}"));
+                Body::Notice(kind @ (NoticeKind::Assumed | NoticeKind::Answer), text, color) => {
+                    let state = kind.title();
+                    let title = self.turn_number.map_or_else(
+                        || state.to_owned(),
+                        |turn| format!("{state} · {}", ui().shell_turn(turn)),
+                    );
                     let context = if question_link == QuestionLink::Detached {
                         self.question_origin.as_deref()
                     } else {
@@ -1007,12 +1029,18 @@ impl Record {
                         context,
                     )
                 }
-                Body::Notice(title, text, color) => {
-                    message::render_activity_record(title, *color, text, width)
-                }
-                Body::Job(job) => {
-                    message::render_activity_record("Background job", job.color, &job.text, width)
-                }
+                Body::Notice(title, text, color) => message::render_activity_record(
+                    title.title(),
+                    *color,
+                    title.content(text),
+                    width,
+                ),
+                Body::Job(job) => message::render_activity_record(
+                    ui().history_job(),
+                    job.color,
+                    &job.text(),
+                    width,
+                ),
                 Body::ModelError { .. } | Body::Retry { .. } => {
                     retry::render(&self.body, width, retry_heading, retry_end)
                         .expect("retry history or error body")
@@ -1050,7 +1078,7 @@ impl Record {
                     lines.truncate(lines.len().saturating_sub(2));
                     lines.extend(turn_summary::footer(summary, self.turn_number, &frame));
                 } else if matches!(&self.body, Body::Interrupted(text) if text.trim().is_empty())
-                    || matches!(&self.body, Body::Notice("Execution interrupted", ..))
+                    || matches!(&self.body, Body::Notice(NoticeKind::Interrupted, ..))
                 {
                     let inset = body_inset(width);
                     lines.push(
@@ -1091,6 +1119,7 @@ impl Record {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PreviewLayout {
+    locale: crate::i18n::Locale,
     width: usize,
     mode: ToolDetails,
     in_timeline: bool,
@@ -1137,7 +1166,7 @@ fn capped(text: Option<&str>, bytes: usize) -> String {
     let cut = cap(text, bytes);
     let mut result = cut.to_owned();
     if cut.len() < text.len() {
-        result.push_str(DISPLAY_LIMIT_NOTICE);
+        result.push_str(&limit_notice());
     }
     result
 }
@@ -1150,7 +1179,7 @@ fn append_bounded(out: &mut String, text: &str, limit: usize) -> bool {
     let prefix = cap(text, remaining);
     out.push_str(prefix);
     if prefix.len() < text.len() {
-        out.push_str(DISPLAY_LIMIT_NOTICE);
+        out.push_str(&limit_notice());
     }
     true
 }

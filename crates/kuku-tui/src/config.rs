@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -9,8 +10,10 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
+use crate::i18n::Language;
 use crate::notifications::Notifications;
 use crate::statusline::StatusLine;
+use crate::theme::{Palette, Theme};
 
 const FILE_NAME: &str = "tui.toml";
 const STATUSLINE_ENV: &str = "KUKU_TUI_STATUSLINE";
@@ -18,6 +21,9 @@ const STATUSLINE_ENV: &str = "KUKU_TUI_STATUSLINE";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TuiFile {
+    language: Option<Language>,
+    #[serde(default)]
+    theme: Theme,
     statusline: Option<StatusLineFile>,
     notifications: Option<Notifications>,
 }
@@ -37,7 +43,7 @@ pub(crate) struct NotificationSettings {
 impl Default for NotificationSettings {
     fn default() -> Self {
         Self {
-            path: Err("The client data directory is unavailable".into()),
+            path: Err(ui().service_path().into()),
             active: Notifications::default(),
         }
     }
@@ -56,37 +62,82 @@ impl NotificationSettings {
     }
 }
 
-pub(crate) fn load_notifications(
-    options: &ConnectionOptions,
-) -> (NotificationSettings, Option<String>) {
-    let mut settings = NotificationSettings {
-        path: preferences_path(options),
-        ..NotificationSettings::default()
-    };
-    let result = settings
-        .path
-        .as_deref()
-        .map_err(Clone::clone)
-        .and_then(|path| {
-            let content = read_file(path).map_err(|error| file_problem(path, error))?;
-            let file: TuiFile =
-                toml::from_str(&content).map_err(|error| file_problem(path, error))?;
-            Ok(file.notifications.unwrap_or_default())
-        });
-    match result {
-        Ok(active) => {
-            settings.active = active;
-            (settings, None)
-        }
-        Err(error) => (settings, Some(error)),
+pub(crate) struct Preferences {
+    pub(crate) language: Option<Language>,
+    pub(crate) palette: Palette,
+    pub(crate) notifications: NotificationSettings,
+    pub(crate) statusline: StatusLineSettings,
+    pub(crate) problem: Option<String>,
+}
+
+impl Preferences {
+    pub(crate) fn load(options: &ConnectionOptions) -> Self {
+        Self::read(options, env::var_os(STATUSLINE_ENV))
     }
+
+    fn read(options: &ConnectionOptions, override_value: Option<OsString>) -> Self {
+        let path = preferences_path(options);
+        let mut statusline = StatusLineSettings {
+            path: path.clone(),
+            ..Default::default()
+        };
+        let mut notifications = NotificationSettings {
+            path: path.clone(),
+            ..Default::default()
+        };
+        let mut language = None;
+        let mut palette = None;
+        let mut problem = None;
+        match path.as_deref().map_err(Clone::clone).and_then(load_file) {
+            Ok(file) => {
+                language = file.language;
+                notifications.active = file.notifications.unwrap_or_default();
+                let locale = language
+                    .unwrap_or_default()
+                    .resolved(crate::i18n::Locale::system());
+                match locale.using(|| file.theme.resolve()) {
+                    Ok(colors) => palette = Some(colors),
+                    Err(error) => problem = Some(format!("{FILE_NAME} · {error}")),
+                }
+                if override_value.is_none() {
+                    match locale.using(|| parse_statusline(file.statusline)) {
+                        Ok(line) => statusline.saved = line,
+                        Err(error) => problem = Some(format!("{FILE_NAME} · {error}")),
+                    }
+                }
+            }
+            Err(error) => problem = Some(error),
+        }
+        if let Some(raw) = override_value {
+            let parsed = raw
+                .into_string()
+                .map_err(|_| ui().service_env(STATUSLINE_ENV.to_string()))
+                .and_then(|v| StatusLine::parse(&v).map_err(|e| format!("{STATUSLINE_ENV} · {e}")));
+            match parsed {
+                Ok(layout) => statusline.override_line = Some(layout),
+                Err(error) => problem = Some(error),
+            }
+        }
+        Self {
+            language,
+            palette: palette.unwrap_or_default(),
+            statusline,
+            notifications,
+            problem,
+        }
+    }
+}
+
+fn load_file(path: &Path) -> Result<TuiFile, String> {
+    let text = read_file(path).map_err(|e| file_problem(path, e))?;
+    toml::from_str::<TuiFile>(&text).map_err(|e| file_problem(path, e.message()))
 }
 
 fn preferences_path(options: &ConnectionOptions) -> Result<PathBuf, String> {
     options
         .data_dir()
         .map(|path| path.join(FILE_NAME))
-        .map_err(|error| format!("Locate {FILE_NAME} · {error}"))
+        .map_err(|error| ui().service_locate(FILE_NAME.to_string(), error.to_string()))
 }
 
 #[derive(Debug)]
@@ -130,45 +181,11 @@ impl StatusLineSettings {
 impl Default for StatusLineSettings {
     fn default() -> Self {
         Self {
-            path: Err("The client data directory is unavailable".into()),
+            path: Err(ui().service_path().into()),
             saved: StatusLine::default(),
             override_line: None,
         }
     }
-}
-
-pub(crate) fn load_statusline(options: &ConnectionOptions) -> (StatusLineSettings, Option<String>) {
-    resolve_statusline(options, env::var_os(STATUSLINE_ENV))
-}
-
-fn resolve_statusline(
-    options: &ConnectionOptions,
-    override_value: Option<OsString>,
-) -> (StatusLineSettings, Option<String>) {
-    let mut settings = StatusLineSettings {
-        path: preferences_path(options),
-        ..StatusLineSettings::default()
-    };
-    let overridden = override_value.is_some();
-    let loaded = override_value.map_or_else(
-        || settings.read(),
-        |value| {
-            let value = value
-                .into_string()
-                .map_err(|_| format!("{STATUSLINE_ENV} must be Unicode"))?;
-            StatusLine::parse(&value).map_err(|error| format!("{STATUSLINE_ENV} · {error}"))
-        },
-    );
-    let (layout, problem) = match loaded {
-        Ok(layout) => (layout, None),
-        Err(error) => (StatusLine::default(), Some(error)),
-    };
-    if overridden {
-        settings.override_line = Some(layout);
-    } else {
-        settings.saved = layout;
-    }
-    (settings, problem)
 }
 
 fn read_file(path: &Path) -> io::Result<String> {
@@ -180,56 +197,101 @@ fn read_file(path: &Path) -> io::Result<String> {
 
 fn parse_file(content: &str) -> Result<StatusLine, String> {
     let config: TuiFile = toml::from_str(content).map_err(|error| error.message().to_owned())?;
-    match config.statusline.and_then(|table| table.fields) {
+    parse_statusline(config.statusline)
+}
+
+fn parse_statusline(statusline: Option<StatusLineFile>) -> Result<StatusLine, String> {
+    match statusline.and_then(|table| table.fields) {
         Some(fields) => StatusLine::from_fields(fields.iter().map(String::as_str)),
         None => Ok(StatusLine::default()),
     }
 }
 
-fn save_statusline(path: &Path, layout: &StatusLine) -> Result<(), String> {
-    let content = read_file(path).map_err(|error| error.to_string())?;
-    let mut file = content
-        .parse::<DocumentMut>()
-        .map_err(|error| error.message().to_owned())?;
-    let statusline = file
-        .as_table_mut()
-        .entry("statusline")
-        .or_insert_with(|| Item::Table(Table::new()));
-    let table = statusline
-        .as_table_like_mut()
-        .ok_or("statusline must be a table")?;
-    if let Some(fields) = layout.configured_names() {
-        table.insert("fields", value(fields.into_iter().collect::<Array>()));
-    } else {
-        table.remove("fields");
+pub(crate) type LanguageSave = Result<(), (Option<Language>, String)>;
+pub(crate) fn save_language(
+    options: &ConnectionOptions,
+    previous: Option<Language>,
+    choice: Language,
+) -> LanguageSave {
+    let path = preferences_path(options).map_err(|error| (previous, error))?;
+    let mut observed = previous;
+    modify(&path, |file| {
+        let current = file.get("language").and_then(Item::as_str);
+        if current != previous.map(Language::id) && current != Some(choice.id()) {
+            observed = Language::ALL.into_iter().find(|l| Some(l.id()) == current);
+            return Err(ui().language_conflict().into());
+        }
+        file["language"] = value(choice.id());
+        Ok(())
+    })
+    .map_err(|e| (observed, file_problem(&path, e)))
+}
+
+fn modify(
+    path: &Path,
+    update: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("toml.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| e.to_string())?;
+    let original = read_file(path).map_err(|e| e.to_string())?;
+    toml::from_str::<TuiFile>(&original).map_err(|e| e.message().to_owned())?;
+    let mut file = original
+        .parse::<DocumentMut>()
+        .map_err(|e| e.message().to_owned())?;
+    update(&mut file)?;
     let content = file.to_string();
     parse_file(&content)?;
-    replace_file(path, &content).map_err(|error| error.to_string())
+    if read_file(path).map_err(|e| e.to_string())? != original {
+        return Err(ui().preferences_conflict().into());
+    }
+    replace_file(path, &content).map_err(|e| e.to_string())
+}
+
+fn save_statusline(path: &Path, layout: &StatusLine) -> Result<(), String> {
+    modify(path, |file| {
+        let statusline = file
+            .as_table_mut()
+            .entry("statusline")
+            .or_insert_with(|| Item::Table(Table::new()));
+        let table = statusline
+            .as_table_like_mut()
+            .ok_or(ui().service_statusline())?;
+        if let Some(fields) = layout.configured_names() {
+            table.insert("fields", value(fields.into_iter().collect::<Array>()));
+        } else {
+            table.remove("fields");
+        }
+        Ok(())
+    })
 }
 
 fn save_notifications(path: &Path, settings: Notifications) -> Result<(), String> {
-    let content = read_file(path).map_err(|error| error.to_string())?;
-    let mut file = content
-        .parse::<DocumentMut>()
-        .map_err(|error| error.message().to_owned())?;
-    let table = file
-        .as_table_mut()
-        .entry("notifications")
-        .or_insert_with(|| Item::Table(Table::new()))
-        .as_table_like_mut()
-        .ok_or("notifications must be a table")?;
-    for (name, enabled) in [
-        ("question", settings.question),
-        ("permission", settings.permission),
-        ("interrupted", settings.interrupted),
-        ("completed", settings.completed),
-    ] {
-        table.insert(name, value(enabled));
-    }
-    let content = file.to_string();
-    parse_file(&content)?;
-    replace_file(path, &content).map_err(|error| error.to_string())
+    modify(path, |file| {
+        let table = file
+            .as_table_mut()
+            .entry("notifications")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or(ui().service_notifications())?;
+        for (name, enabled) in [
+            ("question", settings.question),
+            ("permission", settings.permission),
+            ("interrupted", settings.interrupted),
+            ("completed", settings.completed),
+        ] {
+            table.insert(name, value(enabled));
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn replace_file(path: &Path, content: &str) -> io::Result<()> {
@@ -260,7 +322,7 @@ mod tests {
     use ratatui::layout::Rect;
     use tempfile::TempDir;
 
-    use super::{FILE_NAME, STATUSLINE_ENV, resolve_statusline as load};
+    use super::{FILE_NAME, Preferences, STATUSLINE_ENV};
     use crate::app::{App, Modal};
     use crate::statusline::StatusLine;
 
@@ -268,8 +330,80 @@ mod tests {
         options: &ConnectionOptions,
         value: Option<OsString>,
     ) -> Result<StatusLine, String> {
-        let (settings, problem) = load(options, value);
-        problem.map_or_else(|| Ok(settings.active().clone()), Err)
+        let settings = Preferences::read(options, value);
+        settings
+            .problem
+            .map_or_else(|| Ok(settings.statusline.active().clone()), Err)
+    }
+
+    #[test]
+    fn first_language_precedes_connection_and_preview_is_local_to_one_window() {
+        use crate::{
+            i18n::{Language, Locale},
+            jobs::{Job, Update},
+        };
+        let data_dir = TempDir::new().unwrap();
+        let options = ConnectionOptions {
+            data_dir: Some(data_dir.path().to_owned()),
+            ..ConnectionOptions::default()
+        };
+        let mut app = App::new(PathBuf::from("/workspace"), None);
+        app.preferences(Preferences::read(&options, None));
+        assert!(app.effects.is_empty());
+        assert!(matches!(&app.modal,Some(Modal::Language(p)) if p.first));
+        let key = |app: &mut App, code| {
+            app.event(
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                &Buffer::empty(Rect::new(0, 0, 80, 25)),
+            )
+        };
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            app.effects.as_slice(),
+            [Job::SaveLanguage(None, Language::Chinese)]
+        ));
+        app.effects.clear();
+        let result = super::save_language(&options, None, Language::Chinese);
+        app.update(Update::LanguageSaved(Language::Chinese, result));
+        assert!(matches!(app.effects.as_slice(), [Job::Connect]));
+        assert_eq!(
+            Preferences::read(&options, None).language,
+            Some(Language::Chinese)
+        );
+        app.effects.clear();
+        app.pane_mut().draft.insert("draft");
+        app.open_language(false);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.locale(), Locale::En);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.locale(), Locale::Zh);
+        assert_eq!(app.pane().draft.text(), "draft");
+        assert!(app.effects.is_empty());
+        assert_eq!(crate::i18n::ui(), Locale::En);
+    }
+
+    #[test]
+    fn language_save_checks_the_observed_choice_and_preserves_other_tables() {
+        use crate::i18n::Language::*;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let options = ConnectionOptions {
+            data_dir: Some(dir.path().to_owned()),
+            ..ConnectionOptions::default()
+        };
+        let original = "# personal\n[theme]\nbase='light'\n[statusline]\nfields=['agent']\n";
+        fs::write(&path, original).unwrap();
+        super::save_language(&options, None, English).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(original), "{saved}");
+        assert_eq!(
+            super::save_language(&options, None, Chinese).unwrap_err().0,
+            Some(English)
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        super::save_language(&options, Some(English), Chinese).unwrap();
+        assert_eq!(Preferences::read(&options, None).language, Some(Chinese));
     }
 
     #[test]
@@ -282,7 +416,11 @@ mod tests {
             remote: Some("https://service.example".into()),
             ..ConnectionOptions::default()
         };
-        let (settings, error) = super::load_notifications(&options);
+        let Preferences {
+            notifications: settings,
+            problem: error,
+            ..
+        } = Preferences::read(&options, None);
         assert!(error.is_none());
         assert!(settings.active().question);
         let mut app = App::new(PathBuf::from("/workspace"), options.remote.clone());
@@ -300,7 +438,11 @@ mod tests {
         app.open_notifications();
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Enter);
-        let (saved, error) = super::load_notifications(&options);
+        let Preferences {
+            notifications: saved,
+            problem: error,
+            ..
+        } = Preferences::read(&options, None);
         assert!(error.is_none());
         assert!(!saved.active().question);
         assert!(
@@ -369,10 +511,12 @@ mod tests {
         fs::write(&file, "[statusline]\nfields = \"agent\"").unwrap();
         let problem = resolve_statusline(&options, None).unwrap_err();
         assert!(problem.contains("tui.toml") && problem.contains("sequence"));
+        let invalid = Preferences::read(&options, Some("none".into()));
         assert_eq!(
             StatusLine::parse("none").unwrap(),
-            resolve_statusline(&options, Some("none".into())).unwrap(),
+            *invalid.statusline.active()
         );
+        assert!(invalid.problem.unwrap().contains("sequence"));
     }
 
     #[test]
@@ -386,7 +530,11 @@ mod tests {
             data_dir: Some(directory.path().to_owned()),
             ..ConnectionOptions::default()
         };
-        let (settings, warning) = load(&options, None);
+        let Preferences {
+            statusline: settings,
+            problem: warning,
+            ..
+        } = Preferences::read(&options, None);
         assert!(warning.is_none());
         let mut app = App::new(PathBuf::from("/workspace"), None);
         app.statusline_settings = settings;
@@ -438,7 +586,11 @@ mod tests {
             remote: Some("https://service.example".into()),
             ..ConnectionOptions::default()
         };
-        let (settings, warning) = load(&options, Some("agent".into()));
+        let Preferences {
+            statusline: settings,
+            problem: warning,
+            ..
+        } = Preferences::read(&options, Some("agent".into()));
         assert!(warning.is_none());
         let mut app = App::new(PathBuf::from("/workspace"), options.remote.clone());
         app.statusline_settings = settings;
@@ -472,7 +624,11 @@ mod tests {
             data_dir: Some(directory.path().to_owned()),
             ..ConnectionOptions::default()
         };
-        let (settings, warning) = load(&options, None);
+        let Preferences {
+            statusline: settings,
+            problem: warning,
+            ..
+        } = Preferences::read(&options, None);
         assert!(warning.is_some());
         let mut app = App::new(PathBuf::from("/workspace"), None);
         app.statusline_settings = settings;

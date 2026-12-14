@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use kuku_client::{Action, Error, InputSource, MessageDraft, Target};
 use ratatui::style::Style;
@@ -35,7 +36,7 @@ impl App {
             pane.selected_queue_input = Some(id);
             pane.keyboard_focus = KeyboardFocus::Queue;
         } else {
-            self.problem("Selected input is no longer queued");
+            self.problem(ui().shell_queue_gone());
         }
     }
 
@@ -45,9 +46,9 @@ impl App {
         }
         let Some(id) = self.pending_request_id() else {
             self.problem(if self.pane().request_state_unconfirmed() {
-                "Request state is unconfirmed · Ctrl+R to reconnect"
+                ui().actions_unavailable()
             } else {
-                "No request is waiting for this Agent"
+                ui().actions_none()
             });
             return;
         };
@@ -65,11 +66,11 @@ impl App {
         if self.selection().target != target
             || self.pending_request_id().as_deref() != Some(request_id.as_str())
         {
-            self.problem("This request is no longer waiting for this Agent");
+            self.problem(ui().actions_gone());
             return false;
         }
         if self.request_reply_pending(&self.active, &request_id) {
-            self.problem("A reply to this request is already pending");
+            self.problem(ui().app_answer_pending());
             return false;
         }
         if self.open_approval(&request_id) {
@@ -81,7 +82,7 @@ impl App {
     pub(crate) fn focus_request_id(&mut self, target: Target, request_id: String) -> bool {
         let current = self.pending_request_id();
         if self.selection().target != target || current.as_deref() != Some(request_id.as_str()) {
-            self.problem("This request is no longer waiting for this Agent");
+            self.problem(ui().actions_gone());
             return false;
         }
         let pane = self.pane_mut();
@@ -113,7 +114,7 @@ impl App {
                     ids[next as usize].clone()
                 });
             if current.is_some_and(|id| !ids.contains(id)) {
-                self.problem("Selected input is no longer queued");
+                self.problem(ui().shell_queue_gone());
                 return true;
             }
             if let Some(id) = next {
@@ -149,7 +150,7 @@ impl App {
         let current = self.pending_request_id();
         if focused.is_none() || focused != current {
             self.pane_mut().keyboard_focus = KeyboardFocus::Composer;
-            self.problem("This request is no longer waiting for this Agent");
+            self.problem(ui().actions_gone());
             return true;
         }
         if key.code == KeyCode::PageUp {
@@ -194,11 +195,8 @@ impl App {
         let Some(request) = self.pane().permission() else {
             return 0;
         };
-        let details = format!(
-            "Summary: {}\nCandidate:\n{}",
-            single_line(&request.summary),
-            request.candidate
-        );
+        let details =
+            ui().actions_summary(single_line(&request.summary), request.candidate.as_str());
         let total = wrap_bounded(
             render_literal(&details, Style::default()),
             usize::from(self.request_area.width).max(1),
@@ -229,11 +227,11 @@ impl App {
             .listed_queued_input(&input_id)
             .map(|entry| entry.input.clone())
         else {
-            self.problem("Selected input is no longer queued");
+            self.problem(ui().shell_queue_gone());
             return;
         };
         if self.queue_mutation_pending(&input_id) {
-            self.problem("A change to this queued input is already pending");
+            self.problem(ui().app_change_pending());
             return;
         }
         if !self.require_service() {
@@ -243,24 +241,24 @@ impl App {
             InputSource::User => {}
             source if kuku_client::can_withdraw_input(source) => {
                 let preview = shorten(&single_line(&input.text), 140);
-                let source = crate::text::input_label(&input.source, "You");
+                let source = crate::text::input_label(&input.source, ui().shell_you());
                 let impact = if matches!(input.source, InputSource::Delegation { .. }) {
-                    "The task will be removed and the sender notified."
+                    ui().actions_withdraw_task()
                 } else {
-                    "The message will not be delivered."
+                    ui().actions_withdraw_message()
                 };
                 self.prompt(
                     PromptKind::WithdrawAgentInput {
                         selection: self.selection(),
                         input_command_id: input_id,
                     },
-                    "Withdraw queued Agent message?",
+                    ui().actions_withdraw(),
                     format!("{source}\n{impact}\n\n{preview}"),
                 );
                 return;
             }
             _ => {
-                self.problem("This input cannot be withdrawn");
+                self.problem(ui().actions_cannot_withdraw());
                 return;
             }
         }
@@ -286,9 +284,9 @@ impl App {
                     && kuku_client::can_withdraw_input(&entry.input.source)
             })
         {
-            self.problem("Selected Agent message is no longer queued");
+            self.problem(ui().actions_agent_gone());
         } else if self.queue_mutation_pending(&input_id) {
-            self.problem("A change to this queued input is already pending");
+            self.problem(ui().app_change_pending());
         } else if self.require_service() {
             self.issue_withdrawal(input_id, None);
         }
@@ -300,7 +298,7 @@ impl App {
             .insert((selection.target.clone(), input_id.clone()));
         self.effects
             .push(Job::QueuedDraft(selection, input_id, action));
-        self.confirmation("Reading queued attachments…");
+        self.confirmation(ui().actions_attachments());
     }
 
     pub(crate) fn queued_draft_loaded(
@@ -326,7 +324,7 @@ impl App {
                 QueueAction::Edit => {}
             },
             Ok(_) => {}
-            Err(error) => self.problem(format!("Could not read queued attachments · {error}")),
+            Err(error) => self.problem(ui().actions_attachments_failed(error.to_string())),
         }
     }
 

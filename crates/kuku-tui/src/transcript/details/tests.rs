@@ -694,13 +694,13 @@ fn query_counts_preserve_observed_types_even_when_a_row_was_clipped() {
     journal.tool(
         "query_session",
         json!({"conversation":"reviewer", "after":16}),
-        json!({"status":"ok", "summary":"4 events returned", "model_content":source}),
+        json!({"status":"ok", "summary":"不依赖英文摘要", "structured":{"events":[{"kind":"message.user"},{"kind":"model.error"},{"kind":"runtime.model_retry"},{}]}, "model_content":source}),
     );
     journal.tool("query_session", json!({"conversation":"reviewer", "after":22}), json!({"status":"error", "summary":"query_session failed", "model_content":"Session read was denied"}));
     journal.tool(
         "query_session",
         json!({"conversation":"reviewer", "after":22}),
-        json!({"status":"ok", "summary":"0 events returned", "model_content":"[]"}),
+        json!({"status":"ok", "summary":"没有结果", "structured":{"events":[]}, "model_content":"[]"}),
     );
     let mut transcript = journal.load();
     let compact = transcript.project(86, 30);

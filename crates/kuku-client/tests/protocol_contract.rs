@@ -99,8 +99,14 @@ fn ledger_events_reject_non_wire_shapes_and_conflicting_event_ids() {
 async fn background_job_requests_use_the_selected_workspace_and_agent() {
     async fn list(Path(session): Path<String>, Query(query): Query<JobQuery>) -> Json<Value> {
         assert_eq!(session, target().session_id);
+        if let Some(cursor) = query.before {
+            assert_eq!(cursor, 83);
+            assert_eq!(query.workspace, target().workspace);
+            assert!(query.agent.is_none());
+            return Json(json!({"jobs": [],"next_before":null}));
+        }
         check_job_query(query);
-        Json(json!({"jobs": [job("running")]}))
+        Json(json!({"jobs": [job("running")],"next_before":83}))
     }
 
     async fn show(
@@ -127,7 +133,7 @@ async fn background_job_requests_use_the_selected_workspace_and_agent() {
 
     fn check_job_query(query: JobQuery) {
         assert_eq!(query.workspace, target().workspace);
-        assert_eq!(query.agent, "reviewer");
+        assert_eq!(query.agent.as_deref(), Some("reviewer"));
     }
 
     fn job(status: &str) -> Value {
@@ -140,7 +146,8 @@ async fn background_job_requests_use_the_selected_workspace_and_agent() {
     #[derive(Deserialize)]
     struct JobQuery {
         workspace: PathBuf,
-        agent: String,
+        agent: Option<String>,
+        before: Option<u64>,
     }
 
     let (client, _server) = start(
@@ -153,7 +160,26 @@ async fn background_job_requests_use_the_selected_workspace_and_agent() {
         agent: "reviewer".into(),
         ..target()
     };
-    let jobs = client.jobs(&target).await.unwrap();
+    let page = client
+        .jobs(
+            &target.workspace,
+            &target.session_id,
+            Some(&target.agent),
+            None,
+        )
+        .await
+        .unwrap();
+    let older = client
+        .jobs(
+            &target.workspace,
+            &target.session_id,
+            None,
+            page.next_before,
+        )
+        .await
+        .unwrap();
+    assert!(older.jobs.is_empty() && older.next_before.is_none());
+    let jobs = page.jobs;
     assert_eq!(jobs.len(), 1);
     let listed = &jobs[0];
     assert_eq!(listed.status, JobStatus::Running);
@@ -473,23 +499,23 @@ async fn interactive_subscription_reports_connection_loss_before_resuming() {
         .with_state(Arc::new(AtomicUsize::new(0)));
     let (client, _server) = start(router).await;
     let mut stream = client.subscribe(&target(), 20);
-    assert_eq!(
-        SubscriptionUpdate::Connected,
-        stream.next_update().await.unwrap()
-    );
+    assert!(matches!(
+        stream.next_update().await.unwrap(),
+        SubscriptionUpdate::Connected
+    ));
     assert!(matches!(
         stream.next_update().await.unwrap(),
         SubscriptionUpdate::Observation(Observation::Committed { id: 24, .. })
     ));
     assert!(matches!(
         stream.next_update().await.unwrap(),
-        SubscriptionUpdate::Reconnecting(reason) if reason.contains("observation ended")
+        SubscriptionUpdate::Reconnecting(kuku_client::Error::ObservationEnded)
     ));
     assert_eq!(24, stream.cursor());
-    assert_eq!(
-        SubscriptionUpdate::Connected,
-        stream.next_update().await.unwrap()
-    );
+    assert!(matches!(
+        stream.next_update().await.unwrap(),
+        SubscriptionUpdate::Connected
+    ));
     assert!(matches!(
         stream.next_update().await.unwrap(),
         SubscriptionUpdate::Observation(Observation::Lagged { skipped: 0 })

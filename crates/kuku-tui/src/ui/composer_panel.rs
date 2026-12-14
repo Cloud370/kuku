@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -9,16 +10,13 @@ use crate::app::{App, Modal, ThinkingPicker};
 use crate::keys::Shortcut;
 use crate::menu::{Choice, ChoiceKind, CommandMenu, Picker, PickerKind};
 use crate::text::{effort_label, shorten, with_suffix};
-use crate::theme::{ACCENT, ERROR, MUTED, compact_padding, emphasis, focused_row, surface};
+use crate::theme::{
+    ACCENT, ERROR, MUTED, WARNING, compact_padding, emphasis, focused_row, surface,
+};
 
-use super::{picker_line, popup, render_editor, render_popup};
+use super::{picker_line, reading_area, reading_panel, render_editor};
 
 const MAX_WIDTH: u16 = 76;
-const MAX_ITEMS: u16 = 7;
-const COMMAND_HELP: &str = "↑↓ Move · Tab Complete · Enter Run · Esc Close";
-const THINKING_HELP: &str = "↑↓ Move · Enter Apply · Esc Close";
-const SAVE_HELP: &str = "↑↓ Move · Enter Apply · D Save default · Esc Close";
-const MODEL_HELP: &str = "↑↓ Move · Enter Select · Esc Close";
 
 pub(super) fn render(
     frame: &mut Frame<'_>,
@@ -26,24 +24,33 @@ pub(super) fn render(
     text_x: u16,
     app: &mut App,
 ) -> Option<Rect> {
+    if matches!(app.modal, Some(Modal::Jobs)) {
+        return Some(super::background::preview(frame, editor, text_x, app));
+    }
     let modal = app.modal.as_mut()?;
     let height = match modal {
+        Modal::Language(_) => 8,
         Modal::ExitConfirmation => 1,
         Modal::SendRouteConfirmation(review) if review.shows_connections() => 4,
         Modal::SendRouteConfirmation(_) => 3,
         Modal::Picker(picker) => match &picker.thinking {
             Some(thinking) if thinking.confirm.is_some() => 3,
             thinking => {
-                let items = picker
-                    .visible_choices()
-                    .len()
-                    .clamp(1, usize::from(MAX_ITEMS)) as u16;
+                let items = picker.visible_choices().len().clamp(
+                    1,
+                    usize::from((editor.y.saturating_mul(2) / 3).clamp(4, 24)),
+                ) as u16;
                 let extra = u16::from(
                     thinking
                         .as_ref()
                         .is_some_and(|thinking| thinking.declared.is_some()),
                 ) + picker.header.lines().count().min(3) as u16;
-                items + 4 + extra
+                items
+                    + 4
+                    + extra
+                    + u16::from(
+                        picker.kind == PickerKind::Models && !app.remote && editor.width < 82,
+                    )
             }
         },
         _ => unreachable!("the modal is anchored to the composer"),
@@ -56,8 +63,9 @@ pub(super) fn render(
     };
     let inner = render_panel(frame, area, text_x, max_width);
     match modal {
+        Modal::Language(picker) => picker.render(frame, inner),
         Modal::ExitConfirmation => {
-            let line = Line::styled("Exit kuku? Enter exit · Esc edit", emphasis(ACCENT));
+            let line = Line::styled(ui().confirm_exit(), emphasis(ACCENT));
             frame.render_widget(Paragraph::new(line), inner);
         }
         Modal::SendRouteConfirmation(review) => {
@@ -128,42 +136,52 @@ pub(super) fn render_alias_hint(
 }
 
 pub(super) fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
-    let area = popup(area, 55, 22);
-    let inner = render_popup(frame, area, "Help and shortcuts");
+    let area = reading_area(area, 68, 32);
+    let inner = reading_panel(frame, area, ui().menu_help());
     let ask = if inner.width >= 24 {
-        "Ask “How do I use kuku?”"
+        ui().help_question()
     } else {
-        "Ask about kuku"
+        ui().help_ask()
     };
     let discover = if inner.width >= 48 {
-        "/ menu      Choose kuku-docs and type a question"
+        ui().help_docs()
     } else {
-        "kuku-docs in /"
+        ui().help_docs_short()
     };
     let mut lines = vec![
         Line::raw(ask),
         Line::raw(discover),
-        Line::raw("Enter       Send"),
-        Line::raw("Alt+Enter   Send on the next turn"),
-        Line::raw("Esc         Back, or interrupt active work"),
-        Line::raw("↑ / ↓       Move in draft or recall input"),
+        Line::raw(ui().help_send()),
+        Line::raw(ui().help_next()),
+        Line::raw(ui().help_escape()),
+        Line::raw(ui().help_draft()),
         Line::raw(format!(
-            "{:<12}Queue · E edit, Delete remove",
-            Shortcut::QUEUE.label
+            "{:<12}{}",
+            Shortcut::QUEUE.label,
+            ui().shell_queue_keys()
         )),
-        Line::raw("Panels      ↑↓ / Tab select, Enter apply"),
-        Line::raw("F2          Review tool approvals or reply"),
-        Line::raw("F3          Change workspace permissions"),
-        Line::raw("F4          Review memory and sources"),
+        Line::raw(ui().help_panel()),
+        Line::raw(ui().help_review()),
+        Line::raw(ui().help_permission()),
+        Line::raw(ui().help_memory()),
         Line::raw(format!(
-            "{:<12}Cycle thinking",
-            Shortcut::CYCLE_THINKING.label
+            "{} Jobs   {} {}   {} {}",
+            Shortcut::JOBS.label,
+            Shortcut::SIDEBAR.label,
+            ui().side_show(),
+            Shortcut::SPLIT.label,
+            ui().side_split()
         )),
-        Line::raw("Ctrl+P/F1   Show this help"),
-        Line::raw("Esc Esc     Edit a past message"),
-        Line::raw("Messages    Edit messages or browse branches"),
-        Line::raw("Ctrl+V / Ctrl+Shift+V  Paste when forwarded"),
-        Line::raw("/           Search actions and Skills"),
+        Line::raw(format!(
+            "{:<12}{}",
+            Shortcut::CYCLE_THINKING.label,
+            ui().shell_cycle()
+        )),
+        Line::raw(ui().help_open()),
+        Line::raw(ui().help_edit()),
+        Line::raw(ui().help_messages()),
+        Line::raw(ui().help_paste()),
+        Line::raw(ui().help_search()),
         Line::default(),
     ];
     let commands = CommandMenu::ALL
@@ -180,9 +198,9 @@ pub(super) fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
     inner
 }
 
-fn render_panel(frame: &mut Frame<'_>, area: Rect, text_x: u16, max_width: u16) -> Rect {
+pub(super) fn render_panel(frame: &mut Frame<'_>, area: Rect, text_x: u16, max_width: u16) -> Rect {
     let indent = text_x.saturating_sub(area.x).min(area.width);
-    let mut padding = compact_padding(2, area.height >= 5);
+    let mut padding = compact_padding(2, area.height >= 9);
     let mut block = Block::new().style(surface());
     let border = area.width >= 4 && indent > 0;
     if border {
@@ -204,14 +222,14 @@ fn render_confirmation(frame: &mut Frame<'_>, area: Rect, thinking: &ThinkingPic
     let level = effort_label(Some(effort));
     let lines = vec![
         Line::styled(
-            shorten(&format!("Save {level} as model default?"), width),
+            shorten(&ui().shell_save_reason(level), width),
             emphasis(ACCENT),
         ),
         Line::raw(crate::text::shorten_middle(
             &crate::text::single_line(&thinking.route.model),
             width,
         )),
-        Line::styled("Enter Save · Esc Back", Style::new().fg(MUTED)),
+        Line::styled(ui().hint_save(), Style::new().fg(MUTED)),
     ];
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -225,7 +243,12 @@ fn render_choices(
     let commands = picker.kind == PickerKind::Commands;
     let rows = area.height;
     let header_rows = u16::from(rows >= 2);
-    let footer_rows = u16::from(rows > header_rows + 1);
+    let model_tools = picker.kind == PickerKind::Models && !remote;
+    let footer_rows = if model_tools && area.width < 76 && rows >= 4 {
+        2
+    } else {
+        u16::from(rows > header_rows + 1)
+    };
     let declared = picker
         .thinking
         .as_ref()
@@ -243,14 +266,11 @@ fn render_choices(
     let width = usize::from(area.width);
     let title_line = match &picker.thinking {
         Some(thinking) => {
-            let model = format!(
-                "Thinking · {}",
-                crate::text::single_line(&thinking.route.model)
-            );
+            let model = ui().shell_effort(crate::text::single_line(&thinking.route.model));
             let scope = if thinking.pending {
-                "Next request"
+                ui().label_next_request()
             } else {
-                "Current"
+                ui().label_current()
             };
             if let Some(level) = &thinking.unlisted_current {
                 with_suffix(&model, &format!("{scope} · {level}"), width)
@@ -310,9 +330,9 @@ fn render_choices(
     }
     if choices.is_empty() {
         let status = if picker.loading {
-            "Loading…"
+            ui().label_loading()
         } else {
-            "No matching entries"
+            ui().label_no_matches()
         };
         lines.push(Line::styled(status, Style::new().fg(MUTED)));
     }
@@ -320,38 +340,34 @@ fn render_choices(
     let marker = u16::from(list.x > 0);
     let hit_rows = Rect::new(list.x - marker, list.y, list.width + marker, list.height);
     picker.set_rows(hit_rows, range, 1);
+    if model_tools {
+        model_actions(frame, footer, picker);
+        return (count, field_width);
+    }
     let help = if commands {
-        COMMAND_HELP
+        ui().hint_command()
     } else if picker
         .thinking
         .as_ref()
         .is_some_and(|thinking| thinking.save.is_some())
     {
-        SAVE_HELP
+        ui().hint_default()
     } else if matches!(picker.kind, PickerKind::Thinking | PickerKind::CustomSpeed) {
-        THINKING_HELP
+        ui().hint_apply()
     } else if picker.kind == PickerKind::Images {
-        "Tab / ↑↓ Choose · Enter Send · Esc Keep draft"
+        ui().hint_send_route()
     } else if picker.kind == PickerKind::Speed {
-        "↑↓ Move · Tab Complete · Enter Apply · Type to add"
+        ui().hint_add()
     } else if picker.kind == PickerKind::Models {
-        if remote {
-            "Enter Switch · Esc Close"
-        } else if width >= 53 {
-            "Enter Switch · Alt+D Default · Alt+E Edit · Esc Close"
-        } else {
-            "Alt+D Default · Alt+E Edit · Enter · Esc"
-        }
+        ui().hint_switch()
     } else {
-        MODEL_HELP
+        ui().hint_choose()
     };
     let countdown = picker
         .image_auto_send
         .as_ref()
         .and_then(|countdown| countdown.seconds(std::time::Instant::now()))
-        .map(|seconds| {
-            format!("Auto in {seconds}s · Tab / ↑↓ Choose · Enter Send · Esc Keep draft")
-        });
+        .map(|seconds| ui().shell_auto(seconds));
     let (hint, color) = picker
         .problem
         .as_ref()
@@ -363,6 +379,62 @@ fn render_choices(
         footer,
     );
     (count, field_width)
+}
+
+fn model_actions(frame: &mut Frame<'_>, area: Rect, picker: &mut Picker) {
+    let t = ui();
+    picker.shortcuts.clear();
+    let mut x = area.x;
+    let mut y = area.y;
+    let selected = matches!(
+        picker.selected_choice(),
+        Some(ChoiceKind::ModelRoute { .. })
+    );
+    for (i, (key, label)) in [
+        (Shortcut::MODEL_ADD, t.models_add()),
+        (Shortcut::MODEL_REMOVE, t.models_delete()),
+        (Shortcut::MODEL_EDIT, t.models_edit()),
+        (Shortcut::MODEL_DEFAULT, t.models_default()),
+        (Shortcut::ENTER, t.models_switch()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i != 0 && !selected {
+            break;
+        }
+        let text = format!("{} {label}", key.label);
+        let width = text.width() as u16;
+        if x + width > area.right() {
+            y += 1;
+            x = area.x;
+        }
+        if y >= area.bottom() {
+            break;
+        }
+        let hit = Rect::new(x, y, width.min(area.right().saturating_sub(x)), 1);
+        let color = if i == 0 {
+            ACCENT
+        } else if i == 1 {
+            WARNING
+        } else {
+            MUTED
+        };
+        frame.render_widget(Line::styled(text, Style::new().fg(color)), hit);
+        picker.shortcuts.push((hit, key));
+        x = hit.right() + 3;
+    }
+    if let Some(error) = &picker.problem
+        && area.height > 0
+    {
+        let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        picker.shortcuts.retain(|(hit, _)| hit.y != row.y);
+        frame.render_widget(Clear, row);
+        frame.render_widget(
+            Line::styled(crate::text::single_line(error), emphasis(ERROR)),
+            row,
+        );
+    }
 }
 
 fn render_header(frame: &mut Frame<'_>, area: Rect, title: &str, picker: &mut Picker) -> usize {
@@ -392,9 +464,9 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, title: &str, picker: &mut Pi
     frame.render_widget(Paragraph::new(Span::styled("/ ", emphasis(ACCENT))), marker);
     if searchable && !field.is_empty() {
         let placeholder = if picker.kind == PickerKind::Speed {
-            "Tier name…"
+            ui().hint_tier()
         } else {
-            "Search models…"
+            ui().hint_model()
         };
         render_editor(frame, field, &mut picker.query, true, placeholder);
     }
@@ -424,14 +496,14 @@ fn choice_line(
         }
         if effort.is_none() {
             let setting = thinking.inherited.as_deref().unwrap_or(if picker.loading {
-                "Loading…"
+                ui().label_loading()
             } else {
-                "Unavailable"
+                ui().label_unavailable()
             });
-            inherited = format!("Model default · {setting}");
+            inherited = ui().shell_default_setting(setting);
             detail = &inherited;
         } else if *effort == thinking.current {
-            detail = "Agent override";
+            detail = ui().label_override();
         }
     }
     let style = if active { focused_row() } else { surface() };

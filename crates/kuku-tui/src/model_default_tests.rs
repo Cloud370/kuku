@@ -6,7 +6,7 @@ use kuku::config::{ModelRef, parse_config_text, parse_config_text_with_env, publ
 use kuku_client::ConnectionOptions;
 use sha2::{Digest, Sha256};
 
-use super::{ModelDefaultPlan, SAVE_SCOPE, edited_config, prepare, test_plan};
+use super::{ModelDefaultPlan, edited_config, prepare, test_plan};
 use crate::local_settings::require_local;
 
 const CONFIG: &str = r#"# retained comment
@@ -222,7 +222,7 @@ fn confirmation_shows_exact_pair_and_path() {
     assert!(header.contains("Connection: openai"));
     assert!(header.contains("Model: gateway/model-2"));
     assert!(header.contains(&format!("Config: {}", plan.config_path.display())));
-    assert!(!header.contains(SAVE_SCOPE));
+    assert!(!header.contains("Sets the starting model for new Sessions."));
 }
 
 #[test]

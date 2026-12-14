@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::time::Duration;
 
 use kuku::adapter::{
@@ -40,17 +41,14 @@ pub(crate) async fn custom_service_tier(
     work: SpeedWork,
 ) -> Result<SpeedResult, String> {
     let (service, settings) = active_settings(options, connection).await?;
-    let config = settings
-        .resolved
-        .as_ref()
-        .ok_or("Choose a configured model before adding a service tier.")?;
+    let config = settings.resolved.as_ref().ok_or(ui().setup_pick_model())?;
     let route = inspect_model(config, &target.config).map_err(|error| error.to_string())?;
     if !target.same_route(&route) {
-        return Err("The selected Agent's model changed. Reopen /speed.".into());
+        return Err(ui().setup_route_changed().into());
     }
     let provider = config
         .provider(&route.connection)
-        .ok_or("Choose a configured connection before adding a service tier.")?;
+        .ok_or(ui().setup_pick_connection())?;
     let id = ModelRef::new(&route.connection, &route.model);
     match work {
         SpeedWork::Probe(tier) => {
@@ -132,7 +130,7 @@ fn child<'a>(parent: &'a mut dyn TableLike, name: &str) -> Result<&'a mut dyn Ta
     parent
         .get_mut(name)
         .and_then(Item::as_table_like_mut)
-        .ok_or_else(|| format!("The configuration entry '{name}' cannot be edited."))
+        .ok_or_else(|| ui().setup_edit_entry(name.to_string()))
 }
 
 fn probe_result(
@@ -155,7 +153,7 @@ async fn wait_for_tier(
     tier: &str,
 ) -> Result<(), String> {
     let Some(connection) = connection else {
-        return Err("Saved the service tier. Reconnect before applying it.".into());
+        return Err(ui().setup_tier_saved().into());
     };
     let mut config = target.config.clone();
     config.service_tier = Some(tier.into());
@@ -176,7 +174,7 @@ async fn wait_for_tier(
         }
     })
     .await
-    .map_err(|_| "Saved the service tier. The service is still loading it.".to_owned())
+    .map_err(|_| ui().setup_tier_loading().to_owned())
 }
 
 #[cfg(test)]

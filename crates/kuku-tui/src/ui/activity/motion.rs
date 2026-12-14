@@ -29,13 +29,10 @@ impl Ring {
     }
 
     pub(super) fn phase(glyph: &'static str, tone: Color, step: Option<u128>) -> Self {
-        let tone = match (tone, step) {
-            (Color::Rgb(r, g, b), Some(step)) => {
-                let weight = [8, 9, 10, 10, 9, 8, 7, 7][(step % 8) as usize];
-                let shade = |channel| (u16::from(channel) * weight / 10) as u8;
-                Color::Rgb(shade(r), shade(g), shade(b))
-            }
-            _ => tone,
+        let tone = if tone == ACCENT && step.is_some_and(|step| step % 8 >= 5) {
+            crate::theme::MAIN_AGENT
+        } else {
+            tone
         };
         Self { glyph, tone }
     }

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -13,39 +14,39 @@ use crate::theme::{ACCENT, MUTED, WARNING, emphasis, focused_row};
 
 pub(super) fn label(control: &ContextControl) -> String {
     match control {
-        ContextControl::Request { .. } => "F2 Request".into(),
-        ContextControl::RepairCredentials { .. } => "F2 Repair credentials · Enter".into(),
-        ContextControl::Interrupt { .. } => "F2 Stop · Enter".into(),
+        ContextControl::Request { .. } => ui().shell_request_key().into(),
+        ContextControl::RepairCredentials { .. } => ui().shell_repair_key().into(),
+        ContextControl::Interrupt { .. } => ui().shell_stop_key().into(),
         ContextControl::ReviewJobCleanup { .. }
         | ContextControl::ReviewBlocked { .. }
         | ContextControl::PendingRecovery { .. } => {
             format!("{} · F2", action_label(control))
         }
-        ContextControl::PreviousAgent { .. } => "F2 Back · Enter".into(),
-        ContextControl::Reconnect { .. } => {
-            format!("F2 Reconnect · {} · Enter", Shortcut::RECONNECT.label)
-        }
-        ContextControl::CacheWarning { .. } => "F2 Cache warning".into(),
-        ContextControl::Messages => "F2 Messages · Enter".into(),
+        ContextControl::PreviousAgent { .. } => ui().shell_back_key().into(),
+        ContextControl::Reconnect { .. } => ui().shell_reconnect_action(Shortcut::RECONNECT.label),
+        ContextControl::CacheWarning { .. } => ui().shell_cache_key().into(),
+        ContextControl::Messages => ui().shell_messages_key().into(),
     }
 }
 
 pub(super) fn action_label(control: &ContextControl) -> &'static str {
     match control {
-        ContextControl::Request { .. } => "Request",
-        ContextControl::RepairCredentials { .. } => "Repair credentials",
-        ContextControl::Interrupt { .. } => "Stop",
-        ContextControl::ReviewJobCleanup { .. } => "Review job cleanup",
-        ContextControl::ReviewBlocked { .. } => "View blocked tool",
-        ContextControl::PendingRecovery { .. } if control.is_send_recovery() => "Unconfirmed send",
-        ContextControl::PendingRecovery { .. } if control.is_interrupt_recovery() => {
-            "Check interrupt receipt"
+        ContextControl::Request { .. } => ui().shell_request(),
+        ContextControl::RepairCredentials { .. } => ui().shell_repair(),
+        ContextControl::Interrupt { .. } => ui().shell_stop(),
+        ContextControl::ReviewJobCleanup { .. } => ui().shell_cleanup(),
+        ContextControl::ReviewBlocked { .. } => ui().shell_blocked(),
+        ContextControl::PendingRecovery { .. } if control.is_send_recovery() => {
+            ui().shell_pending_send()
         }
-        ContextControl::PendingRecovery { .. } => "Review saved commands",
-        ContextControl::PreviousAgent { .. } => "Previous Agent",
-        ContextControl::Reconnect { .. } => "Reconnect",
-        ContextControl::CacheWarning { .. } => "Cache warning",
-        ContextControl::Messages => "Messages",
+        ContextControl::PendingRecovery { .. } if control.is_interrupt_recovery() => {
+            ui().shell_stop_receipt()
+        }
+        ContextControl::PendingRecovery { .. } => ui().shell_saved_commands(),
+        ContextControl::PreviousAgent { .. } => ui().shell_previous_agent(),
+        ContextControl::Reconnect { .. } => ui().shell_reconnect(),
+        ContextControl::CacheWarning { .. } => ui().shell_warn_cache(),
+        ContextControl::Messages => ui().shell_messages(),
     }
 }
 
@@ -53,28 +54,35 @@ pub(super) fn reading_line(app: &App, width: usize) -> Option<Line<'static>> {
     let unseen = app.pane().transcript.history_hint()?;
     let back = Shortcut::LATEST.label;
     let focus = if app.composer_focused() {
-        "Editing"
+        ui().shell_edit()
     } else {
-        "↑↓ scroll"
+        ui().shell_scroll()
     };
-    let content = if unseen { " · New content" } else { "" };
-    let normal = format!("Reading history · {focus} · Jump to latest ({back}){content}");
+    let content = if unseen {
+        format!(" · {}", ui().shell_unseen())
+    } else {
+        String::new()
+    };
+    let normal = ui().shell_history_long(focus, back, content);
     let compact = if unseen {
-        format!("New · {back}")
+        ui().shell_history_new(back)
     } else {
-        format!("History · {back}")
+        ui().shell_history_back(back)
     };
+    let medium = format!("{} · {back}", ui().shell_history());
     let text = if normal.width() <= width {
         normal
+    } else if !unseen && medium.width() <= width {
+        medium
     } else if compact.width() <= width {
         compact
     } else {
         back.to_owned()
     };
     let mut line = Line::styled(shorten(&text, width), Style::new().fg(MUTED));
-    if let Some(rest) = text.strip_prefix("Reading history") {
+    if let Some(rest) = text.strip_prefix(ui().shell_history()) {
         line = Line::from(vec![
-            Span::styled("Reading history", emphasis(ACCENT)),
+            Span::styled(ui().shell_history(), emphasis(ACCENT)),
             Span::styled(rest.to_owned(), Style::new().fg(MUTED)),
         ]);
     }
@@ -84,13 +92,9 @@ pub(super) fn reading_line(app: &App, width: usize) -> Option<Line<'static>> {
 pub(super) fn focused_hint(app: &App, width: usize) -> Option<Vec<Line<'static>>> {
     if app.pane().transcript.focused_rewind_group().is_some() {
         return Some(vec![
-            Line::styled(shorten("Rewound · read-only", width), focused_row()),
+            Line::styled(shorten(ui().shell_rewound(), width), focused_row()),
             Line::styled(
-                key_hint(
-                    "↑↓/PgUp/PgDn browse · Esc input",
-                    "Esc input · ↑↓ browse",
-                    width,
-                ),
+                key_hint(ui().shell_browse(), ui().shell_browse_short(), width),
                 Style::new().fg(MUTED),
             ),
         ]);
@@ -103,14 +107,13 @@ pub(super) fn focused_hint(app: &App, width: usize) -> Option<Vec<Line<'static>>
         app.cache_warning(),
     ) {
         if *since_turn == warning.since_turn {
-            let detail = format!(
-                "Cache · Last 2 Turns · {} of {} input tokens read",
+            let detail = ui().shell_cache_detail(
                 compact_token_count(warning.read_tokens),
-                compact_token_count(warning.input_tokens)
+                compact_token_count(warning.input_tokens),
             );
             return Some(vec![
                 Line::styled(shorten(&detail, width), Style::new().fg(WARNING)),
-                Line::styled(shorten("Enter Dismiss · Esc back", width), focused_row()),
+                Line::styled(shorten(ui().shell_dismiss_keys(), width), focused_row()),
             ]);
         }
     }
@@ -119,39 +122,23 @@ pub(super) fn focused_hint(app: &App, width: usize) -> Option<Vec<Line<'static>>
         .contextual_focus
         .cursor
         .as_ref()
-        .map_or("Context action", action_label);
-    let escape = key_hint("Enter act · Esc back", "Esc back · Enter", width);
+        .map_or(ui().shell_context_action(), action_label);
+    let escape = key_hint(ui().shell_act_keys(), ui().shell_act_short(), width);
     Some(vec![
         Line::styled(shorten(&format!("▶ {action}"), width), focused_row()),
         Line::styled(escape, Style::new().fg(MUTED)),
     ])
 }
 
-pub(super) fn cache_warning_hit(app: &mut App, status: Rect, rows: &[Line<'_>], focused: bool) {
-    let Some(since_turn) = app.cache_warning().map(|warning| warning.since_turn) else {
+pub(super) fn cache_warning_hit(app: &mut App, status: Rect, row: usize, x: usize, len: usize) {
+    let Some(since_turn) = app.cache_warning().map(|w| w.since_turn) else {
         return;
     };
-    let control = ContextControl::CacheWarning { since_turn };
-    for (row, line) in rows.iter().take(usize::from(status.height)).enumerate() {
-        let mut column = 0;
-        for span in &line.spans {
-            let width = span.width();
-            if (!focused && span.content.starts_with("⚠ Cache"))
-                || (focused && span.content.starts_with("Enter Dismiss"))
-            {
-                app.contextual_hits.push(ContextHit {
-                    area: Rect::new(
-                        status.x + column as u16,
-                        status.y + row as u16,
-                        width as u16,
-                        1,
-                    ),
-                    control,
-                });
-                return;
-            }
-            column += width;
-        }
+    if row < usize::from(status.height) && x + len <= usize::from(status.width) {
+        app.contextual_hits.push(ContextHit {
+            area: Rect::new(status.x + x as u16, status.y + row as u16, len as u16, 1),
+            control: ContextControl::CacheWarning { since_turn },
+        });
     }
 }
 
@@ -184,19 +171,6 @@ pub(super) fn service_controls(app: &App) -> Vec<ContextControl> {
         .into_iter()
         .filter(ContextControl::is_service)
         .collect()
-}
-
-pub(super) fn service_row(footer: &[Line<'_>], app: &App) -> Option<(usize, u16)> {
-    let status = app.service_status().label().to_ascii_lowercase();
-    footer
-        .iter()
-        .enumerate()
-        .find(|(_, line)| {
-            line.spans
-                .iter()
-                .any(|span| span.content.to_ascii_lowercase().contains(&status))
-        })
-        .map(|(row, line)| (row, u16::try_from(line.width()).unwrap_or(u16::MAX)))
 }
 
 pub(super) fn render_service(frame: &mut Frame<'_>, app: &mut App, area: Rect) {

@@ -33,6 +33,12 @@ impl App {
             Some(MouseAction::Click(ClickTarget::RewindGroup { id, action })) => {
                 self.activate_readonly_rewind_group(id, action);
             }
+            Some(MouseAction::Click(ClickTarget::Shortcut(ticket, index, key))) => {
+                if matches!(&self.modal,Some(Modal::Picker(p)) if p.ticket==ticket && p.selected==index)
+                {
+                    self.key(key.event());
+                }
+            }
             Some(MouseAction::Click(ClickTarget::Picker(hit))) => {
                 if let Some(Modal::Picker(picker)) = &mut self.modal {
                     if let Some(choice) = picker.click(hit) {
@@ -105,10 +111,20 @@ impl App {
         }
         let position = Position::new(mouse.column, mouse.row);
         match &self.modal {
-            Some(Modal::Picker(picker)) => picker.hit(position).map(ClickTarget::Picker),
+            Some(Modal::Picker(picker)) => {
+                picker.hit(position).map(ClickTarget::Picker).or_else(|| {
+                    picker
+                        .shortcuts
+                        .iter()
+                        .find(|(area, _)| area.contains(position))
+                        .map(|(_, key)| ClickTarget::Shortcut(picker.ticket, picker.selected, *key))
+                })
+            }
             Some(Modal::Memory(panel)) => panel.hit(position).map(ClickTarget::MemoryEntry),
             Some(
                 Modal::Help
+                | Modal::Jobs
+                | Modal::Language(_)
                 | Modal::Prompt(_)
                 | Modal::Output(_)
                 | Modal::StatusLineEditor(_)

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{Error, ImageAttachment, MessageDraft, OutputReference};
 
 use super::{App, Pane};
@@ -60,7 +61,7 @@ impl App {
     pub(crate) fn browse_message_edits(&mut self, selected: Option<u64>) {
         let pane = self.pane();
         if !pane.exists || pane.busy_or_waiting() {
-            self.problem("Open an idle Session to edit a past message");
+            self.problem(ui().app_idle());
             return;
         }
         if pane.original_message().is_some()
@@ -69,7 +70,7 @@ impl App {
             || pane.value_saving
             || pane.sending
         {
-            self.problem("Finish the current draft action before editing a past message");
+            self.problem(ui().app_finish_draft());
             return;
         }
         if !self.require_service() {
@@ -98,7 +99,7 @@ impl App {
             self.effects.push(Job::History(self.selection(), request));
         } else if self.pane().transcript.selected_edit().is_none() {
             self.pane_mut().transcript.finish_edit_view();
-            self.problem("No earlier user messages");
+            self.problem(ui().app_no_inputs());
         }
     }
 
@@ -140,7 +141,7 @@ impl App {
         if !current {
             self.modal = None;
             self.effects.push(Job::ClosePicker);
-            self.problem("Selected history is no longer current · reopen Conversation branches");
+            self.problem(ui().app_history_changed());
         }
         current
     }
@@ -205,7 +206,7 @@ impl App {
                 pane.start_edited_draft(event_id, &draft.text, draft.images);
                 self.focus_composer();
             }
-            Err(error) => self.problem(format!("Could not load message · {error}")),
+            Err(error) => self.problem(ui().app_message_error(crate::feedback::message(&error))),
         }
     }
 
@@ -273,16 +274,14 @@ pub(super) fn rewind_history_header(
     window_limited: bool,
 ) -> String {
     let status = if loading {
-        "Loading earlier turns…"
+        ui().app_loading()
     } else if next_before.is_some() {
-        "↑ at the top loads earlier turns"
+        ui().app_more()
     } else {
-        "All earlier turns loaded"
+        ui().app_all_loaded()
     };
     if window_limited {
-        format!(
-            "{status}\nHistory window limit reached · reopen Conversation branches for recent turns"
-        )
+        ui().app_limit(status.to_string())
     } else {
         status.into()
     }

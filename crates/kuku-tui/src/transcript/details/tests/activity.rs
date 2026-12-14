@@ -196,7 +196,7 @@ fn oversized_inspections_show_the_latest_bounded_result_for_every_read_only_tool
                         let events = vec![json!({"kind":"tool.result","text":"raw-inspection-data"}); index];
                         journal.tool(tool, json!({}), json!({
                             "status":"ok", "summary":format!("{index} events returned"),
-                            "model_content":serde_json::Value::Array(events).to_string()
+                            "structured":{"events":events}
                         }));
                     }
                     "run_js" => journal.tool(tool, json!({"title":"Inspect files"}), json!({

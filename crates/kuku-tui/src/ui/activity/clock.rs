@@ -117,7 +117,7 @@ impl PhaseClock {
     }
 }
 
-// The first dispatch immediately says "Using tools". A short, isolated
+// The first dispatch immediately shows tool activity. A short, isolated
 // invocation never flashes its name and target. A sustained single call earns
 // a more specific label; explicit Job waits are shown immediately. Clearing a
 // call's target is never delayed, even if a generic transition is coalesced.

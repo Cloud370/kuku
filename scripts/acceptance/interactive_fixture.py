@@ -765,6 +765,11 @@ class Terminal:
                     and "› Full access" in screen and "· current" not in screen):
                 self.press("\r")
                 return None
+            # The Agent rail and setup probes also show activity labels.
+            if state in {"Ready", "Finished"} and not any(
+                    is_composer_heading(line) and state in re.split("[│┃]", line, maxsplit=2)[1]
+                    for line in screen.splitlines()):
+                return None
             if rows is not None and screen.count("\n") + 1 != rows:
                 return None
             return viewport if (all(item in screen for item in required)
@@ -817,6 +822,7 @@ class InstalledClient:
                 raise ValueError(f"No saved acceptance Session data in {directory}")
         else:
             self.home.mkdir(parents=True)
+            (self.home / "tui.toml").write_text('language = "en"\n', encoding="utf-8")
         self.discovery = self.home / "service" / "connection.json"
         self.tool_workspaces = []
         self.provider = Provider(bridge)
@@ -846,12 +852,12 @@ class InstalledClient:
         path = self.home / "tui.toml"
         fields = ["connection", "execution", "agent", "workspace", "model", "context",
                   "tokens_in", "tokens_out", "cache", "tps"]
-        assert not path.exists()
-        path.write_text("[statusline]\nfields = " + json.dumps(fields) + "\n", encoding="utf-8")
+        original = path.read_text(encoding="utf-8")
+        path.write_text(original + "[statusline]\nfields = " + json.dumps(fields) + "\n", encoding="utf-8")
         try:
             yield
         finally:
-            path.unlink()
+            path.write_text(original, encoding="utf-8")
 
     def workspace(self, name, *, permissions=None):
         workspace = self.directory / name

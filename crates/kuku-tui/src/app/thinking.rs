@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku::config::{ModelRef, ThinkLevel};
 use kuku::{CapabilitySource, ProviderCapabilities, ProviderSettings};
 
@@ -61,7 +62,7 @@ impl App {
             return;
         }
         let Ok(route) = self.resolved_model_route() else {
-            self.problem("Wait for the model to resolve or choose a route with /model");
+            self.problem(ui().app_choose_route());
             return;
         };
         let pane = self.pane();
@@ -74,12 +75,12 @@ impl App {
         let declared = capabilities.reasoning_default.as_ref().map(|default| {
             let source = match default.source {
                 CapabilitySource::ModelList | CapabilitySource::ProtocolModelList => {
-                    "Provider declares"
+                    ui().app_declared()
                 }
                 CapabilitySource::Manual
                 | CapabilitySource::ProtocolManual
                 | CapabilitySource::AdapterProfile
-                | CapabilitySource::ImageProbe => "Declared default",
+                | CapabilitySource::ImageProbe => ui().app_declared_default(),
             };
             format!("{source} · {}", effort_label(Some(&default.value)))
         });
@@ -116,7 +117,7 @@ impl App {
             return;
         }
         if self.resolved_model_route().is_err() {
-            self.problem("Wait for the current model settings to resolve");
+            self.problem(ui().app_model_wait());
             return;
         }
         let Some((settings, capabilities)) = self.pane().reasoning() else {
@@ -124,7 +125,7 @@ impl App {
         };
         let levels = supported_levels(capabilities);
         let Some(first) = levels.first().copied() else {
-            self.problem("No supported thinking levels are available for this model");
+            self.problem(ui().app_no_effort());
             return;
         };
         let next = levels
@@ -141,7 +142,7 @@ impl App {
         if self.thinking_choice_current(effort.as_deref()) {
             self.apply_thinking(effort);
         } else {
-            self.problem("The selected route changed · reopen /thinking");
+            self.problem(ui().app_route_changed());
         }
     }
 
@@ -162,7 +163,7 @@ impl App {
             };
             self.effects.push(Job::SaveModelSetting(change));
         } else {
-            self.problem("The selected route changed · reopen /thinking");
+            self.problem(ui().app_route_changed());
         }
     }
 
@@ -210,7 +211,7 @@ impl App {
 }
 
 fn thinking_choices(capabilities: &ProviderCapabilities) -> Vec<Choice> {
-    let defaults = Choice::new("Use default", "", ChoiceKind::Thinking(None));
+    let defaults = Choice::new(ui().app_use(), "", ChoiceKind::Thinking(None));
     let levels = supported_levels(capabilities).into_iter().map(|level| {
         Choice::new(
             effort_label(Some(level)),
@@ -233,7 +234,7 @@ fn supported_levels(capabilities: &ProviderCapabilities) -> Vec<&str> {
 
 fn inherited_label(settings: &ProviderSettings) -> String {
     settings.reasoning_effort.as_deref().map_or_else(
-        || "Provider selected".into(),
+        || ui().app_selected().into(),
         |effort| effort_label(Some(effort)),
     )
 }

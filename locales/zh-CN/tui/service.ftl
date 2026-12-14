@@ -1,0 +1,107 @@
+service-url = 只支持 HTTP 或 HTTPS 地址
+service-browser = 无法启动系统浏览器
+service-large = 原图超过 1 MiB
+service-pixels = 剪贴板图片的像素数超过上限
+service-dimensions = 剪贴板图片尺寸无效
+service-file = 剪贴板只能粘贴不超过 32 MiB 的普通图片文件
+service-limit = 剪贴板图片文件超过 32 MiB
+service-type = 仅支持 PNG 或 JPEG 图片
+service-path = 客户端数据目录不可用
+service-statusline = statusline 必须是一个表
+service-notifications = notifications 必须是一个表
+service-stalled = 未能加载更多历史记录
+service-reconnect = 按 Ctrl+R 重新连接
+service-workspace = 工作区路径
+service-active = 进行中
+service-done = 已完成
+service-values = 空列表 · 用 /save 为粘贴内容命名
+service-removed = 连接已移除
+service-missing = 历史记录中没有这条消息
+service-bytes = 字节
+service-output = 已保存的输出
+service-not-running = 本地 kuku 服务未运行，按 Ctrl+R 连接。
+service-changed = kuku 服务已变化，按 Ctrl+R 重连。
+service-draining = 正在等待任务结束
+service-read-output = 正在读取已保存的输出…
+service-retry = 记录了重试决定
+service-recovery = 模型恢复
+service-scheduled = 已安排重试
+service-retrying = 已发起重试
+service-auto = 自动重试
+service-esc = Esc 停止
+service-decision = 自动重试决定
+service-authentication = 身份验证出错
+service-permission = 权限不足
+service-quota = 额度已用尽
+service-context = 上下文超过限制
+service-provider = 供应商暂不可用
+service-transport = 连接出错
+service-timeout = 请求超时
+service-invalid-request = 请求无效
+service-invalid-reply = 模型响应无效
+service-execution = 执行出错
+service-credentials = 打开 /model 检查凭据。
+service-check-access = 打开 /model 检查供应商权限和凭据。
+service-check-quota = 检查供应商额度或切换模型。
+service-reduce = 缩短上下文或切换模型。
+service-network = 请稍候或检查服务和网络，然后继续。
+service-resume = 解决问题后继续。
+service-incomplete = 响应不完整
+service-bad-reply = 响应无效
+service-filtered = 响应被过滤
+service-response = 模型响应
+service-auth-failed = 身份验证失败
+service-bad-response = 无效响应
+service-non-retry = 无法重试该错误
+service-attempts = 已达到重试上限
+service-budget = 已达到请求预算上限
+service-disabled = 已关闭自动重试
+service-started = 已开始回复
+service-no-retry = 不再自动重试
+service-no-stream-retry = 已开始回复，不再自动重试
+service-due = 到达重试时间
+service-countdown = 距重试还有
+service-wait-time = 计划等待
+service-terminal = 隐藏输入需要交互终端
+service-too-long = 输入过长
+service-cancel = 已取消输入
+service-copied = 已复制到剪贴板
+service-clipboard = 已将文本发送到终端剪贴板
+service-env = { $statusline_env } 必须是 Unicode 文本
+service-locate = 无法定位 { $file_name } · { $error }
+service-skill = Skill · { $name }
+service-session = { $id } · { $state } · { $time } · { $count } 轮
+service-default = 新会话默认 · { $model } · { $connection }
+service-remote = 远程 { $endpoint }
+    工作区 { $workspace }
+    版本 { $version }
+    { $state }
+service-local = 本地 { $endpoint }
+    工作区 { $workspace }
+    配置 { $path }
+    版本 { $version }
+    { $state }
+service-stopped = 本地服务已停止
+    工作区 { $path }
+    数据目录 { $data }
+service-size = { $kind } · { $bytes } 字节
+service-busy = 忙碌 · { $tasks }
+service-output-scroll = { $name }{ $up }/{ $down } 滚动 · { $key } { $action }
+service-output-keys = { $page } · { $name } 命名 · { $paging } · { $refresh } 刷新 · { $key } { $action }
+service-range = { $from }–{ $to } / { $total } 字节
+service-no-auto = 不再自动重试 · { $reason }
+service-attempt-limit = 第 { $attempt }/{ $maximum } 次尝试
+service-attempt = 第 { $attempt } 次尝试
+service-copy-error = 剪贴板 · { $error }
+service-new-default = 新会话默认
+service-output-name = S 命名
+service-truncated = 输出已截断
+service-incomplete-cleanup = 清理未完成
+service-capturing = 正在收集
+service-replaced = 解码时替换了无效字节
+service-question = 等待答复
+service-approval = 等待授权
+service-questions = { $count } 个待答问题
+service-more = 另有 { $count } 项
+service-color-role = theme.colors.{ $name } · 未知颜色名称
+service-color-value = theme.colors.{ $name } · 请使用 #RRGGBB 格式

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::future::Future;
 use std::path::PathBuf;
 
@@ -6,9 +7,9 @@ use kuku_client::local::BuildPolicy;
 use kuku_client::local::RestartOutcome;
 use kuku_client::{
     Acknowledgement, Action, AgentConfig, Client, Command, Connection, ConnectionOptions, Error,
-    HistoryDestinations, HistoryKind, HistoryPage, JobSnapshot, JobStatus, ModelCatalog,
-    ModelSelection, NamedValue, NamedValueKind, NamedValueSource, Observation, OutputChunk,
-    PendingStore, RewindGroupPage, Snapshot, Target,
+    HistoryDestinations, HistoryKind, HistoryPage, JobSnapshot, ModelCatalog, ModelSelection,
+    NamedValue, NamedValueKind, NamedValueSource, Observation, OutputChunk, PendingStore,
+    RewindGroupPage, Snapshot, Target,
 };
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
@@ -20,17 +21,16 @@ use crate::setup::{
     CredentialRepairApplied, CredentialRepairPlan, CredentialRepairRequest,
     PreparedCredentialRepair, SavedCredentialRepair,
 };
-use crate::text::{format_duration_ms, shorten, single_line, with_suffix};
 use crate::transcript::{HistoryRequest, REWIND_GROUP_PAGE, RewindGroupRequest};
-use unicode_width::UnicodeWidthStr;
 
+pub(crate) mod background;
 mod connect;
 mod history;
 pub(crate) use history::LoadedHistory;
 mod observe;
 mod search;
 use search::find;
-pub(crate) use search::job_actions;
+
 pub(crate) use search::subscription_labels;
 
 const UPDATE_CAPACITY: usize = 64;
@@ -48,12 +48,6 @@ pub(crate) enum Search {
     Sessions(String),
     Models(Option<ModelRef>),
     Values(Target),
-    Jobs(Target),
-    JobDetail {
-        target: Target,
-        id: String,
-        review: bool,
-    },
     Server,
 }
 
@@ -65,6 +59,14 @@ pub(crate) struct ValueSave {
 }
 
 pub(crate) enum Job {
+    PrepareRemoval(
+        u64,
+        Selection,
+        kuku::config::ModelRef,
+        crate::setup::removal::Scope,
+    ),
+    Remove(u64, Selection, Box<crate::setup::removal::Plan>),
+    SaveLanguage(Option<crate::i18n::Language>, crate::i18n::Language),
     OpenModelEditor(u64, crate::setup::SetupIntent),
     SaveModelEditor(u64, Box<crate::setup::ModelEditor>),
     SaveModelSetting(crate::setup::ThinkingSetting),
@@ -129,7 +131,8 @@ pub(crate) enum Job {
     Save(Command),
     SaveValue(Selection, Box<ValueSave>),
     CancelBackground(Selection, String),
-    InspectBackground(Selection, String),
+    Browse(u64, Selection, background::Request),
+    StopBrowsing,
     Send(Command),
     Check(Command),
     Discard(Command),
@@ -146,6 +149,13 @@ pub(crate) enum Job {
 }
 
 pub(crate) enum Update {
+    RemovalReady(
+        u64,
+        Selection,
+        Result<Box<crate::setup::removal::Plan>, String>,
+    ),
+    Removed(u64, Selection, Result<(String, bool), String>),
+    LanguageSaved(crate::i18n::Language, crate::config::LanguageSave),
     ClipboardPasted(Selection, u64, Result<crate::clipboard::Pasted, String>),
     ImagesEncoded(
         Selection,
@@ -177,7 +187,7 @@ pub(crate) enum Update {
     MemoryDocuments(Selection, u64, Result<kuku_client::MemoryDocuments, Error>),
     Loaded(Selection, Box<Snapshot>, HistoryPage),
     WatchConnected(Selection),
-    WatchReconnecting(Selection, String),
+    WatchReconnecting(Selection, Error),
     WatchFailed(Selection, Error),
     Observation(Selection, Observation),
     Refreshed(Selection, Result<Box<Snapshot>, Error>),
@@ -224,8 +234,8 @@ pub(crate) enum Update {
     SavedDefault(u64, Selection, Result<bool, String>),
     Saved(Command, Result<(), Error>),
     ValueSaved(Selection, Option<String>, Result<NamedValue, Error>),
-    BackgroundJobCancelled(Selection, Result<JobSnapshot, Error>),
-    BackgroundJobInspected(Selection, Result<JobSnapshot, Error>),
+    BackgroundJobCancelled(Selection, String, Result<JobSnapshot, Error>),
+    Browsed(u64, Selection, Result<background::Response, Error>),
     Sent(String, Result<Acknowledgement, Error>),
     Checked(String, Result<Option<Acknowledgement>, Error>),
     Discarded(String, Result<(), Error>),
@@ -256,6 +266,8 @@ pub(crate) struct Jobs {
     connector: Option<AbortHandle>,
     observer: Option<AbortHandle>,
     finder: Option<AbortHandle>,
+    list_reader: Option<AbortHandle>,
+    preview_reader: Option<AbortHandle>,
     sender: mpsc::Sender<Message>,
     receiver: mpsc::Receiver<Message>,
 }
@@ -271,6 +283,8 @@ impl Jobs {
             connector: None,
             observer: None,
             finder: None,
+            list_reader: None,
+            preview_reader: None,
             sender,
             receiver,
         }
@@ -289,6 +303,34 @@ impl Jobs {
     pub(crate) fn start(&mut self, job: Job) {
         while self.tasks.try_join_next().is_some() {}
         match job {
+            Job::PrepareRemoval(ticket, selection, route, scope) => {
+                let options = self.options.clone();
+                let connection = self.connection.clone();
+                self.spawn(async move {
+                    Update::RemovalReady(
+                        ticket,
+                        selection,
+                        crate::setup::removal::Plan::prepare(
+                            options,
+                            connection.as_ref(),
+                            route,
+                            scope,
+                        )
+                        .await,
+                    )
+                });
+            }
+            Job::Remove(ticket, selection, plan) => {
+                let options = self.options.clone();
+                let connection = self.connection.clone();
+                self.spawn(async move {
+                    Update::Removed(
+                        ticket,
+                        selection,
+                        plan.save(&options, connection.as_ref()).await,
+                    )
+                });
+            }
             Job::OpenModelEditor(ticket, intent) => {
                 let options = self.options.clone();
                 let connection = self.connection.clone();
@@ -307,6 +349,18 @@ impl Jobs {
                 self.spawn(async move {
                     let result = editor.save(&options, connection.as_ref()).await;
                     Update::ModelEditorSaved(ticket, editor, result)
+                });
+            }
+            Job::SaveLanguage(previous, choice) => {
+                let options = self.options.clone();
+                let locale = ui();
+                self.spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        locale.using(|| crate::config::save_language(&options, previous, choice))
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err((previous, error.to_string())));
+                    Update::LanguageSaved(choice, result)
                 });
             }
             Job::SaveModelSetting(change) => {
@@ -353,6 +407,28 @@ impl Jobs {
                 }
             }
             Job::StopObserving => Self::abort(&mut self.observer),
+            Job::StopBrowsing => {
+                Self::abort(&mut self.list_reader);
+                Self::abort(&mut self.preview_reader);
+            }
+            Job::Browse(ticket, selection, request) => {
+                let client = self.connection.as_ref().map(|link| link.client.clone());
+                let list = matches!(request, background::Request::List { .. });
+                let handle = self.spawn(async move {
+                    let result = match client {
+                        Some(client) => request.read(&client, selection.target.clone()).await,
+                        None => Err(Error::ObservationEnded),
+                    };
+                    Update::Browsed(ticket, selection, result)
+                });
+                let slot = if list {
+                    &mut self.list_reader
+                } else {
+                    &mut self.preview_reader
+                };
+                Self::abort(slot);
+                *slot = Some(handle);
+            }
             Job::Find(ticket, query) => {
                 Self::abort(&mut self.finder);
                 let options = self.options.clone();
@@ -589,9 +665,9 @@ impl Jobs {
 
     fn spawn(&mut self, execute: impl Future<Output = Update> + Send + 'static) -> AbortHandle {
         let sender = self.sender.clone();
-        self.tasks.spawn(async move {
+        self.tasks.spawn(ui().run(async move {
             push(&sender, execute.await).await;
-        })
+        }))
     }
 }
 
@@ -700,13 +776,9 @@ async fn run_connected(
             };
             Update::ValueSaved(selection, text, result)
         }
-        Job::InspectBackground(selection, id) => {
-            let result = client.job(&selection.target, &id).await;
-            Update::BackgroundJobInspected(selection, result)
-        }
         Job::CancelBackground(selection, id) => {
             let result = client.cancel_job(&selection.target, &id).await;
-            Update::BackgroundJobCancelled(selection, result)
+            Update::BackgroundJobCancelled(selection, id, result)
         }
         Job::Send(command) => {
             let id = command.command_id.clone();
@@ -785,7 +857,10 @@ async fn run_connected(
             Update::ReplySource(selection, id, result)
         }
         Job::OpenModelEditor(..)
+        | Job::PrepareRemoval(..)
+        | Job::Remove(..)
         | Job::SaveModelEditor(..)
+        | Job::SaveLanguage(..)
         | Job::SaveModelSetting(..)
         | Job::PrepareCredentialRepair { .. }
         | Job::SaveCredentialRepair { .. }
@@ -794,6 +869,8 @@ async fn run_connected(
         | Job::ReadInputHistory(..)
         | Job::Observe(_)
         | Job::ObserveWorkspacePermissions(_)
+        | Job::Browse(..)
+        | Job::StopBrowsing
         | Job::StopObserving
         | Job::Find(_, _)
         | Job::SendRouteLabels(..)
@@ -846,7 +923,7 @@ fn history_entry_text(
         .into_iter()
         .find(|entry| entry.id == id && entry.kind == kind && entry.agent == target.agent)
         .and_then(|entry| entry.text)
-        .ok_or_else(|| Error::Protocol("the selected message is missing from history".into()))
+        .ok_or_else(|| Error::Protocol(ui().service_missing().into()))
 }
 
 async fn push(sender: &mpsc::Sender<Message>, update: Update) -> bool {
@@ -855,124 +932,16 @@ async fn push(sender: &mpsc::Sender<Message>, update: Update) -> bool {
 
 fn value_choice(value: NamedValue) -> Choice {
     let kind = match value.kind {
-        NamedValueKind::Text => "Text",
+        NamedValueKind::Text => ui().setup_text(),
         NamedValueKind::Json => "JSON",
-        NamedValueKind::Bytes => "Bytes",
-        NamedValueKind::Output => "Saved output",
+        NamedValueKind::Bytes => ui().service_bytes(),
+        NamedValueKind::Output => ui().service_output(),
     };
     Choice::new(
         value.name.clone(),
-        format!("{kind} · {} bytes", value.reference.bytes),
+        ui().service_size(kind.to_string(), value.reference.bytes),
         ChoiceKind::Value(value),
     )
-}
-
-pub(crate) fn job_status_label(status: JobStatus) -> &'static str {
-    match status {
-        JobStatus::Running => "Running",
-        JobStatus::Completed => "Completed",
-        JobStatus::Failed => "Failed",
-        JobStatus::TimedOut => "Timed out",
-        JobStatus::Cancelled => "Cancelled",
-        JobStatus::Interrupted => "Interrupted",
-    }
-}
-
-fn job_title(job: &JobSnapshot) -> &str {
-    if job.title.trim().is_empty() {
-        &job.tool
-    } else {
-        &job.title
-    }
-}
-
-/// Keep status and stable Job identity visible before spending remaining width
-/// on the task name. The full title remains available in search and actions.
-pub(crate) fn job_list_label(job: &JobSnapshot, width: usize) -> String {
-    let status = job_status_label(job.status);
-    let id = single_line(&job.id);
-    let title = single_line(job_title(job));
-    let duration = job.elapsed_ms.map(format_duration_ms);
-    let essential = format!("{status} · {id}");
-    if essential.width() >= width {
-        return with_suffix(status, &id, width);
-    }
-    let suffix = duration.as_ref().map_or_else(
-        || format!(" · {id}"),
-        |duration| format!(" · {duration} · {id}"),
-    );
-    let necessary = status.width() + suffix.width();
-    if width >= necessary + 5 {
-        let title = shorten(&title, width - necessary - 3);
-        format!("{status} · {title}{suffix}")
-    } else if width >= necessary {
-        format!("{status}{suffix}")
-    } else {
-        essential
-    }
-}
-
-pub(crate) fn job_choice(job: JobSnapshot) -> Choice {
-    Choice::new(
-        job_list_label(&job, usize::MAX),
-        single_line(&job.summary),
-        ChoiceKind::BackgroundJob(Box::new(job)),
-    )
-}
-
-pub(crate) fn job_detail(job: &JobSnapshot) -> String {
-    // Put the identity and elapsed value first even when the title or result
-    // wraps beyond the visible part of the details header.
-    let mut detail = format!(
-        "{} · {}",
-        job_status_label(job.status),
-        single_line(&job.id)
-    );
-    if let Some(ms) = job.elapsed_ms {
-        detail.push_str(&format!(" · {}", format_duration_ms(ms)));
-    }
-    if job.status == JobStatus::Running
-        && let Some(ms) = job.timeout_ms
-    {
-        detail.push_str(&format!(" / {} deadline", format_duration_ms(ms)));
-    }
-    if let (Some(age), Some(bytes)) = (job.last_output_age_ms, job.output_bytes) {
-        detail.push_str(&format!(
-            "\nOutput · {bytes} bytes · last output {} ago",
-            format_duration_ms(age)
-        ));
-    } else if job.output_bytes == Some(0) {
-        detail.push_str("\nNo output captured yet");
-    }
-    if let Some(result) = &job.result {
-        if let Some(facts) = &result.structured {
-            if let Some(signal) = facts["signal"].as_i64() {
-                detail.push_str(&format!("\nProcess stopped · signal {signal}"));
-            } else if let Some(code) = facts["exit_code"].as_i64() {
-                detail.push_str(&format!("\nProcess exited · code {code}"));
-            }
-        }
-        if result.cleanup_incomplete {
-            detail.push_str("\nCleanup unconfirmed");
-        }
-        if result.output_persistence_failed {
-            detail.push_str("\nOutput could not be saved");
-        } else if let Some(facts) = &result.structured
-            && facts["capture_complete"] == false
-            && job.output_id.is_some()
-        {
-            detail.push_str("\nPartial output saved");
-        }
-    }
-    let title = single_line(job_title(job));
-    detail.push_str(&format!("\nTask · {title}"));
-    if job.status != JobStatus::Running {
-        let summary = single_line(&job.summary);
-        if !summary.is_empty() && summary != title {
-            detail.push_str(&format!("\n{summary}"));
-        }
-    }
-    detail
 }
 
 async fn prepare_restart(
@@ -980,18 +949,17 @@ async fn prepare_restart(
     connection: Option<&Connection>,
 ) -> Result<kuku_client::local::ServiceIdentity, Error> {
     let service = options.local_service()?;
-    let current = service.status().await?.ok_or_else(|| {
-        Error::Options("No managed local kuku service is running. Use Ctrl+R to connect.".into())
-    })?;
+    let current = service
+        .status()
+        .await?
+        .ok_or_else(|| Error::Options(ui().service_not_running().into()))?;
     if connection.is_some_and(|connection| {
         !crate::local_settings::same_service_endpoint(
             connection.client.endpoint(),
             current.endpoint(),
         )
     }) {
-        return Err(Error::Options(
-            "The kuku service changed. Use Ctrl+R to reconnect.".into(),
-        ));
+        return Err(Error::Options(ui().service_changed().into()));
     }
     Ok(current.identity())
 }
@@ -1014,11 +982,11 @@ async fn restart(
 
 fn busy(items: &[String], draining: bool) -> String {
     if !items.is_empty() {
-        format!("Busy · {}", items.join(", "))
+        ui().service_busy(items.join(", "))
     } else if draining {
-        "Draining work".into()
+        ui().service_draining().into()
     } else {
-        "Ready".into()
+        ui().activity_ready().into()
     }
 }
 

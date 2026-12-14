@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -146,7 +147,7 @@ impl App {
             Err(error) => {
                 pane.cancel_image_recall();
                 if address == self.active {
-                    self.problem(format!("Could not load recalled images · {error}"));
+                    self.problem(ui().app_images_lost(error.to_string()));
                 }
             }
         }
@@ -225,9 +226,9 @@ impl App {
                 }
             }
             Ok(Pasted::Image(_)) if active => {
-                self.problem(format!("Attach up to {MAX_INPUT_IMAGES} images"));
+                self.problem(ui().app_images_limit(MAX_INPUT_IMAGES.to_string()));
             }
-            Err(error) if active => self.problem(format!("Clipboard · {error}")),
+            Err(error) if active => self.problem(ui().app_clipboard_error(error.to_string())),
             _ => {}
         }
     }
@@ -241,16 +242,8 @@ impl App {
         let picker = self.picker(
             PickerKind::Images,
             vec![
-                Choice::new(
-                    "Compressed",
-                    "JPEG · PNG for transparent images",
-                    quality(false),
-                ),
-                Choice::new(
-                    "Original",
-                    "Keep the source pixels and dimensions",
-                    quality(true),
-                ),
+                Choice::new(ui().app_compressed(), ui().app_jpeg(), quality(false)),
+                Choice::new(ui().app_original(), ui().app_pixels(), quality(true)),
             ],
         );
         picker.image_auto_send = Some(ImageAutoSend::AwaitingRender);
@@ -357,15 +350,9 @@ impl App {
                 .map(|model| model.capabilities.image_input_support(true))
         };
         let problem = match image_input {
-            Some(ImageInputSupport::UnsupportedByModel) => {
-                Some("This model does not accept images · switch models or remove image markers")
-            }
-            Some(ImageInputSupport::Unconfirmed) => Some(
-                "Image input is unverified · test and save in Model setup or remove image markers",
-            ),
-            Some(ImageInputSupport::UnsupportedOnRoute) => Some(
-                "This model supports images, but this connection cannot send them · switch routes or remove image markers",
-            ),
+            Some(ImageInputSupport::UnsupportedByModel) => Some(ui().app_images_unsupported()),
+            Some(ImageInputSupport::Unconfirmed) => Some(ui().app_images_untested()),
+            Some(ImageInputSupport::UnsupportedOnRoute) => Some(ui().app_images_route()),
             Some(ImageInputSupport::Supported) | None => None,
         };
         if let Some(problem) = problem {
@@ -404,7 +391,7 @@ impl App {
                 self.send_with_route(send.timing, send.route.as_ref());
                 self.pane_mut().encoded_images.clear();
             }
-            Err(error) => self.problem(format!("{error} · draft kept")),
+            Err(error) => self.problem(ui().app_draft_kept(error.to_string())),
         }
     }
 }
@@ -528,11 +515,11 @@ impl Pane {
 
     pub(crate) fn image_activity(&self) -> Option<&'static str> {
         if self.draft.recalled_image_event().is_some() {
-            Some("Loading prompt images…")
+            Some(ui().app_loading_images())
         } else if self.clipboard_ticket.is_some() {
-            Some("Reading clipboard…")
+            Some(ui().app_clipboard())
         } else if self.image_send.is_some() {
-            Some("Preparing images…")
+            Some(ui().app_images())
         } else {
             None
         }

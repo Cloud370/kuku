@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -37,6 +38,28 @@ pub(super) fn protocol_label(protocol: ProviderFormat) -> &'static str {
         ProviderFormat::OpenAiChat => "OpenAI Chat Completions",
         ProviderFormat::OpenAiResponses => "OpenAI Responses",
         ProviderFormat::Anthropic => "Anthropic Messages",
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModelSource {
+    Catalog,
+    Manual,
+    Retry,
+    Keep,
+    Discover,
+    Pending,
+}
+impl ModelSource {
+    pub(super) fn label(self) -> &'static str {
+        let t = ui();
+        match self {
+            Self::Catalog => t.setup_from_list(),
+            Self::Manual => t.setup_enter_id(),
+            Self::Retry => t.setup_again(),
+            Self::Keep => t.setup_keep(),
+            Self::Discover => t.setup_find(),
+            Self::Pending => t.setup_waiting(),
+        }
     }
 }
 
@@ -109,7 +132,7 @@ impl SetupState {
                 )
         });
         let Some(check) = check else {
-            self.problem = Some("Choose a model to test.".into());
+            self.problem = Some(ui().setup_test_first().into());
             return;
         };
         self.trials = ProbeBatch::start(vec![check]);
@@ -118,7 +141,7 @@ impl SetupState {
 
     pub(super) fn test_tools(&mut self, settings: &Settings) {
         if self.text_only_route(settings) {
-            self.problem = Some("For tools, choose API type → Responses.".into());
+            self.problem = Some(ui().setup_responses().into());
             return;
         }
         let checks = self
@@ -253,7 +276,7 @@ impl SetupState {
             CredentialSource::StoredKey if self.stored_key.text().trim().is_empty() => settings
                 .key_for(self.choice())
                 .cloned()
-                .ok_or_else(|| "Enter a key or choose an environment variable.".to_owned())?,
+                .ok_or_else(|| ui().setup_key_required().to_owned())?,
             CredentialSource::StoredKey => {
                 ApiKey::Plaintext(super::state::valid_stored_key(self.stored_key.text())?)
             }
@@ -271,12 +294,11 @@ impl SetupState {
         self.models.cursor = 0;
         if !self.authorized || !self.credential_ready() {
             self.problem = Some(match &self.subscription {
-                Some(account) => format!(
-                    "Sign in with kuku auth login {} {}, then reopen settings.",
+                Some(account) => ui().setup_signin(
                     account.channel().as_str(),
-                    account.name().unwrap_or("ACCOUNT")
+                    account.name().unwrap_or("ACCOUNT"),
                 ),
-                None => "Supply a credential to find models, or enter a model ID.".into(),
+                None => ui().setup_can_discover().into(),
             });
             return;
         }
@@ -388,7 +410,7 @@ impl SetupState {
                 self.start_api_check(settings);
             } else {
                 self.step = SetupStep::CheckingApi;
-                self.problem = Some("Supply an API key to check the API type.".into());
+                self.problem = Some(ui().setup_verify_key().into());
             }
             return;
         }
@@ -434,7 +456,7 @@ impl SetupState {
                 .map(|found| &found.capabilities),
         );
         if candidates.is_empty() {
-            self.problem = Some("The selected models list different API types.".into());
+            self.problem = Some(ui().setup_mixed_api().into());
             self.trials = ProbeBatch::default();
             return;
         }
@@ -639,7 +661,7 @@ impl SetupState {
         let entered = self.address.text().trim();
         if entered.is_empty() {
             if matches!(self.choice(), ConnectionChoice::Custom) {
-                self.problem = Some("Enter the provider API URL.".into());
+                self.problem = Some(ui().setup_url_required().into());
                 return;
             }
             self.full_url = false;
@@ -749,15 +771,23 @@ impl SetupState {
         }
     }
 
-    pub(super) fn source_choices(&self) -> &'static [&'static str] {
+    pub(super) fn source_choices(&self) -> &'static [ModelSource] {
         if self.discovery.useful_catalog().is_some() {
-            &["Choose from list", "Enter model ID", "Try again"]
+            &[
+                ModelSource::Catalog,
+                ModelSource::Manual,
+                ModelSource::Retry,
+            ]
         } else if matches!(self.intent, SetupIntent::Edit(_)) && self.discovery.rows().is_empty() {
-            &["Keep current model", "Enter model ID", "Find models"]
+            &[
+                ModelSource::Keep,
+                ModelSource::Manual,
+                ModelSource::Discover,
+            ]
         } else if self.discovery.pending() {
-            &["Waiting for model list", "Enter model ID"]
+            &[ModelSource::Pending, ModelSource::Manual]
         } else {
-            &["Find models", "Enter model ID"]
+            &[ModelSource::Discover, ModelSource::Manual]
         }
     }
 
@@ -768,13 +798,13 @@ impl SetupState {
             return;
         }
         match choices.get(self.models.cursor).copied() {
-            Some("Choose from list") => self.accept_discovery(),
-            Some("Enter model ID") => {
+            Some(ModelSource::Catalog) => self.accept_discovery(),
+            Some(ModelSource::Manual) => {
                 self.discovery.stop();
                 self.problem = None;
                 self.step = SetupStep::Model;
             }
-            Some("Keep current model") => match self.model_text() {
+            Some(ModelSource::Keep) => match self.model_text() {
                 Ok(model) => {
                     self.models.add_manual(model);
                     self.trials = ProbeBatch::default();
@@ -784,7 +814,7 @@ impl SetupState {
                 }
                 Err(problem) => self.problem = Some(problem),
             },
-            Some("Find models" | "Try again") => self.start_discovery(settings),
+            Some(ModelSource::Discover | ModelSource::Retry) => self.start_discovery(settings),
             _ => {}
         }
     }
@@ -834,7 +864,7 @@ impl SetupState {
 
     pub(super) fn advance_from_models(&mut self, settings: &Settings) {
         if self.models.selected.is_empty() {
-            self.problem = Some("Choose a model, or enter a model ID manually.".into());
+            self.problem = Some(ui().setup_choose().into());
             return;
         }
         self.problem = None;

@@ -8,9 +8,11 @@ Check the running service's config path with `kuku server status`. To switch a m
 
 ## Interactive setup
 
-Run `kuku` from your project directory. When model setup is required on startup, kuku opens the setup page automatically. If you exit setup, press `Ctrl+L` or use `/model` to reopen it. Press `F1` during setup to open the configuration guide for your build. If kuku reports a malformed config, correct the indicated file or use another file with `--config PATH`.
+Run `kuku` from your project directory. On first use, choose **System**, **简体中文** or **English** before signing in. Move with ↑ and ↓ and press Enter to save. Use `/language` to preview a change later. Esc cancels the preview.
 
-From setup, choose either:
+If you need a model, setup opens in a centered dialog. Choose **Set up later** with Esc to reach the workspace. Use `Ctrl+L` or `/model` to return. Press `F1` at the configuration choice for the guide matching this build. If the config is malformed, fix the indicated file or select another one with `--config PATH`.
+
+Choose how to configure the model.
 
 - **Edit config file** — opens the config path without sending any provider requests.
 - **Find and test models** — discovers models from the provider and runs short text, thinking, and optional image checks (4,096-token output cap, 30 s timeout per test; may use API balance).
@@ -21,7 +23,9 @@ Use the model picker to search and save one exact model in the initial setup. Re
 
 Choose a custom connection, saved connection, or preset. For API-key connections, enter the provider URL, network path, and key. A custom connection takes its name from the URL host and any non-default port. Connections with the same host and port get distinct names. Setup uses the protocol from a saved connection, preset, or standard request URL. After model selection, setup tests the eligible protocols for a new custom base URL in parallel. It prefers Responses, then Chat Completions, then Messages when the preceding protocols are unsupported. An ambiguous result opens the API type picker. The network choices are the proxy environment, a direct connection, or an HTTP, SOCKS5, or SOCKS5H proxy. When a bare address has more than one standard candidate path, the editor checks them concurrently and opens the first usable model list automatically. The screen lists each request and its outcome. An unreadable catalog still allows a known model ID to be entered directly.
 
-To add a model later, open `/model` and choose **Add model or connection**. Select an existing model and press `Alt+E` to edit it.
+For more models, open `/model` and press `Alt+A`. To edit a connection or model, highlight the row and press `Alt+E`. To remove it, press `Alt+X` and choose the model alone or the entire provider. Review the affected entries. The initial selection keeps the configuration. Choose **Confirm removal** and press Enter to apply it.
+
+Change a protected default first. Removing a provider removes all its model settings and any inline credentials. Separately stored keys and subscription credentials remain. If another window changed the configuration, reopen `/model` to review the new state. A saved change may still be waiting for the local service to load it.
 
 ## Select a model
 

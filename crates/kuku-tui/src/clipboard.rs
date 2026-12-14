@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -50,7 +51,7 @@ impl ClipboardImage {
     pub(crate) fn encode(&self, original: bool) -> Result<String, String> {
         if original && let Some(bytes) = &self.encoded {
             if bytes.len() > MAX_MODEL_IMAGE_BYTES {
-                return Err("Original image exceeds 1 MiB".into());
+                return Err(ui().service_large().into());
             }
             return Ok(base64::engine::general_purpose::STANDARD.encode(bytes));
         }
@@ -74,7 +75,7 @@ impl ClipboardImage {
                 return Ok(base64::engine::general_purpose::STANDARD.encode(bytes));
             }
             if original || (pixels.width() == 1 && pixels.height() == 1) {
-                return Err("Original image exceeds 1 MiB".into());
+                return Err(ui().service_large().into());
             }
             let width = (pixels.width() * 3 / 4).max(1);
             let height = (pixels.height() * 3 / 4).max(1);
@@ -213,12 +214,12 @@ fn read_native_clipboard(workspace: &Path, image_only: bool) -> Result<Pasted, S
     match clipboard.get_image() {
         Ok(bitmap) => {
             if bitmap.width.saturating_mul(bitmap.height) > MAX_SOURCE_PIXELS {
-                return Err("Clipboard image exceeds the pixel limit".into());
+                return Err(ui().service_pixels().into());
             }
             let width = u32::try_from(bitmap.width).map_err(|error| error.to_string())?;
             let height = u32::try_from(bitmap.height).map_err(|error| error.to_string())?;
             let rgba = RgbaImage::from_raw(width, height, bitmap.bytes.into_owned())
-                .ok_or_else(|| "Clipboard image has invalid dimensions".to_owned())?;
+                .ok_or_else(|| ui().service_dimensions().to_owned())?;
             let transparent = rgba.pixels().any(|pixel| pixel.0[3] != 255);
             Ok(Pasted::Image(ClipboardImage {
                 pixels: DynamicImage::ImageRgba8(rgba),
@@ -238,7 +239,7 @@ fn read_native_clipboard(workspace: &Path, image_only: bool) -> Result<Pasted, S
 fn read_file(path: &Path) -> Result<ClipboardImage, String> {
     let metadata = path.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
-        return Err("Clipboard file must be a regular image file up to 32 MiB".into());
+        return Err(ui().service_file().into());
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     File::open(path)
@@ -247,7 +248,7 @@ fn read_file(path: &Path) -> Result<ClipboardImage, String> {
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
-        return Err("Clipboard image file exceeds 32 MiB".into());
+        return Err(ui().service_limit().into());
     }
     decode_image(bytes)
 }
@@ -257,12 +258,12 @@ pub(crate) fn decode_image(bytes: Vec<u8>) -> Result<ClipboardImage, String> {
         .with_guessed_format()
         .map_err(|error| error.to_string())?;
     if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {
-        return Err("Clipboard file must be PNG or JPEG".into());
+        return Err(ui().service_type().into());
     }
     let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
     let (width, height) = decoder.dimensions();
     if (width as usize).saturating_mul(height as usize) > MAX_SOURCE_PIXELS {
-        return Err("Clipboard image exceeds the pixel limit".into());
+        return Err(ui().service_pixels().into());
     }
     let orientation = decoder.orientation().map_err(|error| error.to_string())?;
     let mut pixels = DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;

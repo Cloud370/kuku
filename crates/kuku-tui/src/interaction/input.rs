@@ -8,12 +8,23 @@ impl App {
         if !Shortcut::accepts_event(key) {
             return;
         }
+        if self.sidebar_key(key) {
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Jobs)) {
+            self.jobs_key(key);
+            return;
+        }
         self.dismiss_confirmation();
         if !Shortcut::UP.matches(key) && !Shortcut::PREVIOUS_PROMPT.matches(key) {
             self.clear_deferred_input_recall();
         }
         if self.modal.is_none() && self.pane().transcript.browsing_edits() {
             self.message_edit_navigation_key(key);
+            return;
+        }
+        if self.modal.is_none() && key.kind == KeyEventKind::Press && Shortcut::JOBS.matches(key) {
+            self.open_jobs();
             return;
         }
         if self.modal.is_none() && Shortcut::MEMORY.matches(key) && key.kind == KeyEventKind::Press
@@ -81,6 +92,8 @@ impl App {
             Some(Modal::Prompt(_)) => self.prompt_key(key),
             Some(Modal::Output(_)) => self.output_key(key),
             Some(Modal::StatusLineEditor(_)) => self.statusline_key(key),
+            Some(Modal::Jobs) => unreachable!(),
+            Some(Modal::Language(_)) => self.language_event(crossterm::event::Event::Key(key)),
             Some(Modal::Notifications(_)) => self.notification_key(key),
             Some(Modal::Memory(_)) => self.memory_key(key),
             Some(Modal::Permissions(_)) => self.permission_mode_key(key),
@@ -164,6 +177,14 @@ impl App {
                     self.effects.push(Job::ClosePicker);
                 }
             }
+            Some(Modal::Picker(picker))
+                if matches!(
+                    picker.kind,
+                    PickerKind::RemovalScope | PickerKind::RemovalReview
+                ) =>
+            {
+                self.modal = picker.previous.map(Modal::Picker);
+            }
             Some(Modal::Picker(picker)) if matches!(picker.kind, PickerKind::Messages) => {
                 self.deactivate_context_focus();
                 self.focus_composer();
@@ -175,6 +196,10 @@ impl App {
     }
 
     pub(crate) fn paste(&mut self, text: &str) {
+        if matches!(self.modal, Some(Modal::Jobs)) {
+            self.jobs_event(&crossterm::event::Event::Paste(text.to_owned()));
+            return;
+        }
         self.dismiss_confirmation();
         if matches!(self.modal, Some(Modal::SendRouteConfirmation(_))) {
             self.close_picker();

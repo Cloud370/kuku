@@ -75,6 +75,10 @@ pub enum Error {
         available: u64,
     },
 
+    /// Missing Job or one outside the named Agent's scope.
+    #[error("no job '{id}' for agent '{agent}'")]
+    JobNotFound { agent: String, id: String },
+
     #[error("job '{0}' cleanup is unconfirmed and requires review")]
     JobCleanupReviewRequired(String),
 
@@ -157,6 +161,7 @@ impl Error {
             Error::OutputUnavailable(_) => "output_unavailable",
             Error::OutputQuotaExceeded { .. } => "output_quota_exceeded",
             Error::InterruptedOpenTool(_) => "interrupted_open_tool",
+            Error::JobNotFound { .. } => "job_not_found",
             Error::JobCleanupReviewRequired(_) => "job_cleanup_review_required",
             Error::SessionJobCleanupIncomplete(_) => "session_job_cleanup_incomplete",
             Error::PromptRender(_) => "internal",

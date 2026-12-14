@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{AgentStatus, AgentSummary, Target};
 
 use crate::keys::AgentDirection;
@@ -118,7 +119,7 @@ impl App {
             let title = self.pane().title.clone();
             self.select(address, true, title);
         } else {
-            self.confirmation("No previous Agent in this Session");
+            self.confirmation(ui().app_previous());
         }
     }
 
@@ -132,9 +133,22 @@ impl App {
         }
     }
 
+    pub(crate) fn agent_activity(&self, summary: &AgentSummary) -> Activity {
+        if self.service_status() != ServiceStatus::Connected {
+            return summary_activity(summary);
+        }
+        if summary.address == self.active.agent && self.pane().snapshot.is_some() {
+            self.pane().activity()
+        } else {
+            self.related_agents
+                .status(&summary.address)
+                .unwrap_or_else(|| summary_activity(summary))
+        }
+    }
+
     pub(crate) fn open_agents(&mut self) {
         if !self.pane().exists {
-            self.problem("Send the first prompt to establish a Session before switching Agents");
+            self.problem(ui().app_start_session());
             return;
         }
         self.picker(PickerKind::Agents, Vec::new());
@@ -172,25 +186,16 @@ impl App {
             choices.reserve(self.related_agents.roster().len() + 1);
             for summary in self.related_agents.roster() {
                 let current = summary.address == self.active.agent;
-                let activity = if service != ServiceStatus::Connected {
-                    summary_activity(summary)
-                } else if current && snapshot.is_some() {
-                    state.activity
-                } else {
-                    self.related_agents
-                        .status(&summary.address)
-                        .unwrap_or_else(|| summary_activity(summary))
-                };
-                let target = Target {
-                    workspace: self.workspace.clone(),
-                    session_id: self.active.session.clone(),
-                    agent: summary.address.clone(),
-                };
+                let activity = self.agent_activity(summary);
+                let target = self.target(&Address::new(
+                    self.active.session.clone(),
+                    summary.address.clone(),
+                ));
                 choices.push(agent_choice(summary, target, activity, current));
             }
             choices.push(Choice::new(
-                "Create Agent",
-                "Start with independent context",
+                ui().app_create(),
+                ui().app_independent(),
                 ChoiceKind::CreateAgent,
             ));
         }
@@ -205,8 +210,8 @@ impl App {
             );
         picker.problem = match (service, has_snapshot) {
             (ServiceStatus::Connected, _) => None,
-            (ServiceStatus::SetupRequired, _) => Some("Use /model to set up a model".into()),
-            (_, true) => Some(format!("{} · last observed state", service.label())),
+            (ServiceStatus::SetupRequired, _) => Some(ui().app_model_setup().into()),
+            (_, true) => Some(ui().app_last(service.label())),
             (_, false) if !picker.loading => Some(format!("{} · Ctrl+R", service.label())),
             _ => None,
         };
@@ -251,43 +256,39 @@ fn agent_choice(
 ) -> Choice {
     let mut label = format!("{} · {}", single_line(&summary.address), activity.label());
     if current {
-        label.push_str(" · Current");
+        label.push_str(&format!(" · {}", ui().label_current()));
     }
     let mut details = Vec::new();
     match summary.questions.len() {
         0 => {}
-        1 => label.push_str(" · Question pending"),
-        count => label.push_str(&format!(" · {count} questions")),
+        1 => label.push_str(&format!(" · {}", ui().service_question())),
+        count => label.push_str(&format!(" · {}", ui().service_questions(count))),
     }
     if let Some(request) = summary.questions.first() {
         details.push(single_line(&request.text));
     }
     if let Some(request) = &summary.permission {
-        label.push_str(" · Approval pending");
+        label.push_str(&format!(" · {}", ui().service_approval()));
         details.push(single_line(&request.summary));
     }
     if summary.pending_inputs > 0 {
-        label.push_str(&format!(" · {} queued", summary.pending_inputs));
+        label.push_str(&format!(" · {}", ui().shell_queue(summary.pending_inputs)));
     }
     if let Some((request, agent)) = summary.pending_delegations.first_key_value() {
-        let mut pending = format!(
-            "Delegated to {} · {}",
-            single_line(agent),
-            single_line(request)
-        );
+        let mut pending = ui().app_delegated(single_line(agent), single_line(request));
         if summary.pending_delegations.len() > 1 {
             pending.push_str(&format!(
-                " · +{} more",
-                summary.pending_delegations.len() - 1
+                " · {}",
+                ui().service_more(summary.pending_delegations.len() - 1)
             ));
         }
         details.push(pending);
     }
     if let Some(task) = &summary.admitted_task {
-        details.push(format!("Admitted: {}", single_line(task)));
+        details.push(ui().app_admitted(single_line(task)));
     }
     if let Some(task) = &summary.queued_task {
-        details.push(format!("Queued: {}", single_line(task)));
+        details.push(ui().app_task_queued(single_line(task)));
     }
     Choice::new(label, details.join(" · "), ChoiceKind::Agent { target })
 }
@@ -448,7 +449,7 @@ mod tests {
         ]);
         app.update(Update::WatchReconnecting(
             app.selection(),
-            "connection closed".into(),
+            kuku_client::Error::ObservationEnded,
         ));
         let state = snapshot(&app, 10, roster.clone());
         load(&mut app, state, Vec::new());
@@ -506,7 +507,7 @@ mod tests {
             } else {
                 app.update(Update::WatchReconnecting(
                     selection.clone(),
-                    "connection closed".into(),
+                    kuku_client::Error::ObservationEnded,
                 ));
             }
             assert!(app.related_agents.iter().next().is_none());
@@ -825,7 +826,7 @@ mod tests {
         assert_eq!("reviewer · Streaming reply · 1 queued", choice(&app).0);
         app.update(Update::WatchReconnecting(
             app.selection(),
-            "connection closed".into(),
+            kuku_client::Error::ObservationEnded,
         ));
         let (label, _, problem) = choice(&app);
         assert_eq!("reviewer · Waiting for model · 1 queued", label);

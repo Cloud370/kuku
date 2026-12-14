@@ -30,7 +30,7 @@ Public `GET /health` returns `ok: true` and the server build in `version`. Clien
 | `GET` | `/sessions/{id}/observe` | Follow committed entries and transient progress after a cursor |
 | `GET` | `/sessions/{id}/events` | Page through raw committed facts |
 | `GET` | `/sessions/{id}/outputs/{output_id}` | Read bounded retained tool output |
-| `GET` | `/sessions/{id}/jobs` | List the selected Agent's background Jobs |
+| `GET` | `/sessions/{id}/jobs` | List Session Jobs or filter by owner |
 | `GET` | `/sessions/{id}/jobs/{job_id}` | Inspect a Job and its available result |
 | `DELETE` | `/sessions/{id}/jobs/{job_id}` | Cancel a Job and return its terminal status |
 | `GET` | `/sessions/{id}/values` | List the selected Agent's named values |
@@ -192,9 +192,13 @@ Read a known tool output by its ID in `/outputs/{output_id}`, passing `workspace
 
 ## Background Jobs
 
-All Job routes require `workspace` and `agent` query parameters. `GET /sessions/{id}/jobs` returns `{ "jobs": [...] }` with metadata for the Agent's recent Jobs and all running Jobs. A Job lookup returns the snapshot directly, including the terminal `result` when available. Use `output_id`, when present, to read the retained command output through the output endpoint. An unknown Job ID or a Job belonging to another Agent returns `404` with `job_not_found`.
+Every Job route requires `workspace`. Authenticated hosts can use `GET /sessions/{id}/jobs` to browse the Session or add `agent` to restrict the list to one owner. The first page includes all running Jobs followed by up to 64 recent settled Jobs. Use a non-null `next_before` as `before` to retrieve earlier settled Jobs. Pages contain `jobs` ordered newest first in each group. Refresh the first page to see changes. Individual reads and cancellations require the owning `agent`. Model tools remain scoped to the caller. A Job lookup returns the snapshot directly, including the terminal `result` when available. Use `output_id`, when present, to read the retained command output through the output endpoint. An unknown Job ID or a Job belonging to another Agent returns `404` with `job_not_found`.
+
+Observation frames report the operations `job_started`, `job_output_published`, and `job_finished`. A host watching Agent activity can refresh its visible list without receiving peer tool results. Errors `job_not_found` and `job_not_active` carry the requested `agent` and `job_id` in the optional string map `parameters`. Use the code to select an explanation and keep `message` for diagnostics.
 
 The snapshot keeps the original display `title` across status changes. The `summary` describes the current execution state or terminal result.
+
+Host Job snapshots may include `command`, a bounded `CommandInvocation` with the original program and literal arguments or an explicitly selected shell and its command. Treat it like the owner’s tool input. Omit it for scripts and oversized invocations. Display it as data, never as an executable string. Model receipts and the Agent-scoped list do not include this extra field.
 
 `elapsed_ms` measures from dispatch. A live lookup shows the elapsed time at observation. A terminal lookup returns the measured duration through settlement when available. `started_at` and `finished_at` are event cursors. `timeout_ms` gives the original total lifetime when recorded. A Job that reached its deadline and confirmed cleanup has status `timed_out`.
 

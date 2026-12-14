@@ -144,13 +144,25 @@ fn command_and_model_lists_wrap_and_stay_above_the_composer() {
 
     app.pane_mut().draft.set_text("keep this draft".into());
     app.open_models();
-    press(&mut app, KeyCode::Up);
-    let buffer = frame(&mut app, 60);
-    assert!(
-        lines(&buffer)
-            .iter()
-            .any(|line| line.contains("›Set current model as default"))
+    let Some(Modal::Picker(p)) = &mut app.modal else {
+        panic!()
+    };
+    assert!(p.visible_choices().is_empty());
+    let model = serde_json::from_value(json!({"connection":"fixture","model":"one"})).unwrap();
+    p.set_results(
+        vec![crate::menu::Choice::new(
+            "one",
+            "fixture",
+            ChoiceKind::ModelRoute {
+                model: Box::new(model),
+                current: true,
+            },
+        )],
+        String::new(),
     );
+    let buffer = frame(&mut app, 60);
+    position(&buffer, "Alt+A Add");
+    position(&buffer, "Alt+X Remove");
     assert_eq!(
         position(&buffer, "Model route").1,
         position(&buffer, "Search models…").1
@@ -176,19 +188,22 @@ fn jobs_alias_preserves_arguments_through_completion_paste_and_execution() {
     assert_eq!("/jobs  cancel JOB-8", app.pane().draft.text());
     assert!(app.modal.is_none());
     press(&mut app, KeyCode::Enter);
-    assert!(
-        matches!(app.effects.last(), Some(Job::CancelBackground(selection, id))
-        if *selection == app.selection() && id == "JOB-8")
-    );
+    let check_preview = |app: &mut App, id: &str| {
+        assert!(
+            matches!(app.effects.last(),Some(Job::Browse(_,s,crate::jobs::background::Request::Preview{key,..})) if s==&app.selection() && key.id==id)
+        );
+        press(app, KeyCode::Esc);
+    };
+    check_preview(&mut app, "JOB-8");
     assert!(app.alias_hint.is_none());
 
     app.paste("/job cancel JOB-9");
     press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.effects.last(), Some(Job::CancelBackground(_, id)) if id == "JOB-9"));
+    check_preview(&mut app, "JOB-9");
     assert_eq!("/job → /jobs", app.alias_hint.take().unwrap().text);
     app.paste("/job cancel JOB-10");
     press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.effects.last(), Some(Job::CancelBackground(_, id)) if id == "JOB-10"));
+    check_preview(&mut app, "JOB-10");
     assert!(app.alias_hint.is_none());
 
     app.effects.clear();
@@ -335,8 +350,8 @@ fn composer_lists_keep_alignment_draft_selection_and_reading_position() {
         assert!(label.trim_end().width() <= 76 + usize::from(column));
         let menu_row = position(&suggestions, "Actions and Skills").1;
         let right = width - crate::theme::horizontal_gutter(width) - 1;
-        assert_eq!(suggestions[(right, menu_row)].bg, crate::theme::SURFACE);
-        assert_eq!(suggestions[(right, row)].bg, crate::theme::SURFACE);
+        assert_eq!(suggestions[(right, menu_row)].bg, crate::theme::INPUT);
+        assert_eq!(suggestions[(right, row)].bg, crate::theme::INPUT);
         assert!(
             suggestions[(column, row)]
                 .modifier
@@ -504,7 +519,7 @@ fn speed_uses_the_composer_and_applies_declared_tiers_without_probing() {
     action_picker(&mut app, "speed");
     press(&mut app, KeyCode::Enter);
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
-        if picker.kind == PickerKind::Speed && picker.kind.composer_anchored()));
+        if picker.kind == PickerKind::Speed && picker.kind.compact_list()));
     assert!(
         app.effects
             .iter()
@@ -593,7 +608,7 @@ fn custom_speed_can_be_saved_without_probing_and_then_applied() {
     action_picker(&mut app, "speed turbo");
     press(&mut app, KeyCode::Enter);
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
-        if picker.kind == PickerKind::CustomSpeed && picker.kind.composer_anchored()));
+        if picker.kind == PickerKind::CustomSpeed && picker.kind.compact_list()));
     assert!(
         app.effects
             .iter()
@@ -778,6 +793,8 @@ fn model_picker_explicit_default_action_requires_confirmation() {
         false,
         Ok(crate::model_default::test_plan(route)),
     ));
+    assert!(matches!(&app.modal, Some(Modal::Picker(picker)) if picker.choice_count()==0));
+    frame(&mut app, 100);
     assert!(matches!(&app.modal, Some(Modal::Picker(picker)) if picker.selected == 1));
     press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Enter);
@@ -821,7 +838,6 @@ fn model_picker_aligns_details_and_fits_the_account_and_route_markers() {
                 "ChatGPT · team-operations · ali***e@exa***.com · Current · Default",
             ),
             route("gpt-6.2-astra", "ChatGPT · other · sam***e@exa***.com"),
-            Choice::new("Set current model as default", "", ChoiceKind::Close),
         ],
     );
     let screen = frame(&mut app, 94);

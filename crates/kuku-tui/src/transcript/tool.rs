@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::borrow::Cow;
 
 use kuku_client::{HistoryEntry, HistoryKind};
@@ -19,6 +20,7 @@ use super::{Row, ToolDetails, append_bounded, body_inset, capped, render_rows};
 
 mod activity;
 mod command;
+pub(crate) use command::render_invocation;
 mod file_change;
 mod inspection;
 mod outcome;
@@ -321,7 +323,7 @@ impl Tool {
         }
         if recorded {
             return Some(super::message::render_compact_status(
-                "Ask user · requested",
+                ui().tool_asked(),
                 MUTED,
                 width,
             ));
@@ -332,8 +334,8 @@ impl Tool {
             return None;
         }
         let title = match self.state.outcome() {
-            Some(_) => "Ask user · Requested",
-            None => "Ask user",
+            Some(_) => ui().tool_requested(),
+            None => ui().tool_ask(),
         };
         Some(super::message::render_question(
             title,
@@ -376,7 +378,7 @@ impl Tool {
         if outcome.status != "ok"
             || outcome.exit_code.is_some_and(|code| code != 0)
             || outcome.attention
-            || self.observation().is_some_and(|value| value.attention)
+            || self.observation().is_some_and(Observation::attention)
         {
             return None;
         }
@@ -420,10 +422,10 @@ impl Tool {
             .filter(|value| value.is_for("list_agents"))?;
         Some(if let Some(agent) = observation.single_agent() {
             format!("Agent · {agent}")
-        } else if observation.detail.is_empty() {
-            observation.caption.clone()
+        } else if observation.detail().is_empty() {
+            observation.caption()
         } else {
-            format!("{}\n{}", observation.caption, observation.detail)
+            format!("{}\n{}", observation.caption(), observation.detail())
         })
     }
 
@@ -449,7 +451,7 @@ impl Tool {
             .and_then(|outcome| outcome.script.as_deref());
         let detail = match self.name() {
             "read_file" => self.file_caption(),
-            "query_session" | "list_agents" => self.session_caption().map(str::to_owned),
+            "query_session" | "list_agents" => self.session_caption(),
             "run_js" => script.map(|script| {
                 script
                     .inspection_preview()
@@ -496,7 +498,7 @@ impl Tool {
         let status = self.status_line().0.to_string();
         if let Some(caption) = self.session_caption() {
             let detail = self.session_detail();
-            let summary = join_details([caption, detail.as_str()]);
+            let summary = join_details([&caption, detail.as_str()]);
             return (title.into_owned(), shorten(&summary, 110));
         }
         let subject = if self.invocation().is_empty() {
@@ -581,16 +583,16 @@ impl Tool {
 
     fn render_agent_check(&self, width: usize) -> Option<Vec<Row>> {
         let (summary, color) = match self.state.outcome() {
-            None if self.name == "list_agents" => ("Listing agents".to_owned(), MODEL),
+            None if self.name == "list_agents" => (ui().tool_listing().to_owned(), MODEL),
             Some(outcome) if outcome.status == "ok" => {
                 let result = self.observation()?;
-                let color = if result.attention { WARNING } else { MUTED };
+                let color = if result.attention() { WARNING } else { MUTED };
                 (result.single_agent()?.to_owned(), color)
             }
             _ => return None,
         };
         let columns = width;
-        let caption = "Agent check · ";
+        let caption = &format!("{} · ", ui().tool_check())[..];
         let line = Line::from(vec![
             Span::styled(shorten(caption, columns), Style::new().fg(MUTED)),
             Span::styled(
@@ -609,7 +611,7 @@ impl Tool {
         if details == ToolDetails::GroupMember {
             let target = self.session_caption().map_or_else(
                 || caption.unwrap_or_else(|| single_line(cap(self.invocation(), MAX_LABEL_BYTES))),
-                |summary| join_details([self.invocation.as_str(), summary]),
+                |summary| join_details([self.invocation.as_str(), &summary]),
             );
             let action = self.title();
             let summary = (matches!(
@@ -634,8 +636,8 @@ impl Tool {
         }
         if !inspecting {
             if let Some(caption) = self.session_caption() {
-                let mut rows = self.render_header(width, inset, Some(caption));
-                let color = if self.observation().is_some_and(|value| value.attention) {
+                let mut rows = self.render_header(width, inset, Some(&caption));
+                let color = if self.observation().is_some_and(Observation::attention) {
                     WARNING
                 } else {
                     SURFACE_TEXT
@@ -681,7 +683,7 @@ impl Tool {
         if inspecting {
             self.render_arguments(&mut rows, width, inset);
             if self.session_caption().is_some() && !self.result().is_empty() {
-                rows.extend(render_preview("Raw result", MUTED, width, 1, inset));
+                rows.extend(render_preview(ui().tool_raw(), MUTED, width, 1, inset));
             }
         }
         if expanded {
@@ -725,9 +727,9 @@ impl Tool {
             return;
         }
         let label = if name.is_empty() {
-            "Requested arguments".to_owned()
+            ui().tool_args().to_owned()
         } else {
-            format!("Requested arguments · {name}")
+            ui().tool_request_args(name.to_string())
         };
         rows.extend(render_preview(&label, MUTED, width, 2, inset));
         rows.extend(render_preview(
@@ -764,31 +766,34 @@ impl Tool {
             .filter(|value| self.name.is_empty() || value.is_for(&self.name))
     }
 
-    fn session_caption(&self) -> Option<&str> {
+    fn session_caption(&self) -> Option<String> {
         let outcome = self
             .state
             .outcome()
             .filter(|outcome| outcome.status == "ok")?;
         if let Some(observation) = self.observation() {
-            return Some(&observation.caption);
+            return Some(observation.caption());
         }
         if !is_session_read(&self.name) {
             return None;
         }
         let fallback = if outcome.content.is_empty() {
-            "Result details unavailable"
+            ui().tool_details_unavailable()
         } else {
-            "Result available"
+            ui().tool_available()
         };
-        Some(fallback)
+        Some(fallback.to_owned())
     }
 
     fn session_detail(&self) -> String {
-        let detail = self.observation().map_or("", |value| value.detail.as_str());
+        let detail = self
+            .observation()
+            .map(Observation::detail)
+            .unwrap_or_default();
         if self.name == "list_agents" {
             detail.to_owned()
         } else {
-            join_details([self.invocation.as_str(), detail])
+            join_details([self.invocation.as_str(), &detail])
         }
     }
 
@@ -824,9 +829,9 @@ impl Tool {
         use kuku_client::ToolIoPhase;
         let (status, color) = self.state.label();
         let (status, color) = match self.io_phase {
-            Some(ToolIoPhase::WaitingForCapacity) => ("waiting for tool slot", WARNING),
-            Some(ToolIoPhase::WaitingForWorker) => ("waiting for I/O worker", WARNING),
-            Some(ToolIoPhase::ConfirmingAfterTimeout) => ("timed out · confirming", WARNING),
+            Some(ToolIoPhase::WaitingForCapacity) => (ui().tool_slot(), WARNING),
+            Some(ToolIoPhase::WaitingForWorker) => (ui().tool_io(), WARNING),
+            Some(ToolIoPhase::ConfirmingAfterTimeout) => (ui().tool_confirm(), WARNING),
             _ => (status, color),
         };
         let mut status = Line::from(Span::styled(
@@ -841,7 +846,7 @@ impl Tool {
             } else if let Some(signal) = command.and_then(command::CommandPreview::signal) {
                 status.extend(
                     Row::metric(
-                        " · signal ",
+                        format!(" · {} ", ui().tool_signal_label()),
                         signal.to_string(),
                         "",
                         TranscriptTone::Warning,
@@ -1007,35 +1012,35 @@ fn join_details<const N: usize>(parts: [&str; N]) -> String {
 
 pub(super) fn tool_title(name: &str) -> Cow<'_, str> {
     Cow::Borrowed(match name {
-        "" => "Tool",
-        "read_file" => "Read file",
-        "find_files" => "Find files",
-        "search_text" => "Search text",
-        "write_file" => "Write file",
-        "edit_file" => "Edit file",
-        "remove_file" => "Remove file",
-        "run_command" => "Run command",
-        "run_js" => "Run JavaScript",
-        "read_output" => "Read saved output",
-        "search_output" => "Search saved output",
-        "create_output" => "Start output",
-        "append_output" => "Append output",
-        "finish_output" => "Save output",
-        "save_value" => "Save value",
-        "list_values" => "List saved values",
-        "stat_file" => "Inspect file",
-        "fetch_url" => "Download URL",
-        "fetch_web" => "Fetch web page",
-        "query_session" => "Query Session",
-        "use_skill" => "Use skill",
-        "list_skills" => "List skills",
-        "search_skills" => "Search skills",
-        "agent" => "Run Agent",
-        "delegate" => "Delegate task",
-        "list_agents" => "List Agents",
-        "send_message" => "Send message",
-        "ask_user" => "Ask user",
-        "update_memory" => "Update memory",
+        "" => ui().actions_tool(),
+        "read_file" => ui().tool_read_file(),
+        "find_files" => ui().tool_find_files(),
+        "search_text" => ui().tool_search_text(),
+        "write_file" => ui().tool_write_file(),
+        "edit_file" => ui().tool_edit_file(),
+        "remove_file" => ui().tool_remove_file(),
+        "run_command" => ui().tool_command(),
+        "run_js" => ui().tool_run_js(),
+        "read_output" => ui().tool_read_output(),
+        "search_output" => ui().tool_search_output(),
+        "create_output" => ui().tool_start_output(),
+        "append_output" => ui().tool_append_output(),
+        "finish_output" => ui().tool_save_output(),
+        "save_value" => ui().tool_save_value(),
+        "list_values" => ui().tool_values(),
+        "stat_file" => ui().tool_stat(),
+        "fetch_url" => ui().tool_download(),
+        "fetch_web" => ui().tool_fetch(),
+        "query_session" => ui().tool_session(),
+        "use_skill" => ui().tool_use_skill(),
+        "list_skills" => ui().tool_skills(),
+        "search_skills" => ui().tool_search_skills(),
+        "agent" => ui().tool_run_agent(),
+        "delegate" => ui().tool_delegate(),
+        "list_agents" => ui().tool_list_agents(),
+        "send_message" => ui().shell_send(),
+        "ask_user" => ui().tool_ask(),
+        "update_memory" => ui().tool_memory(),
         name => return Cow::Owned(single_line(name)),
     })
 }
@@ -1054,10 +1059,9 @@ fn invocation(tool: &str, args: &Value) -> String {
     };
     if matches!(tool, "find_files" | "search_text") {
         return match (get("pattern"), get("path")) {
-            (Some(pattern), Some(path)) => format!(
-                "{} in {}",
+            (Some(pattern), Some(path)) => ui().tool_pattern(
                 cap(pattern, MAX_DETAIL_BYTES / 2),
-                cap(path, MAX_DETAIL_BYTES / 2)
+                cap(path, MAX_DETAIL_BYTES / 2),
             ),
             (Some(value), None) | (None, Some(value)) => capped(Some(value), MAX_DETAIL_BYTES),
             (None, None) => String::new(),

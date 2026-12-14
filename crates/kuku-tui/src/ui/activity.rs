@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -87,32 +88,32 @@ impl ObservedActivity {
     fn label(self) -> &'static str {
         match self {
             Self::Service(service) => service.label(),
-            Self::Sending => "Sending",
-            Self::PreparingFile => "Preparing file contents",
-            Self::WaitingFor(WaitKind::Permission) => "Waiting for approval",
-            Self::WaitingFor(WaitKind::Question) => "Waiting for answer",
-            Self::ModelFailed => "Model request failed",
-            Self::Compacting => "Compacting context",
-            Self::Agent(Activity::WaitingForModel) => "Waiting for model",
-            Self::Agent(Activity::Streaming) => "Replying",
-            Self::Agent(Activity::ToolArguments) => "Preparing tool call",
-            Self::Agent(Activity::RunningTools) => "Using tools",
-            Self::Agent(Activity::Stopped) => "Turn stopped",
-            Self::Agent(Activity::RetryingModel) => "Retrying",
+            Self::Sending => ui().delivery_sending(),
+            Self::PreparingFile => ui().shell_file_content(),
+            Self::WaitingFor(WaitKind::Permission) => ui().shell_waiting_approval(),
+            Self::WaitingFor(WaitKind::Question) => ui().shell_waiting_answer(),
+            Self::ModelFailed => ui().shell_failed(),
+            Self::Compacting => ui().shell_compacting(),
+            Self::Agent(Activity::WaitingForModel) => ui().activity_model(),
+            Self::Agent(Activity::Streaming) => ui().shell_replying(),
+            Self::Agent(Activity::ToolArguments) => ui().shell_preparing_call(),
+            Self::Agent(Activity::RunningTools) => ui().shell_tools(),
+            Self::Agent(Activity::Stopped) => ui().shell_turn_stop(),
+            Self::Agent(Activity::RetryingModel) => ui().shell_retrying(),
             Self::Agent(activity) => activity.label(),
         }
     }
 
     fn short_label(self) -> &'static str {
         match self {
-            Self::Agent(Activity::WaitingForModel) => "Model wait",
-            Self::Agent(Activity::ToolArguments) => "Preparing call",
-            Self::PreparingFile => "Preparing file",
-            Self::WaitingFor(WaitKind::Permission) => "Need approval",
-            Self::WaitingFor(WaitKind::Question) => "Need answer",
-            Self::ModelFailed => "Model failed",
-            Self::Agent(Activity::Stopped) => "Stopped",
-            Self::Compacting => "Compacting",
+            Self::Agent(Activity::WaitingForModel) => ui().shell_model_wait(),
+            Self::Agent(Activity::ToolArguments) => ui().shell_call_short(),
+            Self::PreparingFile => ui().shell_file_short(),
+            Self::WaitingFor(WaitKind::Permission) => ui().shell_approval_short(),
+            Self::WaitingFor(WaitKind::Question) => ui().shell_answer_short(),
+            Self::ModelFailed => ui().shell_failed_short(),
+            Self::Agent(Activity::Stopped) => ui().activity_stopped(),
+            Self::Compacting => ui().shell_compacting_short(),
             status => status.label(),
         }
     }
@@ -193,7 +194,7 @@ impl ToolActivity {
                 return Some((
                     request,
                     Self {
-                        label: "Waiting for",
+                        label: ui().shell_waiting_for(),
                         target,
                         waiting_target: true,
                         waiting_io: false,
@@ -217,23 +218,23 @@ impl ToolActivity {
             )
         );
         let label = match (phase, name) {
-            (Some(ToolIoPhase::WaitingForCapacity), _) => "Waiting for tool slot",
-            (Some(ToolIoPhase::WaitingForWorker), _) => "Waiting for I/O worker",
-            (Some(ToolIoPhase::ConfirmingAfterTimeout), _) => "I/O timed out · confirming",
-            (_, "wait_job") => "Waiting for",
-            (Some(ToolIoPhase::Executing), "write_file") => "Writing file",
-            (Some(ToolIoPhase::Executing), "edit_file") => "Editing file",
-            (Some(ToolIoPhase::Executing), "read_file") => "Reading file",
-            (Some(ToolIoPhase::Executing), "read_output") => "Reading saved output",
-            (Some(ToolIoPhase::Executing), "search_output") => "Searching saved output",
-            (Some(ToolIoPhase::Executing), "run_command") => "Running command",
-            (Some(ToolIoPhase::Executing), "run_js") => "Running script",
-            (Some(ToolIoPhase::Executing), _) => "Working on files",
-            (_, "write_file") => "Starting write",
-            (_, "edit_file") => "Starting edit",
-            (_, "read_file" | "read_output" | "search_output") => "Starting read",
-            (_, "run_command") => "Starting command",
-            (_, "run_js") => "Starting script",
+            (Some(ToolIoPhase::WaitingForCapacity), _) => ui().shell_slot(),
+            (Some(ToolIoPhase::WaitingForWorker), _) => ui().shell_io(),
+            (Some(ToolIoPhase::ConfirmingAfterTimeout), _) => ui().shell_timeout(),
+            (_, "wait_job") => ui().shell_waiting_for(),
+            (Some(ToolIoPhase::Executing), "write_file") => ui().shell_writing(),
+            (Some(ToolIoPhase::Executing), "edit_file") => ui().shell_editing(),
+            (Some(ToolIoPhase::Executing), "read_file") => ui().shell_reading(),
+            (Some(ToolIoPhase::Executing), "read_output") => ui().shell_read_output(),
+            (Some(ToolIoPhase::Executing), "search_output") => ui().shell_search_output(),
+            (Some(ToolIoPhase::Executing), "run_command") => ui().shell_command(),
+            (Some(ToolIoPhase::Executing), "run_js") => ui().shell_script(),
+            (Some(ToolIoPhase::Executing), _) => ui().shell_files(),
+            (_, "write_file") => ui().shell_start_write(),
+            (_, "edit_file") => ui().shell_start_edit(),
+            (_, "read_file" | "read_output" | "search_output") => ui().shell_start_read(),
+            (_, "run_command") => ui().shell_start_command(),
+            (_, "run_js") => ui().shell_start_script(),
             _ => return None,
         };
         Some((
@@ -259,7 +260,7 @@ impl ToolActivity {
                 &self.target
             };
             let full = format!("{} {target}", self.label);
-            let short = format!("Wait {target}");
+            let short = ui().shell_wait_target(target);
             if full.width() <= room {
                 full
             } else {
@@ -361,7 +362,8 @@ impl ActivityFrame {
         let left = elapsed
             .as_ref()
             .map_or(width, |elapsed| width - elapsed.width() - 1);
-        let mut line = motion::thinking_label(&shorten("Thinking", left), self.text_step);
+        let mut line =
+            motion::thinking_label(&shorten(ui().activity_thinking(), left), self.text_step);
         let room = left.saturating_sub(line.width() + 2);
         if room >= 4 && !self.thinking.is_empty() {
             line.push_span(Span::styled(
@@ -433,19 +435,20 @@ pub(super) fn render_heading(
         ObservedActivity::ModelFailed
             | ObservedActivity::Agent(Activity::Stopped | Activity::Interrupted | Activity::Failed)
     );
+    let t = ui();
     let next_action =
         if terminal_status && !delivery_visible && !run_control_visible && app.available() {
             match app.run_control() {
                 Some(crate::contextual::ContextControl::ReviewBlocked { .. }) => {
-                    Some("View blocked tool".to_owned())
+                    Some((t.shell_blocked(), t.shell_blocked()))
                 }
-                _ if app.can_continue() => Some("Enter continue".to_owned()),
+                _ if app.can_continue() => Some((t.hint_continue(), t.hint_continue())),
                 _ if matches!(
                     app.pane().activity(),
                     Activity::Stopped | Activity::Interrupted | Activity::Failed
                 ) =>
                 {
-                    Some("Send a new message".to_owned())
+                    Some((t.shell_new_message(), t.shell_send()))
                 }
                 _ => None,
             }
@@ -459,7 +462,7 @@ pub(super) fn render_heading(
             (tool.desired_width() + 3).clamp(PHASE_SLOT, PHASE_SLOT + 22)
         })
         .max(frame.status.label().width() + 3);
-    let phase_desired = next_action.as_ref().map_or(phase_desired, |action| {
+    let phase_desired = next_action.map_or(phase_desired, |(action, _)| {
         phase_desired.max(frame.status.label().width() + 3 + 3 + action.width())
     });
     // A healthy send has no delivery row until committed or uncertain. Keep
@@ -475,7 +478,7 @@ pub(super) fn render_heading(
     // While submission feedback consumes its own slot, let the execution
     // phase shorten a little further to retain a usable recipient badge. A
     // 36-column terminal has only 31 cells inside the composer border: the
-    // compact "Model wait" phase, recipient, and Sending all fit there.
+    // compact model wait phase, recipient, and Sending all fit there.
     let minimum_phase = if send_feedback_width > 0 {
         MIN_PHASE_SLOT.min(core_room.saturating_sub(MIN_RECIPIENT_SLOT + gap).max(10))
     } else {
@@ -498,17 +501,14 @@ pub(super) fn render_heading(
     let recipient_width = recipient.map_or(0, |_| recipient_room + gap);
     let phase_width = (core_room - recipient_width).min(phase_desired);
     let core_width = phase_width + recipient_width;
-    let feedback_limit = width
-        .saturating_sub(core_width + 1)
-        .min((width / 3).max(send_feedback_width))
-        .min(FEEDBACK_LIMIT);
+    let feedback_limit = width.saturating_sub(core_width + 1).min(FEEDBACK_LIMIT);
     let feedback =
         app.displayed_statusline()
             .composer_feedback(app, feedback_limit, delivery_visible);
     let left_width = width - feedback.as_ref().map_or(0, |feedback| feedback.width() + 1);
 
     let key = Shortcut::CYCLE_THINKING.label;
-    let action = " think";
+    let action = format!(" {}", t.shell_think_key());
     let key_width = gap + key.width() + action.width();
     let show_thinking = left_width >= core_width + key_width
         && app.modal.is_none()
@@ -530,13 +530,8 @@ pub(super) fn render_heading(
     let label = frame.status.label();
     let status = if let Some(tool) = &frame.tool {
         tool.label(label_room)
-    } else if let Some(action) = &next_action {
+    } else if let Some((action, short_action)) = next_action {
         let normal = format!("{label} · {action}");
-        let short_action = if action == "Send a new message" {
-            "Send message"
-        } else {
-            action
-        };
         let short = format!("{} · {short_action}", frame.status.short_label());
         if normal.width() <= label_room {
             normal
@@ -573,14 +568,17 @@ pub(super) fn render_heading(
     let recipient_hit = recipient.map(|name| {
         let name = single_line(name);
         let suffix = " ▾";
-        let long_prefix = "Send to ";
-        let prefix = if long_prefix.len() + name.width() + suffix.width() <= recipient_room {
-            long_prefix
-        } else {
-            "To "
-        };
-        let name = shorten_middle(&name, recipient_room - prefix.len() - suffix.width());
-        let label = format!("{prefix}{name}{suffix}");
+        let prefix =
+            if t.shell_recipient().width() + 1 + name.width() + suffix.width() <= recipient_room {
+                t.shell_recipient()
+            } else {
+                t.shell_recipient_short()
+            };
+        let name = shorten_middle(
+            &name,
+            recipient_room.saturating_sub(prefix.width() + 1 + suffix.width()),
+        );
+        let label = format!("{prefix} {name}{suffix}");
         let start = phase_width + gap;
         let end = start + label.width();
         line.push_span(FIELD_GAP);
@@ -608,7 +606,7 @@ pub(super) fn render_heading(
                 .elapsed
                 .filter(|_| frame.status.clock_runs())
                 .map_or_else(String::new, |seconds| {
-                    format!("Turn {}", format_elapsed(Duration::from_secs(seconds)))
+                    ui().shell_turn(format_elapsed(Duration::from_secs(seconds)))
                 }),
         };
         let metric = shorten(&metric, METER_SLOT);

@@ -278,9 +278,9 @@ impl Transcript {
                 return Shortcut::DETAILS.label.to_owned();
             }
             let action = if self.details_can_expand() {
-                "show"
+                crate::i18n::ui().history_open_tools()
             } else {
-                "hide"
+                crate::i18n::ui().history_close_tools()
             };
             format!("{} {action}", Shortcut::DETAILS.label)
         });

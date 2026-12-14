@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{OutputChunk, OutputStream};
 use ratatui::style::{Color, Style};
 use ratatui::text::Line;
@@ -174,7 +175,7 @@ impl OutputViewer {
         lines.extend(self.output_lines(width));
         if self.loading {
             lines.push(Line::styled(
-                "Reading saved output…",
+                ui().service_read_output(),
                 Style::default().fg(MUTED),
             ));
         }
@@ -233,35 +234,35 @@ impl OutputViewer {
             return Line::styled(crate::text::single_line(error), Style::default().fg(ERROR));
         }
         let exit = if self.previous.is_some() {
-            "Back"
+            ui().setup_back()
         } else {
-            "Close"
+            ui().actions_close()
         };
         let Some(chunk) = &self.chunk else {
             let name = if self.tool.output_id.is_some() {
-                "S Name · "
+                &format!("{} · ", ui().service_output_name())[..]
             } else {
                 ""
             };
             return Line::styled(
-                format!(
-                    "{name}{}/{} Scroll · {} {exit}",
+                ui().service_output_scroll(
+                    name.to_string(),
                     Shortcut::PAGE_UP.label,
                     Shortcut::PAGE_DOWN.label,
                     Shortcut::ESCAPE.label,
+                    exit.to_string(),
                 ),
                 Style::default().fg(MUTED),
             );
         };
         Line::styled(
-            format!(
-                "{} · {} Name · {}/{} · {} Refresh · {} {exit}",
+            ui().service_output_keys(
                 page_caption(chunk),
                 Shortcut::NAME_OUTPUT.label,
-                Shortcut::PAGE_UP.label,
-                Shortcut::PAGE_DOWN.label,
+                format!("{}/{}", Shortcut::PAGE_UP.label, Shortcut::PAGE_DOWN.label),
                 Shortcut::REFRESH_OUTPUT.label,
                 Shortcut::ESCAPE.label,
+                exit.to_string(),
             ),
             Style::default().fg(ACCENT),
         )
@@ -272,7 +273,7 @@ impl OutputViewer {
     }
 }
 
-fn stream_style(stream: OutputStream) -> Style {
+pub(crate) fn stream_style(stream: OutputStream) -> Style {
     Style::default().fg(match stream {
         OutputStream::Stdout => Color::Reset,
         OutputStream::Stderr => WARNING,
@@ -280,20 +281,17 @@ fn stream_style(stream: OutputStream) -> Style {
 }
 
 fn page_caption(chunk: &OutputChunk) -> String {
-    let mut text = format!(
-        "{}–{} / {} bytes",
-        chunk.offset, chunk.next_offset, chunk.total_bytes
-    );
+    let mut text = ui().service_range(chunk.offset, chunk.next_offset, chunk.total_bytes);
     if chunk.capture_truncated {
-        text.push_str(" · capture truncated");
+        text.push_str(&format!(" · {}", ui().service_truncated()));
     }
     if chunk.cleanup_incomplete {
-        text.push_str(" · cleanup incomplete");
+        text.push_str(&format!(" · {}", ui().service_incomplete_cleanup()));
     } else if !chunk.complete {
-        text.push_str(" · capturing");
+        text.push_str(&format!(" · {}", ui().service_capturing()));
     }
     if chunk.lossy_utf8 {
-        text.push_str(" · decoding replaced bytes");
+        text.push_str(&format!(" · {}", ui().service_replaced()));
     }
     text
 }

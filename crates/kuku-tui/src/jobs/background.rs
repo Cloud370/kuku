@@ -1,0 +1,141 @@
+//! Read-only host projections. Selection changes can abort these operations.
+//! Cancellation takes a separate, non-abortable path.
+
+use crate::output::OUTPUT_PAGE_BYTES;
+use kuku_client::{Client, Error, JobPage, JobSnapshot, OutputChunk, Target};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Key {
+    pub(crate) agent: String,
+    pub(crate) id: String,
+}
+
+impl Key {
+    pub(crate) fn of(job: &JobSnapshot) -> Self {
+        Self {
+            agent: job.agent.clone(),
+            id: job.id.clone(),
+        }
+    }
+    pub(crate) fn matches(&self, job: &JobSnapshot) -> bool {
+        self.agent == job.agent && self.id == job.id
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Range {
+    Tail,
+    Before(u64),
+    From(u64),
+}
+
+#[derive(Debug)]
+pub(crate) enum Request {
+    List {
+        current: bool,
+        before: Option<u64>,
+    },
+    Preview {
+        key: Key,
+        console: bool,
+        range: Range,
+        known: Option<(String, u64)>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct Preview {
+    pub(crate) job: JobSnapshot,
+    pub(crate) output: Result<Option<OutputChunk>, Error>,
+    pub(crate) unchanged: bool,
+}
+
+pub(crate) enum Response {
+    List(JobPage),
+    Preview(Box<Preview>),
+}
+
+pub(crate) fn console(job: &JobSnapshot) -> Option<&str> {
+    let id = job.result.as_ref()?.structured.as_ref()?["console_output_ref"]["id"].as_str()?;
+    (Some(id) != job.output_id.as_deref()).then_some(id)
+}
+
+impl Request {
+    pub(crate) async fn read(self, client: &Client, mut target: Target) -> Result<Response, Error> {
+        match self {
+            Self::List { current, before } => {
+                let owner = current.then_some(target.agent.as_str());
+                let page = client
+                    .jobs(&target.workspace, &target.session_id, owner, before)
+                    .await?;
+                if current && page.jobs.iter().any(|j| j.agent != target.agent) {
+                    return Err(Error::Protocol("unexpected Job owner".into()));
+                }
+                Ok(Response::List(page))
+            }
+            Self::Preview {
+                key,
+                console: alternate,
+                range,
+                known,
+            } => {
+                target.agent.clone_from(&key.agent);
+                let job = client.job(&target, &key.id).await?;
+                if !key.matches(&job) {
+                    return Err(Error::Protocol("unexpected Job identity".into()));
+                }
+                let output_id = if alternate {
+                    console(&job)
+                } else {
+                    job.output_id.as_deref()
+                };
+                let unchanged = known.is_some_and(|(id, bytes)| {
+                    Some(id.as_str()) == output_id
+                        && job.output_bytes == Some(bytes)
+                        && job.finished_at.is_none()
+                });
+                let output = match output_id {
+                    Some(id) if !unchanged => {
+                        read_page(client, &target, id, range, job.output_bytes)
+                            .await
+                            .map(Some)
+                    }
+                    _ => Ok(None),
+                };
+                Ok(Response::Preview(Box::new(Preview {
+                    job,
+                    output,
+                    unchanged,
+                })))
+            }
+        }
+    }
+}
+
+async fn read_page(
+    client: &Client,
+    target: &Target,
+    id: &str,
+    range: Range,
+    bytes: Option<u64>,
+) -> Result<OutputChunk, Error> {
+    let page = OUTPUT_PAGE_BYTES as u64;
+    let (offset, limit) = match range {
+        Range::Tail => (bytes.unwrap_or_default().saturating_sub(page), page),
+        Range::Before(end) => (end.saturating_sub(page), end.min(page)),
+        Range::From(start) => (start, page),
+    };
+    let mut chunk = client.output(target, id, offset, limit as usize).await?;
+    if matches!(range, Range::Tail)
+        && chunk.has_more
+        && chunk.total_bytes.saturating_sub(page) > offset
+    {
+        chunk = client
+            .output(target, id, chunk.total_bytes - page, OUTPUT_PAGE_BYTES)
+            .await?;
+    }
+    if chunk.output_id != id {
+        return Err(Error::Protocol("unexpected output identity".into()));
+    }
+    Ok(chunk)
+}

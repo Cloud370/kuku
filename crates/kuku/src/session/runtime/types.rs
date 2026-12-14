@@ -91,6 +91,15 @@ impl JobResult {
     }
 }
 
+/// Bounded host view of the Session's background executions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobPage {
+    /// Active Jobs on the first page, then settled Jobs from newest to oldest.
+    pub jobs: Vec<JobSnapshot>,
+    /// Exclusive registration cursor for the next page of settled Jobs.
+    pub next_before: Option<u64>,
+}
+
 /// Session-scoped handle and status for an execution's background lifetime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobSnapshot {
@@ -109,6 +118,9 @@ pub struct JobSnapshot {
     /// Display title captured when the execution moved into the background.
     #[serde(default)]
     pub title: String,
+    /// Original invocation for the host, absent for scripts or large inputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<crate::execution::CommandInvocation>,
     /// Monotonic time since dispatch when queried live, or measured time through settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,

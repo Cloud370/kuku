@@ -60,7 +60,7 @@ pub use turns::{HistoryPoint, TurnIndex};
 pub use types::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning,
     ContextUsage, CostTotals, DelegationStatus, IfUnanswered, Input, InputSource, InputStatus,
-    InputTiming, JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample,
+    InputTiming, JobPage, JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample,
     PendingInput, QuestionRequest, Receipt, RuntimeLimits, SessionCostSummary, SessionOptions,
     TurnSummary, UsageTotals, Withdrawal, WorkspaceIoLimits,
 };

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{Acknowledgement, Action, Command, Error, InputStatus, Target, Timing, new_id};
 
 use crate::jobs::Job;
@@ -37,11 +38,11 @@ impl App {
             return;
         }
         if self.pane().value_saving {
-            self.problem("Wait for the current save");
+            self.problem(ui().app_wait_save());
             return;
         }
         if self.pane().sending {
-            self.problem("Wait for the current submission's receipt before retrying it");
+            self.problem(ui().app_wait_receipt());
             return;
         }
         let target = self.target(&self.active);
@@ -50,11 +51,11 @@ impl App {
                 && matches!(item.command.action, Action::Send { .. })
                 && !matches!(item.stage, PendingStage::Rejected(_))
         }) {
-            self.problem("Check the previous send with delivery recovery · draft kept");
+            self.problem(ui().app_check_send());
             return;
         }
         if self.send_route_is_updating() {
-            self.problem("Wait for model settings · draft kept");
+            self.problem(ui().app_model_pending());
             return;
         }
         let change = self.send_route_change();
@@ -62,7 +63,7 @@ impl App {
             if let Some(change) = change {
                 self.review_send_route(timing, change);
             } else {
-                self.problem("The model selection changed · draft kept");
+                self.problem(ui().app_model_changed());
             }
             return;
         }
@@ -111,7 +112,7 @@ impl App {
             &action
             && self.request_reply_pending(&address, request_id)
         {
-            self.problem("A reply to this request is already pending");
+            self.problem(ui().app_answer_pending());
             return;
         }
         let command = Command {
@@ -509,6 +510,7 @@ mod tests {
         app.update(Update::Sent(
             command.command_id.clone(),
             Err(Error::Service {
+                parameters: Default::default(),
                 status: 409,
                 code: "input_not_queued".into(),
                 error_message: "Input has already been accepted".into(),
@@ -582,6 +584,7 @@ mod tests {
         app.update(Update::Sent(
             first.command_id.clone(),
             Err(Error::Service {
+                parameters: Default::default(),
                 status: 400,
                 code: "model_configuration".into(),
                 error_message: "Unknown model".into(),
@@ -628,13 +631,13 @@ impl PendingStage {
 
     pub(crate) fn label(&self) -> &str {
         match self {
-            Self::Saving => "Saving send",
-            Self::Sending => "Sending",
-            Self::Checking => "Checking receipt",
-            Self::Unknown(_) => "Receipt unconfirmed",
-            Self::Missing => "No server receipt",
-            Self::Rejected(_) => "Rejected",
-            Self::Discarding => "Discarding",
+            Self::Saving => ui().receipt_saving(),
+            Self::Sending => ui().delivery_sending(),
+            Self::Checking => ui().delivery_checking(),
+            Self::Unknown(_) => ui().delivery_unconfirmed(),
+            Self::Missing => ui().receipt_no_receipt(),
+            Self::Rejected(_) => ui().memory_rejected(),
+            Self::Discarding => ui().receipt_discarding(),
         }
     }
 }
@@ -688,7 +691,7 @@ impl App {
                     }
                 }
             }
-            self.message("Dismissed rejected command");
+            self.message(ui().receipt_dismissed());
         } else if self.require_service() {
             if let Some(item) = self.pending.get_mut(id).filter(|item| {
                 matches!(item.stage, PendingStage::Missing)
@@ -718,9 +721,7 @@ impl App {
                 let images = draft_images.clone();
                 self.select(address, true, String::new());
                 self.pane_mut().restore_draft_images(&text, images);
-                self.message(
-                    "Copied replacement to draft · delivery recovery keeps the saved edit",
-                );
+                self.message(ui().receipt_copied());
                 return;
             }
         }
@@ -750,7 +751,7 @@ impl App {
                 pane.restore_draft_images(&text, images);
             }
             pane.restore_values(values);
-            self.message("Restored rejected text to draft");
+            self.message(ui().receipt_restored());
         }
     }
 
@@ -760,7 +761,7 @@ impl App {
             Ok(()) => {
                 if let Some(item) = self.pending.get_mut(&id) {
                     item.stage = if self.connecting || self.connection_problem.is_some() {
-                        PendingStage::Unknown("Saved while reconnecting".into())
+                        PendingStage::Unknown(ui().receipt_saved().into())
                     } else {
                         PendingStage::Sending
                     };
@@ -805,7 +806,7 @@ impl App {
                         }
                     }
                 }
-                self.message("Discarded saved command");
+                self.message(ui().receipt_discarded());
             }
             Err(error) => self.command_failed(id, error, false),
         }
@@ -864,14 +865,14 @@ impl App {
             Ok(None) => {
                 if let Some(item) = self.pending.get_mut(id) {
                     item.stage = PendingStage::Missing;
-                    self.message("No receipt found · use delivery recovery to retry or discard");
+                    self.message(ui().receipt_missing());
                 }
             }
             Err(error) => {
                 if let Some(item) = self.pending.get_mut(id) {
-                    item.stage = PendingStage::Unknown(error.to_string());
+                    item.stage = PendingStage::Unknown(crate::feedback::message(&error));
                 }
-                self.problem(format!("Check receipt · {error} · delivery recovery"));
+                self.problem(ui().receipt_lookup(crate::feedback::message(&error)));
             }
         }
         self.update_pending_delivery(id);
@@ -885,15 +886,13 @@ impl App {
         let address = Address::from_target(&item.command.target);
         let rejected = error.definitively_rejected();
         let clear = rejected || save_failure;
-        let problem = error.to_string();
+        let problem = crate::feedback::message(&error);
         if !save_failure
             && address == self.active
             && matches!(error, Error::Transport(_))
             && self.panes.get(&address).is_some_and(|pane| !pane.exists)
         {
-            self.connection_problem = Some(format!(
-                "Service connection · {problem} · Ctrl+R to reconnect"
-            ));
+            self.connection_problem = Some(ui().receipt_offline(problem.to_string()));
         }
         let mut restored = false;
         if let Some(pane) = self.panes.get_mut(&address) {
@@ -942,16 +941,16 @@ impl App {
             self.update_pending_delivery(id);
         }
         let recovery = if restored {
-            "Draft restored"
+            ui().receipt_draft()
         } else {
-            "Use delivery recovery"
+            ui().receipt_recovery()
         };
         self.problem(format!(
             "{recovery} · {} · {problem}",
             if save_failure {
-                "Client storage"
+                ui().receipt_storage()
             } else {
-                "Command"
+                ui().tool_command_label()
             }
         ));
         if address == self.active {
@@ -994,7 +993,7 @@ impl App {
                     self.begin_observing();
                 }
                 if active && original_message.is_some() {
-                    self.confirmation("Original branch saved · Open Messages");
+                    self.confirmation(ui().receipt_branch());
                 }
                 self.record_input_history(
                     id.to_owned(),
@@ -1002,7 +1001,7 @@ impl App {
                 );
             }
             Action::CreateAgent { .. } => {
-                self.message(format!("Agent {} created", address.agent));
+                self.message(ui().receipt_created(address.agent.as_str()));
                 if item.origin == Some(self.generation)
                     && address.session == self.active.session
                     && self.modal.is_none()
@@ -1011,7 +1010,7 @@ impl App {
                     self.select(address, true, title);
                 }
             }
-            Action::SetContextLimit { .. } => self.message("Context input limit updated"),
+            Action::SetContextLimit { .. } => self.message(ui().receipt_limit()),
             Action::Configure { config } => {
                 let route_changed = self
                     .panes
@@ -1027,7 +1026,7 @@ impl App {
                     }
                 }
                 if active && route_changed {
-                    self.message("Settings saved for the next safe model boundary");
+                    self.message(ui().receipt_settings());
                 }
             }
             Action::ReplyPermission { request_id, .. } => {
@@ -1037,12 +1036,12 @@ impl App {
                     pane.note_permission_change(ack.receipt.event_id, Some("permission_replied"));
                 }
                 self.invalidate_replied_approval(&address, &request_id);
-                self.confirmation("Reply received");
+                self.confirmation(ui().receipt_reply());
             }
             Action::ReplyQuestion { request_id, .. } => {
                 self.questions.drafts.remove(&(target, request_id.clone()));
                 self.close_questions(&address, Some(&request_id), ack.receipt.event_id);
-                self.confirmation(format!("Reply received · {}", address.agent));
+                self.confirmation(ui().receipt_replied(address.agent));
                 if !active && self.active.session == address.session {
                     self.refresh();
                 }
@@ -1079,10 +1078,10 @@ impl App {
                         .acknowledge_withdrawal(&input_command_id, ack.status);
                 }
                 let message = match ack.status {
-                    Some(InputStatus::Accepted) => "Input has already been accepted",
-                    Some(InputStatus::Queued) => "Input is still queued",
-                    Some(InputStatus::Withdrawn) => "Removed from queue",
-                    None => "Queue removal confirmed",
+                    Some(InputStatus::Accepted) => ui().receipt_accepted(),
+                    Some(InputStatus::Queued) => ui().receipt_queued(),
+                    Some(InputStatus::Withdrawn) => ui().delivery_removed(),
+                    None => ui().receipt_confirmed(),
                 };
                 self.message(message);
             }
@@ -1105,16 +1104,16 @@ impl App {
                 );
                 pane.deliveries.receipt(&ack, &text, timing, true);
                 self.confirmation(match ack.status {
-                    Some(InputStatus::Accepted) => "Replacement accepted",
-                    Some(InputStatus::Withdrawn) => "Replacement removed from queue",
-                    Some(InputStatus::Queued) | None => "Queued input replaced",
+                    Some(InputStatus::Accepted) => ui().receipt_replacement(),
+                    Some(InputStatus::Withdrawn) => ui().receipt_replacement_gone(),
+                    Some(InputStatus::Queued) | None => ui().receipt_replaced(),
                 });
             }
             Action::RewindMessage { .. } | Action::HistoryJump { .. } => {
                 if active {
                     self.refresh_rewind_history(ack.receipt.event_id);
                     if ack.warnings.is_empty() {
-                        self.confirmation("Conversation switched · Open Messages for branches");
+                        self.confirmation(ui().receipt_branch_switched());
                     } else {
                         self.problem(ack.warnings.join(" · "));
                     }
@@ -1125,22 +1124,21 @@ impl App {
                     if !ack.warnings.is_empty() {
                         self.problem(ack.warnings.join(" · "));
                     } else if let kuku_client::MemoryAction::SetMode { mode, .. } = action {
-                        self.confirmation(format!(
-                            "Project memory · {}",
-                            crate::interaction::memory::mode_label(mode)
-                        ));
+                        self.confirmation(
+                            ui().receipt_memory(crate::interaction::memory::mode_label(mode)),
+                        );
                     }
                 }
             }
             Action::Compact | Action::RestoreContext => {}
             Action::ReviewJobCleanup { job_id } => {
                 if active {
-                    self.confirmation(format!("{job_id} cleanup reviewed"));
+                    self.confirmation(ui().receipt_reviewed(job_id.to_string()));
                 }
             }
             Action::Advance => {
                 if active && !self.notice.as_ref().is_some_and(|notice| notice.error) {
-                    self.confirmation("Continue request received");
+                    self.confirmation(ui().receipt_continue());
                 }
             }
             Action::Cancel { execution_id } | Action::Interrupt { execution_id } => {

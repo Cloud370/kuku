@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kuku_client::{IfUnanswered, QuestionRequest, Target};
@@ -23,19 +24,19 @@ pub(super) struct QuestionPanel {
 
 fn status(request: &QuestionRequest, now_ms: u64) -> (String, Option<Duration>) {
     match request.if_unanswered {
-        IfUnanswered::Wait => ("Decision required".into(), None),
-        IfUnanswered::Skip => ("Optional · no delay".into(), None),
+        IfUnanswered::Wait => (ui().ask_required().into(), None),
+        IfUnanswered::Skip => (ui().ask_optional().into(), None),
         IfUnanswered::UseFirst => {
             let left = request
                 .deadline_ms
                 .unwrap_or_default()
                 .saturating_sub(now_ms);
             if left == 0 {
-                return ("Option 1 may apply".into(), None);
+                return (ui().ask_fallback().into(), None);
             }
             let seconds = left.div_ceil(1000);
             (
-                format!("Option 1 in {seconds}s"),
+                ui().ask_expiry(seconds),
                 Some(Duration::from_millis((left - 1) % 1000 + 1)),
             )
         }
@@ -63,16 +64,16 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
     let pending = app.open_questions().count();
     let open = position < pending;
     let (state, tick) = if app.pane().request_state_unconfirmed() {
-        ("Checking status".to_owned(), None)
+        (ui().ask_checking().to_owned(), None)
     } else if !open {
         let state = if prompt.is_some_and(|prompt| prompt.editor.text().is_empty()) {
-            "Closed"
+            ui().ask_closed()
         } else {
-            "Closed · draft kept"
+            ui().ask_kept()
         };
         (state.to_owned(), None)
     } else if !app.available() {
-        ("Last seen".to_owned(), None)
+        (ui().ask_last().to_owned(), None)
     } else {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -87,11 +88,11 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
     };
     let agent = single_line(&request.agent);
     let title = if open && pending > 1 {
-        format!("Question {}/{pending}", position + 1)
+        ui().ask_position(position + 1, pending)
     } else if !open && count > pending + 1 {
-        format!("Draft {}/{}", position - pending + 1, count - pending)
+        ui().ask_draft_position(position - pending + 1, count - pending)
     } else {
-        "Question".to_owned()
+        ui().ask_question().to_owned()
     };
     let title_style = emphasis(WARNING);
     let limit = usize::from(limit);
@@ -101,7 +102,11 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
         } else {
             Shortcut::REPLY.label
         };
-        let action = if open { "Reply" } else { "Draft" };
+        let action = if open {
+            ui().ask_reply()
+        } else {
+            ui().ask_draft()
+        };
         let hint = format!("{key} {action}");
         let full = format!("{title} · {agent} · {state} · {hint}");
         if full.width() <= width {
@@ -133,7 +138,7 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
             && limit > panel.lines.len()
             && let Some(first) = request.options.first()
         {
-            let preferred = format!("1  {} (recommended)", single_line(cap(first, width * 8)));
+            let preferred = ui().ask_suggest(single_line(cap(first, width * 8)));
             panel.lines.push(Line::styled(
                 shorten(&preferred, width),
                 Style::new().fg(MUTED),
@@ -171,11 +176,17 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
                 (" ", Style::default())
             };
             let recommended = if index != 0 {
-                ""
-            } else if defaulted {
-                " (assumed)"
+                String::new()
             } else {
-                " (recommended)"
+                let t = ui();
+                format!(
+                    " {}",
+                    if defaulted {
+                        t.ask_assumed()
+                    } else {
+                        t.ask_recommended()
+                    }
+                )
             };
             let text = format!(
                 "{prefix} {}  {}{recommended}",
@@ -191,18 +202,22 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
         }
         let available = limit.saturating_sub(panel.lines.len());
         let actions = if open {
-            "Enter reply · Esc back"
+            ui().ask_submit()
         } else {
-            "Esc back · Ctrl+C clear"
+            ui().ask_clear()
         };
-        let change = if count > 1 { "Tab switch · " } else { "" };
+        let change = if count > 1 {
+            format!("{} · ", ui().ask_cycle())
+        } else {
+            String::new()
+        };
         let mut nav = if open {
-            format!("{change}↑↓ choose · PgUp/PgDn")
+            format!("{change}{}", ui().ask_select())
         } else {
             format!("{change}PgUp/PgDn")
         };
         if nav.width() > width && count > 1 {
-            nav = "Tab · ↑↓ · PgUp/PgDn".to_owned();
+            nav = ui().ask_switch().to_owned();
         }
         let combined = format!("{nav} · {actions}");
         let hints = if combined.width() <= width {
@@ -232,9 +247,9 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
         if label {
             panel.lines.push(Line::styled(
                 if choice.is_some() {
-                    "Selected option"
+                    ui().ask_selected()
                 } else {
-                    "Your reply"
+                    ui().ask_answer()
                 },
                 focused_row().fg(ACCENT),
             ));
@@ -269,9 +284,9 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &mut App, panel: Qu
             ..
         } = prompt.kind
         {
-            format!("Option {} · type for a custom reply", choice + 1)
+            ui().ask_custom(choice + 1)
         } else {
-            "Type your reply…".to_owned()
+            ui().ask_placeholder().to_owned()
         };
         super::render_editor(frame, inner, &mut prompt.editor, true, &placeholder);
     }

@@ -99,6 +99,9 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 | `Shift+F2` | 跨 Agent 打开问题，即使同时有待审批的操作。[回答问题](../guides/manage-sessions.md) |
 | `F3` | 打开工作区权限模式菜单。 |
 | `F4` | 查看提供给当前 Agent 的 Memory、来源与动态。 |
+| `F5` | 查看 Jobs，选中一项即显示实时预览。 |
+| `F6` | 开关 Agent 和 Jobs 侧栏。 |
+| `F7` | 空间足够时切换单区和双区。 |
 | `Ctrl+T` | 切换当前模型支持的思考等级，在下一个安全请求边界生效。 |
 | **Repair credentials** | 出现匹配的认证失败后显示，用于更新受管本地连接并明确重启其服务；远程连接显示服务端修复步骤。[认证失败后的恢复](../start/configuration.md#认证失败后的恢复) |
 | **Messages**（窄屏 **Msg**） | 浏览当前 Agent 的用户、助手和工具条目并执行操作（`Full output` 打开保留输出或完整内联内容；多输出 JS 脚本可进一步选择单个动作）。按 `Esc` 返回上一层并保留选中项。 |
@@ -132,8 +135,9 @@ TUI 在客户端数据目录的 `input-history/` 保存已收到接收回执的�
 | `/input-history` | | 搜索并召回已发送的输入。 |
 | `/compact` | `/compress`、`/summarize` | 空闲时压缩当前 Agent 的较早上下文（支持 `/compact retry` 与 `/compact undo`）。 |
 | `/agents` | `/agent`、`/subagents` | 搜索 Session 中的 Agent、切换接收者或新建 Agent。 |
-| `/jobs` | `/job`、`/ps` | 列出当前 Agent 的后台 Job，读取实时输出或取消（`/jobs cancel <id>`）。 |
-| `/model` | `/models` | 直接输入或粘贴即可筛选，用 ↑/↓ 和 Enter 为当前 Agent 选择连接和模型。在本地服务上，`Alt+D` 打开将高亮路由设为新 Session 默认的确认页，`Alt+E` 编辑。Esc 关闭列表。`Ctrl+L` 打开同一个列表。 |
+| `/jobs` | `/job`、`/ps` | [浏览后台 Jobs](#后台-jobs)，也可用 `/jobs cancel <id>` 查看取消影响。 |
+| `/language` | | **语言 / Language**。用 ↑/↓ 预览跟随系统、简体中文或 English，Enter 保存到本地，Esc 恢复原设置。 |
+| `/model` | `/models` | 直接输入筛选，用 ↑/↓ 和 Enter 为当前 Agent 切换模型。本地操作包括 `Alt+A` 新增、`Alt+E` 编辑、`Alt+D` 设为默认和 `Alt+X` [核对删除范围](../start/configuration.md#交互式配置)。 |
 | `/speed [档位]` | `/fast`、`/ultra`、`/ultrafast` | 在会话输入框上方选择当前 Agent 的服务档位。快捷命令选择 `fast` 或 `ultrafast`。选择 **Follow model default** 清除覆盖设置。输入可筛选已有档位，按 Tab 补全选中的档位。添加未知档位时可以选择是否探测。 |
 | `/thinking` | `/think`、`/effort` | 设置当前 Agent 思考等级，选 **Use default** 清除覆盖，或在可写本地路由上按 `D` + `Enter` 设为模型默认。 |
 | `/statusline` | `/status-line` | 预览、开关、排序并保存状态栏字段到 `tui.toml`。 |
@@ -146,6 +150,21 @@ TUI 在客户端数据目录的 `input-history/` 保存已收到接收回执的�
 | `/restart` | `/restart-service` | 确认重启受管本地服务（有任务运行时会延后）。 |
 | `/help` | `/hotkeys` | 查看键盘快捷键和用法帮助入口。 |
 | `/quit` | `/exit`、`/q` | 退出 TUI（已接纳任务在服务端继续）。 |
+
+### 后台 Jobs
+
+宽屏默认显示侧栏。点击顶部标签切换内容，拖动竖边调整宽度，拖动横向分隔线调整上下分区。选择 Agent 会切换输入目标。选择 Job 会显示所属 Agent 的命令、状态和最近输出，保留当前收件人和草稿。小屏可直接按 `F5`。
+
+| 操作 | 作用 |
+|---|---|
+| `A`、`/`、↑/↓ | 在本 Session 可见任务与当前 Agent 之间切换范围，筛选当前页，或选择任务。 |
+| ←/→ | 切换列表页。 |
+| 滚轮、`PgUp`、`PgDn`、`End` | 分页回看输出，按 End 恢复跟随最新内容。 |
+| `Enter`、`Esc` | 放大或还原预览。在放大视图下也能按一次 Esc 返回对话。 |
+| `G` | 主动切到任务所属的 Agent，再管理它的任务。 |
+| `X` | 核对取消影响。默认保持运行，选中取消后按 Enter 确认。请查看实际终态和清理提示，已写入的文件会保留。 |
+| `V` | 检查未确认清理的进程和文件后，决定是否恢复暂停的队列。 |
+| `R`、`D` | 刷新，或按需查看可用的错误详情。 |
 
 ### 阅读对话
 

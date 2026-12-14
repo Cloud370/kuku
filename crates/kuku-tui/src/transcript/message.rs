@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -33,9 +34,13 @@ pub(super) fn render_user(
 
 pub(super) fn render_assistant_source(text: &str, width: usize, interrupted: bool) -> Vec<Row> {
     let (title, short_title, color) = if interrupted {
-        ("Interrupted · source", "Interrupted", WARNING)
+        (
+            ui().history_source_interrupted(),
+            ui().activity_interrupted(),
+            WARNING,
+        )
     } else {
-        ("Assistant · source", "Source", MUTED)
+        (ui().history_assistant_source(), ui().action_source(), MUTED)
     };
     render_activity_record(
         if width >= title.width() + 2 {
@@ -91,16 +96,11 @@ pub(super) fn render_compact_status(title: &str, color: Color, width: usize) -> 
         0
     };
     let available = width.saturating_sub(usize::from(inset));
-    let title = match title {
-        "Reply interrupted" => interruption_title(available, true),
-        "Execution interrupted" => interruption_title(available, false),
-        title => title,
-    };
     vec![Row::plain(Line::styled(shorten(title, available), emphasis(color))).indented(inset)]
 }
 
 pub(super) fn render_execution_interruption(reason: &str, color: Color, width: usize) -> Vec<Row> {
-    let mut rows = render_compact_status("Execution interrupted", color, width);
+    let mut rows = render_compact_status(interruption_title(width, false), color, width);
     let reason = reason.trim();
     if reason.is_empty() {
         return rows;
@@ -123,14 +123,24 @@ pub(super) fn render_execution_interruption(reason: &str, color: Color, width: u
 
 pub(super) fn interruption_title(width: usize, reply: bool) -> &'static str {
     let captions = if reply {
-        ["Reply interrupted", "Reply stopped", "Reply cut", "Stopped"]
+        [
+            ui().history_reply_cut(),
+            ui().history_reply_stopped(),
+            ui().history_reply_short(),
+            ui().activity_stopped(),
+        ]
     } else {
-        ["Execution interrupted", "Run stopped", "Run cut", "Stopped"]
+        [
+            ui().history_interrupted(),
+            ui().history_run_stop(),
+            ui().history_run_cut(),
+            ui().activity_stopped(),
+        ]
     };
     captions
         .into_iter()
         .find(|caption| caption.width() <= width)
-        .unwrap_or("Stopped")
+        .unwrap_or(ui().activity_stopped())
 }
 
 pub(super) fn render_question(
@@ -155,7 +165,10 @@ pub(super) fn render_question(
     if !title_fits {
         if let Some(agent) = agent {
             rows.extend(render_rows(
-                render_literal(&format!("Agent: {agent}"), Style::new().fg(MUTED)),
+                render_literal(
+                    &ui().history_target(agent.to_string()),
+                    Style::new().fg(MUTED),
+                ),
                 frame.content_width(),
                 2,
                 0,
@@ -193,20 +206,20 @@ pub(super) fn activity_rows(title: &str, color: Color, text: &str, width: usize)
 fn turn_label(turn: TurnHeading, width: usize) -> String {
     match turn {
         TurnHeading::Numbered(number) if width < 6 => format!("T{number}"),
-        TurnHeading::Numbered(number) => format!("Turn {number}"),
-        TurnHeading::Unnumbered => "Turn".to_owned(),
+        TurnHeading::Numbered(number) => ui().shell_turn(number),
+        TurnHeading::Unnumbered => ui().history_turn().to_owned(),
     }
 }
 
 fn user_turn_title(turn: TurnHeading, width: usize) -> Line<'static> {
     let label = turn_label(turn, width);
-    let separator = if width >= "You  ·  ".width() + label.width() + 2 {
+    let separator = if width >= ui().shell_you().width() + 5 + label.width() + 2 {
         "  ·  "
     } else {
         " · "
     };
     let mut title = Line::from(vec![
-        Span::styled("You", emphasis(crate::theme::SURFACE_TEXT)),
+        Span::styled(ui().shell_you(), emphasis(crate::theme::SURFACE_TEXT)),
         Span::styled(separator, Style::new().fg(MUTED)),
     ]);
     title.push_span(Span::styled(

@@ -1,0 +1,15 @@
+jobs-scope = 范围
+jobs-switch = 切换任务
+jobs-browse = 查看
+jobs-owner = 转到 { $agent }
+jobs-expand = 放大
+jobs-restore = 还原
+jobs-back = 返回对话
+jobs-search = 搜索
+jobs-tail = 回到末尾
+jobs-filter = 筛选
+jobs-refresh = 刷新
+jobs-scroll = 滚动
+jobs-loading = 加载中…
+jobs-info = 诊断详情
+jobs-none = 本页没有匹配项

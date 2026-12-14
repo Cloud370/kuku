@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{HistoryEntry, HistoryKind};
 use ratatui::style::Style;
 use unicode_width::UnicodeWidthStr;
@@ -25,12 +26,10 @@ pub(super) fn error_body(entry: &HistoryEntry, diagnostic: String) -> Body {
         .details
         .get("code")
         .and_then(serde_json::Value::as_str);
-    let hint = crate::retry_notice::model_error_hint(code).to_owned();
+
     Body::ModelError {
-        title: crate::retry_notice::model_error_title(code),
+        code: code.map(str::to_owned),
         diagnostic,
-        fallback_hint: hint.clone(),
-        hint,
         retry_message: None,
         request_id: entry
             .details
@@ -62,17 +61,23 @@ pub(super) fn render(
 ) -> Option<Vec<Row>> {
     match body {
         Body::ModelError {
-            title,
+            code,
             diagnostic,
-            hint,
-            fallback_hint,
             retry_message,
             reply_interrupted,
             ..
         } => {
+            let t = ui();
+            let title = crate::retry_notice::model_error_title(code.as_deref());
+            let fallback_hint = crate::retry_notice::model_error_hint(code.as_deref());
+            let hint = match retry_message.as_deref() {
+                Some(text) if text == diagnostic => "",
+                Some(text) => text,
+                None => fallback_hint,
+            };
             let mut notice = String::new();
             let title = if *reply_interrupted {
-                let combined = format!("{title} · Reply interrupted");
+                let combined = format!("{title} · {}", t.history_reply_cut());
                 let frame = CardFrame::timeline(width);
                 let available = frame.title_width().min(frame.content_width());
                 if combined.width() <= available {
@@ -85,7 +90,7 @@ pub(super) fn render(
                     message::interruption_title(available, true).to_owned()
                 }
             } else {
-                (*title).to_owned()
+                title.to_owned()
             };
             if *reply_interrupted {
                 let message = retry_message
@@ -94,14 +99,16 @@ pub(super) fn render(
                 if let Some(message) = message {
                     notice.push_str(message);
                 } else if !fallback_hint.is_empty() {
-                    notice.push_str("Next step: ");
+                    notice.push_str(t.history_next_step());
+                    notice.push(' ');
                     notice.push_str(fallback_hint);
                 }
                 let explanation = message.unwrap_or(fallback_hint);
                 if !diagnostic.is_empty() && diagnostic != explanation {
                     if !notice.is_empty() {
                         notice.push_str("\n\n");
-                        notice.push_str("Diagnostic: ");
+                        notice.push_str(t.history_diagnostic());
+                        notice.push(' ');
                     }
                     notice.push_str(diagnostic);
                 }
@@ -113,7 +120,8 @@ pub(super) fn render(
                     if !notice.is_empty() {
                         notice.push_str("\n\n");
                     }
-                    notice.push_str("Next step: ");
+                    notice.push_str(t.history_next_step());
+                    notice.push(' ');
                     notice.push_str(hint);
                 }
             }
@@ -138,7 +146,7 @@ fn render_retry_history(text: &str, width: usize, heading: bool, ends: bool) -> 
     let frame = CardFrame::timeline(width);
     let mut rows = Vec::new();
     if heading {
-        rows.push(Row::plain(frame.title("Retry history", WARNING)));
+        rows.push(Row::plain(frame.title(ui().history_retry(), WARNING)));
     }
     rows.extend(
         render_rows(

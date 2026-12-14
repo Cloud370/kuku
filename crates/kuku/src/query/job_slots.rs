@@ -19,6 +19,7 @@ const CLEANUP_GRACE: Duration = Duration::from_secs(8);
 
 pub(super) struct ForegroundJob {
     tool: String,
+    command: Option<crate::execution::CommandInvocation>,
     pub(super) output_id: Arc<std::sync::OnceLock<String>>,
     background: bool,
     started: Instant,
@@ -188,6 +189,11 @@ impl ForegroundJob {
         let admission = Duration::from_millis(limits.job_admission_timeout_ms.get()).min(lifetime);
         let job = Self {
             tool: queued.tool_call.name.clone(),
+            command: if queued.tool_call.name == "run_command" {
+                crate::tool::builtin::run_command::job_invocation(&queued.tool_call.args)
+            } else {
+                None
+            },
             output_id: Arc::new(
                 output_id.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
             ),
@@ -376,6 +382,7 @@ impl Run {
                 turn: pending.turn,
                 tool_call_id: id.to_owned(),
                 tool: job.tool.clone(),
+                command: job.command.take(),
                 output_id: job.output_id.clone(),
                 output_activity: job.execution.output_activity.clone(),
                 summary: slot.label.clone(),

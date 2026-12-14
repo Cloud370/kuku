@@ -1,0 +1,9 @@
+choose-language = 选择界面语言
+system-language = 跟随系统 · { $name }
+language-preview = 正在预览。Agent 回复和草稿保持原样。
+language-confirm = ↑↓ 预览    Enter 应用    Esc 返回
+language-start = ↑↓ 预览    Enter 继续    Esc 退出
+language-saved = 已保存界面语言。
+language-unsaved = 当前窗口已切换。未能保存语言设置。{ $detail }
+language-conflict = 其他窗口已更改语言，请重新打开 /language 核对。
+preferences-conflict = 设置已在磁盘上变化，请重新打开后再保存。

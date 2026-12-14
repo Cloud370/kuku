@@ -38,12 +38,7 @@ pub(super) async fn watch(
             push(&sender, Update::WatchFailed(selection, error)).await;
             return;
         }
-        if !push(
-            &sender,
-            Update::WatchReconnecting(selection.clone(), error.to_string()),
-        )
-        .await
-        {
+        if !push(&sender, Update::WatchReconnecting(selection.clone(), error)).await {
             return;
         }
         tokio::time::sleep(RECONNECT_DELAY).await;

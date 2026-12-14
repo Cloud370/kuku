@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::HashMap;
 
 use ratatui::style::Style;
@@ -78,11 +79,15 @@ pub(super) fn summary(records: &[Record]) -> GroupSummary {
     let mut inspections = inspection.split(" · ").filter(|part| !part.is_empty());
     let categories = [
         inspections.next().unwrap_or_default().to_owned(),
-        count_label(changes, "file change", "file changes"),
-        count_label(attention, "needs attention", "need attention"),
+        count_label(changes, ui().details_change(), ui().details_changes()),
+        count_label(
+            attention,
+            ui().details_attention(),
+            ui().details_attentions(),
+        ),
         count_label(commands, "command", "commands"),
-        count_label(pending, "result not loaded", "results not loaded"),
-        count_label(other, "other call", "other calls"),
+        count_label(pending, ui().details_pending(), ui().details_pending_many()),
+        count_label(other, ui().details_other(), ui().details_others()),
     ];
     let mut labels = categories
         .iter()
@@ -117,9 +122,9 @@ pub(in crate::transcript) fn footer(frame: &CardFrame, remaining: usize) -> Vec<
             "",
             remaining.to_string(),
             if remaining == 1 {
-                " more call"
+                format!(" {}", ui().tool_call_more())
             } else {
-                " more calls"
+                format!(" {}", ui().tool_calls_more())
             },
             TranscriptTone::Value,
         ),

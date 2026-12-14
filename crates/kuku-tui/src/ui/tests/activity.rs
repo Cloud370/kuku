@@ -232,7 +232,7 @@ fn selected_recipient_stays_visible_at_the_top_and_beside_the_draft() {
                 crate::theme::MODEL,
                 crate::theme::SUBAGENT_SURFACE,
             ),
-            (main.clone(), crate::theme::ACCENT, crate::theme::SURFACE),
+            (main.clone(), crate::theme::ACCENT, crate::theme::INPUT),
         ] {
             app.select(address.clone(), true, "Shared title".into());
             let buffer = terminal

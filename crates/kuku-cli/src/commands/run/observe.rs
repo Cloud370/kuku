@@ -454,8 +454,14 @@ pub(super) async fn observe_command(
             // A foreground script can become a Job after the request was inspected.
             job = connection
                 .client
-                .jobs(target)
+                .jobs(
+                    &target.workspace,
+                    &target.session_id,
+                    Some(&target.agent),
+                    None,
+                )
                 .await?
+                .jobs
                 .into_iter()
                 .find(|job| {
                     job.turn == approval.request.turn

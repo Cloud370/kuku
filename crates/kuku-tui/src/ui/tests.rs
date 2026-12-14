@@ -54,6 +54,7 @@ fn buffer_rows(buffer: &Buffer) -> impl Iterator<Item = String> + '_ {
 fn app() -> App {
     let workspace = PathBuf::from("/workspace");
     let mut app = App::new(workspace.clone(), None);
+    app.sidebar.show = Some(false); // Exercise the conversation at the requested width.
     app.update(Update::Connected {
         endpoint: "http://127.0.0.1:6789".into(),
         workspace,

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crate::theme::CardFrame;
 
 use super::{Record, Row, Tool};
@@ -23,31 +24,54 @@ pub(super) fn preview(records: &[Record], frame: &CardFrame) -> Vec<Row> {
         .collect()
 }
 
-pub(super) const INSPECTIONS: [(&str, &str, &str); 9] = [
-    ("read_file", "file read", "file reads"),
-    ("find_files", "file search", "file searches"),
-    ("search_text", "text search", "text searches"),
-    ("list_agents", "Agent listing", "Agent listings"),
-    ("query_session", "Session query", "Session queries"),
-    ("stat_file", "file stat", "file stats"),
-    ("read_output", "output read", "output reads"),
-    ("search_output", "output search", "output searches"),
-    ("list_values", "value listing", "value listings"),
-];
+pub(super) fn inspections() -> [(&'static str, &'static str, &'static str); 9] {
+    [
+        ("read_file", ui().details_read(), ui().details_reads()),
+        ("find_files", ui().details_find(), ui().details_finds()),
+        (
+            "search_text",
+            ui().details_search(),
+            ui().details_searches(),
+        ),
+        (
+            "list_agents",
+            ui().details_agents(),
+            ui().details_agents_many(),
+        ),
+        (
+            "query_session",
+            ui().details_query(),
+            ui().details_queries(),
+        ),
+        ("stat_file", ui().details_stat(), ui().details_stats()),
+        (
+            "read_output",
+            ui().details_output_read(),
+            ui().details_output_reads(),
+        ),
+        (
+            "search_output",
+            ui().details_output_search(),
+            ui().details_output_searches(),
+        ),
+        ("list_values", ui().details_list(), ui().details_lists()),
+    ]
+}
 
 pub(in crate::transcript) fn inspection_composition<'a>(
     tools: impl IntoIterator<Item = &'a Tool>,
     hide_agent_listing: bool,
 ) -> String {
-    let mut totals = [0u64; INSPECTIONS.len()];
+    let inspections = inspections();
+    let mut totals = [0u64; 9];
     for tool in tools {
-        for (total, (name, _, _)) in totals.iter_mut().zip(INSPECTIONS) {
+        for (total, (name, _, _)) in totals.iter_mut().zip(inspections) {
             *total = total.saturating_add(tool.inspection_count(name));
         }
     }
     totals
         .into_iter()
-        .zip(INSPECTIONS)
+        .zip(inspections)
         .filter(|(count, (name, _, _))| {
             *count != 0 && !(hide_agent_listing && *name == "list_agents")
         })

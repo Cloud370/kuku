@@ -124,15 +124,15 @@ fn spacious_composer_and_picker_use_responsive_insets() {
     let (wide_x, wide_y) = cell(wide_frame.buffer, "甲");
     assert_eq!(wide_x, 6);
     assert_eq!("│", wide_frame.buffer[(3, wide_y)].symbol());
-    assert_eq!(crate::theme::SURFACE, wide_frame.buffer[(220, wide_y)].bg);
+    assert_eq!(crate::theme::INPUT, wide_frame.buffer[(220, wide_y)].bg);
     assert_eq!(
         wide_frame.buffer[(wide_x, wide_y + 1)].bg,
-        crate::theme::SURFACE
+        crate::theme::INPUT
     );
     assert_eq!(wide_frame.buffer[(wide_x, wide_y + 1)].symbol(), " ");
     assert_ne!(
         wide_frame.buffer[(wide_x, wide_y + 2)].bg,
-        crate::theme::SURFACE
+        crate::theme::INPUT
     );
     let compact_frame = compact.draw(|frame| render(frame, &mut app)).unwrap();
     let (compact_x, compact_y) = cell(compact_frame.buffer, "甲");

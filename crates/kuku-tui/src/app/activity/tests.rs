@@ -671,7 +671,7 @@ fn footer_workspace_uses_the_resolved_service_path_and_active_agent_override() {
     loaded(&mut app, active, Vec::new());
     app.update(Update::WatchReconnecting(
         app.selection(),
-        "disconnected".into(),
+        kuku_client::Error::ObservationEnded,
     ));
     assert_eq!(
         Some(Path::new("/host-workspace/active")),
@@ -777,7 +777,7 @@ fn usage_reloads_on_reconnect_and_old_updates_stay_with_their_target_generation(
 
     app.update(Update::WatchReconnecting(
         original.clone(),
-        "disconnected".into(),
+        kuku_client::Error::ObservationEnded,
     ));
     assert_eq!(Some(62), input_tokens(&app));
     app.update(Update::WatchConnected(original.clone()));
@@ -896,7 +896,7 @@ fn reconnect_preserves_dispatches_and_reconciles_active_tools_for_the_same_execu
     app.update(Update::Refreshed(app.selection(), Ok(plain)));
     app.update(Update::WatchReconnecting(
         app.selection(),
-        "connection lost".into(),
+        kuku_client::Error::ObservationEnded,
     ));
     app.update(Update::WatchConnected(app.selection()));
     assert_eq!(Activity::RunningTools, app.pane().activity());

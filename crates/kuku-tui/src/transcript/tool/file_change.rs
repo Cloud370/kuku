@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{FileCommitState, FileMutationFacts};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -47,7 +48,7 @@ impl Tool {
         let path = self.invocation();
         let mut rows = vec![compact_change_row(change, path, width)];
         if change.unconfirmed {
-            rows.push(Row::caption("Durability unconfirmed", "", WARNING, width));
+            rows.push(Row::caption(ui().tool_durability(), "", WARNING, width));
         }
         rows.extend(match details {
             ToolDetails::Collapsed | ToolDetails::CompactFile => change.compact_preview(width),
@@ -94,8 +95,10 @@ impl FileChange {
             "file_edit" => Some(Self::from_diff("edit_file", &result["change"])),
             "file_remove" => {
                 let stats = ChangeStats::Text(result["bytes_removed"].as_u64().map_or_else(
-                    || "Removed".to_owned(),
-                    |bytes| format!("{bytes} {} removed", plural(bytes, "byte", "bytes")),
+                    || ui().tool_removed().to_owned(),
+                    |bytes| {
+                        ui().tool_removed_size(bytes.to_string(), plural(bytes, "byte", "bytes"))
+                    },
                 ));
                 Some(Self::new("remove_file", None, stats, false, false))
             }
@@ -180,10 +183,10 @@ impl FileChange {
 
     pub(super) fn verb(&self) -> &'static str {
         match self.tool {
-            "write_file" if self.created => "Added",
-            "write_file" if !self.diff => "Wrote",
-            "remove_file" => "Removed",
-            _ => "Edited",
+            "write_file" if self.created => ui().tool_added(),
+            "write_file" if !self.diff => ui().tool_wrote(),
+            "remove_file" => ui().tool_removed(),
+            _ => ui().tool_edited(),
         }
     }
 
@@ -410,7 +413,7 @@ pub(super) fn compact_change_row(change: &FileChange, path: &str, width: usize) 
     let position = change
         .first_changed_line
         .filter(|_| change.preview.is_empty())
-        .map(|line| format!(" · line {line}"))
+        .map(|line| format!(" · {}", ui().tool_number(line.to_string())))
         .filter(|position| room > position.width() + 1)
         .unwrap_or_default();
     let path = shorten_middle(&single_line(path), room - position.width());

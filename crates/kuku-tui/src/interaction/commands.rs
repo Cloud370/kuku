@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use kuku_client::Timing;
 
@@ -27,28 +28,28 @@ impl Invocation {
             {
                 return Ok(Self::Permission(mode));
             }
-            return Err("Use /permissions [full | ask | read-only]".into());
+            return Err(ui().usage_permissions().into());
         }
         if command == CommandMenu::Speed {
             return if words.next().is_none() && crate::setup::service_tier::valid_tier(operation) {
                 Ok(Self::Speed(operation.into()))
             } else {
-                Err("Use /speed or /speed <tier>".into())
+                Err(ui().usage_speed().into())
             };
         }
         if command == CommandMenu::Compact {
             return match (operation, words.next()) {
                 ("undo", None) => Ok(Self::RestoreContext),
                 ("retry", None) => Ok(Self::Command(CommandMenu::Compact)),
-                _ => Err("Use /compact, /compact retry, or /compact undo".into()),
+                _ => Err(ui().usage_compact().into()),
             };
         }
         if command != CommandMenu::Jobs {
-            return Err(format!("Use /{}", command.name()));
+            return Err(ui().actions_use(command.name()));
         }
         match (operation, words.next(), words.next()) {
             ("cancel", Some(id), None) => Ok(Self::CancelJob(id.into())),
-            _ => Err("Use /jobs or /jobs cancel <id>".into()),
+            _ => Err(ui().usage_jobs().into()),
         }
     }
 }
@@ -155,12 +156,12 @@ impl App {
             Invocation::Command(command) => command,
             Invocation::Speed(tier) => return self.open_speed(Some(tier)),
             Invocation::Permission(mode) => return self.set_permission_mode(mode),
-            Invocation::CancelJob(id) => return self.cancel_background_job(id),
+            Invocation::CancelJob(id) => return self.request_job_cancel(id),
             Invocation::RestoreContext => {
                 if self.pane().exists {
                     self.issue(self.active.clone(), kuku_client::Action::RestoreContext);
                 } else {
-                    self.problem("Open a conversation before restoring context");
+                    self.problem(ui().restore_needs_session());
                 }
                 return;
             }
@@ -184,7 +185,7 @@ impl App {
                 if self.pane().exists {
                     self.issue(self.active.clone(), kuku_client::Action::Compact);
                 } else {
-                    self.problem("Open a conversation before compacting context");
+                    self.problem(ui().compact_needs_session());
                 }
             }
             CommandMenu::Model => self.open_models(),
@@ -193,6 +194,7 @@ impl App {
             CommandMenu::Fast => self.open_speed(Some("fast".into())),
             CommandMenu::Ultrafast => self.open_speed(Some("ultrafast".into())),
             CommandMenu::StatusLine => self.open_statusline(),
+            CommandMenu::Language => self.open_language(false),
             CommandMenu::Notifications => self.open_notifications(),
             CommandMenu::Permissions => self.open_permissions(),
             CommandMenu::Memory => self.open_memory(),

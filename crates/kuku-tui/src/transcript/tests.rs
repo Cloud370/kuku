@@ -388,6 +388,18 @@ fn unknown_error_text_is_not_reclassified_by_message_content() {
 }
 
 #[test]
+fn model_text_does_not_signal_client_truncation() {
+    let mut transcript = Transcript::default();
+    let literal = "An example\n… Display limit reached";
+    transcript.apply(response(2, literal.into()), None);
+    let reply = transcript
+        .message_info(&MessageId::Event(2), "main")
+        .unwrap();
+    assert!(!reply.fetch_source);
+    assert_eq!(literal, reply.copy_text);
+}
+
+#[test]
 fn interrupted_reply_replaces_preview_and_preserves_previous_copy_target() {
     let previous = response(2, "Last complete reply".into());
     let interruption: HistoryEntry = serde_json::from_value(json!({
@@ -432,6 +444,17 @@ fn interrupted_reply_replaces_preview_and_preserves_previous_copy_target() {
         compact(&rendered).contains(&compact("Display limit reached")),
         "{rendered}"
     );
+    crate::i18n::Locale::Zh.using(|| {
+        let zh = rows(&mut transcript).join("\n");
+        assert!(
+            zh.contains("已达显示上限") && !zh.contains("Display limit reached"),
+            "{zh}"
+        );
+        let reply = transcript
+            .message_info(&MessageId::Event(9), "main")
+            .unwrap();
+        assert_eq!(reply.copy_text, "Interrupted **body**.");
+    });
     transcript.replace_recent(HistoryPage {
         entries: vec![previous, interruption],
         rewind_groups: Vec::new(),

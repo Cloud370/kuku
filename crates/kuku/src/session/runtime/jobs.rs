@@ -17,8 +17,8 @@ use crate::{Error, Result};
 use super::controls::command;
 use super::record::{Record, State, timestamp};
 use super::{
-    Activation, CleanupOutcome, Input, InputSource, InputTiming, JobResult, JobSnapshot, JobStatus,
-    Session, ensure_open, load_state,
+    Activation, CleanupOutcome, Input, InputSource, InputTiming, JobPage, JobResult, JobSnapshot,
+    JobStatus, Session, ensure_open, load_state,
 };
 
 pub(super) const JOB_DELIVERY_PREFIX: &str = "job-completion:";
@@ -65,6 +65,7 @@ pub(crate) struct JobRequest {
     pub(crate) turn: u64,
     pub(crate) tool_call_id: String,
     pub(crate) tool: String,
+    pub(crate) command: Option<crate::execution::CommandInvocation>,
     pub(crate) output_id: Arc<std::sync::OnceLock<String>>,
     pub(crate) output_activity: Arc<OutputActivity>,
     pub(crate) summary: String,
@@ -311,11 +312,10 @@ impl Session {
             .collect()
     }
 
-    /// List recent Job summaries and all running Jobs owned by one Agent.
-    pub fn jobs(&self, agent: &str) -> Result<Vec<JobSnapshot>> {
-        let state = self.inner.state.lock().unwrap();
-        state.agent(agent)?;
-        Ok(state.jobs.summaries(agent))
+    /// Query the trusted host's Session view. Specify an Agent to restrict the result.
+    /// Pass the returned cursor to page through older settled Jobs.
+    pub fn jobs(&self, agent: Option<&str>, before: Option<u64>) -> Result<JobPage> {
+        self.inner.state.lock().unwrap().host_jobs(agent, before)
     }
 
     pub(crate) fn jobs_before(
@@ -326,7 +326,11 @@ impl Session {
     ) -> Result<Vec<JobSnapshot>> {
         let state = self.inner.state.lock().unwrap();
         state.agent(agent)?;
-        Ok(state.jobs.page(agent, before, limit))
+        let mut page = state.jobs.page(agent, before, limit);
+        for job in &mut page {
+            job.command = None;
+        }
+        Ok(page)
     }
 
     /// Read one Job's status and terminal facts for its owning Agent.
@@ -334,16 +338,16 @@ impl Session {
         Ok(self.observe_job(agent, job_id)?.snapshot)
     }
 
-    /// Read recent Job summaries from an offline Session without acquiring its runtime lease.
-    pub fn read_jobs(events_path: &Path, agent: &str) -> Result<Vec<JobSnapshot>> {
+    /// Query a closed Session without acquiring its runtime lease.
+    pub fn read_jobs(
+        events_path: &Path,
+        agent: Option<&str>,
+        before: Option<u64>,
+    ) -> Result<JobPage> {
         let (state, _) = load_state(events_path)?;
-        state.agent(agent)?;
-        Ok(state
-            .jobs
-            .summaries(agent)
-            .into_iter()
-            .map(offline_snapshot)
-            .collect())
+        let mut page = state.host_jobs(agent, before)?;
+        page.jobs = page.jobs.into_iter().map(offline_snapshot).collect();
+        Ok(page)
     }
 
     /// Read one offline Job, marking a missing terminal outcome as interrupted.
@@ -748,6 +752,10 @@ impl Session {
         });
         let mut model_view = facts.clone();
         model_view["completion_delivery"] = json!("automatic");
+        // Keep display facts separate from the provider receipt.
+        if let Some(command) = &request.command {
+            facts["command"] = serde_json::to_value(command)?;
+        }
         if request.blocks_next_step {
             facts["blocks_next_step"] = json!(true);
         }
@@ -910,6 +918,20 @@ impl Session {
     }
 }
 
+impl State {
+    fn host_jobs(&self, agent: Option<&str>, before: Option<u64>) -> Result<JobPage> {
+        if let Some(agent) = agent {
+            self.agent(agent)?;
+        }
+        if before == Some(0) {
+            return Err(Error::InvalidArgument(
+                "before must be a positive Job cursor".into(),
+            ));
+        }
+        Ok(self.jobs.summaries(agent, before))
+    }
+}
+
 impl JobIndex {
     pub(super) fn attach_output(&mut self, agent: &str, id: &str, output: String) -> Result<()> {
         let job = job_sequence(id)
@@ -963,6 +985,10 @@ impl JobIndex {
                 tool_call_id: tool_call_id.clone(),
                 tool: tool.into(),
                 status: JobStatus::Running,
+                command: data
+                    .get("command")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?,
                 title: bounded(
                     data["title"].as_str().unwrap_or(tool),
                     MAX_JOB_SUMMARY_BYTES,
@@ -1009,25 +1035,57 @@ impl JobIndex {
         job_sequence(id)
             .and_then(|sequence| self.agents.get(agent)?.jobs.get(&sequence))
             .filter(|job| job.id == id)
-            .ok_or_else(|| Error::InvalidArgument(format!("no job '{id}' for agent '{agent}'")))
+            .ok_or_else(|| Error::JobNotFound {
+                agent: agent.to_owned(),
+                id: id.to_owned(),
+            })
     }
 
-    fn summaries(&self, agent: &str) -> Vec<JobSnapshot> {
-        let Some(jobs) = self.agents.get(agent) else {
-            return Vec::new();
+    fn summaries<'a>(&'a self, agent: Option<&str>, before: Option<u64>) -> JobPage {
+        // The registration sequence is Session-wide. Merge bounded suffixes without
+        // copying large results or scanning older history on every refresh.
+        let mut recent = BTreeMap::new();
+        let mut active = Vec::new();
+        let mut add = |owner: &'a AgentJobs| {
+            if before.is_none() {
+                active.extend(owner.running.iter().rev().map(|id| &owner.jobs[id]));
+            }
+            let upper = before.unwrap_or(u64::MAX);
+            for (&id, job) in owner
+                .jobs
+                .range(..upper)
+                .rev()
+                .filter(|(_, job)| job.finished_at.is_some())
+                .take(RECENT_JOB_COUNT + 1)
+            {
+                recent.insert(id, job);
+                if recent.len() > RECENT_JOB_COUNT + 1 {
+                    recent.pop_first();
+                }
+            }
         };
-        let selected = jobs
-            .jobs
-            .keys()
-            .rev()
-            .take(RECENT_JOB_COUNT)
-            .chain(&jobs.running)
-            .collect::<BTreeSet<_>>();
-        selected
+        if let Some(agent) = agent {
+            if let Some(owner) = self.agents.get(agent) {
+                add(owner);
+            }
+        } else {
+            for owner in self.agents.values() {
+                add(owner);
+            }
+        }
+        let next_before = if recent.len() > RECENT_JOB_COUNT {
+            recent.pop_first();
+            recent.first_key_value().map(|(&id, _)| id)
+        } else {
+            None
+        };
+        active.sort_unstable_by_key(|job| std::cmp::Reverse(job.started_at));
+        let jobs = active
             .into_iter()
-            .rev()
-            .map(|sequence| self.observe_snapshot(&jobs.jobs[sequence]))
-            .collect()
+            .chain(recent.into_values().rev())
+            .map(|job| self.observe_snapshot(job))
+            .collect();
+        JobPage { jobs, next_before }
     }
 
     fn page(&self, agent: &str, before: Option<u64>, limit: usize) -> Vec<JobSnapshot> {

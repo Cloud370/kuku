@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -6,8 +7,8 @@ use crate::text::shorten;
 use crate::theme::{MUTED, SURFACE_TEXT, emphasis};
 
 use super::{
-    Body, DISPLAY_LIMIT_NOTICE, Key, MAX_BODY_BYTES, MAX_VISUAL_ROWS, RenderCache, Row, Transcript,
-    append_bounded, render_rows,
+    Body, Key, MAX_BODY_BYTES, MAX_VISUAL_ROWS, RenderCache, Row, Transcript, append_bounded,
+    limit_notice, render_rows,
 };
 
 #[derive(Debug)]
@@ -38,7 +39,11 @@ impl Transcript {
                         Body::Assistant(String::new())
                     });
                     if let Body::Assistant(body) = &mut record.body {
-                        if append_bounded(body, text, MAX_BODY_BYTES) {
+                        if !record.reply_truncated && !text.is_empty() {
+                            let delta =
+                                crate::text::cap(text, MAX_BODY_BYTES.saturating_sub(body.len()));
+                            record.reply_truncated = delta.len() < text.len();
+                            body.push_str(delta);
                             record.rendered.preview = None;
                             record.rendered.source = None;
                             self.mark_unseen();
@@ -223,15 +228,16 @@ impl Transcript {
             self.clear_reply_preview();
             return;
         }
-        if text.len() > MAX_BODY_BYTES || truncated {
-            text.truncate(text.floor_char_boundary(MAX_BODY_BYTES.min(text.len())));
-            text.push_str(DISPLAY_LIMIT_NOTICE);
-        }
+        let truncated = truncated || text.len() > MAX_BODY_BYTES;
+        text.truncate(text.floor_char_boundary(MAX_BODY_BYTES.min(text.len())));
         let key = Key::Preview(execution);
         let record = self
             .recent
             .record_or_insert(key, turn, turn_number, || Body::Assistant(String::new()));
-        if !matches!(&record.body, Body::Assistant(previous) if previous == &text) {
+        if record.reply_truncated != truncated
+            || !matches!(&record.body, Body::Assistant(previous) if previous == &text)
+        {
+            record.reply_truncated = truncated;
             record.body = Body::Assistant(text);
             record.rendered = RenderCache::default();
             self.mark_unseen();
@@ -253,8 +259,8 @@ impl Transcript {
         truncated: bool,
     ) {
         let mut prefix = super::capped(Some(text), MAX_BODY_BYTES);
-        if truncated && !prefix.ends_with(DISPLAY_LIMIT_NOTICE) {
-            prefix.push_str(DISPLAY_LIMIT_NOTICE);
+        if truncated && text.len() <= MAX_BODY_BYTES {
+            prefix.push_str(&limit_notice());
         }
         if prefix.is_empty() && !self.recent.contains(&Key::Preview(execution)) {
             return;
@@ -347,7 +353,11 @@ pub(super) fn assistant_header(
     let frame = crate::theme::CardFrame::timeline(width);
     let width = frame.content_width();
     let mut rows = Vec::new();
-    let role = if width >= 9 { "Assistant" } else { "AI" };
+    let role = if width >= 9 {
+        ui().history_assistant()
+    } else {
+        "AI"
+    };
     let placeholder = live && !has_reply;
     let joined = has_thinking && width >= 27;
     if has_thinking {
@@ -356,7 +366,10 @@ pub(super) fn assistant_header(
             title.push_span(Span::styled(format!("{role}   "), emphasis(SURFACE_TEXT)));
         }
         title.push_span(Span::styled(
-            shorten("View thinking ›", width.saturating_sub(title.width())),
+            shorten(
+                ui().history_show_thinking(),
+                width.saturating_sub(title.width()),
+            ),
             emphasis(crate::theme::MODEL),
         ));
         rows.push(Row::plain(title));
@@ -365,7 +378,10 @@ pub(super) fn assistant_header(
         if !has_thinking {
             rows.push(Row::plain(Line::styled(role, emphasis(SURFACE_TEXT))));
         }
-        rows.push(Row::plain(Line::styled("Thinking", Style::new().fg(MUTED))));
+        rows.push(Row::plain(Line::styled(
+            ui().activity_thinking(),
+            Style::new().fg(MUTED),
+        )));
     } else if has_reply && !joined {
         let title = Line::styled(role, emphasis(SURFACE_TEXT));
         rows.extend(render_rows(vec![title], width, MAX_VISUAL_ROWS, 0));

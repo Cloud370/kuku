@@ -236,9 +236,13 @@ pub(super) async fn permissions(
                 .as_ref()
                 .filter(|_| request.id.starts_with("script:"))
             {
-                session.jobs(address)?.into_iter().find(|job| {
-                    job.turn == request.turn && job.tool_call_id == request.tool_call_id
-                })
+                session
+                    .jobs(Some(address), None)?
+                    .jobs
+                    .into_iter()
+                    .find(|job| {
+                        job.turn == request.turn && job.tool_call_id == request.tool_call_id
+                    })
             } else {
                 None
             };

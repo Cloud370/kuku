@@ -571,6 +571,17 @@ pub(crate) fn committed_frame(
             _ => {}
         }
     }
+    // Hosts need a single invalidation signal when a peer starts a Job.
+    // Never project its tool result into another Agent's transcript.
+    if (matches || include_agent_activity)
+        && let EventPayload::ToolResult {
+            structured: Some(data),
+            ..
+        } = &event.payload
+        && data["kind"] == "job"
+    {
+        value["operation"] = json!("job_started");
+    }
     if !matches && include_agent_activity {
         match &event.payload {
             EventPayload::ToolResult { tool_call_id, .. } => {
@@ -845,6 +856,33 @@ mod retry_tests {
             command.decode_images(),
             Err(kuku::Error::InvalidArgument(error)) if error == "image markers must be distinct"
         ));
+    }
+
+    #[test]
+    fn a_job_invalidates_peer_host_lists_without_publishing_tool_content() {
+        let turns = TurnLookup::Closed(Arc::default());
+        let event = StoredEvent {
+            id: 19,
+            payload: EventPayload::ToolResult {
+                turn: 7,
+                ts: String::new(),
+                conversation: Some("review".into()),
+                tool_call_id: "build".into(),
+                status: "ok".into(),
+                summary: "private summary".into(),
+                model_content: "private content".into(),
+                truncated: false,
+                files_read: vec![],
+                files_changed: vec![],
+                commands_run: vec![],
+                structured: Some(json!({"kind":"job","job_id":"job-3","title":"private command"})),
+            },
+        };
+        let peer = super::committed_frame(&event, Some("main"), true, &turns);
+        assert_eq!("job_started", peer["operation"]);
+        assert!(peer["entry"].is_null());
+        assert!(!peer.to_string().contains("private"));
+        assert!(super::committed_frame(&event, Some("main"), false, &turns)["operation"].is_null());
     }
 
     #[test]

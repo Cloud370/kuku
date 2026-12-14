@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku::config::ModelRef;
 use kuku_client::{Action, AgentConfig, Error, ModelCatalog, ModelSummary};
 
@@ -18,10 +19,10 @@ pub(crate) enum AgentSetupStep {
 impl AgentSetupStep {
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::Review => "Create Agent",
-            Self::Model => "Agent model",
-            Self::Thinking => "Agent thinking",
-            Self::Service => "Agent service tier",
+            Self::Review => ui().app_create(),
+            Self::Model => ui().app_agent_model(),
+            Self::Thinking => ui().app_agent_effort(),
+            Self::Service => ui().app_agent_tier(),
         }
     }
 }
@@ -106,12 +107,12 @@ impl AgentSetup {
             |model: &str, connection: &str| format!("{model} · {}", connection_label(connection));
         match step {
             AgentSetupStep::Review => {
-                let mut choices = vec![choice("Create Agent", "", AgentSetupAction::Create)];
+                let mut choices = vec![choice(ui().app_create(), "", AgentSetupAction::Create)];
                 if self.models.is_some() {
                     choices.push(choice(
-                        "Model",
+                        ui().welcome_model(),
                         route.map_or_else(
-                            || "Session default".into(),
+                            || ui().app_default().into(),
                             |route| label(&route.model, &route.connection),
                         ),
                         AgentSetupAction::Open(AgentSetupStep::Model),
@@ -119,14 +120,14 @@ impl AgentSetup {
                 }
                 if thinking.count() > 0 {
                     choices.push(choice(
-                        "Thinking",
+                        ui().activity_thinking(),
                         effort_label(self.config.reasoning_effort.as_deref().or(route_thinking)),
                         AgentSetupAction::Open(AgentSetupStep::Thinking),
                     ));
                 }
                 if services.count() > 0 {
                     choices.push(choice(
-                        "Service tier",
+                        ui().menu_tier(),
                         service_tier_label(self.config.service_tier.as_deref().or(route_service)),
                         AgentSetupAction::Open(AgentSetupStep::Service),
                     ));
@@ -138,7 +139,7 @@ impl AgentSetup {
                     return Vec::new();
                 };
                 std::iter::once(choice(
-                    "Session default",
+                    ui().app_default(),
                     self.default_model()
                         .map_or_else(String::new, |id| label(&id.model, &id.connection)),
                     AgentSetupAction::Model(None),
@@ -162,7 +163,7 @@ impl AgentSetup {
                 .collect()
             }
             AgentSetupStep::Thinking => std::iter::once(choice(
-                "Use model default",
+                ui().app_use_default(),
                 effort_label(route_thinking),
                 AgentSetupAction::Thinking(None),
             ))
@@ -175,7 +176,7 @@ impl AgentSetup {
             }))
             .collect(),
             AgentSetupStep::Service => std::iter::once(choice(
-                "Use model default",
+                ui().app_use_default(),
                 service_tier_label(route_service),
                 AgentSetupAction::Service(None),
             ))
@@ -235,7 +236,7 @@ impl App {
                 .and_then(|snapshot| snapshot.session_default_model.clone()),
         });
         let picker = self.picker(PickerKind::AgentSetup(AgentSetupStep::Review), Vec::new());
-        picker.header = format!("{} · Loading models…", single_line(&setup.address.agent));
+        picker.header = ui().app_loading_models(single_line(&setup.address.agent));
         picker.loading = true;
         picker.agent_setup = Some(setup);
         let ticket = picker.ticket.id;
@@ -257,7 +258,7 @@ impl App {
                 setup.models = Some(catalog);
                 None
             }
-            Err(error) => Some(error.to_string()),
+            Err(error) => Some(crate::feedback::message(&error)),
         };
         self.show_agent_setup(AgentSetupStep::Review, setup);
         if let Some(Modal::Picker(picker)) = &mut self.modal {
@@ -306,7 +307,7 @@ impl App {
             return false;
         };
         if step == AgentSetupStep::Review {
-            self.prompt(PromptKind::Agent, "New Agent", "Choose the Agent's address");
+            self.prompt(PromptKind::Agent, ui().app_new_agent(), ui().app_address());
             if let Some(Modal::Prompt(prompt)) = &mut self.modal {
                 prompt.editor.set_text(setup.address.agent);
             }

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -166,12 +167,12 @@ impl Enrollment {
     fn edit_callback(&mut self, event: Event) -> Result<(), String> {
         match event {
             Event::Paste(text) if text.len() > MAX_CALLBACK_BYTES => {
-                return Err("Callback URL is too long.".into());
+                return Err(ui().setup_callback_long().into());
             }
             Event::Paste(text) => self.callback.set_text(text),
             Event::Key(key) if key.code == KeyCode::Enter => {
                 if self.callback.text().trim().is_empty() {
-                    return Err("Paste the full callback URL first.".into());
+                    return Err(ui().setup_callback_empty().into());
                 }
                 self.submit();
             }
@@ -229,21 +230,26 @@ impl Enrollment {
     pub(in crate::setup) fn render_authorization(
         &mut self,
         frame: &mut Frame<'_>,
+        area: Rect,
         problem: Option<&str>,
     ) -> bool {
-        let area = frame.area();
         let Some(link) = self.link(area) else {
             return false;
         };
+        frame.render_widget(ratatui::widgets::Clear, area);
         self.url_first_row = link.first_row();
         let mut row = 0;
-        let clipboard = if self.url_copy_sent { " · Sent" } else { "" };
-        let actions = format!("{}  [Ctrl+Y Copy URL]{clipboard}", AuthorizationLink::LABEL);
+        let clipboard = if self.url_copy_sent {
+            format!(" · {}", ui().auth_sent())
+        } else {
+            String::new()
+        };
+        let actions = format!("{}  [Ctrl+Y {}]{clipboard}", link.label, ui().auth_copy());
         line(frame, area, &mut row, &actions, ACCENT);
         let heading = if self.url_retry {
-            "──── New authorization URL ────"
+            ui().setup_auth_new()
         } else {
-            "──── Authorization URL ────"
+            ui().setup_auth_url()
         };
         line(frame, area, &mut row, heading, MUTED);
         row += 1;
@@ -252,66 +258,51 @@ impl Enrollment {
         }
         row += 1;
         let end = if link.last_page_start() == 0 {
-            "──── End authorization URL ────"
+            ui().setup_auth_end()
         } else {
-            "──── Page Up/Down to view the URL ────"
+            ui().setup_auth_scroll()
         };
         line(frame, area, &mut row, end, MUTED);
         if self.callback.text().is_empty() {
-            let prompt = "Paste callback URL > ";
+            let prompt = format!("{} > ", ui().auth_callback());
             let input_row = row;
-            line(frame, area, &mut row, prompt, ACCENT);
+            line(frame, area, &mut row, &prompt, ACCENT);
             if input_row < area.height {
-                frame.set_cursor_position((area.x + prompt.len() as u16, area.y + input_row));
+                frame.set_cursor_position((
+                    area.x + unicode_width::UnicodeWidthStr::width(prompt.as_str()) as u16,
+                    area.y + input_row,
+                ));
             }
             if problem.is_none() {
                 let help = if self.url_retry {
-                    "OpenAI rejected the code. Open the new link above."
+                    ui().setup_auth_denied()
                 } else {
-                    "Copy the browser address even if the page fails to load."
+                    ui().setup_auth_help()
                 };
                 line(frame, area, &mut row, help, MUTED);
             }
         } else {
-            line(
-                frame,
-                area,
-                &mut row,
-                "Callback received · Enter to verify",
-                MUTED,
-            );
+            line(frame, area, &mut row, ui().setup_auth_pasted(), MUTED);
         }
         if let Some(problem) = problem {
             line(frame, area, &mut row, problem, WARNING);
         }
-        line(
-            frame,
-            area,
-            &mut row,
-            "Esc previous step · Ctrl+C exit",
-            MUTED,
-        );
+        line(frame, area, &mut row, ui().setup_auth_exit(), MUTED);
         true
     }
 
     pub(in crate::setup) fn render(&mut self, frame: &mut Frame<'_>, area: Rect, row: &mut u16) {
-        line(frame, area, row, "Sign in with ChatGPT", ACCENT);
+        line(frame, area, row, ui().setup_auth_title(), ACCENT);
         match self.stage {
             Stage::Settings => {
-                line(frame, area, row, "Account name · optional", MUTED);
+                line(frame, area, row, ui().setup_auth_name(), MUTED);
                 field(frame, area, row, &mut self.name);
-                line(frame, area, row, "Enter to continue", MUTED);
+                line(frame, area, row, ui().setup_auth_next(), MUTED);
             }
-            Stage::Preparing(..) => line(frame, area, row, "Preparing authorization…", MUTED),
+            Stage::Preparing(..) => line(frame, area, row, ui().setup_auth_preparing(), MUTED),
             Stage::Authorizing(..) => unreachable!("authorization uses the full terminal width"),
-            Stage::Verifying(..) => line(frame, area, row, "Verifying authorization…", MUTED),
-            Stage::Registered(..) => line(
-                frame,
-                area,
-                row,
-                "Authorized · Enter to save the connection",
-                MUTED,
-            ),
+            Stage::Verifying(..) => line(frame, area, row, ui().setup_auth_check(), MUTED),
+            Stage::Registered(..) => line(frame, area, row, ui().setup_auth_save(), MUTED),
         }
     }
 }
@@ -319,7 +310,7 @@ impl Enrollment {
 fn ready<T>(task: &mut JoinHandle<kuku::Result<T>>) -> Option<Result<T, String>> {
     task.now_or_never().map(|result| match result {
         Ok(result) => result.map_err(|err| err.to_string()),
-        Err(_) => Err("Authorization did not complete. Please try again.".into()),
+        Err(_) => Err(ui().setup_auth_failed().into()),
     })
 }
 
@@ -430,8 +421,7 @@ impl SetupState {
             self.start_discovery(settings);
         } else {
             self.step = SetupStep::Connection;
-            self.problem =
-                Some("ChatGPT sign-in succeeded. Authorize plan usage to find models.".into());
+            self.problem = Some(ui().setup_auth_usage().into());
         }
         true
     }

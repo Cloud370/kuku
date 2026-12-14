@@ -42,7 +42,7 @@ impl AgentActivities {
         })
     }
 
-    pub(super) fn roster(&self) -> impl ExactSizeIterator<Item = &AgentSummary> {
+    pub(crate) fn roster(&self) -> impl ExactSizeIterator<Item = &AgentSummary> {
         self.roster.values()
     }
 
@@ -640,7 +640,7 @@ mod tests {
         let stale = snapshot(&app, 9, "running", Some(8), None);
         app.update(Update::WatchReconnecting(
             original.clone(),
-            "offline".into(),
+            kuku_client::Error::ObservationEnded,
         ));
         app.update(Update::Observation(
             original.clone(),

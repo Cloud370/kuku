@@ -641,7 +641,11 @@ fn mouse_opens_messages_selects_entry_and_runs_action_without_losing_draft() {
     click_screen(
         &mut app,
         &screen,
-        screen_position(&screen, "mouse-target user entry"),
+        super::tests::screen_position_from(
+            &screen,
+            "mouse-target user entry",
+            screen_position(&screen, "Operate on message").1,
+        ),
     );
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
         if matches!(picker.kind, PickerKind::MessageActions)

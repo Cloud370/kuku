@@ -1,6 +1,7 @@
+use crate::i18n::ui;
 use std::ops::Range;
 
-use kuku_client::{JobSnapshot, NamedValue, Target};
+use kuku_client::{NamedValue, Target};
 use ratatui::layout::{Position, Rect};
 
 use crate::editor::Editor;
@@ -30,10 +31,11 @@ pub(crate) enum ChoiceKind {
         model: Box<kuku_client::ModelSummary>,
         current: bool,
     },
-    EditModel(crate::setup::SetupIntent),
+    Remove(crate::setup::removal::Scope),
+    ConfirmRemoval,
+    CancelRemoval,
     Close,
     Reconnect,
-    SetCurrentModelAsDefault,
     ConfirmModelDefault,
     CancelModelDefault,
     Thinking(Option<String>),
@@ -66,10 +68,6 @@ pub(crate) enum ChoiceKind {
         message: Option<SelectedMessage>,
     },
     Tool(ToolView),
-    BackgroundJob(Box<JobSnapshot>),
-    CancelBackground(String),
-    ReviewJobCleanup(String),
-    AcceptJobCleanup(String),
     Value(NamedValue),
     AttachValue(NamedValue),
     ReadValue(NamedValue),
@@ -110,10 +108,10 @@ impl ChoiceKind {
                 | Self::AgentSetup(_)
                 | Self::ModelRoute { .. }
                 | Self::Speed(_)
-                | Self::EditModel(_)
+                | Self::Remove(_)
+                | Self::CancelRemoval
                 | Self::Close
                 | Self::ConfirmRestart(_)
-                | Self::SetCurrentModelAsDefault
                 | Self::ConfirmModelDefault
                 | Self::CancelModelDefault
                 | Self::OpenHistoryBranches
@@ -125,7 +123,6 @@ impl ChoiceKind {
                 | Self::PendingOpen { .. }
                 | Self::Detail { .. }
                 | Self::Tool(_)
-                | Self::BackgroundJob(_)
                 | Self::Value(_)
                 | Self::AttachValue(_)
                 | Self::ReadValue(_)
@@ -147,13 +144,13 @@ pub(crate) enum MessageAction {
 impl MessageAction {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Edit => "Edit message",
-            Self::Rewind => "Rewind before message",
-            Self::Copy => "Copy",
-            Self::Source => "Source",
-            Self::Thinking => "Thinking",
-            Self::Expand => "Expand",
-            Self::FullOutput => "Full output",
+            Self::Edit => ui().action_edit(),
+            Self::Rewind => ui().action_rewind(),
+            Self::Copy => ui().action_copy(),
+            Self::Source => ui().action_source(),
+            Self::Thinking => ui().activity_thinking(),
+            Self::Expand => ui().action_expand(),
+            Self::FullOutput => ui().action_full_output(),
         }
     }
 }
@@ -186,14 +183,14 @@ impl Choice {
     pub(crate) fn input(draft: std::sync::Arc<kuku_client::MessageDraft>) -> Self {
         let preview = crate::text::shorten(&crate::text::single_line(&draft.text), 92);
         let label = if preview.is_empty() {
-            "Image input".into()
+            ui().action_image().into()
         } else {
             preview
         };
         let detail = if draft.images.is_empty() {
             String::new()
         } else {
-            format!("Images attached · {}", draft.images.len())
+            ui().shell_images_count(draft.images.len())
         };
         let search = draft.text.to_lowercase();
         let mut choice = Self::new(label, detail, ChoiceKind::InputDraft(draft));
@@ -230,6 +227,8 @@ pub(crate) enum PickerKind {
     AgentSetup(crate::app::agent_setup::AgentSetupStep),
     Models,
     ModelDefault,
+    RemovalScope,
+    RemovalReview,
     ModelActions,
     Restart,
     Thinking,
@@ -239,8 +238,6 @@ pub(crate) enum PickerKind {
     PendingItem,
     ResumeBlocked,
     Tools,
-    Jobs,
-    JobActions,
     Values,
     ValueActions,
     Images,
@@ -254,32 +251,32 @@ pub(crate) enum PickerKind {
 impl PickerKind {
     pub(crate) fn title(&self) -> &'static str {
         match self {
-            Self::Commands => "Actions and Skills",
-            Self::Paths(_) => "Workspace paths",
-            Self::Sessions => "Resume session",
-            Self::Agents => "Switch Agent",
+            Self::Commands => ui().menu_actions(),
+            Self::Paths(_) => ui().menu_paths(),
+            Self::Sessions => ui().menu_resume(),
+            Self::Agents => ui().menu_agent(),
             Self::AgentSetup(step) => step.title(),
-            Self::Models => "Model route",
-            Self::ModelDefault => "Set current model as default",
-            Self::ModelActions => "Model settings",
-            Self::Restart => "Restart kuku service",
-            Self::Thinking => "Thinking",
-            Self::Speed => "Service tier",
-            Self::CustomSpeed => "Custom service tier",
-            Self::Pending => "Unconfirmed commands",
-            Self::PendingItem => "Recover command",
-            Self::ResumeBlocked => "Unconfirmed tool",
-            Self::Tools => "Saved outputs",
-            Self::Jobs => "Background jobs",
-            Self::JobActions => "Background job",
-            Self::Values => "Saved values",
-            Self::Images => "Image quality",
-            Self::ValueActions => "Saved value",
-            Self::Server => "Service status",
-            Self::HistoryJump => "Conversation history",
-            Self::InputHistory => "Input history",
-            Self::Messages => "Operate on message",
-            Self::MessageActions => "Message actions",
+            Self::Models => ui().menu_model(),
+            Self::RemovalScope => ui().models_scope(),
+            Self::RemovalReview => ui().models_review(),
+            Self::ModelDefault => ui().menu_default(),
+            Self::ModelActions => ui().menu_model_settings(),
+            Self::Restart => ui().menu_restart(),
+            Self::Thinking => ui().activity_thinking(),
+            Self::Speed => ui().menu_tier(),
+            Self::CustomSpeed => ui().menu_custom_tier(),
+            Self::Pending => ui().menu_unconfirmed(),
+            Self::PendingItem => ui().menu_recover(),
+            Self::ResumeBlocked => ui().menu_tool(),
+            Self::Tools => ui().menu_outputs(),
+            Self::Values => ui().menu_values(),
+            Self::Images => ui().menu_image_quality(),
+            Self::ValueActions => ui().menu_value(),
+            Self::Server => ui().menu_service(),
+            Self::HistoryJump => ui().menu_history(),
+            Self::InputHistory => ui().menu_input_history(),
+            Self::Messages => ui().menu_message(),
+            Self::MessageActions => ui().menu_message_actions(),
         }
     }
 
@@ -295,7 +292,6 @@ impl PickerKind {
                 | Self::Models
                 | Self::Speed
                 | Self::Tools
-                | Self::Jobs
                 | Self::Values
         )
     }
@@ -305,10 +301,13 @@ impl PickerKind {
     }
 
     pub(crate) fn scrollable_header(&self) -> bool {
-        matches!(self, Self::Server | Self::ModelDefault | Self::JobActions)
+        matches!(
+            self,
+            Self::Server | Self::ModelDefault | Self::RemovalReview
+        )
     }
 
-    pub(crate) fn composer_anchored(&self) -> bool {
+    pub(crate) fn compact_list(&self) -> bool {
         matches!(
             self,
             Self::Commands
@@ -361,11 +360,13 @@ pub(crate) struct Picker {
     pub(crate) ticket: Ticket,
     pub(crate) rewind_history: Option<RewindHistory>,
     pub(crate) previous: Option<Box<Picker>>,
+    pub(crate) removal: Option<(crate::jobs::Selection, Box<crate::setup::removal::Plan>)>,
     pub(crate) thinking: Option<Box<crate::app::ThinkingPicker>>,
     pub(crate) speed: Option<Box<crate::app::speed::SpeedTarget>>,
     pub(crate) agent_setup: Option<Box<crate::app::agent_setup::AgentSetup>>,
     local: Vec<Choice>,
     remote: Vec<Choice>,
+    pub(crate) shortcuts: Vec<(Rect, crate::keys::Shortcut)>,
     rows: Option<PickerRows>,
     row_revision: u64,
     top: usize,
@@ -385,11 +386,13 @@ impl Picker {
             ticket: Ticket { id, revision: 0 },
             rewind_history: None,
             previous: None,
+            removal: None,
             thinking: None,
             speed: None,
             agent_setup: None,
             local,
             remote: Vec::new(),
+            shortcuts: Vec::new(),
             rows: None,
             row_revision: 0,
             top: 0,
@@ -400,34 +403,17 @@ impl Picker {
         self.invalidate_rows();
         self.loading = true;
         self.problem = None;
-        if !matches!(self.kind, PickerKind::Jobs | PickerKind::JobActions) {
-            self.remote.clear();
-            self.selected = 0;
-        }
+        self.remote.clear();
+        self.selected = 0;
         self.ticket.revision = self.ticket.revision.wrapping_add(1);
         self.ticket
     }
 
     pub(crate) fn set_results(&mut self, items: Vec<Choice>, header: String) {
-        let selected_job = if self.kind == PickerKind::Jobs {
-            match self.selected_choice() {
-                Some(ChoiceKind::BackgroundJob(job)) => Some(job.id),
-                _ => None,
-            }
-        } else {
-            None
-        };
         self.remote = items;
         self.loading = false;
         self.problem = None;
         self.clamp_selection();
-        if let Some(id) = selected_job {
-            if let Some(index) = self.visible_choices().iter().position(
-                |choice| matches!(&choice.kind, ChoiceKind::BackgroundJob(job) if job.id == id),
-            ) {
-                self.selected = index;
-            }
-        }
         if self.kind == PickerKind::Models && self.query.text().is_empty() {
             if let Some(index) = self.visible_choices().iter().position(|choice| {
                 matches!(choice.kind, ChoiceKind::ModelRoute { current: true, .. })
@@ -543,16 +529,9 @@ impl Picker {
                 _ => choice.matches(query),
             });
         let remote = self.remote.iter().filter(|choice| {
-            !matches!(
-                self.kind,
-                PickerKind::Models | PickerKind::Values | PickerKind::Jobs
-            ) || choice.matches(query)
+            !matches!(self.kind, PickerKind::Models | PickerKind::Values) || choice.matches(query)
         });
-        let mut choices: Vec<_> = if self.kind == PickerKind::Models {
-            remote.chain(local).collect()
-        } else {
-            local.chain(remote).collect()
-        };
+        let mut choices: Vec<_> = local.chain(remote).collect();
         if matches!(self.kind, PickerKind::Commands | PickerKind::Agents) && !query.is_empty() {
             choices.sort_by_key(|choice| match choice.kind {
                 ChoiceKind::Command(command) if Some(command) == exact_command => 0,
@@ -625,6 +604,7 @@ impl Picker {
     }
 
     fn invalidate_rows(&mut self) {
+        self.shortcuts.clear();
         self.rows = None;
         self.row_revision = self.row_revision.wrapping_add(1);
     }

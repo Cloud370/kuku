@@ -22,7 +22,7 @@ use render::render_command_result;
 use request::{CommandRequest, command_directory_changed, run_command_request};
 
 pub(crate) use request::{
-    changed_command_directory, command_permission_candidate, prepare_command_args,
+    changed_command_directory, command_permission_candidate, job_invocation, prepare_command_args,
     prepared_command_guard,
 };
 pub(crate) use shell::available_shells;

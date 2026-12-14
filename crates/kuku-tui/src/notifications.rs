@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
@@ -32,10 +33,10 @@ impl Sound {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Question => "Agent question",
-            Self::Permission => "Tool approval",
-            Self::Interrupted => "Turn interrupted",
-            Self::Completed => "Turn completed",
+            Self::Question => ui().notify_question(),
+            Self::Permission => ui().notify_approval(),
+            Self::Interrupted => ui().notify_interrupted(),
+            Self::Completed => ui().notify_done(),
         }
     }
 
@@ -173,10 +174,7 @@ impl NotificationEditor {
                 }
             })
             .collect();
-        rows.push(Line::styled(
-            "↑↓ Select · Space Toggle · Enter Save · Esc Close",
-            emphasis(MUTED),
-        ));
+        rows.push(Line::styled(ui().notify_controls(), emphasis(MUTED)));
         if let Some(problem) = &self.problem {
             rows.push(Line::raw(problem.clone()));
         }
@@ -203,7 +201,7 @@ impl App {
             match self.notification_settings.save(editor.draft) {
                 Ok(()) => {
                     self.modal = None;
-                    self.confirmation("Terminal notifications saved");
+                    self.confirmation(ui().notify_saved());
                 }
                 Err(error) => editor.problem = Some(error),
             }

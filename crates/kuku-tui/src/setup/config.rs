@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::BTreeMap;
 use std::env::VarError;
 use std::fs;
@@ -10,7 +11,7 @@ use kuku::adapter::{SubscriptionAccountInfo, inspect_model, validate_model_confi
 use kuku::config::{
     ApiKey, Config, ConfigFile, ModelConfig, ModelRef, ProviderConfig, ProviderFormat,
     ProviderProfile, ProviderProxy, RequestedOutput, SubscriptionChannel, ThinkLevel,
-    parse_config_text_with_env, publish_config,
+    config_sha256, parse_config_text_with_env, publish_config,
 };
 use kuku::session::AgentConfig;
 use kuku::util::{is_valid_private_key, private_directory};
@@ -52,11 +53,11 @@ impl Settings {
     ) -> io::Result<Self> {
         let service = options
             .local_service()
-            .map_err(|_| invalid_config("cannot resolve local service paths"))?;
+            .map_err(|_| invalid_config(ui().setup_path()))?;
         let active = service
             .status()
             .await
-            .map_err(|_| invalid_config("cannot check the local service status"))?;
+            .map_err(|_| invalid_config(ui().setup_service_check()))?;
         let active_config = active
             .as_ref()
             .and_then(|connection| connection.status().config_path.as_deref())
@@ -102,15 +103,13 @@ impl Settings {
     ) -> io::Result<Self> {
         let service = options
             .local_service()
-            .map_err(|_| invalid_config("cannot resolve local service paths"))?;
+            .map_err(|_| invalid_config(ui().setup_path()))?;
         if options.config.is_some()
             && active_config
                 .as_deref()
                 .is_some_and(|path| path != service.config_path())
         {
-            return Err(invalid_config(
-                "--config conflicts with the configuration used by the active service",
-            ));
+            return Err(invalid_config(ui().setup_config_mismatch()));
         }
         let config_path = active_config.unwrap_or_else(|| service.config_path().to_owned());
         let data_dir = service.data_dir().to_owned();
@@ -145,9 +144,10 @@ impl Settings {
             storage_error: None,
         };
         settings.subscription_info = super::subscription::account_info(settings.providers());
-        settings.storage_error = settings.check_storage(false).err().map(|_| {
-            "Stored keys are unavailable because the credentials directory is not safe; use Environment or a different --data-dir."
-        });
+        settings.storage_error = settings
+            .check_storage(false)
+            .err()
+            .map(|_| ui().setup_unsafe());
         Ok(settings)
     }
 
@@ -182,11 +182,98 @@ impl Settings {
         self.resolved.as_ref().map(|config| &config.default_model)
     }
 
+    pub(super) fn is_default_provider(&self, name: &str) -> bool {
+        self.default_model()
+            .is_some_and(|model| model.connection == name)
+    }
+
+    pub(super) fn remove_provider(&self, name: &str) -> Result<String, String> {
+        if self.is_default_provider(name) {
+            return Err(ui().models_protect_owner().into());
+        }
+        let mut document = self.document.clone();
+        // Connection names can contain dots. Remove exact table keys, never dotted paths.
+        document
+            .get_mut("provider")
+            .and_then(Item::as_table_like_mut)
+            .and_then(|providers| providers.remove(name))
+            .ok_or(ui().models_outdated())?;
+        if let Some(models) = document.get_mut("model").and_then(Item::as_table_like_mut) {
+            models.remove(name);
+        }
+        self.save_removal(&document)
+    }
+
+    pub(super) fn remove_model(&self, route: &ModelRef) -> Result<String, String> {
+        if self.default_model() == Some(route) {
+            return Err(ui().models_protect_default().into());
+        }
+        if !self.registered(route) {
+            return Err(ui().models_outdated().into());
+        }
+        let mut document = self.document.clone();
+        let models = document
+            .get_mut("model")
+            .and_then(|root| root.get_mut(route.connection.as_str()))
+            .and_then(Item::as_table_like_mut)
+            .ok_or(ui().models_outdated())?;
+        // The service and the TUI may resolve the same environment variable differently.
+        // An expanded ID alone cannot identify which variable the service used.
+        if !self.exact_registration(route) || models.remove(&route.model).is_none() {
+            return Err(ui().models_uncertain().into());
+        }
+        let provider = document
+            .get_mut("provider")
+            .and_then(|root| root.get_mut(route.connection.as_str()))
+            .and_then(Item::as_table_like_mut)
+            .ok_or(ui().models_outdated())?;
+        for key in [
+            "model_capabilities",
+            "model_pricing",
+            "model_price_catalogs",
+        ] {
+            if let Some(entries) = provider.get_mut(key).and_then(Item::as_table_like_mut)
+                && entries.remove(&route.model).is_some()
+                && entries.is_empty()
+            {
+                provider.remove(key);
+            }
+        }
+        self.save_removal(&document)
+    }
+
+    fn save_removal(&self, document: &DocumentMut) -> Result<String, String> {
+        self.save_provider_document(document)
+            .map_err(|_| ui().models_not_saved().into())
+    }
+
+    pub(super) fn save_provider_document(&self, document: &DocumentMut) -> kuku::Result<String> {
+        let output = document.to_string();
+        let raw = parse_service_config(&output, &self.data_dir, &|name| std::env::var(name))?;
+        if raw.default_model.is_none() && raw.model.is_empty() {
+            raw.resolve_providers()?;
+        } else {
+            raw.resolve()?;
+        }
+        write_config(self, output.as_bytes(), || {})?;
+        Ok(config_sha256(output.as_bytes()))
+    }
+
     pub(super) fn model(&self, model: &ModelRef) -> Option<&ModelConfig> {
         self.resolved.as_ref()?.model(model)
     }
 
-    fn registered(&self, model: &ModelRef) -> bool {
+    pub(super) fn exact_registration(&self, route: &ModelRef) -> bool {
+        !route.model.starts_with('$')
+            && self
+                .document
+                .get("model")
+                .and_then(|m| m.get(route.connection.as_str()))
+                .and_then(|m| m.get(route.model.as_str()))
+                .is_some()
+    }
+
+    pub(super) fn registered(&self, model: &ModelRef) -> bool {
         self.raw
             .model
             .get(&model.connection)
@@ -234,16 +321,13 @@ impl Settings {
                     let info = self.subscription_info.get(name);
                     return kuku::adapter::subscription_display_label(account, info);
                 }
-                format!(
-                    "Existing · {}",
-                    super::connection_name::existing(self, name)
-                )
+                ui().setup_existing(super::connection_name::existing(self, name))
             }
-            ConnectionChoice::Preset(preset) => format!("Preset · {}", preset.label()),
+            ConnectionChoice::Preset(preset) => ui().setup_preset(preset.label()),
             ConnectionChoice::Subscription(SubscriptionChannel::ChatGpt) => {
-                "Preset · ChatGPT subscription".into()
+                ui().setup_preset_chatgpt().into()
             }
-            ConnectionChoice::Custom => "New custom connection".into(),
+            ConnectionChoice::Custom => ui().setup_custom().into(),
         }
     }
 
@@ -323,8 +407,7 @@ impl Settings {
     }
 
     pub(super) fn storage_problem(&self) -> &'static str {
-        self.storage_error
-            .unwrap_or("Stored keys are unavailable; use the Environment source instead.")
+        self.storage_error.unwrap_or(ui().setup_key_unavailable())
     }
 
     fn check_storage(&self, create: bool) -> io::Result<()> {
@@ -385,15 +468,13 @@ fn load_document(
 ) -> io::Result<LoadedDocument> {
     let original_bytes = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            Some(fs::read(path).map_err(|_| invalid_config("cannot read the configuration file"))?)
+            Some(fs::read(path).map_err(|_| invalid_config(ui().setup_read_config()))?)
         }
         Ok(_) => {
-            return Err(invalid_config(
-                "the configuration path is not a regular file",
-            ));
+            return Err(invalid_config(ui().setup_non_file()));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return Err(invalid_config("cannot inspect the configuration path")),
+        Err(_) => return Err(invalid_config(ui().setup_inspect_path())),
     };
     let existing = original_bytes
         .as_deref()
@@ -403,14 +484,14 @@ fn load_document(
         .map(|_| {
             fs::metadata(path)
                 .map(|metadata| metadata.permissions())
-                .map_err(|_| invalid_config("cannot inspect the configuration file"))
+                .map_err(|_| invalid_config(ui().setup_inspect_file()))
         })
         .transpose()?;
     let contents = std::str::from_utf8(original_bytes.as_deref().unwrap_or_default())
-        .map_err(|_| invalid_config("the existing configuration is invalid"))?;
+        .map_err(|_| invalid_config(ui().setup_invalid_existing()))?;
     let document = contents
         .parse::<DocumentMut>()
-        .map_err(|_| invalid_config("the existing configuration is invalid"))?;
+        .map_err(|_| invalid_config(ui().setup_invalid_existing()))?;
     let raw = parse_service_config(contents, data_dir, environment)
         .map_err(|error| invalid_config(&error.to_string()))?;
     let (resolved, draft_providers) = if raw.default_model.is_none() && raw.model.is_empty() {
@@ -447,8 +528,7 @@ pub(super) fn save_credential(
 ) -> io::Result<String> {
     use sha2::{Digest, Sha256};
 
-    let key = valid_stored_key(key)
-        .map_err(|_| invalid_config("stored keys must be a non-empty single line"))?;
+    let key = valid_stored_key(key).map_err(|_| invalid_config(ui().setup_key_single()))?;
     let mut staged = stage_key(settings, &key)?;
     let mut document = settings.document.clone();
     let provider = document
@@ -456,18 +536,18 @@ pub(super) fn save_credential(
         .and_then(Item::as_table_like_mut)
         .and_then(|providers| providers.get_mut(connection))
         .and_then(Item::as_table_like_mut)
-        .ok_or_else(|| invalid_config("the failed connection is no longer configured"))?;
+        .ok_or_else(|| invalid_config(ui().setup_gone()))?;
     let path = staged
         .path()
         .to_str()
-        .ok_or_else(|| invalid_config("credential path is not valid UTF-8"))?;
+        .ok_or_else(|| invalid_config(ui().setup_key_encoding()))?;
     provider.insert("api_key", value(format!("file:{path}")));
     let output = document.to_string();
     let environment = |name: &str| std::env::var(name);
     parse_service_config(&output, &settings.data_dir, &environment)
-        .map_err(|_| invalid_config("the edited configuration is invalid"))?
+        .map_err(|_| invalid_config(ui().setup_edited()))?
         .resolve()
-        .map_err(|_| invalid_config("the edited configuration is invalid"))?;
+        .map_err(|_| invalid_config(ui().setup_edited()))?;
     write_config(settings, output.as_bytes(), || {})?;
     staged.keep = true;
     Ok(format!("{:x}", Sha256::digest(output.as_bytes())))
@@ -500,7 +580,7 @@ fn save_with_lookup(
         match state.credential_source {
             CredentialSource::Environment => {
                 let name = valid_env_name(state.environment.text())
-                    .map_err(|_| invalid_config("invalid environment-variable name"))?;
+                    .map_err(|_| invalid_config(ui().setup_env_invalid()))?;
                 Some(format!("${name}"))
             }
             CredentialSource::StoredKey => {
@@ -508,14 +588,13 @@ fn save_with_lookup(
                     if !settings.can_store_key() {
                         return Err(invalid_config(settings.storage_problem()));
                     }
-                    let entered = valid_stored_key(state.stored_key.text()).map_err(|_| {
-                        invalid_config("stored keys must be a non-empty single line")
-                    })?;
+                    let entered = valid_stored_key(state.stored_key.text())
+                        .map_err(|_| invalid_config(ui().setup_key_single()))?;
                     let key = stage_key(settings, &entered)?;
                     let path = key
                         .path()
                         .to_str()
-                        .ok_or_else(|| invalid_config("credential path is not valid UTF-8"))?;
+                        .ok_or_else(|| invalid_config(ui().setup_key_encoding()))?;
                     let reference = format!("file:{path}");
                     staged = Some(key);
                     Some(reference)
@@ -523,13 +602,9 @@ fn save_with_lookup(
                     None
                 } else {
                     if matches!(existing_key, Some(ApiKey::File(_))) {
-                        return Err(invalid_config(
-                            "the saved credential file is unavailable or unsafe",
-                        ));
+                        return Err(invalid_config(ui().setup_key_file()));
                     }
-                    return Err(invalid_config(
-                        "enter a key or choose an environment-variable name",
-                    ));
+                    return Err(invalid_config(ui().setup_choose_key()));
                 }
             }
         }
@@ -584,7 +659,7 @@ fn save_with_lookup(
         && !connection.options.model_pricing.is_empty()
     {
         let pricing = toml_edit::ser::to_document(&connection.options.model_pricing)
-            .map_err(|_| invalid_config("could not encode model pricing"))?;
+            .map_err(|_| invalid_config(ui().setup_encode_pricing()))?;
         provider.insert(
             "model_pricing",
             Item::Value(Value::InlineTable(pricing.into_table().into_inline_table())),
@@ -598,7 +673,7 @@ fn save_with_lookup(
             provider.remove("model_price_catalogs");
         } else {
             let catalogs = toml_edit::ser::to_document(catalogs)
-                .map_err(|_| invalid_config("could not encode route price quotes"))?;
+                .map_err(|_| invalid_config(ui().setup_encode_quotes()))?;
             provider.insert(
                 "model_price_catalogs",
                 Item::Value(Value::InlineTable(
@@ -609,7 +684,7 @@ fn save_with_lookup(
     }
     if let ConnectionChoice::Preset(preset) = choice {
         if let toml::Value::String(profile) = toml::Value::try_from(preset.profile())
-            .map_err(|_| invalid_config("invalid provider profile"))?
+            .map_err(|_| invalid_config(ui().setup_profile()))?
         {
             provider.insert("profile", value(profile));
         }
@@ -624,7 +699,7 @@ fn save_with_lookup(
         && !connection.options.model_capabilities.is_empty()
     {
         let capabilities = toml_edit::ser::to_document(&connection.options.model_capabilities)
-            .map_err(|_| invalid_config("could not encode model capabilities"))?;
+            .map_err(|_| invalid_config(ui().setup_encode_capabilities()))?;
         provider.insert(
             "model_capabilities",
             Item::Value(Value::InlineTable(
@@ -635,7 +710,7 @@ fn save_with_lookup(
 
     let primary = state
         .primary_model()
-        .ok_or_else(|| invalid_config("select at least one model"))?;
+        .ok_or_else(|| invalid_config(ui().setup_select_one()))?;
     let picked_default = ModelRef::new(&provider_name, &primary);
     if settings.default_model().is_none()
         || (state.intent == super::SetupIntent::Default
@@ -677,7 +752,7 @@ fn save_with_lookup(
 
     let output = document.to_string();
     let validated = parse_service_config(&output, &settings.data_dir, environment)
-        .map_err(|_| invalid_config("the edited configuration is invalid"))?
+        .map_err(|_| invalid_config(ui().setup_edited()))?
         .resolve()
         .map_err(|error| invalid_config(&error.to_string()))?;
     for id in validated.models.keys() {
@@ -710,7 +785,7 @@ pub(super) fn save_model_document(
 
     let output = document.to_string();
     let config = parse_service_config(&output, &settings.data_dir, &|name| std::env::var(name))
-        .map_err(|_| "The edited configuration is invalid.".to_owned())?
+        .map_err(|_| ui().setup_invalid().to_owned())?
         .resolve()
         .map_err(|error| error.to_string())?;
     for route in routes {
@@ -812,7 +887,7 @@ fn child_table<'a>(
     parent
         .get_mut(name)
         .and_then(Item::as_table_like_mut)
-        .ok_or_else(|| invalid_config("the selected configuration table cannot be edited"))
+        .ok_or_else(|| invalid_config(ui().setup_table()))
 }
 
 pub(crate) fn model_entry<'a>(
@@ -899,7 +974,7 @@ pub(super) fn set_connection_proxy(
         provider.remove("proxy");
     } else {
         let proxy = toml_edit::ser::to_document(settings)
-            .map_err(|_| invalid_config("could not encode proxy settings"))?;
+            .map_err(|_| invalid_config(ui().setup_encode_proxy()))?;
         provider.insert(
             "proxy",
             Item::Value(Value::InlineTable(proxy.into_table().into_inline_table())),
@@ -928,10 +1003,7 @@ pub(super) fn write_config(
 }
 
 fn unsafe_storage() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "credential storage is not a safe private directory",
-    )
+    io::Error::new(io::ErrorKind::PermissionDenied, ui().setup_private())
 }
 
 fn invalid_config(message: &str) -> io::Error {

@@ -67,8 +67,10 @@ def assert_wide_setup(terminal):
         lines = screen.splitlines()
         header = next(line for line in lines if "Model" in line and "Image" in line)
         divider = next(line for line in lines if "┼" in line)
-        assert len(divider.rstrip(" │")) <= 92, screen
-        return screen, header.index("Image")
+        origin = next(line.index("╭") for line in lines if "╭" in line and "Model setup" in line)
+        assert abs(2 * origin + 92 - cols) <= 1, screen
+        assert len(divider[origin:origin+92].strip(" │")) <= 88, screen
+        return screen, header.index("Image", origin) - origin
 
     _, standard_column = overview(24, 100)
     wide, wide_column = overview(25, 280)
@@ -77,7 +79,8 @@ def assert_wide_setup(terminal):
     details = terminal.expect("Model tests", rows=25)["screen"]
     receipt = next(line for line in details.splitlines() if "OpenAI Chat Completions" in line)
     elapsed = re.search(r"\b\d+\.\d+s\b", receipt)
-    assert elapsed and elapsed.start() < 90, details
+    origin = next(line.index("╭") for line in details.splitlines() if "╭" in line and "Model setup" in line)
+    assert elapsed and 0 < elapsed.start() - origin < 90, details
     terminal.press("\x1b")
     terminal.expect("› View requests", rows=25)
     terminal.request("resize", rows=20, cols=60)

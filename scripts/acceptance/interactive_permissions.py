@@ -18,7 +18,7 @@ def workspace_permissions(client):
     workspace = client.workspace("work-permissions")
     (workspace / "input.txt").write_text("initial content", encoding="utf-8")
     (client.home / "tui.toml").write_text(
-        '[statusline]\nfields = ["permission_mode"]\n', encoding="utf-8"
+        'language = "en"\n[statusline]\nfields = ["permission_mode"]\n', encoding="utf-8"
     )
     with tempfile.TemporaryDirectory() as outside:
         exercise_permissions(client, workspace, Path(outside).resolve())

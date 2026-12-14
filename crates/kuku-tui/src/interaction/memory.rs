@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -79,21 +80,21 @@ pub(crate) fn supplied_count(memory: &MemorySnapshot) -> usize {
 
 pub(crate) fn mode_label(value: MemoryMode) -> &'static str {
     match value {
-        MemoryMode::Auto => "Auto-save",
-        MemoryMode::Suggest => "Suggest only",
-        MemoryMode::Off => "Agent writes off",
+        MemoryMode::Auto => ui().memory_auto(),
+        MemoryMode::Suggest => ui().memory_suggest(),
+        MemoryMode::Off => ui().memory_off(),
     }
 }
 
 pub(crate) fn action_label(action: &MemoryAction) -> &'static str {
     match action {
-        MemoryAction::SetMode { .. } => "Change project memory settings",
-        MemoryAction::Accept { .. } => "Save suggestion",
-        MemoryAction::Reject { .. } => "Reject suggestion",
-        MemoryAction::Undo { .. } => "Undo saved change",
-        MemoryAction::Edit { before: None, .. } => "Add project memory",
-        MemoryAction::Edit { after: None, .. } => "Forget memory",
-        MemoryAction::Edit { .. } => "Correct memory",
+        MemoryAction::SetMode { .. } => ui().memory_mode(),
+        MemoryAction::Accept { .. } => ui().memory_accept(),
+        MemoryAction::Reject { .. } => ui().memory_reject(),
+        MemoryAction::Undo { .. } => ui().memory_undo(),
+        MemoryAction::Edit { before: None, .. } => ui().memory_add(),
+        MemoryAction::Edit { after: None, .. } => ui().memory_forget(),
+        MemoryAction::Edit { .. } => ui().memory_correct(),
     }
 }
 
@@ -346,7 +347,7 @@ impl App {
             return;
         }
         let Some(snapshot) = &self.pane().snapshot else {
-            self.confirmation("Open a conversation to review memory · F4");
+            self.confirmation(ui().memory_open());
             return;
         };
         let memory = Arc::clone(&snapshot.agent.memory);
@@ -429,7 +430,7 @@ impl App {
                 .as_deref()
                 .is_none_or(|snapshot| memory_workspace(snapshot) != workspace)
         {
-            self.problem("Memory view changed · F4 to review again");
+            self.problem(ui().memory_changed());
             return;
         }
         if self.pending.values().any(|item| {
@@ -437,7 +438,7 @@ impl App {
                 && matches!(item.command.action, Action::Memory { .. })
                 && !matches!(item.stage, PendingStage::Rejected(_))
         }) {
-            self.problem("A memory change is still pending · check delivery recovery");
+            self.problem(ui().memory_pending());
             return;
         }
         self.issue(self.active.clone(), Action::Memory { action });

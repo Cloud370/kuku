@@ -380,7 +380,7 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
         .find(|line| line.to_string().contains("docs/en/reference/tools.md"))
         .unwrap();
     for (field, color) in [
-        ("Read ", Some(crate::theme::ACCENT)),
+        ("Read ", Some(crate::theme::READ)),
         (
             "docs/en/reference/tools.md",
             Some(crate::theme::SURFACE_TEXT),
@@ -542,7 +542,7 @@ fn script_details_show_source_inside_the_tool_card() {
     );
     let heading = view.lines[index].clone();
     for (text, color) in [
-        ("Script", crate::theme::MODEL),
+        ("Script", crate::theme::EXECUTE),
         ("Save the report", crate::theme::SURFACE_TEXT),
     ] {
         assert!(

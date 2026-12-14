@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::Receipt;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -31,8 +32,8 @@ impl State {
 
     pub(super) fn label(&self) -> (&str, Color) {
         match self {
-            Self::Requested => ("requested", MUTED),
-            Self::Running => ("running", ACCENT),
+            Self::Requested => (ui().tool_request(), MUTED),
+            Self::Running => (ui().tool_working(), ACCENT),
             Self::Reported(outcome) | Self::Recorded(outcome) => outcome.label(),
         }
     }
@@ -41,7 +42,7 @@ impl State {
 impl Outcome {
     fn label(&self) -> (&str, Color) {
         if self.background_job.is_some() {
-            return ("started in background", ACCENT);
+            return (ui().tool_started(), ACCENT);
         }
         if let Some(command) = &self.command_preview {
             return command.label();
@@ -54,12 +55,15 @@ impl Outcome {
             return label;
         }
         match self.status.as_str() {
-            "ok" if self.exit_code.is_some_and(|code| code != 0) => ("failed", ERROR),
-            "ok" if self.attention => ("ok with warnings", WARNING),
+            "ok" if self.exit_code.is_some_and(|code| code != 0) => {
+                (ui().tool_failed_state(), ERROR)
+            }
+            "ok" if self.attention => (ui().tool_warning(), WARNING),
             "ok" => ("ok", SUCCESS),
-            "error" => ("error", ERROR),
-            "blocked" | "cancelled" => (&self.status, WARNING),
-            "" => ("finished", MUTED),
+            "error" => (ui().tool_error_state(), ERROR),
+            "blocked" => (ui().tool_blocked(), WARNING),
+            "cancelled" => (ui().tool_cancelled(), WARNING),
+            "" => (ui().tool_finished(), MUTED),
             status => (status, MUTED),
         }
     }
@@ -157,14 +161,7 @@ impl Outcome {
                 .then(|| serde_json::from_value(structured["model_selection"].clone()).ok())
                 .flatten(),
             observation: succeeded
-                .then(|| {
-                    Observation::from_result(
-                        structured,
-                        summary.unwrap_or_default(),
-                        content.unwrap_or_default(),
-                        truncated,
-                    )
-                })
+                .then(|| Observation::from_result(structured, truncated))
                 .flatten(),
             change,
             attention,
@@ -253,26 +250,31 @@ impl FileRead {
         } = *self;
         let muted = Style::new().fg(MUTED);
         let mut caption = if total == 0 {
-            Line::from(Span::styled("empty file", muted))
+            Line::from(Span::styled(ui().tool_empty(), muted))
         } else {
             let (label, position) = match count {
-                0 => ("no lines at ", start.to_string()),
-                1 => ("line ", start.to_string()),
+                0 => (ui().tool_no_lines(), start.to_string()),
+                1 => (ui().shell_line(), start.to_string()),
                 _ => {
                     let end = start.saturating_add(count - 1);
-                    ("lines ", format!("{start}–{end}"))
+                    (ui().shell_lines(), format!("{start}–{end}"))
                 }
             };
-            let mut line = Row::metric(label, position, " of ", TranscriptTone::Value);
+            let mut line = Row::metric(
+                format!("{label} "),
+                position,
+                format!(" {} ", ui().tool_of()),
+                TranscriptTone::Value,
+            );
             line.extend(Row::metric("", total.to_string(), "", TranscriptTone::Value).spans);
             line
         };
         if cached {
-            caption.push_span(Span::styled(" · cached", muted));
+            caption.push_span(Span::styled(format!(" · {}", ui().tool_cached()), muted));
         }
         if truncated {
             caption.push_span(Span::styled(" · ", muted));
-            caption.push_span(Span::styled("truncated", Style::new().fg(WARNING)));
+            caption.push_span(Span::styled(ui().tool_cropped(), Style::new().fg(WARNING)));
         }
         caption
     }

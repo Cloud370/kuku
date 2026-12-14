@@ -270,6 +270,7 @@ fn failed_pending_selection_and_draft_resolution_are_rejected() {
     let mut app = App::new(PathBuf::new(), None);
     let mut current = snapshot(selection("openai", "model-a"), None);
     current.pending_selection_error = Some(ApiError {
+        parameters: Default::default(),
         code: "invalid_selection".into(),
         message: "unavailable".into(),
     });
@@ -330,7 +331,8 @@ fn escape_closes_prepared_default_confirmation_without_queuing_a_write() {
     let Some(Modal::Picker(picker)) = &app.modal else {
         panic!("confirmation must be open before Escape");
     };
-    assert_eq!(1, picker.selected);
+    // A response can arrive just before Esc, before the first draw.
+    assert_eq!(0, picker.choice_count());
     app.event(
         Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
         &Buffer::empty(Rect::new(0, 0, 60, 20)),

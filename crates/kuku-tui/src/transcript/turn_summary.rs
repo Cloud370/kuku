@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::time::Duration;
 
 use kuku_client::TurnSummary;
@@ -54,7 +55,7 @@ impl Transcript {
         let number = record
             .turn_number
             .or_else(|| records.clone().find_map(|record| record.turn_number));
-        let title = number.map_or_else(|| "Turn".into(), |n| format!("Turn {n}"));
+        let title = number.map_or_else(|| ui().history_turn().into(), |n| ui().shell_turn(n));
         let mut line = Line::from(Span::styled(shorten(&title, width), emphasis(USAGE)));
         line.style = Style::new().bg(TURN_CARD);
         if let Some(summary) = records
@@ -105,7 +106,10 @@ pub(super) fn records_in_display_order(records: &mut [Record]) -> Vec<(usize, u6
 }
 
 pub(super) fn inline(summary: &TurnSummary, number: Option<u64>, width: usize) -> super::Row {
-    let label = number.map_or_else(|| "Turn".to_owned(), |number| format!("Turn {number}"));
+    let label = number.map_or_else(
+        || ui().history_turn().to_owned(),
+        |number| ui().shell_turn(number),
+    );
     let mut line = Line::styled(shorten(&label, width), Style::new().fg(MUTED));
     let metrics = render_metrics(summary, width.saturating_sub(line.width() + 3));
     if metrics.width() > 0 {
@@ -130,12 +134,16 @@ pub(super) fn footer(
 
 fn render_metrics(summary: &TurnSummary, width: usize) -> Line<'static> {
     use super::Row;
-    let tools = if summary.tool_calls == 1 {
-        " tool"
-    } else {
-        " tools"
-    };
-    let metrics = [
+    let t = ui();
+    let tools = format!(
+        " {}",
+        if summary.tool_calls == 1 {
+            t.history_one_tool()
+        } else {
+            t.history_tools()
+        }
+    );
+    let mut metrics = [
         summary.elapsed_ms.map(|millis| {
             Row::metric(
                 "",
@@ -144,14 +152,19 @@ fn render_metrics(summary: &TurnSummary, width: usize) -> Line<'static> {
                 TranscriptTone::Value,
             )
         }),
-        summary
-            .input_tokens
-            .map(|count| Row::metric("", compact_token_count(count), " in", TranscriptTone::Value)),
+        summary.input_tokens.map(|count| {
+            Row::metric(
+                "",
+                compact_token_count(count),
+                format!(" {}", t.history_in()),
+                TranscriptTone::Value,
+            )
+        }),
         summary.output_tokens.map(|count| {
             Row::metric(
                 "",
                 compact_token_count(count),
-                " out",
+                format!(" {}", t.history_out()),
                 TranscriptTone::Value,
             )
         }),
@@ -160,7 +173,7 @@ fn render_metrics(summary: &TurnSummary, width: usize) -> Line<'static> {
             .filter(|rate| (0.0..=100.0).contains(rate))
             .map(|rate| {
                 Row::metric(
-                    "Cache ",
+                    format!("{} ", t.shell_cache()),
                     cache_hit(rate),
                     "",
                     if summary.low_cache_hit {
@@ -177,6 +190,17 @@ fn render_metrics(summary: &TurnSummary, width: usize) -> Line<'static> {
             TranscriptTone::Value,
         )),
     ];
+    // Keep the tool count when there is only space for a few metrics.
+    if summary.tool_calls != 0
+        && metrics
+            .iter()
+            .flatten()
+            .map(|m| m.width() + 3)
+            .sum::<usize>()
+            > width + 3
+    {
+        metrics[1..].rotate_right(1);
+    }
     let muted = Style::new().fg(MUTED);
     let mut line = Line::default();
     for metric in metrics.into_iter().flatten() {

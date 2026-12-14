@@ -30,7 +30,7 @@
 | `GET` | `/sessions/{id}/observe` | 观察游标之后的已提交条目和临时进度 |
 | `GET` | `/sessions/{id}/events` | 分页读取原始已提交事实 |
 | `GET` | `/sessions/{id}/outputs/{output_id}` | 有界读取保留的工具输出 |
-| `GET` | `/sessions/{id}/jobs` | 列出所选 Agent 的后台 Job |
+| `GET` | `/sessions/{id}/jobs` | 列出会话的后台 Job 或按所属 Agent 筛选 |
 | `GET` | `/sessions/{id}/jobs/{job_id}` | 查看 Job 及可用的结果 |
 | `DELETE` | `/sessions/{id}/jobs/{job_id}` | 取消 Job 并返回其终态 |
 | `GET` | `/sessions/{id}/values` | 列出所选 Agent 的命名值 |
@@ -193,9 +193,13 @@ Agent 快照和摘要可以包含 `admitted_task` 和 `queued_task`。这两个�
 
 ## 后台 Job
 
-Job 路由均要求 `workspace` 和 `agent` 查询参数。`GET /sessions/{id}/jobs` 返回 `{ "jobs": [...] }`，其中包含该 Agent 最近的 Job 和所有运行中 Job 的元信息。单个 Job 查询直接返回快照，终态 `result` 可用时一并返回。若快照包含 `output_id`，可通过输出端点读取保留的命令输出。查询未知 Job 或其他 Agent 的 Job 会返回 `404` 和 `job_not_found`。
+Job 路由均要求 `workspace`。已认证的宿主通过 `GET /sessions/{id}/jobs` 浏览整个会话，或增加 `agent` 限定所属 Agent。第一页先展示全部运行中任务，再展示最近最多 64 条已结算任务。将非空的 `next_before` 作为 `before` 读取更早的已结算任务。每页的 `jobs` 在组内按新到旧排列，刷新第一页可查看变化。单项查询和取消必须指定所属 `agent`。模型工具仍只操作调用者自己的任务。单个 Job 查询直接返回快照，终态 `result` 可用时一并返回。若快照包含 `output_id`，可通过输出端点读取保留的命令输出。查询未知 Job 或其他 Agent 的 Job 会返回 `404` 和 `job_not_found`。
+
+观察帧通过 `job_started`、`job_output_published`、`job_finished` 标记任务变化。订阅 Agent 动态的宿主可以据此刷新可见列表，无需接收其他 Agent 的工具正文。`job_not_found` 和 `job_not_active` 在可选的字符串映射 `parameters` 中返回请求的 `agent` 和 `job_id`。宿主按错误码选择解释，保留 `message` 用于诊断。
 
 快照中的 `title` 在状态变化后仍保留原始显示标题。`summary` 描述当前执行状态或终态结果。
+
+Host 的 Job 快照可包含 `command`，结构沿用 `CommandInvocation`，记录原程序与逐项参数，或显式选择的解释器与命令。它与所属 Agent 的工具输入具有相同的可见范围。脚本和过长的命令省略此字段。仅用于展示，不可拼接后执行。模型回执和 Agent 的任务清单不增加该字段。
 
 `elapsed_ms` 从派发开始计时。查询运行中的任务会返回观察时的用时，查询终态任务会在有测量记录时返回截至结束的用时。`started_at` 和 `finished_at` 是事件游标。`timeout_ms` 给出已记录的原执行总期限。到期且确认清理的 Job 状态为 `timed_out`。
 

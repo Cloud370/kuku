@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -104,7 +105,7 @@ impl Settings {
         if account != &SubscriptionAccount::new(self.private_data_dir()?, account.channel(), name)?
         {
             return Err(kuku::Error::InvalidArgument(
-                "subscription account belongs to a different data directory".into(),
+                ui().setup_auth_directory().into(),
             ));
         }
         let existing = self.subscription_connections().find(|(_, saved, _)| {
@@ -114,7 +115,7 @@ impl Settings {
         let connection_name = if let Some((connection_name, previous, _)) = existing {
             if previous != account {
                 return Err(kuku::Error::InvalidArgument(
-                    "subscription account belongs to a different data directory".into(),
+                    ui().setup_auth_directory().into(),
                 ));
             }
             connection_name.to_owned()
@@ -124,9 +125,9 @@ impl Settings {
                 .subscription_connection(account.channel(), name)
                 .is_some()
             {
-                return Err(kuku::Error::InvalidArgument(format!(
-                    "subscription connection '{name}' already exists"
-                )));
+                return Err(kuku::Error::InvalidArgument(
+                    ui().setup_subscription_exists(name.to_string()),
+                ));
             }
             let reserved = |candidate: &str| {
                 self.raw.provider.contains_key(candidate)
@@ -142,9 +143,9 @@ impl Settings {
             } else {
                 let candidate = format!("{channel}-{name}");
                 if reserved(&candidate) {
-                    return Err(kuku::Error::InvalidArgument(format!(
-                        "model connection '{candidate}' already exists"
-                    )));
+                    return Err(kuku::Error::InvalidArgument(
+                        ui().setup_connection_exists(candidate.to_string()),
+                    ));
                 }
                 candidate
             };
@@ -156,11 +157,8 @@ impl Settings {
             };
             connection.insert("format", value(format.as_str()));
             connection.insert("base_url", value(base));
-            let account = toml_edit::ser::to_document(account).map_err(|_| {
-                kuku::Error::InvalidArgument(
-                    "could not encode subscription account reference".into(),
-                )
-            })?;
+            let account = toml_edit::ser::to_document(account)
+                .map_err(|_| kuku::Error::InvalidArgument(ui().setup_account_save().into()))?;
             connection.insert(
                 "subscription",
                 Item::Value(Value::InlineTable(account.into_table().into_inline_table())),

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::KeyEvent;
 use kuku_client::{Error, OutputChunk};
 
@@ -101,7 +102,7 @@ impl App {
                     Ok(chunk) => viewer.apply(chunk),
                     Err(error) => {
                         viewer.loading = false;
-                        viewer.problem = Some(format!("Saved output · {error} · R Retry"));
+                        viewer.problem = Some(ui().app_output(crate::feedback::message(&error)));
                     }
                 }
                 return;
@@ -113,7 +114,7 @@ impl App {
         };
         if let Some(pane) = self.panes.get_mut(&address) {
             pane.transcript
-                .apply_inline_output(id, result.map_err(|error| error.to_string()));
+                .apply_inline_output(id, result.map_err(|error| crate::feedback::message(&error)));
         }
     }
 

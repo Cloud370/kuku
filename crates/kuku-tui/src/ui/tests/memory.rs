@@ -431,13 +431,13 @@ fn memory_disk_reload_disregards_an_older_result_and_preserves_read_only_supplie
     ));
     let panel = screen(&mut app, 90, 24);
     assert!(
-        panel.contains("disk error") && !panel.contains("E Correct"),
+        panel.contains("invalid response") && !panel.contains("E Correct"),
         "{panel}"
     );
     press(&mut app, KeyCode::Left);
     let supplied = screen(&mut app, 90, 24);
     assert!(
-        supplied.contains("Include p50") && !supplied.contains("disk error"),
+        supplied.contains("Include p50") && !supplied.contains("invalid response"),
         "{supplied}"
     );
     assert!(app.pending.is_empty());
@@ -446,8 +446,8 @@ fn memory_disk_reload_disregards_an_older_result_and_preserves_read_only_supplie
 #[test]
 fn dismissed_changes_are_visible_without_save_or_undo_actions() {
     for (status, label) in [
-        (MemoryStatus::Undone, "Undone · Project · Include p50"),
-        (MemoryStatus::Rejected, "Rejected · Project · Include p50"),
+        (MemoryStatus::Undone, "Undone · Project"),
+        (MemoryStatus::Rejected, "Rejected · Project"),
     ] {
         let mut app = app();
         load(
@@ -459,13 +459,15 @@ fn dismissed_changes_are_visible_without_save_or_undo_actions() {
         );
         let banner = screen(&mut app, 90, 24);
         assert!(
-            banner.contains(label) && !banner.contains("/ Undo"),
+            banner.contains(&format!("{label} · Include p50")) && !banner.contains("/ Undo"),
             "{banner}"
         );
         press(&mut app, KeyCode::F(4));
         let panel = screen(&mut app, 90, 24);
         assert!(
-            panel.contains(label) && !panel.contains("U Undo"),
+            panel.contains(label)
+                && panel.matches("Include p50").count() == 1
+                && !panel.contains("U Undo"),
             "{panel}"
         );
         for code in ['a', 'd', 'u'] {

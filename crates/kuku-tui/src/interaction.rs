@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::ops::Range;
 
 use crossterm::event::{
@@ -13,6 +14,7 @@ use crate::keys::{AgentDirection, Shortcut};
 use crate::menu::{Choice, ChoiceKind, Picker, PickerKind, Prompt, PromptKind};
 use crate::text::{TAB, shorten, single_line};
 
+mod background;
 mod commands;
 mod contextual;
 mod inline;
@@ -31,6 +33,9 @@ const MOUSE_SCROLL_LINES: isize = 3;
 
 impl App {
     pub(crate) fn event(&mut self, event: Event, screen: &Buffer) {
+        self.locale().using(|| self.handle_event(event, screen));
+    }
+    fn handle_event(&mut self, event: Event, screen: &Buffer) {
         if let Event::Key(key) = &event
             && key.kind == KeyEventKind::Release
         {
@@ -39,12 +44,25 @@ impl App {
             }
             return;
         }
+        if matches!(self.modal, Some(Modal::Language(_))) {
+            self.language_event(event);
+            return;
+        }
         if self.model_editor.is_some() {
             self.model_editor_input(event);
             return;
         }
         if self.credential_repair.is_some() {
             self.credential_repair_input(event);
+            return;
+        }
+        if let Event::Mouse(mouse) = &event
+            && self.sidebar_mouse(*mouse)
+        {
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Jobs)) && !matches!(event, Event::Key(_)) {
+            self.jobs_event(&event);
             return;
         }
         if self.modal.is_none()
@@ -129,6 +147,8 @@ impl App {
         match &mut self.modal {
             Some(
                 Modal::Help
+                | Modal::Jobs
+                | Modal::Language(_)
                 | Modal::Approvals(_)
                 | Modal::ExitConfirmation
                 | Modal::SendRouteConfirmation(_),
@@ -203,7 +223,7 @@ impl App {
         let editing = self.composer_focused();
         if editing && self.wait_for_enter_release {
             if Shortcut::ENTER.matches(key) || Shortcut::NEXT_TURN.matches(key) {
-                self.confirmation("Tab then Enter to send");
+                self.confirmation(ui().hint_arm());
                 return;
             }
             if Shortcut::TAB.matches(key) {
@@ -253,9 +273,9 @@ impl App {
             key if Shortcut::DETAILS.matches(key) => {
                 let expanded = self.pane_mut().transcript.toggle_details();
                 self.confirmation(if expanded {
-                    "Details expanded"
+                    ui().actions_expanded()
                 } else {
-                    "Details collapsed"
+                    ui().actions_collapsed()
                 });
             }
             key if key.code == KeyCode::Char('@')
@@ -468,7 +488,7 @@ impl App {
                         PickerKind::Sessions | PickerKind::Paths(_) | PickerKind::Models
                     )
                 {
-                    picker.problem = Some("Service unavailable · Ctrl+R to reconnect".into());
+                    picker.problem = Some(ui().actions_offline().into());
                 }
                 return;
             }
@@ -515,6 +535,13 @@ impl App {
         }
         if let ChoiceKind::Command(command) = choice {
             self.run_picker_command(command);
+            return;
+        }
+        if matches!(
+            choice,
+            ChoiceKind::Remove(_) | ChoiceKind::CancelRemoval | ChoiceKind::ConfirmRemoval
+        ) {
+            self.choose_removal(choice, ticket);
             return;
         }
         if let ChoiceKind::Thinking(effort) = choice {
@@ -571,17 +598,18 @@ impl App {
             ChoiceKind::Agent { target } => self.select_agent(target),
             ChoiceKind::CreateAgent => self.prompt(
                 PromptKind::Agent,
-                "New agent",
-                "Choose the address used to send to this agent",
+                ui().actions_new(),
+                ui().actions_address(),
             ),
             ChoiceKind::AgentSetup(_) => unreachable!("agent setup retains its picker state"),
             ChoiceKind::ModelRoute { model, .. } => self.use_model_route(&model),
-            ChoiceKind::EditModel(intent) => self.open_model_editor(intent),
+            ChoiceKind::Remove(_) | ChoiceKind::CancelRemoval | ChoiceKind::ConfirmRemoval => {
+                unreachable!()
+            }
             ChoiceKind::Close => {}
-            ChoiceKind::SetCurrentModelAsDefault => self.prepare_model_default(None),
             ChoiceKind::ConfirmModelDefault => self.confirm_model_default(ticket),
             ChoiceKind::CancelModelDefault => self.cancel_model_default(ticket),
-            ChoiceKind::Speed(_) => unreachable!("Service tier choices use the main Agent"),
+            ChoiceKind::Speed(_) => unreachable!("service tiers apply to the main Agent"),
             ChoiceKind::Thinking(_) => unreachable!("thinking uses the checked model route"),
             ChoiceKind::OpenHistoryBranches => unreachable!("branch picker opened above"),
             ChoiceKind::HistoryJumpReview(_) => unreachable!("history destination reviewed above"),
@@ -611,18 +639,6 @@ impl App {
             ChoiceKind::Reconnect => self.reconnect(),
             ChoiceKind::Detail { key, message } => self.toggle_detail_choice(key, message),
             ChoiceKind::Tool(tool) => self.show_output(tool),
-            ChoiceKind::BackgroundJob(job) => {
-                if job.status == kuku_client::JobStatus::Interrupted
-                    || (job.tool == "run_js" && job.finished_at.is_some() && job.result.is_none())
-                {
-                    self.inspect_background_job(job.id);
-                } else {
-                    self.open_background_job(*job);
-                }
-            }
-            ChoiceKind::CancelBackground(id) => self.cancel_background_job(id),
-            ChoiceKind::ReviewJobCleanup(id) => self.confirm_job_cleanup_review(id),
-            ChoiceKind::AcceptJobCleanup(id) => self.accept_job_cleanup_review(id),
             ChoiceKind::Value(value) => self.open_value(value),
             ChoiceKind::AttachValue(value) => self.attach_value(value),
             ChoiceKind::ReadValue(value) => self.read_value(value),
@@ -685,7 +701,7 @@ impl App {
             Err(error) => {
                 self.pane_mut().pending_reply_copy = None;
                 self.pane_mut().pending_selected_reply_copy = None;
-                self.problem(format!("Copy reply · {error}"));
+                self.problem(ui().actions_copy_failed(error.to_string()));
             }
         }
     }
@@ -698,8 +714,8 @@ impl App {
 
     fn open_server(&mut self) {
         let actions = vec![Choice::new(
-            "Reconnect",
-            "Check the kuku service connection again",
+            ui().shell_reconnect(),
+            ui().actions_recheck(),
             ChoiceKind::Reconnect,
         )];
         let status = self.connection_problem.clone().unwrap_or_default();
@@ -709,10 +725,10 @@ impl App {
 
     fn open_restart(&mut self) {
         if self.remote {
-            self.problem("Restart the kuku service from its host.");
+            self.problem(ui().actions_host());
         } else if !self.restarting && !self.connecting {
             let picker = self.picker(PickerKind::Restart, Vec::new());
-            picker.header = "Checking the managed local kuku service…".into();
+            picker.header = ui().actions_checking().into();
             picker.loading = true;
             let ticket = picker.ticket.id;
             self.effects.push(Job::PrepareRestart(ticket));
@@ -722,7 +738,7 @@ impl App {
     fn confirm_restart(&mut self, identity: kuku_client::local::ServiceIdentity) {
         if !self.restarting && !self.connecting && !self.remote {
             self.restarting = true;
-            self.message("Checking whether the kuku service can restart…");
+            self.message(ui().actions_can_restart());
             self.effects.push(Job::Restart(Box::new(identity)));
         }
     }
@@ -773,25 +789,25 @@ impl App {
             PendingStage::Missing => {
                 if matches!(item.command.action, Action::ReplaceQueued { .. }) {
                     choices.push(Choice::new(
-                        "Copy saved edit to draft",
-                        "Keep your draft and the saved replacement",
+                        ui().actions_copy_edit(),
+                        ui().actions_keep_edit(),
                         ChoiceKind::RestoreRejected(id.clone()),
                     ));
                 }
                 choices.push(Choice::new(
-                    "Retry exact command",
-                    "Reuse its saved intent and command ID",
+                    ui().actions_retry(),
+                    ui().actions_retry_id(),
                     ChoiceKind::PendingRetry(id.clone()),
                 ));
                 choices.push(Choice::new(
-                    "Discard saved command",
-                    "Remove this pending record",
+                    ui().actions_discard(),
+                    ui().actions_remove(),
                     ChoiceKind::PendingDiscard(id),
                 ));
             }
             PendingStage::Unknown(_) => choices.push(Choice::new(
-                "Check server receipt",
-                "Query the server for this command",
+                ui().actions_receipt(),
+                ui().actions_lookup(),
                 ChoiceKind::PendingCheck(id),
             )),
             PendingStage::Rejected(_) => {
@@ -800,14 +816,14 @@ impl App {
                     Action::Send { .. } | Action::ReplaceQueued { .. }
                 ) {
                     choices.push(Choice::new(
-                        "Append rejected input to draft",
-                        "Keep any text already in the draft",
+                        ui().actions_append(),
+                        ui().actions_keep_draft(),
                         ChoiceKind::RestoreRejected(id.clone()),
                     ));
                 }
                 choices.push(Choice::new(
-                    "Dismiss",
-                    "Close this rejected command",
+                    ui().actions_dismiss(),
+                    ui().actions_dismiss_command(),
                     ChoiceKind::PendingDiscard(id),
                 ));
             }
@@ -817,8 +833,8 @@ impl App {
             | PendingStage::Discarding => {}
         }
         choices.push(Choice::new(
-            "Open recipient",
-            "Review this target in the terminal",
+            ui().actions_recipient(),
+            ui().actions_review_recipient(),
             ChoiceKind::PendingOpen {
                 target: item.command.target.clone(),
                 exists,
@@ -840,8 +856,8 @@ impl App {
             .map(|(address, pane)| {
                 let title = shorten(&single_line(pane.draft.text()), 92);
                 Choice::new(
-                    format!("Draft · {title}"),
-                    "Unsent in this window",
+                    ui().actions_draft_title(title.to_string()),
+                    ui().actions_unsent(),
                     ChoiceKind::Session {
                         id: address.session.clone(),
                         title,
@@ -857,34 +873,34 @@ fn pending_label(item: &PendingItem) -> String {
     match &item.command.action {
         Action::Send { text, timing, .. } => {
             let action = if timing == &Timing::NextTurn {
-                "Next Turn"
+                ui().actions_next_turn()
             } else {
-                "Input"
+                ui().setup_input()
             };
             format!("{action} · {}", shorten(&single_line(text), 110))
         }
         Action::ReplaceQueued { text, .. } => {
-            format!("Queued edit · {}", shorten(&single_line(text), 110))
+            ui().actions_edit_title(shorten(&single_line(text), 110))
         }
         Action::RewindMessage { text, .. } => text.as_deref().map_or_else(
-            || "Rewind conversation".to_owned(),
-            |text| format!("Rewind · {}", shorten(&single_line(text), 110)),
+            || ui().actions_rewind().to_owned(),
+            |text| ui().actions_rewind_title(shorten(&single_line(text), 110)),
         ),
-        Action::CreateAgent { .. } => "Create Agent".to_owned(),
-        Action::Configure { .. } => "Change settings".to_owned(),
-        Action::SetContextLimit { .. } => "Change context input limit".to_owned(),
-        Action::ExtendQuestion { .. } => "Extend question".to_owned(),
-        Action::ReplyQuestion { .. } => "Answer question".to_owned(),
-        Action::ReplyPermission { .. } => "Respond to authorization".to_owned(),
-        Action::Withdraw { .. } => "Remove input from queue".to_owned(),
+        Action::CreateAgent { .. } => ui().app_create().to_owned(),
+        Action::Configure { .. } => ui().actions_settings().to_owned(),
+        Action::SetContextLimit { .. } => ui().actions_limit().to_owned(),
+        Action::ExtendQuestion { .. } => ui().actions_extend().to_owned(),
+        Action::ReplyQuestion { .. } => ui().actions_answer().to_owned(),
+        Action::ReplyPermission { .. } => ui().actions_approve().to_owned(),
+        Action::Withdraw { .. } => ui().actions_unqueue().to_owned(),
         Action::Memory { action } => memory::action_label(action).to_owned(),
-        Action::Compact => "Compact context".to_owned(),
-        Action::RestoreContext => "Restore context".to_owned(),
-        Action::HistoryJump { .. } => "Switch conversation branch".to_owned(),
-        Action::Advance => "Continue Agent".to_owned(),
-        Action::ReviewJobCleanup { job_id } => format!("Review {job_id} cleanup"),
-        Action::Cancel { .. } => "Stop execution".to_owned(),
-        Action::Interrupt { .. } => "Interrupt execution · continue queue".to_owned(),
+        Action::Compact => ui().actions_compact().to_owned(),
+        Action::RestoreContext => ui().actions_restore().to_owned(),
+        Action::HistoryJump { .. } => ui().actions_switch().to_owned(),
+        Action::Advance => ui().actions_continue().to_owned(),
+        Action::ReviewJobCleanup { job_id } => ui().actions_cleanup(job_id.to_string()),
+        Action::Cancel { .. } => ui().actions_stop().to_owned(),
+        Action::Interrupt { .. } => ui().actions_interrupt().to_owned(),
     }
 }
 

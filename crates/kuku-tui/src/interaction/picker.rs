@@ -113,19 +113,30 @@ impl App {
             return false;
         }
         let set_default = Shortcut::MODEL_DEFAULT.matches(key);
-        if !set_default && !Shortcut::MODEL_EDIT.matches(key) {
+        let remove = Shortcut::MODEL_REMOVE.matches(key);
+        let add = Shortcut::MODEL_ADD.matches(key);
+        if !set_default && !remove && !add && !Shortcut::MODEL_EDIT.matches(key) {
             return false;
         }
         if key.kind != KeyEventKind::Press {
             return true;
         }
-        let Some(ChoiceKind::ModelRoute { model, .. }) = picker.selected_choice() else {
+        if add {
+            self.close_picker();
+            self.open_model_editor(crate::setup::SetupIntent::Add);
+            return true;
+        }
+        let Some(ChoiceKind::ModelRoute { model, current }) = picker.selected_choice() else {
             return true;
         };
         let route = ModelRef::new(&model.connection, &model.model);
+        if remove {
+            self.removal_scope(&route);
+            return true;
+        }
         self.close_picker();
         if set_default {
-            self.prepare_model_default(Some(route));
+            self.prepare_model_default((!current).then_some(route));
         } else {
             self.open_model_editor(crate::setup::SetupIntent::Edit(route));
         }

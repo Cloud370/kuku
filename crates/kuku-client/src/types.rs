@@ -271,13 +271,16 @@ pub struct Acknowledgement {
     pub warnings: Vec<String>,
 }
 
-/// Service error code and user-facing explanation.
+/// Machine-readable service failure and diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
     /// Stable error code from the service protocol.
     pub code: String,
-    /// Explanation supplied by the service.
+    /// Diagnostic supplied by the service. Clients present known codes in their own language.
     pub message: String,
+    /// Named arguments for this code, such as the requested Job and its Agent.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parameters: std::collections::BTreeMap<String, String>,
 }
 
 /// An Agent's brief state, preserving the execution identity used to interrupt it.
