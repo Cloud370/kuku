@@ -19,7 +19,6 @@ actions-collapse = 收起分组
 actions-expand = 展开分组
 actions-branches = 会话分支
 actions-branch-hint = 返回已完成的对话轮次或查看文件改动
-actions-messages = 当前消息 · 选择一项查看可用操作
 actions-selected = 所选消息
 actions-edit = 作为草稿打开，发送时应用编辑
 actions-keep = 保留之前的对话和排队的输入

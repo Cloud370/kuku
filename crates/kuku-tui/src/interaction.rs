@@ -145,9 +145,9 @@ impl App {
             return;
         }
         match &mut self.modal {
+            Some(Modal::Help(guide)) => guide.scroll(amount),
             Some(
-                Modal::Help
-                | Modal::Jobs
+                Modal::Jobs
                 | Modal::Language(_)
                 | Modal::Approvals(_)
                 | Modal::ExitConfirmation
@@ -456,7 +456,7 @@ impl App {
     }
 
     fn show_shortcut_help(&mut self) {
-        self.modal = Some(Modal::Help);
+        self.modal = Some(Modal::Help(Default::default()));
     }
 
     pub(crate) fn search(&mut self, first: bool) {

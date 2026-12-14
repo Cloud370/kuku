@@ -35,6 +35,7 @@ impl MessageId {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SelectedMessage {
+    pub(crate) kind: MessageKind,
     pub(crate) selection: Selection,
     pub(crate) id: MessageId,
 }
@@ -43,11 +44,23 @@ pub(crate) struct SelectedMessage {
 pub(crate) enum MessageKind {
     User,
     Assistant,
+    Agent,
     Tool,
+}
+
+impl MessageKind {
+    fn input(source: &kuku_client::InputSource) -> Self {
+        if super::message::from_agent(source) {
+            Self::Agent
+        } else {
+            Self::User
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct MessageEntry {
+    pub(crate) kind: MessageKind,
     pub(crate) id: MessageId,
     pub(crate) label: String,
     pub(crate) detail: String,
@@ -65,28 +78,38 @@ pub(crate) struct MessageInfo {
 }
 
 impl Transcript {
-    pub(crate) fn message_entries(&self, agent: &str) -> Vec<MessageEntry> {
+    pub(crate) fn message_entries<'a>(
+        &'a self,
+        agent: &'a str,
+    ) -> impl Iterator<Item = MessageEntry> + 'a {
         let window = self
             .reading
             .as_ref()
             .map_or(&self.recent, |reading| &reading.window);
-        window
-            .records
-            .iter()
-            .rev()
-            .filter_map(|record| {
-                if record.owner.as_deref() != Some(agent) || !record.visible() {
-                    return None;
-                }
-                let id = MessageId::from_key(&record.key)?;
-                let (label, detail) = match &record.body {
-                    Body::User {
-                        source,
-                        text,
-                        steering,
-                        ..
-                    } => (
-                        crate::text::input_label(
+        window.records.iter().rev().filter_map(move |record| {
+            if record.owner.as_deref() != Some(agent) || !record.visible() {
+                return None;
+            }
+            let id = MessageId::from_key(&record.key)?;
+            let (kind, label, detail) = match &record.body {
+                Body::User {
+                    source,
+                    text,
+                    steering,
+                    ..
+                } => {
+                    use kuku_client::InputSource;
+                    let label = match source {
+                        InputSource::Result { agent, .. } => format!(
+                            "@{} · {}",
+                            single_line(agent),
+                            ui().history_delegation_result()
+                        ),
+                        InputSource::Delegation { agent, .. } => {
+                            format!("@{} · {}", single_line(agent), ui().history_task())
+                        }
+                        InputSource::Agent(agent) => format!("@{}", single_line(agent)),
+                        _ => crate::text::input_label(
                             source,
                             if *steering {
                                 ui().history_steer()
@@ -94,47 +117,61 @@ impl Transcript {
                                 ui().history_user()
                             },
                         ),
-                        text.clone(),
-                    ),
-                    Body::Interrupted(text) if text.trim().is_empty() => return None,
-                    Body::Assistant(text) | Body::Interrupted(text) => {
-                        let detail = if text.is_empty() {
-                            ui().history_thinking_available().to_owned()
-                        } else {
-                            text.clone()
-                        };
-                        (ui().history_assistant().into(), detail)
-                    }
-                    Body::Tool(tool) => {
-                        let view = tool.view();
-                        let label = if view.name.is_empty() {
-                            ui().actions_tool().to_owned()
-                        } else {
-                            ui().history_tool_name(view.name)
-                        };
-                        let detail = if view.details.is_empty() {
-                            view.summary
-                        } else {
-                            view.details
-                        };
-                        (label, detail)
-                    }
-                    Body::Job(job) => (job.label(), job.text()),
-                    Body::Notice(..)
-                    | Body::ModelError { .. }
-                    | Body::Retry { .. }
-                    | Body::Compaction(_)
-                    | Body::TurnSummary => return None,
-                };
-                let turn = record
-                    .turn_number
-                    .or(record.turn)
-                    .map_or_else(String::new, |turn| format!(" · {}", ui().shell_turn(turn)));
-                let label = format!("{label}{turn}");
-                let detail = shorten(&single_line(&detail), 96);
-                Some(MessageEntry { id, label, detail })
+                    };
+                    let kind = MessageKind::input(source);
+                    let detail = if kind == MessageKind::Agent {
+                        crate::markup::excerpt(text)
+                    } else {
+                        single_line(crate::text::cap(text, 768))
+                    };
+                    (kind, label, detail)
+                }
+                Body::Interrupted(text) if text.trim().is_empty() => return None,
+                Body::Assistant(text) | Body::Interrupted(text) => {
+                    let detail = if text.is_empty() {
+                        ui().history_thinking_available().to_owned()
+                    } else {
+                        crate::markup::excerpt(text)
+                    };
+                    (
+                        MessageKind::Assistant,
+                        ui().history_assistant().into(),
+                        detail,
+                    )
+                }
+                Body::Tool(tool) => {
+                    let label = if tool.name().is_empty() {
+                        ui().actions_tool().to_owned()
+                    } else {
+                        ui().history_tool_name(tool.name())
+                    };
+                    let detail = if let Some(card) = tool.agent_card() {
+                        format!("@{}  {}", single_line(card.address), card.choice_summary())
+                    } else {
+                        tool.choice_summary()
+                    };
+                    (MessageKind::Tool, label, detail)
+                }
+                Body::Job(job) => (MessageKind::Tool, job.label(), job.text()),
+                Body::Notice(..)
+                | Body::ModelError { .. }
+                | Body::Retry { .. }
+                | Body::Compaction(_)
+                | Body::TurnSummary => return None,
+            };
+            let turn = record
+                .turn_number
+                .or(record.turn)
+                .map_or_else(String::new, |turn| format!(" · {}", ui().shell_turn(turn)));
+            let label = format!("{label}{turn}");
+            let detail = shorten(&single_line(&detail), 96);
+            Some(MessageEntry {
+                id,
+                kind,
+                label,
+                detail,
             })
-            .collect()
+        })
     }
 
     pub(crate) fn message_info(&self, id: &MessageId, agent: &str) -> Option<MessageInfo> {
@@ -147,7 +184,12 @@ impl Transcript {
             record.key == key && record.owner.as_deref() == Some(agent) && record.visible()
         })?;
         let (kind, copy_text, outputs, fetch_source) = match &record.body {
-            Body::User { text, values, .. } => {
+            Body::User {
+                text,
+                source,
+                values,
+                ..
+            } => {
                 let outputs = values
                     .iter()
                     .map(|value| ToolView {
@@ -158,7 +200,7 @@ impl Transcript {
                         ..ToolView::default()
                     })
                     .collect();
-                (MessageKind::User, text.clone(), outputs, false)
+                (MessageKind::input(source), text.clone(), outputs, false)
             }
             Body::Assistant(text) => (
                 MessageKind::Assistant,

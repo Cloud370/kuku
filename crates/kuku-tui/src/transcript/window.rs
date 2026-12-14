@@ -693,9 +693,9 @@ impl Window {
                 );
                 (
                     key,
-                    if follows_reply {
-                        &rows[..rows.len().saturating_sub(2)]
-                    } else if grouped && rows.last().is_some_and(|row| row.line.spans.is_empty()) {
+                    if (follows_reply || grouped)
+                        && rows.last().is_some_and(|row| row.line.spans.is_empty())
+                    {
                         &rows[..rows.len() - 1]
                     } else {
                         rows

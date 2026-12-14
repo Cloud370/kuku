@@ -479,7 +479,7 @@ def targeted_delegation(client):
             scene = terminal.expect(action, state="Agent writer")["screen"]
             terminal.click_text(scene, action)
             back = terminal.expect("F2 Back", state="writer ▾", also=("Proof of delivery",))["screen"]
-            assert "Agent writer" in back.splitlines()[1], back
+            assert "↳  Subagent writer" in back.splitlines()[1], back
             writer_heading = next(row for row in back.splitlines() if "writer ▾" in row)
             assert is_composer_heading(writer_heading), back
             if columns == 100:
@@ -517,7 +517,7 @@ def file_change_cards(client):
             "3 + - Prepared the example.", "5 + - Checked the greeting.",
             '1 - print("Hello")', '1 + print("Welcome")',
         ))["screen"]
-        blank_row = re.compile(r"\b2 \+ +│")
+        blank_row = re.compile(r"│ 2 \+ *$", re.MULTILINE)
         assert not blank_row.search(screen), screen
         # The short one-line edit has the same compact and expanded text.
         # Expand the write card first so the second click uses an observed
@@ -575,7 +575,7 @@ def markdown_inline_elements(client):
                        lambda: open_log.read_text().splitlines() == [second, first])
         terminal.request("resize", cols=36, rows=38)
         screen = terminal.expect("中文勾选项", also=("保留待办项", "B Manual", "H₂O", "Msg"), rows=38)["screen"]
-        operate_on_assistant(terminal, screen, "<sup>", "Source")
+        operate_on_assistant(terminal, screen, "x²", "Source")
         terminal.expect("x<sup>2</sup>")
         terminal.request("resize", cols=70, rows=38)
         terminal.expect("x<sup>2</sup>", also=("H<sub>2</sub>O",), rows=38)
@@ -858,7 +858,7 @@ def windows_diagnostic(client):
         assert command not in rows[header] and "exit 1" in rows[header], screen
         assert command in rows[header + 1] and "Command" in rows[header + 1], screen
         assert "Output" in rows[header + 2] and diagnostic in rows[header + 3], screen
-        assert rows[header + 4].lstrip().startswith("╰"), screen
+        assert not rows[header + 4].lstrip().startswith("│ "), screen
         terminal.click_text(screen, "cmd.exe ")
         expanded = terminal.expect("View arguments", state=diagnostic)["screen"]
         terminal.click_text(expanded, "View arguments")
@@ -1213,7 +1213,7 @@ def scroll_mixed_table(client):
             terminal.press("\x1b[<64;10;10M")
             frame = eventually("the table viewport to scroll", lambda: (r if (r := rows()) != old else None))
             saw_border |= any("┌" in line for line in frame)
-            assert all(line.strip().startswith("│") and line.strip().endswith("│")
+            assert all(line.index("│") == left and not line.strip().endswith("│")
                        for line in frame if "Before table" in line or "After table" in line), frame
             assert not has_standalone_assistant_rail(frame), frame
             if any("Before table 01" in line for line in frame):

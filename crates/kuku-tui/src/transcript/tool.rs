@@ -494,27 +494,30 @@ impl Tool {
     }
 
     pub(super) fn detail_choice(&self) -> (String, String) {
-        let title = self.title();
+        (self.title().into_owned(), self.choice_summary())
+    }
+
+    pub(super) fn choice_summary(&self) -> String {
         let status = self.status_line().0.to_string();
         if let Some(caption) = self.session_caption() {
             let detail = self.session_detail();
             let summary = join_details([&caption, detail.as_str()]);
-            return (title.into_owned(), shorten(&summary, 110));
+            return shorten(&summary, 110);
         }
-        let subject = if self.invocation().is_empty() {
+        // Keep full arguments and script source in the detail view.
+        let subject = if self.activity_target().is_empty() {
             self.summary()
         } else {
-            self.invocation()
+            self.activity_target()
         };
-        let summary = if subject.is_empty() {
-            status.to_owned()
+        if subject.is_empty() {
+            status
         } else {
             format!(
                 "{} · {status}",
                 shorten(&single_line(cap(subject, MAX_LABEL_BYTES)), 110)
             )
-        };
-        (title.into_owned(), summary)
+        }
     }
 
     fn render_body(

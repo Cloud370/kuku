@@ -611,12 +611,12 @@ fn help_shortcuts_are_read_only_and_slash_opens_actions() {
         KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
     ] {
         app.key(key);
-        assert!(matches!(&app.modal, Some(Modal::Help)));
+        assert!(matches!(&app.modal, Some(Modal::Help(_))));
         assert_eq!("unsent draft", app.pane().draft.text());
         app.paste("ignored paste");
         press(&mut app, KeyCode::F(3));
         press(&mut app, KeyCode::Enter);
-        assert!(matches!(&app.modal, Some(Modal::Help)));
+        assert!(matches!(&app.modal, Some(Modal::Help(_))));
         assert_eq!("unsent draft", app.pane().draft.text());
         assert!(app.effects.is_empty());
         press(&mut app, KeyCode::Esc);

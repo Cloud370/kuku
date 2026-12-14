@@ -1,5 +1,5 @@
 use crate::markup::MarkdownStream;
-use crate::theme::CardFrame;
+use ratatui::text::Line;
 
 use super::preview::{assistant_body, assistant_header, assistant_width, trim_assistant_end};
 use super::{MAX_VISUAL_ROWS, Row};
@@ -56,8 +56,7 @@ impl StreamingReply {
                 MAX_VISUAL_ROWS - self.stable_rows,
             ));
         }
-        self.rows
-            .extend(Row::frame_end(&CardFrame::timeline(width)));
+        self.rows.push(Row::plain(Line::default()));
         &self.rows
     }
 }

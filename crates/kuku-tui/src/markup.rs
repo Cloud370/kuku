@@ -57,6 +57,19 @@ fn parse_markdown(
     output
 }
 
+/// Bound both the input and the rendered preview when listing many messages.
+pub(crate) fn excerpt(text: &str) -> String {
+    let text = crate::text::cap(text, 768);
+    render_markdown(text, 98, 2)
+        .into_iter()
+        .map(|line| line.to_string())
+        .find(|line| !line.trim().is_empty())
+        .map_or_else(
+            || crate::text::single_line(text),
+            |line| line.trim().to_owned(),
+        )
+}
+
 fn clean_markdown(text: &str) -> String {
     let source = if text.contains("\r\n") {
         Cow::Owned(text.replace("\r\n", "\n"))
@@ -226,7 +239,7 @@ impl Markdown {
             Event::Text(text) | Event::Html(text) => self.text(&text),
             Event::InlineHtml(tag) => self.inline_html(&tag),
             Event::Code(text) | Event::InlineMath(text) => {
-                self.push(&text, Style::default().fg(ACCENT));
+                self.push(&text, Style::default().fg(crate::theme::INLINE_CODE));
             }
             Event::DisplayMath(text) => self.text(&text),
             Event::SoftBreak => self.text(" "),

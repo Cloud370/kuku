@@ -5,10 +5,18 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::markup::render_literal;
 use crate::text::shorten;
-use crate::theme::{CardFrame, MUTED, SURFACE_TEXT, WARNING, emphasis};
+use crate::theme::{CardFrame, MUTED, WARNING, emphasis};
 
 use super::window::TurnHeading;
 use super::{MAX_VISUAL_ROWS, Row, render_rows};
+
+pub(super) fn from_agent(source: &kuku_client::InputSource) -> bool {
+    use kuku_client::InputSource;
+    matches!(
+        source,
+        InputSource::Agent(_) | InputSource::Delegation { .. } | InputSource::Result { .. }
+    )
+}
 
 pub(super) fn render_user(
     title: &str,
@@ -19,7 +27,7 @@ pub(super) fn render_user(
     let frame = CardFrame::timeline(width);
     let width = frame.content_width();
     let title = turn.map_or_else(
-        || Line::styled(shorten(title, width), emphasis(SURFACE_TEXT)),
+        || Line::styled(shorten(title, width), emphasis(crate::theme::USER)),
         |turn| user_turn_title(turn, width),
     );
     let mut rows = vec![Row::plain(title)];
@@ -219,7 +227,7 @@ fn user_turn_title(turn: TurnHeading, width: usize) -> Line<'static> {
         " · "
     };
     let mut title = Line::from(vec![
-        Span::styled(ui().shell_you(), emphasis(crate::theme::SURFACE_TEXT)),
+        Span::styled(ui().shell_you(), emphasis(crate::theme::USER)),
         Span::styled(separator, Style::new().fg(MUTED)),
     ]);
     title.push_span(Span::styled(

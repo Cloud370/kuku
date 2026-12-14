@@ -118,7 +118,7 @@ def agent_setup(client):
         choose_agent_entry(terminal, service, "Fast")
         terminal.expect("Service tier · Fast", also=("Model · review-model", "Thinking · High", "› Create Agent"))
         terminal.press("\r")
-        terminal.expect("Agent reviewer", also=("review-model high priority",), absent=("› Create Agent",))
+        terminal.expect("Subagent reviewer", also=("review-model high priority",), absent=("› Create Agent",))
         session = client.session(workspace)
         original_main_tier = client.snapshot(workspace, session)["config"].get("service_tier")
         terminal.submit("Review at the initial tier")

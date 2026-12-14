@@ -171,7 +171,6 @@ shell-resume = opens a saved session
 shell-browse-skill = Browse
 shell-inbox = Msg
 shell-png = Transparency kept (PNG)
-shell-queue-keys = Queue · E edit, Delete remove
 shell-cycle = Cycle thinking
 shell-think-key = think
 shell-recipient = Send to

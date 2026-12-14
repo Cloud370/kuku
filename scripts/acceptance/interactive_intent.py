@@ -87,15 +87,17 @@ def wait_for_turn(client, workspace, previous, timeout=TURN_TIMEOUT):
 
 def assistant_lines(screen):
     lines = [line.strip() for line in screen.splitlines()]
-    start = max((index + 1 for index, line in enumerate(lines) if line.startswith("╭─ Assistant ")),
+    start = max((index + 1 for index, line in enumerate(lines) if line == "╭─ Assistant" or line.startswith("╭─ Assistant ")),
                 default=len(lines))
     body = []
     for line in lines[start:]:
         if line.startswith("╰─"):
             return body
-        if not line.startswith("│") or not line.endswith("│"):
+        if not line:
+            continue
+        if not line.startswith("│"):
             break
-        if text := line[1:-1].strip():
+        if text := line[1:].strip():
             body.append(text)
     return []
 

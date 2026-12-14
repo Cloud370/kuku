@@ -97,7 +97,6 @@ fn delegation_transcript() -> Transcript {
 fn delegation_action(transcript: &Transcript, tool_name: &str) -> DetailKey {
     let entry = transcript
         .message_entries("main")
-        .into_iter()
         .find(|entry| entry.label.contains(tool_name))
         .unwrap();
     transcript
@@ -251,7 +250,6 @@ fn first_tool_message_opens_its_details_instead_of_its_group_heading() {
         .expect("group heading is visible");
     let first_tool = transcript
         .message_entries("main")
-        .into_iter()
         .find(|entry| entry.detail.contains("first.txt"))
         .expect("first tool message is available");
     let action = transcript

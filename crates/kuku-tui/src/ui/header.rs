@@ -98,7 +98,13 @@ pub(super) fn render_session(
     let mut line = wordmark(content_width >= SESSION_PREFIX_WIDTH);
     if let Some(name) = recipient {
         let available = content_width.saturating_sub(line.width() + SEPARATOR.width());
-        let prefix = if available >= 10 { "Agent " } else { "" };
+        let prefix = if available < 10 {
+            ""
+        } else if app.is_subagent() {
+            "↳ "
+        } else {
+            "Agent "
+        };
         let name = shorten_middle(&name, available - prefix.width());
         let color = if app.is_subagent() { MODEL } else { ACCENT };
         append(
@@ -160,13 +166,47 @@ pub(super) fn render_session(
 fn render_agent(frame: &mut Frame<'_>, area: Rect, name: &str, app: &App) {
     let color = if app.is_subagent() { MODEL } else { ACCENT };
     let width = usize::from(area.width);
-    let prefix = if width >= 14 { "│  Agent " } else { "│ " };
-    let mut line = Line::styled(shorten(prefix, width), Style::new().fg(color));
+    let child = app.is_subagent();
+    let prefix = match (child, width) {
+        (true, 18..) => format!("↳  {} ", ui().header_subagent()),
+        (true, _) => "↳ ".into(),
+        (false, 14..) => "│  Agent ".into(),
+        _ => "│ ".into(),
+    };
+    let mut line = Line::styled(shorten(&prefix, width), Style::new().fg(color));
     line.push_span(Span::styled(
         shorten_middle(name, width.saturating_sub(line.width())),
         emphasis(color),
     ));
-    frame.render_widget(Paragraph::new(line).style(Style::new().bg(TURN_CARD)), area);
+    if child && let Some(snapshot) = &app.pane().snapshot {
+        if let Some(assignment) = &snapshot.agent.assignment {
+            append(
+                &mut line,
+                &ui().header_from(single_line(&assignment.sender)),
+                width,
+                Style::new().fg(ACCENT),
+            );
+        }
+        if let Some(task) = app
+            .pane()
+            .task_excerpt
+            .as_deref()
+            .filter(|task| !task.is_empty())
+        {
+            append(
+                &mut line,
+                &format!("{}  {}", ui().history_task(), task),
+                width,
+                Style::new().fg(MUTED),
+            );
+        }
+    }
+    let bg = if child {
+        crate::theme::SUBAGENT_SURFACE
+    } else {
+        TURN_CARD
+    };
+    frame.render_widget(Paragraph::new(line).style(Style::new().bg(bg)), area);
 }
 
 pub(super) fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &App, show_problem: bool) {

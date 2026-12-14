@@ -22,19 +22,27 @@ from interactive_rendering import (
 
 
 class AcceptanceCaseTests(unittest.TestCase):
+    def test_subagent_on_sidebar_does_not_start_the_composer(self):
+        from interactive_fixture import is_composer_heading
+        self.assertFalse(is_composer_heading(" " * 97 + "│   ↳ @reviewer"))
+        self.assertTrue(is_composer_heading("   │ ↳  Reading"))
+
     def test_intent_reads_only_the_last_assistant_card(self):
-        screen = """   ╭─ Assistant ──────────╮
-   │ Reviewing.          │
-   ╰─────────────────────╯
-   ╭─ Agent reviewer · Result · completed · request-1 ─╮
-   │ Child answer                                      │
-   ╰───────────────────────────────────────────────────╯
-   ╭─ Assistant   View thinking › ─╮
-   │ Final answer                  │
-   ╰─ Turn 1   3s · 1 tool ────────╯
+        screen = """   ╭─ Assistant
+   │ Reviewing.
+
+   ╭─ Agent reviewer · Result · completed · request-1
+   │ Child answer
+
+   ╭─ Assistant   View thinking ›
+   │ Final answer
+
+   │ One last point.
+   ╰─ Turn 1   3s · 1 tool
    │  ⢎⡱ Finished"""
-        self.assertEqual(["Final answer"], assistant_lines(screen))
-        self.assertEqual([], assistant_lines("╭─ Agent reviewer ─╮\n│ Child answer │\n╰──────╯"))
+        self.assertEqual(["Final answer", "One last point."], assistant_lines(screen))
+        self.assertEqual([], assistant_lines("╭─ Agent reviewer\n│ Child answer"))
+        self.assertEqual(["OK"], assistant_lines("╭─ Assistant\n│ OK\n╰─ Turn 2"))
 
     def test_agent_picker_ignores_activity_repaint_until_selection_moves(self):
         terminal = Mock()

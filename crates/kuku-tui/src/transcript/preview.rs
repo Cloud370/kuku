@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::text::shorten;
-use crate::theme::{MUTED, SURFACE_TEXT, emphasis};
+use crate::theme::{ASSISTANT, MUTED, emphasis};
 
 use super::{
     Body, Key, MAX_BODY_BYTES, MAX_VISUAL_ROWS, RenderCache, Row, Transcript, append_bounded,
@@ -316,7 +316,7 @@ pub(super) fn render_assistant(
             crate::markup::linked_markdown(text, assistant_width(width), MAX_VISUAL_ROWS);
         trim_assistant_end(&mut lines);
         rows.extend(assistant_body(lines, &links, width, MAX_VISUAL_ROWS));
-        rows.extend(Row::frame_end(&crate::theme::CardFrame::timeline(width)));
+        rows.push(Row::plain(Line::default()));
     }
     rows
 }
@@ -363,7 +363,7 @@ pub(super) fn assistant_header(
     if has_thinking {
         let mut title = Line::default();
         if joined {
-            title.push_span(Span::styled(format!("{role}   "), emphasis(SURFACE_TEXT)));
+            title.push_span(Span::styled(format!("{role}   "), emphasis(ASSISTANT)));
         }
         title.push_span(Span::styled(
             shorten(
@@ -376,14 +376,14 @@ pub(super) fn assistant_header(
     }
     if placeholder {
         if !has_thinking {
-            rows.push(Row::plain(Line::styled(role, emphasis(SURFACE_TEXT))));
+            rows.push(Row::plain(Line::styled(role, emphasis(ASSISTANT))));
         }
         rows.push(Row::plain(Line::styled(
             ui().activity_thinking(),
             Style::new().fg(MUTED),
         )));
     } else if has_reply && !joined {
-        let title = Line::styled(role, emphasis(SURFACE_TEXT));
+        let title = Line::styled(role, emphasis(ASSISTANT));
         rows.extend(render_rows(vec![title], width, MAX_VISUAL_ROWS, 0));
     }
     let mut rows: Vec<_> = rows
@@ -398,7 +398,7 @@ pub(super) fn assistant_header(
         })
         .collect();
     if placeholder || (has_thinking && !has_reply) {
-        rows.extend(Row::frame_end(&frame));
+        rows.push(Row::plain(Line::default()));
     }
     rows
 }

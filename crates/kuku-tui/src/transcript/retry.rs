@@ -158,7 +158,7 @@ fn render_retry_history(text: &str, width: usize, heading: bool, ends: bool) -> 
         .map(|row| row.framed(&frame)),
     );
     if ends {
-        rows.extend(Row::frame_end(&frame));
+        rows.push(Row::plain(ratatui::text::Line::default()));
     }
     rows
 }

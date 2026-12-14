@@ -8,13 +8,13 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Modal, ThinkingPicker};
 use crate::keys::Shortcut;
-use crate::menu::{Choice, ChoiceKind, CommandMenu, Picker, PickerKind};
+use crate::menu::{Choice, ChoiceKind, Picker, PickerKind};
 use crate::text::{effort_label, shorten, with_suffix};
 use crate::theme::{
     ACCENT, ERROR, MUTED, WARNING, compact_padding, emphasis, focused_row, surface,
 };
 
-use super::{picker_line, reading_area, reading_panel, render_editor};
+use super::{picker_line, render_editor};
 
 const MAX_WIDTH: u16 = 76;
 
@@ -133,69 +133,6 @@ pub(super) fn render_alias_hint(
     let y = if gap.is_empty() { editor.y } else { gap.y };
     let area = Rect::new(text_x, y, text.width() as u16, 1).intersection(frame.area());
     frame.render_widget(Paragraph::new(text).style(Style::new().fg(MUTED)), area);
-}
-
-pub(super) fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
-    let area = reading_area(area, 68, 32);
-    let inner = reading_panel(frame, area, ui().menu_help());
-    let ask = if inner.width >= 24 {
-        ui().help_question()
-    } else {
-        ui().help_ask()
-    };
-    let discover = if inner.width >= 48 {
-        ui().help_docs()
-    } else {
-        ui().help_docs_short()
-    };
-    let mut lines = vec![
-        Line::raw(ask),
-        Line::raw(discover),
-        Line::raw(ui().help_send()),
-        Line::raw(ui().help_next()),
-        Line::raw(ui().help_escape()),
-        Line::raw(ui().help_draft()),
-        Line::raw(format!(
-            "{:<12}{}",
-            Shortcut::QUEUE.label,
-            ui().shell_queue_keys()
-        )),
-        Line::raw(ui().help_panel()),
-        Line::raw(ui().help_review()),
-        Line::raw(ui().help_permission()),
-        Line::raw(ui().help_memory()),
-        Line::raw(format!(
-            "{} Jobs   {} {}   {} {}",
-            Shortcut::JOBS.label,
-            Shortcut::SIDEBAR.label,
-            ui().side_show(),
-            Shortcut::SPLIT.label,
-            ui().side_split()
-        )),
-        Line::raw(format!(
-            "{:<12}{}",
-            Shortcut::CYCLE_THINKING.label,
-            ui().shell_cycle()
-        )),
-        Line::raw(ui().help_open()),
-        Line::raw(ui().help_edit()),
-        Line::raw(ui().help_messages()),
-        Line::raw(ui().help_paste()),
-        Line::raw(ui().help_search()),
-        Line::default(),
-    ];
-    let commands = CommandMenu::ALL
-        .iter()
-        .filter(|command| command.listed())
-        .map(|command| format!("/{}", command.name()))
-        .collect::<Vec<_>>();
-    lines.extend(
-        commands
-            .chunks(4)
-            .map(|labels| Line::raw(labels.join("  "))),
-    );
-    frame.render_widget(Paragraph::new(lines).style(Style::new().fg(MUTED)), inner);
-    inner
 }
 
 pub(super) fn render_panel(frame: &mut Frame<'_>, area: Rect, text_x: u16, max_width: u16) -> Rect {

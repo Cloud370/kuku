@@ -115,7 +115,7 @@ fn count_label(count: usize, singular: &str, plural: &str) -> String {
 
 pub(in crate::transcript) fn footer(frame: &CardFrame, remaining: usize) -> Vec<Row> {
     if remaining == 0 {
-        return Row::frame_end(frame);
+        return vec![Row::plain(Line::default())];
     }
     let label = Row::plain(Row::fit(
         Row::metric(

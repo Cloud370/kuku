@@ -30,12 +30,12 @@ impl App {
             .transcript
             .message_entries(&selection.target.agent);
         let mut choices: Vec<_> = entries
-            .into_iter()
             .map(|entry| {
                 Choice::new(
                     entry.label,
                     entry.detail,
                     ChoiceKind::MessageEntry(SelectedMessage {
+                        kind: entry.kind,
                         selection: selection.clone(),
                         id: entry.id,
                     }),
@@ -101,7 +101,6 @@ impl App {
         let picker = self.picker(PickerKind::Messages, choices);
         picker.selected = first;
         picker.clamp_selection();
-        picker.header = ui().actions_messages().into();
         if let Some(previous) = previous {
             if let Some(index) = picker
                 .visible_choices()
@@ -122,7 +121,6 @@ impl App {
             .pane()
             .transcript
             .message_entries(&message.selection.target.agent)
-            .into_iter()
             .find(|entry| entry.id == message.id)
             .map_or_else(
                 || ui().actions_selected().to_owned(),
@@ -352,6 +350,7 @@ impl App {
         self.pane()
             .transcript
             .message_info(&message.id, &message.selection.target.agent)
+            .filter(|actual| actual.kind == message.kind)
     }
 
     fn reveal_selected_message(&mut self, message: &SelectedMessage) -> bool {

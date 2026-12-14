@@ -69,10 +69,9 @@ fn gfm_table_keeps_unicode_inline_code_and_escaped_pipes_in_aligned_columns() {
     assert_eq!("│ 中文 │  a|b   │    7 │", body[1]);
     assert_eq!("│ 一   │  x|y   │  100 │", body[2]);
     assert!(
-        lines
-            .iter()
-            .flat_map(|line| &line.spans)
-            .any(|span| { span.content == "a|b" && span.style.fg == Some(ACCENT) })
+        lines.iter().flat_map(|line| &line.spans).any(|span| {
+            span.content == "a|b" && span.style.fg == Some(crate::theme::INLINE_CODE)
+        })
     );
     assert!(lines.iter().flat_map(|line| &line.spans).any(|span| {
         span.content == "项目" && span.style.add_modifier.contains(Modifier::BOLD)
@@ -394,7 +393,7 @@ fn emphasis_keeps_the_transcript_background_in_wrapped_quotes() {
         }));
         let inline_code: String = spans
             .iter()
-            .filter(|span| span.style.fg == Some(ACCENT))
+            .filter(|span| span.style.fg == Some(crate::theme::INLINE_CODE))
             .map(|span| span.content.as_ref())
             .collect();
         assert_eq!(inline_code, "inline_code");

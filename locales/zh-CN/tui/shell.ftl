@@ -171,7 +171,6 @@ shell-resume = 打开已保存的会话
 shell-browse-skill = 浏览
 shell-inbox = 消息
 shell-png = 保留透明度（PNG）
-shell-queue-keys = 队列 · E 编辑，Delete 移除
 shell-cycle = 切换思考等级
 shell-think-key = 思考
 shell-recipient = 发送给

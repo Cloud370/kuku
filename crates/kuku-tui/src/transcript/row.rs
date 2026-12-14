@@ -47,7 +47,7 @@ impl Row {
                     row
                 }
             })
-            .chain(Self::frame_end(frame))
+            .chain([Self::plain(Line::default())])
             .collect()
     }
 
@@ -241,36 +241,6 @@ impl Row {
         self
     }
 
-    pub(super) fn padding(line: Line<'static>, width: usize) -> Self {
-        Self {
-            line,
-            inset: width as u16,
-            right_inset: 0,
-            links: Vec::new(),
-            script_detail: None,
-            output: None,
-            command_arguments: None,
-            inline_output: None,
-            turn_summary: false,
-        }
-    }
-
-    pub(super) fn frame_padding(frame: &CardFrame) -> Option<Self> {
-        frame.padding_line().map(|line| {
-            let width = line.width();
-            Self::padding(line, width)
-        })
-    }
-
-    pub(super) fn pad_framed_body(rows: &mut Vec<Self>, frame: &CardFrame) {
-        if rows.len() > 1 {
-            if let Some(padding) = Self::frame_padding(frame) {
-                rows.insert(1, padding.clone());
-                rows.push(padding);
-            }
-        }
-    }
-
     pub(super) fn framed_title(self, frame: &CardFrame) -> Self {
         self.framed_caption(frame, CardFrame::title_line)
     }
@@ -297,7 +267,6 @@ impl Row {
         let inset = frame.content_inset();
         row.line = frame.line(row.line);
         row.inset += inset as u16;
-        row.right_inset += inset as u16;
         for link in &mut row.links {
             link.columns = link.columns.start + inset..link.columns.end + inset;
         }
@@ -339,17 +308,6 @@ impl Row {
 
     fn detail_rule(width: usize) -> &'static str {
         if body_inset(width) > 0 { "│ " } else { "" }
-    }
-
-    pub(super) fn frame_end(frame: &CardFrame) -> Vec<Self> {
-        let mut rows: Vec<_> = Self::frame_padding(frame).into_iter().collect();
-        if frame.bordered() {
-            let line = frame.border('╰', '╯');
-            let width = line.width();
-            rows.push(Self::padding(line, width));
-        }
-        rows.push(Self::plain(Line::default()));
-        rows
     }
 
     pub(super) fn text_insets(&self) -> TextInsets {

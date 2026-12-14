@@ -321,7 +321,6 @@ impl AgentCard<'_> {
         }
         let marker = if open { "▾" } else { "▸" };
         let timeline = ui().history_timeline(marker.to_string(), checks + 1);
-        Row::pad_framed_body(&mut rows, &frame);
         if open {
             rows.push(Row::plain(frame.divider(&timeline)));
         } else {
@@ -334,7 +333,7 @@ impl AgentCard<'_> {
     pub(super) fn choice_summary(&self) -> String {
         let task = self.task.trim();
         let text = if task.is_empty() { self.action } else { task };
-        shorten(&single_line(text), MAX_CHOICE_CELLS)
+        shorten(&crate::markup::excerpt(text), MAX_CHOICE_CELLS)
     }
 
     pub(super) fn render(
@@ -390,9 +389,10 @@ impl AgentCard<'_> {
                     1,
                     body_inset,
                 ));
-                let preview = render_literal(
+                let preview = render_markdown(
                     cap(self.task, MAX_ACTIVITY_BYTES),
-                    Style::new().fg(SURFACE_TEXT),
+                    width.saturating_sub(usize::from(body_inset)),
+                    INSTRUCTION_PREVIEW_ROWS,
                 );
                 rows.extend(
                     render_rows(preview, width, INSTRUCTION_PREVIEW_ROWS, body_inset)
@@ -480,7 +480,6 @@ impl AgentCard<'_> {
             ))];
             let details = rows.split_off(summary_rows);
             framed.extend(rows.into_iter().map(|row| Row::plain(frame.line(row.line))));
-            Row::pad_framed_body(&mut framed, &frame);
             let label = if expanded {
                 ui().history_fold()
             } else {
@@ -495,10 +494,6 @@ impl AgentCard<'_> {
                         .into_iter()
                         .map(|row| Row::plain(frame.line(row.line))),
                 );
-                framed.extend(Row::frame_padding(&frame));
-                if frame.bordered() {
-                    framed.push(Row::plain(frame.border('╰', '╯')));
-                }
             }
             rows = framed;
         }
@@ -857,7 +852,12 @@ mod tests {
             .position(|row| row.trim_matches('│').trim() == "Task")
             .unwrap();
         assert!(rows[label + 1].contains("第一段工作说明。"));
-        assert!(rows[label + 2].contains(tail));
+        assert!(
+            rows[label + 1..]
+                .concat()
+                .replace(['│', ' '], "")
+                .contains(tail)
+        );
         assert!(!rows.iter().any(|row| row.contains("最终限制")));
         let detail = transcript.detail_at(label).unwrap().clone();
         assert!(transcript.toggle_detail(&detail));
@@ -884,6 +884,48 @@ mod tests {
         );
         assert!(
             !rendered.contains("Requested instructions") && !rendered.contains("Requested task")
+        );
+    }
+
+    #[test]
+    fn delegated_markdown_is_readable_in_the_timeline_and_picker_but_copy_keeps_source() {
+        let mut transcript = Transcript::default();
+        let report = "## Test report\n\n**Passed** the `sample`.";
+        apply(
+            &mut transcript,
+            1,
+            json!({
+                "type":"user","source":{"kind":"user"},"text":"**literal**"
+            }),
+        );
+        apply(
+            &mut transcript,
+            2,
+            json!({
+                "type":"user", "source":{"kind":"result","identity":{"agent":"reviewer","request":"delegation-1","status":"completed"}},
+                "text":report
+            }),
+        );
+        let view = lines(&transcript.project(82, 40)).join("\n");
+        assert!(
+            view.contains("**literal**") && view.contains("Test report") && view.contains("Passed"),
+            "{view}"
+        );
+        assert!(
+            !view.contains("## Test") && !view.contains("**Passed**") && !view.contains("`sample`"),
+            "{view}"
+        );
+        let entries: Vec<_> = transcript.message_entries("main").collect();
+        let result = &entries[0];
+        assert!(result.label.contains("@reviewer") && !result.label.contains("delegation-1"));
+        assert_eq!(result.detail, "Test report");
+        assert_eq!(entries[1].detail, "**literal**");
+        assert_eq!(
+            transcript
+                .message_info(&result.id, "main")
+                .unwrap()
+                .copy_text,
+            report
         );
     }
 

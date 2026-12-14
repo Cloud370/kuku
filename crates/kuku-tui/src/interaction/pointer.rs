@@ -122,7 +122,7 @@ impl App {
             }
             Some(Modal::Memory(panel)) => panel.hit(position).map(ClickTarget::MemoryEntry),
             Some(
-                Modal::Help
+                Modal::Help(_)
                 | Modal::Jobs
                 | Modal::Language(_)
                 | Modal::Prompt(_)

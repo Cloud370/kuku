@@ -1,5 +1,3 @@
-side-show = 侧栏
-side-split = 分区
 side-tiny = 加宽窗口即可显示侧栏。
 side-queue = 排队 { $count } 条
 side-pending = 待处理 { $count } 项

@@ -13,6 +13,7 @@ const MIN_FRAME_WIDTH: usize = 4;
 pub(crate) struct CardFrame {
     width: usize,
     bordered: bool,
+    enclosed: bool,
     padding: Padding,
     surface: Style,
     border_color: Color,
@@ -23,7 +24,8 @@ impl CardFrame {
         Self {
             width,
             surface: code_surface(),
-            border_color: MUTED,
+            border_color: TURN_RULE,
+            enclosed: true,
             bordered: width >= MIN_FRAME_WIDTH,
             padding: card_padding(width),
         }
@@ -34,6 +36,7 @@ impl CardFrame {
             width,
             surface: TranscriptTone::Text.style().patch(transcript_background()),
             border_color: TURN_RULE,
+            enclosed: false,
             bordered: width >= 18,
             padding: Padding::horizontal(u16::from(width >= 12)),
         }
@@ -115,9 +118,9 @@ impl CardFrame {
         Line::from(vec![
             Span::styled("╭─ ", self.edge()),
             Span::styled(label, self.surface.patch(emphasis(color))),
-            Span::styled(format!(" {} ", "─".repeat(fill)), self.edge()),
+            Span::styled(" ".repeat(fill + 2), self.edge()),
             Span::styled(action, self.surface.fg(color).underlined()),
-            Span::styled(" ╮", self.edge()),
+            Span::styled("  ", self.edge()),
         ])
     }
 
@@ -149,6 +152,12 @@ impl CardFrame {
         if !self.bordered {
             return self.line(label);
         }
+        if !self.enclosed {
+            label
+                .spans
+                .insert(0, Span::styled(format!("{left}─ "), self.edge()));
+            return label;
+        }
         let (prefix, tail) = if self.padding.left > 0 {
             (
                 format!("{left}─ "),
@@ -164,7 +173,11 @@ impl CardFrame {
     }
 
     pub(crate) fn line(&self, line: Line<'static>) -> Line<'static> {
-        let room = self.content_width().saturating_sub(line.width());
+        let line_width = line.width();
+        if !self.enclosed && line_width == 0 {
+            return Line::styled(" ", self.surface);
+        }
+        let room = self.content_width().saturating_sub(line_width);
         let mut spans = Vec::with_capacity(line.spans.len() + 4);
         if self.bordered {
             spans.push(Span::styled("│", self.edge()));
@@ -180,6 +193,9 @@ impl CardFrame {
             span.style = base.patch(span.style);
             span
         }));
+        if !self.enclosed {
+            return Line::from(spans);
+        }
         if room + usize::from(self.padding.right) != 0 {
             spans.push(Span::styled(
                 " ".repeat(room + usize::from(self.padding.right)),

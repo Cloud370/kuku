@@ -156,11 +156,9 @@ impl CardTiming {
                     .checked_sub(start)
             });
         if let Some(ms) = turn_elapsed {
-            let offset = Row::metric(
-                " · T+",
-                format_elapsed(Duration::from_millis(ms)),
-                "",
-                TranscriptTone::Value,
+            let offset = Line::styled(
+                format!(" · T+{}", format_elapsed(Duration::from_millis(ms))),
+                TranscriptTone::Label.style(),
             );
             let duration_width = duration.as_ref().map_or(0, Line::width);
             if inset + line.width() + offset.width() + duration_width <= width {

@@ -28,14 +28,10 @@ fn page(first: u64, before: u64) -> HistoryPage {
 
 pub(super) fn card_text(row: &str) -> &str {
     let row = row.trim();
-    if let Some(title) = row
-        .strip_prefix("╭─ ")
-        .and_then(|row| row.strip_suffix('╮'))
-    {
-        return title.trim_end_matches('─').trim_end();
-    }
-    row.strip_prefix('│')
-        .map_or(row, |body| body.strip_suffix('│').unwrap_or(body).trim())
+    row.strip_prefix("╭─ ")
+        .or_else(|| row.strip_prefix('│'))
+        .unwrap_or(row)
+        .trim()
 }
 
 fn rows(transcript: &mut Transcript) -> Vec<String> {
@@ -763,7 +759,7 @@ fn roles_and_file_details_are_readable_without_styles_at_narrow_widths() {
                 .iter()
                 .all(|span| span.style.bg == Some(crate::theme::SURFACE))
         );
-        let gap = if width < 18 { 2 } else { 3 };
+        let gap = 2;
         assert!(plain[gap].is_empty());
         assert!(view.lines[gap].style.bg.is_none());
         assert!(plain.windows(2).any(|pair| {
@@ -1261,7 +1257,6 @@ fn message_entries_exclude_records_evicted_from_the_active_window() {
     assert!(
         transcript
             .message_entries("main")
-            .iter()
             .all(|entry| entry.id != MessageId::Event(9))
     );
 }

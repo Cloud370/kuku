@@ -895,7 +895,8 @@ fn user_card_keeps_its_surface_to_the_right_margin() {
     for token in ["甲", "乙"] {
         let (_, row) = cell(buffer, token);
         assert_eq!(buffer[(38, row)].bg, crate::theme::SURFACE);
-        assert_eq!(buffer[(38, row)].symbol(), "│");
+        assert_eq!(buffer[(38, row)].symbol(), " ");
+        assert_eq!(buffer[(1, row)].symbol(), "│");
     }
 }
 

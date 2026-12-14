@@ -245,7 +245,11 @@ fn selected_recipient_stays_visible_at_the_top_and_beside_the_draft() {
                     .collect::<String>()
             };
             assert!(
-                row(1).contains(&format!("Agent {}", address.agent)),
+                row(1).contains(if address == reviewer {
+                    "↳  Subagent reviewer"
+                } else {
+                    "Agent main"
+                }),
                 "{}",
                 row(1)
             );

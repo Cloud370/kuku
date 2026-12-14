@@ -965,7 +965,11 @@ impl Record {
                     } else {
                         crate::text::input_label(source, ui().shell_you())
                     };
-                    render_user(&title, text, width, user_turn.filter(|_| !steering))
+                    if message::from_agent(source) {
+                        message::render_markdown_record(&title, crate::theme::MODEL, text, width)
+                    } else {
+                        render_user(&title, text, width, user_turn.filter(|_| !steering))
+                    }
                 }
                 Body::Assistant(_) if cache_key.in_timeline && self.reasoning_only() => {
                     render_rows(
@@ -1075,7 +1079,9 @@ impl Record {
             if let Some(summary) = &self.turn_summary {
                 let frame = crate::theme::CardFrame::timeline(width);
                 if self.has_reply() && frame.bordered() {
-                    lines.truncate(lines.len().saturating_sub(2));
+                    if lines.last().is_some_and(|last| last.line.spans.is_empty()) {
+                        lines.pop();
+                    }
                     lines.extend(turn_summary::footer(summary, self.turn_number, &frame));
                 } else if matches!(&self.body, Body::Interrupted(text) if text.trim().is_empty())
                     || matches!(&self.body, Body::Notice(NoticeKind::Interrupted, ..))

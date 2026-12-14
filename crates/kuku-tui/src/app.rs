@@ -130,6 +130,7 @@ pub(crate) struct Pane {
     pub(crate) request_scroll: usize,
     pub(crate) request_detail_page_size: usize,
     pub(crate) snapshot: Option<Box<Snapshot>>,
+    pub(crate) task_excerpt: Option<String>,
     permission_state_floor: u64,
     // A cache may have missed request changes while a different observer was
     // attached. Require a fresh selected snapshot before accepting replies.
@@ -359,6 +360,18 @@ impl Pane {
             .cleaning_up
             .then(|| Instant::now() + CLEANUP_REFRESH);
         self.deliveries.snapshot(&snapshot);
+        if self
+            .snapshot
+            .as_ref()
+            .is_none_or(|old| old.agent.admitted_task != snapshot.agent.admitted_task)
+        {
+            self.task_excerpt = snapshot
+                .agent
+                .admitted_task
+                .as_deref()
+                .filter(|_| snapshot.agent.address != DEFAULT_AGENT)
+                .map(crate::markup::excerpt);
+        }
         self.snapshot = Some(snapshot);
         execution_started
     }
@@ -373,7 +386,7 @@ fn model_label(connection: &str, model: &str, effort: Option<&str>) -> String {
 pub(crate) enum Modal {
     Jobs,
     Language(language::LanguagePicker),
-    Help,
+    Help(crate::ui::help::Guide),
     Picker(Box<Picker>),
     Prompt(Box<Prompt>),
     Output(Box<OutputViewer>),
@@ -391,7 +404,7 @@ impl Modal {
         match self {
             Self::Picker(picker) => !matches!(picker.kind, crate::menu::PickerKind::HistoryJump),
             Self::Prompt(prompt) => !matches!(prompt.kind, crate::menu::PromptKind::HistoryJump(_)),
-            Self::Help | Self::Output(_) => false,
+            Self::Help(_) | Self::Output(_) => false,
             _ => true,
         }
     }

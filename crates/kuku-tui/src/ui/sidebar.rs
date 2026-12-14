@@ -420,8 +420,10 @@ fn agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         } else {
             (activity.label().into(), MUTED)
         };
+        let child = a.address != "main";
+        let indent = if child { "↳ " } else { "" };
         let label = format!(
-            "{} @{}",
+            "{} {indent}@{}",
             if active { "›" } else { " " },
             single_line(&a.address)
         );
@@ -429,7 +431,7 @@ fn agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             Line::styled(
                 shorten(&label, width),
                 if active {
-                    emphasis(ACCENT)
+                    emphasis(if child { MODEL } else { ACCENT })
                 } else {
                     Style::new()
                 },
@@ -438,7 +440,11 @@ fn agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         );
         frame.render_widget(
             Line::styled(
-                format!("  {}", shorten(&text, width - 2)),
+                format!(
+                    "  {}{}",
+                    " ".repeat(indent.width()),
+                    shorten(&text, width.saturating_sub(2 + indent.width()))
+                ),
                 Style::new().fg(color),
             ),
             row(area, y + 1),

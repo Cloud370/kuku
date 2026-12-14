@@ -189,9 +189,7 @@ impl OutputViewer {
     pub(crate) fn output_lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if let Some(chunk) = &self.chunk {
-            for segment in &chunk.segments {
-                lines.extend(render_literal(&segment.text, stream_style(segment.stream)));
-            }
+            return chunk_lines(chunk);
         } else if let Some(formatted) = self.tool.formatted_lines(width) {
             lines.extend(formatted);
         } else if !self.tool.diff.is_empty() {
@@ -206,26 +204,7 @@ impl OutputViewer {
     }
 
     pub(crate) fn numbered_output_lines(&self, width: usize, total: usize) -> Vec<Line<'static>> {
-        let lines = if let Some(chunk) = &self.chunk {
-            let mut lines = vec![Line::default()];
-            for segment in &chunk.segments {
-                let mut rows =
-                    render_literal(&segment.text, stream_style(segment.stream)).into_iter();
-                if let Some(first) = rows.next() {
-                    lines.last_mut().expect("output line").extend(first.spans);
-                }
-                lines.extend(rows);
-            }
-            if lines
-                .last()
-                .is_some_and(|line| line.spans.iter().all(|span| span.content.is_empty()))
-            {
-                lines.pop();
-            }
-            lines
-        } else {
-            self.output_lines(width)
-        };
+        let lines = self.output_lines(width);
         wrap_numbered(lines, width, usize::MAX, self.first_line, total)
     }
 
@@ -273,7 +252,26 @@ impl OutputViewer {
     }
 }
 
-pub(crate) fn stream_style(stream: OutputStream) -> Style {
+// Segments are transport boundaries. Only a newline in the captured text ends a row.
+pub(crate) fn chunk_lines(chunk: &OutputChunk) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
+    for segment in &chunk.segments {
+        let mut rows = render_literal(&segment.text, stream_style(segment.stream)).into_iter();
+        if let Some(first) = rows.next() {
+            lines.last_mut().expect("output line").extend(first.spans);
+        }
+        lines.extend(rows);
+    }
+    if lines
+        .last()
+        .is_some_and(|line| line.spans.iter().all(|s| s.content.is_empty()))
+    {
+        lines.pop();
+    }
+    lines
+}
+
+fn stream_style(stream: OutputStream) -> Style {
     Style::default().fg(match stream {
         OutputStream::Stdout => Color::Reset,
         OutputStream::Stderr => WARNING,
@@ -346,6 +344,31 @@ mod tests {
         viewer.apply(output(9, "screen", true));
         assert!(rendered(&mut viewer).contains("screen"));
         assert_eq!(None, viewer.scroll(1));
+    }
+
+    #[test]
+    fn segments_preserve_real_line_breaks_even_across_stream_changes() {
+        let mut chunk = output(0, "one\n", true);
+        for (stream, text) in [
+            (OutputStream::Stderr, "warn\n"),
+            (OutputStream::Stdout, "two"),
+            (OutputStream::Stderr, "!\n\n"),
+            (OutputStream::Stdout, "three\n"),
+        ] {
+            let mut next = output(chunk.next_offset, text, false);
+            next.segments[0].stream = stream;
+            chunk.segments.extend(next.segments);
+            chunk.next_offset = next.next_offset;
+        }
+        let rows = super::chunk_lines(&chunk);
+        assert_eq!(
+            rows.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["one", "warn", "two!", "", "three"]
+        );
+        assert_eq!(
+            rows[2].spans.last().unwrap().style.fg,
+            Some(crate::theme::WARNING)
+        );
     }
 
     fn rendered(viewer: &mut OutputViewer) -> String {

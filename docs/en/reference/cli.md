@@ -90,7 +90,7 @@ When `Enter` loads a past message or a result from **Input history**, release it
 | `Ctrl+C` | Back out of message selection. In a text field, clear the current draft. From an empty composer, exit the TUI while active server work continues. |
 | `Shift+Enter` or `Ctrl+J` | Insert a newline in the draft. |
 | `Esc` | Close an overlay or leave focused controls without submitting; with the composer focused, interrupt the running Turn. Closing a reply editor preserves the reply draft. When idle with an empty composer, press `Esc` twice to locate a past user message. |
-| `Ctrl+P` or `F1` | Show shortcut help and how to ask about kuku. The draft stays open. |
+| `Ctrl+P` or `F1` | Browse shortcuts by task and find help about kuku. Scroll with ↑↓, PgUp/PgDn or the wheel. Esc returns to the draft. |
 | `/` (on empty draft) or `Ctrl+P` then `/` | Search slash commands and Skills above the composer. Picking a Skill inserts an editable `/skill:NAME` prefix. |
 | `@` or `Tab` | Complete workspace-relative file paths into the draft. |
 | `Alt+←` / `Alt+→` | Cycle between Agents (`main` first, others sorted by address, wrapping at ends). |

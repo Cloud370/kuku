@@ -1423,7 +1423,7 @@ fn help_overlay_is_inert_on_mouse_and_fits_narrow_terminals() {
     key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
     let regular = screen(&mut app, 90, 24);
     assert!(regular.contains("Help and shortcuts") && regular.contains("Alt+Enter"));
-    assert!(regular.contains("Back, or interrupt active work"));
+    assert!(regular.contains("Back or interrupt work"));
     assert!(regular.contains("How do I use kuku?") && regular.contains("kuku-docs"));
     assert!(!regular.contains("/queue"));
     let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
@@ -1432,12 +1432,22 @@ fn help_overlay_is_inert_on_mouse_and_fits_narrow_terminals() {
         .unwrap()
         .buffer;
     click(&mut app, buffer, (45, 8));
-    assert!(matches!(&app.modal, Some(Modal::Help)));
+    assert!(matches!(&app.modal, Some(Modal::Help(_))));
     assert_eq!("preserve me", app.pane().draft.text());
     assert!(app.effects.is_empty());
 
     let narrow = screen(&mut app, 20, 8);
-    assert!(!narrow.is_empty());
+    assert!(narrow.contains("Enter"), "{narrow}");
+    for _ in 0..64 {
+        key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+    }
+    let end = screen(&mut app, 20, 8);
+    assert!(end.contains("kuku-docs") && !end.contains("Enter"), "{end}");
+    let resized = screen(&mut app, 132, 40);
+    assert!(resized.contains("Enter") && resized.contains("kuku-docs"));
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert_eq!("preserve me", app.pane().draft.text());
 }
 
 #[test]

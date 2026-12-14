@@ -25,6 +25,7 @@ mod composer_panel;
 mod contextual;
 mod delivery;
 mod header;
+pub(crate) mod help;
 mod memory;
 mod model_review;
 mod questions;
@@ -812,17 +813,10 @@ fn render_modal(
     app: &mut App,
 ) -> Option<Rect> {
     let t = ui();
-    let modal = app.modal.as_ref()?;
+    let modal = app.modal.as_mut()?;
     let rows = match modal {
-        Modal::Help => return Some(composer_panel::render_help(frame, outer)),
-        Modal::Output(_) => {
-            return app.modal.as_mut().map(|view| {
-                let Modal::Output(viewer) = view else {
-                    unreachable!()
-                };
-                render_output(frame, session_area(outer), viewer)
-            });
-        }
+        Modal::Help(guide) => return Some(guide.render(frame, outer)),
+        Modal::Output(viewer) => return Some(render_output(frame, session_area(outer), viewer)),
         Modal::Jobs
         | Modal::Language(_)
         | Modal::ExitConfirmation
@@ -838,6 +832,12 @@ fn render_modal(
             if matches!(p.kind, PickerKind::ModelDefault | PickerKind::RemovalReview) =>
         {
             editor.y.min(24)
+        }
+        Modal::Picker(p) if p.kind == PickerKind::Messages => {
+            let count = p.choice_count().min(usize::from(editor.y)) as u16;
+            count
+                .saturating_add(5)
+                .clamp(8, editor.y.saturating_mul(3).saturating_div(4).max(8))
         }
         Modal::Picker(p) => {
             let list = (p.choice_count().min(usize::from(editor.y)) as u16).saturating_mul(2);
@@ -882,7 +882,7 @@ fn render_modal(
             reading_panel(frame, area, title)
         }
     };
-    if let Modal::Approvals(editor) = modal {
+    if let Some(Modal::Approvals(editor)) = &app.modal {
         let inner = panel(frame, t.approval_tool());
         editor.render(frame, inner, app.approvals(), app.permission_mode);
         return Some(inner);
@@ -1007,8 +1007,7 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
     let options = picker.visible_choices();
     let cell_height = if list.height >= 6
         && !matches!(picker.kind, PickerKind::AgentSetup(_))
-        && (!matches!(picker.kind, PickerKind::Messages)
-            || options.len() * 2 <= usize::from(list.height))
+        && picker.kind != PickerKind::Messages
     {
         2
     } else {
@@ -1029,8 +1028,12 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
         } else if section {
             emphasis(MUTED)
         } else {
-            panel()
+            Style::new().fg(crate::theme::SURFACE_TEXT)
         };
+        if picker.kind == PickerKind::Messages && width >= 38 && !section {
+            lines.push(message_row(choice, width, active, style));
+            continue;
+        }
         let prefix = if active { "› " } else { "  " };
         let label = single_line(&choice.label);
         let detail = single_line(&choice.detail);
@@ -1101,6 +1104,57 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
     };
     frame.render_widget(Paragraph::new(footer_text), footer);
     (usize::from(field.width).max(1), count, header_rows)
+}
+
+fn message_row(
+    choice: &crate::menu::Choice,
+    width: usize,
+    active: bool,
+    style: Style,
+) -> Line<'static> {
+    use crate::transcript::MessageKind;
+    let prefix = if active { "› " } else { "  " };
+    // Leave enough room for a tool or Agent and its turn on a 72-column terminal.
+    let column = (width * 2 / 5).clamp(15, 32);
+    let label = shorten(&single_line(&choice.label), column);
+    let color = match &choice.kind {
+        ChoiceKind::MessageEntry(entry) => match entry.kind {
+            MessageKind::User => crate::theme::USER,
+            MessageKind::Assistant => crate::theme::ASSISTANT,
+            MessageKind::Agent => MODEL,
+            MessageKind::Tool => crate::theme::READ,
+        },
+        ChoiceKind::OpenHistoryBranches => ACCENT,
+        _ => MUTED,
+    };
+    let detail = shorten(
+        &single_line(&choice.detail),
+        width.saturating_sub(column + 4),
+    );
+    let mut line = Line::from(vec![
+        Span::styled(
+            format!("{prefix}{label}"),
+            if active {
+                emphasis(crate::theme::SURFACE_TEXT)
+            } else {
+                Style::new().fg(color)
+            },
+        ),
+        Span::raw(" ".repeat(column + 2 - label.width())),
+        Span::styled(
+            detail,
+            Style::new().fg(if active {
+                crate::theme::SURFACE_TEXT
+            } else {
+                MUTED
+            }),
+        ),
+    ])
+    .style(style);
+    if active {
+        line.push_span(" ".repeat(width.saturating_sub(line.width())));
+    }
+    line
 }
 
 fn picker_line(text: &str, width: usize, selected: bool, style: Style) -> Line<'static> {

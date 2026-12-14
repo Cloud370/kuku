@@ -8,6 +8,38 @@ use crate::menu::{Choice, PickerKind};
 use super::{app, cell, click, key, render, text_position};
 
 #[test]
+fn message_list_aligns_previews_and_keeps_only_the_selected_row_highlighted() {
+    let mut app = app();
+    for entry in [
+        json!({"id": 1, "agent":"main", "type":"user", "source":{"kind":"user"}, "turn": 1, "text":"Question"}),
+        json!({"id": 2, "agent":"main", "type":"user", "source":{"kind":"result","identity":{"agent":"review","request":"delegate:123","status":"completed"}}, "turn": 1, "text":"## Checks finished"}),
+        json!({"id": 3, "agent":"main", "type":"assistant", "turn":1, "text":"**Conclusion**"}),
+    ] {
+        app.pane_mut()
+            .transcript
+            .apply(serde_json::from_value(entry).unwrap(), None);
+    }
+    app.open_messages_picker();
+    let mut terminal = Terminal::new(TestBackend::new(112, 12)).unwrap();
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let buffer = frame.buffer;
+    let (x, selected) = text_position(buffer, "Conclusion");
+    let (label, row) = text_position(buffer, "@review");
+    assert_eq!((x, selected + 1), text_position(buffer, "Checks finished"));
+    assert_eq!((x, selected + 2), text_position(buffer, "Question"));
+    assert_eq!(row, selected + 1);
+    assert_eq!(buffer[(label, row)].fg, crate::theme::MODEL);
+    assert_eq!(buffer[(label, row + 1)].fg, crate::theme::USER);
+    for col in label..x + 20 {
+        assert_eq!(
+            buffer[(col, selected)].bg,
+            crate::theme::focused_row().bg.unwrap()
+        );
+        assert_eq!(buffer[(col, row)].bg, crate::theme::INPUT);
+    }
+}
+
+#[test]
 fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
     let mut app = app();
     for mut entry in [
@@ -39,12 +71,12 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
     let (_, compaction) = text_position(buffer, "Context compacted");
     let (_, edit) = text_position(buffer, "guide.md");
     let (_, reply) = text_position(buffer, "Assistant");
-    let card_spacers = [edit - 1, compaction - 1, reply - 1];
+    let (_, first_summary) = text_position(buffer, "1 tool");
+    let (_, second_turn) = text_position(buffer, "Turn 2");
     let (_, first_prompt) = text_position(buffer, "Turn 1");
     let (_, last_reply) = cell(buffer, "丁");
     for y in first_prompt..=last_reply {
-        let blank = (session.left()..session.right()).all(|x| buffer[(x, y)].symbol() == " ");
-        let background = if blank && !card_spacers.contains(&y) {
+        let background = if y > first_summary && y < second_turn {
             Color::Reset
         } else {
             crate::theme::SURFACE
@@ -109,7 +141,6 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
         assert_eq!((x + 2, heading - 2), (column, row));
     }
     assert!(super::buffer_rows(buffer).all(|row| !row.contains(&clock(7))));
-    let (_, second_turn) = text_position(buffer, "Turn 2");
     assert_eq!(" ", buffer[(x, second_turn - 1)].symbol());
     assert_eq!(Color::Reset, buffer[(x, second_turn - 1)].bg);
 }

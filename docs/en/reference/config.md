@@ -265,7 +265,7 @@ selection = "#405969"
 
 Restart the TUI to apply file edits. Use `dark` (Sea Salt) or `light`. Depth accepts `auto`, `rgb`, `256`, `16` or `mono` as a string. Automatic selection follows the terminal's [color signals](environment-variables.md#runtime-variables). RGB applies `#RRGGBB` overrides directly. The 256-color renderer maps them to nearby colors. Basic ANSI and monochrome use terminal-safe roles and retain focus and status markers.
 
-Available color names are `background`, `text`, `muted`, `accent`, `input`, `agent_input`, `panel`, `selection`, `border`, `turn`, `surface`, `success`, `warning`, `error`, `model`, `agent`, `activity`, `execution`, `thinking`, `usage`, `emphasis`, `code_background`, `code`, `comment`, `keyword`, `string`, `literal`, `field`, `read`, `execute` and `edit`. Omit `theme.colors` to use the selected theme unchanged.
+Available color names are `background`, `text`, `muted`, `accent`, `input`, `agent_input`, `panel`, `selection`, `border`, `turn`, `surface`, `success`, `warning`, `error`, `model`, `agent`, `activity`, `execution`, `thinking`, `usage`, `user`, `assistant`, `inline_code`, `emphasis`, `code_background`, `code`, `comment`, `keyword`, `string`, `literal`, `field`, `read`, `execute` and `edit`. Omit `theme.colors` to use the selected theme unchanged.
 
 If `tui.toml` or `statusline.fields` is absent, the built-in order is `model,agent,workspace,context,cache,tps,tokens_in,tokens_out,cost`. An explicit `model` can show its route when space permits. The optional `connection` field includes healthy connections as local or remote. `execution` and `permission_mode` are optional. `permission_mode` reports the workspace permission mode.
 

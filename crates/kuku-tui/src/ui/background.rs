@@ -7,7 +7,7 @@ use crate::{
     i18n::ui,
     jobs::background::console,
     markup::{render_literal, wrap},
-    output::stream_style,
+    output::chunk_lines,
     text::{format_duration_ms, shorten, single_line},
     theme::*,
 };
@@ -163,6 +163,7 @@ pub(crate) fn preview(frame: &mut Frame<'_>, editor: Rect, text_x: u16, app: &mu
         return area;
     }
     frame.render_widget(Clear, area);
+    frame.buffer_mut().set_style(area, panel());
     let indent = if b.zoom {
         horizontal_gutter(area.width) + 1
     } else {
@@ -175,10 +176,6 @@ pub(crate) fn preview(frame: &mut Frame<'_>, editor: Rect, text_x: u16, app: &mu
     let mut y = area.y;
     let bottom = area.bottom() - 1;
     if area.height >= 10 {
-        frame.render_widget(
-            Paragraph::new("─".repeat(width)).style(Style::new().fg(TURN_RULE)),
-            Rect::new(x, y, w, 1),
-        );
         y += 1;
     }
     if let Some(c) = &mut b.confirm {
@@ -303,52 +300,84 @@ pub(crate) fn preview(frame: &mut Frame<'_>, editor: Rect, text_x: u16, app: &mu
         }
         let duration = elapsed(b.observed_at.or(b.fetched_at), job);
         let identity = format!("{}  @{}", single_line(&job.id), single_line(&job.agent));
-        let right = format!("{state}  {duration}");
         if y < bottom {
-            let space = if width >= right.width() + identity.width().min(14) + 4 {
-                width - right.width() - 2
-            } else {
-                width
-            };
-            let left = shorten(&identity, space.saturating_sub(2));
-            let line = Line::from(vec![
+            let mut line = Line::from(vec![
                 Span::styled(format!("{symbol} "), emphasis(color)),
-                Span::styled(left, emphasis(SURFACE_TEXT)),
+                Span::styled(
+                    shorten(&identity, width.saturating_sub(2)),
+                    emphasis(SURFACE_TEXT),
+                ),
             ]);
-            frame.render_widget(line, row(y));
-            if space < width {
-                frame.render_widget(
-                    Paragraph::new(right).right_aligned().style(emphasis(color)),
-                    Rect::new(x + space as u16, y, w - space as u16, 1),
-                );
+            let state_width = state.width() + 2;
+            let time_width = duration.width() + 2;
+            let name = title(job);
+            let room = width.saturating_sub(line.width() + state_width + time_width + 3);
+            if room >= 8 && !name.is_empty() {
+                line.push_span(Span::styled(" · ", Style::new().fg(MUTED)));
+                line.push_span(Span::styled(shorten(&name, room), emphasis(SURFACE_TEXT)));
             }
+            if line.width() + state_width <= width {
+                line.push_span(Span::styled(format!("  {state}"), emphasis(color)));
+                if !duration.is_empty() && line.width() + time_width <= width {
+                    line.push_span(Span::styled(
+                        format!("  {duration}"),
+                        Style::new().fg(MUTED),
+                    ));
+                }
+            }
+            frame.render_widget(line, row(y));
             y += 1;
         }
-        let command = command(job);
         let clean = job.result.as_ref().is_some_and(|r| r.cleanup_incomplete)
             || job.status == JobStatus::Interrupted && job.finished_at.is_none();
         let detail = metadata(job);
-        let mut heading = wrap(render_literal(&command, Style::new().fg(MODEL)), width);
-        let max_title = if b.zoom {
-            usize::from(area.height / 3).max(1)
-        } else {
-            2
-        };
-        if heading.len() > max_title {
-            heading.truncate(max_title);
-            if let Some(line) = heading.last_mut() {
-                *line = Line::styled(
-                    format!("{}…", shorten(&line.to_string(), width.saturating_sub(1))),
-                    Style::new().fg(MODEL),
+        if job.command.is_some() {
+            let command = command(job);
+            let prefix = if width > 30 {
+                format!("{}  ", t.job_command_label())
+            } else {
+                String::new()
+            };
+            let command_width = width.saturating_sub(prefix.width()).max(1);
+            let mut heading = wrap(
+                render_literal(&command, Style::new().fg(EXECUTE)),
+                command_width,
+            );
+            let max_title = if b.zoom {
+                usize::from(area.height / 3).max(1)
+            } else {
+                2
+            };
+            if heading.len() > max_title {
+                heading.truncate(max_title);
+                if let Some(line) = heading.last_mut() {
+                    *line = Line::styled(
+                        format!(
+                            "{}…",
+                            shorten(&line.to_string(), command_width.saturating_sub(1))
+                        ),
+                        Style::new().fg(EXECUTE),
+                    );
+                }
+            }
+            for (index, mut line) in heading.into_iter().enumerate() {
+                if y + 2 >= bottom {
+                    break;
+                }
+                line.spans.insert(
+                    0,
+                    Span::styled(
+                        if index == 0 {
+                            prefix.clone()
+                        } else {
+                            " ".repeat(prefix.width())
+                        },
+                        Style::new().fg(MUTED),
+                    ),
                 );
+                frame.render_widget(line, row(y));
+                y += 1;
             }
-        }
-        for line in heading {
-            if y + 2 >= bottom {
-                break;
-            }
-            frame.render_widget(line, row(y));
-            y += 1;
         }
         if clean && y < bottom {
             frame.render_widget(Line::styled(t.job_cleanup(), emphasis(WARNING)), row(y));
@@ -401,7 +430,13 @@ pub(crate) fn preview(frame: &mut Frame<'_>, editor: Rect, text_x: u16, app: &mu
         actions.insert(0, (Control::Details, t.jobs_info()));
         actions.insert(0, (Control::Refresh, t.jobs_refresh()));
     } else {
-        render_log(frame, b, Rect::new(x, y, w, bottom.saturating_sub(y)));
+        if b.selected().is_some() && y + 5 < bottom {
+            frame.render_widget(Line::styled(t.job_log_label(), emphasis(MUTED)), row(y));
+            y += 1;
+        }
+        let log = Rect::new(x, y, w, bottom.saturating_sub(y));
+        frame.buffer_mut().set_style(log, code_surface());
+        render_log(frame, b, log);
     }
     if count > 1 {
         actions.insert(0, (Control::Move(1), t.jobs_switch()));
@@ -438,13 +473,7 @@ fn render_log(frame: &mut Frame<'_>, b: &mut Browser, area: Rect) {
     if b.output_width != width {
         b.rows.clear();
         if let Some(chunk) = &b.chunk {
-            let mut raw = Vec::new();
-            for segment in &chunk.segments {
-                raw.extend(render_literal(&segment.text, stream_style(segment.stream)));
-            }
-            if raw.last().is_some_and(|row| row.width() == 0) {
-                raw.pop();
-            }
+            let raw = chunk_lines(chunk);
             b.rows = wrap(raw, width.saturating_sub(2).max(1));
         }
         b.output_width = width;
@@ -480,11 +509,8 @@ fn render_log(frame: &mut Frame<'_>, b: &mut Browser, area: Rect) {
     b.top = if b.follow { bottom } else { b.top.min(bottom) };
     for (index, line) in b.rows.iter().skip(b.top).take(height).enumerate() {
         let row = area.y + index as u16;
-        frame
-            .buffer_mut()
-            .set_string(area.x, row, "│", Style::new().fg(TURN_RULE));
         if width > 2 {
-            frame.render_widget(line, Rect::new(area.x + 2, row, area.width - 2, 1));
+            frame.render_widget(line, Rect::new(area.x + 1, row, area.width - 2, 1));
         }
     }
 }

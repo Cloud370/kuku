@@ -100,16 +100,24 @@ def replay_release_review(client, *, markers=(), settlements=()):
         with client.terminal(workspace, color=True) as terminal:
             terminal.request("resize", rows=50, cols=width)
             terminal.resume(LOCATE)
-            terminal.expect("Finished")
+            terminal.expect("Finished", state="Finished")
             frames = []
             seen = set()
             expected = set(markers) | {later for later, _ in settlements}
             newer_cards = set()
             newer_statistics = set()
 
+            def body(screen):
+                # Ignore the title, sidebar, dock and composer. An update to
+                # any of them can race PageUp without moving the transcript.
+                return [row[:width // 3] for row in screen.splitlines()[2:-8]]
+
             def observe(previous=None):
                 frame = terminal.request("screen", styled=True)
-                return frame if frame["screen"] != previous else None
+                if previous is not None:
+                    if "Reading history" not in frame["screen"] or body(frame["screen"]) == body(previous):
+                        return None
+                return frame
 
             frame = observe()
             for _ in range(18):
@@ -119,8 +127,9 @@ def replay_release_review(client, *, markers=(), settlements=()):
                 seen.update(marker for marker in markers if marker in screen)
                 for later, metrics in settlements:
                     card = next((i for i, row in enumerate(lines) if later in row), None)
+                    starts = (metrics, "╰─ " + metrics, "│ " + metrics)
                     stats = next((i for i, row in enumerate(lines)
-                                  if metrics in row and "Reading history" not in row), None)
+                                  if row.lstrip().startswith(starts) and "Reading history" not in row), None)
                     if card is not None and stats is not None:
                         assert card < stats, f"{metrics} must end its Turn"
                         seen.add(later)
@@ -321,7 +330,7 @@ return {checked: checks.length, checks};
     frames = replay_release_review(
         client,
         markers=("Assistant", "Edited", "Agent reviewer", "Compaction failed", "messages summarized"),
-        settlements=(("Answer", "Turn 5   "), ("Context compacted", "Turn 5   ")),
+        settlements=(("Answered · Turn 5", "Turn 5   "), ("Context compacted", "Turn 5   ")),
     )
     client.provider.assert_idle()
     write_renderings(client.directory / "renderings.json", frames)

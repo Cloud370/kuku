@@ -19,7 +19,6 @@ actions-collapse = Collapse group
 actions-expand = Expand group
 actions-branches = Conversation branches
 actions-branch-hint = Return to a finished Turn or see file changes
-actions-messages = Active messages · Select an entry to see its actions
 actions-selected = Selected message
 actions-edit = Open as a draft · Sending applies the edit
 actions-keep = Keep earlier conversation and queued inputs

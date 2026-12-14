@@ -942,7 +942,7 @@ def delegated_agent_cards(client):
 
         terminal.type("parent draft to keep")
         menu = open_reviewer(terminal)
-        terminal.expect("Agent main · Task", state=task, also=(request,))
+        terminal.expect("Agent main · Task", state=task, also=(request, "Subagent reviewer", "Assigned by @main"))
         assert task in menu, menu
         screens.append(("Switching to the active reviewer with a parent draft", menu))
         terminal.type("reviewer draft to keep")

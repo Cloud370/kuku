@@ -213,9 +213,6 @@ impl GroupHeading {
             (_, None) => &summary.composition,
         };
         let listing = if open { "" } else { &summary.listing };
-        if open || !composition.is_empty() || !listing.is_empty() {
-            rows.extend(Row::frame_padding(&frame));
-        }
         for detail in [composition, listing] {
             if !detail.is_empty() {
                 rows.extend(
@@ -230,7 +227,7 @@ impl GroupHeading {
             }
         }
         if !open {
-            rows.extend(Row::frame_end(&frame));
+            rows.push(Row::plain(Line::default()));
         }
         Self {
             agent_link: None,

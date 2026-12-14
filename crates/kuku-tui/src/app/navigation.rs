@@ -664,7 +664,7 @@ mod tests {
                 if highlight_main {
                     crate::theme::focused_row().bg
                 } else {
-                    crate::theme::panel().bg
+                    crate::theme::surface().bg
                 },
                 Some(main_bg)
             );

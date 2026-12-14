@@ -481,6 +481,7 @@ fn remediation_copy_is_not_offered_for_thinking_only_or_empty_tool_entries() {
     app.effects.clear();
     app.execute_message_action(
         SelectedMessage {
+            kind: crate::transcript::MessageKind::Tool,
             selection: app.selection(),
             id: MessageId::Tool {
                 turn: Some(7),
@@ -644,7 +645,7 @@ fn mouse_opens_messages_selects_entry_and_runs_action_without_losing_draft() {
         super::tests::screen_position_from(
             &screen,
             "mouse-target user entry",
-            screen_position(&screen, "Operate on message").1,
+            screen_position(&screen, "Active messages").1,
         ),
     );
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))

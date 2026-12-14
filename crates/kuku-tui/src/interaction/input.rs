@@ -84,10 +84,10 @@ impl App {
         let draft = self.pane().draft.content_revision();
         let from_composer_view = self.modal.is_none();
         match self.modal {
-            Some(Modal::Help) if key.code == KeyCode::Char('/') && super::is_text(key) => {
+            Some(Modal::Help(_)) if key.code == KeyCode::Char('/') && super::is_text(key) => {
                 self.command_menu()
             }
-            Some(Modal::Help) => {}
+            Some(Modal::Help(ref mut guide)) => guide.key(key),
             Some(Modal::Picker(_)) => self.picker_key(key),
             Some(Modal::Prompt(_)) => self.prompt_key(key),
             Some(Modal::Output(_)) => self.output_key(key),
@@ -190,7 +190,7 @@ impl App {
                 self.focus_composer();
                 self.effects.push(Job::ClosePicker);
             }
-            Some(Modal::Help | Modal::ExitConfirmation) | None => {}
+            Some(Modal::Help(_) | Modal::ExitConfirmation) | None => {}
             Some(_) => self.effects.push(Job::ClosePicker),
         }
     }
@@ -210,7 +210,7 @@ impl App {
             self.text_selection.cancel_drag();
         }
         self.rewind_armed = None;
-        if matches!(&self.modal, Some(Modal::Help)) || self.pane().transcript.browsing_edits() {
+        if matches!(&self.modal, Some(Modal::Help(_))) || self.pane().transcript.browsing_edits() {
             return;
         }
         let address = self.active.clone();
