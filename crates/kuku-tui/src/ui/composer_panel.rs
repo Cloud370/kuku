@@ -277,7 +277,16 @@ fn render_choices(
             } else if thinking.pending {
                 with_suffix(&model, scope, width)
             } else {
-                shorten(&model, width)
+                let hint = if thinking.remember {
+                    ui().app_effort_scope()
+                } else {
+                    ui().app_effort_local()
+                };
+                if model.width() + hint.width() + 3 <= width {
+                    format!("{model} · {hint}")
+                } else {
+                    shorten(&model, width)
+                }
             }
         }
         None => picker.kind.title().into(),

@@ -302,6 +302,7 @@ impl App {
             let pane = self.pane_mut();
             pane.initial_thinking_refresh = keep;
             if !keep {
+                pane.model_problem = None;
                 pane.initial_model = None;
             }
             self.effects.push(Job::Model(config, self.model_version));
@@ -315,6 +316,21 @@ impl App {
     ) {
         if version != self.model_version || self.pane().exists {
             return;
+        }
+        if let Ok(model) = &result
+            && !self.pane().initial_thinking_refresh
+            && let Some(effort) = self.draft_effort(model)
+        {
+            // Bind the preference to the exact route we validated. Resolve it
+            // with the service so the TUI never predicts provider settings.
+            let config = &mut self.pane_mut().initial_config;
+            config.connection = Some(model.connection.clone());
+            config.model = Some(model.model.clone());
+            config.reasoning_effort = Some(effort.clone());
+            if model.settings.reasoning_effort.as_deref() != Some(&effort) {
+                self.request_model_preview(true);
+                return;
+            }
         }
         let pane = self.pane_mut();
         pane.initial_thinking_refresh = false;

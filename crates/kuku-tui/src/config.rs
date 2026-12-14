@@ -1,4 +1,5 @@
 use crate::i18n::ui;
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -24,6 +25,8 @@ struct TuiFile {
     language: Option<Language>,
     #[serde(default)]
     theme: Theme,
+    #[serde(default)]
+    thinking: BTreeMap<String, ThinkingLevels>,
     statusline: Option<StatusLineFile>,
     notifications: Option<Notifications>,
 }
@@ -65,6 +68,7 @@ impl NotificationSettings {
 pub(crate) struct Preferences {
     pub(crate) language: Option<Language>,
     pub(crate) palette: Palette,
+    pub(crate) thinking: ThinkingLevels,
     pub(crate) notifications: NotificationSettings,
     pub(crate) statusline: StatusLineSettings,
     pub(crate) problem: Option<String>,
@@ -86,10 +90,15 @@ impl Preferences {
             ..Default::default()
         };
         let mut language = None;
+        let mut thinking = BTreeMap::new();
         let mut palette = None;
         let mut problem = None;
         match path.as_deref().map_err(Clone::clone).and_then(load_file) {
-            Ok(file) => {
+            Ok(mut file) => {
+                thinking = file
+                    .thinking
+                    .remove(&service_key(options))
+                    .unwrap_or_default();
                 language = file.language;
                 notifications.active = file.notifications.unwrap_or_default();
                 let locale = language
@@ -121,6 +130,7 @@ impl Preferences {
         Self {
             language,
             palette: palette.unwrap_or_default(),
+            thinking,
             statusline,
             notifications,
             problem,
@@ -205,6 +215,90 @@ fn parse_statusline(statusline: Option<StatusLineFile>) -> Result<StatusLine, St
         Some(fields) => StatusLine::from_fields(fields.iter().map(String::as_str)),
         None => Ok(StatusLine::default()),
     }
+}
+
+pub(crate) type ThinkingLevels = BTreeMap<String, BTreeMap<String, String>>;
+
+fn service_key(options: &ConnectionOptions) -> String {
+    use sha2::{Digest, Sha256};
+    if let Some(endpoint) = &options.remote {
+        format!(
+            "remote-{:x}",
+            Sha256::digest(endpoint.trim_end_matches('/').as_bytes())
+        )
+    } else if let Some(config) = &options.config {
+        format!(
+            "config-{:x}",
+            Sha256::digest(config.as_os_str().as_encoded_bytes())
+        )
+    } else {
+        "local".into()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ThinkingChange {
+    pub(crate) route: kuku::config::ModelRef,
+    pub(crate) previous: Option<String>,
+    pub(crate) choice: Option<String>,
+}
+
+pub(crate) fn save_thinking(
+    options: &ConnectionOptions,
+    change: &ThinkingChange,
+) -> Result<(), String> {
+    let path = preferences_path(options)?;
+    let service = service_key(options);
+    let connection = change.route.connection.as_str();
+    let model = change.route.model.as_str();
+    modify(&path, |file| {
+        let current = file
+            .get("thinking")
+            .and_then(|root| root.get(&service))
+            .and_then(|routes| routes.get(connection))
+            .and_then(|models| models.get(model))
+            .and_then(Item::as_str);
+        if current == change.choice.as_deref() {
+            return Ok(());
+        }
+        if current != change.previous.as_deref() {
+            return Err(ui().preferences_conflict().into());
+        }
+        if let Some(level) = &change.choice {
+            let mut parent: &mut dyn toml_edit::TableLike = file.as_table_mut();
+            for key in ["thinking", service.as_str(), connection] {
+                parent = parent
+                    .entry(key)
+                    .or_insert_with(|| Item::Table(Table::new()))
+                    .as_table_like_mut()
+                    .ok_or(ui().preferences_conflict())?;
+            }
+            parent.insert(model, value(level.clone()));
+        } else {
+            let conflict = || ui().preferences_conflict().to_owned();
+            let root = file["thinking"].as_table_like_mut().ok_or_else(conflict)?;
+            let routes = root
+                .get_mut(&service)
+                .and_then(Item::as_table_like_mut)
+                .ok_or_else(conflict)?;
+            let models = routes
+                .get_mut(connection)
+                .and_then(Item::as_table_like_mut)
+                .ok_or_else(conflict)?;
+            models.remove(model);
+            if models.is_empty() {
+                routes.remove(connection);
+            }
+            if routes.is_empty() {
+                root.remove(&service);
+            }
+            if root.is_empty() {
+                file.remove("thinking");
+            }
+        }
+        Ok(())
+    })
+    .map_err(|error| file_problem(&path, error))
 }
 
 pub(crate) type LanguageSave = Result<(), (Option<Language>, String)>;
@@ -381,6 +475,52 @@ mod tests {
         assert_eq!(app.pane().draft.text(), "draft");
         assert!(app.effects.is_empty());
         assert_eq!(crate::i18n::ui(), Locale::En);
+    }
+
+    #[test]
+    fn thinking_is_scoped_by_service_and_exact_route_and_rejects_lost_updates() {
+        use super::{ThinkingChange, save_thinking};
+        use kuku::config::ModelRef;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let local = ConnectionOptions {
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let remote = ConnectionOptions {
+            remote: Some("https://remote.test/api".into()),
+            ..local.clone()
+        };
+        let original = "# do not discard\nlanguage = 'en'\n[theme]\nbase='light'\n";
+        fs::write(&path, original).unwrap();
+        let mut change = ThinkingChange {
+            route: ModelRef::new("lab.a", "org/model.v2"),
+            previous: None,
+            choice: Some("low".into()),
+        };
+        save_thinking(&local, &change).unwrap();
+        assert!(Preferences::read(&remote, None).thinking.is_empty());
+        change.choice = Some("medium".into());
+        save_thinking(&remote, &change).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains(original) && !saved.contains("remote.test"),
+            "{saved}"
+        );
+        assert!(save_thinking(&local, &change).is_err());
+        assert_eq!(saved, fs::read_to_string(&path).unwrap());
+        assert_eq!(
+            Preferences::read(&local, None).thinking["lab.a"]["org/model.v2"],
+            "low"
+        );
+        change.previous = Some("low".into());
+        change.choice = None;
+        save_thinking(&local, &change).unwrap();
+        assert!(Preferences::read(&local, None).thinking.is_empty());
+        assert_eq!(
+            Preferences::read(&remote, None).thinking["lab.a"]["org/model.v2"],
+            "medium"
+        );
     }
 
     #[test]

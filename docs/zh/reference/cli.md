@@ -102,7 +102,7 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 | `F5` | 查看 Jobs，选中一项即显示实时预览。 |
 | `F6` | 开关 Agent 和 Jobs 侧栏。 |
 | `F7` | 空间足够时切换单区和双区。 |
-| `Ctrl+T` | 切换当前模型支持的思考等级，在下一个安全请求边界生效。 |
+| `Ctrl+T` | 切换当前模型支持的思考等级，下次安全请求时生效。TUI 按连接和模型记住主 Agent 的选择，重开或 `/new` 后沿用。旧会话和子 Agent 各自保留原设置。 |
 | **Repair credentials** | 出现匹配的认证失败后显示，用于更新受管本地连接并明确重启其服务；远程连接显示服务端修复步骤。[认证失败后的恢复](../start/configuration.md#认证失败后的恢复) |
 | **Messages**（窄屏 **Msg**） | 浏览当前 Agent 的用户、助手和工具条目并执行操作（`Full output` 打开保留输出或完整内联内容；多输出 JS 脚本可进一步选择单个动作）。按 `Esc` 返回上一层并保留选中项。 |
 | `Ctrl+O` | 一起展开或收起可见的对话预览（工具组和 Agent 卡片）。 |
@@ -139,7 +139,7 @@ TUI 在客户端数据目录的 `input-history/` 保存已收到接收回执的�
 | `/language` | | **语言 / Language**。用 ↑/↓ 预览跟随系统、简体中文或 English，Enter 保存到本地，Esc 恢复原设置。 |
 | `/model` | `/models` | 直接输入筛选，用 ↑/↓ 和 Enter 为当前 Agent 切换模型。本地操作包括 `Alt+A` 新增、`Alt+E` 编辑、`Alt+D` 设为默认和 `Alt+X` [核对删除范围](../start/configuration.md#交互式配置)。 |
 | `/speed [档位]` | `/fast`、`/ultra`、`/ultrafast` | 在会话输入框上方选择当前 Agent 的服务档位。快捷命令选择 `fast` 或 `ultrafast`。选择 **Follow model default** 清除覆盖设置。输入可筛选已有档位，按 Tab 补全选中的档位。添加未知档位时可以选择是否探测。 |
-| `/thinking` | `/think`、`/effort` | 设置当前 Agent 思考等级，选 **Use default** 清除覆盖，或在可写本地路由上按 `D` + `Enter` 设为模型默认。 |
+| `/thinking` | `/think`、`/effort` | 选择等级与 `Ctrl+T` 作用相同。主 Agent 选择“使用默认值”会一并清除该模型的 TUI 偏好。可写本地路由上按 `D` + `Enter` 保存公共模型默认值，同时清除该路由的 TUI 偏好，已有 Agent 的显式设置不变。 |
 | `/statusline` | `/status-line` | 预览、开关、排序并保存状态栏字段到 `tui.toml`。 |
 | `/permissions [full\|ask\|read-only]` | `/perm`、`/permission` | 打开权限菜单或直接设定模式。 |
 | `/memory` | | [查看 Memory](../guides/manage-memory.md)，编辑笔记或选择记忆模式。 |

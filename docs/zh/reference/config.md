@@ -246,6 +246,8 @@ custom = "https://example.com/latest.json"
 
 TUI 在本地和远程连接下均从本地客户端数据目录（`--data-dir` → `KUKU_HOME` → `~/.kuku`）读取 `tui.toml`；执行相关配置仍在 `config.toml` 中。
 
+主 Agent 在 `/thinking` 或用 `Ctrl+T` 选择等级后，TUI 将等级写入 `tui.toml` 的 `[thinking.<服务>.<连接>]` 表，键是精确模型 ID。默认本机服务使用 `local`，远程地址和自定义配置路径按各自的摘要隔离。新草稿只采用该模型仍支持的等级。CLI 和 SDK 不读取此偏好。
+
 首次交互启动先选语言，再配置模型。通过 `/language` 在当前窗口预览，按 Enter 保存。`auto` 跟随系统，简体中文区域显示中文，其他语言回退到英文。也可指定 `zh-CN` 或 `en`。Agent 指令、回复、工具 ID、路径和日志保持原文。
 
 ```toml

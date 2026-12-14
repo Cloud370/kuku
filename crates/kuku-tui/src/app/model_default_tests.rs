@@ -27,6 +27,43 @@ fn model() -> ModelSelection {
     }
 }
 
+#[test]
+fn the_main_drafts_remembered_level_never_overrides_other_routes_or_unsupported_levels() {
+    let mut app = App::new(PathBuf::new(), None);
+    app.thinking = Some(super::super::thinking::Remembered::new(Default::default()));
+    let mut chosen = model();
+    chosen.capabilities.reasoning_efforts = vec!["none".into(), "high".into()];
+    let route = ModelRef::new(&chosen.connection, &chosen.model);
+    app.effects.clear();
+    app.remember_thinking(route.clone(), Some("none".into()));
+    app.remember_thinking(route.clone(), Some("high".into()));
+    assert_eq!(app.draft_effort(&chosen).as_deref(), Some("high"));
+    assert!(app.send_route_is_updating());
+    app.pane_mut().initial_model = Some(chosen.clone());
+    assert!(!app.send_route_is_updating());
+    assert!(matches!(app.effects.as_slice(), [Job::SaveThinking(_)]));
+    app.exit();
+    assert!(!app.quit);
+    app.thinking_saved(Ok(()));
+    assert!(!app.quit);
+    app.thinking_saved(Ok(()));
+    assert!(app.quit);
+    let mut other = chosen.clone();
+    other.connection.push_str("-two");
+    assert_eq!(app.draft_effort(&other), None);
+    other = chosen.clone();
+    other.capabilities.reasoning_efforts.pop();
+    assert_eq!(app.draft_effort(&other), None);
+    app.pane_mut().initial_config.reasoning_effort = Some("none".into());
+    assert_eq!(app.draft_effort(&chosen), None);
+    app.select(
+        crate::app::Address::new("session".into(), "audit".into()),
+        true,
+        String::new(),
+    );
+    assert_eq!(app.draft_effort(&chosen), None);
+}
+
 fn selection(connection: &str, model: &str) -> AgentSelection {
     AgentSelection {
         connection: connection.into(),

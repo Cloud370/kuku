@@ -94,6 +94,7 @@ impl App {
         self.statusline_settings = prefs.statusline;
         self.notification_settings = prefs.notifications;
         self.palette = prefs.palette;
+        self.thinking = Some(super::thinking::Remembered::new(prefs.thinking));
         self.language = State {
             active: prefs.language.unwrap_or_default(),
             saved: prefs.language,

@@ -38,7 +38,7 @@ pub(crate) struct ThinkingSetting {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ThinkingSaveTarget {
-    route: ModelRef,
+    pub(crate) route: ModelRef,
     service: ServiceIdentity,
 }
 

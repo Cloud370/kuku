@@ -103,7 +103,7 @@ When `Enter` loads a past message or a result from **Input history**, release it
 | `F5` | Browse Jobs. Select a job for a live preview. |
 | `F6` | Toggle the Agent and Jobs sidebar. |
 | `F7` | Switch between one and two sidebar panes when space permits. |
-| `Ctrl+T` | Cycle supported thinking levels for the active model (applies on the next safe request boundary). |
+| `Ctrl+T` | Cycle supported thinking levels at the next safe request boundary. The TUI remembers the main Agent’s choice per connection and model for restarts and `/new`. Existing Sessions and subagents retain their own settings. |
 | **Repair credentials** | Shown after a matching auth failure to update the failing managed local connection and explicitly restart its service (remote connections show server-side instructions). [Recovering from an auth failure](../start/configuration.md#recover-an-authentication-failure) |
 | **Messages** (narrow: **Msg**) | Inspect user, assistant, and tool entries in the current Agent's transcript. Pick an entry, then choose an action (`Full output` opens retained output or full inline content; multi-output JS scripts let you pick individual actions). `Esc` takes you back to the previous panel and selection. |
 | `Ctrl+O` | Expand or collapse visible transcript previews (tool groups and Agent cards). |
@@ -140,7 +140,7 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 | `/language` | | **语言 / Language**. Preview System, 简体中文 or English with ↑/↓. Enter saves locally and Esc restores the previous choice. |
 | `/model` | `/models` | Type to filter. Use ↑/↓ and Enter to switch the current Agent. Local actions include `Alt+A` add, `Alt+E` edit, `Alt+D` set default and `Alt+X` [review removal](../start/configuration.md#interactive-setup). |
 | `/speed [tier]` | `/fast`, `/ultra`, `/ultrafast` | Choose the selected Agent's service tier above the conversation input. The shortcuts choose `fast` or `ultrafast`. Select **Follow model default** to clear the override. Type to filter the available tiers and press Tab to complete the selection. An unknown tier can be added with an optional short probe. |
-| `/thinking` | `/think`, `/effort` | Pick a thinking level for the current Agent, choose **Use default** to clear the override, or press `D` + `Enter` on a writable local route to save as the model default. |
+| `/thinking` | `/think`, `/effort` | Select a level as with `Ctrl+T`. On the main Agent, **Use default** also clears its saved TUI preference. On a writable local route, `D` + `Enter` saves the shared model default and clears that route’s TUI preference. Explicit settings in existing Agents stay in effect. |
 | `/statusline` | `/status-line` | Preview, toggle, reorder, and save status-line fields to `tui.toml`. |
 | `/permissions [full\|ask\|read-only]` | `/perm`, `/permission` | Open the permission picker or apply a mode. |
 | `/memory` | | [Review Memory](../guides/manage-memory.md), change notes or choose a Memory mode. |

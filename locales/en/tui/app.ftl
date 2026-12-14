@@ -147,3 +147,6 @@ app-deferred = Restart deferred · { $work }
 app-service = Service management · { $error }
 app-resolved = Workspace now resolves to { $path } · open a new terminal for this path
 app-agent-error = Agent state · { $error } · Ctrl+R to reconnect
+app-effort-save = Could not save the thinking level for new TUI sessions. Check tui.toml. { $error }
+app-effort-scope = Remember for new TUI sessions
+app-effort-local = This Agent only

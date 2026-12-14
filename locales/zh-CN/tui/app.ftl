@@ -146,3 +146,6 @@ app-deferred = 已推迟重启 · { $work }
 app-service = 服务管理 · { $error }
 app-resolved = 工作区路径已变为 { $path } · 请在该路径打开新终端
 app-agent-error = Agent 状态 · { $error } · Ctrl+R 重连
+app-effort-save = 无法为新 TUI 会话保存思考等级，请检查 tui.toml。{ $error }
+app-effort-scope = 新 TUI 会话沿用
+app-effort-local = 仅当前 Agent

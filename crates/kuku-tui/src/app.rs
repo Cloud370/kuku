@@ -458,6 +458,7 @@ pub(crate) struct App {
     pub(crate) generation: u64,
     next_modal: u64,
     model_version: u64,
+    thinking: Option<thinking::Remembered>,
     pending_model_default: Option<PendingDefaultSave>,
     saving_model_default: Option<(u64, Selection)>,
     pending_queue_action: Option<PendingQueueAction>,
@@ -545,6 +546,7 @@ impl App {
             generation: 0,
             next_modal: 0,
             model_version: 0,
+            thinking: None,
             pending_model_default: None,
             saving_model_default: None,
             pending_queue_action: None,
@@ -648,6 +650,7 @@ impl App {
             .values()
             .any(|item| matches!(item.stage, PendingStage::Saving))
             || self.panes.values().any(|pane| pane.value_saving)
+            || self.saving_thinking()
         {
             self.quit_after_save = true;
             self.message(ui().app_pending());
@@ -876,7 +879,13 @@ impl App {
             Update::ModelEditorSaved(ticket, editor, result) => {
                 self.model_editor_saved(ticket, editor, result)
             }
-            Update::ModelSettingSaved(result) => self.model_setting_saved(result),
+            Update::ThinkingSaved(result) => self.thinking_saved(result),
+            Update::ModelSettingSaved(route, result) => {
+                if result.is_ok() {
+                    self.remember_thinking(route, None);
+                }
+                self.model_setting_saved(result)
+            }
             Update::PreparedCredentialRepair(ticket, selection, result) => {
                 self.credential_repair_prepared(ticket, selection, result)
             }

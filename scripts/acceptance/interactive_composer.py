@@ -236,8 +236,13 @@ def composer_actions(client):
         terminal.press("X")
         terminal.expect(draft[:-1] + "X" + draft[-1])
         terminal.press("\x03")
+        terminal.exit_cleanly()
+
+    with client.terminal(workspace) as terminal:
+        terminal.expect(f"{model} low", state="Ready")
         terminal.submit(input_text)
         call = client.provider.next(input_text)
+        assert call.request["output_config"]["effort"] == "low"
         session = client.session(workspace)
         query = urlencode({"workspace": workspace, "agent": "main"})
 
@@ -314,3 +319,25 @@ def composer_actions(client):
     client.provider.assert_idle()
     for caption, screen in screens:
         print(f"{caption}\n{screen.rstrip()}")
+
+    # D changed the shared default, leaving the existing Agent's override intact.
+    saved_config = config.read_bytes()
+    with client.terminal(workspace) as terminal:
+        terminal.expect(f"{model} low", state="Ready")
+        terminal.resume(input_text)
+        terminal.expect(f"{model} high", also=(output,))
+        terminal.press("\x14")
+        terminal.expect(f"{model} none")
+        terminal.exit_cleanly()
+    with client.terminal(workspace) as terminal:
+        terminal.expect(f"{model} none", state="Ready")
+        terminal.submit("/thinking")
+        terminal.expect("Use default")
+        terminal.press("\r")
+        terminal.expect(f"{model} low")
+        terminal.exit_cleanly()
+    with client.terminal(workspace) as terminal:
+        terminal.expect(f"{model} low", state="Ready")
+        terminal.exit_cleanly()
+    assert config.read_bytes() == saved_config
+    client.provider.assert_idle()

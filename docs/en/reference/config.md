@@ -246,6 +246,8 @@ The starter template contains optional runtime settings and a commented example 
 
 The TUI reads `tui.toml` from the local client data directory (`--data-dir`, then `KUKU_HOME`, then `~/.kuku`) for both local and remote connections. Execution settings stay in `config.toml`.
 
+The main Agent’s `/thinking` and `Ctrl+T` choices are stored by exact model ID in `[thinking.<service>.<connection>]` in `tui.toml`. The default local service uses `local`. Remote endpoints and custom configuration paths have separate hashed identifiers. Fresh drafts use a saved level only if the model still supports it. The CLI and SDK do not read this preference.
+
 The first interactive launch asks for a language before model setup. `/language` previews a change in this window and saves it on Enter. `auto` follows the system locale, with Simplified Chinese for mainland Chinese locales and English as the fallback. Use `zh-CN` or `en` for a fixed language. Agent instructions, replies, tool IDs, paths and logs keep their original text.
 
 ```toml
