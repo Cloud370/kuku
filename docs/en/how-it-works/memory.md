@@ -10,7 +10,7 @@ A new `main` context loads global Memory followed by project Memory. Other Agent
 
 Normal saves, updates from other Sessions and direct file edits are read when creating a fresh context. Within an existing context, the Agent sees the result of its own tool call. Corrections, forgetting and undo in the same Session can enter an existing context as scoped updates appended for subsequent requests. The earlier requests and Session history retain their recorded content. Reopening and technical retries reuse the recorded prefix. [Prompt assembly](../architecture/prompt-assembly.md)
 
-Each scope has a 128 KiB limit for its encoded entries, including sources, and a 160 KiB limit for the complete context document. kuku checks the projected size before writing. If an external edit exceeds these limits, shorten the Markdown file to make the notes available again.
+Each scope has a 128 KiB limit for its encoded entries, including sources, and a 160 KiB limit for the complete context document. Before saving or undoing an edit, kuku reserves space for the path notices that may replace notes if their sources change. If an external edit exceeds these limits, shorten the Markdown file to make the notes available again.
 
 ## How notes are saved
 

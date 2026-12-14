@@ -28,11 +28,34 @@ use markdown::Markdown;
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 const MAX_SOURCE_FILES: usize = 32;
 const MAX_ENTRIES_BYTES: usize = 128 * 1024;
+const MAX_DOCUMENT_BYTES: usize = 160 * 1024;
 const MODE_LIMIT: usize = 64;
+
+fn stale_notice(reference: &MemoryReference) -> String {
+    format!("Source changed or unavailable ({})", reference.path)
+}
 
 impl MemoryDocument {
     pub(crate) fn check_context_size(&self) -> Result<()> {
-        write_bounded_json(self, 160 * 1024, io::sink())
+        self.check_size(MAX_DOCUMENT_BYTES)
+    }
+
+    // A source can change independently of every other source. Budget for
+    // the larger JSON representation at each position without reading files.
+    fn check_write_size(&self) -> Result<()> {
+        let mut budget = MAX_DOCUMENT_BYTES;
+        for entry in &self.entries {
+            if let Some(reference) = &entry.reference {
+                let notice = serde_json::to_string(&stale_notice(reference))?.len();
+                let text = serde_json::to_string(&entry.text)?.len();
+                budget = budget.saturating_sub(notice.saturating_sub(text));
+            }
+        }
+        self.check_size(budget)
+    }
+
+    fn check_size(&self, budget: usize) -> Result<()> {
+        write_bounded_json(self, budget, io::sink())
             .map(|_| ())
             .map_err(|_| invalid("memory document exceeds the context budget"))
     }
@@ -178,14 +201,13 @@ impl MemoryStore {
                 .or_else(|| snapshot.active(bullet.text).map(|r| &r.change));
             let reference = change.and_then(|change| change.edit.reference.as_ref());
             let mut stale = false;
-            if let Some(reference) = reference {
-                let path = &reference.path;
-                if is_stale(reference) {
-                    stale = true;
-                    content.push_str(&raw[offset..bullet.body.start]);
-                    content.push_str(&format!("Source changed or unavailable ({path})"));
-                    offset = bullet.body.end;
-                }
+            if let Some(reference) = reference
+                && is_stale(reference)
+            {
+                stale = true;
+                content.push_str(&raw[offset..bullet.body.start]);
+                content.push_str(&stale_notice(reference));
+                offset = bullet.body.end;
             }
             // The inspection surface retains exact editable text, including stale entries.
             // Only the filtered content is supplied to the model.
@@ -293,7 +315,7 @@ impl MemoryStore {
             return Err(invalid("memory edit exceeds the file budget"));
         }
         let check = Self::document(edit.scope, &updated, &snapshot, Some(change), |_| false)?;
-        check.check_context_size()?;
+        check.check_write_size()?;
         if let Some(text) = &edit.after {
             let mut matches = check.entries.iter().filter(|b| b.text == *text);
             if !matches.next().is_some_and(|bullet| {
@@ -378,7 +400,7 @@ impl MemoryStore {
                 Some(Receipt::Saved(previous)) => Some(&previous.change),
                 _ => None,
             });
-        Self::document(scope, &updated, &snapshot, previous, |_| false)?.check_context_size()?;
+        Self::document(scope, &updated, &snapshot, previous, |_| false)?.check_write_size()?;
         intent(&snapshot.version, &content_hash(updated.as_bytes()))?;
         snapshot.commit(Action::Undo(id.to_owned()), &updated, self.max_bytes)
     }

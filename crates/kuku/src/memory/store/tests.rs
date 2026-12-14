@@ -411,6 +411,41 @@ fn each_markdown_terminator_and_mixed_endings_preserve_every_other_line() {
 }
 
 #[test]
+fn save_and_undo_reserve_space_for_longer_stale_source_notices() {
+    let mut f = Fixture::new();
+    f.store.max_bytes = 256 * 1024;
+    let scope = MemoryScope::Project;
+    let source = "build-steps.md";
+    fs::write(f.store.workspace.join(source), "build").unwrap();
+    let mut note = change(scope, "one", None, Some("A"));
+    note.edit.reference = Some(f.store.reference(source).unwrap());
+    f.apply(&note).unwrap();
+    let fresh = f.store.read(scope).unwrap();
+    let padding = MAX_DOCUMENT_BYTES - serde_json::to_vec(&fresh).unwrap().len() - 8;
+    let correction = change(scope, "two", Some("A"), Some("B"));
+    f.apply(&correction).unwrap();
+    let path = f.path(scope);
+    let raw = format!("{}\n\n- B\n", "x".repeat(padding));
+    fs::write(&path, &raw).unwrap();
+    f.store.read(scope).unwrap().check_context_size().unwrap();
+
+    // Restoring A would just fit today but drop the whole scope if its source changes.
+    note.origin.id = "new".into();
+    note.edit.before = Some("B".into());
+    assert!(f.apply(&note).is_err());
+    assert!(f.store.undo(scope, "two").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    assert!(f.store.receipt(scope, "new").unwrap().is_none());
+
+    fs::write(&path, &raw[128..]).unwrap();
+    assert!(f.store.undo(scope, "two").unwrap());
+    fs::remove_file(f.store.workspace.join(source)).unwrap();
+    let stale = f.store.read(scope).unwrap();
+    assert!(stale.entries[0].stale);
+    stale.check_context_size().unwrap();
+}
+
+#[test]
 fn a_write_must_fit_both_the_inspector_and_the_next_context() {
     let mut f = Fixture::new();
     f.store.max_bytes = 256 * 1024;
