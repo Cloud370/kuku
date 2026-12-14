@@ -298,6 +298,21 @@ fn render_choices(
         information,
     );
     let field_width = render_header(frame, header, &title_line, picker);
+    // An unavailable catalog shouldn't cover the independent Add action.
+    let mut list = list;
+    if model_tools
+        && let Some(problem) = &picker.problem
+        && list.height > 0
+    {
+        list.height -= 1;
+        frame.render_widget(
+            Line::styled(
+                shorten(&crate::text::single_line(problem), width),
+                emphasis(ERROR),
+            ),
+            Rect::new(list.x, list.bottom(), list.width, 1),
+        );
+    }
     let count = usize::from(list.height).max(1);
     let range = picker.composer_rows(count, picker.visible_choices().len());
     if list.height >= 2
@@ -328,7 +343,7 @@ fn render_choices(
             );
         }
     }
-    if choices.is_empty() {
+    if choices.is_empty() && picker.problem.is_none() {
         let status = if picker.loading {
             ui().label_loading()
         } else {
@@ -423,17 +438,6 @@ fn model_actions(frame: &mut Frame<'_>, area: Rect, picker: &mut Picker) {
         frame.render_widget(Line::styled(text, Style::new().fg(color)), hit);
         picker.shortcuts.push((hit, key));
         x = hit.right() + 3;
-    }
-    if let Some(error) = &picker.problem
-        && area.height > 0
-    {
-        let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-        picker.shortcuts.retain(|(hit, _)| hit.y != row.y);
-        frame.render_widget(Clear, row);
-        frame.render_widget(
-            Line::styled(crate::text::single_line(error), emphasis(ERROR)),
-            row,
-        );
     }
 }
 

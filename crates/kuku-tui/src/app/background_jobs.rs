@@ -4,7 +4,7 @@ use crate::{
     i18n::ui,
     jobs::{
         Job, Selection,
-        background::{Key, Preview, Range, Request, Response},
+        background::{Key, KnownOutput, Preview, Range, Request, Response, console},
     },
 };
 use kuku_client::{Action, Error, JobPage, JobSnapshot, JobStatus, OutputChunk};
@@ -103,6 +103,12 @@ impl Browser {
         !self.cursors.is_empty()
     }
 
+    fn confirmation_visible(&self) -> bool {
+        self.hits
+            .iter()
+            .any(|(_, action)| *action == Control::Confirm(true))
+    }
+
     pub(crate) fn can_cancel(&self) -> bool {
         self.detail
             .as_ref()
@@ -132,8 +138,27 @@ impl Browser {
     fn apply(&mut self, preview: Preview) {
         self.problem = None;
         self.observed_at = Some(Instant::now());
+        let output_id = if self.console {
+            console(&preview.job)
+        } else {
+            preview.job.output_id.as_deref()
+        };
+        // A tail read may already be in flight when the reader scrolls up.
+        // Update the terminal state, but keep their page and line anchor.
+        let held = matches!(preview.range, Range::Tail)
+            && !self.follow
+            && self
+                .chunk
+                .as_ref()
+                .is_some_and(|c| Some(c.output_id.as_str()) == output_id);
+        if held
+            && let Some(chunk) = &mut self.chunk
+            && let Some(bytes) = preview.job.output_bytes
+        {
+            chunk.has_more |= bytes > chunk.next_offset;
+        }
         self.detail = Some(preview.job);
-        if !preview.unchanged {
+        if !held && !preview.unchanged {
             self.chunk = match preview.output {
                 Ok(value) => value,
                 Err(e) => {
@@ -276,8 +301,14 @@ impl App {
             .background
             .chunk
             .as_ref()
-            .filter(|chunk| matches!(range, Range::Tail) && !chunk.has_more)
-            .map(|chunk| (chunk.output_id.clone(), chunk.total_bytes));
+            .filter(|chunk| {
+                matches!(range, Range::Tail) && (!chunk.has_more || !self.background.follow)
+            })
+            .map(|chunk| KnownOutput {
+                id: chunk.output_id.clone(),
+                bytes: chunk.total_bytes,
+                paused: !self.background.follow,
+            });
         self.effects.push(Job::Browse(
             ticket,
             self.selection(),
@@ -368,10 +399,10 @@ impl App {
                     b.confirm = None;
                 }
                 if focused
-                    && (b.view_ticket.is_none() && b.detail.is_none()
-                        || b.detail.as_ref().is_some_and(|j| {
-                            j.finished_at != job.finished_at || j.output_id != job.output_id
-                        }))
+                    && b.view_ticket.is_none()
+                    && b.detail.as_ref().is_none_or(|j| {
+                        j.finished_at != job.finished_at || j.output_id != job.output_id
+                    })
                 {
                     self.preview(Range::Tail);
                 }
@@ -505,6 +536,7 @@ impl App {
                 } else {
                     return;
                 };
+                self.background.hits.clear();
                 self.background.confirm = Some(Confirmation {
                     key,
                     action,
@@ -512,8 +544,9 @@ impl App {
                 });
             }
             Control::Confirm(yes) => {
+                let visible = self.background.confirmation_visible();
                 if let Some(c) = self.background.confirm.as_mut() {
-                    c.selected = yes;
+                    c.selected = yes && visible;
                 }
             }
         }
@@ -523,7 +556,7 @@ impl App {
         let Some(c) = self.background.confirm.take() else {
             return;
         };
-        if !c.selected {
+        if !c.selected || !self.background.confirmation_visible() {
             return;
         }
         if self.background.binding.as_ref() != Some(&self.selection())

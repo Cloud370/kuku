@@ -245,7 +245,9 @@ def job_reader(client):
         terminal.expect("Running", also=("final-checkpoint",), absent=("Keep running",))
         client.provider.assert_idle()
         pending.tool("wait_job", "settle", job_id=job)
-        terminal.press("x\x1b[C\r")
+        terminal.press("x")
+        terminal.expect("› Keep running", also=("Files already written",))
+        terminal.press("\x1b[C\r")
         terminal.expect("Cancelled", also=("final-checkpoint",), absent=("Keep running", "X Cancel job"))
         terminal.press("\x1b")
         terminal.expect("preserved draft", absent=("Background jobs",))
@@ -346,14 +348,14 @@ def first_run_credential_repair(binary, bridge, directory):
         terminal.press("\r")
         terminal.expect("https://example.invalid")
         terminal.press("\x03")
-        terminal.expect("/model", absent=("查找并测试模型",))
+        terminal.expect("/model", also=("等待配置",), absent=("查找并测试模型",))
         terminal.exit_cleanly()
     assert not (fresh / "config.toml").exists()
     with Terminal(bridge, binary, project, zh) as terminal:
         terminal.request("resize", rows=20, cols=60)
         terminal.expect("模型初始化", also=("配置指南",), absent=("语言 / Language",))
         terminal.press("\x03")
-        terminal.expect("/model", absent=("查找并测试模型",))
+        terminal.expect("/model", also=("等待配置",), absent=("查找并测试模型",))
         terminal.exit_cleanly()
     for workspace, legacy_key in ((login, None), (project, "fixture-unused-legacy-key")):
         env = environment if legacy_key is None else {**environment, "OPENROUTER_API_KEY": legacy_key}

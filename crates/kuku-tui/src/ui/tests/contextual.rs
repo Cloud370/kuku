@@ -869,6 +869,7 @@ fn job_review_opens_exact_job_and_requires_explicit_confirmation() {
             job,
             output: Ok(None),
             unchanged: false,
+            range: crate::jobs::background::Range::Tail,
         }))),
     ));
     let detail = screen(&mut app, 90, 24);

@@ -33,6 +33,12 @@ impl Control {
 impl App {
     pub(super) fn jobs_event(&mut self, event: &Event) {
         match event {
+            Event::Resize(_, _) => {
+                self.background.hits.clear();
+                if let Some(c) = &mut self.background.confirm {
+                    c.selected = false;
+                }
+            }
             Event::Paste(text) if self.background.searching => {
                 self.background.query.extend(
                     text.chars()

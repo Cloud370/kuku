@@ -30,6 +30,13 @@ pub(crate) enum Range {
 }
 
 #[derive(Debug)]
+pub(crate) struct KnownOutput {
+    pub(crate) id: String,
+    pub(crate) bytes: u64,
+    pub(crate) paused: bool,
+}
+
+#[derive(Debug)]
 pub(crate) enum Request {
     List {
         current: bool,
@@ -39,7 +46,7 @@ pub(crate) enum Request {
         key: Key,
         console: bool,
         range: Range,
-        known: Option<(String, u64)>,
+        known: Option<KnownOutput>,
     },
 }
 
@@ -48,6 +55,7 @@ pub(crate) struct Preview {
     pub(crate) job: JobSnapshot,
     pub(crate) output: Result<Option<OutputChunk>, Error>,
     pub(crate) unchanged: bool,
+    pub(crate) range: Range,
 }
 
 pub(crate) enum Response {
@@ -89,10 +97,10 @@ impl Request {
                 } else {
                     job.output_id.as_deref()
                 };
-                let unchanged = known.is_some_and(|(id, bytes)| {
-                    Some(id.as_str()) == output_id
-                        && job.output_bytes == Some(bytes)
-                        && job.finished_at.is_none()
+                let unchanged = known.is_some_and(|page| {
+                    Some(page.id.as_str()) == output_id
+                        && (page.paused
+                            || (job.output_bytes == Some(page.bytes) && job.finished_at.is_none()))
                 });
                 let output = match output_id {
                     Some(id) if !unchanged => {
@@ -106,6 +114,7 @@ impl Request {
                     job,
                     output,
                     unchanged,
+                    range,
                 })))
             }
         }

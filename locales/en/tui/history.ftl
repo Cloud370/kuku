@@ -147,3 +147,9 @@ rewind-count = { $count ->
     }
 history-open-tools = show
 history-close-tools = hide
+history-external = External { $source }
+history-delegation-result = Result
+history-completed-state = completed
+history-failed-state = failed
+history-cancelled-state = cancelled
+history-withdrawn-state = withdrawn

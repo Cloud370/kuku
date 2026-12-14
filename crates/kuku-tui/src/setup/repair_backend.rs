@@ -156,7 +156,7 @@ pub(crate) async fn save(
     verify_failure(&snapshot, &plan.request)?;
     verify_route(&snapshot, &plan.route)?;
     let service = plan.service.clone();
-    let config_sha256 = tokio::task::spawn_blocking(move || {
+    let config_sha256 = crate::i18n::blocking(move || {
         save_credential(&plan.settings, &plan.route.connection, &key)
     })
     .await

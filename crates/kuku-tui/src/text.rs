@@ -35,19 +35,23 @@ pub(crate) fn single_line(text: &str) -> String {
 }
 
 pub(crate) fn input_label(source: &kuku_client::InputSource, user: &str) -> String {
-    use kuku_client::InputSource;
+    use kuku_client::{DelegationStatus, InputSource};
+    let t = ui();
     match source {
         InputSource::User => user.to_owned(),
-        InputSource::QuestionReply { .. } => ui().shell_answer().to_owned(),
-        InputSource::QuestionDefault { .. } => ui().shell_assumption().to_owned(),
+        InputSource::QuestionReply { .. } => t.shell_answer().to_owned(),
+        InputSource::QuestionDefault { .. } => t.shell_assumption().to_owned(),
         InputSource::Host(name) => format!("Host {}", single_line(name)),
-        InputSource::External(name) => format!("External {}", single_line(name)),
+        InputSource::External(name) => t.history_external(single_line(name)),
         InputSource::Job(id) => format!("Job {}", single_line(id)),
-        InputSource::Agent(agent) => format!("Agent {} · Message", single_line(agent)),
+        InputSource::Agent(agent) => {
+            format!("Agent {} · {}", single_line(agent), t.history_message())
+        }
         InputSource::Delegation { agent, request } => {
             format!(
-                "Agent {} · Task · {}",
+                "Agent {} · {} · {}",
                 single_line(agent),
+                t.history_task(),
                 single_line(request)
             )
         }
@@ -56,9 +60,16 @@ pub(crate) fn input_label(source: &kuku_client::InputSource, user: &str) -> Stri
             request,
             status,
         } => {
+            let state = match status {
+                DelegationStatus::Completed => t.history_completed_state(),
+                DelegationStatus::Failed => t.history_failed_state(),
+                DelegationStatus::Cancelled => t.history_cancelled_state(),
+                DelegationStatus::Withdrawn => t.history_withdrawn_state(),
+            };
             format!(
-                "Agent {} · Result · {status} · {}",
+                "Agent {} · {} · {state} · {}",
                 single_line(agent),
+                t.history_delegation_result(),
                 single_line(request)
             )
         }
@@ -225,6 +236,26 @@ mod tests {
     use std::time::Duration;
 
     use super::{format_duration_ms, format_elapsed, single_line_path};
+
+    #[test]
+    fn agent_history_labels_use_the_current_language_without_changing_ids() {
+        use kuku_client::{DelegationStatus, InputSource};
+        let result = InputSource::Result {
+            agent: "review".into(),
+            request: "task-1".into(),
+            status: DelegationStatus::Failed,
+        };
+        crate::i18n::Locale::Zh.using(|| {
+            assert_eq!(
+                super::input_label(&result, ""),
+                "Agent review · 结果 · 失败 · task-1"
+            );
+        });
+        assert_eq!(
+            super::input_label(&result, ""),
+            "Agent review · Result · failed · task-1"
+        );
+    }
 
     #[test]
     fn recorded_durations_round_to_readable_units() {

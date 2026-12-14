@@ -277,16 +277,18 @@ fn write_bell(mut output: impl Write) -> io::Result<()> {
 }
 
 fn dispatch(app: &mut App, jobs: &mut Jobs, clipboard: &mut Clipboard) {
-    for effect in std::mem::take(&mut app.effects) {
-        if let Job::Copy(text) = effect {
-            match clipboard.copy(text) {
-                Ok(method) => app.confirmation(method),
-                Err(error) => app.problem(ui().service_copy_error(error.to_string())),
+    app.locale().using(|| {
+        for effect in std::mem::take(&mut app.effects) {
+            if let Job::Copy(text) = effect {
+                match clipboard.copy(text) {
+                    Ok(method) => app.confirmation(method),
+                    Err(error) => app.problem(ui().service_copy_error(error.to_string())),
+                }
+            } else {
+                jobs.start(effect);
             }
-        } else {
-            app.locale().using(|| jobs.start(effect));
         }
-    }
+    });
 }
 
 struct Screen {

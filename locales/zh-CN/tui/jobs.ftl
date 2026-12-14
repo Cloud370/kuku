@@ -13,3 +13,4 @@ jobs-scroll = 滚动
 jobs-loading = 加载中…
 jobs-info = 诊断详情
 jobs-none = 本页没有匹配项
+jobs-resize = 请放大终端查看影响。Esc 返回。

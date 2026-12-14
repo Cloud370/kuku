@@ -263,6 +263,18 @@ impl Settings {
         self.resolved.as_ref()?.model(model)
     }
 
+    /// Show the keys the edit removes, even when the service and terminal resolve
+    /// the same environment reference to different model IDs.
+    pub(super) fn registration_keys(&self, provider: &str) -> Vec<&str> {
+        self.document
+            .get("model")
+            .and_then(|models| models.get(provider))
+            .and_then(Item::as_table_like)
+            .into_iter()
+            .flat_map(|models| models.iter().map(|(name, _)| name))
+            .collect()
+    }
+
     pub(super) fn exact_registration(&self, route: &ModelRef) -> bool {
         !route.model.starts_with('$')
             && self

@@ -194,6 +194,7 @@ fn previewed(app: &mut App, ticket: u64, job: JobSnapshot) {
             job,
             output: Ok(None),
             unchanged: false,
+            range: crate::jobs::background::Range::Tail,
         }))),
     ));
 }
@@ -299,7 +300,8 @@ fn job_output_opens_at_tail_and_scrolls_on_a_narrow_screen() {
     let mut app = connected_app();
     app.pane_mut().exists = true;
     press(&mut app, KeyCode::F(5));
-    let job = running("main", "job-23");
+    let mut job = running("main", "job-23");
+    job.output_id = Some("build".into());
     listed(&mut app, vec![job.clone()]);
     let text = format!("first-line\n{}last-line\n", "more output\n".repeat(40));
     let output = serde_json::from_value(json!({
@@ -313,9 +315,10 @@ fn job_output_opens_at_tail_and_scrolls_on_a_narrow_screen() {
         app.background.view_ticket.unwrap(),
         app.selection(),
         Ok(Response::Preview(Box::new(Preview {
-            job,
+            job: job.clone(),
             output: Ok(Some(output)),
             unchanged: false,
+            range: crate::jobs::background::Range::Tail,
         }))),
     ));
     let mut terminal = Terminal::new(TestBackend::new(38, 21)).unwrap();
@@ -327,6 +330,45 @@ fn job_output_opens_at_tail_and_scrolls_on_a_narrow_screen() {
     }
     screen_position(&draw(&mut app, &mut terminal), "first-line");
     assert!(!app.background.follow);
+    job.finished_at = Some(42);
+    job.status = JobStatus::Completed;
+    // A fresh observer can have skipped the finish event during reconnection.
+    use kuku_client::HistoryPage;
+    let snapshot = serde_json::from_value(json!({
+        "session_id": app.active.session,
+        "workspace": app.workspace,
+        "cursor": 4,
+        "pending": [],
+        "session_costs":kuku_client::SessionCostSummary::default(), "agents": [],
+        "agent": {
+            "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": "idle", "pending_inputs": 0,
+            "last_output": null,
+            "usage": {"model_requests": 0, "unreported_requests": 0},
+        }
+    }))
+    .unwrap();
+    let selection = app.selection();
+    app.update(Update::Loaded(
+        selection,
+        Box::new(snapshot),
+        HistoryPage {
+            entries: Vec::new(),
+            rewind_groups: Vec::new(),
+            next_before: None,
+        },
+    ));
+
+    listed(&mut app, vec![job.clone()]);
+    assert!(
+        matches!(app.effects.last(), Some(Job::Browse(_,_, Request::Preview {known: Some(page), ..})) if page.paused)
+    );
+    let ticket = app.background.view_ticket.unwrap();
+    previewed(&mut app, ticket, job);
+    assert_eq!(
+        app.background.selected().unwrap().status,
+        JobStatus::Completed
+    );
+    screen_position(&draw(&mut app, &mut terminal), "first-line");
     press(&mut app, KeyCode::End);
     screen_position(&draw(&mut app, &mut terminal), "last-line");
 }
@@ -354,7 +396,22 @@ fn slash_jobs_cancel_checks_identity_and_completion_before_acting() {
                 .iter()
                 .any(|j| matches!(j, Job::CancelBackground(..) | Job::Save(_)))
         );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         press(&mut app, KeyCode::Char('x'));
+        screen_position(&draw(&mut app, &mut terminal), "Files already written");
+        press(&mut app, KeyCode::Down);
+        let mut tiny = Terminal::new(TestBackend::new(23, 10)).unwrap();
+        draw(&mut app, &mut tiny);
+        assert!(app.background.hits.is_empty());
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            !app.effects
+                .iter()
+                .any(|j| matches!(j, Job::CancelBackground(..)))
+        );
+        press(&mut app, KeyCode::Char('x'));
+        screen_position(&draw(&mut app, &mut terminal), "Keep running");
         press(&mut app, KeyCode::Down);
         if pasted {
             let mut done = job;
@@ -1054,34 +1111,6 @@ fn tab_inserts_paths_and_skills_in_the_draft() {
 
 #[test]
 fn obsolete_message_commands_are_absent_from_picker() {
-    use kuku_client::HistoryPage;
-
-    let mut app = connected_app();
-    let snapshot = serde_json::from_value(json!({
-        "session_id": app.active.session,
-        "workspace": app.workspace,
-        "cursor": 4,
-        "pending": [],
-        "session_costs":kuku_client::SessionCostSummary::default(), "agents": [],
-        "agent": {
-            "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": "idle", "pending_inputs": 0,
-            "last_output": null,
-            "usage": {"model_requests": 0, "unreported_requests": 0},
-        }
-    }))
-    .unwrap();
-    let selection = app.selection();
-    app.update(Update::Loaded(
-        selection,
-        Box::new(snapshot),
-        HistoryPage {
-            entries: Vec::new(),
-            rewind_groups: Vec::new(),
-            next_before: None,
-        },
-    ));
-    app.effects.clear();
-
     let commands = Choice::commands();
     for name in ["/copy", "/source", "/notes", "/details", "/tools"] {
         assert!(commands.iter().all(|choice| choice.label != name), "{name}");

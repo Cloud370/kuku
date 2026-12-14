@@ -124,6 +124,36 @@ fn slash_deletion_closes_the_list_without_changing_the_draft() {
 }
 
 #[test]
+fn failed_model_catalog_keeps_the_add_action_visible_and_clickable() {
+    let mut app = connected_app();
+    app.open_models();
+    let Some(Modal::Picker(picker)) = &mut app.modal else {
+        panic!()
+    };
+    picker.loading = false;
+    picker.problem = Some("Cannot load models".into());
+    for width in [96, 40] {
+        let buffer = frame(&mut app, width);
+        position(&buffer, "Cannot load models");
+        let (x, y) = position(&buffer, "Alt+A Add");
+        assert!(
+            !lines(&buffer)
+                .iter()
+                .any(|line| line.contains("No matches"))
+        );
+        let Some(Modal::Picker(picker)) = &app.modal else {
+            panic!()
+        };
+        assert!(
+            picker
+                .shortcuts
+                .iter()
+                .any(|(rect, _)| rect.contains((x, y).into()))
+        );
+    }
+}
+
+#[test]
 fn command_and_model_lists_wrap_and_stay_above_the_composer() {
     let mut app = connected_app();
     press(&mut app, KeyCode::Char('/'));

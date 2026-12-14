@@ -353,10 +353,9 @@ impl Jobs {
             }
             Job::SaveLanguage(previous, choice) => {
                 let options = self.options.clone();
-                let locale = ui();
                 self.spawn(async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        locale.using(|| crate::config::save_language(&options, previous, choice))
+                    let result = crate::i18n::blocking(move || {
+                        crate::config::save_language(&options, previous, choice)
                     })
                     .await
                     .unwrap_or_else(|error| Err((previous, error.to_string())));
@@ -595,7 +594,7 @@ impl Jobs {
             Job::PasteClipboard(selection, ticket, source) => {
                 self.spawn(async move {
                     let workspace = selection.target.workspace.clone();
-                    let result = tokio::task::spawn_blocking(move || source.read(&workspace))
+                    let result = crate::i18n::blocking(move || source.read(&workspace))
                         .await
                         .unwrap_or_else(|error| Err(error.to_string()));
                     Update::ClipboardPasted(selection, ticket, result)
@@ -604,7 +603,7 @@ impl Jobs {
             Job::EncodeImages(selection, preparation) => {
                 self.spawn(async move {
                     let ticket = preparation.ticket;
-                    let result = tokio::task::spawn_blocking(move || preparation.encode())
+                    let result = crate::i18n::blocking(move || preparation.encode())
                         .await
                         .unwrap_or_else(|error| Err(error.to_string()));
                     Update::ImagesEncoded(selection, ticket, result)

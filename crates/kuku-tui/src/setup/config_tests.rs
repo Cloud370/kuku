@@ -1478,6 +1478,7 @@ async fn removing_a_model_never_guesses_an_environment_reference_from_the_local_
     )
     .await
     .unwrap();
+    assert_eq!(settings.registration_keys("openai"), ["$FIRST", "$SECOND"]);
     let result = settings.remove_model(&ModelRef::new("openai", "alpha"));
     assert!(result.unwrap_err().contains("environment variable"));
     assert_eq!(fs::read_to_string(&path).unwrap(), original);

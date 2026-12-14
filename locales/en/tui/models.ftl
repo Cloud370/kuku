@@ -90,3 +90,4 @@ models-next-request = Next model request
 models-default-model = Model: { $name }
 models-default-provider = Connection: { $provider }
 models-default-config = Config: { $path }
+models-env-ids = IDs starting with $ are environment references from the file. Their values may differ in the service.

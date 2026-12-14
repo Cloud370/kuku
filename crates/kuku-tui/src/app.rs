@@ -778,6 +778,9 @@ impl App {
             }
             Update::Loaded(selection, snapshot, page) if selection == self.selection() => {
                 self.loaded(snapshot, page);
+                // A new observation starts after its snapshot cursor. Jobs can
+                // have changed while the stream was disconnected.
+                self.refresh_jobs();
                 self.refresh_memory_view();
                 self.refresh_approvals();
             }

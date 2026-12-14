@@ -90,3 +90,4 @@ models-next-request = 下次模型请求
 models-default-model = 模型　{ $name }
 models-default-provider = 连接　{ $provider }
 models-default-config = 配置　{ $path }
+models-env-ids = 以 $ 开头的是配置文件里的环境变量引用，服务中的实际值可能不同。

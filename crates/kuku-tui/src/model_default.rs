@@ -89,7 +89,7 @@ pub(crate) async fn save(
 ) -> Result<bool, String> {
     let current = active_service(options, connection).await?;
     ensure_same_service(&plan.service, &current)?;
-    let hash = tokio::task::spawn_blocking(move || {
+    let hash = crate::i18n::blocking(move || {
         if plan.updated_bytes == plan.original_bytes {
             if read_active_config(&plan.config_path)
                 .map_err(|_| ui().models_config_changed())?

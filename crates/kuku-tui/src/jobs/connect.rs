@@ -14,7 +14,7 @@ impl Jobs {
         let options = self.options.clone();
         let build = self.build;
         let sender = self.sender.clone();
-        self.connector = Some(self.tasks.spawn(async move {
+        self.connector = Some(self.tasks.spawn(crate::i18n::ui().run(async move {
             match crate::onboarding::required(&options).await {
                 Ok(true) => {
                     push(&sender, Update::SetupRequired).await;
@@ -49,6 +49,6 @@ impl Jobs {
                 reported_wait = true;
                 tokio::time::sleep(BUILD_RETRY_INTERVAL).await;
             }
-        }));
+        })));
     }
 }

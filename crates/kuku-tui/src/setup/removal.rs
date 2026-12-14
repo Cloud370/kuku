@@ -47,7 +47,7 @@ impl Plan {
             .ok_or(ui().models_outdated())?;
         let default = active.status().config_default_model.clone();
         let path = service.config_path.clone();
-        let settings = tokio::task::spawn_blocking(move || {
+        let settings = crate::i18n::blocking(move || {
             Settings::load_with_status(options, Some(path), &|name| std::env::var(name))
         })
         .await
@@ -93,6 +93,7 @@ impl Plan {
         let t = ui();
         let provider = &self.route.connection;
         let mut rows = vec![t.models_owner(single_line(provider))];
+        let mut registrations = Vec::new();
         match self.scope {
             Scope::Model => {
                 rows.push(t.models_object(single_line(&self.route.model)));
@@ -101,8 +102,8 @@ impl Plan {
                 rows.push(t.models_kept_one().into());
             }
             Scope::Provider => {
-                let models = &self.settings.raw.model[provider];
-                rows.push(t.models_routes(models.len()));
+                registrations = self.settings.registration_keys(provider);
+                rows.push(t.models_routes(registrations.len()));
                 rows.push(String::new());
                 rows.push(t.models_impact_all().into());
                 rows.push(t.models_kept_all().into());
@@ -114,13 +115,14 @@ impl Plan {
             rows.push(t.models_in_use().into());
         }
         rows.push(t.models_source(single_line_path(&self.settings.config_path)));
-        if self.scope == Scope::Provider {
-            rows.extend(
-                self.settings.raw.model[provider]
-                    .keys()
-                    .map(|model| format!("− {}", single_line(model))),
-            );
+        if registrations.iter().any(|id| id.starts_with('$')) {
+            rows.push(t.models_env_ids().into());
         }
+        rows.extend(
+            registrations
+                .into_iter()
+                .map(|model| format!("− {}", single_line(model))),
+        );
         rows.join("\n")
     }
 
@@ -143,12 +145,9 @@ impl Plan {
             Scope::Model => format!("{} / {}", self.route.connection, self.route.model),
             Scope::Provider => self.route.connection.clone(),
         };
-        let locale = ui();
-        let saved = tokio::task::spawn_blocking(move || {
-            locale.using(|| match self.scope {
-                Scope::Model => self.settings.remove_model(&self.route),
-                Scope::Provider => self.settings.remove_provider(&self.route.connection),
-            })
+        let saved = crate::i18n::blocking(move || match self.scope {
+            Scope::Model => self.settings.remove_model(&self.route),
+            Scope::Provider => self.settings.remove_provider(&self.route.connection),
         })
         .await
         .map_err(|_| ui().models_not_saved())??;

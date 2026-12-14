@@ -13,3 +13,4 @@ jobs-scroll = Scroll
 jobs-loading = Loading…
 jobs-info = Details
 jobs-none = No matches on this page
+jobs-resize = Enlarge the terminal to review. Esc goes back.

@@ -53,22 +53,24 @@ def assert_testing_navigation(terminal, config):
 
 def assert_wide_setup(terminal):
     def overview(rows, cols):
-        terminal.request("resize", rows=rows, cols=cols)
-
-        def resized_frame():
+        size = terminal.request("resize", rows=rows, cols=cols)
+        assert (size["rows"], size["cols"]) == (rows, cols)
+        # The PTY strips trailing blanks and may still show the pre-resize frame.
+        def centered_dialog():
             screen = terminal.request("screen")["screen"]
-            lines = screen.splitlines()
-            if len(lines) == rows and len(lines[0]) == cols and all(
-                label in screen for label in ("25%", "Try none, high", "› View requests")
-            ):
+            frame = next((line for line in screen.splitlines() if "╭" in line and "Model setup" in line), "")
+            if (frame and abs(2 * frame.index("╭") + 92 - cols) <= 1
+                    and screen.count("\n") + 1 == rows
+                    and all(label in screen for label in ("25%", "Try none, high", "› View requests"))):
                 return screen
 
-        screen = eventually(f"setup at {cols}×{rows}", resized_frame)
+        screen = eventually(f"centered setup at {cols}×{rows}", centered_dialog)
         lines = screen.splitlines()
         header = next(line for line in lines if "Model" in line and "Image" in line)
         divider = next(line for line in lines if "┼" in line)
-        origin = next(line.index("╭") for line in lines if "╭" in line and "Model setup" in line)
-        assert abs(2 * origin + 92 - cols) <= 1, screen
+        border = next(line for line in lines if "╭" in line and "Model setup" in line)
+        origin = border.index("╭")
+        assert border.index("╮") == origin + 91, screen
         assert len(divider[origin:origin+92].strip(" │")) <= 88, screen
         return screen, header.index("Image", origin) - origin
 
