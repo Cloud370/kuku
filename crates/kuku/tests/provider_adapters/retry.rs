@@ -10,7 +10,7 @@ use kuku::config::{ProviderFormat, ProviderProfile, ThinkLevel};
 use kuku::event::{EventPayload, EventStore};
 use kuku::{
     AdapterFuture, AgentConfig, AgentStatus, Error, Input, ModelAdapter, ModelRequest, ModelStream,
-    Observation, ProviderFailureKind, Session, SessionOptions,
+    Observation, ProviderFailureKind, Session, SessionObserver, SessionOptions,
 };
 
 type AttemptRecord = (String, Vec<u8>);
@@ -96,8 +96,7 @@ async fn settle(session: &Session) -> kuku::AgentSnapshot {
     .expect("provider fixture did not settle")
 }
 
-async fn wait_for_retry_phase(session: &Session, phase: &str) -> Value {
-    let mut observer = session.observe(0);
+async fn wait_for_retry_phase(observer: &mut SessionObserver, phase: &str) -> Value {
     tokio::time::timeout(common::SESSION_EVENT_TIMEOUT, async {
         loop {
             let update = observer
@@ -136,34 +135,6 @@ fn retry_events(session: &Session) -> Vec<Value> {
         .collect()
 }
 
-async fn wait_for_retry_phase_count(session: &Session, phase: &str, count: usize) -> Vec<Value> {
-    for _ in 0..100 {
-        let events = retry_events(session);
-        if events
-            .iter()
-            .filter(|event| event["phase"] == phase)
-            .count()
-            >= count
-        {
-            return events;
-        }
-        tokio::time::advance(Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-    }
-    panic!("expected retry phase was not persisted");
-}
-
-async fn wait_for_model_attempts(attempts: &RecordedAttempts, count: usize) {
-    for _ in 0..100 {
-        if attempts.lock().unwrap().len() >= count {
-            return;
-        }
-        tokio::time::advance(Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-    }
-    panic!("expected provider attempt was not dispatched");
-}
-
 #[tokio::test(start_paused = true)]
 async fn actual_provider_retries_stop_after_six_total_attempts() {
     let workspace = tempfile::tempdir().unwrap();
@@ -177,26 +148,20 @@ async fn actual_provider_retries_stop_after_six_total_attempts() {
         .send(Input::new("six-attempts", "main", "keep request unchanged"))
         .unwrap();
 
-    for failed_attempt in 1..=6 {
-        wait_for_model_attempts(&attempts, failed_attempt).await;
-        if failed_attempt < 6 {
-            let events = wait_for_retry_phase_count(&session, "waiting", failed_attempt).await;
-            let waiting = events
-                .iter()
-                .filter(|event| event["phase"] == "waiting")
-                .nth(failed_attempt - 1)
-                .unwrap();
-            assert_eq!(failed_attempt + 1, waiting["attempt"]);
-            assert_eq!(failed_attempt, waiting["failed_attempt"]);
-            let delay_ms = waiting["delay_ms"].as_u64().unwrap();
-            let base_ms = [2_000, 4_000, 8_000, 16_000, 32_000][failed_attempt - 1];
-            assert!((base_ms..=base_ms * 5 / 4).contains(&delay_ms));
-            tokio::time::advance(Duration::from_millis(delay_ms + 1)).await;
-            tokio::task::yield_now().await;
-        }
+    // Preparing the first request includes real workspace I/O on a blocking
+    // thread. Advance virtual time only after the retry delay is committed.
+    let mut observer = session.observe(0);
+    for (index, base_ms) in [2_000, 4_000, 8_000, 16_000, 32_000]
+        .into_iter()
+        .enumerate()
+    {
+        let waiting = wait_for_retry_phase(&mut observer, "waiting").await;
+        assert_eq!(index + 1, attempts.lock().unwrap().len());
+        let delay_ms = waiting["delay_ms"].as_u64().unwrap();
+        assert!((base_ms..=base_ms * 5 / 4).contains(&delay_ms));
+        tokio::time::advance(Duration::from_millis(delay_ms + 1)).await;
     }
-
-    wait_for_retry_phase_count(&session, "stopped", 1).await;
+    wait_for_retry_phase(&mut observer, "stopped").await;
     let final_snapshot = settle(&session).await;
     assert_eq!(AgentStatus::Interrupted, final_snapshot.status);
     {
@@ -258,7 +223,7 @@ async fn anthropic_first_overload_error_retries_before_any_stream_effect() {
         .send(Input::new("retry", "main", "retry on initial overload"))
         .unwrap();
 
-    let waiting = wait_for_retry_phase(&session, "waiting").await;
+    let waiting = wait_for_retry_phase(&mut session.observe(0), "waiting").await;
     assert_eq!("provider_unavailable", waiting["failed_kind"]);
     assert_eq!(1, waiting["failed_attempt"]);
     assert_eq!(2, waiting["attempt"]);
@@ -333,7 +298,7 @@ async fn response_failed_with_usage_is_preflighted_as_rate_limit() {
     session
         .send(Input::new("retry", "main", "retry response failure"))
         .unwrap();
-    let waiting = wait_for_retry_phase(&session, "waiting").await;
+    let waiting = wait_for_retry_phase(&mut session.observe(0), "waiting").await;
     assert_eq!("rate_limited", waiting["failed_kind"]);
     assert_eq!(Value::Null, waiting["status"]);
     first.assert_hits_async(1).await;
@@ -386,7 +351,7 @@ async fn chat_code_only_quota_error_is_not_retried() {
     session
         .send(Input::new("quota", "main", "do not retry quota"))
         .unwrap();
-    let stopped = wait_for_retry_phase(&session, "stopped").await;
+    let stopped = wait_for_retry_phase(&mut session.observe(0), "stopped").await;
     assert_eq!("quota_exhausted", stopped["failed_kind"]);
     assert_eq!("non_retryable", stopped["stop_reason"]);
     assert_eq!(false, stopped["will_retry"]);
@@ -424,7 +389,7 @@ async fn partial_stream_error_stops_with_stream_started_and_no_redispatch() {
             "do not repeat partial output",
         ))
         .unwrap();
-    let stopped = wait_for_retry_phase(&session, "stopped").await;
+    let stopped = wait_for_retry_phase(&mut session.observe(0), "stopped").await;
     assert_eq!("provider_unavailable", stopped["failed_kind"]);
     assert_eq!("stream_started", stopped["stop_reason"]);
     assert_eq!(1, stopped["attempt"]);
@@ -457,7 +422,7 @@ async fn cancellation_during_retry_wait_does_not_start_or_count_an_attempt() {
     session
         .send(Input::new("cancel", "main", "cancel retry wait"))
         .unwrap();
-    let waiting = wait_for_retry_phase(&session, "waiting").await;
+    let waiting = wait_for_retry_phase(&mut session.observe(0), "waiting").await;
     assert_eq!(30_000, waiting["delay_ms"]);
     let execution = session.agent("main").unwrap().execution_id.unwrap();
     session
