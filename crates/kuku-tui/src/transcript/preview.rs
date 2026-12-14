@@ -189,7 +189,7 @@ impl Transcript {
         }
     }
 
-    pub(crate) fn live_thinking(&self) -> Option<(u64, &str)> {
+    pub(crate) fn live_thinking(&self) -> Option<&str> {
         let id = self.current_execution?;
         let record = self
             .recent
@@ -197,7 +197,7 @@ impl Transcript {
             .iter()
             .rev()
             .find(|r| r.key == Key::Preview(id))?;
-        (!record.reasoning_preview.is_empty()).then_some((id, record.reasoning_preview.as_str()))
+        (!record.reasoning_preview.is_empty()).then_some(record.reasoning_preview.as_str())
     }
 
     pub(crate) fn begin_thinking(
@@ -359,7 +359,7 @@ pub(super) fn assistant_header(
         "AI"
     };
     let placeholder = live && !has_reply;
-    let joined = has_thinking && width >= 27;
+    let joined = has_thinking && (has_reply || live) && width >= 27;
     if has_thinking {
         let mut title = Line::default();
         if joined {
@@ -370,7 +370,7 @@ pub(super) fn assistant_header(
                 ui().history_show_thinking(),
                 width.saturating_sub(title.width()),
             ),
-            emphasis(crate::theme::MODEL),
+            Style::new().fg(MUTED),
         ));
         rows.push(Row::plain(title));
     }

@@ -586,8 +586,15 @@ fn render_transcript(
             let card = crate::theme::CardFrame::timeline(width);
             card.line(activity.thinking_line(card.content_width()))
         } else {
-            Line::default()
+            crate::theme::CardFrame::timeline(width).line(Line::default())
         };
+    }
+    if view.following
+        && app.pane().activity().executing()
+        && let Some(last) = view.turn_rows.last_mut()
+        && last.end + 1 >= view.lines.len()
+    {
+        last.end = height;
     }
     if view.lines.is_empty() && !app.pane().exists {
         app.text_selection.set_messages_area(None);

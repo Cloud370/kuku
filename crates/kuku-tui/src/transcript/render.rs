@@ -235,9 +235,13 @@ impl Transcript {
                 let mut end = lines.len();
                 if end == block_end && lines[end - 1].spans.is_empty() {
                     let next = blocks.as_slice().iter().find(|next| next.height() != 0);
-                    if let Some(metric) =
-                        next.and_then(|_| block.timing.line(group_frame.title_width()))
-                    {
+                    let metric = block.timing.line(group_frame.title_width());
+                    // Reserve the same closing edge before and after settlement. Only a
+                    // framed final record owns this gap. Plain notices have no guide.
+                    let close_tail = next.is_none()
+                        && group_frame.bordered()
+                        && (block.grouped || block.rows.first().is_some_and(|row| row.inset > 0));
+                    if let Some(metric) = metric.or_else(|| close_tail.then(Line::default)) {
                         let row = Row::plain(metric).framed_footer(&group_frame);
                         row_insets[end - 1] = row.text_insets();
                         lines[end - 1] = row.line;

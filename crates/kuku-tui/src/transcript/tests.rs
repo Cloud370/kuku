@@ -1234,6 +1234,10 @@ fn streaming_tables_code_and_unicode_use_the_committed_markdown_layout() {
             .any(|row| row.contains("e\u{301}"))
     );
     assert!(live.iter().any(|row| row.contains("👩‍💻")));
+    assert!(
+        live.last().is_some_and(|row| row.starts_with("╰─")),
+        "{live:?}"
+    );
     let source = chunks.concat();
     transcript.apply(response(8, source.clone()), Some(4));
     let committed: Vec<_> = transcript

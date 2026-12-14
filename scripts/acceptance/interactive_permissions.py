@@ -127,7 +127,7 @@ def exercise_permissions(client, workspace, outside):
         assert client.request("GET", path).as_json() == "read-only"
 
         terminal.submit("/notify")
-        terminal.expect("Terminal notifications", also=("Tool approval", "Turn completed"))
+        terminal.expect("Terminal notifications", also=("Tool approval", "Main Agent done"))
         terminal.press(DOWN + " \r")
         terminal.expect("Terminal notifications saved")
         terminal.submit("/perm ask")

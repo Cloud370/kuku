@@ -935,7 +935,8 @@ fn thinking_before_a_tool_has_its_own_expandable_transcript_row() {
     journal.read(7, "main", "hello.py");
     let mut transcript = journal.load();
     let view = transcript.project(64, 10);
-    assert!(text(&view).contains("Assistant   View thinking ›"));
+    assert!(text(&view).contains("View thinking ›"));
+    assert!(!text(&view).contains("Assistant   View thinking"));
     let choice = transcript
         .visible_detail_choices()
         .into_iter()

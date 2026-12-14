@@ -70,7 +70,7 @@ roles! {
     MainAgent MAIN_AGENT => "agent": 0x87d5b9,115,0x005a61,23,Cyan;
     ActivityMint ACTIVITY_MINT => "activity": 0x89dba4,114,0x206743,22,Green;
     Execution EXECUTION => "execution": 0x6bd7cc,116,0x005a61,23,Cyan;
-    ThinkingGlint THINKING_GLINT => "thinking": 0xb6c5d0,250,0x273945,235,Reset;
+    Thinking THINKING => "thinking": 0xb6c5d0,250,0x273945,235,Reset;
     Usage USAGE => "usage": 0x98c3e9,110,0x295792,24,Blue;
     User USER => "user": 0xffb57e,216,0x933e1c,130,Yellow;
     Assistant ASSISTANT => "assistant": 0x88c6ff,117,0x234d96,25,Blue;
@@ -83,9 +83,9 @@ roles! {
     CodeString CODE_STRING => "string": 0x96caa8,114,0x206743,22,Green;
     CodeLiteral CODE_LITERAL => "literal": 0xedc783,222,0x895017,94,Yellow;
     CodeName CODE_NAME => "field": 0x94c6d0,110,0x005a61,23,Cyan;
-    Read READ => "read": 0x87d5b9,115,0x316768,24,Cyan;
-    Execute EXECUTE => "execute": 0xc7a7e3,182,0x614691,61,Magenta;
-    Edit EDIT => "edit": 0x9bbfee,110,0x295792,24,Blue;
+    Read READ => "read": 0xa1b2bf,247,0x394e59,238,Reset;
+    Execute EXECUTE => "execute": 0xa1b2bf,247,0x394e59,238,Reset;
+    Edit EDIT => "edit": 0xa1b2bf,247,0x394e59,238,Reset;
 }
 
 #[derive(Debug)]

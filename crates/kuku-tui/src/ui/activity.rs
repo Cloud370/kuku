@@ -287,7 +287,6 @@ impl ToolActivity {
 pub(crate) struct ActivityFrame {
     status: ObservedActivity,
     ring: Ring,
-    text_step: Option<u128>,
     thinking: String,
     elapsed: Option<u64>,
     phase_elapsed: Option<u64>,
@@ -345,7 +344,6 @@ impl ActivityFrame {
         Self {
             status,
             ring,
-            text_step: step,
             thinking: String::new(),
             elapsed,
             phase_elapsed: None,
@@ -354,29 +352,23 @@ impl ActivityFrame {
     }
 
     pub(super) fn thinking_line(&self, width: usize) -> Line<'static> {
-        let phase_elapsed = if self.status == ObservedActivity::Agent(Activity::Thinking) {
-            self.phase_elapsed
-        } else {
-            None
-        };
-        let elapsed = phase_elapsed
-            .map(|seconds| format_elapsed(Duration::from_secs(seconds)))
-            .filter(|elapsed| elapsed.width() + 1 < width);
-        let left = elapsed
-            .as_ref()
-            .map_or(width, |elapsed| width - elapsed.width() - 1);
-        let mut line =
-            motion::thinking_label(&shorten(ui().activity_thinking(), left), self.text_step);
-        let room = left.saturating_sub(line.width() + 2);
+        let mut label = shorten(ui().activity_thinking(), width);
+        if self.status == ObservedActivity::Agent(Activity::Thinking)
+            && let Some(seconds) = self.phase_elapsed
+        {
+            let elapsed = format_elapsed(Duration::from_secs(seconds));
+            if label.width() + 3 + elapsed.width() <= width {
+                label.push_str(" · ");
+                label.push_str(&elapsed);
+            }
+        }
+        let room = width.saturating_sub(label.width() + 2).min(40);
+        let mut line = Line::styled(label, Style::new().fg(MUTED));
         if room >= 4 && !self.thinking.is_empty() {
             line.push_span(Span::styled(
-                format!("  {}", motion::flow_excerpt(&self.thinking, room)),
-                Style::new().fg(MUTED),
+                format!("  {}", shorten(&self.thinking, room)),
+                Style::new().fg(crate::theme::THINKING),
             ));
-        }
-        if let Some(elapsed) = elapsed {
-            line.push_span(" ".repeat(width - line.width() - elapsed.width()));
-            line.push_span(Span::styled(elapsed, Style::new().fg(MUTED)));
         }
         line
     }
@@ -404,14 +396,16 @@ impl ActivityFrame {
 
 #[cfg(test)]
 #[test]
-fn thinking_preview_yields_space_to_its_right_aligned_timer() {
+fn thinking_preview_stays_bounded_next_to_its_timer() {
     let mut frame = ActivityFrame::new(ObservedActivity::Agent(Activity::Thinking), None, None);
     frame.thinking = "Checking the totals and reconciling 中文 details".to_owned();
     frame.phase_elapsed = Some(18);
     for width in [12, 19, 64] {
         let line = frame.thinking_line(width);
-        assert_eq!(line.width(), width);
-        assert_eq!(line.spans.last().unwrap().content.as_ref(), "18s");
+        assert!(line.width() <= width);
+        if width >= 19 {
+            assert!(line.to_string().starts_with("Thinking · 18s"));
+        }
     }
     assert!(frame.thinking_line(2).width() <= 2);
     frame.status = ObservedActivity::Agent(Activity::RunningTools);
@@ -420,7 +414,7 @@ fn thinking_preview_yields_space_to_its_right_aligned_timer() {
             .thinking_line(64)
             .spans
             .iter()
-            .all(|span| span.content.as_ref() != "18s")
+            .all(|span| !span.content.contains("18s"))
     );
 }
 

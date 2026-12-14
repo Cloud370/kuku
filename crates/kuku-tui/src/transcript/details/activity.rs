@@ -6,7 +6,7 @@ use ratatui::text::Line;
 
 use crate::markup::render_literal;
 use crate::text::shorten;
-use crate::theme::{ACCENT, CardFrame, MUTED, TranscriptTone, emphasis};
+use crate::theme::{CardFrame, MUTED, SURFACE_TEXT, TranscriptTone, emphasis};
 
 use super::{
     GROUP_DETAIL_ROWS, GroupHeading, GroupKind, GroupSummary, Record, Row, inspection_composition,
@@ -85,7 +85,7 @@ pub(super) fn summary(records: &[Record]) -> GroupSummary {
             ui().details_attention(),
             ui().details_attentions(),
         ),
-        count_label(commands, "command", "commands"),
+        count_label(commands, ui().tool_command_one(), ui().tool_command_many()),
         count_label(pending, ui().details_pending(), ui().details_pending_many()),
         count_label(other, ui().details_other(), ui().details_others()),
     ];
@@ -126,11 +126,11 @@ pub(in crate::transcript) fn footer(frame: &CardFrame, remaining: usize) -> Vec<
             } else {
                 format!(" {}", ui().tool_calls_more())
             },
-            TranscriptTone::Value,
+            TranscriptTone::Label,
         ),
         frame.content_width(),
     ));
-    vec![label.framed_footer(frame), Row::plain(Line::default())]
+    vec![label.framed(frame), Row::plain(Line::default())]
 }
 
 pub(super) fn heading(
@@ -148,7 +148,7 @@ pub(super) fn heading(
     let mut rows = vec![
         Row::plain(Line::styled(
             shorten(label, frame.content_width()),
-            emphasis(ACCENT),
+            emphasis(SURFACE_TEXT),
         ))
         .framed_title(frame),
     ];

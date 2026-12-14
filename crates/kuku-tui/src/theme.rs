@@ -94,10 +94,7 @@ pub(crate) const ACTIVITY_EXCERPT_CELLS: usize = 66;
 pub(crate) enum TranscriptTone {
     Text,
     Label,
-    Field,
-    Type,
     Value,
-    Success,
     Warning,
     Error,
 }
@@ -107,10 +104,7 @@ impl TranscriptTone {
         match self {
             Self::Text => SURFACE_TEXT,
             Self::Label => MUTED,
-            Self::Field => CODE_NAME,
-            Self::Type => MODEL,
             Self::Value => USAGE,
-            Self::Success => SUCCESS,
             Self::Warning => WARNING,
             Self::Error => ERROR,
         }
@@ -127,7 +121,7 @@ impl TranscriptTone {
 
 fn line_count(count: usize) -> Line<'static> {
     Line::from(vec![
-        Span::styled(count.to_string(), TranscriptTone::Value.emphasized()),
+        Span::styled(count.to_string(), TranscriptTone::Label.style()),
         Span::styled(
             format!(
                 " {}",
@@ -167,7 +161,10 @@ pub(crate) fn tool_operation_color(name: &str) -> Color {
 }
 
 pub(crate) fn tool_status(color: Color) -> Style {
-    Style::new().fg(color)
+    match color {
+        ERROR | WARNING => Style::new().fg(color),
+        _ => TranscriptTone::Label.style(),
+    }
 }
 
 pub(crate) fn code_surface() -> Style {

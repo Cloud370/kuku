@@ -973,7 +973,7 @@ impl Record {
                     render_rows(
                         vec![Line::styled(
                             ui().history_show_thinking(),
-                            crate::theme::emphasis(crate::theme::MODEL),
+                            ratatui::style::Style::new().fg(crate::theme::MUTED),
                         )],
                         width,
                         1,

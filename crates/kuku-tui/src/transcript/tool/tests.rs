@@ -43,6 +43,36 @@ fn command_invocations_display_literal_arguments_and_an_explicit_interpreter() {
 }
 
 #[test]
+fn loaded_skill_keeps_its_instructions_out_of_the_transcript() {
+    let call = serde_json::from_value(json!({
+        "id":1,"agent":"main","turn":1,"type":"tool_call","tool":"use_skill",
+        "tool_call_id":"docs","args":{"skill_name":"kuku-docs"}
+    }))
+    .unwrap();
+    let mut tool = Tool::from_entry(&call);
+    let instructions = "<!-- loaded: sample/SKILL.md -->\nCheck the version first.";
+    tool.merge(Tool::from_entry(&serde_json::from_value(json!({
+        "id":2,"agent":"main","turn":1,"type":"tool_result","tool":"use_skill",
+        "tool_call_id":"docs","status":"ok","summary":"Loaded kuku-docs","model_content":instructions
+    })).unwrap()));
+    let render = |mode| {
+        tool.render_body(96, mode, false, None, None)
+            .iter()
+            .map(|row| row.line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let ordinary = render(super::ToolDetails::Expanded);
+    assert!(
+        ordinary.contains("kuku-docs")
+            && !ordinary.contains("SKILL.md")
+            && !ordinary.contains("skill_name"),
+        "{ordinary}"
+    );
+    assert!(render(super::ToolDetails::Inspection).contains("Check the version first."));
+}
+
+#[test]
 fn detached_command_keeps_receipt_and_parameters_out_of_ordinary_reading() {
     let marker = "distinct-long-argument";
     let command = format!("poll {marker} {}", "long-parameter ".repeat(30));
@@ -380,15 +410,15 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
         .find(|line| line.to_string().contains("docs/en/reference/tools.md"))
         .unwrap();
     for (field, color) in [
-        ("Read ", Some(crate::theme::READ)),
+        ("Read ", Some(crate::theme::SURFACE_TEXT)),
         (
             "docs/en/reference/tools.md",
             Some(crate::theme::SURFACE_TEXT),
         ),
         ("lines ", Some(crate::theme::MUTED)),
-        ("1–200", Some(crate::theme::USAGE)),
+        ("1–200", Some(crate::theme::MUTED)),
         (" of ", Some(crate::theme::MUTED)),
-        ("231", Some(crate::theme::USAGE)),
+        ("231", Some(crate::theme::MUTED)),
     ] {
         assert!(
             read.spans
@@ -400,18 +430,18 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
         (
             "agentsAndSkills",
             [
-                ("agentsAndSkills", crate::theme::CODE_NAME),
-                ("Text", crate::theme::MODEL),
-                ("2", crate::theme::USAGE),
+                ("agentsAndSkills", crate::theme::SURFACE_TEXT),
+                ("Text", crate::theme::MUTED),
+                ("2", crate::theme::MUTED),
                 (" lines", crate::theme::MUTED),
             ],
         ),
         (
             "cliFiles",
             [
-                ("cliFiles", crate::theme::CODE_NAME),
+                ("cliFiles", crate::theme::SURFACE_TEXT),
                 (" · ", crate::theme::MUTED),
-                ("2", crate::theme::USAGE),
+                ("2", crate::theme::MUTED),
                 (" items", crate::theme::MUTED),
             ],
         ),
@@ -569,9 +599,10 @@ fn script_details_show_source_inside_the_tool_card() {
     assert_eq!(source, index + 2);
     assert!(view.lines[source].to_string().contains("4 lines"));
     assert!(
-        view.lines[source + 1]
-            .to_string()
-            .contains("│   │   │ const marker")
+        !view
+            .lines
+            .iter()
+            .any(|line| line.to_string().contains("const marker"))
     );
     assert!(
         !view
@@ -975,9 +1006,9 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
         .unwrap();
     assert!(card_text(lines[heading]).ends_with("ok · exit 0 · 180ms"));
     for (text, tone) in [
-        ("ok", crate::theme::TranscriptTone::Success),
-        ("0", crate::theme::TranscriptTone::Success),
-        ("180", crate::theme::TranscriptTone::Value),
+        ("ok", crate::theme::TranscriptTone::Label),
+        ("0", crate::theme::TranscriptTone::Label),
+        ("180", crate::theme::TranscriptTone::Label),
         ("ms", crate::theme::TranscriptTone::Label),
     ] {
         assert!(

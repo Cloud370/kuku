@@ -116,23 +116,10 @@ For a typed authentication failure on a managed local service, offer repair for 
 Define color roles in `crates/kuku-tui/src/theme/palette.rs` and compose styles in `theme.rs`. Cards and
 rows share these roles with the Turn statistics and host actions inside `run_js`.
 
-- Keep dark surfaces neutral. Use peach for the user label, sky blue for the assistant label and a distinct inline code color. Subdue timestamps and Turn offsets so that measured durations stand out.
-- Use the user-card surface for the entire Turn, including gaps. Use the shared
-  rule color for borders and the short connectors.
-
-- Use teal for inspection verbs such as `Read`, `Find` and `Search`, blue for
-  edits and write reports, green for file creation, red for file removal, and
-  violet for commands and scripts. Use the same color for each action throughout.
-- Use the normal foreground for paths, command text and result content. Use muted
-  text for labels, units and dividers. Use the usage accent for measured values such
-  as token counts, elapsed time, line ranges, cache hit rates and tool counts.
-- Show the source line count beside the code language label or Markdown preview title
-  when there is room. Count the source before wrapping or limiting the preview.
-- Use cyan for output field names and violet for data types. Keep output counts
-  in the usage accent and units in the muted label color.
-- Keep a script’s operation label and title in the same positions when it opens.
-  Place status and diagnostics below the title, followed by source, host actions,
-  and the return value. Host actions and return previews use their own inner rules.
+- Give each record one focus. Keep roles distinct and present ordinary tool work, successful steps, counts and clocks in neutral tones. Reserve status color for the part that needs attention. Keep paths, command text and diagnostics readable in the normal foreground.
+- Use a continuous neutral guide with matching short corners. Close the last record in its reserved footer row on every frame, including while a reply is streaming. Let the live Turn surface extend into unused transcript space so its boundary stays still. Keep a steady, bounded opening excerpt of published thinking. Its full text stays available on demand.
+- Show the Skill name on successful load. Keep the contents and arguments in inspection. In script details, show status and the diagnostic first. Keep source behind the input row with its original line count. Expand code with syntax highlighting on request. Keep each host action and the result accessible.
+- Show the source line count beside a code language or Markdown preview title when it fits. Count before wrapping or truncation.
 - End a settled Turn with its statistics. While reading history, pin the reading
   Turn's statistics above the composer only when its original statistics line is
   outside the viewport. Keep them in the reply footer when the reply is the last card. Show them after any later answer or compaction
@@ -144,10 +131,7 @@ rows share these roles with the Turn statistics and host actions inside `run_js`
   including historical daylight saving offsets. If the local offset cannot be
   determined, show UTC with its Z suffix. For a group of calls, show the elapsed interval from
   the first request to the last result when all calls have both timestamps.
-- Use green for success, amber for partial, blocked, cancelled or uncertain
-  outcomes and low cache hit rates, and red for failures. Keep the short status label and the specific reason legible without
-  color. Color the status field. Use the activity ring for work in progress and
-  retain the diff's addition and deletion colors.
+- Use amber for uncertain or partial results and red for failures. Keep the status words and reason readable without color. Preserve the diff's addition and deletion colors.
 - Put recorded line numbers and the green `+` or red `-` in separate columns
   before the diff text, with a space between the marker and the text. Show the
   first recorded change line in the file heading

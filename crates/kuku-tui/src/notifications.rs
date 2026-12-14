@@ -44,6 +44,7 @@ impl Sound {
         let Observation::Committed {
             id,
             live_commit: true,
+            agent,
             kind,
             operation,
             ..
@@ -60,7 +61,9 @@ impl Sound {
                 Some(Self::Permission)
             }
             ("turn.interrupted", _) => Some(Self::Interrupted),
-            ("turn.completed", _) => Some(Self::Completed),
+            ("turn.completed", _) if agent.as_deref() == Some(crate::app::DEFAULT_AGENT) => {
+                Some(Self::Completed)
+            }
             _ => None,
         }
     }
@@ -223,7 +226,7 @@ mod tests {
     fn commit(id: u64, live: bool, kind: &str, operation: Option<&str>) -> Observation {
         serde_json::from_value(json!({
             "type": "committed", "id": id, "live_commit": live,
-            "kind": kind, "operation": operation
+            "kind": kind, "agent": "main", "operation": operation
         }))
         .unwrap()
     }
@@ -262,6 +265,31 @@ mod tests {
             bell.observe(&observed, id, settings);
             assert!(!bell.take(time + Duration::from_millis(500)));
         }
+    }
+
+    #[test]
+    fn only_main_completion_rings_but_questions_still_reach_the_user() {
+        let mut bell = TerminalBell::default();
+        let settings = Notifications::default();
+        let now = Instant::now();
+        for owner in [Some("audit"), None] {
+            let mut event = commit(1, true, "turn.completed", None);
+            let Observation::Committed { agent, .. } = &mut event else {
+                unreachable!()
+            };
+            *agent = owner.map(str::to_owned);
+            bell.observe(&event, 0, settings);
+            assert!(!bell.take(now));
+        }
+        let mut question = commit(2, true, "runtime.operation", Some("question_requested"));
+        let Observation::Committed { agent, .. } = &mut question else {
+            unreachable!()
+        };
+        *agent = Some("audit".into());
+        bell.observe(&question, 1, settings);
+        assert!(bell.take(now));
+        bell.observe(&commit(3, true, "turn.completed", None), 2, settings);
+        assert!(bell.take(now + BELL_INTERVAL));
     }
 
     #[test]

@@ -188,7 +188,7 @@ impl Tool {
             format!("{title} · {diagnostic}")
         };
         if count > 1 {
-            status.extend(Row::metric(" ×", count.to_string(), "", TranscriptTone::Value).spans);
+            status.extend(Row::metric(" ×", count.to_string(), "", TranscriptTone::Label).spans);
         }
         let mut rows = vec![Row::activity_columns(
             operation,

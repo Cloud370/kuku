@@ -105,7 +105,7 @@ impl Activity {
         )
     }
 
-    pub(super) fn executing(self) -> bool {
+    pub(crate) fn executing(self) -> bool {
         matches!(
             self,
             Self::Running

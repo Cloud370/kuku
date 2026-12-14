@@ -61,7 +61,7 @@ pub(crate) use reading::KeyboardFocus;
 pub(crate) use thinking::ThinkingPicker;
 pub(crate) use timing::TurnTiming;
 
-const DEFAULT_AGENT: &str = "main";
+pub(crate) const DEFAULT_AGENT: &str = "main";
 const CLEANUP_REFRESH: Duration = Duration::from_secs(1);
 const CACHED_PANES: usize = 4;
 

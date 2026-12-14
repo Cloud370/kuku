@@ -138,7 +138,7 @@ impl CardTiming {
                 _ => (format_duration_ms(ms), ""),
             };
             let separator = if timestamp.is_some() { " · " } else { "" };
-            Row::metric(separator, value, unit, TranscriptTone::Value)
+            Row::metric(separator, value, unit, TranscriptTone::Label)
         });
         let turn_elapsed = self
             .turn_started_at_ms

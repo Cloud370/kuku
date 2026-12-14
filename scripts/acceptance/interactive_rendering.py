@@ -674,8 +674,8 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         display = terminal.expect("program missing", also=(
             "│   │ Status · partial", "Actions · 5/7 completed",
             "Added    summary.txt", "Edited   summary.txt", "Output · 1 field",
-            "verified · 2 fields", "Input · JavaScript", "const chunk =",
-        ), absent=("return {verified:", '"verified": {'))["screen"]
+            "verified · 2 fields", "Input · JavaScript",
+        ), absent=("const chunk =", "return {verified:", '"verified": {'))["screen"]
         positions = display.splitlines()
         assert closed_rows[title_row] == positions[title_row], display
         returned = next(i for i, line in enumerate(positions) if "Output · 1 field" in line)
@@ -699,7 +699,7 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         display = terminal.expect("return {verified:", also=("Input · JavaScript",),
                                   absent=('"verified": {',))["screen"]
         terminal.click_text(display, "Input · JavaScript")
-        terminal.expect("Input · JavaScript", also=("const chunk =",), absent=("return {verified:",))
+        terminal.expect("Input · JavaScript", absent=("const chunk =", "return {verified:"))
         read_row = "output bytes 9..15"
         display = terminal.expect(read_row, also=("Output · 1 field",))["screen"]
         terminal.click_text(display, read_row)

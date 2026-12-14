@@ -116,7 +116,7 @@ impl CardFrame {
         let label = shorten(label, columns.start.saturating_sub(5));
         let fill = columns.start - 5 - label.width();
         Line::from(vec![
-            Span::styled("╭─ ", self.edge().fg(color)),
+            Span::styled("╭─ ", self.edge()),
             Span::styled(label, self.surface.patch(emphasis(color))),
             Span::styled(" ".repeat(fill + 2), self.edge()),
             Span::styled(action, self.surface.fg(color).underlined()),
@@ -149,19 +149,9 @@ impl CardFrame {
             return self.line(label);
         }
         if !self.enclosed {
-            let edge = if left == '╭' {
-                label
-                    .spans
-                    .first()
-                    .and_then(|span| span.style.fg)
-                    .filter(|color| *color != super::SURFACE_TEXT)
-                    .map_or_else(|| self.edge(), |color| self.edge().fg(color))
-            } else {
-                self.edge()
-            };
             label
                 .spans
-                .insert(0, Span::styled(format!("{left}─ "), edge));
+                .insert(0, Span::styled(format!("{left}─ "), self.edge()));
             return label;
         }
         let (prefix, tail) = if self.padding.left > 0 {

@@ -528,6 +528,23 @@ impl Tool {
         script_detail: Option<ScriptDetail>,
         inline_output: Option<&InlineOutput>,
     ) -> Vec<Row> {
+        if self.name() == "use_skill"
+            && details != ToolDetails::Inspection
+            && self
+                .state
+                .outcome()
+                .is_none_or(|outcome| outcome.status == "ok" && !outcome.attention)
+        {
+            let name = single_line(&self.invocation);
+            let heading = Row::action(
+                &format!("{} ", ui().tool_use_skill()),
+                &name,
+                "",
+                MUTED,
+                width,
+            );
+            return finish_card(vec![heading.with_summary(self.status_line().0, width)]);
+        }
         if self.name() == "run_js" {
             return self.render_script(width, details, script_detail, inline_output);
         }
@@ -628,9 +645,9 @@ impl Tool {
                 single_line(cap(value, MAX_LABEL_BYTES))
             });
             let heading = if target.is_empty() {
-                Row::caption(&action, &summary, ACCENT, width)
+                Row::caption(&action, &summary, MUTED, width)
             } else {
-                Row::action(&format!("{action} · "), &target, &summary, ACCENT, width)
+                Row::action(&format!("{action} · "), &target, &summary, MUTED, width)
             };
             return vec![heading];
         }
@@ -685,9 +702,6 @@ impl Tool {
         }
         if inspecting {
             self.render_arguments(&mut rows, width, inset);
-            if self.session_caption().is_some() && !self.result().is_empty() {
-                rows.extend(render_preview(ui().tool_raw(), MUTED, width, 1, inset));
-            }
         }
         if expanded {
             let result = if let Some(diff) = self.diff() {
@@ -700,6 +714,9 @@ impl Tool {
                     render_excerpt(text, |text| render_literal(text, Style::default()))
                 }
             };
+            if inspecting && !result.is_empty() && self.session_caption().is_some() {
+                rows.extend(render_preview(ui().tool_raw(), MUTED, width, 1, inset));
+            }
             let limit = if inspecting {
                 MAX_INSPECTION_ROWS
             } else if caption.is_some() {
@@ -1074,7 +1091,9 @@ fn invocation(tool: &str, args: &Value) -> String {
         return capped(get("id").or_else(|| get("name")), MAX_DETAIL_BYTES);
     }
     let key = match tool {
-        "delegate" | "send_message" => Some("to"),
+        "use_skill" => Some("skill_name"),
+        "delegate" => return capped(get("to").or_else(|| get("name")), MAX_DETAIL_BYTES),
+        "send_message" => Some("to"),
         "wait_job" | "cancel_job" => Some("job_id"),
         "edit_file" | "read_file" | "write_file" | "remove_file" => Some("path"),
         "fetch_url" | "fetch_web" => Some("url"),

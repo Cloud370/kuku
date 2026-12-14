@@ -129,7 +129,13 @@ impl Row {
         let muted = TranscriptTone::Label.style();
         Line::from(vec![
             Span::styled(label, muted),
-            Span::styled(value, tone.emphasized()),
+            Span::styled(
+                value,
+                match tone {
+                    TranscriptTone::Label => muted,
+                    _ => tone.emphasized(),
+                },
+            ),
             Span::styled(unit, muted),
         ])
     }

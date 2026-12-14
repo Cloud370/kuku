@@ -59,7 +59,7 @@ impl Outcome {
                 (ui().tool_failed_state(), ERROR)
             }
             "ok" if self.attention => (ui().tool_warning(), WARNING),
-            "ok" => ("ok", SUCCESS),
+            "ok" => (ui().tool_success(), SUCCESS),
             "error" => (ui().tool_error_state(), ERROR),
             "blocked" => (ui().tool_blocked(), WARNING),
             "cancelled" => (ui().tool_cancelled(), WARNING),
@@ -264,9 +264,9 @@ impl FileRead {
                 format!("{label} "),
                 position,
                 format!(" {} ", ui().tool_of()),
-                TranscriptTone::Value,
+                TranscriptTone::Label,
             );
-            line.extend(Row::metric("", total.to_string(), "", TranscriptTone::Value).spans);
+            line.extend(Row::metric("", total.to_string(), "", TranscriptTone::Label).spans);
             line
         };
         if cached {

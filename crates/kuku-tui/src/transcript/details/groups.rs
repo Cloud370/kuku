@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::markup::render_literal;
 use crate::text::shorten;
-use crate::theme::{ACCENT, CardFrame, MUTED, SUCCESS, emphasis};
+use crate::theme::{CardFrame, MUTED, SURFACE_TEXT, emphasis};
 use crate::transcript::agent::AgentCards;
 use crate::transcript::tool::{Tool, tool_title};
 use crate::transcript::{Key, Record, Row, render_rows};
@@ -189,7 +189,7 @@ impl GroupHeading {
         }
         let columns = frame.title_width();
         let marker = if open { "▾ " } else { "▸ " };
-        let status = " · ok";
+        let status = format!(" · {}", ui().tool_success());
         let mut title = Line::default();
         if columns > marker.width() {
             title.push_span(Span::styled(marker, Style::new().fg(MUTED)));
@@ -201,10 +201,10 @@ impl GroupHeading {
                 &summary.title,
                 room - usize::from(show_status) * status.width(),
             ),
-            emphasis(ACCENT),
+            emphasis(SURFACE_TEXT),
         ));
         if show_status {
-            title.push_span(Span::styled(status, Style::new().fg(SUCCESS)));
+            title.push_span(Span::styled(status, Style::new().fg(MUTED)));
         }
         let mut rows = vec![Row::plain(frame.title_line(title))];
         let composition = match (open, summary.preview.as_deref()) {

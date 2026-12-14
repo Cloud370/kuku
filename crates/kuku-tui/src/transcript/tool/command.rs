@@ -67,7 +67,7 @@ impl CommandPreview {
         match self.facts.termination {
             CommandTermination::Exited => match self.facts.exit_code {
                 Some(0) if self.attention() => (ui().tool_warning(), WARNING),
-                Some(0) => ("ok", SUCCESS),
+                Some(0) => (ui().tool_success(), SUCCESS),
                 Some(_) => (ui().tool_failed_state(), ERROR),
                 None if self.facts.signal.is_some() => (ui().tool_stopped_state(), WARNING),
                 None => (ui().tool_exit_missing(), WARNING),
@@ -280,7 +280,7 @@ impl CommandPreview {
                     format!("{heading} · "),
                     lines.to_string(),
                     unit,
-                    TranscriptTone::Value,
+                    TranscriptTone::Label,
                 );
                 rows.push(Row::plain(Row::fit(label, columns)));
             } else {
@@ -390,21 +390,17 @@ impl CommandPreview {
         if let Some(note) = self.capture_notes().first().copied() {
             return note;
         }
-        if self.facts.termination == CommandTermination::Exited {
-            return self
-                .body()
-                .lines()
-                .find(|line| {
-                    !line.trim().is_empty()
-                        && !matches!(
-                            *line,
-                            "stdout:"
-                                | "stderr:"
-                                | "End of captured stdout:"
-                                | "End of captured stderr:"
-                        )
-                })
-                .unwrap_or_default();
+        // A single-line failure can fit in the activity row. For larger captures the
+        // first line may be an unrelated passing test. Keep the log in details.
+        if self.facts.termination == CommandTermination::Exited
+            && self
+                .facts
+                .stdout_lines
+                .saturating_add(self.facts.stderr_lines)
+                == 1
+            && !self.facts.output_preview_truncated
+        {
+            return self.facts.output_preview.trim();
         }
         ""
     }
@@ -666,7 +662,7 @@ pub(super) fn elapsed_metric(ms: u64) -> Line<'static> {
     let duration = format_duration_ms(ms);
     let unit = if ms < 1_000 { "ms" } else { "s" };
     let value = duration.strip_suffix(unit).unwrap_or(&duration).to_owned();
-    Row::metric(" · ", value, unit, TranscriptTone::Value)
+    Row::metric(" · ", value, unit, TranscriptTone::Label)
 }
 
 pub(super) fn subject(args: &Value) -> &str {
@@ -701,7 +697,7 @@ pub(super) fn invocation(args: &Value) -> String {
 
 pub(super) fn exit_metric(label: &str, code: i64) -> Line<'static> {
     let tone = if code == 0 {
-        TranscriptTone::Success
+        TranscriptTone::Label
     } else {
         TranscriptTone::Error
     };
