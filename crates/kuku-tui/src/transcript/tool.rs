@@ -22,6 +22,8 @@ mod activity;
 mod command;
 pub(crate) use command::render_invocation;
 mod file_change;
+#[cfg(feature = "ui-lab")]
+mod inline;
 mod inspection;
 mod outcome;
 mod script;

@@ -183,7 +183,7 @@ impl Lab {
             } else {
                 Some(Locale::Zh.using(|| Replay::new(id, frame))?)
             },
-            view: Viewer::new(style),
+            view: Viewer::new(style, live),
             address: None,
             locale: Locale::Zh,
             colors: colors::Colors::default(),
@@ -239,7 +239,7 @@ impl Lab {
                                 Replay::matches(&r.scenes, &search.query).get(row)
                             {
                                 r.change(*index);
-                                self.view = Viewer::new(self.view.style);
+                                self.view.reset();
                             }
                         }
                     } else if self.view.mouse(m, Some(&mut r.transcript)) {
@@ -269,7 +269,7 @@ impl Lab {
                 Esc => r.search = None,
                 Enter if let Some(&(index, _)) = results.get(search.index) => {
                     r.change(index);
-                    self.view = Viewer::new(self.view.style);
+                    self.view.reset();
                 }
                 Up => search.index = search.index.saturating_sub(1),
                 Down => search.index = (search.index + 1).min(results.len().saturating_sub(1)),
@@ -315,7 +315,7 @@ impl Lab {
             Left | Right => {
                 let n = r.scenes.len();
                 r.change((r.index + if key == Right { 1 } else { n - 1 }) % n);
-                self.view = Viewer::new(self.view.style);
+                self.view.reset();
             }
             Char('/') => {
                 r.deadline = None;
@@ -325,7 +325,7 @@ impl Lab {
                 if key == Char('r') || r.deadline.is_none() {
                     if key == Char('r') || r.cursor == r.scene().steps.len() {
                         r.seek(1);
-                        self.view = Viewer::new(self.view.style);
+                        self.view.reset();
                     }
                     r.schedule();
                 } else {
@@ -367,6 +367,11 @@ impl Lab {
                     KeyCode::Char('c') if key.modifiers == KeyModifiers::ALT => self.colors.cycle(),
                     KeyCode::Char('t') if key.modifiers == KeyModifiers::ALT => {
                         self.colors.switch_light()
+                    }
+                    KeyCode::Char('i')
+                        if key.modifiers == KeyModifiers::ALT && self.view.style != 0 =>
+                    {
+                        self.view.key(KeyCode::Char('i'), None)
                     }
                     KeyCode::F(8) => self.view.change(self.view.style % 3 + 1),
                     KeyCode::F(9) => self.view.change(0),
@@ -432,7 +437,7 @@ impl Lab {
     ) -> bool {
         if self.address.as_ref() != Some(active) {
             self.address = Some(active.clone());
-            self.view = Viewer::new(self.view.style);
+            self.view.reset();
         }
         if self.view.style == 0 || transcript.recent.records.is_empty() {
             return false;

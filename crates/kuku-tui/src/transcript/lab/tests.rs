@@ -169,6 +169,7 @@ fn offline_catalog_and_live_input_have_separate_ownership() {
         KeyCode::Char('1'),
         KeyCode::Char(' '),
         KeyCode::Char('q'),
+        KeyCode::Char('i'),
         KeyCode::Enter,
         KeyCode::Tab,
     ] {
@@ -269,6 +270,56 @@ fn prompts_are_continuous_and_replies_have_no_header_or_box() {
         assert!(!page.contains(forbidden), "{forbidden}: {page}");
     }
     assert!(page.contains("read_output") && page.contains("python3 -m unittest"));
+}
+
+#[test]
+fn opening_a_call_keeps_one_diagnostic_and_paints_the_entire_code_block() {
+    use crate::theme::{BACKGROUND, CODE_BACKGROUND};
+    use ratatui::buffer::CellWidth;
+    let mut lab = Lab::new(false, Some("review"), None, 1).unwrap();
+    let _ = screen(&mut lab, 146, 56);
+    for _ in 0..5 {
+        press(&mut lab, KeyCode::Tab);
+    }
+    let collapsed = screen(&mut lab, 146, 56);
+    press(&mut lab, KeyCode::Enter);
+    for width in [146, 46] {
+        let mut term = Terminal::new(TestBackend::new(width, 64)).unwrap();
+        term.draw(|frame| lab.locale.using(|| lab.draw(frame)))
+            .unwrap();
+        let b = term.backend().buffer();
+        let rows = b
+            .content
+            .chunks(width as usize)
+            .map(row_text)
+            .collect::<Vec<_>>();
+        let pos = |label: &str| rows.iter().position(|s| s.contains(label)).unwrap() as u16;
+        let head = pos("定位耗时断言");
+        let source = pos("查看输出");
+        let next = pos("按用例汇总失败项");
+        let section = rows[head as usize..next as usize].join("\n");
+        for text in ["定位耗时断言", "部分完成", "read_output", "search_text  "] {
+            assert_eq!(section.matches(text).count(), 1, "{section}");
+        }
+        assert!(!section.contains(['│', '─', '╭']), "{section}");
+        let left = width.saturating_sub(124) / 2 + 6;
+        assert_eq!(b[(left, head)].bg, BACKGROUND);
+        assert!(next >= source + 6);
+        for y in source..next - 1 {
+            let mut x = left;
+            while x < width - left {
+                let cell = &b[(x, y)];
+                assert_eq!(cell.bg, CODE_BACKGROUND, "width {width}, ({x}, {y})");
+                x += cell.cell_width().max(1);
+            }
+        }
+    }
+    press(&mut lab, KeyCode::Char('i'));
+    let output = screen(&mut lab, 146, 56);
+    assert_eq!(output.matches("provide exactly one").count(), 1);
+    assert!(output.contains("invalid argument") && !output.contains("matches.output_ref"));
+    press(&mut lab, KeyCode::Enter);
+    assert_eq!(screen(&mut lab, 146, 56), collapsed);
 }
 
 #[test]

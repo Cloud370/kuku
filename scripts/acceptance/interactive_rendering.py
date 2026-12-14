@@ -29,9 +29,21 @@ def ui_lab(client):
         terminal.press("t2")
         terminal.expect("石墨", also=("tools.search_text",))
         terminal.press("1")
-        screen = terminal.expect("provide exactly one", absent=("test_parse ... ok",))["screen"]
+        # Only Flow has hidden the inline Terminal preview. Wait for its hit targets.
+        screen = terminal.expect("provide exactly one", also=("运行报告测试",),
+                                 absent=("tools.search_text", "test_parse ... ok"))["screen"]
         terminal.click_text(screen, "run_js")
-        terminal.expect("matches.output_ref")
+        detail = terminal.expect("matches.output_ref", also=("查看输出",))["screen"]
+        for label in ("定位耗时断言", "部分完成", "provide exactly one"):
+            assert detail.count(label) == 1, detail
+        terminal.click_text(detail, "查看输出")
+        output = terminal.expect("invalid argument", also=("查看输入",),
+                                 absent=("matches.output_ref",))["screen"]
+        assert output.count("provide exactly one") == 1, output
+        terminal.press("i")
+        terminal.expect("matches.output_ref", absent=("invalid argument",))
+        terminal.press("\r")
+        terminal.expect("provide exactly one", absent=("matches.output_ref",))
         terminal.press("/stream\r")
         terminal.expect("DictReader")
         terminal.press("r ")
@@ -59,6 +71,10 @@ def ui_lab(client):
         with call.streaming_text(first, last):
             terminal.expect("Midstream text")
             terminal.press("\x1b[21~")
+            terminal.expect("tools.read_file", also=("tests.csv", "Alt+I"))
+            terminal.press("\x1bi")
+            terminal.expect("retry,failed,600", absent=("tools.read_file",))
+            terminal.press("\x1bi")
             terminal.expect("tools.read_file", also=("tests.csv",))
             terminal.press("\x1bc")
             terminal.expect("Alt+C Graphite", also=("Midstream text",))

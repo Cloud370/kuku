@@ -31,7 +31,7 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub(super) struct ScriptPreview {
-    facts: WorkspaceScriptFacts,
+    pub(super) facts: WorkspaceScriptFacts,
     read_only: bool,
 }
 
@@ -222,7 +222,7 @@ impl ScriptPreview {
         outputs
     }
 
-    fn notes(&self, status: &str) -> Vec<String> {
+    pub(super) fn notes(&self, status: &str) -> Vec<String> {
         let mut notes = Vec::new();
         if self.facts.timed_out {
             notes.push(ui().tool_script_timeout().to_owned());
@@ -238,7 +238,7 @@ impl ScriptPreview {
         notes
     }
 
-    fn pretty_value(&self) -> Option<String> {
+    pub(super) fn pretty_value(&self) -> Option<String> {
         (!self.facts.value.is_null()).then(|| {
             serde_json::to_string_pretty(&self.facts.value).expect("JSON value serializes")
         })
@@ -669,7 +669,7 @@ fn action_change(action: &WorkspaceScriptActionFacts) -> Option<(&str, FileChang
         .then_some((path, change))
 }
 
-fn recorded_change(action: &WorkspaceScriptActionFacts) -> bool {
+pub(super) fn recorded_change(action: &WorkspaceScriptActionFacts) -> bool {
     matches!(
         action.tool,
         WorkspaceScriptOperation::EditFile
@@ -679,7 +679,7 @@ fn recorded_change(action: &WorkspaceScriptActionFacts) -> bool {
         || action.result["commit_state"] == "published_unconfirmed")
 }
 
-fn action_rows(
+pub(super) fn action_rows(
     index: usize,
     action: &WorkspaceScriptActionFacts,
     width: usize,
@@ -831,7 +831,7 @@ fn action_count(action: &WorkspaceScriptActionFacts) -> u64 {
     }
 }
 
-fn completed(action: &WorkspaceScriptActionFacts) -> bool {
+pub(super) fn completed(action: &WorkspaceScriptActionFacts) -> bool {
     if action.status != WorkspaceScriptActionStatus::Ok {
         return false;
     }
