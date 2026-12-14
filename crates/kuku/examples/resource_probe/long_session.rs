@@ -246,7 +246,9 @@ fn options(
     config.providers.get_mut("openai").unwrap().base_url = "http://127.0.0.1:1".into();
     let model_settings = common::set_test_model(&mut config, "openai", "long-session-fixture");
     model_settings.think = ThinkLevel::Off;
-    model_settings.context_window = Some(131_072);
+    // Undo restores the preceding checkpoint and its suffix. Inspection disables
+    // compaction so both windows must fit without losing the anchor under test.
+    model_settings.context_window = Some(if model.inspect_only { 262_144 } else { 131_072 });
     model_settings.max_output_tokens = Some(8192);
     config.discovery.auto_discover = false;
     config.plugin.enabled = false;
@@ -263,6 +265,8 @@ fn options(
     Ok(options)
 }
 
+type JournalShape = BTreeMap<String, (u64, u64)>;
+
 #[derive(Serialize, Deserialize)]
 struct Fixture {
     events_path: PathBuf,
@@ -273,8 +277,9 @@ struct Fixture {
     checkpoint_count: u64,
     turn_count: u64,
     rewind_event: u64,
+    rewind_checkpoint: u64,
     output_id: String,
-    shape: BTreeMap<String, (u64, u64)>,
+    shape: JournalShape,
 }
 
 pub(super) async fn generate(args: &BTreeMap<String, String>) -> Result<Value, AnyError> {
@@ -370,7 +375,7 @@ pub(super) async fn generate(args: &BTreeMap<String, String>) -> Result<Value, A
     session.close().await?;
     let close_us = micros(close);
     drop(session);
-    let shape = shape(&path)?;
+    let (shape, rewind_checkpoint) = shape(&path, rewind_event)?;
     let checkpoint_count = shape
         .get("checkpoint")
         .map(|value| value.0)
@@ -393,6 +398,7 @@ pub(super) async fn generate(args: &BTreeMap<String, String>) -> Result<Value, A
         checkpoint_count,
         turn_count: turn as u64 + 1,
         rewind_event,
+        rewind_checkpoint,
         output_id,
         shape,
     };
@@ -401,8 +407,9 @@ pub(super) async fn generate(args: &BTreeMap<String, String>) -> Result<Value, A
     )
 }
 
-fn shape(path: &Path) -> Result<BTreeMap<String, (u64, u64)>, AnyError> {
-    let mut shape = BTreeMap::<String, (u64, u64)>::new();
+fn shape(path: &Path, rewind_event: u64) -> Result<(JournalShape, u64), AnyError> {
+    let mut shape = JournalShape::new();
+    let mut rewind_checkpoint = 0;
     EventStore::visit_committed(path, 0, |event| {
         let raw = serde_json::to_vec(&event)?;
         let bytes = raw.len() + 1;
@@ -426,9 +433,13 @@ fn shape(path: &Path) -> Result<BTreeMap<String, (u64, u64)>, AnyError> {
         let (count, total) = shape.entry(category.into()).or_default();
         *count += 1;
         *total += bytes as u64;
+        if category == "checkpoint" && event.id < rewind_event {
+            rewind_checkpoint = *count;
+        }
         Ok(true)
     })?;
-    Ok(shape)
+    assert!(rewind_checkpoint >= 2);
+    Ok((shape, rewind_checkpoint))
 }
 
 pub(super) async fn prepare(args: &BTreeMap<String, String>) -> Result<Value, AnyError> {
@@ -557,19 +568,21 @@ pub(super) async fn measure(args: &BTreeMap<String, String>) -> Result<Value, An
     )?;
     timings.insert("rewind", measurement(start, resources));
     assert!(warnings.is_empty(), "{warnings:?}");
+    // Rewind also hides the later undo and any compaction during the marker Turn.
     let after_rewind = sampled_turn(
         &session,
         phase_file,
         &model,
         "after_rewind",
         AFTER_REWIND,
-        &previous,
+        &checkpoint_marker(fixture.rewind_checkpoint),
         Some(BASELINE),
     )
     .await?;
 
     let mut prepared = Vec::new();
-    for event in session.events(head, 512)? {
+    // Re-admitting history after undo can span several bounded event pages.
+    EventStore::visit_committed(session.events_path(), head, |event| {
         if let EventPayload::Unknown(value) = event.payload {
             if value["kind"] == "runtime.step_prepared" {
                 prepared.push(json!({
@@ -579,7 +592,8 @@ pub(super) async fn measure(args: &BTreeMap<String, String>) -> Result<Value, An
                 }));
             }
         }
-    }
+        Ok(true)
+    })?;
     assert_eq!(prepared.len(), 16, "expected two steps per measured turn");
     let steady_us: Vec<_> = steady
         .iter()
