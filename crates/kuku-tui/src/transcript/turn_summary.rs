@@ -77,7 +77,9 @@ pub(super) fn records_in_display_order(records: &mut [Record]) -> Vec<(usize, u6
     let mut records = records
         .iter_mut()
         .enumerate()
-        .filter(|(_, record)| record.visible())
+        .filter(|(_, record)| {
+            record.visible() && record.tool().is_none_or(super::Tool::show_in_timeline)
+        })
         .peekable();
     let mut turn = None;
     while let Some((index, record)) = records.next() {

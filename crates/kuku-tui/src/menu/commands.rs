@@ -170,7 +170,7 @@ impl CommandMenu {
             Self::Memory => (
                 "memory",
                 &[],
-                "Review sources, undo changes or adjust learning",
+                "Review sources, manage notes and set Agent write permissions",
                 Some(Shortcut::MEMORY),
             ),
             Self::Save => (

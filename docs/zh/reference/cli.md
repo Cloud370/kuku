@@ -138,7 +138,7 @@ TUI 在客户端数据目录的 `input-history/` 保存已收到接收回执的�
 | `/thinking` | `/think`、`/effort` | 设置当前 Agent 思考等级，选 **Use default** 清除覆盖，或在可写本地路由上按 `D` + `Enter` 设为模型默认。 |
 | `/statusline` | `/status-line` | 预览、开关、排序并保存状态栏字段到 `tui.toml`。 |
 | `/permissions [full\|ask\|read-only]` | `/perm`、`/permission` | 打开权限菜单或直接设定模式。 |
-| `/memory` | | [查看 Memory](../guides/manage-memory.md)，编辑笔记或选择学习模式。 |
+| `/memory` | | [查看 Memory](../guides/manage-memory.md)，编辑笔记或选择记忆模式。 |
 | `/notifications` | `/notify`、`/sound` | 开关并保存终端声音设置。 |
 | `/save` | `/save-value` | 发送前为粘贴内容或草稿命名保存。 |
 | `/values` | `/value`、`/saved-values` | 浏览保存值，读取或附到草稿。 |
@@ -192,7 +192,6 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 | `-c`、`--continue` | 继续最近的 Session |
 | `--agent <address>` | 指定目标 Agent，默认 `main` |
 | `--preset <name>` | 在新 Session 中按预设创建 Agent |
-| `--learn` | 用 `main` 新建 Session 时启用[后台学习](../how-it-works/memory.md)。不可与 `--session` 或 `--continue` 合用。 |
 | `--connection <name>` 与 `--model <id>` | 按精确 ID 选择已配置模型，两个选项同时传入 |
 | `--reasoning-effort <value>` | 覆盖选中模型的原生思考强度 |
 | `--service-tier <value>` | 覆盖 Provider 原生服务档位 |
@@ -205,9 +204,9 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 | `--prompts-dir <path>` | 覆盖随附的 Prompt 资产 |
 | `--no-agents` / `--no-skills` | 关闭委派工具或关闭 Skill 工具与加载 |
 
-从文件或标准输入读取的内容会按文本传入，包括其中的换行。若要[显式调用 Skill](../guides/use-skills.md#运行时使用-skill)，请使用位置参数传入提示词。
+CLI 默认为 `main` 开启 [Agent 记忆写入](../how-it-works/memory.md)。从文件或标准输入读取的内容会按文本传入，包括其中的换行。若要[显式调用 Skill](../guides/use-skills.md#运行时使用-skill)，请使用位置参数传入提示词。
 
-最终结果包含 `type: "session"`、表示结果的 `status` 和 `event`，以及可用的 `session_id` 和 `agent`。运行完成后返回最终 `response`，运行失败时返回 `error`。已知的实际连接、模型和用量分别见 `connection`、`model` 和 `usage`。从 `questions[]` 和 `permission` 读取请求 ID。已完成的结果仍可能包含可选问题，后台学习也可能稍后才完成。诊断写往 stderr。参数无效时可能在生成 Session 结果前退出。
+最终结果包含 `type: "session"`、表示结果的 `status` 和 `event`，以及可用的 `session_id` 和 `agent`。运行完成后返回最终 `response`，运行失败时返回 `error`。已知的实际连接、模型和用量分别见 `connection`、`model` 和 `usage`。从 `questions[]` 和 `permission` 读取请求 ID。已完成的结果仍可能包含可选问题。诊断写往 stderr。参数无效时可能在生成 Session 结果前退出。
 
 回执标识本次提交的输入。Agent 接纳输入后，即使另一客户端开启了后续 Turn，流式输出和最终结果也只来自接纳该输入的 Turn。[委派的工作](../how-it-works/sessions.md#委派的工作)还有结果未到时，进度回复不会结束本次运行。若委派任务需要你答复或授权，CLI 以状态码 `3` 退出。执行 `kuku reply` 时，将 `questions[i].agent` 或 `permission.conversation` 作为 `--agent` 的值。委派者收到结果后会自动继续。结果会在用量信息可用时返回该 Turn 的用量。排队中的输入被撤回或替换后，本次运行结束，返回 `status: "cancelled"` 和 `input_status: "withdrawn"`。
 

@@ -35,98 +35,31 @@ pub(super) async fn model_stream(
     prepared: &PreparedProviderRequest,
     trace: Option<crate::provider::trace::ProviderTraceMetadata>,
 ) -> std::result::Result<crate::provider::ProviderChunkStream, ProviderFailure> {
-    pending
-        .query
-        .stream_model(
-            &pending.session_id,
-            pending.turn,
-            request_id,
-            resolved,
-            prepared,
-            trace,
-        )
-        .await
-}
-
-impl crate::Query {
-    pub(crate) async fn stream_model(
-        &self,
-        session_id: &str,
-        turn: u64,
-        request_id: &str,
-        resolved: &ResolvedProvider,
-        prepared: &PreparedProviderRequest,
-        trace: Option<crate::provider::trace::ProviderTraceMetadata>,
-    ) -> std::result::Result<crate::provider::ProviderChunkStream, ProviderFailure> {
-        let Some(adapter) = &self.model_adapter else {
-            return crate::provider::stream_prepared_provider(resolved, prepared, trace).await;
-        };
-        let request = ModelRequest {
-            session_id: session_id.into(),
-            agent: self.conversation.as_str().into(),
-            turn,
-            request_id: request_id.into(),
-            connection: prepared.connection_name.clone(),
-            protocol: crate::adapter::protocol(prepared.kind),
-            model: prepared.model.clone(),
-            endpoint: prepared.url.clone(),
-            body: prepared.body.as_json().clone(),
-            settings: prepared.settings.clone(),
-            correlation_id: prepared.correlation_id.clone(),
-        };
-        let stream = adapter.stream(request).await.map_err(model_failure)?;
-        Ok(Box::pin(stream.map(|result| {
-            result
-                .map(|chunk| ReceivedChunk {
-                    chunk,
-                    received_at: Instant::now(),
-                })
-                .map_err(model_failure)
-        })))
-    }
-
-    pub(crate) fn review_provider(
-        &self,
-        session_id: &str,
-        agent: &str,
-    ) -> Result<(
-        ResolvedProvider,
-        crate::provider::types::ProviderCorrelation,
-    )> {
-        if self.session_id.as_deref() != Some(session_id) || self.conversation.as_str() != agent {
-            return Err(crate::Error::InvalidArgument(
-                "review owner differs from query".into(),
-            ));
-        }
-        let mut provider = self.resolve_provider(self.config_obj.as_ref())?;
-        if let Some(inner) = self.runtime.as_ref().and_then(std::sync::Weak::upgrade)
-            && let Some(limit) = (crate::Session { inner }).request_context_limit(agent)
-        {
-            provider.max_context_tokens = limit;
-        }
-        let correlation = crate::provider::types::ProviderCorrelation {
-            session_id: session_id.into(),
-            agent_address: agent.into(),
-            connection_name: provider.connection_name.clone(),
-            workspace: self.workspace_path.clone().ok_or_else(|| {
-                crate::Error::InvalidArgument("review requires a workspace".into())
-            })?,
-        };
-        Ok((provider, correlation))
-    }
-
-    pub(crate) fn review_prompts_dir(&self) -> Option<&std::path::Path> {
-        self.prompts_dir.as_deref()
-    }
-
-    pub(crate) fn reserve_background_request(&self) -> Result<()> {
-        if !super::budget::try_reserve_compaction(self, false) {
-            return Err(crate::Error::InvalidArgument(
-                "no model request budget remains for background work".into(),
-            ));
-        }
-        Ok(())
-    }
+    let Some(adapter) = &pending.query.model_adapter else {
+        return crate::provider::stream_prepared_provider(resolved, prepared, trace).await;
+    };
+    let request = ModelRequest {
+        session_id: pending.session_id.clone(),
+        agent: pending.conversation.as_str().into(),
+        turn: pending.turn,
+        request_id: request_id.into(),
+        connection: prepared.connection_name.clone(),
+        protocol: crate::adapter::protocol(prepared.kind),
+        model: prepared.model.clone(),
+        endpoint: prepared.url.clone(),
+        body: prepared.body.as_json().clone(),
+        settings: prepared.settings.clone(),
+        correlation_id: prepared.correlation_id.clone(),
+    };
+    let stream = adapter.stream(request).await.map_err(model_failure)?;
+    Ok(Box::pin(stream.map(|result| {
+        result
+            .map(|chunk| ReceivedChunk {
+                chunk,
+                received_at: Instant::now(),
+            })
+            .map_err(model_failure)
+    })))
 }
 
 fn model_failure(error: crate::Error) -> ProviderFailure {

@@ -1035,6 +1035,7 @@ pub(super) fn tool_title(name: &str) -> Cow<'_, str> {
         "list_agents" => "List Agents",
         "send_message" => "Send message",
         "ask_user" => "Ask user",
+        "update_memory" => "Update memory",
         name => return Cow::Owned(single_line(name)),
     })
 }

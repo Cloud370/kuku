@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::interaction::memory::{
-    Item, MODES, MemoryPanel, View, action_label, mode_label, supplied_count,
+    Item, MODES, MemoryPanel, Tab, View, action_label, mode_label, supplied_count,
 };
 use crate::markup::{render_literal, wrap};
 use crate::text::{shorten, single_line};
@@ -31,30 +31,19 @@ fn unavailable(scopes: &[MemoryScope]) -> Option<String> {
     Some(format!("Could not read memory · {}", names.join(", ")))
 }
 
-fn status(update: &MemoryUpdate) -> &'static str {
-    match update.status {
-        MemoryStatus::Saved => match update.change.as_ref().map(|change| &change.edit) {
-            Some(edit) if edit.after.is_none() => "Forgotten",
-            Some(edit) if edit.before.is_some() => "Corrected",
-            _ => "Saved",
-        },
+fn summary(update: &MemoryUpdate) -> String {
+    let edit = &update.change.edit;
+    let status = match update.status {
+        MemoryStatus::Saved if edit.after.is_none() => "Forgotten",
+        MemoryStatus::Saved if edit.before.is_some() => "Corrected",
+        MemoryStatus::Saved => "Saved",
         MemoryStatus::Suggested => "Suggested",
         MemoryStatus::Rejected => "Rejected",
         MemoryStatus::Undone => "Undone",
-        MemoryStatus::Failed => "Not saved",
-    }
-}
-
-fn summary(update: &MemoryUpdate) -> String {
-    let mut text = status(update).to_owned();
-    if let Some(change) = &update.change {
-        let edit = &change.edit;
-        text.push_str(&format!(" · {}", scope(edit.scope)));
-        if let Some(value) = edit.after.as_ref().or(edit.before.as_ref()) {
-            text.push_str(&format!(" · {}", single_line(value)));
-        }
-    } else if let Some(detail) = &update.detail {
-        text.push_str(&format!(" · {}", single_line(detail)));
+    };
+    let mut text = format!("{status} · {}", scope(edit.scope));
+    if let Some(value) = edit.after.as_ref().or(edit.before.as_ref()) {
+        text.push_str(&format!(" · {}", single_line(value)));
     }
     text
 }
@@ -64,12 +53,22 @@ pub(super) fn banner(app: &App, width: usize) -> Option<Line<'static>> {
     let memory = &snapshot.agent.memory;
     let count = supplied_count(memory);
     let latest = memory.updates.last();
-    if !memory.learning && latest.is_none() && count == 0 && memory.unavailable.is_empty() {
+    if latest.is_none() && count == 0 && memory.unavailable.is_empty() {
         return None;
     }
     let mut parts = vec!["F4 Memory".to_owned()];
-    if memory.learning {
-        parts.push("Learning…".into());
+    let mut color = ACCENT;
+    if let Some(update) = latest {
+        match update.status {
+            MemoryStatus::Saved => parts[0].push_str(" / Undo"),
+            MemoryStatus::Suggested => parts[0].push_str(" / Review"),
+            MemoryStatus::Rejected | MemoryStatus::Undone => {}
+        }
+        parts.push(summary(update));
+    }
+    if let Some(problem) = unavailable(&memory.unavailable) {
+        parts.push(problem);
+        color = WARNING;
     }
     if memory.mode != MemoryMode::Auto {
         parts.push(mode_label(memory.mode).into());
@@ -79,26 +78,6 @@ pub(super) fn banner(app: &App, width: usize) -> Option<Line<'static>> {
             "{count} supplied to {}",
             single_line(&snapshot.agent.address)
         ));
-    }
-    let mut color = ACCENT;
-    if let Some(problem) = unavailable(&memory.unavailable) {
-        parts.push(problem);
-        color = WARNING;
-    }
-    if let Some(update) = latest {
-        let action = match update.status {
-            MemoryStatus::Failed => {
-                color = ERROR;
-                "Retry"
-            }
-            MemoryStatus::Saved => "Undo",
-            MemoryStatus::Suggested => "Review",
-            _ => "",
-        };
-        if !action.is_empty() {
-            parts[0].push_str(&format!(" / {action}"));
-        }
-        parts.push(summary(update));
     }
     Some(Line::styled(
         shorten(&parts.join(" · "), width),
@@ -110,9 +89,9 @@ impl Item<'_> {
     fn summary(self) -> String {
         match self {
             Self::Update(update) => summary(update),
-            Self::Supplied(document, entry) => {
+            Self::Document(tab, document, entry) => {
                 let label = match entry {
-                    Some(entry) if entry.stale => {
+                    Some(entry) if entry.stale && tab == Tab::Supplied => {
                         "Source changed or unavailable · path only".to_owned()
                     }
                     Some(entry) => single_line(&entry.text),
@@ -125,12 +104,12 @@ impl Item<'_> {
 
     fn actions(self) -> &'static str {
         match self {
-            Self::Supplied(_, Some(_)) => "E Correct · F Forget · V Supplied text",
-            Self::Supplied(_, None) => "V Supplied text",
+            Self::Document(Tab::OnDisk, _, Some(_)) => "E Correct · F Forget · F4 Reload",
+            Self::Document(Tab::OnDisk, _, None) => "No editable list items · F4 Reload",
+            Self::Document(..) => "Tab On disk to edit · V Supplied text",
             Self::Update(update) => match update.status {
                 MemoryStatus::Suggested => "A Accept · D Reject",
                 MemoryStatus::Saved => "U Undo",
-                MemoryStatus::Failed => "R Retry",
                 MemoryStatus::Rejected | MemoryStatus::Undone => "",
             },
         }
@@ -139,9 +118,14 @@ impl Item<'_> {
     fn details(self, undo: bool) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         match self {
-            Self::Supplied(document, Some(entry)) => {
+            Self::Document(tab, document, Some(entry)) => {
                 if entry.stale {
-                    lines.push(Line::styled("Source changed or unavailable · only the path was supplied. Previous text:", emphasis(WARNING)));
+                    let warning = if tab == Tab::Supplied {
+                        "Source changed or unavailable · only the path was supplied. Previous text follows."
+                    } else {
+                        "Source changed or unavailable · check the file before using this note."
+                    };
+                    lines.push(Line::styled(warning, emphasis(WARNING)));
                 }
                 lines.extend(render_literal(&entry.text, Style::new()));
                 source(
@@ -155,40 +139,26 @@ impl Item<'_> {
                     single_line(&document.version)
                 )));
             }
-            Self::Supplied(document, None) => {
+            Self::Document(_, document, None) => {
                 lines.extend(render_literal(&document.content, Style::new()));
             }
             Self::Update(update) => {
                 if let Some(detail) = &update.detail {
-                    lines.extend(render_literal(
-                        detail,
-                        emphasis(if update.status == MemoryStatus::Failed {
-                            ERROR
-                        } else {
-                            MUTED
-                        }),
-                    ));
+                    lines.extend(render_literal(detail, emphasis(MUTED)));
                 }
-                if let Some(change) = &update.change {
-                    let edit = &change.edit;
-                    if undo {
-                        difference(&mut lines, &edit.after, &edit.before);
-                    } else {
-                        difference(&mut lines, &edit.before, &edit.after);
-                    }
-                    source(
-                        &mut lines,
-                        edit.heading.as_deref(),
-                        Some(&change.origin),
-                        edit.reference.as_ref(),
-                    );
+                let change = &update.change;
+                let edit = &change.edit;
+                if undo || update.status == MemoryStatus::Undone {
+                    difference(&mut lines, &edit.after, &edit.before);
                 } else {
-                    lines.push(Line::raw(format!(
-                        "Turn {} · {}",
-                        update.turn,
-                        single_line(&update.model)
-                    )));
+                    difference(&mut lines, &edit.before, &edit.after);
                 }
+                source(
+                    &mut lines,
+                    edit.heading.as_deref(),
+                    Some(&change.origin),
+                    edit.reference.as_ref(),
+                );
             }
         }
         lines
@@ -232,7 +202,7 @@ fn source(
         ));
         lines.extend(render_literal(&origin.excerpt, Style::new()));
         lines.push(Line::raw(format!(
-            "Organized by {}",
+            "Proposed by main · {}",
             single_line(&origin.model)
         )));
     }
@@ -280,20 +250,36 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
     match &panel.view {
         View::Browse => {
             let agent = single_line(&panel.selection.target.agent);
-            let supplied = format!("Supplied to {agent} ({})", supplied_count(&panel.snapshot));
-            let activity = format!("Activity ({})", panel.snapshot.updates.len());
-            let (active, next) = if panel.activity {
-                (activity, supplied)
-            } else {
-                (supplied, activity)
-            };
-            let tabs = Line::from(vec![
-                Span::styled(active, emphasis(ACCENT)),
-                Span::raw(format!(
-                    " · Tab {next} · M {}",
-                    mode_label(panel.snapshot.mode)
-                )),
-            ]);
+            let mut tabs = Line::default();
+            let mut current = String::new();
+            for (tab, title) in [
+                (
+                    Tab::Activity,
+                    format!("Activity ({})", panel.snapshot.updates.len()),
+                ),
+                (
+                    Tab::Supplied,
+                    format!("Supplied to {agent} ({})", supplied_count(&panel.snapshot)),
+                ),
+                (Tab::OnDisk, "On disk".to_owned()),
+            ] {
+                if tab != Tab::Activity {
+                    tabs.push_span(Span::raw(" · "));
+                }
+                tabs.push_span(if panel.tab == tab {
+                    current = title;
+                    Span::styled(format!("› {current}"), emphasis(ACCENT))
+                } else {
+                    Span::raw(title)
+                });
+            }
+            tabs.push_span(Span::raw(format!(
+                " · M {}",
+                mode_label(panel.snapshot.mode)
+            )));
+            if tabs.width() > width {
+                tabs = Line::styled(format!("› {current} · Tab Switch"), emphasis(ACCENT));
+            }
             let count = panel.count();
             let rows = (area.height.saturating_sub(4) / 2)
                 .min(5)
@@ -322,19 +308,48 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
             frame.render_widget(Paragraph::new(items), list);
             if let Some(item) = panel.item(panel.selected) {
                 lines = item.details(false);
-                if !item.actions().is_empty() {
+                if panel.tab == Tab::Supplied {
+                    lines.insert(
+                        0,
+                        Line::styled(
+                            "Initial context · see Activity for later changes.",
+                            Style::new().fg(MUTED),
+                        ),
+                    );
+                }
+                if let Item::Update(update) = item
+                    && panel.expired(update)
+                {
+                    lines.insert(
+                        0,
+                        Line::styled(
+                            "Suggestion expired · the notes have changed on disk.",
+                            emphasis(WARNING),
+                        ),
+                    );
+                    footer.push("D Reject · F4 Reload".to_owned());
+                } else if !item.actions().is_empty() {
                     footer.push(item.actions().to_owned());
                 }
-            } else if panel.activity {
-                lines.push(Line::raw(if panel.snapshot.learning {
-                    "Learning in the background…"
-                } else {
-                    "No memory changes."
-                }));
             } else {
-                lines.push(Line::raw("No memory supplied to this Agent."));
+                lines.push(match panel.tab {
+                    Tab::Activity => Line::raw("No memory changes."),
+                    Tab::Supplied => {
+                        Line::raw("No memory supplied to this Agent. Tab On disk to edit.")
+                    }
+                    Tab::OnDisk => match &panel.documents {
+                        None => Line::raw("Loading notes…"),
+                        Some(Err(error)) => Line::styled(
+                            format!("Could not read notes · {} · F4 Reload", single_line(error)),
+                            emphasis(ERROR),
+                        ),
+                        Some(Ok(_)) => Line::raw("No notes on disk. N Add · F4 Reload"),
+                    },
+                });
             }
-            if let Some(problem) = unavailable(&panel.snapshot.unavailable) {
+            if panel.tab == Tab::Supplied
+                && let Some(problem) = unavailable(&panel.snapshot.unavailable)
+            {
                 lines.insert(0, Line::styled(problem, emphasis(WARNING)));
             }
             footer.push(
@@ -342,9 +357,7 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
             );
         }
         View::Mode(selected) => {
-            lines.push(Line::raw(
-                "Background learning for this project · all Agents and models",
-            ));
+            lines.push(Line::raw("Agent memory writes in this project"));
             for (index, value) in MODES.iter().copied().enumerate() {
                 let current = if panel.snapshot.mode == value {
                     " · current"
@@ -363,10 +376,10 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
         }
         View::Edit { .. } => unreachable!("rendered above"),
         View::Document => {
-            if let Some(Item::Supplied(document, _)) = panel.item(panel.selected) {
+            if let Some(Item::Document(Tab::Supplied, document, _)) = panel.item(panel.selected) {
                 lines.extend(render_literal(&document.content, Style::new()));
             }
-            footer.push("Supplied Markdown · ↑↓ Scroll · Esc Back".into());
+            footer.push("Supplied Markdown · Initial context · ↑↓ Scroll · Esc Back".into());
         }
         View::Confirm(action) => {
             lines.push(Line::styled(action_label(action), emphasis(WARNING)));
@@ -383,24 +396,21 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
                 _ => {
                     if let Some(item) = panel.item(panel.selected) {
                         let undo = matches!(action, MemoryAction::Undo { .. });
-                        if let Item::Update(update) = item
-                            && let Some(change) = &update.change
-                        {
-                            lines.push(Line::raw(scope(change.edit.scope)));
+                        if let Item::Update(update) = item {
+                            lines.push(Line::raw(scope(update.change.edit.scope)));
                         }
                         lines.extend(item.details(undo));
                     }
                 }
             }
-            if !matches!(
-                action,
-                MemoryAction::Reject { .. } | MemoryAction::Retry { .. }
-            ) {
-                lines.insert(
-                    1,
-                    Line::raw("Affects future requests. Already sent context cannot be recalled."),
-                );
-            }
+            let effect = match action {
+                MemoryAction::Reject { .. } => "Dismiss this suggestion without changing notes.",
+                MemoryAction::Edit { before: None, .. } => {
+                    "New notes are supplied when a new context starts."
+                }
+                _ => "Already sent context cannot be recalled.",
+            };
+            lines.insert(1, Line::raw(effect));
             footer.push("Enter Confirm · PgUp/Dn Details · Esc Back".into());
         }
     }

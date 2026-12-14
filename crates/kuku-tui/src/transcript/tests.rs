@@ -1327,3 +1327,26 @@ fn old_question_reply_explains_its_origin_across_turns_without_copying_adjacent_
         "{view}"
     );
 }
+
+#[test]
+fn memory_permission_denial_and_tool_errors_remain_visible() {
+    for (status, reason) in [
+        ("blocked", "permission denied"),
+        ("error", "source changed"),
+    ] {
+        let mut transcript = Transcript::default();
+        for entry in [
+            json!({"id":1, "agent":"main", "turn":1, "type":"tool_call",
+                   "tool_call_id":"edit", "tool":"update_memory", "args":{"text":"Include p50"}}),
+            json!({"id":2, "agent":"main", "turn":1, "type":"tool_result",
+                   "tool_call_id":"edit", "status":status, "summary":reason}),
+        ] {
+            transcript.apply(serde_json::from_value(entry).unwrap(), None);
+        }
+        let view = rows(&mut transcript).join("\n");
+        assert!(
+            view.contains("Update memory") && view.contains(reason) && view.contains(status),
+            "{view}"
+        );
+    }
+}

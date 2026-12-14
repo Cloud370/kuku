@@ -770,6 +770,14 @@ impl App {
                 self.refresh_memory_view();
                 self.refresh_approvals();
             }
+            Update::MemoryDocuments(selection, ticket, result) => {
+                if selection == self.selection()
+                    && let Some(Modal::Memory(panel)) = &mut self.modal
+                    && panel.ticket == ticket
+                {
+                    panel.documents = Some(result.map_err(|error| error.to_string()));
+                }
+            }
             Update::PendingApprovals(selection, result) => {
                 self.approvals_loaded(selection, result);
             }

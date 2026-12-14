@@ -380,9 +380,6 @@ async fn requested_session(
 }
 
 fn run_input(args: &RunArgs) -> Result<(String, AgentConfig), Box<dyn std::error::Error>> {
-    if args.learn && args.agent != "main" {
-        return Err("--learn requires the main Agent when creating a Session".into());
-    }
     let mut text = match args.prompt_file.as_deref() {
         Some(path) if path == Path::new("-") => {
             let mut text = String::new();
@@ -405,7 +402,6 @@ fn run_input(args: &RunArgs) -> Result<(String, AgentConfig), Box<dyn std::error
         })
     };
     let config = AgentConfig {
-        learn: args.learn,
         preset: args.preset.clone(),
         connection: args.connection.clone(),
         model: args.model.clone(),

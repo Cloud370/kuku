@@ -591,6 +591,76 @@ fn segment(agent: &str, system: &str) -> EventPayload {
 }
 
 #[test]
+fn checkpoint_reopen_keeps_a_correction_published_after_its_input_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut writer = EventStore::open(&path).unwrap();
+    let source = writer.append(segment("main", "initial")).unwrap();
+    let edit = writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.operation", "record":{"operation":"memory_updated", "address":"main",
+                "command":{"command_id":"edit"}, "updates":[{"id":"correction"}]}
+        })))
+        .unwrap();
+    let checkpoint = writer.append(segment("main", "checkpoint")).unwrap();
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.compaction_finished", "agent":"main", "status":"completed",
+            "segment":checkpoint.id, "context_head":0, "source_head":source.id
+        })))
+        .unwrap();
+    let mut cursor = ContextCursor::default();
+    cursor.refresh(&path, "main", 4096).unwrap();
+    assert_eq!(
+        cursor
+            .memory_updates()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        [edit.id]
+    );
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.step_prepared", "agent":"main", "segment":checkpoint.id,
+            "context_head":0, "source_head":edit.id
+        })))
+        .unwrap();
+    cursor.refresh(&path, "main", 4096).unwrap();
+    assert_eq!(0, cursor.memory_updates().count());
+}
+
+#[test]
+fn checkpoint_reopen_skips_usage_events_when_no_correction_was_pending() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut writer = EventStore::open(&path).unwrap();
+    let previous = writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.operation", "record":{"operation":"memory_updated", "address":"main",
+                "command":{"command_id":"edit"}, "updates":[{"id":"already supplied"}]}
+        })))
+        .unwrap();
+    for kind in ["runtime.compaction_started", "runtime.model_usage"] {
+        writer
+            .append(EventPayload::Unknown(json!({"kind":kind, "agent":"main"})))
+            .unwrap();
+    }
+    let checkpoint = writer.append(segment("main", "checkpoint")).unwrap();
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.compaction_finished", "agent":"main", "status":"completed",
+            "segment":checkpoint.id, "context_head":0, "source_head":previous.id
+        })))
+        .unwrap();
+    let mut cursor = ContextCursor::default();
+    cursor.refresh(&path, "main", 4096).unwrap();
+    assert_eq!(
+        2, cursor.events_read,
+        "only the segment and its confirmation"
+    );
+    assert_eq!(0, cursor.memory_updates().count());
+}
+
+#[test]
 fn prepared_boundary_requires_the_matching_complete_admission_batch() {
     for (head, source_head, succeeds) in [(2, 1, true), (1, 1, false), (2, 2, false)] {
         let directory = tempfile::tempdir().unwrap();

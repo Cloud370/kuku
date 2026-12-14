@@ -25,63 +25,62 @@ fn request_has_scoped_text(request: &httpmock::prelude::HttpMockRequest, text: &
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn memory_opt_in_preserves_run_metadata_and_exposes_the_review_in_events() {
+async fn foreground_memory_uses_an_ordinary_tool_round_and_records_one_change() {
     let mock = MockServer::start_async().await;
-    let provider = mock.mock(|when, then| {
-        when.method(Method::POST).path("/v1/messages");
-        then.status(200)
-            .body(kuku::test_support::anthropic_sse_response(json!({
-                "id":"fixture","type":"message","role":"assistant",
-                "content":[{"type":"text","text":r#"{"edits":[]}"#}],
-                "stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":4}
-            })));
-    });
+    let note = "Always include the median in project reports.";
+    mock_round(
+        &mock,
+        0,
+        json!([{"type":"tool_use", "id":"save", "name":"update_memory", "input":{
+            "text":note, "quote":note
+        }}]),
+        "tool_use",
+    );
+    mock_round(
+        &mock,
+        1,
+        json!([{"type":"text", "text":"Done."}]),
+        "end_turn",
+    );
     let workspace = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let config = config_file(home.path(), mock.port(), mock.port());
-    let run = |args: &[&str]| result(&invoke(workspace.path(), home.path(), &config, args));
-    let normal = run(&["--json", "First report"]);
-    assert_eq!(false, normal["config"]["learn"]);
-    let learned = run(&["--json", "--learn", "Always include the median in reports."]);
-    assert_eq!("completed", learned["status"]);
-    assert_eq!(true, learned["config"]["learn"]);
-    let service = LocalService::resolve(home.path(), Some(&config)).unwrap();
-    let client = kuku_client::Client::local(&service).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !client.service_status().await.unwrap().busy.is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let report = result(&invoke(
+        workspace.path(),
+        home.path(),
+        &config,
+        &["--json", note],
+    ));
+    assert_eq!("completed", report["status"]);
+    assert_eq!("Done.", report["response"]);
+    assert_eq!(2, report["usage"]["model_requests"]);
+    assert_eq!(20, report["usage"]["input_tokens"]);
+    assert_eq!(10, report["usage"]["output_tokens"]);
     stop_managed(home.path()).await;
-    provider.assert_hits(3);
     let events = Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
         .current_dir(workspace.path())
         .env("KUKU_HOME", home.path())
         .args([
             "events",
-            learned["session_id"].as_str().unwrap(),
+            report["session_id"].as_str().unwrap(),
             "--kind",
             "runtime.operation",
             "--search",
-            "memory_",
+            "memory_updated",
             "--json",
         ])
         .output()
         .unwrap();
     assert!(events.status.success());
     let events = json_lines(&events);
-    assert!(
-        events
-            .iter()
-            .any(|event| event["record"]["operation"] == "memory_learning")
-    );
-    assert!(
-        events
-            .iter()
-            .any(|event| event["record"]["operation"] == "memory_updated")
-    );
+    assert_eq!(1, events.len(), "{events:?}");
+    let record = &events[0]["record"];
+    assert_eq!("memory_updated", record["operation"]);
+    assert_eq!("main", record["address"]);
+    let update = &record["updates"][0];
+    assert_eq!("saved", update["status"]);
+    assert_eq!("project", update["change"]["edit"]["scope"]);
+    assert_eq!(note, update["change"]["edit"]["after"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

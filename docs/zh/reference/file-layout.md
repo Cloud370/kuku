@@ -39,7 +39,7 @@ $KUKU_HOME/p/code/my-app/
 └── sessions/
 ```
 
-`memory.md` 是可直接编辑的笔记。kuku 用 `memory.json` 保存依据和撤销信息，通过 `memory.lock` 协调写入。可选的 `memory.mode` 填写 `auto`、`suggest` 或 `off`，项目设置优先于用户目录设置。项目下的 `memory.mode.lock` 协调策略变更和自动写入。设置异常时暂停学习。删除笔记后，元数据和 Session 日志仍可能保留摘录，请按私密数据保管。[管理 Memory](../guides/manage-memory.md)
+`memory.md` 是可直接编辑的笔记。kuku 用 `memory.json` 保存依据和撤销信息，通过 `memory.lock` 协调写入。可选的 `memory.mode` 填写 `auto`、`suggest` 或 `off`，项目设置优先于用户目录设置。项目下的 `memory.mode.lock` 协调策略变更和 Agent 写入。设置异常时关闭 Agent 写入。删除笔记后，元数据和 Session 日志仍可能保留摘录，请按私密数据保管。[管理 Memory](../guides/manage-memory.md)
 
 ## Session Layout
 

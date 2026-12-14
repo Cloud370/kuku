@@ -46,7 +46,7 @@ kuku events SESSION_ID --limit 20 --json
 
 例如，`{"kind":"result","identity":{"agent":"reviewer","request":"r1","status":"completed"}}` 表示对 `r1` 的答复。Turn 完成后仍需核对实际工作。
 
-`runtime.operation` 中的提问操作包括 `question_requested`、`question_extended`、`question_waiting`、`question_replied` 和 `question_defaulted`。后续 `message.user` 接纳时保留来源。关联答复只展示一次。Memory 使用 `memory_learning`、`memory_updated` 和 `memory_mode`。检查更新内容可看到已保存的改动、建议和失败信息。
+`runtime.operation` 中的提问操作包括 `question_requested`、`question_extended`、`question_waiting`、`question_replied` 和 `question_defaulted`。后续 `message.user` 接纳时保留来源。关联答复只展示一次。Memory 使用 `memory_updated` 和 `memory_mode`。从 `memory_updated` 操作的 `record.updates` 查看已保存的改动和建议，从 `update_memory` 的工具结果查看操作失败。
 
 ## `runtime.model_retry` 载荷
 

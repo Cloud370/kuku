@@ -19,6 +19,7 @@ This page describes the default public Session tool surface used by CLI and serv
 | `edit_file` | `path`, `old_text`, `new_text` | `replace_all`, `expected_version`, `brief` | `edit` |
 | `write_file` | `path`, `content` | `expected_version`, `brief` | `edit` |
 | `remove_file` | `path` | `expected_version`, `brief` | `edit` |
+| `update_memory` | `text` and either `quote` or `source` | `before`, `scope`, `heading`, `suggest` | `session` |
 | `run_command` | `program` | `args`, `cwd`, `background`, `timeout`, `title` | `command` |
 | `run_js` | `code` | `background`, `timeout`, `title` | `execute` |
 | `list_jobs` | none | `before` | `session` |
@@ -27,7 +28,7 @@ This page describes the default public Session tool surface used by CLI and serv
 | `save_value` | `name` and either `output_id` or `value` | `replace` | `session` |
 | `list_values` | none | `prefix`, `after`, `limit` | `read` |
 
-Tool guidance follows the actual tool selection. Reply-only Agents receive no tool workflow. Collaboration instructions follow the available tools. [Memory](../how-it-works/memory.md) is managed separately from foreground tool calls. The optional `brief` on file edits and writes is a display label.
+Tool guidance follows the actual tool selection. Reply-only Agents receive no tool workflow. Collaboration instructions follow the available tools. The optional `brief` on file edits and writes is a display label.
 
 `view_image` and user image attachments are available on built-in Chat Completions, Messages, and DeepSeek Responses routes when the selected model declares image input. The tool accepts a workspace PNG or JPEG up to 1 MiB and applies the same path authorization as file reads. Model requests include up to four distinct recent tool images that fit the remaining request byte budget after attachments, newest first. In Chat Completions, tool results remain text; the corresponding images are labeled with their tool call and sent directly after that batch of results. In Messages, a tool image is an image block inside the corresponding tool result. Prefer viewing available images directly when the task depends on visual details. A tool result whose image is omitted still names the snapshot and reports file metadata. Each Agent's prompt states its active input and output modalities and whether it can use `view_image`. A route without image support sends text and states why; the Agent must not guess the contents. [Chat Completions image input](https://api-docs.deepseek.com/guides/vision/) · [DeepSeek Responses image input](https://api-docs.deepseek.com/guides/responses_api/#image-input)
 
@@ -38,6 +39,22 @@ Conditional skill tools:
 - `use_skill(skill_name)`
 
 Use `list_skills` or `search_skills` for discovery and `use_skill` for instructions and the Skill directory. Read its references with normal file tools. [Skill resources](skill-format.md#skill-resources)
+
+## `update_memory`
+
+The host can enable this direct Session tool for `main`. It changes one [Memory](../how-it-works/memory.md) item at a time.
+
+| Argument | Meaning |
+|---|---|
+| `text` | A single-line item without the Markdown list marker. Use explicit `null` with `before` and a direct user `quote` to delete. |
+| `before` | Exact text of a previously observed item for a replacement or deletion. The item must be uniquely identifiable. |
+| `scope` | `project` by default. `global` requires a `quote` expressing cross-project intent. |
+| `heading` | Optional section title without a Markdown heading marker. |
+| `quote` | Exact excerpt of direct user input or a recorded answer admitted to the current Turn. |
+| `source` | Project-relative path verified by `read_file` in the current Turn, or by an Agent in the same workspace whose delegated result was admitted to this Turn. Use for project findings. The file version must still match the read. |
+| `suggest` | Set `true` to propose the change for review. Project policy can require suggestions. |
+
+Supply exactly one of `quote` and `source` to identify the supporting evidence. The runtime checks source and scope before making changes. Editing or deleting a handwritten entry requires a direct user request. A successful tool result reports `saved`, `suggested` or `unchanged` in `structured.status`. A save or suggestion includes `id`, `scope`, `before` and `text`. [Permissions](../how-it-works/permissions.md#memory)
 
 ## Session Coordination Tools
 

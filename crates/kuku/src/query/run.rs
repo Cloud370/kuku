@@ -751,7 +751,6 @@ impl Run {
             (Some("host denied tool action"), source)
         } else {
             super::provider::ensure_resolved(&mut pending)?;
-            super::runtime_tools::validate_prepared(&pending, &queued)?;
             let rejection =
                 super::runtime_tools::check_approved(&pending, &queued, &waiting.request.source)?;
             (

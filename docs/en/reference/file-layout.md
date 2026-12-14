@@ -39,7 +39,7 @@ $KUKU_HOME/p/code/my-app/
 └── sessions/
 ```
 
-`memory.md` contains the editable notes. kuku keeps evidence and undo information in `memory.json` and coordinates writes with `memory.lock`. The optional `memory.mode` contains `auto`, `suggest` or `off`. A project setting takes precedence over the home setting. The project’s `memory.mode.lock` coordinates policy changes with background writes. An unreadable setting turns learning off. Treat metadata and Session logs as private because they can retain excerpts after a note is removed. [Manage Memory](../guides/manage-memory.md)
+`memory.md` contains the editable notes. kuku keeps evidence and undo information in `memory.json` and coordinates writes with `memory.lock`. The optional `memory.mode` contains `auto`, `suggest` or `off`. A project setting takes precedence over the home setting. The project’s `memory.mode.lock` coordinates policy changes with Agent writes. An unreadable setting disables Agent writes. Treat metadata and Session logs as private because they can retain excerpts after a note is removed. [Manage Memory](../guides/manage-memory.md)
 
 ## Session layout
 

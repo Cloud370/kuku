@@ -383,7 +383,7 @@ async fn assert_prepared_handoff_after_rewind(target_before_handoff: bool, expec
     let mut cursor = crate::context::runtime::ContextCursor::default();
     cursor.after = rewind.id;
     cursor.handoff = Some(handoff);
-    cursor.segment = Some(segment);
+    cursor.segment = Some(segment.into());
     cursor.observe(rewind, "main", 1024 * 1024).unwrap();
     assert!(cursor.segment.is_none());
     assert_eq!(expect_summary, cursor.handoff.is_some());

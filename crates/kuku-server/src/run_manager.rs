@@ -149,7 +149,7 @@ impl RunManager {
         }
     }
 
-    /// Return identities of active Session commands, executions, Jobs, learning and cleanup.
+    /// Return identities of active Session commands, executions, Jobs and cleanup.
     pub fn active_run_ids(&self) -> Vec<String> {
         let slots = self.inner.slots.lock().unwrap();
         let mut ids = Vec::new();
@@ -170,13 +170,6 @@ impl RunManager {
                         slot.workspace.display()
                     )
                 }));
-                if session.is_learning() {
-                    ids.push(format!(
-                        "{} (memory learning in {})",
-                        slot.session_id,
-                        slot.workspace.display()
-                    ));
-                }
             }
             if slot.active_operation.load(Ordering::Relaxed) && ids.len() == seen {
                 ids.push(format!("{} (Session operation)", slot.session_id));
@@ -365,11 +358,11 @@ impl RunManager {
         let mut open = slot.open.lock().await;
         let _operation = SessionOperation::begin(&slot.active_operation);
         let result = if let Some(entry) = open.as_ref() {
-            if !entry.session.active_executions().is_empty() || entry.has_background_work() {
+            if !entry.session.active_executions().is_empty() || entry.session.has_active_jobs() {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
                     "session_busy",
-                    "Session has active execution, Jobs, memory learning, or cleanup",
+                    "Session has active execution, Jobs, or cleanup",
                 ));
             }
             let closed = entry.session.close().await;
@@ -444,8 +437,7 @@ impl RunManager {
         result
     }
 
-    /// Reopen a Session with interrupted reviews or timed questions before
-    /// returning its first snapshot.
+    /// Reopen a Session with timed questions before returning its first snapshot.
     pub(crate) async fn restore_session(
         &self,
         path: &Path,
@@ -506,7 +498,7 @@ impl RunManager {
                     break;
                 }
                 let entry = open.as_mut().expect("live Session monitor");
-                let busy = entry.release_idle_permits() || entry.has_background_work();
+                let busy = entry.release_idle_permits() || entry.session.has_active_jobs();
                 let mut next_check = busy.then_some(RELEASE_INTERVAL);
                 let mut permit = reserved.take();
                 let mut needs_permit = false;
@@ -645,11 +637,6 @@ impl RunManager {
 }
 
 impl OpenSession {
-    // Keep the writer open without reserving a foreground execution permit.
-    fn has_background_work(&self) -> bool {
-        self.session.has_active_jobs() || self.session.is_learning()
-    }
-
     // A delegated worker starts inside the sender's execution allowance. Its
     // continuation must not compete with that same sender waiting for the result.
     // Check both ends of every admitted request in one snapshot. Queued tasks,

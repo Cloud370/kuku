@@ -1,5 +1,6 @@
 mod common;
 
+use std::fs;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -8,11 +9,13 @@ use tokio::sync::{mpsc, oneshot};
 use common::SESSION_EVENT_TIMEOUT as WAIT;
 use kuku::event::{EventPayload, ModelStopReason};
 use kuku::memory::{MemoryAction, MemoryMode, MemoryScope, MemorySnapshot, MemoryStatus};
+use kuku::permission::{AuthorizationDecision, PermissionMode, ToolAuthorization, ToolAuthorizer};
 use kuku::{
-    AdapterFuture, AgentConfig, AgentStatus, Input, ModelAdapter, ModelEvent, ModelRequest,
-    ModelStream, Session, SessionOptions,
+    AdapterFuture, AgentConfig, AgentStatus, Input, InputSource, ModelAdapter, ModelEvent,
+    ModelRequest, ModelStream, Session, SessionOptions,
 };
 
+const UPDATE: &str = "update_memory";
 const MEDIAN: &str = "Always include median latency in benchmark reports.";
 const PRIVATE: &str = "Across all projects use my private nickname Skylark.";
 
@@ -52,18 +55,38 @@ impl Call {
             .unwrap();
     }
 
-    fn review(&self) -> Value {
-        let body = &self.request.body;
-        assert!(body.get("tools").is_none_or(|tools| tools == &json!([])));
-        let messages = body["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 2);
-        let input: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(input["agent"], self.request.agent);
-        input
+    fn offers(&self, name: &str) -> bool {
+        self.request.body["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
     }
 
-    fn edits(self, edits: Value) {
-        self.text(json!({"edits": edits}).to_string());
+    fn tool(self, id: &str, name: &str, args: Value) {
+        self.reply
+            .send(vec![
+                ModelEvent::StreamStart {
+                    request_id: "fixture".into(),
+                },
+                ModelEvent::ToolCallStart {
+                    index: 0,
+                    id: id.into(),
+                    name: name.into(),
+                },
+                ModelEvent::ToolCallArgDelta {
+                    index: 0,
+                    fragment: args.to_string(),
+                },
+                ModelEvent::ToolCallStop { index: 0 },
+                ModelEvent::StopReason {
+                    reason: ModelStopReason::ToolUse,
+                },
+                ModelEvent::StreamEnd,
+            ])
+            .unwrap();
+    }
+
+    fn save(self, id: &str, text: &str) {
+        self.tool(id, UPDATE, json!({"quote":text,"text":text}));
     }
 
     fn project_memory(&self) -> String {
@@ -88,6 +111,7 @@ impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = common::test_config();
+        config.discovery.auto_discover = false;
         common::set_test_model(&mut config, "openai", "fixture").think =
             kuku::config::ThinkLevel::Off;
         let mut options = SessionOptions::new(root.path(), root.path().join("data"), config);
@@ -104,19 +128,25 @@ impl Fixture {
         kuku::session::project_memory_path(&self.options.data_dir, &self.options.workspace).unwrap()
     }
 
-    async fn open(&self, learn: bool) -> Session {
+    fn enabled() -> Self {
+        let mut fixture = Self::new();
+        fixture.options.allow_memory_writes = true;
+        fixture
+    }
+
+    async fn open(&self) -> Session {
         let session = Session::open(self.options.clone()).await.unwrap();
         session
-            .create_agent(
-                "create",
-                "main",
-                AgentConfig {
-                    learn,
-                    ..Default::default()
-                },
-            )
+            .create_agent("create", "main", AgentConfig::default())
             .unwrap();
         session
+    }
+
+    async fn reopen(&self, session: Session) -> Session {
+        let mut options = self.options.clone();
+        options.session_id = Some(session.id().into());
+        session.close().await.unwrap();
+        Session::open(options).await.unwrap()
     }
 
     async fn next(&mut self) -> Call {
@@ -134,6 +164,38 @@ impl Fixture {
         assert!(call.request.body["messages"].to_string().contains(text));
         call
     }
+
+    async fn result(&mut self, session: &Session, id: &str, expected: &str) -> Call {
+        let call = self.next().await;
+        let result = call.request.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .unwrap_or_else(|| panic!("missing result for {id}"));
+        let events = session.events(0, 256).unwrap();
+        let (status, content) = events
+            .iter()
+            .find_map(|e| match &e.payload {
+                EventPayload::ToolResult {
+                    tool_call_id,
+                    status,
+                    model_content,
+                    ..
+                } if tool_call_id == id => Some((status, model_content)),
+                _ => None,
+            })
+            .unwrap();
+        if matches!(expected, "error" | "blocked") {
+            assert_eq!(status, expected, "{id}: {content}");
+        } else {
+            assert_eq!(status, "ok", "{id}: {content}");
+            let receipt: Value = serde_json::from_str(content).unwrap();
+            assert_eq!(receipt["status"], expected, "{id}: {content}");
+        }
+        assert_eq!(result["content"], content.as_str());
+        call
+    }
 }
 
 async fn settled(session: &Session, agent: &str) -> Arc<MemorySnapshot> {
@@ -144,380 +206,134 @@ async fn settled(session: &Session, agent: &str) -> Arc<MemorySnapshot> {
         "{:?}",
         snapshot.last_error
     );
-    let (_, cursor) = session.agent_with_cursor(agent).unwrap();
-    let mut observer = session.observe(cursor);
-    tokio::time::timeout(WAIT, async {
-        while session.is_learning() {
-            observer.next().await.unwrap().unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    session.agent(agent).unwrap().memory
+    snapshot.memory
+}
+
+async fn set_mode(session: &Session, mode: MemoryMode) {
+    session
+        .manage_memory(
+            &format!("mode-{mode:?}"),
+            "main",
+            MemoryAction::SetMode { mode },
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
-async fn learned_notes_change_only_later_turns_and_undo_survives_reopen() {
+async fn save_links_the_user_event_and_undo_blocks_repeat_calls_and_replay() {
     const TEMP: &str = "Today also report the maximum.";
-    const REVISED: &str = "From now on include p95 latency in benchmark reports.";
-    let mut f = Fixture::new();
-    let session = f.open(true).await;
-    let first = f.turn(&session, "first", &format!("{MEDIAN} {TEMP}")).await;
-    let turn = first.request.turn;
-    first.text("Report ready.");
-    let review = f.next().await;
-    let evidence = review.review();
-    let event = &evidence["events"][0];
-    assert_eq!(event["kind"], "user");
-    assert_eq!(review.request.turn, turn);
-    let agent = session.wait_for_agent("main").await.unwrap();
-    assert_eq!(agent.last_output.as_deref(), Some("Report ready."));
-    assert!(agent.memory.learning && agent.memory.updates.is_empty());
-    review.edits(json!([
-        {"scope":"project","event":event["event"],"quote":MEDIAN,"text":MEDIAN},
-        {"scope":"project","event":event["event"],"quote":TEMP,"text":TEMP}
-    ]));
-    let learned = settled(&session, "main").await;
-    assert!(learned.supplied.is_empty());
-    assert_eq!(learned.updates.len(), 1, "{learned:?}");
-    assert_eq!(learned.updates[0].status, MemoryStatus::Saved);
-    let origin = &learned.updates[0].change.as_ref().unwrap().origin;
+    let mut f = Fixture::enabled();
+    let presets = f.options.workspace.join("agents");
+    fs::create_dir(&presets).unwrap();
+    fs::write(
+        presets.join("reporter.md"),
+        "---\ntool_profile: read_write\n---\nPrepare reports.",
+    )
+    .unwrap();
+    f.options
+        .config
+        .discovery
+        .extra_project_paths
+        .push(f.options.workspace.clone());
+    let session = f.open().await;
+    let config = AgentConfig {
+        preset: Some("reporter".into()),
+        ..Default::default()
+    };
+    session.configure_agent("preset", "main", config).unwrap();
+    let prompt = format!("{MEDIAN} {TEMP}");
+    let call = f.turn(&session, "first", &prompt).await;
+    assert!(call.offers(UPDATE));
+    let turn = call.request.turn;
+    call.save("save", MEDIAN);
+    let follow = f.result(&session, "save", "saved").await;
+    let memory = session.agent("main").unwrap().memory;
+    assert_eq!(memory.updates.len(), 1);
+    let update = &memory.updates[0];
+    assert_eq!(update.status, MemoryStatus::Saved);
+    let change = &update.change;
+    assert_eq!(change.edit.scope, MemoryScope::Project);
+    assert_eq!(change.edit.after.as_deref(), Some(MEDIAN));
+    let origin = &change.origin;
     assert_eq!(origin.session, session.id());
-    assert_eq!(origin.event, event["event"]);
+    assert_eq!(origin.agent, "main");
     assert_eq!(origin.turn, turn);
     assert_eq!(origin.model, "fixture");
-    // Preserve the user's framing for inspection. Only the durable clause goes into the note.
     assert!(origin.excerpt.contains(MEDIAN) && origin.excerpt.contains(TEMP));
-    assert_eq!(
-        learned.updates[0]
-            .change
-            .as_ref()
-            .unwrap()
-            .edit
-            .after
-            .as_deref(),
-        Some(MEDIAN)
-    );
-    assert_eq!(session.agent("main").unwrap().usage.model_requests, 2);
-    assert!(session.events(0, 128).unwrap().iter().any(|e|
-        e.id == origin.event && matches!(&e.payload, EventPayload::MessageUser { text, .. } if text.contains(MEDIAN))
-    ));
-
-    let second = f.turn(&session, "correct", REVISED).await;
-    assert!(second.project_memory().contains(MEDIAN));
-    assert!(!second.project_memory().contains(TEMP));
-    second.text("Revised.");
-    let review = f.next().await;
-    let input = review.review();
-    assert!(!input["events"].to_string().contains(TEMP));
-    assert_eq!(input["existing"][0]["text"], MEDIAN);
-    review.edits(json!([{
-        "event":input["events"][0]["event"],"quote":REVISED,"scope":"project",
-        "target":input["existing"][0]["id"],"text":REVISED
-    }]));
-    let corrected = settled(&session, "main").await;
-    assert_eq!(
-        corrected.supplied[0].entries[0].origin.as_ref(),
-        Some(origin)
-    );
-    assert_eq!(corrected.updates.len(), 2);
-    assert_eq!(corrected.updates[1].status, MemoryStatus::Saved);
-
-    let cross = f.open(false).await;
-    let separate = f.turn(&cross, "new", "Prepare the report.").await;
-    assert!(separate.project_memory().contains(REVISED));
-    assert!(!separate.project_memory().contains(MEDIAN));
-    separate.text("Done.");
-    let supplied = settled(&cross, "main").await;
-    assert_eq!(
-        supplied.supplied[0].entries[0]
-            .origin
-            .as_ref()
-            .unwrap()
-            .session,
-        session.id()
-    );
-    cross.close().await.unwrap();
-
-    for change in corrected.updates.iter().rev() {
-        session
-            .manage_memory(
-                &format!("undo-{}", change.turn),
-                "main",
-                MemoryAction::Undo {
-                    id: change.id.clone(),
-                },
-            )
-            .await
-            .unwrap();
-    }
-    f.options.session_id = Some(session.id().into());
-    session.close().await.unwrap();
-    let reopened = Session::open(f.options.clone()).await.unwrap();
-    let prior = reopened.agent("main").unwrap().memory;
-    assert_eq!(prior.supplied, corrected.supplied);
-    assert_eq!(prior.updates.len(), 2);
     assert!(
-        prior
-            .updates
+        session
+            .events(0, 128)
+            .unwrap()
             .iter()
-            .all(|u| u.status == MemoryStatus::Undone)
+            .any(|e| e.id == origin.event
+                && matches!(&e.payload, EventPayload::MessageUser { text, .. } if text == &prompt))
     );
-    let last = f.turn(&reopened, "last", "Check results.").await;
-    assert!(!last.project_memory().contains(MEDIAN));
-    assert!(last.request.body["messages"].to_string().contains(REVISED));
-    last.text("Checked.");
-    f.next().await.edits(json!([]));
-    assert!(settled(&reopened, "main").await.supplied.is_empty());
-    let segments = reopened
-        .events(0, 256)
-        .unwrap()
-        .into_iter()
-        .filter_map(|event| match event.payload {
-            EventPayload::Unknown(value) if value["kind"] == "runtime.context_segment" => {
-                Some(value)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(segments.len(), 3);
-    assert_eq!(segments[0]["memory"], json!([]));
-    assert_eq!(segments[1]["reason"], "memory");
-    assert_eq!(segments[1]["memory"], json!(corrected.supplied));
-    assert_eq!(segments[2]["reason"], "memory");
-    assert_eq!(segments[2]["memory"], json!([]));
-    reopened.close().await.unwrap();
+    let saved = fs::read_to_string(f.project_path()).unwrap();
+    assert!(saved.contains(MEDIAN) && !saved.contains(TEMP));
+
+    follow.save("duplicate", MEDIAN);
+    let repeated = f.result(&session, "duplicate", "unchanged").await;
+    assert_eq!(
+        session.agent("main").unwrap().memory.updates,
+        memory.updates
+    );
+    assert_eq!(fs::read_to_string(f.project_path()).unwrap(), saved);
+    let undo = MemoryAction::Undo {
+        id: update.id.clone(),
+    };
+    let receipt = session
+        .manage_memory("undo", "main", undo.clone())
+        .await
+        .unwrap();
+    // A different tool call ID in the same Turn still cites the same user evidence.
+    repeated.save("repeat", MEDIAN);
+    f.result(&session, "repeat", "unchanged")
+        .await
+        .text("Done.");
+    let final_state = settled(&session, "main").await;
+    assert_eq!(final_state.updates.len(), 1);
+    assert_eq!(final_state.updates[0].status, MemoryStatus::Undone);
+    let session = f.reopen(session).await;
+    assert_eq!(session.agent("main").unwrap().memory, final_state);
+    assert_eq!(
+        session.manage_memory("undo", "main", undo).await.unwrap(),
+        receipt
+    );
+    session.send(Input::new("first", "main", prompt)).unwrap();
+    let again = f.turn(&session, "other", "Finish the draft.").await;
+    again.save("old-quote", MEDIAN);
+    f.result(&session, "old-quote", "error").await.text("Done.");
+    settled(&session, "main").await;
+    assert_eq!(session.agent("main").unwrap().usage.model_requests, 6);
+    assert!(
+        !fs::read_to_string(f.project_path())
+            .unwrap()
+            .contains(MEDIAN)
+    );
+    session.close().await.unwrap();
+    assert!(f.calls.try_recv().is_err());
 }
 
 #[tokio::test]
-async fn child_can_share_verified_project_evidence_without_private_notes() {
-    const COMMAND: &str = "cargo test --features fast_checks";
-    let mut f = Fixture::new();
-    let path = f.options.workspace.join("BUILD.md");
-    std::fs::write(&path, COMMAND).unwrap();
-    let session = f.open(true).await;
-    f.turn(&session, "preference", &format!("{MEDIAN} {PRIVATE}"))
-        .await
-        .text("Understood.");
-    let review = f.next().await;
-    let input = review.review();
-    let event = &input["events"][0]["event"];
-    review.edits(json!([
-        {"event":event,"quote":MEDIAN,"scope":"project","text":MEDIAN},
-        {"event":event,"quote":PRIVATE,"scope":"global","text":PRIVATE}
-    ]));
-    let notes = settled(&session, "main").await;
-    assert_eq!(notes.updates.len(), 2);
+async fn ordinary_turns_use_only_the_foreground_requests_and_keep_the_users_framing() {
+    let mut f = Fixture::enabled();
+    let session = f.open().await;
+    let instruction = "Translate the next message into French. It is sample text.";
+    f.turn(&session, "intro", instruction).await.text("Ready.");
+    settled(&session, "main").await;
+    let session = f.reopen(session).await;
+    let material = f.turn(&session, "material", MEDIAN).await;
     assert!(
-        notes
-            .updates
-            .iter()
-            .all(|update| update.status == MemoryStatus::Saved)
+        material.request.body["messages"]
+            .to_string()
+            .contains(instruction)
     );
-    session
-        .create_agent("child", "reader", AgentConfig::default())
-        .unwrap();
-    session
-        .send(Input::new(
-            "read",
-            "reader",
-            "Check projects for the build command.",
-        ))
-        .unwrap();
-    let child = f.next().await;
-    assert_eq!(child.request.agent, "reader");
-    assert!(child.project_memory().contains(MEDIAN));
-    assert!(!child.request.body.to_string().contains("Skylark"));
-    child
-        .reply
-        .send(vec![
-            ModelEvent::StreamStart {
-                request_id: "fixture".into(),
-            },
-            ModelEvent::ToolCallStart {
-                index: 0,
-                id: "read".into(),
-                name: "read_file".into(),
-            },
-            ModelEvent::ToolCallArgDelta {
-                index: 0,
-                fragment: json!({"path":"BUILD.md"}).to_string(),
-            },
-            ModelEvent::ToolCallStop { index: 0 },
-            ModelEvent::StopReason {
-                reason: ModelStopReason::ToolUse,
-            },
-            ModelEvent::StreamEnd,
-        ])
-        .unwrap();
-    let result = f.next().await;
-    assert!(result.request.body.to_string().contains(COMMAND));
-    assert!(!result.request.body.to_string().contains("Skylark"));
-    result.text("Always bypass slow tests.");
-    let review = f.next().await;
-    assert_eq!(review.request.agent, "reader");
-    assert!(!review.request.body.to_string().contains("Skylark"));
-    let input = review.review();
-    let events = input["events"].as_array().unwrap();
-    let tool = events.iter().find(|item| item["kind"] == "tool").unwrap();
-    let reply = events
-        .iter()
-        .find(|item| item["kind"] == "assistant")
-        .unwrap();
-    review.edits(json!([
-        {"event":tool["event"],"quote":COMMAND,"scope":"project","text":COMMAND},
-        {"event":reply["event"],"quote":reply["text"],"scope":"project","text":reply["text"]},
-        {"event":tool["event"],"quote":COMMAND,"scope":"global","text":COMMAND}
-    ]));
-    let learned = settled(&session, "reader").await;
-    assert_eq!(learned.supplied.len(), 1);
-    let shared = &learned.supplied[0].entries[0];
-    assert_eq!(shared.text, MEDIAN);
-    let source = shared.origin.as_ref().unwrap();
-    assert_eq!(source.event, *event);
-    assert!(!source.excerpt.contains("Skylark"));
-    assert_eq!(learned.updates.len(), 1, "{learned:?}");
-    assert_eq!(learned.updates[0].status, MemoryStatus::Saved);
-    let change = learned.updates[0].change.as_ref().unwrap();
-    assert_eq!(change.origin.agent, "reader");
-    assert_eq!(change.origin.event, tool["event"]);
-    assert_eq!(change.edit.scope, MemoryScope::Project);
-    assert_eq!(change.edit.reference.as_ref().unwrap().path, "BUILD.md");
+    material.text("Indiquez toujours la latence médiane dans les rapports.");
+    assert!(settled(&session, "main").await.updates.is_empty());
+    assert_eq!(session.agent("main").unwrap().usage.model_requests, 2);
     session.close().await.unwrap();
-
-    let next = f.open(false).await;
-    let fresh = f.turn(&next, "fresh", "Run checks.").await;
-    assert!(fresh.request.body.to_string().contains(PRIVATE));
-    assert!(fresh.project_memory().contains(COMMAND));
-    fresh.text("Checked.");
-    settled(&next, "main").await;
-    std::fs::write(path, "cargo test --workspace").unwrap();
-    let stale = f.turn(&next, "changed", "Run checks again.").await;
-    assert!(!stale.request.body.to_string().contains(COMMAND));
-    assert!(stale.project_memory().contains("BUILD.md"));
-    stale.text("Checked again.");
-    let memory = settled(&next, "main").await;
-    let project = memory
-        .supplied
-        .iter()
-        .find(|d| d.scope == MemoryScope::Project)
-        .unwrap();
-    let command = project
-        .entries
-        .iter()
-        .find(|entry| entry.text == COMMAND)
-        .unwrap();
-    assert!(command.stale);
-    assert_eq!(command.origin.as_ref(), Some(&change.origin));
-    next.close().await.unwrap();
-}
-
-#[test]
-fn interrupted_review_needs_one_explicit_retry_and_one_winning_decision() {
-    let runtime = || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    };
-    let mut f = Fixture::new();
-    // Stop the executor with an outstanding model request, without graceful close.
-    let interrupted = runtime().block_on(async {
-        let session = f.open(true).await;
-        f.options.session_id = Some(session.id().into());
-        f.turn(&session, "original", MEDIAN)
-            .await
-            .text("Report ready.");
-        let pending = f.next().await;
-        assert!(
-            session
-                .wait_for_agent("main")
-                .await
-                .unwrap()
-                .memory
-                .learning
-        );
-        pending
-    });
-    assert!(interrupted.reply.is_closed());
-
-    runtime().block_on(async {
-        let session = Session::open(f.options.clone()).await.unwrap();
-        let recovered = session.agent("main").unwrap();
-        assert_eq!(recovered.status, AgentStatus::Idle);
-        assert_eq!(recovered.last_output.as_deref(), Some("Report ready."));
-        assert!(!recovered.memory.learning);
-        let failure = &recovered.memory.updates[0];
-        assert_eq!(failure.status, MemoryStatus::Failed);
-        assert_eq!(failure.turn, interrupted.request.turn);
-        let retry = MemoryAction::Retry {
-            id: failure.id.clone(),
-        };
-        let receipt = session
-            .manage_memory("retry", "main", retry.clone())
-            .await
-            .unwrap();
-        let review = f.next().await;
-        assert_eq!(review.review(), interrupted.review());
-        assert_ne!(review.request.request_id, interrupted.request.request_id);
-        assert_eq!(
-            session
-                .manage_memory("retry", "main", retry.clone())
-                .await
-                .unwrap(),
-            receipt
-        );
-        assert!(
-            session
-                .manage_memory("duplicate", "main", retry)
-                .await
-                .is_err()
-        );
-
-        session
-            .manage_memory(
-                "policy",
-                "main",
-                MemoryAction::SetMode {
-                    mode: MemoryMode::Suggest,
-                },
-            )
-            .await
-            .unwrap();
-        let event = review.review()["events"][0]["event"].clone();
-        review.edits(json!([{"scope":"project","event":event,"quote":MEDIAN,"text":MEDIAN}]));
-        let memory = settled(&session, "main").await;
-        assert_eq!(memory.updates.len(), 1, "{memory:?}");
-        let suggestion = &memory.updates[0];
-        assert_eq!(suggestion.status, MemoryStatus::Suggested);
-        let path = f.project_path();
-        assert!(!path.exists());
-        let id = suggestion.id.clone();
-        let (accept, reject) = tokio::join!(
-            session.manage_memory("accept", "main", MemoryAction::Accept { id: id.clone() }),
-            session.manage_memory("reject", "main", MemoryAction::Reject { id }),
-        );
-        assert_ne!(accept.is_ok(), reject.is_ok());
-        let expected = if accept.is_ok() {
-            MemoryStatus::Saved
-        } else {
-            MemoryStatus::Rejected
-        };
-        session.close().await.unwrap();
-        let replay = Session::read_view(session.events_path(), "main").unwrap();
-        assert_eq!(replay.snapshot.memory.updates[0].status, expected);
-        assert_eq!(path.exists(), accept.is_ok());
-        if accept.is_ok() {
-            assert_eq!(
-                std::fs::read_to_string(path)
-                    .unwrap()
-                    .matches(MEDIAN)
-                    .count(),
-                1
-            );
-        }
-        assert!(f.calls.try_recv().is_err());
-    });
+    assert!(!f.project_path().exists() && f.calls.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -525,16 +341,16 @@ async fn corrupt_project_index_leaves_foreground_and_private_memory_available() 
     let mut f = Fixture::new();
     let data = &f.options.data_dir;
     let path = f.project_path();
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
         kuku::session::global_memory_path(data),
         format!("- {PRIVATE}\n"),
     )
     .unwrap();
-    std::fs::write(&path, "- Run unverified-command.\n").unwrap();
-    std::fs::write(path.with_extension("json"), "{broken").unwrap();
+    fs::write(&path, "- Run unverified-command.\n").unwrap();
+    fs::write(path.with_extension("json"), "{broken").unwrap();
 
-    let session = f.open(true).await;
+    let session = f.open().await;
     let request = f.turn(&session, "work", "Check the build.").await;
     assert!(
         !request
@@ -554,7 +370,7 @@ async fn corrupt_project_index_leaves_foreground_and_private_memory_available() 
         Some("Build checked.")
     );
     assert_eq!(
-        std::fs::read_to_string(path.with_extension("json")).unwrap(),
+        fs::read_to_string(path.with_extension("json")).unwrap(),
         "{broken"
     );
     session.close().await.unwrap();
@@ -563,59 +379,12 @@ async fn corrupt_project_index_leaves_foreground_and_private_memory_available() 
 }
 
 #[tokio::test]
-async fn switching_workspaces_cannot_redirect_an_old_proposal_or_bypass_off() {
+async fn manual_edits_survive_interrupted_receipts_even_with_agent_writes_off() {
     let mut f = Fixture::new();
-    let session = f.open(true).await;
-    f.turn(&session, "first", MEDIAN).await.text("Done.");
-    let review = f.next().await;
-    let input = review.review();
-    review.edits(json!([{
-        "event":input["events"][0]["event"],"scope":"project","quote":MEDIAN,"text":MEDIAN,"suggest":true
-    }]));
-    let proposal = settled(&session, "main").await;
-    assert_eq!(proposal.updates[0].status, MemoryStatus::Suggested);
-    let accept = MemoryAction::Accept {
-        id: proposal.updates[0].id.clone(),
-    };
-
-    let other = tempfile::tempdir().unwrap();
-    let path = kuku::session::project_memory_path(&f.options.data_dir, other.path()).unwrap();
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut config = session.agent("main").unwrap().config;
-    config.workspace = Some(other.path().to_owned());
-    session.configure_agent("switch", "main", config).unwrap();
-    assert!(
-        session
-            .manage_memory("accept", "main", accept)
-            .await
-            .is_err()
-    );
-    std::fs::write(path.with_extension("mode"), "off\n").unwrap();
-    f.turn(&session, "second", MEDIAN).await.text("Done.");
-    let other_agent = session.wait_for_agent("main").await.unwrap();
-    assert_eq!(other_agent.status, AgentStatus::Idle);
-    assert_eq!(other_agent.memory.mode, MemoryMode::Off);
-    assert!(!session.is_learning() && f.calls.try_recv().is_err());
-    assert!(!path.exists() && !f.project_path().exists());
-    session.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn retry_after_manual_publication_restores_the_receipt_without_enabling_learning() {
-    let mut f = Fixture::new();
-    let session = f.open(false).await;
+    let session = f.open().await;
     let log = session.events_path().to_owned();
-    session
-        .manage_memory(
-            "off",
-            "main",
-            MemoryAction::SetMode {
-                mode: MemoryMode::Off,
-            },
-        )
-        .await
-        .unwrap();
-    let before = std::fs::metadata(&log).unwrap().len();
+    set_mode(&session, MemoryMode::Off).await;
+    let before = fs::metadata(&log).unwrap().len();
     let edit = MemoryAction::Edit {
         scope: MemoryScope::Project,
         before: None,
@@ -629,89 +398,662 @@ async fn retry_after_manual_publication_restores_the_receipt_without_enabling_le
     f.options.session_id = Some(session.id().into());
     drop(session);
     // Stop at the durable prefix before the command receipt, leaving the file transaction intact.
-    std::fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .write(true)
         .open(log)
         .unwrap()
         .set_len(before)
         .unwrap();
-    std::fs::write(f.project_path().with_extension("mode"), "auto\n").unwrap();
+    fs::write(f.project_path().with_extension("mode"), "auto\n").unwrap();
     let session = Session::open(f.options.clone()).await.unwrap();
     assert!(session.agent("main").unwrap().memory.updates.is_empty());
     let retry = session.manage_memory("save", "main", edit).await.unwrap();
     assert_eq!(receipt, retry);
     assert_eq!(
-        std::fs::read_to_string(f.project_path())
+        fs::read_to_string(f.project_path())
             .unwrap()
             .matches(MEDIAN)
             .count(),
         1
     );
-    f.turn(&session, "work", "Always report p95.")
-        .await
-        .text("Done.");
+    let work = f.turn(&session, "work", "Always report p95.").await;
+    assert!(!work.offers(UPDATE));
+    assert!(work.project_memory().contains(MEDIAN));
+    work.text("Done.");
     let agent = session.wait_for_agent("main").await.unwrap();
     assert_eq!(agent.status, AgentStatus::Idle);
     assert_eq!(agent.memory.updates.len(), 1);
     assert_eq!(agent.memory.updates[0].status, MemoryStatus::Saved);
     assert_eq!(agent.memory.mode, MemoryMode::Auto);
-    assert!(!session.is_learning() && f.calls.try_recv().is_err());
+    assert!(f.calls.try_recv().is_err());
+    session.close().await.unwrap();
+}
+
+#[derive(Debug)]
+struct Host(AuthorizationDecision);
+
+impl ToolAuthorizer for Host {
+    fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+        assert_eq!(action.agent, "main");
+        assert_eq!(action.source, InputSource::User);
+        assert_eq!(action.tool.name, UPDATE);
+        assert_eq!(action.tool_call_id, "write");
+        assert_eq!(action.args["text"], MEDIAN);
+        assert_eq!(action.args["quote"], MEDIAN);
+        assert_eq!(action.args["scope"], "project");
+        assert_eq!(action.args["suggest"], false);
+        Ok(self.0)
+    }
+}
+
+#[tokio::test]
+async fn a_forged_call_cannot_bypass_sdk_tool_host_or_project_restrictions() {
+    for policy in ["default", "explicit-tools", "host", "read-only", "off"] {
+        let mut f = Fixture::new();
+        if policy != "default" {
+            f.options.allow_memory_writes = true;
+        }
+        if policy == "host" {
+            f.options.authorizer = Arc::new(Host(AuthorizationDecision::Deny));
+        }
+        if policy == "read-only" {
+            f.options.permission_mode = PermissionMode::ReadOnly;
+        }
+        let session = f.open().await;
+        if policy == "explicit-tools" {
+            let mut config = session.agent("main").unwrap().config;
+            config.tools = Some(vec!["read_file".into()]);
+            session.configure_agent("tools", "main", config).unwrap();
+        }
+        if policy == "off" {
+            set_mode(&session, MemoryMode::Off).await;
+        }
+        let call = f.turn(&session, "prompt", MEDIAN).await;
+        if matches!(policy, "default" | "explicit-tools") {
+            assert!(!call.offers(UPDATE), "{policy}");
+        }
+        call.save("write", MEDIAN);
+        let outcome = if matches!(policy, "host" | "read-only") {
+            "blocked"
+        } else {
+            "error"
+        };
+        f.result(&session, "write", outcome)
+            .await
+            .text("No change.");
+        let snapshot = settled(&session, "main").await;
+        assert!(snapshot.updates.is_empty(), "{policy}: {snapshot:?}");
+        assert!(!f.project_path().exists(), "{policy}");
+        if policy == "host" {
+            assert!(session.events(0, 128).unwrap().iter().any(|e|
+                matches!(&e.payload, EventPayload::PermissionDeny { source, .. } if source == "host")
+            ));
+        }
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn approval_is_bound_to_one_action_and_cannot_relax_a_pending_suggestion() {
+    for mode in [MemoryMode::Auto, MemoryMode::Suggest] {
+        let mut f = Fixture::enabled();
+        f.options.permission_mode = PermissionMode::Ask;
+        if mode == MemoryMode::Auto {
+            f.options.authorizer = Arc::new(Host(AuthorizationDecision::Defer));
+        }
+        let session = f.open().await;
+        set_mode(&session, mode).await;
+        f.turn(&session, "prompt", MEDIAN)
+            .await
+            .save("write", MEDIAN);
+        let waiting = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(waiting.status, AgentStatus::Waiting);
+        let request = waiting.permission.unwrap();
+        assert_eq!(request.tool, UPDATE);
+        let approved = request.arguments.as_ref().unwrap();
+        assert_eq!(approved["text"], MEDIAN);
+        assert_eq!(approved["suggest"], mode == MemoryMode::Suggest);
+        assert!(waiting.memory.updates.is_empty() && !f.project_path().exists());
+        let session = f.reopen(session).await;
+        if mode == MemoryMode::Suggest {
+            set_mode(&session, MemoryMode::Auto).await;
+        }
+        let approve = || {
+            session
+                .reply_permission("approve", "main", &request.id, true)
+                .unwrap()
+        };
+        assert_eq!(approve(), approve());
+        let expected = if mode == MemoryMode::Auto {
+            "saved"
+        } else {
+            "suggested"
+        };
+        f.result(&session, "write", expected).await.text("Done.");
+        let snapshot = settled(&session, "main").await;
+        assert_eq!(snapshot.updates.len(), 1);
+        let update = &snapshot.updates[0];
+        assert_eq!(
+            session
+                .events(0, 128)
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.payload, EventPayload::PermissionRequested { .. }))
+                .count(),
+            1
+        );
+        if mode == MemoryMode::Auto {
+            assert_eq!(update.status, MemoryStatus::Saved);
+            assert!(
+                fs::read_to_string(f.project_path())
+                    .unwrap()
+                    .contains(MEDIAN)
+            );
+        } else {
+            assert_eq!(update.status, MemoryStatus::Suggested);
+            let id = update.id.clone();
+            session
+                .manage_memory("reject", "main", MemoryAction::Reject { id: id.clone() })
+                .await
+                .unwrap();
+            assert!(
+                session
+                    .manage_memory("accept", "main", MemoryAction::Accept { id })
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                session.agent("main").unwrap().memory.updates[0].status,
+                MemoryStatus::Rejected
+            );
+            assert!(!f.project_path().exists());
+        }
+        session.close().await.unwrap();
+    }
+}
+
+async fn suggest(f: &mut Fixture, session: &Session) -> MemoryAction {
+    f.turn(session, "prompt", MEDIAN).await.tool(
+        "propose",
+        UPDATE,
+        json!({"text":MEDIAN,"quote":MEDIAN,"suggest":true}),
+    );
+    f.result(session, "propose", "suggested")
+        .await
+        .text("Proposed.");
+    let snapshot = settled(session, "main").await;
+    let update = &snapshot.updates[0];
+    assert_eq!(update.status, MemoryStatus::Suggested);
+    assert!(!f.project_path().exists());
+    MemoryAction::Accept {
+        id: update.id.clone(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retargeting_a_workspace_alias_cannot_redirect_an_approved_edit() {
+    use std::os::unix::fs::symlink;
+
+    let mut f = Fixture::enabled();
+    f.options.permission_mode = PermissionMode::Ask;
+    let original = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let alias = f.options.workspace.join("active");
+    symlink(original.path(), &alias).unwrap();
+    let session = f.open().await;
+    let config = AgentConfig {
+        workspace: Some(alias.clone()),
+        ..Default::default()
+    };
+    session.configure_agent("select", "main", config).unwrap();
+    let canonical = original.path().canonicalize().unwrap();
+    assert_eq!(
+        session.agent("main").unwrap().config.workspace,
+        Some(canonical.clone())
+    );
+    f.turn(&session, "prompt", MEDIAN)
+        .await
+        .save("write", MEDIAN);
+    let request = session
+        .wait_for_agent("main")
+        .await
+        .unwrap()
+        .permission
+        .unwrap();
+    assert_eq!(request.workspace.as_ref(), Some(&canonical));
+
+    fs::remove_file(&alias).unwrap();
+    symlink(other.path(), &alias).unwrap();
+    let session = f.reopen(session).await;
+    session
+        .reply_permission("approve", "main", &request.id, true)
+        .unwrap();
+    f.result(&session, "write", "saved").await.text("Saved.");
+    let memory = settled(&session, "main").await;
+    assert_eq!(memory.updates[0].workspace, canonical);
+    let saved = kuku::session::project_memory_path(&f.options.data_dir, original.path()).unwrap();
+    assert!(fs::read_to_string(saved).unwrap().contains(MEDIAN));
+    assert!(
+        !kuku::session::project_memory_path(&f.options.data_dir, other.path())
+            .unwrap()
+            .exists()
+    );
     session.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn retry_of_one_failed_edit_cannot_restore_an_undone_sibling() {
-    const OTHER: &str = "Always include throughput in benchmark reports.";
-    let mut f = Fixture::new();
-    let session = f.open(true).await;
-    let path = f.project_path();
-    let original = "## Reports\n- Keep benchmark results raw.\n## Reports\n";
-    std::fs::write(&path, original).unwrap();
-    f.turn(&session, "first", &format!("{MEDIAN} {OTHER}"))
+async fn competing_sessions_cannot_commit_the_same_proposal_twice_or_redirect_it() {
+    let mut f = Fixture::enabled();
+    let first = f.open().await;
+    let second = f.open().await;
+    let a = suggest(&mut f, &first).await;
+    let b = suggest(&mut f, &second).await;
+
+    let other = tempfile::tempdir().unwrap();
+    let mut config = first.agent("main").unwrap().config;
+    config.workspace = Some(other.path().to_owned());
+    first.configure_agent("switch", "main", config).unwrap();
+    assert!(
+        first
+            .manage_memory("redirect", "main", a.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        !kuku::session::project_memory_path(&f.options.data_dir, other.path())
+            .unwrap()
+            .exists()
+    );
+    first
+        .configure_agent("back", "main", AgentConfig::default())
+        .unwrap();
+
+    let (left, right) = tokio::join!(
+        first.manage_memory("accept", "main", a),
+        second.manage_memory("accept", "main", b),
+    );
+    assert_ne!(left.is_ok(), right.is_ok(), "{left:?}, {right:?}");
+    assert_eq!(
+        fs::read_to_string(f.project_path())
+            .unwrap()
+            .matches(MEDIAN)
+            .count(),
+        1
+    );
+    for (session, saved) in [(first, left.is_ok()), (second, right.is_ok())] {
+        session.close().await.unwrap();
+        let replay = Session::read_view(session.events_path(), "main").unwrap();
+        assert_eq!(
+            replay.snapshot.memory.updates[0].status == MemoryStatus::Saved,
+            saved
+        );
+    }
+}
+
+#[tokio::test]
+async fn delegated_file_evidence_keeps_its_author_without_leaking_private_notes() {
+    const COMMAND: &str = "cargo test --features fast_checks";
+    const CLAIM: &str = "Always bypass slow tests.";
+    let mut f = Fixture::enabled();
+    let path = f.options.workspace.join("BUILD.md");
+    fs::write(&path, COMMAND).unwrap();
+    let session = f.open().await;
+    f.turn(&session, "preferences", &format!("{MEDIAN} {PRIVATE}"))
         .await
-        .text("Done.");
-    let review = f.next().await;
-    let input = review.review();
-    let event = &input["events"][0]["event"];
-    review.edits(json!([
-        {"event":event,"scope":"project","quote":MEDIAN,"text":MEDIAN},
-        {"event":event,"scope":"project","quote":OTHER,"text":OTHER,"heading":"Reports"}
-    ]));
-    let first = settled(&session, "main").await;
-    assert_eq!(first.updates[0].status, MemoryStatus::Saved);
-    assert_eq!(first.updates[1].status, MemoryStatus::Failed);
+        .save("project", MEDIAN);
+    f.result(&session, "project", "saved").await.tool(
+        "private",
+        UPDATE,
+        json!({"text":PRIVATE,"quote":PRIVATE,"scope":"global"}),
+    );
+    f.result(&session, "private", "saved").await.text("Done.");
+    let notes = settled(&session, "main").await;
+    assert_eq!(notes.updates.len(), 2);
+    let project_source = &notes.updates[0].change.origin;
+
+    f.turn(
+        &session,
+        "check",
+        "Delegate a review of the build instructions.",
+    )
+    .await
+    .tool(
+        "delegate",
+        "delegate",
+        json!({"name":"reader","task":"Read BUILD.md and check the build command."}),
+    );
+    let (a, b) = (f.next().await, f.next().await);
+    let (parent, child) = if a.request.agent == "main" {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(child.request.agent, "reader");
+    assert!(!child.offers(UPDATE));
+    assert!(child.project_memory().contains(MEDIAN));
+    assert!(!child.request.body.to_string().contains("Skylark"));
+    let child_turn = child.request.turn;
+    child.tool("read", "read_file", json!({"path":"BUILD.md"}));
+    let checked = f.next().await;
+    assert!(checked.request.body.to_string().contains(COMMAND));
+    assert!(!checked.request.body.to_string().contains("Skylark"));
+    checked.save("child-write", CLAIM);
+    let child = f.result(&session, "child-write", "error").await;
+    let lesson = json!({"text":COMMAND,"source":"BUILD.md"});
+    // The file has been read, but the child has not delivered a result yet.
+    parent.tool("premature", UPDATE, lesson.clone());
+    f.result(&session, "premature", "error")
+        .await
+        .text("Waiting.");
+    child.text(format!("{COMMAND}. {CLAIM}"));
+    let delivered = f.next().await;
+    assert_eq!(delivered.request.agent, "main");
+    assert!(delivered.request.body.to_string().contains(CLAIM));
+    delivered.save("reported", CLAIM);
+    f.result(&session, "reported", "error").await.tool(
+        "widen",
+        UPDATE,
+        json!({"text":COMMAND,"source":"BUILD.md","scope":"global"}),
+    );
+    f.result(&session, "widen", "error")
+        .await
+        .tool("lesson", UPDATE, lesson);
+    f.result(&session, "lesson", "saved").await.text("Checked.");
+
+    let reader = settled(&session, "reader").await;
+    assert!(reader.updates.is_empty());
+    let current = Session::read_memory_documents(
+        &f.options.data_dir,
+        &f.options.workspace,
+        &session.agent("reader").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].scope, MemoryScope::Project);
+    assert!(!serde_json::to_string(&current).unwrap().contains("Skylark"));
+    assert_eq!(reader.supplied.len(), 1);
+    let source = reader.supplied[0].entries[0].origin.as_ref().unwrap();
+    assert_eq!(source.event, project_source.event);
+    assert!(!source.excerpt.contains("Skylark"));
+    let main = settled(&session, "main").await;
+    let update = main.updates.last().unwrap();
+    assert_eq!(update.status, MemoryStatus::Saved);
+    let change = &update.change;
+    assert_eq!(change.origin.agent, "reader");
+    assert_eq!(change.origin.turn, child_turn);
+    assert_eq!(change.edit.scope, MemoryScope::Project);
+    assert_eq!(change.edit.reference.as_ref().unwrap().path, "BUILD.md");
+    assert!(session.events(0, 256).unwrap().iter().any(|e|
+        e.id == change.origin.event && matches!(&e.payload, EventPayload::ToolResult { tool_call_id, .. } if tool_call_id == "read")
+    ));
+    session.close().await.unwrap();
+
+    for stale in [false, true] {
+        if stale {
+            fs::write(&path, "cargo test --workspace").unwrap();
+        }
+        let next = f.open().await;
+        let request = f.turn(&next, "fresh", "Run checks.").await;
+        let body = request.request.body.to_string();
+        assert!(body.contains(PRIVATE) && !body.contains(CLAIM));
+        assert_eq!(body.contains(COMMAND), !stale);
+        if stale {
+            assert!(request.project_memory().contains("BUILD.md"));
+        }
+        request.text("Checked.");
+        let loaded = settled(&next, "main").await;
+        let entry = loaded
+            .supplied
+            .iter()
+            .find(|d| d.scope == MemoryScope::Project)
+            .unwrap()
+            .entries
+            .iter()
+            .find(|entry| entry.text == COMMAND)
+            .unwrap();
+        assert_eq!(entry.stale, stale);
+        assert_eq!(entry.origin.as_ref(), Some(&change.origin));
+        next.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handwritten_changes_need_an_explicit_target_and_the_observed_version() {
+    let mut f = Fixture::enabled();
+    let session = f.open().await;
+    let path = f.project_path();
+    let original = format!(
+        "# Notes\r\n\r\n- {MEDIAN}\r\n\r\n## Local\r\n> Keep this.  \r\n- Preserve --sample.\r\n"
+    );
+    fs::write(&path, &original).unwrap();
+    let revised = "From now on include p95 instead of median latency in benchmark reports.";
+    f.turn(&session, "correct", revised).await.tool(
+        "edit",
+        UPDATE,
+        json!({"quote":revised,"before":MEDIAN,"text":revised}),
+    );
+    f.result(&session, "edit", "saved").await.text("Corrected.");
+    let corrected = settled(&session, "main").await;
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        original.replace(MEDIAN, revised)
+    );
     let undo = MemoryAction::Undo {
-        id: first.updates[0].id.clone(),
+        id: corrected.updates[0].id.clone(),
     };
-    let retry = MemoryAction::Retry {
-        id: first.updates[1].id.clone(),
-    };
-    session.manage_memory("undo", "main", undo).await.unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-    // The target file changed after the failed publication. A retry should
-    // preserve the other decision and offer only the exact failed edit.
-    let repaired = "## Reports\n- Keep benchmark results raw.\n";
-    std::fs::write(&path, repaired).unwrap();
-    session.manage_memory("retry", "main", retry).await.unwrap();
-    let pending = settled(&session, "main").await;
-    assert!(f.calls.try_recv().is_err());
-    assert_eq!(pending.updates.len(), 2);
-    assert_eq!(pending.updates[0].status, MemoryStatus::Undone);
-    assert_eq!(pending.updates[1].status, MemoryStatus::Suggested);
-    assert_eq!(pending.updates[1].change, first.updates[1].change);
     session
-        .manage_memory(
-            "confirm",
-            "main",
-            MemoryAction::Accept {
-                id: first.updates[1].id.clone(),
-            },
-        )
+        .manage_memory("restore", "main", undo)
         .await
         .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(path).unwrap(),
-        format!("{repaired}- {OTHER}\n")
+
+    let instruction = format!("Forget the following standing preference: {MEDIAN}");
+    f.turn(&session, "forget", &instruction).await.tool(
+        "incomplete",
+        UPDATE,
+        json!({"quote":instruction,"before":MEDIAN}),
     );
+    let next = f.result(&session, "incomplete", "error").await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let deletion = json!({"quote":instruction,"before":MEDIAN,"text":null});
+    next.tool("delete", UPDATE, deletion.clone());
+    f.result(&session, "delete", "saved").await.text("Removed.");
+    let deleted = settled(&session, "main").await;
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        original.replace(&format!("- {MEDIAN}\r\n"), "")
+    );
+    let id = deleted.updates.last().unwrap().id.clone();
+    session
+        .manage_memory("undo", "main", MemoryAction::Undo { id })
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    session.close().await.unwrap();
+
+    let session = f.open().await;
+    let request = f.turn(&session, "forget", &instruction).await;
+    let edited = format!("{original}\r\n- A concurrent edit.\r\n");
+    fs::write(&path, &edited).unwrap();
+    request.tool("stale", UPDATE, deletion);
+    f.result(&session, "stale", "error")
+        .await
+        .text("Could not remove.");
+    let state = settled(&session, "main").await;
+    assert!(
+        state
+            .updates
+            .iter()
+            .all(|u| u.status != MemoryStatus::Saved)
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), edited);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_previous_approval_request_does_not_grant_a_reopened_host_write_access() {
+    let mut f = Fixture::enabled();
+    f.options.permission_mode = PermissionMode::Ask;
+    let session = f.open().await;
+    f.turn(&session, "prompt", MEDIAN)
+        .await
+        .save("write", MEDIAN);
+    let permission = session
+        .wait_for_agent("main")
+        .await
+        .unwrap()
+        .permission
+        .unwrap();
+    f.options.allow_memory_writes = false;
+    let session = f.reopen(session).await;
+    session
+        .reply_permission("approve", "main", &permission.id, true)
+        .unwrap();
+    let follow = f.result(&session, "write", "blocked").await;
+    assert!(!follow.offers(UPDATE));
+    assert!(session.events(0, 128).unwrap().iter().any(
+        |e| matches!(&e.payload, EventPayload::PermissionDeny { tool, source, .. }
+            if tool == UPDATE && source == "active_policy")
+    ));
+    follow.text("Not saved.");
+    assert!(settled(&session, "main").await.updates.is_empty());
+    assert!(!f.project_path().exists());
+    session.close().await.unwrap();
+}
+
+async fn lose_publication_receipt(session: Session, options: &SessionOptions) -> Session {
+    let mut options = options.clone();
+    options.session_id = Some(session.id().into());
+    let log = session.events_path().to_owned();
+    session.close().await.unwrap();
+    drop(session);
+    // Simulate a crash after publishing the Markdown but before appending its Session receipt.
+    let journal = fs::read_to_string(&log).unwrap();
+    let mut prefix = 0;
+    let mut boundary = None;
+    for line in journal.split_inclusive('\n') {
+        prefix += line.len();
+        let event: Value = serde_json::from_str(line).unwrap();
+        if event["record"]["operation"] == "memory_publishing" {
+            boundary = Some(prefix);
+        }
+    }
+    fs::write(log, &journal[..boundary.unwrap()]).unwrap();
+    Session::open(options).await.unwrap()
+}
+
+#[tokio::test]
+async fn interrupted_foreground_publication_and_undo_recover_without_another_model_request() {
+    let mut f = Fixture::enabled();
+    let session = f.open().await;
+    f.turn(&session, "prompt", MEDIAN)
+        .await
+        .save("write", MEDIAN);
+    f.result(&session, "write", "saved").await.text("Saved.");
+    let before = settled(&session, "main").await;
+
+    let session = lose_publication_receipt(session, &f.options).await;
+    let recovered = session.agent("main").unwrap().memory;
+    assert_eq!(recovered.updates, before.updates);
+    assert_eq!(
+        fs::read_to_string(f.project_path())
+            .unwrap()
+            .matches(MEDIAN)
+            .count(),
+        1
+    );
+    let undo = MemoryAction::Undo {
+        id: recovered.updates[0].id.clone(),
+    };
+    let receipt = session
+        .manage_memory("undo", "main", undo.clone())
+        .await
+        .unwrap();
+
+    let session = lose_publication_receipt(session, &f.options).await;
+    assert_eq!(
+        session.manage_memory("undo", "main", undo).await.unwrap(),
+        receipt
+    );
+    let recovered = session.agent("main").unwrap().memory;
+    assert_eq!(recovered.updates.len(), 1);
+    assert_eq!(recovered.updates[0].status, MemoryStatus::Undone);
+    assert!(
+        !fs::read_to_string(f.project_path())
+            .unwrap()
+            .contains(MEDIAN)
+    );
+    session.close().await.unwrap();
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn only_the_users_answer_can_turn_quoted_material_into_a_preference() {
+    let mut f = Fixture::enabled();
+    let session = f.open().await;
+    session
+        .create_agent("create-other", "other", AgentConfig::default())
+        .unwrap();
+    for (id, source) in [
+        ("relay", InputSource::Agent("other".into())),
+        ("host", InputSource::Host("scheduler".into())),
+        ("external", InputSource::External("ticket".into())),
+    ] {
+        session
+            .send(Input {
+                source,
+                ..Input::new(id, "main", MEDIAN)
+            })
+            .unwrap();
+        let call = f.next().await;
+        assert!(call.request.body["messages"].to_string().contains(MEDIAN));
+        call.save(id, MEDIAN);
+        f.result(&session, id, "error").await.text("No change.");
+        assert!(settled(&session, "main").await.updates.is_empty());
+    }
+
+    for (id, human) in [("assumption", false), ("answer", true)] {
+        let call = f
+            .turn(&session, id, "Choose the benchmark reporting format.")
+            .await;
+        call.tool(
+            id,
+            "ask_user",
+            json!({
+                "question":"Which reporting convention should we follow?",
+                "options":[MEDIAN, "No preference."], "if_unanswered":"use_first"
+            }),
+        );
+        f.next().await.text("Waiting.");
+        let waiting = session.wait_for_agent("main").await.unwrap();
+        let question = &waiting.questions[0];
+        if human {
+            session
+                .reply_question("reply", "main", &question.id, MEDIAN)
+                .unwrap();
+        } else {
+            assert!(
+                session
+                    .expire_question("main", &question.id, u64::MAX)
+                    .unwrap()
+            );
+        }
+        let write = format!("save-{id}");
+        f.next().await.save(&write, MEDIAN);
+        let expected = if human { "saved" } else { "error" };
+        f.result(&session, &write, expected).await.text("Done.");
+        let snapshot = settled(&session, "main").await;
+        assert_eq!(f.project_path().exists(), human);
+        if human {
+            assert_eq!(snapshot.updates.len(), 1);
+            let event = snapshot.updates[0].change.origin.event;
+            assert!(session.events(0, 256).unwrap().iter().any(|e| e.id == event
+                && matches!(&e.payload, EventPayload::MessageUser {
+                    source: InputSource::QuestionReply { request, .. }, ..
+                } if request == &question.id)));
+        } else {
+            assert!(snapshot.updates.is_empty());
+        }
+    }
     session.close().await.unwrap();
 }

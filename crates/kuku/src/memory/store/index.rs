@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
-use crate::memory::MemoryChange;
+use crate::memory::{MemoryChange, MemoryReference};
 use crate::tool::builtin::common::{
     IoLimit, LimitedReader, Publication, StableFile, WorkspaceCommitError, content_hash,
     publish_file,
@@ -24,6 +24,7 @@ const INDEX_LIMIT: usize = 4 * 1024 * 1024;
 pub(super) struct Revision {
     pub change: MemoryChange,
     pub previous: Option<String>,
+    pub before: String,
     pub inverse: Patch,
     pub version: String,
 }
@@ -44,7 +45,7 @@ struct Pending {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Receipt {
     Saved(Box<Revision>),
-    Undone,
+    Undone(Option<MemoryReference>),
     Skipped,
 }
 
@@ -83,9 +84,11 @@ impl Index {
                 self.receipts.insert(id, Receipt::Saved(record));
             }
             Action::Undo(id) => {
-                let Some(Receipt::Saved(record)) = self.receipts.insert(id, Receipt::Undone) else {
+                let Some(Receipt::Saved(record)) = self.receipts.remove(&id) else {
                     return Err(invalid("missing memory revision for undo"));
                 };
+                self.receipts
+                    .insert(id, Receipt::Undone(record.change.edit.reference));
                 if let Some(text) = &record.change.edit.after {
                     self.active.remove(&content_hash(text.as_bytes()));
                 }
@@ -99,7 +102,7 @@ impl Index {
 }
 
 pub(super) struct Snapshot {
-    _lock: Option<File>,
+    _lock: Option<Lock>,
     path: PathBuf,
     exists: bool,
     pub raw: String,
@@ -119,7 +122,7 @@ impl Snapshot {
             match lock_options().open(&lock_path) {
                 Ok(file) => {
                     file.try_lock_shared().map_err(io::Error::from)?;
-                    Some(file)
+                    Some(Lock(file))
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
@@ -175,20 +178,19 @@ impl Snapshot {
         self.index.receipts.get(id)
     }
 
-    pub fn saved(&self) -> impl Iterator<Item = &MemoryChange> {
-        self.index
-            .receipts
-            .values()
-            .filter_map(|receipt| match receipt {
-                Receipt::Saved(record) => Some(&record.change),
-                Receipt::Undone | Receipt::Skipped => None,
-            })
+    // Two Agents may describe the same observation differently. Exact replays
+    // match the receipt ID. Reusing the evidence with new wording needs review.
+    pub fn used_source(&self, source: &MemoryReference) -> bool {
+        self.index.receipts.values().any(|receipt| match receipt {
+            Receipt::Saved(record) => record.change.edit.reference.as_ref() == Some(source),
+            Receipt::Undone(reference) => reference.as_ref() == Some(source),
+            Receipt::Skipped => false,
+        })
     }
 
-    pub fn skip(&mut self, id: &str) -> Result<bool> {
+    pub fn skip(&mut self, id: &str) -> Result<()> {
         self.index.receipts.insert(id.to_owned(), Receipt::Skipped);
-        self.save_index()?;
-        Ok(false)
+        self.save_index()
     }
 
     pub fn commit(&mut self, action: Action, updated: &str, max_bytes: usize) -> Result<bool> {
@@ -263,7 +265,17 @@ fn lock_options() -> OpenOptions {
     options
 }
 
-pub(super) fn exclusive_lock(path: &Path) -> Result<File> {
+pub(super) struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly retain the open file description after
+        // close. Release the lock at the end of the transaction in either case.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn exclusive_lock(path: &Path) -> Result<Lock> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("invalid memory path"))?;
@@ -276,7 +288,7 @@ pub(super) fn exclusive_lock(path: &Path) -> Result<File> {
     let start = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(Lock(file)),
             Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(1) => {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -304,6 +316,22 @@ fn commit_error(error: WorkspaceCommitError) -> crate::Error {
         }
         WorkspaceCommitError::WriteFailed(error) => error.into(),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_duplicate_descriptor_cannot_keep_a_finished_transaction_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.lock");
+    let lock = exclusive_lock(&path).unwrap();
+    let _inherited = lock.0.try_clone().unwrap();
+    let reader = File::open(&path).unwrap();
+    assert!(matches!(
+        reader.try_lock_shared(),
+        Err(TryLockError::WouldBlock)
+    ));
+    drop(lock);
+    reader.try_lock_shared().unwrap();
 }
 
 pub(super) fn read_optional(path: &Path, max_bytes: usize) -> io::Result<Option<String>> {

@@ -36,7 +36,12 @@ pub(super) fn model_history(messages: &[AdmittedMessage], turn: u64) -> Vec<Cano
         .collect()
 }
 
-pub(super) fn select_turns(messages: &mut Vec<AdmittedMessage>, through: u64, keep: usize) {
+pub(super) fn select_turns(
+    messages: &mut Vec<AdmittedMessage>,
+    through: u64,
+    keep: usize,
+    frozen_memory: bool,
+) {
     let retained = messages
         .iter()
         .filter(|message| message.turn <= through)
@@ -46,7 +51,12 @@ pub(super) fn select_turns(messages: &mut Vec<AdmittedMessage>, through: u64, ke
         .rev()
         .take(keep)
         .collect::<BTreeSet<_>>();
-    messages.retain(|message| message.turn > through || retained.contains(&message.turn));
+    let mut updates = super::memory::DiscardedTools::default();
+    messages.retain_mut(|message| {
+        message.turn > through
+            || retained.contains(&message.turn)
+            || (frozen_memory && updates.retain_correction(message))
+    });
 }
 
 pub(super) fn input_admissions(

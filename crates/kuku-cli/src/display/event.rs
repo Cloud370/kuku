@@ -1,47 +1,11 @@
 use kuku::event::{EventPayload, StoredEvent};
 
-pub(crate) fn event_conversation(payload: &EventPayload) -> Option<&str> {
-    match payload {
-        EventPayload::ToolCall { conversation, .. }
-        | EventPayload::ToolResult { conversation, .. } => conversation.as_deref(),
-        EventPayload::ModelResponse { conversation, .. }
-        | EventPayload::ModelError { conversation, .. }
-        | EventPayload::PromptSnapshot { conversation, .. }
-        | EventPayload::MessageUser { conversation, .. }
-        | EventPayload::MessageAssistant { conversation, .. }
-        | EventPayload::TurnStarted { conversation, .. }
-        | EventPayload::TurnCompleted { conversation, .. }
-        | EventPayload::TurnCancelled { conversation, .. }
-        | EventPayload::TurnInterrupted { conversation, .. }
-        | EventPayload::ModelRecovery { conversation, .. }
-        | EventPayload::ContextSkills { conversation, .. } => Some(conversation.as_str()),
-        EventPayload::Unknown(value) => value
-            .get("agent")
-            .and_then(|item| item.as_str())
-            .or_else(|| value.get("conversation").and_then(|item| item.as_str()))
-            .or_else(|| {
-                value
-                    .get("record")
-                    .and_then(|record| record.get("address"))
-                    .and_then(|item| item.as_str())
-            })
-            .or_else(|| {
-                value
-                    .get("record")
-                    .and_then(|record| record.get("input"))
-                    .and_then(|input| input.get("target"))
-                    .and_then(|item| item.as_str())
-            }),
-        _ => None,
-    }
-}
-
 fn is_session_envelope(payload: &EventPayload) -> bool {
     matches!(payload, EventPayload::SessionCreated { .. })
 }
 
 fn event_matches_conversation(payload: &EventPayload, conversation: &str) -> bool {
-    match event_conversation(payload) {
+    match payload.agent_address() {
         Some(value) => value == conversation,
         None => is_session_envelope(payload) || conversation == "main",
     }
@@ -220,7 +184,6 @@ fn render_unknown_event_details(value: &serde_json::Value, verbose: bool) -> Str
             let record = &value["record"];
             let agent = record["address"].as_str().unwrap_or("?");
             match record["operation"].as_str() {
-                Some("memory_learning") => format!("{agent}  memory_learning"),
                 Some("memory_mode") => {
                     format!(
                         "{agent}  memory_mode={}",
@@ -232,11 +195,6 @@ fn render_unknown_event_details(value: &serde_json::Value, verbose: bool) -> Str
                     for update in record["updates"].as_array().into_iter().flatten() {
                         let edit = &update["change"]["edit"];
                         let status = update["status"].as_str().unwrap_or("?");
-                        let summary = update["detail"]
-                            .as_str()
-                            .or_else(|| edit["after"].as_str())
-                            .or_else(|| edit["before"].as_str())
-                            .unwrap_or("");
                         details.push_str(&format!("  {status}"));
                         if let Some(scope) = edit["scope"].as_str() {
                             details.push_str(&format!(" ({scope})"));
@@ -244,9 +202,21 @@ fn render_unknown_event_details(value: &serde_json::Value, verbose: bool) -> Str
                         if verbose && let Some(id) = update["id"].as_str() {
                             details.push_str(&format!(" id={id}"));
                         }
-                        if !summary.is_empty() {
-                            details.push(' ');
-                            details.extend(summary.chars().filter(|c| !c.is_control()).take(80));
+                        let mut append = |prefix: &str, text: &str| {
+                            details.push_str(prefix);
+                            details.extend(text.chars().filter(|c| !c.is_control()).take(80));
+                        };
+                        match (edit["before"].as_str(), edit["after"].as_str()) {
+                            (Some(before), Some(after)) => {
+                                append(" ", before);
+                                append(" → ", after);
+                            }
+                            (Some(before), None) => append(" remove ", before),
+                            (None, Some(after)) => append(" ", after),
+                            (None, None) => {}
+                        }
+                        if verbose && let Some(reason) = update["detail"].as_str() {
+                            append(" · ", reason);
                         }
                     }
                     details
@@ -323,21 +293,26 @@ mod tests {
     use kuku::event::{EventPayload, StoredEvent};
 
     #[test]
-    fn memory_event_brief_distinguishes_saves_from_failures() {
+    fn memory_event_brief_distinguishes_saves_from_proposals_and_removals() {
         let event = StoredEvent {
             id: 5,
             payload: EventPayload::Unknown(serde_json::json!({
                 "kind":"runtime.operation",
                 "record":{"operation":"memory_updated","address":"main","updates":[
                     {"status":"saved","id":"a","change":{"edit":{"scope":"project","after":"Include median"}}},
-                    {"status":"failed","id":"b","detail":"Write failed"}
+                    {"status":"suggested","id":"b","detail":"Check preference",
+                     "change":{"edit":{"scope":"global","before":"Concise","after":"Detailed"}}},
+                    {"status":"saved","id":"c","change":{"edit":{"scope":"project","before":"Old note"}}}
                 ]}
             })),
         };
         let brief = render_event_brief(&event, false);
         assert!(brief.contains("main  memory_updated  saved (project) Include median"));
-        assert!(brief.contains("failed Write failed"));
-        assert!(render_event_brief(&event, true).contains("id=a"));
+        assert!(brief.contains("suggested (global) Concise → Detailed"));
+        assert!(brief.contains("saved (project) remove Old note"));
+        let verbose = render_event_brief(&event, true);
+        assert!(verbose.contains("id=a"));
+        assert!(verbose.contains("Check preference"));
     }
 
     #[test]

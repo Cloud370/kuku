@@ -13,6 +13,9 @@ use crate::{Error, Result};
 pub(crate) struct SegmentMark {
     pub(crate) id: u64,
     pub(crate) turn: Option<u64>,
+    /// An edit landed after the request selected its input and before this segment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_updates_after: Option<u64>,
     confirmed: u64,
     checkpoint: bool,
 }
@@ -121,6 +124,8 @@ impl JournalSummary {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct JournalIndex {
     pub(super) summary: JournalSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_memory_update: Option<u64>,
     agents: HashMap<String, AgentFacts>,
     rewinds: Vec<StoredEvent>,
     turn_owners: TurnOwnerIndex,
@@ -372,6 +377,7 @@ impl JournalIndex {
                     agent.candidate = Some(SegmentMark {
                         id,
                         turn: agent.turn,
+                        memory_updates_after: None,
                         confirmed: 0,
                         checkpoint: false,
                     });
@@ -390,6 +396,13 @@ impl JournalIndex {
                         .candidate
                         .filter(|segment| value["segment"] == segment.id)
                     {
+                        // A checkpoint normally has usage events between its input and
+                        // the successor. Seek back only if that gap can contain an edit.
+                        candidate.memory_updates_after =
+                            value["source_head"].as_u64().filter(|head| {
+                                *head < candidate.id - 1
+                                    && self.last_memory_update.is_some_and(|id| id > *head)
+                            });
                         candidate.checkpoint = checkpoint;
                         candidate.confirmed = id;
                         agent.confirmed_segments.push(candidate);
@@ -416,6 +429,7 @@ impl JournalIndex {
             return;
         };
         match operation {
+            "memory_updated" => self.last_memory_update = Some(id),
             "agent_created" | "agent_configured" => {
                 self.agent(address)
                     .remember_configuration(id, &record["config"]);

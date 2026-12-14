@@ -583,7 +583,14 @@ pub(crate) fn committed_frame(
         }
     }
     if let EventPayload::Unknown(payload) = &event.payload {
-        if kind == "runtime.operation" && payload["record"]["operation"] != "session_closed" {
+        // A publication intent reserves a file change. Refresh observers only
+        // once the corresponding memory_updated receipt is durable.
+        if kind == "runtime.operation"
+            && !matches!(
+                payload["record"]["operation"].as_str(),
+                Some("session_closed" | "memory_publishing")
+            )
+        {
             value["state_changed"] = json!(true);
             let record = &payload["record"];
             value["operation"] = record["operation"].clone();
@@ -935,6 +942,31 @@ mod retry_tests {
         assert_eq!(entry["command"]["exit_code"], 0);
         assert_eq!(entry["output_id"], "output-23");
         assert!(entry["command"].get("output_preview").is_none());
+    }
+
+    #[test]
+    fn memory_publication_advances_the_cursor_but_only_the_receipt_refreshes_the_view() {
+        let frame = |id, operation: &str| {
+            let event = StoredEvent {
+                id,
+                payload: EventPayload::Unknown(json!({
+                    "kind":"runtime.operation", "record":{"operation":operation,"address":"reviewer"}
+                })),
+            };
+            super::committed_frame(
+                &event,
+                Some("reviewer"),
+                false,
+                &TurnLookup::Closed(Arc::default()),
+            )
+        };
+        let intent = frame(10, "memory_publishing");
+        assert_eq!(10, intent["id"]);
+        assert_eq!("reviewer", intent["agent"]);
+        assert!(intent.get("state_changed").is_none());
+        let receipt = frame(11, "memory_updated");
+        assert_eq!("memory_updated", receipt["operation"]);
+        assert_eq!(true, receipt["state_changed"]);
     }
 
     #[test]

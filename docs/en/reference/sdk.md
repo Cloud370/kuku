@@ -74,7 +74,6 @@ Run `cargo run` to print the model's reply. An Agent without an explicit selecti
 | `extend_question(command_id, address, request_id, now_ms)` | Extend a pending timed question once before its deadline |
 | `expire_question(address, request_id, now_ms)` | Commit a due first-option assumption. Early or stale callbacks return `false` |
 | `manage_memory(command_id, address, action).await` | Submit a `kuku::memory::MemoryAction` and receive a durable receipt |
-| `is_learning()` | Check for outstanding reviews in this Session |
 | `cancel(address).await` / `close().await` | Await owned cleanup and durable settlement |
 | `cancel_execution(command_id, address, execution_id).await` | Stop the particular observed execution, await owned cleanup, and pause its queue |
 | `interrupt_execution(command_id, address, execution_id).await` | Interrupt the observed execution, then continue existing eligible queued inputs after successful cleanup; do not retry the interrupted Turn |
@@ -83,11 +82,13 @@ Run `cargo run` to print the model's reply. An Agent without an explicit selecti
 
 Use `AgentSnapshot.questions` to find open requests. An embedded host schedules [question timers](../how-it-works/sessions.md#waiting-and-replies), including after reopen. Read deadlines again after extensions and pass Unix milliseconds from the host clock. A reply uses the original Agent and request ID.
 
-Set `AgentConfig.learn = true` when creating `main` to opt the Session into [background learning](../how-it-works/memory.md). Read `AgentSnapshot.memory` for supplied documents, recent changes, project mode and activity. Read `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` for the current on-disk policy. Session close waits for outstanding reviews. Use the stable change ID for `Accept`, `Reject`, `Undo` or `Retry`, and the document version for `Edit`. [Wire fields](server-api.md)
+Set `SessionOptions.allow_memory_writes = true` to make [`update_memory`](tools.md#update_memory) available to `main` when selected by its tool configuration. It defaults to `false`. Permission mode, host authorization and project policy apply to the tool. Read `AgentSnapshot.memory` for supplied documents, recent updates and project mode. Read `Session::read_memory_documents(data_dir, workspace, &agent)` for the current on-disk documents and `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` for the on-disk policy. For user-directed management through `manage_memory`, use the stable change ID for `Accept`, `Reject` and `Undo`, and the document version for `Edit`. [Wire fields](server-api.md#memory-actions)
 
 The lower-level `Query` `Run` exposes host events through the non-exhaustive `UiEvent` and `ToolEvent` enums; keep a fallback match arm for each. `UiEvent` includes `ModelRequest` and `ModelRecovery`. `ModelRequest` carries the request ID and ordinal, while `ModelRecovery` carries request IDs and bounded retry information. See [Agent loop](../how-it-works/agent-loop.md) for their behavior.
 
 `SessionOptions::new(workspace, data_dir, config)` accepts resolved configuration. Options add Prompt assets, resource limits, and a host `ToolAuthorizer`. Set both `AgentConfig.connection` and `AgentConfig.model` for an explicit selection. With neither set, kuku uses the preset's pair if one is configured, then the Session default. Read the retained starting pair with `Session::default_model()`.
+
+When you supply an `AgentConfig.workspace`, kuku resolves it to an absolute path during configuration. Changing the target of a symbolic link later cannot redirect a pending approval.
 
 `AgentConfig` can also set a preset, reasoning effort, service tier, output tokens, instructions, working directory, and Skill options. `AgentConfig.tools` overrides the preset's tool selection. The resolved preset instructions, model pair, and tools are stored when creating or configuring the Agent. Later file edits take effect when the preset is applied again. [Session lifecycle and receipts](../how-it-works/sessions.md)
 

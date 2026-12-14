@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::json;
@@ -28,6 +29,7 @@ use super::types::PendingRun;
 mod admission;
 mod commit;
 mod compaction;
+mod memory;
 mod skill_catalog;
 
 use admission::{append_input_skills, model_history, select_turns};
@@ -40,7 +42,7 @@ pub(super) struct PreparedContext {
 
 #[derive(Clone)]
 pub(super) struct ContextCommit {
-    segment: FrozenSegment,
+    segment: Arc<FrozenSegment>,
     messages: Vec<AdmittedMessage>,
     source_head: u64,
     current_input: usize,
@@ -48,6 +50,7 @@ pub(super) struct ContextCommit {
     permission_mode_index: Option<usize>,
     prefix_context_head: usize,
     new_segment: bool,
+    memory_reused: bool,
     reason: &'static str,
     checkpointed_messages: usize,
     checkpoint_file_delta: CheckpointFileChanges,
@@ -87,10 +90,10 @@ pub(super) async fn prepare(
         query_model: pending.query.model.clone(),
     };
     cursor.select_configuration(&route_selectors);
-    let catalog = cursor
-        .catalog
-        .clone()
-        .unwrap_or_else(|| pending.catalog.clone());
+    let previous = cursor.segment.as_ref();
+    let catalog = previous
+        .map_or(&pending.catalog, |segment| &segment.catalog)
+        .clone();
     let current_date = current_date_string();
     super::provider::render_tool_descriptions(&mut tools, &catalog)?;
     let behavior = super::provider::render_agent_behavior(pending, &tools, &catalog, &resolved)?;
@@ -108,9 +111,7 @@ pub(super) async fn prepare(
         &behavior,
         handoff,
     )?;
-    let previous = cursor.segment.clone();
     let route_changed = previous
-        .as_ref()
         .map(|segment| {
             check_route_snapshot(
                 pending.conversation.as_str(),
@@ -122,18 +123,13 @@ pub(super) async fn prepare(
         })
         .transpose()?
         .unwrap_or(false);
-    let new_segment = previous
-        .as_ref()
-        .is_none_or(|segment| segment.signature != current_signature);
-    let handoff_changed = previous
-        .as_ref()
-        .map_or(cursor.handoff.is_some(), |segment| {
-            segment.handoff != handoff
-        });
-    let workspace_changed = previous
-        .as_ref()
-        .is_some_and(|segment| segment.workspace != pending.workspace.to_string_lossy());
-    let tool_names_changed = previous.as_ref().is_some_and(|segment| {
+    let new_segment = previous.is_none_or(|segment| segment.signature != current_signature);
+    let handoff_changed = previous.map_or(cursor.handoff.is_some(), |segment| {
+        segment.handoff != handoff
+    });
+    let workspace_changed =
+        previous.is_some_and(|segment| segment.workspace != pending.workspace.to_string_lossy());
+    let tool_names_changed = previous.is_some_and(|segment| {
         !segment
             .tools
             .iter()
@@ -141,48 +137,38 @@ pub(super) async fn prepare(
             .eq(tools.iter().map(|tool| &tool.name))
     });
     let rebuild = route_changed || workspace_changed || tool_names_changed;
-    // A new Turn may see committed corrections and source invalidations. Tool steps
-    // and retries already in progress keep their admitted request intact.
-    let notes = if previous.is_none() || rebuild {
-        Some(load_memory_sources(pending, None).await?)
-    } else if pending.request_base.is_none() {
-        Some(load_memory_sources(pending, previous.as_ref()).await?)
-    } else {
-        None
-    };
-    let memory_changed = previous
-        .as_ref()
-        .zip(notes.as_ref())
-        .is_some_and(|(segment, notes)| {
-            segment.memory.as_ref() != &notes.supplied
-                || segment.memory_unavailable != notes.unavailable
-        });
-    let new_segment = new_segment || memory_changed;
+    // Reopening or writing a note does not invalidate any admitted bytes. The
+    // original prelude remains authoritative until a route or scope rebuild.
+    let memory_reused = previous.is_some() && !rebuild;
     let mut messages = cursor.history(&pending.conversation);
-    let mut segment = match previous.as_ref() {
-        Some(segment) if !rebuild && !memory_changed => segment.clone(),
-        _ => initial_segment(
-            pending,
-            &catalog,
-            &tools,
-            &behavior,
-            &resolved,
-            &route_selectors,
-            notes.expect("new prelude sources were read"),
-        )?,
+    let mut segment = match previous {
+        Some(segment) if !rebuild => Arc::clone(segment),
+        _ => {
+            let notes = load_memory_sources(pending).await?;
+            Arc::new(initial_segment(
+                pending,
+                &catalog,
+                &tools,
+                &behavior,
+                &resolved,
+                &route_selectors,
+                notes,
+            )?)
+        }
     };
-    if rebuild || memory_changed {
-        // The new prelude either starts its own catalog or does not expose Skill tools.
-        // Notices tied to the previous prelude are no longer applicable in either case.
+    if rebuild {
+        // Corrections and Skill notices only apply to the prelude they amend.
         messages.retain(|entry| {
-            entry.origin != MessageOrigin::Runtime
-                || crate::skill::model_catalog::anchor(&entry.message).is_none()
+            entry.origin != MessageOrigin::Memory
+                && (entry.origin != MessageOrigin::Runtime
+                    || crate::skill::model_catalog::anchor(&entry.message).is_none())
         });
-        if let Some(summary) = previous.as_ref().and_then(|segment| {
+        if let Some(summary) = previous.and_then(|segment| {
             segment
                 .handoff_prelude
                 .and_then(|index| segment.prelude.get(index))
         }) {
+            let segment = Arc::make_mut(&mut segment);
             segment.handoff_prelude = Some(segment.prelude.len());
             segment.prelude.push(summary.clone());
         }
@@ -202,7 +188,7 @@ pub(super) async fn prepare(
                 pending.config.handoff().keep_turns,
             ),
         };
-        select_turns(&mut messages, turn, keep);
+        select_turns(&mut messages, turn, keep, !rebuild);
     }
     if route_changed {
         for admitted in &mut messages {
@@ -221,7 +207,8 @@ pub(super) async fn prepare(
         admitted.origin == MessageOrigin::Runtime && admitted.message == date_message
     }) || custom_project_policy_has_date(&segment, &current_date);
     if new_segment {
-        replace_behavior(&mut segment, &behavior)?;
+        let segment = Arc::make_mut(&mut segment);
+        replace_behavior(segment, &behavior)?;
         segment.signature = current_signature;
         segment.configuration = cursor.configuration.max(segment.configuration);
         segment.handoff = handoff;
@@ -266,27 +253,27 @@ pub(super) async fn prepare(
             }
         }
     }
+    let frozen_head = if new_segment {
+        0
+    } else {
+        cursor.admitted.len()
+    };
+    if memory_reused {
+        memory::append_updates(pending, &cursor, &mut messages, frozen_head).await?;
+    }
     append_dynamic(
         pending,
         &mut messages,
         &catalog,
         (!date_already_admitted).then_some(&date_message),
-        if new_segment {
-            0
-        } else {
-            cursor.admitted.len()
-        },
+        frozen_head,
     )?;
     let permission_mode = append_permission_mode(
         pending,
         &mut messages,
         &segment.tools,
         &catalog,
-        if new_segment {
-            0
-        } else {
-            cursor.admitted.len()
-        },
+        frozen_head,
     )?;
     let mut current_input = if compact_only {
         messages
@@ -314,16 +301,7 @@ pub(super) async fn prepare(
     })?;
     // A recovered input may only have been restored from the journal above. Its
     // original event ID is the rewind boundary for both kinds of Skill admission.
-    let notice = skill_catalog::append_notice(
-        pending,
-        &segment,
-        &mut messages,
-        if new_segment {
-            0
-        } else {
-            cursor.admitted.len()
-        },
-    )?;
+    let notice = skill_catalog::append_notice(pending, &segment, &mut messages, frozen_head)?;
     if notice.is_some_and(|index| index <= current_input) {
         current_input += 1;
     }
@@ -373,12 +351,9 @@ pub(super) async fn prepare(
         messages,
         source_head: cursor.after,
         current_input,
-        prefix_context_head: if new_segment {
-            0
-        } else {
-            cursor.admitted.len()
-        },
+        prefix_context_head: frozen_head,
         new_segment,
+        memory_reused,
         checkpointed_messages: 0,
         checkpoint_file_delta: CheckpointFileChanges::default(),
         estimated_input_tokens,
@@ -386,8 +361,6 @@ pub(super) async fn prepare(
             "initial"
         } else if handoff_changed {
             "handoff"
-        } else if memory_changed && !rebuild {
-            "memory"
         } else {
             "configuration"
         },
@@ -541,7 +514,7 @@ fn initial_segment(
         capabilities: resolved.capabilities.clone(),
         route_selectors: route_selectors.clone(),
         behavior: behavior.into(),
-        memory: std::sync::Arc::new(supplied),
+        memory: Arc::new(supplied),
         memory_unavailable: unavailable,
         project_instruction_sources: assembly
             .project_instruction_sources

@@ -22,6 +22,7 @@ Public `GET /health` returns `ok: true` and the server build in `version`. Clien
 | `GET` | `/sessions/{id}/receipts/{command_id}` | Look up a committed command receipt |
 | `GET` | `/sessions/{id}/agents` | Summarize Agents in the workspace's Session |
 | `GET` | `/sessions/{id}/snapshot` | Current Agent and queue state at a committed cursor |
+| `GET` | `/sessions/{id}/memory` | Look up the selected Agent’s current editable Memory documents |
 | `GET` | `/sessions/{id}/history` | Read conversation entries before or after a cursor |
 | `GET` | `/sessions/{id}/history/destinations` | List Turns available for editing a message or continuing the conversation |
 | `GET` | `/sessions/{id}/history/destinations/{event_id}/files` | Preview verified workspace changes after a finished Turn |
@@ -67,7 +68,7 @@ Each entry in the optional `images` array on `send` contains `label`, `offset`, 
 }
 ```
 
-Use `create: {}` for the Session default. Use `create: {"learn":true}` when creating `main` to opt into [background learning](../how-it-works/memory.md). For an explicit selection, pass both `connection` and the exact `model` ID in `create`, for example `{"connection":"work","model":"your-model-id"}`. Send a `configure` command to select a different pair on an existing Agent. An Agent keeps its own context and settings across clients. [SDK selection](sdk.md#operations)
+Use `create: {}` for the Session default. The service enables [Agent Memory writes](../how-it-works/memory.md) for `main` by default. For an explicit selection, pass both `connection` and the exact `model` ID in `create`, for example `{"connection":"work","model":"your-model-id"}`. Send a `configure` command to select a different pair on an existing Agent. An Agent keeps its own context and settings across clients. [SDK selection](sdk.md#operations)
 
 | Command `type` | Additional fields | Effect |
 |---|---|---|
@@ -76,7 +77,7 @@ Use `create: {}` for the Session default. Use `create: {"learn":true}` when crea
 | `configure` | `config` | Change model or defaults at a safe boundary. |
 | `reply_question` | `request_id`, `text` | Answer the exact pending question. |
 | `extend_question` | `request_id` | Request one extension for a timed question before expiry. The server supplies the clock. |
-| `memory` | `action` | Review a change, edit a note or set the project learning mode. |
+| `memory` | `action` | Review a change, edit a note or set the project Memory mode. |
 | `reply_permission` | `request_id`, `allow` | Decide the exact pending authorization. |
 | `withdraw` | `input_command_id` | Withdraw a queued input or return its current status. |
 | `replace_queued` | `input_command_id`, `text`, optional `image_markers` | Replace queued text and attachments while preserving the queue position and timing. |
@@ -104,14 +105,16 @@ Client errors use `{"ok":false,"code":"...","message":"..."}`. Invalid requests 
 
 ### Memory actions
 
-Read `agent.memory` in the selected Agent's snapshot. It includes `supplied` documents, skipped scopes in `unavailable`, recent `updates`, project `mode` and a `learning` flag for work in progress. Each supplied document has `scope`, `version`, filtered `content` and inspectable `entries`. An entry can retain its original text, `origin` and file `reference` even when `stale`. Use `content` to show what entered context.
+Read `agent.memory` in the selected Agent's snapshot. It includes `supplied` documents, skipped scopes in `unavailable`, recent `updates`, and project `mode`. Each supplied document has `scope`, `version`, filtered `content` and inspectable `entries`. An entry can retain its original text, `origin` and file `reference` even when `stale`. Use `content` to show what entered context. Each update has its `id`, `status` (`saved`, `suggested`, `rejected` or `undone`), `change` and the observed document `version`. Tool errors appear in the tool result.
+
+To read the current editable documents on demand, use `GET /sessions/{id}/memory?workspace=...&agent=...`. Both query parameters are required. The response is `{"ok":true,"documents":[...]}`. The documents follow the Agent’s scope, global and project for `main` and project for other Agents. Use each document’s `version` when editing.
 
 Set `type` to `memory` and pass one `action` object in the normal command envelope. Retry the same command ID only with the same action and target.
 
 | `action.kind` | Fields |
 |---|---|
 | `set_mode` | `mode` is `auto`, `suggest` or `off` |
-| `accept`, `reject`, `undo`, `retry` | `id` of a matching recent update on this Agent |
+| `accept`, `reject`, `undo` | `id` of a matching recent update on this Agent |
 | `edit` | `scope` (`project` or `global`), `version`, and single-line `before` and `after` without list markers. Use `before: null` to add, `after: null` to delete. For a new entry `version` can be `""`. Only `main` manages global entries. |
 
 ## Snapshot, history and observation

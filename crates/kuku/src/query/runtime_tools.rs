@@ -1,6 +1,7 @@
 mod agents;
 pub(super) mod jobs;
 mod media;
+mod memory;
 pub(crate) mod output;
 pub(crate) mod values;
 
@@ -423,6 +424,7 @@ pub(super) fn is_inline(name: &str) -> bool {
             | "list_agents"
             | "list_models"
             | "ask_user"
+            | "update_memory"
             | "read_output"
             | "search_output"
             | "save_value"
@@ -506,8 +508,19 @@ pub(super) fn check_approved(
     queued: &QueuedToolCall,
     source: &str,
 ) -> Result<Option<&'static str>> {
-    let definition = find_tool_definition(pending, &queued.tool_call.name)
-        .expect("prepared tool definition was validated");
+    let call = &queued.tool_call;
+    let prepared = queued.preparation.as_ref().ok_or_else(|| {
+        Error::InvalidEventStream("pending action has no durable prepared arguments".into())
+    })?;
+    // A host can revoke a tool while a durable approval is outstanding.
+    let Some(definition) = find_tool_definition(pending, &call.name) else {
+        return Ok(Some("the tool is no longer available to this Agent"));
+    };
+    if prepared.args != call.args || prepared.definition != schema_value(definition) {
+        return Err(Error::InvalidArgument(
+            "pending action no longer matches its authorized tool definition and arguments".into(),
+        ));
+    }
     if definition.name == "run_command"
         && crate::tool::builtin::run_command::changed_command_directory(&queued.tool_call.args)
             .is_some()
@@ -601,6 +614,7 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
                 "additionalProperties":false
             }),
         ),
+        memory::definition(),
         agents::delegate_definition(),
         agents::message_definition(),
         agents::list_definition(),
@@ -656,6 +670,7 @@ pub(super) async fn execute(
         "delegate" => return agents::delegate(&session, agent, pending.turn, call),
         "send_message" => agents::send_message(&session, agent, pending.turn, call)?,
         "list_agents" => agents::list(&session, &call.args)?,
+        "update_memory" => return memory::execute(&session, pending, &call.args).await,
         "ask_user" => {
             let args: crate::session::runtime::AskUser = serde_json::from_value(call.args.clone())
                 .map_err(|error| {
@@ -720,22 +735,6 @@ pub(super) fn runtime_session(pending: &PendingRun) -> Result<crate::Session> {
         .runtime_execution
         .expect("session runtime owns this execution");
     super::provider::runtime_session(pending, execution)
-}
-
-pub(super) fn validate_prepared(pending: &PendingRun, queued: &QueuedToolCall) -> Result<()> {
-    let call = &queued.tool_call;
-    let definition = find_tool_definition(pending, &call.name).ok_or_else(|| {
-        Error::InvalidArgument(format!("tool '{}' is no longer available", call.name))
-    })?;
-    let prepared = queued.preparation.as_ref().ok_or_else(|| {
-        Error::InvalidEventStream("pending action has no durable prepared arguments".into())
-    })?;
-    if prepared.args != call.args || prepared.definition != schema_value(definition) {
-        return Err(Error::InvalidArgument(
-            "pending action no longer matches its authorized tool definition and arguments".into(),
-        ));
-    }
-    Ok(())
 }
 
 async fn prepare(
@@ -804,6 +803,7 @@ async fn prepare(
     let turn = pending.turn;
     if pending.query.runtime.is_some() {
         match queued.tool_call.name.as_str() {
+            "update_memory" => memory::prepare(pending, queued).await?,
             "read_output" => output::prepare(
                 &runtime_session(pending)?,
                 agent,

@@ -22,7 +22,7 @@ fn memory_client(server: &TestServer) -> Client {
 }
 
 #[tokio::test]
-async fn memory_commands_without_learning_replay_once_and_refresh_the_selected_agent() {
+async fn memory_commands_replay_once_and_refresh_the_selected_agent() {
     let mut provider = ControlledProvider::start().await;
     let mut server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
     let id = "memory-control";
@@ -36,6 +36,7 @@ async fn memory_commands_without_learning_replay_once_and_refresh_the_selected_a
     let initial = server
         .wait_for_snapshot(id, "main", |view| view["agent"]["status"] == "idle")
         .await;
+    assert_eq!(1, initial["agent"]["usage"]["model_requests"]);
     let mut command = Command {
         target: Target {
             workspace: server.workspace.path().to_owned(),
@@ -90,22 +91,45 @@ async fn memory_commands_without_learning_replay_once_and_refresh_the_selected_a
     );
     let view = client.snapshot(&command.target).await.unwrap();
     assert_eq!(MemoryMode::Suggest, view.agent.memory.mode);
-    assert!(!view.agent.config.learn);
     assert_eq!(1, operations(&server, id, "memory_mode"));
 
-    // Direct user edits and undo still work with no foreground capacity.
+    // Direct user edits and undo still work with Agent writes disabled and no foreground capacity.
+    command.command_id = "disable".into();
+    client.submit(&command).await.unwrap();
+    let disabled = client.snapshot(&command.target).await.unwrap();
+    assert_eq!(MemoryMode::Off, disabled.agent.memory.mode);
+    let document = client
+        .memory_documents(&command.target)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|doc| doc.scope == MemoryScope::Project)
+        .unwrap();
     command.command_id = "add".into();
     command.action = Action::Memory {
         action: MemoryAction::Edit {
             scope: MemoryScope::Project,
             before: None,
             after: Some("Include the median in reports.".into()),
-            version: String::new(),
+            version: document.version.clone(),
         },
     };
     client.submit(&command).await.unwrap();
     let saved = client.snapshot(&command.target).await.unwrap().agent.memory;
     assert_eq!(MemoryStatus::Saved, saved.updates[0].status);
+    command.command_id = "stale-edit".into();
+    command.action = Action::Memory {
+        action: MemoryAction::Edit {
+            scope: MemoryScope::Project,
+            before: Some("Include the median in reports.".into()),
+            after: None,
+            version: document.version,
+        },
+    };
+    assert_eq!(
+        Some("invalid_request"),
+        client.submit(&command).await.unwrap_err().code()
+    );
     command.command_id = "undo".into();
     command.action = Action::Memory {
         action: MemoryAction::Undo {
@@ -120,75 +144,88 @@ async fn memory_commands_without_learning_replay_once_and_refresh_the_selected_a
 }
 
 #[tokio::test]
-async fn memory_learning_protects_the_session_and_releases_the_foreground_permit() {
+async fn memory_write_requires_one_approval_and_preserves_the_supplied_snapshot() {
     let mut provider = ControlledProvider::start().await;
-    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
-    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
-    let id = "memory-review";
+    let mut server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    let id = "memory-approval";
+    let target = Target {
+        workspace: server.workspace.path().to_owned(),
+        session_id: id.into(),
+        agent: "main".into(),
+    };
+    let client = memory_client(&server);
+    client
+        .set_workspace_permission(&target.workspace, kuku_client::PermissionMode::Ask)
+        .await
+        .unwrap();
+    let note = "Always include the median in project reports.";
     server
         .submit(
             id,
-            json!({"type":"send","command_id":"first","text":"Always include the median in project reports.","create":{"learn":true}}),
+            json!({"type":"send","command_id":"first","text":note,"create":{}}),
         )
         .await;
-    provider.next().await.reply(text_response("Report ready."));
-    let review = provider.next().await;
-    server
-        .wait_for_snapshot(id, "main", |view| {
-            view["agent"]["status"] == "idle" && view["agent"]["memory"]["learning"] == true
-        })
+    let first = provider.next().await;
+    assert!(
+        first.request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "update_memory")
+    );
+    first.reply(mock_provider::tool_response(
+        "update_memory",
+        "save",
+        json!({"text":note, "quote":note}),
+    ));
+    let waiting = server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["status"] == "waiting")
         .await;
-    server
-        .submit(
-            "foreground",
-            json!({"type":"send","command_id":"another","text":"Independent work","create":{}}),
-        )
-        .await;
-    provider.next().await.reply(text_response("Done."));
-    server
-        .wait_for_snapshot("foreground", "main", |view| {
-            view["agent"]["status"] == "idle"
-        })
-        .await;
-    let client = memory_client(&server);
-    let status = client.service_status().await.unwrap();
-    assert!(status.busy.iter().any(|item| item.contains(id)));
-    let workspace = server.workspace.path();
-    let error = client.delete(workspace, id).await.unwrap_err();
-    assert_eq!(Some("session_busy"), error.code());
-    assert_eq!(0, operations(&server, id, "session_closed"));
-    review.reply(text_response(r#"{"edits":[]}"#));
-    server
-        .wait_for_snapshot(id, "main", |view| {
-            view["agent"]["memory"]["learning"] == false
-        })
-        .await;
-    client.delete(workspace, id).await.unwrap();
+    let request = &waiting["agent"]["permission"];
+    assert_eq!("update_memory", request["tool"]);
+    assert_eq!(note, request["arguments"]["text"]);
+    assert_eq!("project", request["arguments"]["scope"]);
+    let summary = request["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("project") && summary.contains(note),
+        "{summary}"
+    );
+    assert_eq!(0, operations(&server, id, "memory_updated"));
+    let before = client.memory_documents(&target).await.unwrap();
+    assert!(before.iter().all(|doc| doc.entries.is_empty()));
     provider.assert_idle();
-}
 
-#[tokio::test]
-async fn first_snapshot_recovers_interrupted_memory_review_once_without_model_dispatch() {
-    let mut provider = ControlledProvider::start().await;
-    let mut server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
-    let id = "interrupted-review";
-    server.submit(id, json!({"type":"send","command_id":"start","text":"Always report medians.","create":{"learn":true}})).await;
-    provider.next().await.reply(text_response("Report ready."));
-    let review = provider.next().await;
-    // Preserve the exact committed prefix while the reviewer is waiting for the model.
-    let path = server.events_path(id);
-    let prefix = std::fs::read(&path).unwrap();
-    review.reply(text_response(r#"{"edits":[]}"#));
     server.restart().await;
-    std::fs::write(&path, prefix).unwrap();
-    let (first, second) = tokio::join!(server.snapshot(id, "main"), server.snapshot(id, "main"));
-    for view in [first, second] {
-        let memory = &view["agent"]["memory"];
-        assert_eq!(false, memory["learning"]);
-        assert_eq!("failed", memory["updates"][0]["status"]);
-        assert!(memory["updates"][0]["id"].is_string());
-    }
+    let approve = json!({
+        "type":"reply_permission","command_id":"allow","request_id":request["id"],"allow":true
+    });
+    server.submit(id, approve.clone()).await;
+    assert_eq!(true, server.submit(id, approve).await["replayed"]);
+    provider.next().await.reply(text_response("Report ready."));
+    let settled = server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["status"] == "idle")
+        .await;
+    assert_eq!(2, settled["agent"]["usage"]["model_requests"]);
     assert_eq!(1, operations(&server, id, "memory_updated"));
+    assert_eq!("saved", settled["agent"]["memory"]["updates"][0]["status"]);
+    assert_eq!(
+        waiting["agent"]["memory"]["supplied"],
+        settled["agent"]["memory"]["supplied"]
+    );
+
+    server.restart().await;
+    let client = memory_client(&server);
+    let head = EventStore::read_head(server.events_path(id)).unwrap();
+    let current = client.memory_documents(&target).await.unwrap();
+    assert_eq!(2, current.len());
+    let project = current
+        .iter()
+        .find(|doc| doc.scope == MemoryScope::Project)
+        .unwrap();
+    assert_eq!(1, project.entries.len());
+    assert_eq!(note, project.entries[0].text);
+    assert_eq!("main", project.entries[0].origin.as_ref().unwrap().agent);
+    assert_eq!(head, EventStore::read_head(server.events_path(id)).unwrap());
     provider.assert_idle();
 }
 
@@ -222,6 +259,21 @@ async fn memory_mode_follows_the_selected_workspace_without_reopening_idle_sessi
         "auto",
         server.snapshot("reader", "reviewer").await["agent"]["memory"]["mode"]
     );
+    let peer_path = kuku::session::project_memory_path(server.home.path(), other.path()).unwrap();
+    std::fs::create_dir_all(peer_path.parent().unwrap()).unwrap();
+    std::fs::write(peer_path, "- Reviewer only\n").unwrap();
+    let peer = Target {
+        workspace: server.workspace.path().to_owned(),
+        session_id: "reader".into(),
+        agent: "reviewer".into(),
+    };
+    let documents = memory_client(&server)
+        .memory_documents(&peer)
+        .await
+        .unwrap();
+    assert_eq!(1, documents.len());
+    assert_eq!(MemoryScope::Project, documents[0].scope);
+    assert_eq!("Reviewer only", documents[0].entries[0].text);
     let project = kuku::session::project_home(server.home.path(), server.workspace.path()).unwrap();
     std::fs::write(project.join("memory.mode"), "invalid").unwrap();
     assert_eq!(

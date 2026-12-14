@@ -457,7 +457,6 @@ pub(super) struct Notes {
 
 pub(super) fn load_memory_sources(
     pending: &PendingRun,
-    previous: Option<&crate::context::runtime::FrozenSegment>,
 ) -> impl Future<Output = Result<Notes>> + Send + use<> {
     use crate::memory::MemoryScope;
 
@@ -465,49 +464,22 @@ pub(super) fn load_memory_sources(
     let workspace = pending.workspace.to_path_buf();
     let limit = pending.query.runtime_limits.workspace_io.context_file_bytes;
     let main = pending.conversation.is_main();
-    let prior =
-        previous.map(|segment| (segment.memory.clone(), segment.memory_unavailable.clone()));
     async move {
         tokio::task::spawn_blocking(move || {
             let store = crate::memory::store::MemoryStore::new(&home, &workspace, limit);
             let mut supplied = Vec::new();
             let mut unavailable = Vec::new();
             let mut read = |scope, path: std::path::PathBuf| -> Result<Option<MemorySource>> {
-                // Keep unrelated, hand-written files frozen with their original prelude.
-                // A managed file must also recheck references when only the workspace changed.
-                let old = prior
-                    .as_ref()
-                    .and_then(|(docs, _)| docs.iter().find(|doc| doc.scope == scope));
-                let detached = prior
-                    .as_ref()
-                    .is_some_and(|(_, skipped)| !skipped.contains(&scope))
-                    && !old
-                        .is_some_and(|doc| doc.entries.iter().any(|entry| entry.origin.is_some()))
-                    && path
-                        .with_extension("json")
-                        .try_exists()
-                        .is_ok_and(|present| !present);
-                let mut document = if detached {
-                    let Some(doc) = old else { return Ok(None) };
-                    doc.clone()
-                } else {
-                    match store.read(scope) {
-                        Ok(document) => document,
-                        Err(_) => {
-                            // Unverified text may contain stale commands. Leave this scope out.
-                            unavailable.push(scope);
-                            return Ok(None);
-                        }
+                let mut document = match store.read(scope) {
+                    Ok(document) => document,
+                    Err(_) => {
+                        // Unverified text may contain stale commands. Leave this scope out.
+                        unavailable.push(scope);
+                        return Ok(None);
                     }
                 };
                 if !main {
-                    // The human can inspect full source context on main. A subagent must
-                    // not receive other clauses of a message containing private requests.
-                    for item in &mut document.entries {
-                        if let Some(origin) = &mut item.origin {
-                            origin.excerpt = String::new();
-                        }
-                    }
+                    document.redact_private_excerpts();
                 }
                 if crate::util::json::write_bounded_json(&document, 160 * 1024, Vec::new()).is_err()
                 {

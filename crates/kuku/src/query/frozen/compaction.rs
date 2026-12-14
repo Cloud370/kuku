@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::{ContextCommit, MessageOrigin, OwnedRequestBase, model_history};
 use crate::Result;
@@ -39,7 +40,7 @@ impl ContextCommit {
         let Some(segment) = super::commit_context(pending, self.clone(), completion, true)? else {
             return Ok(false);
         };
-        self.segment.id = segment;
+        Arc::make_mut(&mut self.segment).id = segment;
         self.checkpoint_file_delta = Default::default();
         self.new_segment = false;
         self.prefix_context_head = self.messages.len();
@@ -251,8 +252,8 @@ impl ContextCommit {
             }
             Ok(true)
         })?;
-        self.segment.checkpoint_files_omitted |=
-            self.segment.checkpoint_files.update_preview(files)?;
+        let segment = Arc::make_mut(&mut self.segment);
+        segment.checkpoint_files_omitted |= segment.checkpoint_files.update_preview(files)?;
         Ok(())
     }
 
@@ -269,11 +270,12 @@ impl ContextCommit {
         checkpoint: String,
         retained: &HashSet<usize>,
     ) {
-        if let Some(index) = self.segment.handoff_prelude.take() {
-            self.segment.prelude.remove(index);
+        let segment = Arc::make_mut(&mut self.segment);
+        if let Some(index) = segment.handoff_prelude.take() {
+            segment.prelude.remove(index);
             request.remove_handoff_prelude(index);
-            if self.segment.identity_slot > index {
-                self.segment.identity_slot -= 1;
+            if segment.identity_slot > index {
+                segment.identity_slot -= 1;
             }
         }
         let previous_input = self.current_input;
@@ -284,8 +286,9 @@ impl ContextCommit {
             admitted_at: self.source_head,
         }];
         let mut current_input = 0;
-        for (index, entry) in std::mem::take(&mut self.messages).into_iter().enumerate() {
-            if !retained.contains(&index) {
+        let mut updates = super::memory::DiscardedTools::default();
+        for (index, mut entry) in std::mem::take(&mut self.messages).into_iter().enumerate() {
+            if !retained.contains(&index) && !updates.retain_correction(&mut entry) {
                 self.checkpointed_messages += 1;
                 continue;
             }

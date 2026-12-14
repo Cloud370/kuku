@@ -300,24 +300,21 @@ pub(super) enum Record {
         request_id: String,
         input: Input,
     },
-    MemoryLearning {
-        address: String,
-        turn: u64,
-        workspace: PathBuf,
-        command: Option<Command>,
+    MemoryPublishing {
+        #[serde(flatten)]
+        publication: Box<super::memory::Publication>,
     },
     MemoryUpdated {
         address: String,
         turn: u64,
         updates: Vec<crate::memory::MemoryUpdate>,
         command: Option<Command>,
-        accounting: Option<Box<super::learning::LearningUsage>>,
     },
     MemoryMode {
         address: String,
         mode: crate::memory::MemoryMode,
         workspace: Option<PathBuf>,
-        command: Option<Command>,
+        command: Command,
     },
     SessionClosed,
 }
@@ -362,7 +359,7 @@ pub(super) struct ManualCompaction {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct AgentState {
-    pub(super) reviews: BTreeMap<u64, PathBuf>,
+    pub(super) memory_versions: super::memory::Versions,
     pub(super) snapshot: AgentSnapshot,
     pub(super) inbox: VecDeque<QueuedDelivery>,
     pub(super) accepted: Vec<QueuedDelivery>,
@@ -449,7 +446,7 @@ impl AgentState {
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct State {
     pub(super) memory_mode: crate::memory::MemoryMode,
-    pub(super) learn: bool,
+    pub(super) memory_publication: Option<Box<super::memory::Publication>>,
     #[serde(skip)]
     pub(super) memory_command: Option<String>,
     pub(super) agents: BTreeMap<String, AgentState>,
@@ -533,48 +530,24 @@ impl State {
                 command,
             } => {
                 self.set_memory_mode(workspace.as_deref(), mode);
-                if let Some(command) = command {
-                    self.learn |= mode != crate::memory::MemoryMode::Off;
-                    self.remember_command(command, event_id, address);
-                }
+                self.remember_command(command, event_id, address);
             }
-            Record::MemoryLearning {
-                address,
-                turn,
-                workspace,
-                command,
-            } => {
-                let agent = self.agent_mut(&address)?;
-                agent.reviews.insert(turn, workspace);
-                let snapshot = std::sync::Arc::make_mut(&mut agent.snapshot.memory);
-                snapshot.learning = true;
-                snapshot.updates.retain(|u| {
-                    u.turn != turn
-                        || u.change.is_some()
-                        || u.status != crate::memory::MemoryStatus::Failed
-                });
-                if let Some(command) = command {
-                    self.remember_command(command, event_id, address);
-                }
+            Record::MemoryPublishing { publication } => {
+                self.memory_publication = Some(publication);
             }
             Record::MemoryUpdated {
                 address,
-                turn,
                 updates,
-                accounting,
                 command,
+                ..
             } => {
+                let publication = self.memory_publication.take();
                 let agent = self.agent_mut(&address)?;
-                if command.is_none() {
-                    agent.reviews.remove(&turn);
-                }
-                if let Some(cost) = accounting {
-                    super::usage::add_totals(&mut agent.snapshot.usage, &cost.totals)?;
-                }
-                let snapshot = std::sync::Arc::make_mut(&mut agent.snapshot.memory);
-                snapshot.learning = !agent.reviews.is_empty();
                 for update in updates {
-                    snapshot.update(update);
+                    if let Some(intent) = &publication {
+                        agent.memory_versions.observe(intent, update.status);
+                    }
+                    std::sync::Arc::make_mut(&mut agent.snapshot.memory).update(update);
                 }
                 if let Some(command) = command {
                     self.remember_command(command, event_id, address);
@@ -605,13 +578,10 @@ impl State {
                 address,
                 config,
             } => {
-                if address == "main" {
-                    self.learn = config.learn;
-                }
                 self.agents.insert(
                     address.clone(),
                     AgentState {
-                        reviews: BTreeMap::new(),
+                        memory_versions: Default::default(),
                         snapshot: AgentSnapshot {
                             address: address.clone(),
                             creation_event_id: event_id,

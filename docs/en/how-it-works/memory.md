@@ -1,25 +1,27 @@
 # Memory
 
-Memory is editable Markdown for guidance that should survive a Session. Keep lasting preferences, project conventions and pointers to authoritative files here. Keep credentials, transcripts, one-off instructions and approvals out. A note grants no permission to act.
+Memory is editable Markdown for guidance that should survive a Session. Keep lasting preferences, project conventions and pointers to authoritative files here. Leave credentials, transcripts, one-off instructions and approvals out. A note grants no permission to act.
 
 ## What reaches an Agent
 
-A fresh context for `main` loads global Memory followed by project Memory. Other Agents receive only the Memory for their workspace. This scope controls automatic context assembly. It does not isolate processes that share an OS account. See [File layout](../reference/file-layout.md) and [Permissions](permissions.md).
+A new `main` context loads global Memory followed by project Memory. Other Agents receive only the Memory for their workspace. This scope controls automatic context assembly. Processes running under the same OS account share its access. [File layout](../reference/file-layout.md) · [Permissions](permissions.md)
 
-The **Supplied** view shows the recorded context for the selected Agent. It can establish what kuku sent, never whether the model followed a note. When an entry has a recorded file reference, kuku checks the workspace file against its observed hash. If the file changed or cannot be verified within the read limits, the supplied text points to the path and omits that item's old value. Handwritten notes may have no verifiable source. Check mutable facts in the current workspace.
+**Supplied to** shows the notes supplied when kuku assembled the selected Agent’s current context. **Activity** shows later saves, suggestions and edits. When an entry has a recorded file reference, kuku checks the workspace file against its observed hash while loading the notes. If the file changed or cannot be verified within the read limits, the supplied text points to the path and omits that item's old value. Check mutable facts in the current workspace before using a note.
 
-At the start of a new Turn, kuku rereads documents it manages and rechecks their file references. Changes start a new context segment. A purely handwritten file without tracking metadata can stay frozen until a fresh context. If a document or its metadata cannot be verified, kuku omits that scope. Edits and undo cannot retract previously sent text. Reopening and technical retries preserve the recorded request prefix. Tell an active Agent directly about any correction it needs immediately. [Prompt assembly](../architecture/prompt-assembly.md)
+Normal saves, updates from other Sessions and direct file edits are read when creating a fresh context. Within an existing context, the Agent sees the result of its own tool call. Corrections, forgetting and undo in the same Session can enter an existing context as scoped updates appended for subsequent requests. The earlier requests and Session history retain their recorded content. Reopening and technical retries reuse the recorded prefix. [Prompt assembly](../architecture/prompt-assembly.md)
 
-## Background learning
+## How notes are saved
 
-New terminal UI Sessions enable learning. For a new command-line Session, opt in with [`kuku run --learn`](../reference/cli.md#kuku-run). The [SDK](../reference/sdk.md) also requires opt-in. Reading existing notes and editing them manually work independently of learning. The workspace tool permission mode applies to tool calls. Use the project learning mode to control background saves in the kuku data directory.
+During ordinary work, `main` can save explicit long-term instructions and verified, reusable project findings with [`update_memory`](../reference/tools.md#update_memory). Subagents can contribute verifiable project findings. The tool runs during the Turn, and the Agent receives the outcome with its ordinary tool results. When a new description cites a file version already used for an edit, kuku offers it for review. This also applies after undo. An exact replay leaves the file unchanged.
 
-| Project mode | What happens after eligible work finishes |
+Notes default to the current project. Global notes require explicit cross-project intent from the user. Inferred preferences and conflicts are for review. Use direct user instructions for user intent and verified file evidence for project findings. When translating, rewriting or testing material, save only a separate standing instruction directed at the Agent. Temporary exceptions affect the current task.
+
+The server and ordinary CLI enable Agent writes for `main`. An embedding host opts in with [`SessionOptions.allow_memory_writes`](../reference/sdk.md#operations). Project policy, [tool permissions](permissions.md#memory) and host authorization still apply.
+
+| Project mode | Agent behavior |
 |---|---|
-| `auto` (default) | Save eligible changes automatically. Leave uncertain proposals for review. |
-| `suggest` | Show proposals for approval before saving. |
-| `off` | Skip background learning. Existing notes remain available. |
+| `auto` (default) | Save eligible changes and leave uncertain proposals for review. |
+| `suggest` | Leave proposals for the user to review before saving. |
+| `off` | Disable changes and suggestions by the Agent. |
 
-A completed Turn with user input, a question reply or a delegation can trigger a separate, tool-free request to the Agent's configured model. This can send excerpts of that Turn and relevant existing notes to the provider and consume additional tokens. Foreground delivery does not wait for the review. Filtering and model judgment can miss useful instructions or misclassify material.
-
-The review must cite recorded evidence. User instructions to `main` can establish a preference. Successful tool results can support project findings, including from a subagent. An Agent's retelling, an unanswered question or a timed assumption cannot establish user intent. A review may produce no changes. Check the source before relying on a saved note. [Manage Memory](../guides/manage-memory.md)
+Reading existing notes and user-directed management in the terminal are available in every project mode. [Manage Memory](../guides/manage-memory.md)

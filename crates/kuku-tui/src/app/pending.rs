@@ -9,10 +9,7 @@ const MAX_CHECKING: usize = 4;
 
 impl super::Pane {
     pub(super) fn session_creation_config(&self) -> Option<kuku_client::AgentConfig> {
-        (!self.exists).then(|| kuku_client::AgentConfig {
-            learn: true,
-            ..self.initial_config.clone()
-        })
+        (!self.exists).then(|| self.initial_config.clone())
     }
 }
 

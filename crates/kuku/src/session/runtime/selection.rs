@@ -123,7 +123,8 @@ impl Session {
     ) -> Result<AgentSelection> {
         let config = self.resolve_defaults(address, config)?;
         let resolved = self.resolve_model(&config)?;
-        let tools = crate::tool::to_tool_schemas(&self.selected_tools(&config, &resolved)?);
+        let tools =
+            crate::tool::to_tool_schemas(&self.selected_tools(address, &config, &resolved)?);
         Ok(AgentSelection {
             request_url: crate::provider::prepare::request_url(&resolved)
                 .map_err(|failure| Error::InvalidArgument(failure.message))?,
@@ -169,6 +170,7 @@ impl Session {
 
     pub(super) fn selected_tools(
         &self,
+        address: &str,
         config: &AgentConfig,
         resolved: &ResolvedProvider,
     ) -> Result<Vec<ToolDefinition>> {
@@ -214,6 +216,11 @@ impl Session {
         } else {
             available
         };
+        // Presets can be shared by multiple Agents and reopened with a different
+        // host policy. They cannot grant access to a Session capability.
+        if address != "main" || !self.inner.options.allow_memory_writes {
+            selected_tools.retain(|tool| tool.name != "update_memory");
+        }
         crate::tool::run_js::describe_selected_tools(
             &mut selected_tools,
             self.inner.options.managed_cli.as_deref(),
@@ -234,7 +241,11 @@ impl Session {
         )
     }
 
-    pub(super) fn validate_config(&self, config: &AgentConfig) -> Result<()> {
+    pub(super) fn validate_config(
+        &self,
+        address: &str,
+        mut config: AgentConfig,
+    ) -> Result<AgentConfig> {
         if config
             .instructions
             .as_ref()
@@ -266,13 +277,16 @@ impl Session {
                 "max_output_tokens must be positive".into(),
             ));
         }
-        if let Some(workspace) = &config.workspace {
-            std::fs::canonicalize(workspace)
+        if let Some(workspace) = &mut config.workspace {
+            // Bind the same absolute directory for authorization, observation
+            // and later publication, even if an input alias is retargeted.
+            *workspace = workspace
+                .canonicalize()
                 .map_err(|_| Error::InvalidWorkspacePath(workspace.display().to_string()))?;
         }
-        let resolved = self.resolve_model(config)?;
-        self.selected_tools(config, &resolved)?;
-        Ok(())
+        let resolved = self.resolve_model(&config)?;
+        self.selected_tools(address, &config, &resolved)?;
+        Ok(config)
     }
 }
 

@@ -248,7 +248,6 @@ impl Session {
                     } => {
                         let (delegated_preview, mut retained) =
                             self.delegated_preview(address, &output.text).await?;
-                        let learning = self.review_policy(address).await?;
                         let mut state = self.inner.state.lock().unwrap();
                         if state.agent_mut(address)?.active_epoch != Some(epoch) {
                             return Ok(());
@@ -261,22 +260,6 @@ impl Session {
                         let usage = state.agents[address]
                             .model_usage
                             .turn_totals(Some(output.turn));
-                        let config = if let Some((config, mode)) = learning {
-                            if state.agents[address].snapshot.memory.mode != mode {
-                                self.commit(
-                                    &mut state,
-                                    Record::MemoryMode {
-                                        address: address.into(),
-                                        workspace: config.workspace.clone(),
-                                        command: None,
-                                        mode,
-                                    },
-                                )?;
-                            }
-                            (mode != crate::memory::MemoryMode::Off).then_some(config)
-                        } else {
-                            None
-                        };
                         self.commit(
                             &mut state,
                             Record::TurnSettled {
@@ -290,9 +273,6 @@ impl Session {
                                 usage,
                             },
                         )?;
-                        if let Some(config) = config {
-                            self.start_learning(&mut state, address, turn, config, None)?;
-                        }
                         if let Some(reservation) = &mut retained {
                             reservation.keep();
                         }
@@ -464,7 +444,7 @@ impl Session {
         }
         query.agent_instructions = config.instructions.clone();
         query.tool_registry_override =
-            Some(self.selected_tools(&config, &self.resolve_model(&config)?)?);
+            Some(self.selected_tools(address, &config, &self.resolve_model(&config)?)?);
         Ok(query)
     }
 

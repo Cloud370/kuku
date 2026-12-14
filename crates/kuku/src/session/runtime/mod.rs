@@ -8,7 +8,6 @@ mod delegation;
 mod driver;
 mod history;
 mod jobs;
-mod learning;
 mod media;
 mod memory;
 mod observe;
@@ -92,7 +91,7 @@ pub(crate) struct SessionInner {
     state: Mutex<State>,
     startup: Mutex<crate::context::runtime::StartupCache>,
     last_durable_skill_catalog: Mutex<Option<String>>,
-    memory: memory::MemoryRuntime,
+    memory: Mutex<()>,
     value_writes: tokio::sync::Mutex<()>,
     workers: Mutex<HashMap<u64, Worker>>,
     worker_outcomes: Mutex<HashMap<String, (u64, WorkerOutcome)>>,
@@ -244,7 +243,7 @@ impl Session {
                 state: Mutex::new(state),
                 startup: Mutex::new(startup),
                 last_durable_skill_catalog: Mutex::new(None),
-                memory: memory::MemoryRuntime::default(),
+                memory: Mutex::new(()),
                 value_writes: tokio::sync::Mutex::new(()),
                 workers: Mutex::new(HashMap::new()),
                 worker_outcomes: Mutex::new(HashMap::new()),
@@ -259,7 +258,7 @@ impl Session {
                 close_result: Mutex::new(None),
             }),
         };
-        session.recover_learning()?;
+        session.recover_memory_publication()?;
         session.recover_jobs()?;
         jobs.settle_unanswered_controls(&session)?;
         session.recover_script_permissions()?;
@@ -370,8 +369,7 @@ impl Session {
             return Err(Error::InvalidArgument("session agent limit reached".into()));
         }
         let config = self.resolve_agent_preset(address, config)?;
-        self.validate_config(&config)?;
-        Ok(config)
+        self.validate_config(address, config)
     }
 
     /// Change only the selected agent's defaults at its next safe boundary.
@@ -390,7 +388,7 @@ impl Session {
         }
         state.agent_mut(address)?;
         let config = self.resolve_defaults(address, config)?;
-        self.validate_config(&config)?;
+        let config = self.validate_config(address, config)?;
         self.validate_queued_image_route(state.agent(address)?, &config)?;
         self.commit(
             &mut state,
@@ -561,7 +559,7 @@ impl Session {
         let config = config
             .map(|config| {
                 let config = self.resolve_defaults(&target, config)?;
-                self.validate_config(&config)?;
+                let config = self.validate_config(&target, config)?;
                 self.validate_queued_image_route(state.agent(&target)?, &config)?;
                 Ok::<_, Error>(config)
             })
@@ -1009,20 +1007,11 @@ impl Session {
         // new decisions and must let the outstanding one commit before the writer leaves.
         let session = self.clone();
         if let Err(error) =
-            tokio::task::spawn_blocking(move || drop(session.inner.memory.publish.lock().unwrap()))
-                .await
+            tokio::task::spawn_blocking(move || drop(session.inner.memory.lock().unwrap())).await
         {
             failure.get_or_insert(Error::InvalidEventStream(format!(
                 "memory decision stopped: {error}"
             )));
-        }
-        let reviews = std::mem::take(&mut *self.inner.memory.workers.lock().unwrap());
-        for review in reviews {
-            if let Err(err) = review.await {
-                failure.get_or_insert(Error::InvalidEventStream(format!(
-                    "memory review stopped: {err}"
-                )));
-            }
         }
         for (id, job) in jobs {
             match job.join.await {

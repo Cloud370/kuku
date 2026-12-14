@@ -7,15 +7,16 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use kuku::adapter::inspect_model;
 use kuku::event::{EventPayload, EventStore};
-use kuku::memory::MemoryMode;
+use kuku::memory::{MemoryDocument, MemoryMode};
 use kuku::query::ModelPhase;
 use kuku::session::{AgentSnapshot, AgentStatus, AgentView, ReplyPreviews, Session};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::Params;
 use super::workspaces::resolve_workspace;
-use super::{SessionTarget, WorkspaceQuery, canonical_home, journal_task, manager};
+use super::{
+    AgentTarget, Params, SessionTarget, WorkspaceQuery, canonical_home, journal_task, manager,
+};
 use crate::AppState;
 use crate::error_mapping::{ApiError, Result};
 use crate::run_manager::RunManager;
@@ -168,14 +169,45 @@ pub(super) async fn snapshot(
 }
 
 fn needs_recovery(agent: &AgentSnapshot) -> bool {
-    agent.memory.learning
-        || !matches!(
-            agent.status,
-            AgentStatus::Stopped | AgentStatus::Interrupted
-        ) && agent
-            .questions
-            .iter()
-            .any(|request| request.deadline_ms.is_some())
+    !matches!(
+        agent.status,
+        AgentStatus::Stopped | AgentStatus::Interrupted
+    ) && agent
+        .questions
+        .iter()
+        .any(|request| request.deadline_ms.is_some())
+}
+
+#[derive(Serialize)]
+pub(super) struct MemoryDocuments {
+    ok: bool,
+    documents: Vec<MemoryDocument>,
+}
+
+/// Read current editable documents only when requested. Never replace the
+/// version that the selected Agent actually received in its snapshot.
+pub(super) async fn memory_documents(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Params(query): Params<AgentTarget>,
+) -> Result<Json<MemoryDocuments>> {
+    let target = SessionTarget::new(&state, &query.workspace, &id)?;
+    target.require_exists()?;
+    let manager = manager(&state).await;
+    journal_task(move || {
+        let agent = match manager.open_session(&target.path) {
+            Some(session) => session.agent(&query.agent),
+            None => Session::read_view(&target.path, &query.agent).map(|view| view.snapshot),
+        }
+        .map_err(agent_error)?;
+        let documents =
+            Session::read_memory_documents(&state.kuku_home, &target.workspace, &agent)?;
+        Ok(Json(MemoryDocuments {
+            ok: true,
+            documents,
+        }))
+    })
+    .await
 }
 
 pub(super) async fn permissions(

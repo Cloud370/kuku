@@ -102,7 +102,7 @@ pub struct MessageDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
-    /// Review or correct project learning without sending another model input.
+    /// Manage memory without sending another model input.
     Memory { action: kuku::memory::MemoryAction },
     /// Deliver one input and optionally establish the Session and its initial Agent.
     Send {

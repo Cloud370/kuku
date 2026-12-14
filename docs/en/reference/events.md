@@ -46,7 +46,7 @@ On `message.user`, `conversation` identifies the recipient. When present, `deliv
 
 For example, `{"kind":"result","identity":{"agent":"reviewer","request":"r1","status":"completed"}}` identifies the answer to `r1`. A completed Turn still needs a check of the actual work.
 
-Question operations in `runtime.operation` include `question_requested`, `question_extended`, `question_waiting`, `question_replied` and `question_defaulted`. The subsequent `message.user` admission retains the source. Render a linked answer once. Memory uses `memory_learning`, `memory_updated` and `memory_mode`. Inspect the updates for saved changes, suggestions and failures.
+Question operations in `runtime.operation` include `question_requested`, `question_extended`, `question_waiting`, `question_replied` and `question_defaulted`. The subsequent `message.user` admission retains the source. Render a linked answer once. Memory uses `memory_updated` and `memory_mode`. Inspect `record.updates` in a `memory_updated` operation for saved changes and suggestions. Inspect the `update_memory` tool result for a failed tool action.
 
 ## `runtime.model_retry` payload
 

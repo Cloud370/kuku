@@ -828,8 +828,6 @@ class InstalledClient:
     def __enter__(self):
         with contextlib.ExitStack() as startup:
             endpoint = startup.enter_context(http_fixture(self.provider.dispatch))
-            # Scripted foreground exchanges opt in to a separate learning request per case.
-            (self.home / "memory.mode").write_text("off\n", encoding="utf-8")
             config = CONFIG.read_text(encoding="utf-8").replace("MOCK_PORT", str(urlsplit(endpoint).port))
             (self.home / "config.toml").write_text(config, encoding="utf-8")
             self.fixture = startup.pop_all()

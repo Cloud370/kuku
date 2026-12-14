@@ -19,6 +19,7 @@
 | `edit_file` | `path`, `old_text`, `new_text` | `replace_all`, `expected_version`, `brief` | `edit` |
 | `write_file` | `path`, `content` | `expected_version`, `brief` | `edit` |
 | `remove_file` | `path` | `expected_version`, `brief` | `edit` |
+| `update_memory` | `text`，再选 `quote` 或 `source` | `before`、`scope`、`heading`、`suggest` | `session` |
 | `run_command` | `program` | `args`、`cwd`、`background`、`timeout`、`title` | `command` |
 | `run_js` | `code` | `background`、`timeout`、`title` | `execute` |
 | `list_jobs` | 无 | `before` | `session` |
@@ -27,7 +28,7 @@
 | `save_value` | `name`，再选 `output_id` 或 `value` | `replace` | `session` |
 | `list_values` | 无 | `prefix`、`after`、`limit` | `read` |
 
-工具指引按 Agent 实际可用的能力组装。只回复的 Agent 不加载工具流程。协作指引跟随可用工具。[Memory](../how-it-works/memory.md) 的管理独立于前台工具调用。编辑和写入中的 `brief` 是可选的显示标签。
+工具指引按 Agent 实际可用的能力组装。只回复的 Agent 不加载工具流程。协作指引跟随可用工具。编辑和写入中的 `brief` 是可选的显示标签。
 
 内置 Chat Completions、Messages 和 DeepSeek Responses 路由在所选模型声明支持图像输入时，提供 `view_image` 和用户图片附件。该工具读取工作区中最大 1 MiB 的 PNG 或 JPEG，沿用文件读取的路径授权。模型请求优先发送用户附件，再按时间从近到远附带最多四张不同的工具图像，以剩余请求字节预算为限。Chat Completions 的工具结果仍是文本，图片标注对应的工具调用后紧跟在该批工具结果之后。Messages 把工具图片作为图像块放进对应的工具结果。任务需要判断视觉细节时，优先直接查看已有图像。省略图像时，工具结果仍保留快照的文件信息。每个 Agent 的提示会说明当前输入和输出模态，以及能否使用 `view_image`。无法发送图像的路由只发送文本并说明原因，Agent 不得猜测画面内容。 [Chat Completions 图像输入](https://api-docs.deepseek.com/zh-cn/guides/vision/) · [DeepSeek Responses 图像输入](https://api-docs.deepseek.com/zh-cn/guides/responses_api/#image-input)
 
@@ -38,6 +39,22 @@
 - `use_skill(skill_name)`
 
 用 `list_skills` 或 `search_skills` 查找 Skill，通过 `use_skill` 加载说明并获取真实目录。资料使用普通文件工具读取。[Skill 资料](skill-format.md#skill-资料)
+
+## `update_memory`
+
+宿主可以为 `main` 启用这个直接调用的 Session 工具。每次修改一条 [Memory](../how-it-works/memory.md)。
+
+| 参数 | 含义 |
+|---|---|
+| `text` | 不带 Markdown 列表标记的单行条目。删除时显式传 `null`，同时填写 `before` 和直接的用户原话 `quote`。 |
+| `before` | 已经查看过的条目原文，用于替换或删除，必须能唯一定位。 |
+| `scope` | 默认为 `project`。`global` 需要填写明确表达跨项目使用意图的 `quote`。 |
+| `heading` | 可选的小节标题，无需 Markdown 标题标记。 |
+| `quote` | 当前 Turn 已接纳的用户原话或已记录的答复摘录。 |
+| `source` | 用于项目经验。本轮由 `read_file` 核实的项目相对文件路径，也可来自同一工作区的受委派 Agent，其委派结果须已被本轮接纳。文件版本必须与读取时一致。 |
+| `suggest` | 设为 `true` 时提交建议供审阅。项目策略也可以要求只提交建议。 |
+
+必须在 `quote` 和 `source` 中选填一项提供依据。运行时在变更前核对来源和适用范围。修改或删除手写条目需要用户直接提出。成功时，工具结果的 `structured.status` 为 `saved`、`suggested` 或 `unchanged`。保存或提交建议时还包含 `id`、`scope`、`before` 和 `text`。[权限](../how-it-works/permissions.md#memory)
 
 ## Session 协作工具
 

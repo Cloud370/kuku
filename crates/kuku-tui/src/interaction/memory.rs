@@ -9,7 +9,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::app::{App, Modal, PendingStage};
 use crate::editor::Editor;
-use crate::jobs::Selection;
+use crate::jobs::{Job, Selection};
 use crate::keys::Shortcut;
 
 pub(crate) const MODES: [MemoryMode; 3] = [MemoryMode::Auto, MemoryMode::Suggest, MemoryMode::Off];
@@ -23,13 +23,32 @@ pub(crate) enum View {
     Document,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tab {
+    Activity,
+    Supplied,
+    OnDisk,
+}
+
+impl Tab {
+    fn switch(self, forward: bool) -> Self {
+        match (self, forward) {
+            (Self::Activity, true) | (Self::OnDisk, false) => Self::Supplied,
+            (Self::Supplied, true) | (Self::Activity, false) => Self::OnDisk,
+            (Self::OnDisk, true) | (Self::Supplied, false) => Self::Activity,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct MemoryPanel {
     pub(crate) selection: Selection,
     // Keep the exact order and document versions the user opened, even when
     // another Agent supplies evidence or a new request starts in the meantime.
     pub(crate) snapshot: Arc<MemorySnapshot>,
-    pub(crate) activity: bool,
+    pub(crate) tab: Tab,
+    pub(crate) ticket: u64,
+    pub(crate) documents: Option<Result<Vec<MemoryDocument>, String>>,
     pub(crate) changed: bool,
     pub(crate) selected: usize,
     pub(crate) rows: (Rect, usize),
@@ -40,23 +59,27 @@ pub(crate) struct MemoryPanel {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Item<'a> {
-    Supplied(&'a MemoryDocument, Option<&'a MemoryEntry>),
+    Document(Tab, &'a MemoryDocument, Option<&'a MemoryEntry>),
     Update(&'a MemoryUpdate),
 }
 
+fn document_rows(document: &MemoryDocument) -> usize {
+    // A free-form Markdown document can have content without editable list items.
+    document
+        .entries
+        .len()
+        .max(usize::from(!document.content.is_empty()))
+}
+
 pub(crate) fn supplied_count(memory: &MemorySnapshot) -> usize {
-    memory
-        .supplied
-        .iter()
-        .map(|document| document.entries.len().max(1))
-        .sum()
+    memory.supplied.iter().map(document_rows).sum()
 }
 
 pub(crate) fn mode_label(value: MemoryMode) -> &'static str {
     match value {
         MemoryMode::Auto => "Auto-save",
         MemoryMode::Suggest => "Suggest only",
-        MemoryMode::Off => "Learning off",
+        MemoryMode::Off => "Agent writes off",
     }
 }
 
@@ -66,7 +89,6 @@ pub(crate) fn action_label(action: &MemoryAction) -> &'static str {
         MemoryAction::Accept { .. } => "Save suggestion",
         MemoryAction::Reject { .. } => "Reject suggestion",
         MemoryAction::Undo { .. } => "Undo saved change",
-        MemoryAction::Retry { .. } => "Retry memory update",
         MemoryAction::Edit { before: None, .. } => "Add project memory",
         MemoryAction::Edit { after: None, .. } => "Forget memory",
         MemoryAction::Edit { .. } => "Correct memory",
@@ -81,27 +103,49 @@ impl MemoryPanel {
     }
 
     pub(crate) fn count(&self) -> usize {
-        if self.activity {
-            self.snapshot.updates.len()
-        } else {
-            supplied_count(&self.snapshot)
+        match self.tab {
+            Tab::Activity => self.snapshot.updates.len(),
+            Tab::Supplied => supplied_count(&self.snapshot),
+            Tab::OnDisk => self.on_disk().iter().map(document_rows).sum(),
         }
     }
 
-    pub(crate) fn item(&self, mut index: usize) -> Option<Item<'_>> {
-        if self.activity {
-            return self
-                .snapshot
-                .updates
-                .iter()
-                .rev()
-                .nth(index)
-                .map(Item::Update);
+    fn on_disk(&self) -> &[MemoryDocument] {
+        match &self.documents {
+            Some(Ok(docs)) => docs,
+            _ => &[],
         }
-        for document in &self.snapshot.supplied {
-            let count = document.entries.len().max(1);
+    }
+
+    pub(crate) fn expired(&self, update: &MemoryUpdate) -> bool {
+        update.status == MemoryStatus::Suggested
+            && self.on_disk().iter().any(|document| {
+                document.scope == update.change.edit.scope && document.version != update.version
+            })
+    }
+
+    pub(crate) fn item(&self, mut index: usize) -> Option<Item<'_>> {
+        let documents = match self.tab {
+            Tab::Activity => {
+                return self
+                    .snapshot
+                    .updates
+                    .iter()
+                    .rev()
+                    .nth(index)
+                    .map(Item::Update);
+            }
+            Tab::Supplied => &self.snapshot.supplied[..],
+            Tab::OnDisk => self.on_disk(),
+        };
+        for document in documents {
+            let count = document_rows(document);
             if index < count {
-                return Some(Item::Supplied(document, document.entries.get(index)));
+                return Some(Item::Document(
+                    self.tab,
+                    document,
+                    document.entries.get(index),
+                ));
             }
             index -= count;
         }
@@ -185,7 +229,9 @@ impl MemoryPanel {
                         after: Some(after),
                     }
                 } else {
-                    let Item::Supplied(document, Some(entry)) = self.item(self.selected)? else {
+                    let Item::Document(Tab::OnDisk, document, Some(entry)) =
+                        self.item(self.selected)?
+                    else {
                         return None;
                     };
                     if after == entry.text {
@@ -197,10 +243,12 @@ impl MemoryPanel {
                 self.top = 0;
             }
             View::Browse => {
-                if Shortcut::tab_offset(key).is_some()
-                    || matches!(key.code, KeyCode::Left | KeyCode::Right)
-                {
-                    self.activity = !self.activity;
+                if let Some(offset) = Shortcut::tab_offset(key).or(match key.code {
+                    KeyCode::Left => Some(-1),
+                    KeyCode::Right => Some(1),
+                    _ => None,
+                }) {
+                    self.tab = self.tab.switch(offset > 0);
                     self.selected = 0;
                 } else if let Some(amount) = Shortcut::list_offset(key) {
                     self.selected = self
@@ -233,22 +281,23 @@ impl MemoryPanel {
                 new: true,
                 editor: Box::default(),
             },
-            ('v', Some(Item::Supplied(..))) => View::Document,
-            ('e', Some(Item::Supplied(_, Some(entry)))) => {
+            ('v', Some(Item::Document(Tab::Supplied, ..))) => View::Document,
+            ('e', Some(Item::Document(Tab::OnDisk, _, Some(entry)))) => {
                 let mut editor = Box::<Editor>::default();
                 editor.set_text(entry.text.clone());
                 View::Edit { new: false, editor }
             }
-            ('f', Some(Item::Supplied(document, Some(entry)))) => {
+            ('f', Some(Item::Document(Tab::OnDisk, document, Some(entry)))) => {
                 View::Confirm(edit_entry(document, entry, None))
             }
             (_, Some(Item::Update(update))) => {
                 let id = update.id.clone();
                 View::Confirm(match (key, update.status) {
-                    ('a', MemoryStatus::Suggested) => MemoryAction::Accept { id },
+                    ('a', MemoryStatus::Suggested) if !self.expired(update) => {
+                        MemoryAction::Accept { id }
+                    }
                     ('d', MemoryStatus::Suggested) => MemoryAction::Reject { id },
                     ('u', MemoryStatus::Saved) => MemoryAction::Undo { id },
-                    ('r', MemoryStatus::Failed) => MemoryAction::Retry { id },
                     _ => return,
                 })
             }
@@ -280,9 +329,20 @@ impl App {
             return;
         };
         let memory = Arc::clone(&snapshot.agent.memory);
+        let tab = match &self.modal {
+            Some(Modal::Memory(panel)) if !panel.changed => panel.tab,
+            _ if memory.updates.is_empty() => Tab::Supplied,
+            _ => Tab::Activity,
+        };
+        let ticket = self.modal_id();
+        let selection = self.selection();
+        self.effects
+            .push(Job::MemoryDocuments(selection.clone(), ticket));
         self.modal = Some(Modal::Memory(Box::new(MemoryPanel {
-            selection: self.selection(),
-            activity: !memory.updates.is_empty() || memory.learning && memory.supplied.is_empty(),
+            selection,
+            ticket,
+            documents: None,
+            tab,
             changed: false,
             snapshot: memory,
             selected: 0,
@@ -301,7 +361,10 @@ impl App {
             return;
         };
         let memory = &snapshot.agent.memory;
-        if panel.count() == 0 && matches!(panel.view, View::Browse) {
+        if panel.tab != Tab::OnDisk && panel.count() == 0 && matches!(panel.view, View::Browse) {
+            if panel.snapshot.updates.is_empty() && !memory.updates.is_empty() {
+                panel.tab = Tab::Activity;
+            }
             panel.snapshot = Arc::clone(memory);
         } else {
             panel.changed = &panel.snapshot != memory;
@@ -312,7 +375,10 @@ impl App {
         let Some(Modal::Memory(panel)) = &mut self.modal else {
             return;
         };
-        if Shortcut::MEMORY.matches(key) && matches!(panel.view, View::Browse) {
+        if Shortcut::MEMORY.matches(key)
+            && key.kind == KeyEventKind::Press
+            && matches!(panel.view, View::Browse)
+        {
             self.open_memory();
             return;
         }

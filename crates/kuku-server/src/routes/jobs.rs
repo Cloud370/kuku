@@ -1,21 +1,14 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use kuku::{JobSnapshot, Session};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use super::{Params, SessionTarget, manager};
+use super::{AgentTarget, Params, SessionTarget, manager};
 use crate::AppState;
 use crate::error_mapping::{ApiError, Result};
-
-#[derive(Deserialize)]
-pub(super) struct JobTarget {
-    workspace: PathBuf,
-    agent: String,
-}
 
 #[derive(Serialize)]
 pub(super) struct Jobs {
@@ -25,7 +18,7 @@ pub(super) struct Jobs {
 pub(super) async fn list(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Params(query): Params<JobTarget>,
+    Params(query): Params<AgentTarget>,
 ) -> Result<Json<Jobs>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
@@ -39,7 +32,7 @@ pub(super) async fn list(
 pub(super) async fn get(
     State(state): State<Arc<AppState>>,
     Path((id, job_id)): Path<(String, String)>,
-    Params(query): Params<JobTarget>,
+    Params(query): Params<AgentTarget>,
 ) -> Result<Json<JobSnapshot>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
@@ -54,7 +47,7 @@ pub(super) async fn get(
 pub(super) async fn cancel(
     State(state): State<Arc<AppState>>,
     Path((id, job_id)): Path<(String, String)>,
-    Params(query): Params<JobTarget>,
+    Params(query): Params<AgentTarget>,
 ) -> Result<Json<JobSnapshot>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;

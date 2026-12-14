@@ -40,9 +40,21 @@ impl Tool {
         )
     }
 
+    // The memory banner reflects committed edits and suggestions. A call
+    // alone proves neither. Keep rejected or failed calls in the transcript.
+    pub(in crate::transcript) fn show_in_timeline(&self) -> bool {
+        self.name() != "update_memory"
+            || self
+                .state
+                .outcome()
+                .is_some_and(|result| result.status != "ok")
+    }
+
     pub(in crate::transcript) fn workspace_activity(&self) -> bool {
-        !matches!(self.name(), "list_agents" | "query_session" | "ask_user")
-            && self.agent_card().is_none()
+        !matches!(
+            self.name(),
+            "list_agents" | "query_session" | "ask_user" | "update_memory"
+        ) && self.agent_card().is_none()
     }
 
     pub(in crate::transcript) fn activity_changes(&self) -> usize {

@@ -18,7 +18,7 @@ pub struct PromptCatalog {
     pub blocks: BTreeMap<String, PromptAsset>,
     /// agent identity files: "main", "review", "explore", + user-defined
     pub agents: BTreeMap<String, PromptAsset>,
-    /// Memory data wrappers and background learning instructions.
+    /// Memory data wrappers for global and project notes.
     pub memory: BTreeMap<String, PromptAsset>,
     /// runtime templates: "context", "current-date", "handoff-context", "handoff-instruction", "notice-context-drift"
     pub runtime: BTreeMap<String, PromptAsset>,
@@ -131,7 +131,6 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
             let mut m = BTreeMap::new();
             m.insert("global".into(), p!("memory", "global"));
             m.insert("project".into(), p!("memory", "project"));
-            m.insert("learn".into(), p!("memory", "learn"));
             m
         },
         runtime: {
@@ -170,6 +169,7 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
             m.insert("ask-user".into(), p!("tools", "ask-user"));
             m.insert("fetch-web".into(), p!("tools", "fetch-web"));
             m.insert("run-js".into(), p!("tools", "run-js"));
+            m.insert("update-memory".into(), p!("tools", "update-memory"));
             m
         },
     }

@@ -336,10 +336,16 @@ pub(super) fn reduce_model_fact(state: &mut State, payload: &EventPayload) -> Re
         {
             agent.snapshot.usage.latest_context = None;
             agent.model_usage.totals.latest_context = None;
-            if let Some(documents) = value.get("memory") {
+            if value["memory_reused"] != true
+                && let Some(documents) = value.get("memory")
+            {
                 let memory = std::sync::Arc::make_mut(&mut agent.snapshot.memory);
                 memory.supplied = serde_json::from_value(documents.clone())?;
                 memory.unavailable = serde_json::from_value(value["memory_unavailable"].clone())?;
+                agent.memory_versions = super::memory::Versions::from_context(
+                    value["workspace"].as_str().unwrap_or_default(),
+                    &memory.supplied,
+                );
             }
         }
         return Ok(());
@@ -484,25 +490,7 @@ pub(super) fn recover_compaction(writer: &mut EventStore, state: &mut State) -> 
     Ok(())
 }
 
-pub(super) fn learning_totals(
-    usage: Option<ProviderUsage>,
-    cost: RequestCost,
-) -> Result<UsageTotals> {
-    let mut ledger = AgentUsage::default();
-    let mut totals = UsageTotals::default();
-    ledger.finish(
-        "review",
-        usage.unwrap_or_default(),
-        RequestTiming::default(),
-        cost,
-        &mut totals,
-    )?;
-    totals.latest_context = None;
-    totals.latest_request = None;
-    Ok(totals)
-}
-
-pub(super) fn add_totals(total: &mut UsageTotals, delta: &UsageTotals) -> Result<()> {
+fn add_totals(total: &mut UsageTotals, delta: &UsageTotals) -> Result<()> {
     for (tokens, add) in [
         (&mut total.input_tokens, delta.input_tokens),
         (&mut total.output_tokens, delta.output_tokens),

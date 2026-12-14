@@ -16,6 +16,12 @@ Set `SessionOptions.permission_mode` to select the starting mode and use `Sessio
 
 Use `Session::pending_permissions` and `Session::reply_permission` to inspect and decide requests. From the CLI, use `kuku reply SESSION_ID REQUEST_ID --agent AGENT --allow` or `--deny`. Approvals bind to prepared actions. The runtime revalidates the target and applicable policy before dispatch. OS-level isolation is the host’s responsibility. [Server API](../reference/server-api.md)
 
+## Memory
+
+An Agent's [`update_memory`](../reference/tools.md#update_memory) call requires the host to enable Agent writes for `main`. Full access follows the project Memory policy. Ask requires approval for the tool action, including creating a suggestion. Read-only blocks the tool. A host can also deny or defer the action. In Suggest only mode, a proposal is saved to the notes when the user accepts it in the Memory panel. User actions in that panel and direct Markdown edits are available independently of the Agent's write permissions. [Manage Memory](../guides/manage-memory.md)
+
+The file edit, write and remove tools also protect managed notes, metadata, policy and lock files in the [kuku data directory](../reference/file-layout.md). This applies to the same operations inside `run_js`. Hosts provide any OS-level isolation needed for commands.
+
 ## `run_js` and background Jobs
 
 The host authorizes the outer `run_js` call and each host action. The workspace mode is applied to the individual actions. A deferred action pauses the script at its `await`. After approval the runtime executes the prepared action once and the same script continues. Denial returns a blocked result to the script. Other Agents can keep working while it waits.

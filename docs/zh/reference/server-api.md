@@ -22,6 +22,7 @@
 | `GET` | `/sessions/{id}/receipts/{command_id}` | 查找已提交的命令回执 |
 | `GET` | `/sessions/{id}/agents` | 查看工作区内该 Session 的 Agent 摘要 |
 | `GET` | `/sessions/{id}/snapshot` | 与已提交游标对应的 Agent 和队列状态 |
+| `GET` | `/sessions/{id}/memory` | 查看选中 Agent 当前可编辑的 Memory 文档 |
 | `GET` | `/sessions/{id}/history` | 读取游标之前或之后的对话条目 |
 | `GET` | `/sessions/{id}/history/destinations` | 列出可以编辑消息或继续对话的轮次 |
 | `GET` | `/sessions/{id}/history/destinations/{event_id}/files` | 预览已结束的轮次之后可核验的工作区改动 |
@@ -67,7 +68,7 @@
 }
 ```
 
-设置 `create: {}` 使用 Session 默认值。创建 `main` 时可设置 `create: {"learn":true}` 启用[后台学习](../how-it-works/memory.md)。要显式选择，在 `create` 中同时填写 `connection` 和精确 `model` ID，例如 `{"connection":"work","model":"your-model-id"}`。已有 Agent 可通过 `configure` 切换。Agent 的上下文和设置会跨客户端保留。[SDK 模型选择](sdk.md#操作)
+设置 `create: {}` 使用 Session 默认值。服务端默认给 `main` 开启 [Agent 记忆写入](../how-it-works/memory.md)。要显式选择，在 `create` 中同时填写 `connection` 和精确 `model` ID，例如 `{"connection":"work","model":"your-model-id"}`。已有 Agent 可通过 `configure` 切换。Agent 的上下文和设置会跨客户端保留。[SDK 模型选择](sdk.md#操作)
 
 | 命令 `type` | 其他字段 | 行为 |
 |---|---|---|
@@ -76,7 +77,7 @@
 | `configure` | `config` | 在安全边界修改模型或默认值。 |
 | `reply_question` | `request_id`、`text` | 回答精确的待决问题。 |
 | `extend_question` | `request_id` | 计时问题到期前可请求一次延期，由服务端提供时钟。 |
-| `memory` | `action` | 审核变更、编辑笔记或设置项目学习模式。 |
+| `memory` | `action` | 审核变更、编辑笔记或设置项目记忆模式。 |
 | `reply_permission` | `request_id`、`allow` | 决定精确的待决授权。 |
 | `withdraw` | `input_command_id` | 撤回排队输入或返回其当前状态。 |
 | `replace_queued` | `input_command_id`、`text`、可选 `image_markers` | 替换排队消息的文本和附件，保留队列位置和投递时机。 |
@@ -104,14 +105,16 @@
 
 ### Memory 操作
 
-读取所选 Agent 快照里的 `agent.memory`。它包含已提供的文档 `supplied`、跳过的范围 `unavailable`、近期变更 `updates`、项目模式 `mode` 和当前是否正在整理的标记 `learning`。每份文档包含 `scope`、`version`、过滤后的 `content` 和可检查的 `entries`。即使标为 `stale`，条目仍可保留原文、`origin` 和文件 `reference`。用 `content` 展示实际进入上下文的内容。
+读取所选 Agent 快照里的 `agent.memory`。它包含已提供的文档 `supplied`、跳过的范围 `unavailable`、近期变更 `updates` 和项目模式 `mode`。每份文档包含 `scope`、`version`、过滤后的 `content` 和可检查的 `entries`。即使标为 `stale`，条目仍可保留原文、`origin` 和文件 `reference`。用 `content` 展示实际进入上下文的内容。每项变更含 `id`、`status`（`saved`、`suggested`、`rejected` 或 `undone`）、`change` 以及观察到的文档 `version`。工具操作错误见工具结果。
+
+通过 `GET /sessions/{id}/memory?workspace=...&agent=...` 按需读取当前可编辑文档。两个查询参数均为必填。响应为 `{"ok":true,"documents":[...]}`。`main` 可查看全局和项目文档，其他 Agent 可查看各自的项目文档。编辑时使用对应文档的 `version`。
 
 使用常规命令结构，指定 `type` 为 `memory` 并提供一个 `action` 对象。重用命令 ID 重试时，动作和目标都必须保持一致。
 
 | `action.kind` | 字段 |
 |---|---|
 | `set_mode` | `mode` 取 `auto`、`suggest` 或 `off` |
-| `accept`、`reject`、`undo`、`retry` | 此 Agent 近期匹配变更的 `id` |
+| `accept`、`reject`、`undo` | 此 Agent 近期匹配变更的 `id` |
 | `edit` | `scope`（`project` 或 `global`）、`version`，以及不带列表标记的单行 `before` 和 `after`。`before: null` 表示新增，`after: null` 表示删除。新增时 `version` 可为 `""`。只有 `main` 能管理全局条目。 |
 
 ## 快照、历史与观察

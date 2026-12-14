@@ -139,7 +139,7 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 | `/thinking` | `/think`, `/effort` | Pick a thinking level for the current Agent, choose **Use default** to clear the override, or press `D` + `Enter` on a writable local route to save as the model default. |
 | `/statusline` | `/status-line` | Preview, toggle, reorder, and save status-line fields to `tui.toml`. |
 | `/permissions [full\|ask\|read-only]` | `/perm`, `/permission` | Open the permission picker or apply a mode. |
-| `/memory` | | [Review Memory](../guides/manage-memory.md), change notes or choose a learning mode. |
+| `/memory` | | [Review Memory](../guides/manage-memory.md), change notes or choose a Memory mode. |
 | `/notifications` | `/notify`, `/sound` | Toggle and save terminal sounds. |
 | `/save` | `/save-value` | Name pasted text or the current draft before sending. |
 | `/values` | `/value`, `/saved-values` | Browse saved values to read or attach to the draft. |
@@ -193,7 +193,6 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 | `-c`, `--continue` | Continue the most recent Session |
 | `--agent <address>` | Target a specific Agent (defaults to `main`) |
 | `--preset <name>` | Create the Agent from a preset in a new Session |
-| `--learn` | Enable [background Memory learning](../how-it-works/memory.md) when creating a new Session with `main`. Incompatible with `--session` and `--continue`. |
 | `--connection <name>` and `--model <id>` | Select a configured pair by exact ID. Pass both options together. |
 | `--reasoning-effort <value>` | Override native reasoning for the selected model |
 | `--service-tier <value>` | Override the provider's native service option |
@@ -206,9 +205,9 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 | `--prompts-dir <path>` | Override bundled Prompt assets |
 | `--no-agents` / `--no-skills` | Disable delegation tools or Skill tools and loading |
 
-File and stdin prompts are passed as text, including newlines. Use a positional prompt for explicit [Skill invocation](../guides/use-skills.md#use-skills-during-a-run).
+The CLI enables [Agent Memory writes](../how-it-works/memory.md) for `main` by default. File and stdin prompts are passed as text, including newlines. Use a positional prompt for explicit [Skill invocation](../guides/use-skills.md#use-skills-during-a-run).
 
-The final object has `type: "session"`, a `status` and `event` describing the outcome, and the `session_id` and `agent` when available. A completed run includes its final `response`, a failed run includes its `error`, and available route and usage information appears in `connection`, `model`, and `usage`. Read `questions[]` and `permission` for request IDs. A completed result can still include optional questions. Background learning may finish later. Diagnostics go to stderr. Argument errors can exit before there is a Session result.
+The final object has `type: "session"`, a `status` and `event` describing the outcome, and the `session_id` and `agent` when available. A completed run includes its final `response`, a failed run includes its `error`, and available route and usage information appears in `connection`, `model`, and `usage`. Read `questions[]` and `permission` for request IDs. A completed result can still include optional questions. Diagnostics go to stderr. Argument errors can exit before there is a Session result.
 
 The receipt identifies the submitted input. Once the Agent admits it, streamed output and the final result belong to that Turn, even if another client starts a later Turn. While [delegated work](../how-it-works/sessions.md#delegated-work) is pending, a progress reply leaves the run open. If a delegated task needs your input, the CLI exits with code `3`. Use `questions[i].agent` or `permission.conversation` as the `--agent` for `kuku reply`. The original Agent resumes when the result arrives. The result reports that Turn's usage when available. Withdrawing or replacing the input while it is queued ends the run with `status: "cancelled"` and `input_status: "withdrawn"`.
 

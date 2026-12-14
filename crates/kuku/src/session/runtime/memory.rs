@@ -1,31 +1,27 @@
-//! Human decisions are serialized with publication, never with a model request.
+//! Human edits and authorized Agent writes share a single publication boundary.
 
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+mod evidence;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 
 use crate::memory::{
-    MemoryAction, MemoryChange, MemoryEdit, MemoryMode, MemoryOrigin, MemoryScope, MemorySnapshot,
-    MemoryStatus, MemoryUpdate,
-    store::{AutomaticWrite, MemoryStore},
+    MemoryAction, MemoryChange, MemoryDocument, MemoryEdit, MemoryMode, MemoryOrigin, MemoryScope,
+    MemorySnapshot, MemoryStatus, MemoryUpdate,
+    store::{MemoryStore, WriteOutcome, WritePolicy},
 };
 use crate::{Error, Result};
 
 use super::record::{Command, Record, State, fingerprint};
 use super::{
-    AgentConfig, Receipt, Session, SessionOptions, ensure_open, validate_address, validate_key,
+    AgentSnapshot, Receipt, Session, SessionOptions, ensure_open, validate_address, validate_key,
 };
 
 const RETAINED_CHANGES: usize = 32;
 
-#[derive(Default)]
-pub(super) struct MemoryRuntime {
-    /// Serializes edits and decisions from multiple clients in this Session.
-    pub(super) publish: Mutex<()>,
-    pub(super) serial: tokio::sync::Mutex<()>,
-    pub(super) workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-}
-
-pub(super) fn invalid(message: &str) -> Error {
+fn invalid(message: &str) -> Error {
     Error::InvalidArgument(message.into())
 }
 
@@ -87,23 +83,33 @@ impl Drop for Reservation<'_> {
 }
 
 impl Session {
-    /// An active review retains the Session writer but no foreground permit.
-    pub fn is_learning(&self) -> bool {
-        self.inner.journal_failure.get().is_none()
-            && self
-                .inner
-                .state
-                .lock()
-                .unwrap()
-                .agents
-                .values()
-                .any(|a| a.snapshot.memory.learning)
+    /// Read the latest editable Markdown documents for a human inspector.
+    /// This synchronous lookup does not open a Session or replace the Agent's
+    /// frozen context. It uses the default context-file budget and returns an
+    /// error if a document or its provenance cannot be verified.
+    pub fn read_memory_documents(
+        data_dir: &Path,
+        workspace: &Path,
+        agent: &AgentSnapshot,
+    ) -> Result<Vec<MemoryDocument>> {
+        let store = MemoryStore::new(
+            data_dir,
+            agent.config.workspace.as_deref().unwrap_or(workspace),
+            super::WorkspaceIoLimits::default().context_file_bytes,
+        );
+        let mut documents = vec![store.read(MemoryScope::Project)?];
+        if agent.address == "main" {
+            documents.push(store.read(MemoryScope::Global)?);
+        } else {
+            documents[0].redact_private_excerpts();
+        }
+        Ok(documents)
     }
 
-    pub(super) fn memory_store(&self, config: &AgentConfig) -> MemoryStore {
+    fn memory_store(&self, workspace: &Path) -> MemoryStore {
         MemoryStore::new(
             &self.inner.options.data_dir,
-            self.workspace_for(config),
+            workspace,
             self.inner.options.limits.workspace_io.context_file_bytes,
         )
     }
@@ -134,22 +140,26 @@ impl Session {
         address: &str,
         action: MemoryAction,
     ) -> Result<Receipt> {
-        let _guard = self.inner.memory.publish.lock().unwrap();
+        let _guard = self.inner.memory.lock().unwrap();
+        self.recover_memory_publication()?;
         let key = command.command_id.clone();
-        let snapshot = {
+        let (configured_workspace, current) = {
             let mut state = self.inner.state.lock().unwrap();
             ensure_open(&state)?;
             if let Some(receipt) = state.retry(&key, &command.fingerprint)? {
                 return Ok(receipt);
             }
-            let snapshot = state.agent(address)?.snapshot.clone();
+            let snapshot = &state.agent(address)?.snapshot;
+            let workspace = snapshot.config.workspace.clone();
+            let memory = snapshot.memory.clone();
             state.memory_command = Some(key.clone());
-            snapshot
+            (workspace, memory)
         };
         let _reservation = Reservation(self);
-        let workspace = self.workspace_for(&snapshot.config).to_path_buf();
-        let store = self.memory_store(&snapshot.config);
-        let current = &snapshot.memory;
+        let workspace = configured_workspace
+            .clone()
+            .unwrap_or_else(|| self.inner.options.workspace.clone());
+        let store = self.memory_store(&workspace);
         let find = |id: &str, status| {
             let update = current.find(id, status)?;
             if update.workspace != workspace {
@@ -165,9 +175,9 @@ impl Session {
                     &mut state,
                     Record::MemoryMode {
                         address: address.into(),
-                        command: Some(command),
+                        command,
                         mode,
-                        workspace: snapshot.config.workspace.clone(),
+                        workspace: configured_workspace,
                     },
                 )?;
                 return Ok(state.commands[&key].1.clone());
@@ -181,17 +191,10 @@ impl Session {
                 if scope == MemoryScope::Global && address != "main" {
                     return Err(invalid("private notes are managed from the main Agent"));
                 }
-                if after
-                    .as_deref()
-                    .is_some_and(crate::memory::learner::sensitive)
-                {
+                if after.as_deref().is_some_and(crate::memory::sensitive) {
                     return Err(invalid("do not save credentials in memory"));
                 }
-                let version = if version.is_empty() && before.is_none() {
-                    store.read(scope)?.version
-                } else {
-                    version
-                };
+
                 let id = fingerprint(&("manual", self.id(), address, &key, &command.fingerprint))?;
                 // Manual commands are independent of whichever Turn happens to
                 // be active, including when a lost receipt is retried later.
@@ -214,17 +217,12 @@ impl Session {
                         reference: None,
                     },
                 };
-                if !store.apply(&change, &version)?
-                    && store.receipt(scope, &id)?.flatten().as_ref() != Some(&change)
-                {
-                    return Err(invalid("no change to memory"));
-                }
                 MemoryUpdate {
                     workspace,
-                    version: Some(version),
+                    version,
                     id,
                     status: MemoryStatus::Saved,
-                    change: Some(change),
+                    change,
                     detail: None,
                     turn,
                     model: "user".into(),
@@ -232,30 +230,11 @@ impl Session {
             }
             MemoryAction::Undo { id } => {
                 let mut update = find(&id, MemoryStatus::Saved)?;
-                let change = update
-                    .change
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing memory change"))?;
-                // A committed inverse with no Session receipt is a retry after interruption.
-                store.undo(change.edit.scope, &id)?;
                 update.status = MemoryStatus::Undone;
                 update
             }
             MemoryAction::Accept { id } => {
                 let mut update = find(&id, MemoryStatus::Suggested)?;
-                let change = update
-                    .change
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing proposal"))?;
-                let version = update
-                    .version
-                    .as_deref()
-                    .ok_or_else(|| invalid("missing proposal version"))?;
-                if !store.apply(change, version)?
-                    && store.receipt(change.edit.scope, &id)?.flatten().as_ref() != Some(change)
-                {
-                    return Err(invalid("proposal already handled or present"));
-                }
                 update.status = MemoryStatus::Saved;
                 update.detail = None;
                 update
@@ -265,65 +244,273 @@ impl Session {
                 update.status = MemoryStatus::Rejected;
                 update
             }
-            MemoryAction::Retry { id } => {
-                let mut failed = find(&id, MemoryStatus::Failed)?;
-                if store.mode()? == MemoryMode::Off {
-                    return Err(invalid("enable memory review before retrying"));
-                }
-                // A file transaction can be retried verbatim. Re-extracting the
-                // Turn would let a new paraphrase resurrect an undone sibling.
-                if let Some(change) = &failed.change {
-                    let scope = change.edit.scope;
-                    let current_version = store.read(scope)?.version;
-                    let outcome = if failed.version.as_ref() == Some(&current_version) {
-                        store.apply_automatic(change, &current_version)?
-                    } else if store.receipt(scope, &id)?.is_some() {
-                        AutomaticWrite::Unchanged
-                    } else {
-                        AutomaticWrite::Suggest
-                    };
-                    failed.detail = None;
-                    failed.status = match outcome {
-                        AutomaticWrite::Saved => MemoryStatus::Saved,
-                        AutomaticWrite::Off => return Err(invalid("memory review is off")),
-                        AutomaticWrite::Suggest => {
-                            failed.detail =
-                                Some("Review this change against the current notes".into());
-                            failed.version = Some(current_version);
-                            MemoryStatus::Suggested
-                        }
-                        AutomaticWrite::Unchanged => match store.receipt(scope, &id)? {
-                            Some(Some(_)) => MemoryStatus::Saved,
-                            Some(None) => MemoryStatus::Undone,
-                            None => return Err(invalid("no change to memory")),
-                        },
-                    };
-                    failed
-                } else {
-                    let mut state = self.inner.state.lock().unwrap();
-                    ensure_open(&state)?;
-                    self.start_learning(
-                        &mut state,
-                        address,
-                        failed.turn,
-                        snapshot.config,
-                        Some(command),
-                    )?;
-                    return Ok(state.commands[&key].1.clone());
+        };
+        self.publish_memory(&store, address, update, Decision::User(command))?;
+        Ok(self.inner.state.lock().unwrap().commands[&key].1.clone())
+    }
+
+    // The caller owns the Session publication lock. The filesystem lock is
+    // acquired outside State. No file I/O runs while holding the Session writer.
+    fn publish_memory(
+        &self,
+        store: &MemoryStore,
+        address: &str,
+        mut update: MemoryUpdate,
+        decision: Decision,
+    ) -> Result<Option<MemoryUpdate>> {
+        let command = match &decision {
+            Decision::User(command) => Some(command.clone()),
+            Decision::Agent { .. } => None,
+        };
+        let change = &update.change;
+        let scope = change.edit.scope;
+        let id = &update.id;
+        let turn = update.turn;
+        let mut prior = None;
+        let mut begin = |before: &str, after: &str| {
+            let publication = Box::new(Publication {
+                address: address.to_owned(),
+                command: command.clone(),
+                workspace: update.workspace.clone(),
+                scope,
+                id: id.clone(),
+                turn,
+                undo: update.status == MemoryStatus::Undone,
+                before: before.into(),
+                after: after.into(),
+            });
+            let mut state = self.inner.state.lock().unwrap();
+            ensure_open(&state)?;
+            if let Decision::Agent { execution, .. } = decision {
+                self.memory_writer(&state, address, execution, turn)?;
+            }
+            self.commit(&mut state, Record::MemoryPublishing { publication })?;
+            prior = Some(before.to_owned());
+            Ok(())
+        };
+        let outcome = match update.status {
+            MemoryStatus::Rejected => Ok(WriteOutcome::Unchanged),
+            MemoryStatus::Undone => store
+                .revert(scope, id, &mut begin)
+                .map(|_| WriteOutcome::Saved),
+            MemoryStatus::Saved => {
+                let policy = match decision {
+                    Decision::Agent { suggest, .. } => WritePolicy::Agent { suggest },
+                    Decision::User(_) => WritePolicy::Human,
+                };
+                store.publish(
+                    change,
+                    (!update.version.is_empty()).then_some(update.version.as_str()),
+                    policy,
+                    &mut begin,
+                )
+            }
+            _ => return Err(invalid("invalid memory decision")),
+        };
+        match outcome {
+            Ok(WriteOutcome::Saved) => {
+                if update.status == MemoryStatus::Saved {
+                    update.version = prior.expect("publication recorded the original version");
                 }
             }
-        };
+            Ok(WriteOutcome::Suggest { version, reason }) => {
+                update.detail = Some(reason.into());
+                update.status = MemoryStatus::Suggested;
+                update.version = version;
+            }
+            Ok(WriteOutcome::PreviouslySaved { before, after }) => {
+                // A manual retry can arrive after a file effect with no Session
+                // records. Reconstruct its receipt without republishing the bytes.
+                begin(&before, &after)?;
+                update.version = before;
+            }
+            Ok(WriteOutcome::Unchanged) if update.status == MemoryStatus::Rejected => {}
+            Ok(WriteOutcome::Unchanged) if command.is_none() => return Ok(None),
+            Ok(WriteOutcome::Unchanged) => return Err(invalid("no change to memory")),
+            Err(error) => {
+                if prior.is_some()
+                    && let Some(saved) = self.recover_memory_publication()?
+                {
+                    return Ok(Some(saved));
+                }
+                return Err(error);
+            }
+        }
+        self.memory_receipt(address, command, turn, Some(update.clone()))?;
+        Ok(Some(update))
+    }
+
+    fn memory_receipt(
+        &self,
+        address: &str,
+        command: Option<Command>,
+        turn: u64,
+        update: Option<MemoryUpdate>,
+    ) -> Result<()> {
         let mut state = self.inner.state.lock().unwrap();
         self.commit(
             &mut state,
             Record::MemoryUpdated {
                 address: address.into(),
-                command: Some(command),
-                turn: update.turn,
-                updates: vec![update],
-                accounting: None,
+                command,
+                turn,
+                updates: update.into_iter().collect(),
             },
         )?;
-        Ok(state.commands[&key].1.clone())
+        Ok(())
+    }
+
+    // Resolve a crash between the two durable files. A matching file receipt
+    // completes the operation. An absent receipt never authorizes another write.
+    pub(super) fn recover_memory_publication(&self) -> Result<Option<MemoryUpdate>> {
+        let Some(intent) = self.inner.state.lock().unwrap().memory_publication.clone() else {
+            return Ok(None);
+        };
+        let store = self.memory_store(&intent.workspace);
+        let receipt = store.receipt(intent.scope, &intent.id)?;
+        let update = match (receipt, intent.undo) {
+            (Some(Some(change)), false)
+                if change.origin.id == intent.id && change.origin.session == self.id() =>
+            {
+                Some(MemoryUpdate {
+                    id: intent.id,
+                    status: MemoryStatus::Saved,
+                    workspace: intent.workspace,
+                    model: change.origin.model.clone(),
+                    version: intent.before,
+                    change,
+                    detail: None,
+                    turn: intent.turn,
+                })
+            }
+            (Some(None), true) => {
+                let mut update = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .agent(&intent.address)?
+                    .snapshot
+                    .memory
+                    .find(&intent.id, MemoryStatus::Saved)?;
+                update.status = MemoryStatus::Undone;
+                Some(update)
+            }
+            _ => None,
+        };
+        let command = if update.is_some() {
+            intent.command
+        } else {
+            None
+        };
+        self.memory_receipt(&intent.address, command, intent.turn, update.clone())?;
+        Ok(update)
+    }
+}
+
+enum Decision {
+    User(Command),
+    Agent { execution: u64, suggest: bool },
+}
+
+/// Only one publication can be in flight. Its intent contains no copy of the note.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Publication {
+    address: String,
+    command: Option<Command>,
+    workspace: PathBuf,
+    scope: MemoryScope,
+    id: String,
+    turn: u64,
+    undo: bool,
+    before: String,
+    after: String,
+}
+
+/// Track observed versions separately from the frozen document supplied to the model.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct Versions {
+    workspace: PathBuf,
+    global: Option<String>,
+    project: Option<String>,
+}
+
+impl Versions {
+    pub(super) fn from_context(workspace: &str, documents: &[MemoryDocument]) -> Self {
+        let mut versions = Self {
+            workspace: workspace.into(),
+            ..Default::default()
+        };
+        for document in documents {
+            *versions.slot(document.scope) = Some(document.version.clone());
+        }
+        versions
+    }
+
+    fn version(&self, scope: MemoryScope, workspace: &Path) -> Option<&str> {
+        match scope {
+            MemoryScope::Global => self.global.as_deref(),
+            MemoryScope::Project if self.workspace == workspace => self.project.as_deref(),
+            MemoryScope::Project => None,
+        }
+    }
+
+    fn slot(&mut self, scope: MemoryScope) -> &mut Option<String> {
+        match scope {
+            MemoryScope::Global => &mut self.global,
+            MemoryScope::Project => &mut self.project,
+        }
+    }
+
+    pub(super) fn observe(&mut self, intent: &Publication, status: MemoryStatus) {
+        if matches!(status, MemoryStatus::Saved | MemoryStatus::Undone)
+            && (intent.scope == MemoryScope::Global || self.workspace == intent.workspace)
+        {
+            // Appending to a file changed by an outside editor is safe, but
+            // the append does not establish that the Agent saw those edits.
+            let observed = self.slot(intent.scope);
+            if observed.as_deref() == Some(&intent.before)
+                || observed.is_none()
+                    && intent.before == crate::tool::builtin::common::content_hash(b"")
+            {
+                *observed = Some(intent.after.clone());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appending_never_ratifies_an_unobserved_hand_edit() {
+        let workspace = PathBuf::from("project");
+        let mut versions = Versions {
+            workspace: workspace.clone(),
+            project: Some("seen".into()),
+            ..Default::default()
+        };
+        let mut intent = Publication {
+            address: "main".into(),
+            workspace,
+            command: None,
+            scope: MemoryScope::Project,
+            id: "change".into(),
+            turn: 1,
+            undo: false,
+            before: "seen".into(),
+            after: "own".into(),
+        };
+        versions.observe(&intent, MemoryStatus::Saved);
+        assert_eq!(versions.project.as_deref(), Some("own"));
+        intent.before = "external".into();
+        intent.after = "external-with-append".into();
+        versions.observe(&intent, MemoryStatus::Saved);
+        assert_eq!(versions.project.as_deref(), Some("own"));
+        assert_eq!(
+            versions.version(MemoryScope::Project, Path::new("other")),
+            None
+        );
     }
 }

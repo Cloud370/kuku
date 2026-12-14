@@ -57,6 +57,7 @@ impl ToolProfile {
                 "write_file",
                 "remove_file",
                 "run_command",
+                "update_memory",
             ],
         }
     }

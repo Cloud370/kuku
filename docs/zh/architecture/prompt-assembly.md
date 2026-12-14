@@ -24,7 +24,7 @@
 
 接纳输入和回放时，上下文装配都使用[已记录的输入来源](../reference/events.md#输入来源)。普通用户文本保持原样。其他来源通过 `kuku_host_message`、`kuku_external_event`、`kuku_job_result` 或 `kuku_agent_message` 标签呈现给模型。Agent 消息带有 `from`。委派任务和结果还带有 `kind`（`request` 或 `result`）以及相同的请求 ID `request`。结果附带 `status`。正文里引用的来源标签会转义。[上下文渲染](../../../crates/kuku/src/context/replay.rs)
 
-之后编辑工作区指令或 Memory 文件，模型已经看过的文本保持原样。交接或不兼容的路线变更会建立后继上下文段。切换路线会移除不兼容的 provider 原生续接数据。模型服务的缓存命中取决于具体端点和它返回的用量。[模块契约](module-contracts.md) · [重开与工具输出测试](../../../crates/kuku/tests/context_runtime.rs)
+普通记忆保存沿用已提交的前置消息。需要让现有上下文接收纠正、忘记或撤销时，运行时把局部 `<kuku_memory_update>` 消息追加到末尾，以更新对应笔记。直接编辑工作区指令或 Memory 文件会在新建上下文时生效。交接或不兼容的路线变更会建立后继上下文段。切换路线会移除不兼容的 provider 原生续接数据。模型服务的缓存命中取决于具体端点和它返回的用量。[模块契约](module-contracts.md) · [重开与工具输出测试](../../../crates/kuku/tests/context_runtime.rs)
 
 在 provider 边界，只有当 OpenRouter Chat 的模型 ID 以 `anthropic/claude-` 开头时，Kuku 才会通过顶层 ephemeral 标记请求自动提示缓存。Anthropic Messages 适配器保留其独立的顶层标记行为。这些标记只是缓存请求；模型资格、最小前缀长度、上游路由以及实际缓存读写仍取决于具体 provider，应检查返回的用量。此 OpenRouter Chat 规则不适用于任意 Claude 兼容网关，Kuku 也不会在共享前置消息边界添加显式缓存断点。DeepSeek Chat 使用 provider 自身的自动缓存，不使用此标记。
 

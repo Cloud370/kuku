@@ -17,7 +17,7 @@ pub(crate) fn workspace_access(tool_name: &str) -> WorkspaceAccess {
         "read_file" | "stat_file" | "find_files" | "search_text" | "view_image" => {
             WorkspaceAccess::Read
         }
-        "run_js" | "remove_file" | "edit_file" | "write_file" | "run_command" => {
+        "run_js" | "remove_file" | "edit_file" | "write_file" | "run_command" | "update_memory" => {
             WorkspaceAccess::Exclusive
         }
         _ => WorkspaceAccess::Independent,

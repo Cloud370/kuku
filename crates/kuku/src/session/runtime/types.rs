@@ -154,6 +154,9 @@ pub struct SessionOptions {
     pub limits: RuntimeLimits,
     /// Capacity shared by disposable script workers on this host.
     pub workspace_host: crate::WorkspaceExecutionHost,
+    /// Allow the main Agent to propose and save memory through an authorized tool.
+    /// Defaults to false. Direct human decisions remain available independently.
+    pub allow_memory_writes: bool,
     /// Host authority consulted before every tool dispatch.
     pub authorizer: Arc<dyn ToolAuthorizer>,
     /// Initial mode applied to the tools of every Agent in this Session.
@@ -192,6 +195,7 @@ impl SessionOptions {
             prompts_dir: None,
             limits: RuntimeLimits::default(),
             workspace_host: crate::WorkspaceExecutionHost::default(),
+            allow_memory_writes: false,
             authorizer: Arc::new(TrustedLocal),
             permission_mode: PermissionMode::Full,
             model_adapter: None,
@@ -438,9 +442,6 @@ fn default_named_values() -> usize {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
-    /// Allow background memory review for this Session when creating its main Agent.
-    /// Interactive clients enable this by default. Embedded automation opts in.
-    pub learn: bool,
     /// Optional contact card supplying behavior and initial defaults.
     pub preset: Option<String>,
     /// Named connection. Provide together with [`Self::model`] to select an exact pair.
@@ -458,7 +459,8 @@ pub struct AgentConfig {
     pub max_output_tokens: Option<u32>,
     /// Behavior instructions for this agent only.
     pub instructions: Option<String>,
-    /// Optional working directory overriding the session default.
+    /// Optional working directory overriding the session default. The Session
+    /// stores its canonical absolute path when accepting the configuration.
     pub workspace: Option<PathBuf>,
     /// Disable native skill discovery and loading for this agent.
     pub no_skills: bool,
@@ -1032,7 +1034,7 @@ pub struct AgentSnapshot {
     pub job_cleanup_reviews: Vec<String>,
     /// Pending authorization requiring a matching reply.
     pub permission: Option<crate::query::PermissionRequest>,
-    /// Entries actually supplied and recent learning decisions for this agent.
+    /// Entries actually supplied and recent memory changes for this agent.
     #[serde(default)]
     pub memory: std::sync::Arc<crate::memory::MemorySnapshot>,
     /// Unresolved questions in creation order, including optional questions from previous Turns.

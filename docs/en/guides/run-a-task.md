@@ -39,6 +39,8 @@ session_id="$(jq -er '.session_id' result.json)"
 
 To read from a pipeline and get live JSON Lines, run `cat task.txt | kuku run --stream-json --prompt-file -`. A short task can use a positional prompt such as `kuku run "Check this project"`. Use `--workspace PATH` for a different directory, or `--connection work --model your-model-id` to select an exact pair. [CLI run options and exit codes](../reference/cli.md#kuku-run)
 
+When `main` saves a lasting instruction or verified project finding during a run, scripts can inspect the committed `memory_updated` operation. [Memory behavior](../how-it-works/memory.md) · [Ledger operations](../reference/events.md)
+
 ## Handle the result
 
 Check the exit status of `kuku run` when scripting. A completed result contains the final `response`. For `waiting` (exit 3), get the exact request ID from `question.id` or `permission.id` and use `kuku reply` in the same workspace and data directory.

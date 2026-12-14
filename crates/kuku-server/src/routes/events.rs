@@ -25,8 +25,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::{ReceiverStream, WatchStream};
 
-use super::Params;
-use super::{SessionTarget, WorkspaceQuery, journal_task, manager};
+use super::{AgentTarget, Params, SessionTarget, WorkspaceQuery, journal_task, manager};
 use crate::AppState;
 use crate::error_mapping::{ApiError, Result};
 use crate::run_manager::{RunManager, TurnLookup};
@@ -128,16 +127,10 @@ pub(super) async fn events(
     .await
 }
 
-#[derive(Deserialize)]
-pub(super) struct MessageDraftQuery {
-    workspace: PathBuf,
-    agent: String,
-}
-
 pub(super) async fn message_draft(
     State(state): State<Arc<AppState>>,
     Path((id, event_id)): Path<(String, u64)>,
-    Params(query): Params<MessageDraftQuery>,
+    Params(query): Params<AgentTarget>,
 ) -> Result<Json<MessageDraft>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
@@ -174,7 +167,7 @@ pub(super) async fn message_draft(
 pub(super) async fn queued_draft(
     State(state): State<Arc<AppState>>,
     Path((id, input_id)): Path<(String, String)>,
-    Params(query): Params<MessageDraftQuery>,
+    Params(query): Params<AgentTarget>,
 ) -> Result<Json<MessageDraft>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;

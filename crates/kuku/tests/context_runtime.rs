@@ -272,6 +272,224 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
 }
 
 #[tokio::test]
+async fn memory_save_correction_undo_and_forget_only_extend_the_wire_prefix() {
+    use kuku::memory::{MemoryAction, MemoryScope};
+
+    const NOTE: &str = "Always show the median for this project.";
+    const REPLACE: &str = "Always report p95 instead of the median.";
+    const BEFORE: &str = "Default to plain reports.";
+    const AFTER: &str = "Default to tabular reports.";
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut config, path) = options(&server, workspace.path(), data.path());
+    config.allow_memory_writes = true;
+    std::fs::write(
+        kuku::session::global_memory_path(data.path()),
+        format!("- {BEFORE}\n"),
+    )
+    .unwrap();
+    fn ends_with(request: &HttpMockRequest, text: &str) -> bool {
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .is_some_and(|content| content.ends_with(text))
+    }
+    let tool = |id: &str, args: Value| {
+        let call = json!({"id":id, "type":"function", "function":{
+            "name":"update_memory", "arguments":args.to_string()
+        }});
+        response(json!({"tool_calls":[call]}), "tool_calls")
+    };
+    let save = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request)
+                .matches(|request| ends_with(request, NOTE));
+            then.status(200)
+                .body(tool("save", json!({"quote":NOTE, "text":NOTE})));
+        })
+        .await;
+    let replace = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request)
+                .matches(|request| ends_with(request, REPLACE));
+            then.status(200).body(tool(
+                "replace",
+                json!({"quote":REPLACE, "before":NOTE, "text":REPLACE}),
+            ));
+        })
+        .await;
+    let answer = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"done"}), "stop"));
+        })
+        .await;
+    let session = Session::open(config.clone()).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    let history = "Historical test evidence. ".repeat(512);
+    session
+        .send(Input::new("save", "main", format!("{history}\n{NOTE}")))
+        .unwrap();
+    idle(&session, "main").await;
+    let supplied = session.agent("main").unwrap().memory;
+    assert_eq!(1, supplied.supplied.len());
+    assert_eq!(MemoryScope::Global, supplied.supplied[0].scope);
+    assert_eq!(Some(NOTE), supplied.updates[0].change.edit.after.as_deref());
+    session
+        .send(Input::new("after-save", "main", REPLACE))
+        .unwrap();
+    idle(&session, "main").await;
+
+    let other = Session::open(config.clone()).await.unwrap();
+    other.create_agent("create", "main", agent()).unwrap();
+    other
+        .manage_memory(
+            "unrelated",
+            "main",
+            MemoryAction::Edit {
+                scope: MemoryScope::Project,
+                before: None,
+                after: Some("EXTERNAL_ADDITION".into()),
+                version: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    other.close().await.unwrap();
+    let manual = |after: Option<&str>| MemoryAction::Edit {
+        scope: MemoryScope::Global,
+        before: Some(BEFORE.into()),
+        after: after.map(str::to_owned),
+        version: supplied.supplied[0].version.clone(),
+    };
+    session
+        .manage_memory("correct", "main", manual(Some(AFTER)))
+        .await
+        .unwrap();
+    let id = session
+        .agent("main")
+        .unwrap()
+        .memory
+        .updates
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    config.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let session = Session::open(config).await.unwrap();
+    session
+        .send(Input::new("reopen", "main", "After reopen"))
+        .unwrap();
+    idle(&session, "main").await;
+    session
+        .manage_memory("undo", "main", MemoryAction::Undo { id })
+        .await
+        .unwrap();
+    session
+        .send(Input::new("after-undo", "main", "After undo"))
+        .unwrap();
+    idle(&session, "main").await;
+    session
+        .manage_memory("forget", "main", manual(None))
+        .await
+        .unwrap();
+    session
+        .send(Input::new("after-forget", "main", "After removal"))
+        .unwrap();
+    idle(&session, "main").await;
+    assert_eq!(
+        supplied.supplied,
+        session.agent("main").unwrap().memory.supplied
+    );
+
+    let events = session.events(0, 256).unwrap();
+    assert_eq!(1, facts(&events, "runtime.context_segment", "main").len());
+    let requests = common::take_http_requests(&path);
+    save.assert_hits_async(1).await;
+    replace.assert_hits_async(1).await;
+    answer.assert_hits_async(5).await;
+    assert_eq!(7, requests.len());
+    let first = &requests[0];
+    assert_eq!("system", first["messages"][0]["role"]);
+    assert!(
+        request_tool_names(first)
+            .iter()
+            .any(|name| name == "update_memory")
+    );
+    assert!(first["messages"].to_string().contains(BEFORE));
+    assert!(first["messages"].to_string().contains(&history));
+    for pair in requests.windows(2) {
+        assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+        let prefix = pair[0]["messages"].as_array().unwrap();
+        let next = pair[1]["messages"].as_array().unwrap();
+        assert!(next.len() > prefix.len() && next.starts_with(prefix));
+    }
+    for (index, id, text) in [(1, "save", NOTE), (3, "replace", REPLACE)] {
+        let follow = requests[index]["messages"].as_array().unwrap();
+        let result = follow
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .unwrap();
+        let receipt: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+        assert_eq!("saved", receipt["status"], "{receipt}");
+        assert_eq!(text, receipt["text"]);
+    }
+    let notices = |body: &Value| {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| {
+                m["content"]
+                    .as_str()?
+                    .strip_prefix("<kuku_memory_update>\n")
+            })
+            .map(|text| {
+                serde_json::from_str::<Value>(text.strip_suffix("\n</kuku_memory_update>").unwrap())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        json!({"scope":"project","before":NOTE,"after":REPLACE}),
+        json!({"scope":"global","before":BEFORE,"after":AFTER}),
+        json!({"scope":"global","before":AFTER,"after":BEFORE}),
+        json!({"scope":"global","before":BEFORE,"after":null}),
+    ];
+    for (index, body) in requests.iter().enumerate() {
+        assert!(!body.to_string().contains("EXTERNAL_ADDITION"));
+        assert_eq!(notices(body), &expected[1..1 + index.saturating_sub(3)]);
+    }
+
+    // Only the explicit checkpoint may shorten history. It cannot revive a
+    // forgotten instruction even when its generated summary omits the change.
+    session.compact_command("compact", "main").unwrap();
+    idle(&session, "main").await;
+    session
+        .send(Input::new("resume", "main", "Resume work"))
+        .unwrap();
+    idle(&session, "main").await;
+    session.close().await.unwrap();
+    let requests = common::take_http_requests(&path);
+    assert_eq!(2, requests.len());
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("<kuku_checkpoint>")
+    );
+    assert_eq!(notices(&requests[1]), expected);
+}
+
+#[tokio::test]
 async fn provider_context_reflects_each_agents_tools_and_keeps_main_frozen() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();

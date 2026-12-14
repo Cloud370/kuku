@@ -332,6 +332,7 @@ async fn named_value_methods_forward_direct_tool_arguments() {
             defaultPage: defaultPage.result,
             sendMessage: typeof tools.send_message,
             askUser: typeof tools.ask_user,
+            updateMemory: typeof tools.update_memory,
         };
         "#,
         TestHost {
@@ -354,6 +355,7 @@ async fn named_value_methods_forward_direct_tool_arguments() {
             "defaultPage": {},
             "sendMessage": "undefined",
             "askUser": "undefined",
+            "updateMemory": "undefined",
         }),
         facts.value
     );

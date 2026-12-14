@@ -1128,98 +1128,136 @@ def skill_real_path(client):
 
 
 def project_memory(client):
-    workspace = client.workspace("work-memory")
+    workspace = client.workspace("work-memory", permissions="ask")
     provider = client.provider
-    policy = client.home / "memory.mode"
-    previous = policy.read_bytes()
-    f4 = "\x1bOS"
+    f2, f4, down = "\x1bOQ", "\x1bOS", "\x1b[B"
     first = "Always include the median in build reports"
     proposal = "Always include the build count"
+    rejected = "Always include the oldest build"
     replacement = "Always include p95 in build reports"
 
-    def review(note=None):
-        call = provider.next()
-        review = json.loads(call.user_texts()[-1])
-        assert review["agent"] == "main" and not call.request.get("tools")
-        edits = []
-        if note:
-            source = next(e for e in review["events"] if e["kind"] == "user" and note in e["text"])
-            edits.append({"event": source["event"], "scope": "project", "quote": note, "text": note})
-        call.text(json.dumps({"edits": edits}))
+    def on_disk(note):
+        paths = [client.home / "memory.md", *(client.home / "p").rglob("memory.md")]
+        return any(path.is_file() and note in path.read_text(encoding="utf-8") for path in paths)
 
-    policy.unlink()
-    try:
-        with client.terminal(workspace) as terminal:
-            terminal.expect("New session", state="Ready")
-            prompt = first + ". Add the maximum today."
-            terminal.submit(prompt)
-            provider.next(prompt).text("Report complete.")
-            terminal.expect("Learning", also=("Report complete.",))
+    def update(terminal, call_id, note, *, suffix="", approval=None, blocked=False):
+        terminal.submit(note + suffix)
+        call = provider.next(note + suffix)
+        assert any(tool["name"] == "update_memory" for tool in call.request["tools"])
+        call.tool("update_memory", call_id, text=note, quote=note)
+        if approval:
+            terminal.expect("Tool approvals (1) · F2 Review")
+            terminal.press(f2)
+            terminal.expect("Allow once", also=("Deny", "update_memory", note))
+            assert not on_disk(note)
+            terminal.press(approval)
+        result = provider.next(call_id)
+        if approval == "y":
             terminal.type("keep my draft")
-            review(first)
-            terminal.expect("Saved · Project · " + first, also=("F4", "keep my draft"))
-            saved, = client.snapshot(workspace, client.session(workspace))["memory"]["updates"]
-            origin = saved["change"]["origin"]
-            assert origin["agent"] == "main" and "maximum today" in origin["excerpt"]
-            terminal.press(f4)
-            terminal.expect("Evidence · main", also=("maximum today", "U Undo"))
-            terminal.press("m")
-            terminal.expect("Suggest only")
-            terminal.press("\x1b[B\r")
-            terminal.expect("F4 Memory", also=("keep my draft", "Suggest only"), absent=("Enter Apply",))
-            terminal.press("\x03")
-            terminal.expect("Report complete.", absent=("keep my draft",))
-            terminal.submit(proposal)
-            provider.next(proposal).text("Next report prepared.")
-            review(proposal)
-            terminal.expect("Suggested · Project · " + proposal)
-            terminal.press(f4 + "a")
-            terminal.expect("Save suggestion", also=("Enter Confirm", proposal))
-            terminal.press("\r")
-            terminal.expect("Saved · Project · " + proposal)
-            terminal.press(f4 + "u")
-            terminal.expect("Undo saved change", also=(proposal, "Enter Confirm"))
-            terminal.press("\r")
-            terminal.expect("Undone · Project · " + proposal)
-            terminal.exit_cleanly()
+        result.tool_result(call_id, error=blocked)
+        if blocked:
+            assert not on_disk(note)
+        result.text(f"Processed {call_id}.")
+        terminal.expect(f"Processed {call_id}.")
 
-        follow_up = "Compare these builds"
-        with client.terminal(workspace) as terminal:
-            terminal.expect("New session", state="Ready")
-            terminal.submit(follow_up)
-            call = provider.next(follow_up)
-            payload = json.dumps(call.request)
-            assert first in payload and proposal not in payload and "maximum today" not in payload
-            call.text("Compared the builds.")
-            review()
-            terminal.expect("1 supplied to main", absent=("Learning…",))
-            terminal.press(f4)
-            terminal.expect("Supplied to main (1)", also=(first, "Evidence · main", "maximum today", "Suggest only"))
-            terminal.press("e\x03")
-            terminal.submit(replacement)
-            terminal.expect("Correct memory", also=(first, replacement, "Enter Confirm"))
-            terminal.press("\r")
-            terminal.expect("Corrected · Project · " + replacement)
-            terminal.exit_cleanly()
+    def confirm(terminal, keys, title, *details):
+        terminal.press(f4 + keys)
+        terminal.expect(title, also=("Enter Confirm", *details))
+        terminal.press("\r")
 
-        client.cli(workspace, "server", "restart")
-        with client.terminal(workspace) as terminal:
-            terminal.resume(follow_up)
-            terminal.expect("Corrected · Project · " + replacement)
-            terminal.press("/new\r")
-            terminal.expect("New session", state="Ready")
-            terminal.submit("Read current report preferences")
-            call = provider.next("Read current report preferences")
-            payload = json.dumps(call.request)
-            assert replacement in payload and first not in payload and proposal not in payload
-            call.text("Current preference confirmed.")
-            review()
-            terminal.expect("Current preference confirmed.", also=("1 supplied to main",), absent=("Learning…",))
-            terminal.exit_cleanly()
-        provider.assert_idle()
-    finally:
-        policy.write_bytes(previous)
-    print("Memory kept the draft, exposed the source, accepted and undid a suggestion, and retained the correction after restart.")
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        update(terminal, "deny-note", "Always include the branch", approval="n", blocked=True)
+        terminal.submit("/perm read-only")
+        terminal.expect("Permissions · Read-only")
+        update(terminal, "read-only-note", "Always include elapsed time", blocked=True)
+        terminal.submit("/perm ask")
+        terminal.expect("Permissions · Ask")
+        update(terminal, "save-note", first, suffix=". Add the maximum today.", approval="y")
+        terminal.expect("Saved · Project · " + first, also=("F4",))
+        saved = client.snapshot(workspace, client.session(workspace))["memory"]["updates"][-1]
+        origin = saved["change"]["origin"]
+        assert origin["agent"] == "main" and "maximum today" in origin["excerpt"]
+        terminal.press(f4)
+        terminal.expect("Evidence · main", also=("maximum today", "U Undo"))
+        terminal.press("m")
+        terminal.expect("Suggest only")
+        terminal.press(down + "\r")
+        terminal.expect("F4 Memory", also=("keep my draft", "Suggest only"), absent=("Enter Apply",))
+        terminal.press("\x03")
+        terminal.expect("Processed save-note.", absent=("keep my draft",))
+        terminal.submit("/perm full")
+        terminal.expect("Permissions · Full access")
+        update(terminal, "reject-note", rejected)
+        terminal.expect("Suggested · Project · " + rejected)
+        assert not on_disk(rejected)
+        confirm(terminal, "d", "Reject suggestion", rejected)
+        terminal.expect("Rejected · Project · " + rejected)
+        update(terminal, "accept-note", proposal)
+        terminal.expect("Suggested · Project · " + proposal)
+        assert not on_disk(proposal)
+        confirm(terminal, "a", "Save suggestion", proposal)
+        terminal.expect("Saved · Project · " + proposal)
+        assert on_disk(proposal)
+        confirm(terminal, "u", "Undo saved change", proposal)
+        terminal.expect("Undone · Project · " + proposal)
+        terminal.exit_cleanly()
+
+    follow_up = "Compare these builds"
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        terminal.submit(follow_up)
+        call = provider.next(follow_up)
+        payload = json.dumps(call.request)
+        assert first in payload and all(text not in payload for text in (
+            proposal, rejected, "maximum today", "Always include the branch"))
+        call.text("Compared the builds.")
+        terminal.expect("1 supplied to main", also=("Compared the builds.",))
+        terminal.press(f4)
+        terminal.expect("Supplied to main (1)", also=(first, "Evidence · main", "maximum today", "Suggest only"))
+        terminal.press("\t")
+        terminal.expect("On disk", also=(first, "E Correct", "F Forget"))
+        terminal.press("e\x03")
+        terminal.submit(replacement)
+        terminal.expect("Correct memory", also=(first, replacement, "Enter Confirm"))
+        terminal.press("\r")
+        terminal.expect("Corrected · Project · " + replacement)
+        terminal.exit_cleanly()
+
+    client.cli(workspace, "server", "restart")
+    with client.terminal(workspace) as terminal:
+        terminal.resume(follow_up)
+        terminal.expect("Corrected · Project · " + replacement)
+        terminal.press("/new\r")
+        terminal.expect("New session", state="Ready")
+        terminal.submit("Read current report preferences")
+        call = provider.next("Read current report preferences")
+        payload = json.dumps(call.request)
+        assert replacement in payload and first not in payload and proposal not in payload
+        call.text("Current preference confirmed.")
+        terminal.expect("Current preference confirmed.", also=("1 supplied to main",))
+        terminal.press(f4 + "\t")
+        terminal.expect("On disk", also=(replacement, "F Forget"))
+        terminal.press("f")
+        terminal.expect("Forget memory", also=(replacement, "Enter Confirm"))
+        terminal.press("\r")
+        terminal.expect("Forgotten · Project · " + replacement)
+        assert not on_disk(replacement)
+        terminal.press(f4 + "m")
+        terminal.expect("Suggest only · current", also=("Agent writes off",))
+        terminal.press(down + "\r")
+        terminal.expect("F4 Memory", also=("Agent writes off",), absent=("Enter Apply",))
+        update(terminal, "disabled-note", "Always include the author", blocked=True)
+        terminal.press(f4 + "n")
+        terminal.expect("Add project memory")
+        terminal.submit(replacement)
+        terminal.expect("Enter Confirm", also=(replacement,))
+        terminal.press("\r")
+        terminal.expect("Saved · Project · " + replacement)
+        assert on_disk(replacement)
+        terminal.exit_cleanly()
+    provider.assert_idle()
+    print("Verified memory permissions, evidence, drafts, suggestions, undo, restart and manual edits.")
 
 
 def main():

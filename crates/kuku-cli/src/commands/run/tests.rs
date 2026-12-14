@@ -154,35 +154,6 @@ fn path_like_prompts_stay_plain_text() {
 }
 
 #[test]
-fn background_memory_learning_requires_opt_in_on_session_creation() {
-    for (args, learn) in [
-        (vec!["kuku", "run", "task"], false),
-        (vec!["kuku", "run", "--learn", "task"], true),
-    ] {
-        let Some(Command::Run(args)) = Cli::try_parse_from(args).unwrap().command else {
-            panic!("expected run command")
-        };
-        assert_eq!(learn, run_input(&args).unwrap().1.learn);
-    }
-    for args in [
-        vec!["kuku", "run", "--learn", "--session", "saved", "task"],
-        vec!["kuku", "run", "--learn", "--continue", "task"],
-    ] {
-        assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
-    }
-    let cli = Cli::try_parse_from(["kuku", "run", "--learn", "--agent", "peer", "task"]).unwrap();
-    let Some(Command::Run(args)) = cli.command else {
-        panic!("expected run command")
-    };
-    assert!(
-        run_input(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("--learn")
-    );
-}
-
-#[test]
 fn prompt_source_and_exact_model_flags_are_checked_before_execution() {
     for args in [
         vec!["kuku", "run", "--preset", "fixture", "--prompt-file", "-"],

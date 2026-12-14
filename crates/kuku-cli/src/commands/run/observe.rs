@@ -177,12 +177,9 @@ impl InputObservation {
                     _ => {}
                 }
                 if self.settlement.is_some() {
-                    // Background review does not replace the settled Turn's model or questions.
+                    // Manual memory changes do not replace the settled Turn's model or questions.
                     self.later_agent_change |= state_changed
-                        && !matches!(
-                            operation.as_deref(),
-                            Some("memory_learning" | "memory_updated" | "memory_mode")
-                        );
+                        && !matches!(operation.as_deref(), Some("memory_updated" | "memory_mode"));
                     return Ok(());
                 }
                 if self.awaiting_permission_resume

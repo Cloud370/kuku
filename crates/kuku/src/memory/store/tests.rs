@@ -6,6 +6,17 @@ use tempfile::TempDir;
 use super::*;
 use crate::memory::MemoryOrigin;
 
+impl MemoryStore {
+    fn apply(&self, change: &MemoryChange, version: &str) -> Result<bool> {
+        self.publish(change, Some(version), WritePolicy::Human, |_, _| Ok(()))
+            .map(|result| result == WriteOutcome::Saved)
+    }
+
+    fn undo(&self, scope: MemoryScope, id: &str) -> Result<bool> {
+        self.revert(scope, id, |_, _| Ok(()))
+    }
+}
+
 struct Fixture {
     _home: TempDir,
     _workspace: TempDir,
@@ -315,10 +326,10 @@ fn external_edit_between_read_and_publication_is_not_overwritten() {
 }
 
 #[test]
-fn another_process_can_inspect_and_undo_but_cannot_restore_the_same_learning() {
+fn another_process_can_inspect_and_undo_but_cannot_restore_the_same_edit() {
     let scope = MemoryScope::Project;
     let add = change(scope, "revision", None, Some("Report p50."));
-    const TEST: &str = "another_process_can_inspect_and_undo_but_cannot_restore_the_same_learning";
+    const TEST: &str = "another_process_can_inspect_and_undo_but_cannot_restore_the_same_edit";
     let f = Fixture::new();
     if crate::test_process::isolate_test(module_path!(), TEST, |command| {
         assert!(f.apply(&add).unwrap());
@@ -433,14 +444,8 @@ fn recovery_receipts_distinguish_saved_skipped_and_undone_across_sessions() {
     let mut manual = change(scope, "manual", None, Some("Note"));
     manual.origin.model = "user".into();
     assert!(f.apply(&manual).unwrap());
-    let published = |session, agent, turn| f.store.published(scope, session, agent, turn).unwrap();
-    assert_eq!(published("first", "main", 1), vec![add]);
-    assert!(published("other", "main", 1).is_empty());
-    assert!(published("first", "other", 1).is_empty());
-    assert!(published("first", "main", 2).is_empty());
     assert!(f.store.undo(scope, "save").unwrap());
     assert_eq!(f.store.receipt(scope, "save").unwrap(), Some(None));
-    assert!(published("first", "main", 1).is_empty());
 }
 
 #[test]
@@ -449,10 +454,26 @@ fn publication_checks_project_policy_after_waiting_for_the_document() {
     let scope = MemoryScope::Global;
     let add = change(scope, "save", None, Some("Use p50."));
     let version = f.store.read(scope).unwrap().version;
-    let apply = || f.store.apply_automatic(&add, &version).unwrap();
-    assert_eq!(f.store.mode().unwrap(), MemoryMode::Auto);
+    let apply = || {
+        f.store.publish(
+            &add,
+            Some(&version),
+            WritePolicy::Agent { suggest: false },
+            |_, _| Ok(()),
+        )
+    };
+    assert_eq!(
+        MemoryMode::for_workspace(&f.store.home, &f.store.workspace).unwrap(),
+        MemoryMode::Auto
+    );
     fs::write(f.store.home.join("memory.mode"), "suggest\n").unwrap();
-    assert_eq!(apply(), AutomaticWrite::Suggest);
+    assert_eq!(
+        apply().unwrap(),
+        WriteOutcome::Suggest {
+            version: version.clone(),
+            reason: "Project policy requires review"
+        }
+    );
     f.store.set_mode(MemoryMode::Auto).unwrap();
     let lock = f.store.open(scope, true).unwrap();
     let barrier = Barrier::new(2);
@@ -464,10 +485,20 @@ fn publication_checks_project_policy_after_waiting_for_the_document() {
         barrier.wait();
         f.store.set_mode(MemoryMode::Off).unwrap();
         drop(lock);
-        assert_eq!(worker.join().unwrap(), AutomaticWrite::Off);
+        assert!(
+            worker
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("off")
+        );
     });
     assert!(!f.path(scope).exists());
-    assert_eq!(f.store.mode().unwrap(), MemoryMode::Off);
+    assert_eq!(
+        MemoryMode::for_workspace(&f.store.home, &f.store.workspace).unwrap(),
+        MemoryMode::Off
+    );
     assert!(
         f.apply(&change(
             MemoryScope::Project,
@@ -478,8 +509,46 @@ fn publication_checks_project_policy_after_waiting_for_the_document() {
         .unwrap()
     );
     f.store.set_mode(MemoryMode::Auto).unwrap();
-    assert_eq!(apply(), AutomaticWrite::Saved);
-    assert_eq!(apply(), AutomaticWrite::Unchanged);
+    assert_eq!(apply().unwrap(), WriteOutcome::Saved);
+    assert_eq!(apply().unwrap(), WriteOutcome::Unchanged);
+}
+
+#[test]
+fn paraphrasing_the_same_file_cannot_duplicate_or_revive_a_lesson() {
+    let f = Fixture::new();
+    let scope = MemoryScope::Project;
+    fs::write(
+        f.store.workspace.join("BUILD.md"),
+        "Generate the index first",
+    )
+    .unwrap();
+    let mut first = change(
+        scope,
+        "first",
+        None,
+        Some("Build the index before running."),
+    );
+    first.edit.reference = Some(f.store.reference("BUILD.md").unwrap());
+    let mut other = change(scope, "second", None, Some("Start by indexing."));
+    other.origin.agent = "reviewer".into();
+    other.edit.reference = first.edit.reference.clone();
+    let automatic = |change| {
+        f.store
+            .publish(
+                change,
+                None,
+                WritePolicy::Agent { suggest: false },
+                |_, _| Ok(()),
+            )
+            .unwrap()
+    };
+    assert_eq!(automatic(&first), WriteOutcome::Saved);
+    assert!(matches!(automatic(&other), WriteOutcome::Suggest { .. }));
+    assert!(f.store.undo(scope, "first").unwrap());
+    assert_eq!(automatic(&first), WriteOutcome::Unchanged);
+    assert!(matches!(automatic(&other), WriteOutcome::Suggest { .. }));
+    assert!(f.store.read(scope).unwrap().entries.is_empty());
+    assert!(f.apply(&other).unwrap());
 }
 
 #[test]
@@ -508,6 +577,7 @@ fn receipt_recovery_never_replays_an_interrupted_markdown_publication() {
             .unwrap();
         let updated = patch.apply(&snapshot.raw).unwrap();
         let record = Revision {
+            before: snapshot.version.clone(),
             change: add.clone(),
             previous: None,
             inverse: patch.reverse(),
@@ -525,10 +595,6 @@ fn receipt_recovery_never_replays_an_interrupted_markdown_publication() {
             published.then_some(Some(add))
         );
         assert_eq!(f.path(scope).exists(), published);
-        assert_eq!(
-            f.store.published(scope, "first", "main", 1).unwrap().len(),
-            usize::from(published)
-        );
     }
 }
 
@@ -545,4 +611,67 @@ fn final_receipt_must_fit_before_either_file_is_published() {
     );
     assert!(!f.path(scope).exists());
     assert!(!f.path(scope).with_extension("json").exists());
+}
+
+#[test]
+fn a_file_observation_can_only_replace_a_note_from_the_same_project_file() {
+    let f = Fixture::new();
+    let scope = MemoryScope::Project;
+    let path = f.path(scope);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "- Handwritten\n").unwrap();
+    let source = f.store.workspace.join("BUILD.md");
+    fs::write(&source, "cargo test").unwrap();
+    let mut add = change(scope, "add", None, Some("Use cargo test."));
+    add.edit.reference = Some(f.store.reference("BUILD.md").unwrap());
+    let publish = |proposal: &MemoryChange| {
+        let version = f.store.read(scope)?.version;
+        f.store.publish(
+            proposal,
+            Some(&version),
+            WritePolicy::Agent { suggest: false },
+            |_, _| Ok(()),
+        )
+    };
+    let mut manual = add.clone();
+    manual.edit.before = Some("Handwritten".into());
+    assert!(publish(&manual).is_err());
+    assert_eq!(publish(&add).unwrap(), WriteOutcome::Saved);
+    fs::write(&source, "cargo test --workspace").unwrap();
+    let mut correction = change(
+        scope,
+        "fix",
+        Some("Use cargo test."),
+        Some("Use cargo test --workspace."),
+    );
+    correction.edit.reference = add.edit.reference;
+    assert!(publish(&correction).is_err());
+    fs::write(f.store.workspace.join("other.md"), "cargo test --workspace").unwrap();
+    correction.edit.reference = Some(f.store.reference("other.md").unwrap());
+    assert!(publish(&correction).is_err());
+    correction.edit.reference = Some(f.store.reference("BUILD.md").unwrap());
+    assert_eq!(publish(&correction).unwrap(), WriteOutcome::Saved);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "- Handwritten\n- Use cargo test --workspace.\n"
+    );
+}
+
+#[test]
+fn a_failed_session_intent_does_not_publish_a_note_or_undo() {
+    let f = Fixture::new();
+    let scope = MemoryScope::Project;
+    let add = change(scope, "one", None, Some("Use p50."));
+    let fail = |_: &str, _: &str| Err(invalid("writer closed"));
+    assert!(
+        f.store
+            .publish(&add, None, WritePolicy::Human, fail)
+            .is_err()
+    );
+    assert_eq!(f.store.receipt(scope, "one").unwrap(), None);
+    assert!(!f.path(scope).exists());
+    assert!(f.apply(&add).unwrap());
+    assert!(f.store.revert(scope, "one", fail).is_err());
+    assert_eq!(f.store.receipt(scope, "one").unwrap(), Some(Some(add)));
+    assert_eq!(fs::read_to_string(f.path(scope)).unwrap(), "- Use p50.\n");
 }

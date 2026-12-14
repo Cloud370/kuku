@@ -31,11 +31,22 @@ const MAX_ENTRIES_BYTES: usize = 128 * 1024;
 const MODE_LIMIT: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum AutomaticWrite {
+pub(crate) enum WriteOutcome {
     Saved,
+    PreviouslySaved {
+        before: String,
+        after: String,
+    },
     Unchanged,
-    Suggest,
-    Off,
+    Suggest {
+        version: String,
+        reason: &'static str,
+    },
+}
+
+pub(crate) enum WritePolicy {
+    Human,
+    Agent { suggest: bool },
 }
 
 pub(crate) struct MemoryStore {
@@ -46,7 +57,6 @@ pub(crate) struct MemoryStore {
 
 impl MemoryMode {
     /// Read the current project preference, including the data directory default.
-    /// Reading the policy does not start a Session or enable background model calls.
     pub fn for_workspace(data_dir: &Path, workspace: &Path) -> Result<Self> {
         let path = project_home(data_dir, workspace)?.join("memory.mode");
         Self::read_mode(data_dir, &path)
@@ -97,10 +107,6 @@ impl MemoryStore {
         Ok(project_home(&self.home, &self.workspace)?.join("memory.mode"))
     }
 
-    pub(crate) fn mode(&self) -> Result<MemoryMode> {
-        MemoryMode::for_workspace(&self.home, &self.workspace)
-    }
-
     pub(crate) fn set_mode(&self, mode: MemoryMode) -> Result<()> {
         let path = self.mode_path()?;
         let _gate = index::exclusive_lock(&path.with_extension("mode.lock"))?;
@@ -123,36 +129,9 @@ impl MemoryStore {
         let snapshot = self.open(scope, false)?;
         Ok(match snapshot.receipt(id) {
             None | Some(Receipt::Skipped) => None,
-            Some(Receipt::Undone) => Some(None),
+            Some(Receipt::Undone(_)) => Some(None),
             Some(Receipt::Saved(record)) => Some(Some(record.change.clone())),
         })
-    }
-
-    /// Reconcile a review interrupted between Markdown publication and the Session receipt.
-    pub(crate) fn published(
-        &self,
-        scope: MemoryScope,
-        session: &str,
-        agent: &str,
-        turn: u64,
-    ) -> Result<Vec<MemoryChange>> {
-        let snapshot = self.open(scope, false)?;
-        let mut changes: Vec<_> = snapshot
-            .saved()
-            .filter(|change| {
-                let origin = &change.origin;
-                change.edit.scope == scope
-                    && origin.model != "user"
-                    && origin.session == session
-                    && origin.agent == agent
-                    && origin.turn == turn
-            })
-            .cloned()
-            .collect();
-        changes.sort_unstable_by(|a, b| {
-            (a.origin.event, &a.origin.id).cmp(&(b.origin.event, &b.origin.id))
-        });
-        Ok(changes)
     }
 
     pub(crate) fn read(&self, scope: MemoryScope) -> Result<MemoryDocument> {
@@ -207,46 +186,55 @@ impl MemoryStore {
         })
     }
 
-    pub(crate) fn apply(&self, change: &MemoryChange, version: &str) -> Result<bool> {
-        self.apply_locked(self.open(change.edit.scope, true)?, change, version)
-    }
-
-    pub(crate) fn apply_automatic(
+    /// Bind a Session intent to the exact bytes verified under the document lock.
+    /// A new item can be appended to the latest file. Replacements and proposals
+    /// instead require the version observed by the deciding Agent or human.
+    pub(crate) fn publish(
         &self,
         change: &MemoryChange,
-        version: &str,
-    ) -> Result<AutomaticWrite> {
-        // Acquire the document first. A user can disable learning while this write
-        // is queued, and the policy cannot change between the check and publication.
-        let snapshot = self.open(change.edit.scope, true)?;
-        let path = self.mode_path()?;
-        let _gate = index::exclusive_lock(&path.with_extension("mode.lock"))?;
-        match MemoryMode::read_mode(&self.home, &path)? {
-            MemoryMode::Off => Ok(AutomaticWrite::Off),
-            MemoryMode::Suggest => Ok(AutomaticWrite::Suggest),
-            MemoryMode::Auto => Ok(if self.apply_locked(snapshot, change, version)? {
-                AutomaticWrite::Saved
-            } else {
-                AutomaticWrite::Unchanged
-            }),
-        }
-    }
-
-    fn apply_locked(
-        &self,
-        mut snapshot: Snapshot,
-        change: &MemoryChange,
-        version: &str,
-    ) -> Result<bool> {
+        version: Option<&str>,
+        policy: WritePolicy,
+        intent: impl FnOnce(&str, &str) -> Result<()>,
+    ) -> Result<WriteOutcome> {
+        let mut snapshot = self.open(change.edit.scope, true)?;
+        let _gate;
+        let review = match policy {
+            WritePolicy::Human => None,
+            WritePolicy::Agent { suggest } => {
+                let path = self.mode_path()?;
+                _gate = index::exclusive_lock(&path.with_extension("mode.lock"))?;
+                match MemoryMode::read_mode(&self.home, &path)? {
+                    MemoryMode::Off => return Err(invalid("Agent memory writes are off")),
+                    MemoryMode::Suggest => Some("Project policy requires review"),
+                    MemoryMode::Auto if suggest => Some("Agent requested review"),
+                    MemoryMode::Auto => change
+                        .edit
+                        .reference
+                        .as_ref()
+                        .filter(|source| snapshot.used_source(source))
+                        .map(|_| "A previous edit used this file version"),
+                }
+            }
+        };
         let edit = &change.edit;
         let id = &change.origin.id;
         if id.is_empty() {
             return Err(invalid("memory change needs an evidence ID"));
         }
-        if snapshot.receipt(id).is_some() {
-            return Ok(false);
+        if let Some(receipt) = snapshot.receipt(id) {
+            if let (WritePolicy::Human, Receipt::Saved(record)) = (&policy, receipt)
+                && record.change == *change
+            {
+                return Ok(WriteOutcome::PreviouslySaved {
+                    before: record.before.clone(),
+                    after: record.version.clone(),
+                });
+            }
+            return Ok(WriteOutcome::Unchanged);
         }
-        if snapshot.version != version {
+        if version.is_some_and(|version| snapshot.version != version)
+            || version.is_none() && edit.before.is_some()
+        {
             return Err(invalid("memory changed since the proposal. Read it again"));
         }
         if let Some(reference) = &edit.reference
@@ -258,9 +246,25 @@ impl MemoryStore {
                 "project memory source is stale or outside this edit's scope",
             ));
         }
+        if matches!(policy, WritePolicy::Agent { .. })
+            && let (Some(before), Some(reference)) = (&edit.before, &edit.reference)
+            && !snapshot.active(before).is_some_and(|record| {
+                record
+                    .change
+                    .edit
+                    .reference
+                    .as_ref()
+                    .is_some_and(|old| old.path == reference.path)
+            })
+        {
+            return Err(invalid("changing a user note requires a direct user quote"));
+        }
         let parsed = Markdown::parse(&snapshot.raw);
         let Some(patch) = parsed.edit(edit)? else {
-            return snapshot.skip(id);
+            if review.is_none() {
+                snapshot.skip(id)?;
+            }
+            return Ok(WriteOutcome::Unchanged);
         };
         let updated = patch.apply(&snapshot.raw)?;
         if let Some(text) = &edit.after {
@@ -277,25 +281,42 @@ impl MemoryStore {
                 ));
             }
         }
+        if let Some(reason) = review {
+            if updated.len() > self.max_bytes {
+                return Err(invalid("memory edit exceeds the file budget"));
+            }
+            return Ok(WriteOutcome::Suggest {
+                version: snapshot.version,
+                reason,
+            });
+        }
         let previous = edit
             .before
             .as_deref()
             .and_then(|text| snapshot.active(text))
             .map(|r| r.change.origin.id.clone());
         let record = Revision {
+            before: snapshot.version.clone(),
             change: change.clone(),
             previous,
             inverse: patch.reverse(),
             version: content_hash(updated.as_bytes()),
         };
-        snapshot.commit(Action::Save(Box::new(record)), &updated, self.max_bytes)
+        intent(&snapshot.version, &record.version)?;
+        snapshot.commit(Action::Save(Box::new(record)), &updated, self.max_bytes)?;
+        Ok(WriteOutcome::Saved)
     }
 
-    pub(crate) fn undo(&self, scope: MemoryScope, id: &str) -> Result<bool> {
+    pub(crate) fn revert(
+        &self,
+        scope: MemoryScope,
+        id: &str,
+        intent: impl FnOnce(&str, &str) -> Result<()>,
+    ) -> Result<bool> {
         let mut snapshot = self.open(scope, true)?;
         let record = match snapshot.receipt(id) {
             None => return Err(invalid("unknown memory change")),
-            Some(Receipt::Undone | Receipt::Skipped) => return Ok(false),
+            Some(Receipt::Undone(_) | Receipt::Skipped) => return Ok(false),
             Some(Receipt::Saved(record)) => record,
         };
         let edit = &record.change.edit;
@@ -327,6 +348,7 @@ impl MemoryStore {
                 .ok_or_else(|| invalid("memory undo no longer matches"))?
                 .apply(&snapshot.raw)?
         };
+        intent(&snapshot.version, &content_hash(updated.as_bytes()))?;
         snapshot.commit(Action::Undo(id.to_owned()), &updated, self.max_bytes)
     }
 
