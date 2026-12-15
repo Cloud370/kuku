@@ -103,22 +103,23 @@ impl Preview {
     /// from the last visible fraction instead of jumping to an endpoint.
     pub fn sample(&mut self, now: Instant, open: bool, running: bool) -> f32 {
         let target = if open { 1.0 } else { 0.0 };
-        let seconds = match self.preset {
-            Preset::Still => 0.0,
-            Preset::Pulse => 0.19,
-            Preset::Sweep => 0.36,
-            Preset::Steps => 0.46,
-        };
         let elapsed = now.duration_since(self.last).as_secs_f32();
         self.last = now;
-        let delta = if seconds == 0.0 {
-            1.0
-        } else {
-            elapsed.min(0.04) / seconds
+        let (delta, frame_ms) = match self.preset {
+            Preset::Still => (1.0, 0),
+            Preset::Pulse if open => {
+                // Show one frame immediately. Time spent idle before the click
+                // must not skip the opening transition.
+                let step = if self.amount == 0.0 { 0.016 } else { elapsed };
+                (step / 0.096, 16)
+            }
+            Preset::Pulse => (elapsed.min(0.04) / 0.19, 32),
+            Preset::Sweep => (elapsed.min(0.04) / 0.36, 32),
+            Preset::Steps => (elapsed.min(0.04) / 0.46, 32),
         };
         self.amount += (target - self.amount).clamp(-delta, delta);
         self.wake = if self.amount != target {
-            Some(now + Duration::from_millis(32))
+            Some(now + Duration::from_millis(frame_ms))
         } else if self.preset != Preset::Still && running && self.playing {
             let ms = if self.sweep.is_some() { 32 } else { 80 };
             Some(now + Duration::from_millis(ms))
