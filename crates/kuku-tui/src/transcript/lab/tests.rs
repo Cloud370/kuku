@@ -179,7 +179,7 @@ fn compare_same_frame_in_every_layout_and_step_backward() {
     let mut lab = Lab::new(Some("stream"), Some(18), 1).unwrap();
     let initial = screen(&mut lab, 145, 46);
     press(&mut lab, KeyCode::Char('2'));
-    assert_eq!(lab.view.style, 1);
+    assert_eq!(lab.replay.view().style, 1);
     press(&mut lab, KeyCode::F(9));
     press(&mut lab, KeyCode::Right);
     assert!(screen(&mut lab, 145, 46).contains("› 命令与脚本"));
@@ -278,7 +278,7 @@ fn compare_colors_preserves_the_tool_and_the_current_frame() {
         press(&mut lab, KeyCode::Char((b'0' + i) as char));
         let chosen = screen(&mut lab, 143, 50);
         assert!(chosen.contains("@audit") && chosen.contains("job-19"));
-        assert_eq!(lab.view.style, 3);
+        assert_eq!(lab.replay.view().style, 3);
         assert_eq!(lab.replay.cursor, cursor);
     }
     press(&mut lab, KeyCode::Char('p'));
@@ -322,9 +322,23 @@ fn prompts_are_continuous_and_replies_have_no_header_or_box() {
         .iter()
         .position(|s| s.contains("跑一下报告测试"))
         .unwrap() as u16;
+    let conversation = lab.replay.view().viewport();
     for y in first - 1..=first + 1 {
-        assert_eq!(b[(13, y)].bg, crate::theme::INPUT);
-        assert_eq!(b[(132, y)].bg, crate::theme::INPUT);
+        assert_eq!(b[(conversation.x + 2, y)].bg, crate::theme::INPUT);
+        assert_eq!(b[(conversation.right() - 3, y)].bg, crate::theme::INPUT);
+    }
+    assert!(conversation.right() < b.area.right() - 25);
+    for label in [
+        "@audit",
+        "job-3",
+        "试写消息",
+        "deepseek-flash",
+        "A 全部展开",
+    ] {
+        assert!(
+            rows.iter().any(|row| row.contains(label)),
+            "missing {label}"
+        );
     }
     let page = rows.join("\n");
     for forbidden in ["助手", "可以查看思考过程", "工具调用", "╭─", "┌─"] {
@@ -348,10 +362,11 @@ fn opening_a_call_separates_the_result_and_frames_only_the_source() {
         term.draw(|frame| lab.locale.using(|| lab.draw(frame)))
             .unwrap();
         let b = term.backend().buffer();
+        let area = lab.replay.view().viewport();
         let rows = b
             .content
             .chunks(width as usize)
-            .map(row_text)
+            .map(|row| row_text(&row[..usize::from(area.right())]))
             .collect::<Vec<_>>();
         let pos = |label: &str| rows.iter().position(|s| s.contains(label)).unwrap() as u16;
         let head = pos("定位耗时断言");
@@ -368,14 +383,13 @@ fn opening_a_call_separates_the_result_and_frames_only_the_source() {
         for y in [head + 1, start - 1, end + 1] {
             assert!(rows[y as usize].trim().is_empty(), "{section}");
         }
-        let margin = width.saturating_sub(124) / 2;
         for y in [head, result, source] {
-            assert_eq!(b[(margin, y)].bg, BACKGROUND);
+            assert_eq!(b[(area.x, y)].bg, BACKGROUND);
         }
         let top = &rows[start as usize];
         let left = top.find('╭').unwrap() as u16;
         let right = left + top.matches('─').count() as u16 + 1;
-        assert!(left > margin && right < width - margin - 1);
+        assert!(left > area.x && right < area.right() - 1);
         assert_eq!(b[(right, start)].symbol(), "╮");
         assert_eq!(b[(left, end)].symbol(), "╰");
         assert_eq!(b[(right, end)].symbol(), "╯");
@@ -396,7 +410,7 @@ fn opening_a_call_separates_the_result_and_frames_only_the_source() {
 #[test]
 fn calls_expand_independently_and_keep_their_headers_in_place() {
     let mut lab = Lab::new(Some("review"), None, 1).unwrap();
-    let snapshot = |lab: &mut Lab| screen(lab, 135, 40);
+    let snapshot = |lab: &mut Lab| screen(lab, 165, 52);
     let row = |text: &str, label: &str| text.lines().position(|l| l.contains(label)).unwrap();
     let _ = snapshot(&mut lab);
     for _ in 0..6 {
@@ -432,6 +446,26 @@ fn calls_expand_independently_and_keep_their_headers_in_place() {
 }
 
 #[test]
+fn replay_inspects_another_agents_job_without_leaving_the_conversation() {
+    let mut lab = Lab::new(None, None, 1).unwrap();
+    let first = screen(&mut lab, 150, 55);
+    assert!(first.contains("F5 Jobs") && first.contains("job-2"));
+    let frame = lab.replay.cursor;
+    press(&mut lab, KeyCode::F(5));
+    press(&mut lab, KeyCode::Down);
+    let failed = screen(&mut lab, 150, 55);
+    assert!(failed.contains("test_retry.py") && failed.contains("AssertionError"));
+    press(&mut lab, KeyCode::Enter);
+    assert!(screen(&mut lab, 69, 28).contains("AssertionError"));
+    press(&mut lab, KeyCode::Esc);
+    assert!(lab.replay.host.app.modal.is_none());
+    assert_eq!(lab.replay.host.app.active, lab.replay.main);
+    assert_eq!(lab.replay.cursor, frame);
+    press(&mut lab, KeyCode::Char('a'));
+    assert!(screen(&mut lab, 150, 55).contains("A 全部收起"));
+}
+
+#[test]
 fn offline_editor_owns_shortcuts_and_keeps_the_draft_across_views() {
     let mut lab = Lab::new(Some("review"), None, 1).unwrap();
     let _ = screen(&mut lab, 128, 38);
@@ -451,7 +485,7 @@ fn offline_editor_owns_shortcuts_and_keeps_the_draft_across_views() {
             && editing.contains("保留草稿")
             && editing.contains("Enter 换行")
     );
-    assert_eq!(lab.view.style, 1);
+    assert_eq!(lab.replay.view().style, 1);
     assert_eq!(lab.replay.cursor, cursor);
     press(&mut lab, KeyCode::Esc);
     select_style(&mut lab, '2');

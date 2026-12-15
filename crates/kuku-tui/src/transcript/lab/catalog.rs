@@ -16,6 +16,7 @@ use ratatui::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
+    Replay,
     Sidebar,
     Job,
     Stop,

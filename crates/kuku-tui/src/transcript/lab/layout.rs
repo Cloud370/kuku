@@ -161,6 +161,11 @@ impl Viewer {
         });
     }
 
+    #[cfg(test)]
+    pub(super) fn viewport(&self) -> Rect {
+        self.main.area
+    }
+
     pub fn can_select(&self) -> bool {
         self.style != 0 && !self.calls.is_empty()
     }

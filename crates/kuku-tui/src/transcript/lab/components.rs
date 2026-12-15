@@ -27,33 +27,49 @@ use crate::{
     ui::ActivityClock,
 };
 
-pub(super) struct Preview {
-    pub example: Example,
-    app: App,
+pub(super) struct Workspace {
+    part: Part,
+    pub app: App,
     setup: Option<Box<SetupPreview>>,
     clock: ActivityClock,
     blocked: bool,
     pub refresh: bool,
 }
 
-impl Preview {
-    pub fn new(example: Example) -> Box<Self> {
+impl Workspace {
+    pub fn new(part: Part, style: u8) -> Box<Self> {
         let mut app = App::new("/workspace/reports".into(), None);
-        app.effects.clear();
-        app.connecting = false;
+        app.update(Update::Connected {
+            endpoint: "offline".into(),
+            workspace: app.workspace.clone(),
+        });
+        // Complete only the read needed to initialize the local permission editor.
+        for effect in std::mem::take(&mut app.effects) {
+            if let Job::WorkspacePermission {
+                ticket, mode: None, ..
+            } = effect
+            {
+                app.update(Update::WorkspacePermission {
+                    ticket,
+                    saving: false,
+                    result: Ok(Some(PermissionMode::Ask)),
+                });
+            }
+        }
+        app.lab = Some(WorkspaceView::embedded(style));
         app.preview_language(ui());
-        app.permission_mode = Some(PermissionMode::Ask);
-        fixtures::load(&mut app, example.part);
+        fixtures::load(&mut app, part);
         let sidebar = matches!(
-            example.part,
-            Part::Sidebar | Part::Job | Part::Stop | Part::Roster
+            part,
+            Part::Replay | Part::Sidebar | Part::Job | Part::Stop | Part::Roster
         );
         app.sidebar.show = Some(sidebar);
         if sidebar {
             app.sync_jobs(true);
         }
         let mut setup = None;
-        match example.part {
+        match part {
+            Part::Replay => app.lab.as_mut().unwrap().editing = Some(false),
             Part::Sidebar => app
                 .pane_mut()
                 .draft
@@ -96,7 +112,7 @@ impl Preview {
         }
         let mut sample = Box::new(Self {
             app,
-            example,
+            part,
             setup,
             clock: Default::default(),
             blocked: false,
@@ -189,7 +205,7 @@ impl Preview {
     }
 
     /// Only project known reads. Never promote a sample action to a real job.
-    fn resolve(&mut self) {
+    pub fn resolve(&mut self) {
         let app = &mut self.app;
         for _ in 0..4 {
             if app.effects.is_empty() {
@@ -199,7 +215,12 @@ impl Preview {
             for job in effects {
                 let result = match job {
                     Job::Observe(s) if s == app.selection() => {
-                        fixtures::load(app, self.example.part);
+                        let main = (self.part == Part::Replay && !app.is_subagent())
+                            .then(|| std::mem::take(&mut app.pane_mut().transcript));
+                        fixtures::load(app, self.part);
+                        if let Some(history) = main {
+                            app.pane_mut().transcript = history;
+                        }
                         app.sync_jobs(app.sidebar.show == Some(true));
                         continue;
                     }
@@ -291,6 +312,8 @@ impl Preview {
             }
         }
         app.effects.clear();
+        // This is a recorded page. Reading it later cannot extend a sample job.
+        app.background.fetched_at = None;
     }
 
     pub fn has_conversation(&self) -> bool {
@@ -300,25 +323,13 @@ impl Preview {
             && !matches!(&self.app.modal, Some(Modal::Jobs) if self.app.background.zoom)
     }
 
-    pub fn draw(
-        &mut self,
-        frame: &mut Frame<'_>,
-        view: &Viewer,
-        colors: &Colors,
-        buttons: &mut Vec<(Rect, KeyCode)>,
-    ) {
-        let [body, foot] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+    pub fn render(&mut self, frame: &mut Frame<'_>, body: Rect) {
         let app = &mut self.app;
         let locale = app.locale();
         locale.using(|| {
             if let Some(setup) = &mut self.setup {
                 setup.draw(frame);
             } else if !body.is_empty() {
-                app.lab
-                    .get_or_insert_with(|| WorkspaceView::embedded(view.style))
-                    .view
-                    .change(view.style);
                 let activity = self.clock.sample(app, Instant::now(), SystemTime::now());
                 crate::ui::render_workspace(frame, body, app, activity);
             }
@@ -329,6 +340,21 @@ impl Preview {
         if !app.effects.is_empty() {
             locale.using(|| self.resolve());
         }
+    }
+
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame<'_>,
+        example: Example,
+        view: &Viewer,
+        colors: &Colors,
+        buttons: &mut Vec<(Rect, KeyCode)>,
+    ) {
+        let [body, foot] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+        self.app.lab.as_mut().unwrap().view.change(view.style);
+        self.render(frame, body);
+        let locale = self.app.locale();
         let t = ui();
         let mut bar = Strip::new(frame, foot, buttons, SIDEBAR);
         if view.comparing() {
@@ -350,7 +376,7 @@ impl Preview {
             " F10 中文  "
         };
         let reserve = Line::raw(&reset).width() + Line::raw(lang).width();
-        let label = format!("   {}  ·  {}  ", t.lab_preview(), self.example.title());
+        let label = format!("   {}  ·  {}  ", t.lab_preview(), example.title());
         if Line::raw(&label).width() + reserve <= usize::from(bar.space.width) {
             bar.label(label, MUTED);
         }

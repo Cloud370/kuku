@@ -16,6 +16,7 @@ use kuku_client::{
 };
 use serde_json::json;
 
+const CONTEXT: u32 = 128_000;
 const MODEL: &str = "deepseek-flash";
 const CONNECTION: &str = "deepseek";
 const TITLE: &str = "检查测试报告";
@@ -30,7 +31,7 @@ fn selection() -> AgentSelection {
         tools: Vec::new(),
         image_input: Default::default(),
         output: RequestedOutput::Text,
-        context_window_tokens: Some(128000),
+        context_window_tokens: Some(CONTEXT),
         max_output_tokens: Some(8192),
         settings: kuku::ProviderSettings {
             reasoning_effort: Some("high".into()),
@@ -184,7 +185,10 @@ fn history(agent: &str, part: Part) -> HistoryPage {
 
 pub(super) fn load(app: &mut App, part: Part) {
     let active = &app.active.agent;
-    let team = matches!(part, Part::Sidebar | Part::Job | Part::Stop | Part::Roster);
+    let team = matches!(
+        part,
+        Part::Replay | Part::Sidebar | Part::Job | Part::Stop | Part::Roster
+    );
     let roster = if team {
         json!([
             {"address":"main","status":"idle","creation_event_id":1,"pending_inputs":0,"admitted_task":TITLE},
@@ -216,14 +220,24 @@ pub(super) fn load(app: &mut App, part: Part) {
         "audit" => 7,
         _ => 1,
     };
-    let mut snapshot:Snapshot=serde_json::from_value(json!({
+    let mut snapshot: Snapshot = serde_json::from_value(json!({
         "session_id":app.active.session,"workspace":app.workspace,"cursor":65,
         "pending":[],"session_costs":kuku_client::SessionCostSummary::default(),"agents":roster,
         "agent":{"address":active,"creation_event_id":creation,"status":status,
             "turn":2,"execution_id":(status!="idle").then_some(46),"pending_inputs":0,
-            "config":{"connection":CONNECTION,"model":MODEL},"usage":{"model_requests":0,"unreported_requests":0},
+            "config":{"connection":CONNECTION,"model":MODEL},
+            "usage":{
+                "model_requests":2,"unreported_requests":0,
+                "input_tokens":26800,"output_tokens":1654,
+                "input_reported_requests":2,"output_reported_requests":2,
+                "cache_read_input_tokens":21440,"cache_measured_input_tokens":26800,
+                "cache_measured_read_tokens":21440,
+                "generation_output_tokens":1654,"generation_elapsed_us":12600000,
+                "latest_context":{"input_tokens":13400,"input_limit_tokens":CONTEXT}
+            },
             "questions":request,"permission":permission}
-    })).expect("component snapshot");
+    }))
+    .expect("component snapshot");
     snapshot.selection = Some(selection());
     if part == Part::Memory {
         snapshot.agent.memory = memory(app).into();
@@ -246,7 +260,10 @@ pub(super) fn load(app: &mut App, part: Part) {
             });
         }
     }
-    let page = history(active, part);
+    let mut page = history(active, part);
+    if part == Part::Replay && !app.is_subagent() {
+        page.entries.clear();
+    }
     app.pane_mut().title = TITLE.to_owned();
     app.update(Update::Loaded(app.selection(), Box::new(snapshot), page));
     app.update(Update::WatchConnected(app.selection()));

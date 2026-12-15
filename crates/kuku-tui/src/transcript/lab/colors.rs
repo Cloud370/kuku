@@ -1,5 +1,5 @@
 //! Paint one layout twice. Comparisons never have a second transcript, clock or reducer.
-use super::{Replay, Viewer};
+use super::Replay;
 use crate::i18n::ui;
 use crate::theme::{ACCENT, Depth, MUTED, Palette, SIDEBAR, Theme, emphasis};
 use crossterm::event::KeyCode;
@@ -80,7 +80,6 @@ impl Colors {
     pub fn board(
         &self,
         frame: &mut Frame<'_>,
-        view: &mut Viewer,
         replay: &mut Replay,
         buttons: &mut Vec<(Rect, KeyCode)>,
     ) {
@@ -130,7 +129,7 @@ impl Colors {
             tile.y += 1;
             tile.height -= 1;
         }
-        replay.draw_body(frame, a, view);
+        replay.host.render(frame, a);
         let mut sample = Buffer::empty(a);
         for y in a.y..a.bottom() {
             for x in a.x..a.right() {

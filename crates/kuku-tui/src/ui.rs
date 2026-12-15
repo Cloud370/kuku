@@ -118,6 +118,11 @@ pub(crate) fn render_workspace(
         return false;
     }
     let area = session_area(outer);
+    #[cfg(feature = "ui-lab")]
+    let area = app
+        .lab
+        .as_ref()
+        .map_or(area, |lab| lab.workspace_area(area));
     let width = usize::from(area.width);
     let footer = app.displayed_statusline().render_rows(
         app,
@@ -144,6 +149,8 @@ pub(crate) fn render_workspace(
     let anchored = app.modal.as_ref().is_some_and(Modal::composer_anchored);
     let browsing_edits = app.pane().transcript.browsing_edits();
     let focused = unobstructed && app.composer_focused() && !browsing_edits;
+    #[cfg(feature = "ui-lab")]
+    let focused = focused && app.lab.as_ref().and_then(|lab| lab.editing) != Some(false);
     let composer_edge = if app.is_subagent() {
         MODEL
     } else if focused || anchored {
@@ -439,6 +446,17 @@ pub(crate) fn render_workspace(
     if let Some(draft) = draft {
         let pane = app.pane();
         let placeholder = (!browsing_edits && pane.draft.text().is_empty()).then(|| {
+            #[cfg(feature = "ui-lab")]
+            if let Some(editing) = app.lab.as_ref().and_then(|lab| lab.editing) {
+                return shorten(
+                    if editing {
+                        ui().lab_type()
+                    } else {
+                        ui().lab_draft()
+                    },
+                    content_width,
+                );
+            }
             if app.setup_required {
                 return shorten(ui().hint_setup(), content_width);
             }

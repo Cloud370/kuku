@@ -3,18 +3,18 @@
 mod catalog;
 mod colors;
 mod components;
-mod draft;
 mod fixtures;
 mod layout;
 mod scenes;
 mod styles;
+mod workspace;
 pub(crate) use styles::WorkspaceView;
 #[cfg(test)]
 mod tests;
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
@@ -22,10 +22,11 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use super::Transcript;
+use crate::app::Address;
 use crate::i18n::{Locale, ui};
 use crate::theme::{ACCENT, MUTED, PANEL, Palette, SIDEBAR, emphasis};
-use catalog::{Catalog, Destination, EXAMPLES};
-use components::Preview;
+use catalog::{Catalog, Destination, EXAMPLES, Example, Part};
+use components::Workspace;
 use layout::Viewer;
 use scenes::{Scene, Step};
 
@@ -36,14 +37,14 @@ fn invalid(message: String) -> io::Error {
 struct Replay {
     scenes: Vec<Scene>,
     index: usize,
-    transcript: Transcript,
-    draft: draft::Draft,
+    host: Box<Workspace>,
+    main: Address,
     cursor: usize,
     deadline: Option<Instant>,
 }
 
 impl Replay {
-    fn new(id: Option<&str>, frame: Option<usize>) -> io::Result<Self> {
+    fn new(id: Option<&str>, frame: Option<usize>, style: u8) -> io::Result<Self> {
         let scenes = scenes::all();
         let index = if let Some(id) = id {
             scenes.iter().position(|s| s.id == id).ok_or_else(|| {
@@ -65,11 +66,12 @@ impl Replay {
         if !(1..=count).contains(&frame) {
             return Err(invalid(format!("--frame {frame} · 1..={count}")));
         }
+        let host = Workspace::new(Part::Replay, style);
         let mut out = Self {
+            main: host.app.active.clone(),
+            host,
             scenes,
             index,
-            transcript: Transcript::default(),
-            draft: draft::Draft::default(),
             cursor: 0,
             deadline: None,
         };
@@ -84,12 +86,18 @@ impl Replay {
     fn seek(&mut self, frame: usize) {
         self.deadline = None;
         let frame = frame.clamp(1, self.scene().steps.len());
-        if frame < self.cursor {
-            self.transcript = Transcript::default();
+        let pane = self
+            .host
+            .app
+            .panes
+            .get_mut(&self.main)
+            .expect("offline main pane");
+        if self.cursor == 0 || frame < self.cursor {
+            pane.transcript = Transcript::default();
             self.cursor = 0;
         }
         for step in &self.scenes[self.index].steps[self.cursor..frame] {
-            step.apply(&mut self.transcript);
+            step.apply(&mut pane.transcript);
         }
         self.cursor = frame;
     }
@@ -108,7 +116,9 @@ impl Replay {
     fn change(&mut self, index: usize) {
         self.index = index;
         self.cursor = 0;
-        self.transcript = Transcript::default();
+        self.host.app.modal = None;
+        self.edit(false);
+        self.return_to_main();
         self.seek(self.scene().steps.len());
     }
 
@@ -163,8 +173,7 @@ impl Replay {
 pub(crate) struct Lab {
     replay: Replay,
     catalog: Option<Catalog>,
-    preview: Option<Box<Preview>>,
-    view: Viewer,
+    preview: Option<(Example, Box<Workspace>)>,
     locale: Locale,
     colors: colors::Colors,
     baseline: Palette,
@@ -179,10 +188,10 @@ impl Lab {
             return Err(invalid(ui().lab_no_frame().into()));
         }
         Ok(Self {
-            preview: example.map(|e| Locale::Zh.using(|| Preview::new(e))),
+            preview: example.map(|e| (e, Locale::Zh.using(|| Workspace::new(e.part, style)))),
             catalog: None,
-            replay: Locale::Zh.using(|| Replay::new(id.filter(|_| example.is_none()), frame))?,
-            view: Viewer::new(style),
+            replay: Locale::Zh
+                .using(|| Replay::new(id.filter(|_| example.is_none()), frame, style))?,
             locale: Locale::Zh,
             colors: colors::Colors::default(),
             baseline: Palette::default(),
@@ -195,8 +204,11 @@ impl Lab {
         if self.catalog.is_some() {
             return None;
         }
-        if let Some(preview) = &self.preview {
+        if let Some((_, preview)) = &self.preview {
             return preview.refresh.then_some(Duration::ZERO);
+        }
+        if self.replay.host.refresh {
+            return Some(Duration::ZERO);
         }
         self.replay
             .deadline
@@ -204,11 +216,15 @@ impl Lab {
     }
 
     pub(crate) fn advance(&mut self) {
-        if let Some(preview) = &mut self.preview {
+        if let Some((_, preview)) = &mut self.preview {
             preview.refresh = false;
             return;
         }
         let r = &mut self.replay;
+        if r.host.refresh {
+            r.host.refresh = false;
+            return;
+        }
         self.locale.using(|| r.seek(r.cursor + 1));
         r.schedule();
     }
@@ -223,7 +239,7 @@ impl Lab {
         self.help = false;
         self.colors.compare = false;
         self.catalog = Some(match &self.preview {
-            Some(preview) => Catalog::component(preview.example),
+            Some((example, _)) => Catalog::component(*example),
             None => Catalog::replay(r.index),
         });
     }
@@ -235,8 +251,8 @@ impl Lab {
             return false;
         }
         let key = styles::control(input, &self.buttons);
-        if self.view.comparing() {
-            self.view.compare(key);
+        if self.replay.view().comparing() {
+            self.replay.view_mut().compare(key);
             return true;
         }
         if key == Some(F(10)) {
@@ -253,16 +269,16 @@ impl Lab {
                         self.preview = None;
                         if i != r.index {
                             r.change(i);
-                            self.view.reset();
+                            r.view_mut().reset();
                         }
                     }
                     Destination::Example(e) => {
                         if self
                             .preview
                             .as_ref()
-                            .is_none_or(|p| p.example.part != e.part)
+                            .is_none_or(|(current, _)| current.part != e.part)
                         {
-                            self.preview = Some(Preview::new(e));
+                            self.preview = Some((e, Workspace::new(e.part, r.view().style)));
                         }
                     }
                 }
@@ -274,22 +290,26 @@ impl Lab {
             return true;
         }
         if !self.colors.compare
-            && self.preview.as_ref().is_none_or(|p| p.has_conversation())
-            && self.view.compare(key)
+            && self
+                .preview
+                .as_ref()
+                .map_or(&self.replay.host, |(_, w)| w)
+                .has_conversation()
+            && self.replay.view_mut().compare(key)
         {
             self.replay.deadline = None;
             self.help = false;
             return true;
         }
-        let Some(preview) = &mut self.preview else {
-            return self.story_input(input);
+        let Some((example, preview)) = &mut self.preview else {
+            return self.story_input(input, screen, key);
         };
         if matches!(input, Event::Mouse(_))
             || matches!(input, Event::Key(k) if k.modifiers == KeyModifiers::ALT)
         {
             match key {
                 Some(Char('r')) => {
-                    self.preview = Some(Preview::new(preview.example));
+                    *preview = Workspace::new(example.part, self.replay.view().style);
                     return true;
                 }
                 Some(Char('p')) => return self.colors.input(Char('d')),
@@ -309,58 +329,51 @@ impl Lab {
         } else {
             Locale::Zh
         };
-        if let Some(preview) = &mut self.preview {
+        if let Some((_, preview)) = &mut self.preview {
             preview.language(self.locale);
         }
         let r = &mut self.replay;
         let cursor = r.cursor;
         r.cursor = 0;
-        r.transcript = Transcript::default();
+        r.host.language(self.locale);
         self.locale.using(|| r.seek(cursor));
-        self.view.invalidate();
+        r.view_mut().invalidate();
     }
 
-    fn story_input(&mut self, input: &Event) -> bool {
+    fn story_input(
+        &mut self,
+        input: &Event,
+        screen: &ratatui::buffer::Buffer,
+        control: Option<KeyCode>,
+    ) -> bool {
         use KeyCode::*;
         let r = &mut self.replay;
-        if !self.colors.compare && r.draft.input(input) {
+        let button = matches!(input, Event::Mouse(_)) && control.is_some();
+        if !self.colors.compare && !button && r.workspace_input(input, screen) {
             r.deadline = None;
             self.help = false;
             return true;
         }
         let key = match input {
             Event::Key(k) if k.kind != KeyEventKind::Release => k.code,
-            Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
-                let point = Position::new(m.column, m.row);
-                if let Some((_, key)) = self.buttons.iter().find(|(area, _)| area.contains(point)) {
-                    *key
-                } else {
-                    if self.colors.compare {
-                        return true;
-                    }
-                    if self.view.mouse(m, Some(&mut r.transcript)) {
-                        r.deadline = None;
-                    }
-                    return true;
-                }
-            }
+            Event::Mouse(_) if button => control.unwrap(),
             Event::Mouse(m) if self.colors.compare => match m.kind {
                 MouseEventKind::ScrollUp => Up,
                 MouseEventKind::ScrollDown => Down,
                 _ => return true,
             },
-            Event::Mouse(m) => {
-                if self.view.mouse(m, Some(&mut r.transcript)) {
-                    r.deadline = None;
-                }
-                return true;
-            }
             _ => return true,
         };
         let key = match key {
             Char(c) => Char(c.to_ascii_lowercase()),
             key => key,
         };
+        if key == F(5) {
+            r.host.app.open_jobs();
+            r.host.resolve();
+            r.deadline = None;
+            return true;
+        }
         if self.colors.input(key) {
             r.deadline = None;
             return true;
@@ -372,7 +385,7 @@ impl Lab {
         }
         match key {
             Char('e') => {
-                r.draft.focused = true;
+                r.edit(true);
                 self.help = false;
                 r.deadline = None;
             }
@@ -386,13 +399,14 @@ impl Lab {
             Left | Right => {
                 let n = r.scenes.len();
                 r.change((r.index + if key == Right { 1 } else { n - 1 }) % n);
-                self.view.reset();
+                r.view_mut().reset();
             }
             Char(' ' | 'r') => {
+                r.return_to_main();
                 if key == Char('r') || r.deadline.is_none() {
                     if key == Char('r') || r.cursor == r.scene().steps.len() {
                         r.seek(1);
-                        self.view.reset();
+                        r.view_mut().reset();
                     }
                     r.schedule();
                 } else {
@@ -400,20 +414,22 @@ impl Lab {
                 }
             }
             Char('[' | ']') => {
+                r.return_to_main();
                 r.seek(if key == Char('[') {
                     r.cursor.saturating_sub(1)
                 } else {
                     r.cursor + 1
                 });
-                self.view.follow();
+                r.view_mut().follow();
             }
-            Up | Down if !self.colors.compare && self.view.can_select() => {
+            Up | Down if !self.colors.compare && r.view().can_select() => {
                 r.deadline = None;
-                self.view.key(if key == Up { BackTab } else { Tab }, None);
+                r.view_mut()
+                    .key(if key == Up { BackTab } else { Tab }, None);
             }
             _ => {
                 r.deadline = None;
-                self.view.key(key, Some(&mut r.transcript));
+                r.transcript_key(key);
             }
         }
         true
@@ -424,12 +440,17 @@ impl Lab {
             self.buttons.clear();
             if let Some(catalog) = &mut self.catalog {
                 catalog.draw(frame, &self.replay.scenes);
-            } else if let Some(preview) = &mut self.preview {
-                preview.draw(frame, &self.view, &self.colors, &mut self.buttons);
+            } else if let Some((example, preview)) = &mut self.preview {
+                preview.draw(
+                    frame,
+                    *example,
+                    self.replay.view(),
+                    &self.colors,
+                    &mut self.buttons,
+                );
             } else if self.colors.compare {
                 let r = &mut self.replay;
-                self.colors
-                    .board(frame, &mut self.view, r, &mut self.buttons);
+                self.colors.board(frame, r, &mut self.buttons);
                 return;
             } else {
                 self.draw(frame);
@@ -459,15 +480,15 @@ impl Lab {
             Constraint::Length(1),
         ])
         .areas(area);
-        r.draw_body(frame, content, &mut self.view);
-        if self.view.comparing() {
+        r.host.render(frame, content);
+        if r.view().comparing() {
             styles::chooser(
                 &mut Strip::new(frame, foot, &mut self.buttons, SIDEBAR),
-                self.view.style,
+                r.view().style,
             );
             return;
         }
-        if r.draft.focused {
+        if r.editing() && r.host.app.modal.is_none() {
             frame.render_widget(
                 Paragraph::new(format!("  {}", t.lab_editing()))
                     .style(Style::new().fg(MUTED).bg(SIDEBAR)),
@@ -493,7 +514,7 @@ impl Lab {
                 (Char('c'), "C", self.colors.name()),
                 (Tab, "↑↓/Tab", t.lab_select()),
                 (Enter, "Enter", t.lab_inspect()),
-                (Char('a'), "A", self.view.all_label()),
+                (Char('a'), "A", r.view().all_label()),
                 (Char('e'), "E", t.lab_try_draft()),
                 (Char('p'), "P", t.lab_compare()),
                 (Char('t'), "T", mode),
@@ -520,7 +541,28 @@ impl Lab {
         }
         let mut strip = Strip::new(frame, foot, &mut self.buttons, SIDEBAR);
         strip.button(F(8), format!(" F8 {}  ", t.lab_catalog()), false);
-        strip.button(F(9), format!(" F9 {}  ", t.lab_style()), false);
+        if r.host.has_conversation() {
+            strip.button(F(9), format!(" F9 {}  ", t.lab_style()), false);
+        }
+        if r.host.app.modal.is_some() {
+            strip.label(format!("   {}   ", t.lab_preview()), MUTED);
+            strip.button(
+                F(10),
+                if self.locale == Locale::Zh {
+                    " F10 EN "
+                } else {
+                    " F10 中文 "
+                },
+                false,
+            );
+            return;
+        }
+        if w >= 54 {
+            strip.button(F(5), " F5 Jobs  ", false);
+        }
+        if w >= 40 {
+            strip.button(Char('a'), format!(" A {}  ", r.view().all_label()), false);
+        }
         let n = r.scene().steps.len();
         let play = if r.deadline.is_some() {
             t.lab_pause()
@@ -534,7 +576,7 @@ impl Lab {
         let reserve = Line::raw(&right).width() + Line::raw(&play).width();
         let counter = format!("{} {}/{n}", t.lab_frame(), r.cursor);
         let scene = r.scene();
-        let current = &styles::names()[self.view.style as usize];
+        let current = &styles::names()[r.view().style as usize];
         for label in [
             format!(
                 "  {}  ·  {}  ·  {}  ·  {counter}  ",

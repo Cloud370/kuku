@@ -104,6 +104,7 @@ struct LiveBar {
 
 pub(crate) struct WorkspaceView {
     pub(super) view: Viewer,
+    pub(crate) editing: Option<bool>,
     address: Option<Address>,
     live: Option<LiveBar>,
 }
@@ -112,6 +113,7 @@ impl WorkspaceView {
     pub(crate) fn live(style: u8) -> Box<Self> {
         Box::new(Self {
             view: Viewer::new(style),
+            editing: None,
             address: None,
             live: Some(LiveBar::default()),
         })
@@ -120,9 +122,18 @@ impl WorkspaceView {
     pub(super) fn embedded(style: u8) -> Box<Self> {
         Box::new(Self {
             view: Viewer::new(style),
+            editing: None,
             address: None,
             live: None,
         })
+    }
+
+    pub(crate) fn workspace_area(&self, area: Rect) -> Rect {
+        if self.editing.is_some() {
+            super::layout::column(area, self.view.style)
+        } else {
+            area
+        }
     }
 
     pub(crate) fn live_palette(&self) -> Option<&Palette> {
@@ -208,8 +219,10 @@ impl WorkspaceView {
         active: &Address,
     ) -> bool {
         if self.address.as_ref() != Some(active) {
+            if self.address.is_some() {
+                self.view.reset();
+            }
             self.address = Some(active.clone());
-            self.view.reset();
         }
         if self.view.style == 0 || transcript.recent.records.is_empty() {
             return false;
