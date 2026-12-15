@@ -10,6 +10,8 @@ Start `kuku lab` for the offline `flow` walkthrough in the Conversation layout. 
 cargo run --locked -p kuku-app --features ui-lab -- lab
 ```
 
+Use `target/debug/kuku lab --scene motion` to compare motion on a single recorded `run_js` call in the Conversation layout. Click Still, Pulse, Sweep or Steps to replay the same input and output. Click the script or press Enter to try disclosure yourself. Ctrl+O toggles details. The example slows down playback so that the transitions are visible. It never runs the script again. These alternatives are confined to the sample.
+
 Use `target/debug/kuku lab` after building. The `flow` scene starts playing automatically. Other replays start at their last frame. Use `--frame 1` to start paused at the beginning. Use `--scene review` for a failed call followed by recovery, `scripts` for nested `run_js` operations, `stream` for partial Markdown, `agents` for delegated Jobs, `decisions` for questions and authorization, and `files` for edits and conflicts. Press `/` to search.
 
 | Compare | Controls |

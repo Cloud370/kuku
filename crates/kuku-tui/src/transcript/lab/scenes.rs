@@ -341,6 +341,53 @@ pub(super) fn failure_log() -> String {
         .collect()
 }
 
+// Captured with a local provider and the real run_js executor. Keep only
+// relative read facts and the display value. Playback never opens either file.
+fn motion() -> Scene {
+    let mut s = Scene::new("motion", Locale::lab_motion);
+    s.user("比较两组 TUI 实测数据，启动、重开历史和按键回显各慢了多少？");
+    let reads = [("baseline.json", 76), ("candidate.json", 75)]
+        .into_iter()
+        .map(|(path, bytes)| {
+            action(
+                "read_file",
+                "ok",
+                path,
+                json!({
+                  "kind":"file_content","path":path,"start_line":1,"line_count":1,
+                  "total_lines":1,"size_bytes":bytes
+                }),
+            )
+        })
+        .collect();
+    s.script(
+        "比较两版 TUI 的性能中位数",
+        r#"async function read(path) {
+  const file = await tools.read_file({path});
+  if (file.status !== "ok") throw new Error(file.error);
+  return JSON.parse(file.result.raw_text);
+}
+
+const before = await read("baseline.json");
+const after = await read("candidate.json");
+const delta = key => (after[key] - before[key]).toFixed(2);
+
+return [
+  "首屏      +" + delta("ready") + " ms",
+  "重开历史  +" + delta("resume") + " ms",
+  "按键回显  +" + delta("input") + " ms",
+  "内存占用  +" + delta("rss") + " MiB",
+].join("\n");"#,
+        reads,
+        json!("首屏      +5.28 ms\n重开历史  +10.04 ms\n按键回显  +0.24 ms\n内存占用  +2.65 MiB"),
+        None,
+    );
+    s.reply(
+        "重开 2,760 行历史多花了 **10.04 ms**，首屏多花 **5.28 ms**。按键回显多了 **0.24 ms**。",
+    );
+    s
+}
+
 fn scripts() -> Scene {
     let mut s = Scene::new("scripts", Locale::lab_scripts);
     s.user("只使用 run_js 保存失败记录。读取快照，查找错误，再写精简报告。");
@@ -1058,5 +1105,6 @@ pub(super) fn all() -> Vec<Scene> {
         document(),
         code(),
         recovery(),
+        motion(),
     ]
 }

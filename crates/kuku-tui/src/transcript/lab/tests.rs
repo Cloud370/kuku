@@ -579,3 +579,38 @@ fn checkpoint_seek_restores_the_job_and_pending_request() {
         assert_eq!(l.replay.host.jobs[0].id, "job-17");
     }
 }
+
+#[test]
+fn motion_ticks_are_local_and_the_user_can_interrupt_the_preview() {
+    let mut lab = Lab::new(Some("motion"), None, 1).unwrap();
+    let idle = screen(&mut lab, 110, 34);
+    assert!(idle.contains("扫光") && idle.contains("run_js"));
+    for key in ['1', '2', '3', '4'] {
+        press(&mut lab, KeyCode::Char(key));
+        assert_eq!(lab.replay.cursor, 1);
+        while lab.replay.cursor < 3 {
+            lab.replay.deadline = Some(Instant::now());
+            lab.advance();
+        }
+        let running = screen(&mut lab, 110, 34);
+        assert!(running.contains("执行中"));
+        let view = lab.replay.view().motion.as_ref().unwrap();
+        assert_eq!(view.wake.is_some(), key != '1');
+        lab.advance();
+        assert_eq!(lab.replay.cursor, 3);
+        press(&mut lab, KeyCode::Char(' '));
+        screen(&mut lab, 110, 34);
+        assert!(lab.next_frame().is_none());
+    }
+    press(&mut lab, KeyCode::Char('1'));
+    while lab.replay.cursor < 4 {
+        lab.replay.deadline = Some(Instant::now());
+        lab.advance();
+    }
+    let detail = screen(&mut lab, 146, 54);
+    assert!(detail.contains("async function read") && detail.contains("+10.04 ms"));
+    press(&mut lab, KeyCode::Enter);
+    let closed = screen(&mut lab, 146, 54);
+    assert!(!closed.contains("async function read"));
+    assert!(lab.next_frame().is_none());
+}

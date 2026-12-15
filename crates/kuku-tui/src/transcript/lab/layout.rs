@@ -60,6 +60,7 @@ struct Doc {
 #[derive(Default)]
 pub(super) struct Viewer {
     pub style: u8,
+    pub motion: Option<super::motion::Preview>,
     comparison: Option<(u8, Option<usize>)>,
     main: Scroll,
     hits: Vec<(Rect, Target)>,
@@ -161,7 +162,6 @@ impl Viewer {
         });
     }
 
-    #[cfg(test)]
     pub(super) fn viewport(&self) -> Rect {
         self.main.area
     }
@@ -171,6 +171,10 @@ impl Viewer {
     }
 
     fn focus(&mut self, key: Key, toggle: bool) {
+        if toggle && self.motion.is_some() {
+            self.set_details(!self.open(&key));
+            return;
+        }
         if toggle {
             if let Some(i) = self.expanded.iter().position(|k| *k == key) {
                 self.expanded.remove(i);
@@ -237,6 +241,7 @@ impl Viewer {
     }
 
     fn scroll(&mut self, by: isize, native: Option<&mut Transcript>) {
+        self.pin = None;
         if self.style == 0
             && let Some(transcript) = native
         {
@@ -261,6 +266,14 @@ impl Viewer {
             .or_else(|| visible.clone().find(|k| self.open(k)))
             .or_else(|| visible.next())
             .or_else(|| self.calls.first())
+    }
+
+    pub fn set_details(&mut self, show: bool) {
+        if let Some(key) = self.active().cloned() {
+            self.pin(Target::Call(key), show);
+        }
+        self.all = show;
+        self.expanded.clear();
     }
 
     pub fn key(&mut self, key: KeyCode, native: Option<&mut Transcript>) {
@@ -293,11 +306,7 @@ impl Viewer {
                 {
                     self.all = native.toggle_details();
                 } else {
-                    if let Some(key) = self.active().cloned() {
-                        self.pin(Target::Call(key), !self.all);
-                    }
-                    self.all = !self.all;
-                    self.expanded.clear();
+                    self.set_details(!self.all);
                 }
             }
             _ => {
@@ -400,10 +409,13 @@ impl Viewer {
             self.activity(&mut page, group);
             rest = tail;
         }
-        page.display(frame, &mut self.main, &mut self.hits, self.pin.take());
+        page.display(frame, &mut self.main, &mut self.hits, self.pin.as_ref());
+        if self.motion.as_ref().is_none_or(|m| m.wake.is_none()) {
+            self.pin = None;
+        }
     }
 
-    fn activity(&self, page: &mut Page, group: &[&Record]) {
+    fn activity(&mut self, page: &mut Page, group: &[&Record]) {
         let reader = self.style == READER;
         if reader {
             let expanded = group.iter().all(|r| self.open(&r.key));
@@ -441,18 +453,26 @@ impl Viewer {
             if reader && !(selected || open || running || problem || tool.activity_has_changes()) {
                 continue;
             }
+            let reveal = self
+                .motion
+                .as_mut()
+                .map(|m| m.sample(std::time::Instant::now(), open, running));
             let (status, tone) = tool.status_line();
+            let mut line = action(tool, page.width, self.style == TERMINAL, open);
             let (icon, ink) = if problem {
                 ("!", tone)
             } else if running {
-                ("…", ACCENT)
+                self.motion
+                    .as_ref()
+                    .map_or(("…", ACCENT), |m| m.running(&mut line))
+            } else if self.motion.is_some() {
+                ("✓", ACCENT)
             } else {
                 ("·", TURN_RULE)
             };
             let bg = if selected && !open { FOCUS } else { BACKGROUND };
             page.mark(Target::Call(r.key.clone()));
             let technical = self.style == TERMINAL;
-            let mut line = action(tool, page.width, technical, open);
             if problem || running {
                 let state = if problem {
                     status.to_string()
@@ -476,7 +496,8 @@ impl Viewer {
                 icon
             };
             page.row(marker, if selected { ACCENT } else { ink }, line, bg);
-            if open {
+            if reveal.map_or(open, |part| part > 0.) {
+                let first = page.lines.len();
                 let width = page.width.saturating_sub(2).max(1);
                 if self.style == FLOW {
                     page.space();
@@ -486,23 +507,39 @@ impl Viewer {
                     .iter()
                     .find(|(k, _)| k == &r.key)
                     .map(|(_, i)| *i);
-                for row in tool.inline_rows(width, technical, action) {
+                for row in tool.inline_rows(width, technical, self.motion.is_some(), action) {
                     if let Some(index) = row.script_detail.and_then(|part| part.action()) {
                         page.mark(Target::Action(r.key.clone(), index));
                     }
                     page.detail(row.line, width);
                 }
                 let (source, _) = tool.script_input();
+                let mut code = page.lines.len();
                 if !source.is_empty() {
                     if self.style == FLOW {
                         page.space();
                     }
+                    code = page.lines.len();
                     for line in
                         self.code_layout()
                             .script(source, width, super::super::MAX_VISUAL_ROWS)
                     {
                         page.detail(line, width);
                     }
+                }
+                if let Some(part) = reveal
+                    && part < 1.0
+                {
+                    // Keep the lower edge of the code frame attached through the reveal.
+                    let end = page.lines.len();
+                    let visible = first + ((end - first) as f32 * part).round() as usize;
+                    if visible > code && visible < end {
+                        page.lines
+                            .drain((visible.saturating_sub(1).max(code + 1))..end - 1);
+                    } else {
+                        page.lines.truncate(visible);
+                    }
+                    page.markers.retain(|(n, _)| *n < page.lines.len());
                 }
                 page.space();
                 continue;
@@ -858,7 +895,7 @@ impl Page {
         frame: &mut Frame<'_>,
         scroll: &mut Scroll,
         hits: &mut Vec<(Rect, Target)>,
-        pin: Option<Pin>,
+        pin: Option<&Pin>,
     ) {
         let area = self.area;
         let height = usize::from(area.height);

@@ -24,6 +24,7 @@ impl Tool {
         &self,
         width: usize,
         technical: bool,
+        all_actions: bool,
         open_action: Option<usize>,
     ) -> Vec<Row> {
         let mut rows = Vec::new();
@@ -54,12 +55,13 @@ impl Tool {
                 };
                 text(&mut rows, &result, width, SURFACE_TEXT);
             }
-            // Preserve interactive command and file previews without repeating
-            // every successful read in front of the script that made it.
-            let mut changes = script.facts.actions.iter().enumerate().filter(|(_, a)| {
-                a.result["kind"] == "command_result" || script::recorded_change(a)
+            let mut actions = script.facts.actions.iter().enumerate().filter(|(_, a)| {
+                all_actions || a.result["kind"] == "command_result" || script::recorded_change(a)
             });
-            for (index, action) in changes.by_ref().take(MAX_INSPECTION_ROWS) {
+            if all_actions && !rows.is_empty() && !script.facts.actions.is_empty() {
+                rows.push(Row::plain(Line::default()));
+            }
+            for (index, action) in actions.by_ref().take(MAX_INSPECTION_ROWS) {
                 rows.extend(script::action_rows(
                     index,
                     action,
@@ -68,7 +70,7 @@ impl Tool {
                     None,
                 ));
             }
-            let overflow = changes.count();
+            let overflow = actions.count();
             if overflow > 0 {
                 text(&mut rows, &format!("… +{overflow}"), width, MUTED);
             }

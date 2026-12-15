@@ -172,9 +172,21 @@ impl Replay {
         }
     }
 
+    pub fn motion_sample(&self) -> bool {
+        self.cursor > 0
+            && self.scene().id == "motion"
+            && self.host.app.active == self.main
+            && self.view().style == 1
+    }
+
     pub fn schedule(&mut self) {
         self.deadline = self.scene().steps.get(self.cursor).map(|step| {
             let ms = match step {
+                _ if self.motion_sample() => match step.entry().map(|e| e.kind) {
+                    Some(HistoryKind::ToolResult) => 2050,
+                    Some(HistoryKind::Assistant) => 2700,
+                    _ => 210,
+                },
                 Step::Live { event, .. } if event["type"] == "text" => 205,
                 Step::Live { .. } => 350,
                 Step::Key(KeyCode::Down) => 450,

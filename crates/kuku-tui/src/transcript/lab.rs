@@ -4,6 +4,7 @@ mod catalog;
 mod colors;
 mod fixtures;
 mod layout;
+mod motion;
 mod replay;
 mod scenes;
 mod styles;
@@ -39,6 +40,7 @@ pub(crate) struct Lab {
     colors: colors::Colors,
     baseline: Palette,
     help: bool,
+    preset: motion::Preset,
     buttons: Vec<(Rect, KeyCode)>,
 }
 
@@ -51,19 +53,24 @@ impl Lab {
             colors: colors::Colors::default(),
             baseline: Palette::default(),
             help: false,
+            preset: motion::Preset::default(),
             buttons: Vec::new(),
         })
     }
 
     pub(crate) fn next_frame(&self) -> Option<Duration> {
-        if self.catalog.is_some() {
+        if self.catalog.is_some() || self.colors.compare {
             return None;
         }
         if self.replay.host.refresh {
             return Some(Duration::ZERO);
         }
+        let motion = self.replay.view().motion.as_ref().and_then(|m| m.wake);
         self.replay
             .deadline
+            .into_iter()
+            .chain(motion)
+            .min()
             .map(|d| d.saturating_duration_since(Instant::now()))
     }
 
@@ -73,7 +80,19 @@ impl Lab {
             r.host.refresh = false;
             return;
         }
+        let demo = r.motion_sample();
+        if demo && r.deadline.is_none_or(|next| next > Instant::now()) {
+            return;
+        }
         self.locale.using(|| r.seek(r.cursor + 1));
+        if demo && let Some(entry) = r.scene().steps[r.cursor - 1].entry() {
+            use kuku_client::HistoryKind;
+            match entry.kind {
+                HistoryKind::ToolResult => r.view_mut().set_details(true),
+                HistoryKind::Assistant => r.view_mut().set_details(false),
+                _ => {}
+            }
+        }
         r.schedule();
     }
 
@@ -189,6 +208,15 @@ impl Lab {
             Char(c) => Char(c.to_ascii_lowercase()),
             key => key,
         };
+        let key = if r.motion_sample()
+            && !self.colors.compare
+            && let Some(preset) = motion::Preset::from_key(key)
+        {
+            self.preset = preset;
+            Char('r')
+        } else {
+            key
+        };
         if key == F(5) {
             r.host.input(&Event::Key(F(5).into()), screen);
             r.deadline = None;
@@ -286,13 +314,34 @@ impl Lab {
         } else {
             0
         };
-        let [content, keys, foot] = Layout::vertical([
+        let motion = r.motion_sample() && !r.view().comparing() && r.host.app.modal.is_none();
+        let [top, content, keys, foot] = Layout::vertical([
+            Constraint::Length(u16::from(motion)),
             Constraint::Fill(1),
             Constraint::Length(help),
             Constraint::Length(1),
         ])
         .areas(area);
+        if motion {
+            let playing = r.deadline.is_some();
+            let preview = r
+                .view_mut()
+                .motion
+                .get_or_insert_with(|| motion::Preview::new(self.preset));
+            preview.playing = playing;
+            preview.wake = None;
+        } else {
+            r.view_mut().motion = None;
+        }
         r.host.render(frame, content);
+        if motion && !r.editing() {
+            let mut bar = Strip::new(frame, top, &mut self.buttons, PANEL);
+            bar.label(
+                " ".repeat(usize::from(r.view().viewport().x.min(w.saturating_sub(90)))),
+                MUTED,
+            );
+            self.preset.draw(&mut bar);
+        }
         if r.view().comparing() {
             styles::chooser(
                 &mut Strip::new(frame, foot, &mut self.buttons, SIDEBAR),
@@ -355,6 +404,32 @@ impl Lab {
         strip.button(F(8), format!(" F8 {}  ", t.lab_catalog()), false);
         if r.host.has_conversation() {
             strip.button(F(9), format!(" F9 {}  ", t.lab_style()), false);
+        }
+        if motion {
+            strip.button(
+                Char('a'),
+                format!(
+                    " {} {}  ",
+                    crate::keys::Shortcut::DETAILS.label,
+                    r.view().all_label()
+                ),
+                false,
+            );
+            let play = if r.deadline.is_some() {
+                t.lab_pause()
+            } else if r.cursor == r.scene().steps.len() {
+                t.lab_replay()
+            } else {
+                t.lab_play()
+            };
+            strip.button(Char(' '), format!(" Space {play}   "), false);
+            if strip.space.width > 32 {
+                strip.label(
+                    format!(" {}  ·  {}", t.lab_offline(), t.lab_motion_inspect()),
+                    MUTED,
+                );
+            }
+            return;
         }
         if r.host.blocked {
             strip.label(format!("  {}", t.lab_limited()), WARNING);
