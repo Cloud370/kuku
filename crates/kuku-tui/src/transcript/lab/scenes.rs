@@ -172,6 +172,13 @@ impl Scene {
         );
     }
 
+    fn stream_reply(&mut self, chunks: &[&str]) {
+        for chunk in chunks {
+            self.live(json!({"type":"text","content":chunk}));
+        }
+        self.reply(&chunks.concat());
+    }
+
     fn think(&mut self, note: &str) {
         self.live(json!({"type":"thinking"}));
         self.live(json!({"type":"reasoning_preview","content":note}));
@@ -284,7 +291,15 @@ fn review() -> Scene {
     let args = json!(["-m", "unittest", "discover", "-s", "tests", "-v"]);
     s.tool("run_command",json!({"program":"python3","args":args,"title":"运行报告测试"}),
         json!({"status":"ok","summary":"1 failed, 3 passed","structured":command(args,"out_42",TEST_LOG),"model_content":TEST_LOG}));
-    s.reply("**retry** 花了 600 ms，超过阈值 100 ms。其余 3 项通过。原始日志保留在 `out_42`。");
+    s.stream_reply(&[
+        "**retry** 花了 ",
+        "600 ms，",
+        "超过阈值 ",
+        "100 ms。",
+        "其余 3 项通过。",
+        "原始日志",
+        "保留在 `out_42`。",
+    ]);
     s.user("再看一下原始数据，给我一段可以放进 PR 的说明。");
     s.script(
         "定位耗时断言",
@@ -325,11 +340,20 @@ fn review() -> Scene {
         json!({"id":"out_42","text":"FAIL"}),
         "3 matches in stdout",
     );
-    let message = "## 测试结论\n\n仅 **retry** 失败。预期 ≤ 500 ms，实际 **600 ms**。\n\n| 用例 | 结果 | 耗时 |\n|:---|:---|---:|\n| parse | 通过 | 80 ms |\n| render | 通过 | 120 ms |\n| retry | 失败 | 600 ms |\n| export | 通过 | 200 ms |\n\n重跑这一项即可复现。\n\n```bash\npython3 -m unittest tests.test_report.Report.test_retry -v\n```\n\n> 尚未调整任何阈值。";
-    for chunk in message.split_inclusive('\n') {
-        s.live(json!({"type":"text","content":chunk}));
-    }
-    s.reply(message);
+    s.stream_reply(&[
+        "## 测试结论\n\n",
+        "仅 **retry** 失败。",
+        "预期 ≤ 500 ms，",
+        "实际 **600 ms**。\n\n",
+        "| 用例 | 结果 | 耗时 |\n|:---|:---|---:|\n| parse | 通过 | 80 ms |\n",
+        "| render | 通过 | 120 ms |\n",
+        "| retry | 失败 | 600 ms |\n",
+        "| export | 通过 | 200 ms |\n\n",
+        "重跑这一项",
+        "即可复现。\n\n",
+        "```bash\npython3 -m unittest tests.test_report.Report.test_retry -v\n```\n\n",
+        "> 尚未调整任何阈值。",
+    ]);
     s
 }
 

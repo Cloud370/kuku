@@ -204,6 +204,20 @@ impl Lab {
             }
             return true;
         }
+        let inspecting = !self.colors.compare
+            && !r.editing()
+            && r.host.app.modal.is_none()
+            && r.host.app.composer_focused()
+            && r.view().motion.as_ref().is_some_and(|m| !m.single)
+            && r.view().can_select();
+        if inspecting
+            && !button
+            && let Event::Mouse(mouse) = input
+            && mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
+            && r.view_mut().mouse(mouse, None)
+        {
+            return true;
+        }
         let playback = matches!(input,Event::Key(k) if matches!(k.code,Char(' '|'['|']'))
             && k.modifiers.is_empty() && r.playback_keys());
         if !self.colors.compare && !button && !playback && r.workspace_input(input, screen) {
@@ -291,13 +305,20 @@ impl Lab {
                 });
                 r.view_mut().follow();
             }
-            Up | Down if !self.colors.compare && r.view().can_select() => {
-                r.deadline = None;
-                r.view_mut()
-                    .key(if key == Up { BackTab } else { Tab }, None);
-            }
             _ => {
-                r.deadline = None;
+                let key = match key {
+                    Up | Down if !self.colors.compare && r.view().can_select() => {
+                        if key == Up {
+                            BackTab
+                        } else {
+                            Tab
+                        }
+                    }
+                    other => other,
+                };
+                if !inspecting || !matches!(key, Enter | Tab | BackTab) {
+                    r.deadline = None;
+                }
                 r.transcript_key(key);
             }
         }
@@ -347,20 +368,19 @@ impl Lab {
         .areas(area);
         if conversation && matches!(r.scene().id, "review" | "motion") {
             let playing = r.deadline.is_some();
+            let finished = r.cursor == r.scene().steps.len();
+            let phase = r.host.app.pane().composer_activity();
             let preview = r
                 .view_mut()
                 .motion
                 .get_or_insert_with(|| motion::Preview::new(motion.then_some(self.preset)));
-            if motion && self.preset == motion::Preset::Sweep {
-                preview.sweep = self
-                    .colors
-                    .preview
-                    .as_ref()
-                    .unwrap_or(&self.baseline)
-                    .sweep_colors();
-            }
-            preview.playing = playing;
-            preview.wake = None;
+            preview.frame(
+                Instant::now(),
+                playing,
+                finished,
+                self.colors.preview.as_ref().unwrap_or(&self.baseline),
+            );
+            preview.observe(phase);
         } else {
             r.view_mut().motion = None;
         }
@@ -432,24 +452,8 @@ impl Lab {
             }
         }
         let mut strip = Strip::new(frame, foot, &mut self.buttons, SIDEBAR);
-        strip.button(F(8), format!(" F8 {}  ", t.lab_catalog()), false);
-        if r.host.has_conversation() {
-            strip.button(F(9), format!(" F9 {}  ", t.lab_style()), false);
-        }
-        if motion
-            || (w >= 40
-                && !r.host.blocked
-                && !r.stopped
-                && r.cursor != 0
-                && r.host.app.modal.is_none())
-        {
-            strip.button(
-                Char('o'),
-                format!(" {} {}  ", Shortcut::DETAILS.label, r.view().all_label()),
-                false,
-            );
-        }
-        if motion {
+        let details = format!(" {} {}  ", Shortcut::DETAILS.label, r.view().all_label());
+        if r.view().motion.is_some() && !r.host.blocked && !r.stopped {
             let play = if r.deadline.is_some() {
                 t.lab_pause()
             } else if r.cursor == r.scene().steps.len() {
@@ -457,14 +461,36 @@ impl Lab {
             } else {
                 t.lab_play()
             };
-            strip.button(Char(' '), format!(" Space {play}   "), false);
-            if strip.space.width > 32 {
-                strip.label(
-                    format!(" {}  ·  {}", t.lab_offline(), t.lab_motion_inspect()),
-                    MUTED,
-                );
+            strip.button(Char(' '), format!(" Space {play}  "), false);
+            for (key, label) in [
+                (Char('o'), details),
+                (F(8), format!(" F8 {}  ", t.lab_catalog())),
+                (F(9), format!(" F9 {}  ", t.lab_style())),
+                (Char('?'), format!(" ? {}  ", t.lab_help())),
+            ] {
+                if Line::raw(&label).width() > usize::from(strip.space.width) {
+                    break;
+                }
+                strip.button(key, label, false);
+            }
+            let note = if self.help {
+                format!("{} {}/{}", t.lab_frame(), r.cursor, r.scene().steps.len())
+            } else {
+                t.lab_motion_inspect().to_owned()
+            };
+            let hint = format!(" {}  ·  {note}  ", t.lab_offline());
+            let room = usize::from(strip.space.width);
+            if let Some(gap) = room.checked_sub(Line::raw(&hint).width()) {
+                strip.label(format!("{}{hint}", " ".repeat(gap)), MUTED);
             }
             return;
+        }
+        strip.button(F(8), format!(" F8 {}  ", t.lab_catalog()), false);
+        if r.host.has_conversation() {
+            strip.button(F(9), format!(" F9 {}  ", t.lab_style()), false);
+        }
+        if w >= 40 && !r.host.blocked && !r.stopped && r.cursor != 0 && r.host.app.modal.is_none() {
+            strip.button(Char('o'), details, false);
         }
         if r.host.blocked {
             strip.label(format!("  {}", t.lab_limited()), WARNING);

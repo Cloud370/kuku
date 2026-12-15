@@ -218,6 +218,14 @@ pub(crate) fn render_workspace(
             && content_width >= COMPOSER_SPACE_WIDTH,
     );
     let draft_limit = usize::from(editor_limit - heading_rows - heading_gap).min(MAX_DRAFT_ROWS);
+    #[cfg(feature = "ui-lab")]
+    let replay = app
+        .lab
+        .as_ref()
+        .filter(|_| heading_rows > 0 && draft_limit > 0)
+        .and_then(|lab| lab.replay_composer(app, content_width));
+    #[cfg(feature = "ui-lab")]
+    let content_width = content_width - replay.as_ref().map_or(0, |c| c.prefix());
     let draft = (draft_limit > 0).then(|| app.pane_mut().draft.project(content_width, draft_limit));
     let editor_height = padding_rows
         + heading_rows
@@ -388,7 +396,21 @@ pub(crate) fn render_workspace(
         Constraint::Min(0),
     ])
     .areas(composer.inner(editor));
-    frame.render_widget(composer, editor);
+    #[cfg(feature = "ui-lab")]
+    let replay_input = replay.is_some();
+    #[cfg(not(feature = "ui-lab"))]
+    let replay_input = false;
+    #[cfg(feature = "ui-lab")]
+    let (heading, inner) = if let Some(composer) = replay {
+        let mut draft = inner;
+        app.recipient_area = composer.draw(frame, editor, heading, &mut draft);
+        (Rect::ZERO, draft)
+    } else {
+        (heading, inner)
+    };
+    if !replay_input {
+        frame.render_widget(composer, editor);
+    }
     app.editor_width = content_width.max(1);
     app.composer_area = inner;
     let activity_visible =
@@ -451,6 +473,8 @@ pub(crate) fn render_workspace(
                 return shorten(
                     if editing {
                         ui().lab_type()
+                    } else if replay_input {
+                        ui().lab_compose()
                     } else {
                         ui().lab_draft()
                     },

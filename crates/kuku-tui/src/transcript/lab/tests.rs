@@ -622,8 +622,23 @@ fn review_details_follow_new_calls_without_stepping_or_pausing_the_replay() {
         .unwrap();
     assert!(title.contains("执行中") && !title.contains('⌄'));
     assert!(lab.replay.view().motion.as_ref().unwrap().wake.is_some());
+    assert!(!running.contains("F2 停止"));
+    let narrow = screen(&mut lab, 72, 23);
+    assert!(narrow.contains("Space 暂停") && narrow.contains("Ctrl+O 全部收起"));
+    lab.replay.seek(frame + 1);
+    lab.replay.schedule();
+    assert_eq!(
+        lab.replay.host.app.pane().activity(),
+        crate::app::Activity::RunningTools
+    );
+    let working = screen(&mut lab, 155, 60);
+    assert!(working.contains("正在执行工具"));
+    press(&mut lab, KeyCode::Enter);
+    assert!(lab.replay.deadline.is_some());
     lab.advance();
-    assert_eq!(lab.replay.cursor, frame);
+    assert_eq!(lab.replay.cursor, frame + 1);
+    press(&mut lab, KeyCode::Char(' '));
+    assert!(screen(&mut lab, 155, 60).contains("回放已暂停"));
     lab.replay.seek(usize::MAX);
     let full = screen(&mut lab, 155, 145);
     for text in [

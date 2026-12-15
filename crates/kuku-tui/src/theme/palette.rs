@@ -198,18 +198,15 @@ impl Default for Palette {
 }
 impl Palette {
     #[cfg(feature = "ui-lab")]
-    pub(crate) fn sweep_colors(&self) -> Option<[Color; 32]> {
-        let (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) = (
-            self.colors[Slot::Muted as usize],
-            self.colors[Slot::Accent as usize],
-        ) else {
-            return None;
+    pub(crate) fn motion_colors(&self, pulse: bool) -> Option<[[u8; 3]; 2]> {
+        let rgb = |slot: Slot| match self.colors[slot as usize] {
+            Color::Rgb(r, g, b) => Some([r, g, b]),
+            _ => None,
         };
-        Some(std::array::from_fn(|index| {
-            let t = index as f32 / 31.0;
-            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-            Color::Rgb(mix(r, x), mix(g, y), mix(b, z))
-        }))
+        Some([
+            rgb(if pulse { Slot::TurnRule } else { Slot::Muted })?,
+            rgb(Slot::Accent)?,
+        ])
     }
 
     pub(crate) fn apply(&self, buffer: &mut Buffer) {

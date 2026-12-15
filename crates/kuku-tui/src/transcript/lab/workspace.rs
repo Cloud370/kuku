@@ -351,6 +351,14 @@ impl Workspace {
     }
 
     pub fn apply(&mut self, step: &Step, frame: usize) {
+        // Each recorded start includes both the committed dispatch that
+        // drives Agent activity and the live preview for the transcript.
+        if let Step::Live { event, .. } = step
+            && event["type"] == "tool_start"
+            && let Some(id) = event["id"].as_str()
+        {
+            self.commit(frame as u64, None, None, false, Some(id));
+        }
         let app = &mut self.app;
         let s = app.selection();
         match step {
@@ -377,7 +385,7 @@ impl Workspace {
                 app.update(Update::Observation(s, observation));
             }
             Step::Commit { entry, job } => {
-                self.commit(frame as u64, entry.clone(), job.as_deref(), false)
+                self.commit(frame as u64, entry.clone(), job.as_deref(), false, None)
             }
         }
         self.resolve();
@@ -389,6 +397,7 @@ impl Workspace {
         entry: Option<Box<HistoryEntry>>,
         job: Option<&JobSnapshot>,
         stopped: bool,
+        dispatch: Option<&str>,
     ) {
         use HistoryKind::*;
         let kind = entry.as_ref().map_or(Other, |e| e.kind);
@@ -484,13 +493,20 @@ impl Workspace {
                 agent: Some(job.map_or_else(|| app.active.agent.clone(), |j| j.agent.clone())),
                 turn,
                 request_id,
-                kind: "runtime.state".into(),
+                kind: match kind {
+                    Assistant => "model.response",
+                    ToolCall => "tool.call",
+                    ToolResult => "tool.result",
+                    _ if dispatch.is_some() => "runtime.tool_dispatched",
+                    _ => "runtime.state",
+                }
+                .into(),
                 operation: operation.map(str::to_owned),
                 entry,
                 live_commit: false,
                 state_changed: false,
                 turn_started_at_ms: None,
-                tool_call_id: None,
+                tool_call_id: dispatch.map(str::to_owned),
                 rewind_command_id: None,
                 delivery: None,
                 settlement: None,

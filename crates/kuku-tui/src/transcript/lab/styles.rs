@@ -5,12 +5,13 @@ use crate::transcript::Transcript;
 use crate::{
     app::Address,
     i18n::ui,
-    theme::{ACCENT, MUTED, PANEL, Palette, WARNING},
+    theme::{ACCENT, INPUT, MUTED, PANEL, Palette, WARNING, emphasis},
 };
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
+    style::Style,
     text::Line,
 };
 
@@ -110,7 +111,59 @@ pub(crate) struct WorkspaceView {
     live: Option<LiveBar>,
 }
 
+// The replay borrows the real draft, caret and recipient hit test. Keep
+// the activity strip outside the input surface and reserve only its prefix.
+pub(crate) struct ReplayComposer {
+    recipient: Line<'static>,
+    status: Line<'static>,
+}
+
+impl ReplayComposer {
+    pub(crate) fn prefix(&self) -> usize {
+        self.recipient.width() + 2
+    }
+
+    pub(crate) fn draw(
+        self,
+        frame: &mut Frame<'_>,
+        editor: Rect,
+        heading: Rect,
+        draft: &mut Rect,
+    ) -> Rect {
+        let prefix = self.prefix() as u16;
+        frame.render_widget(self.status, heading);
+        let top = heading.bottom();
+        let surface = Rect::new(
+            editor.x,
+            top,
+            editor.width,
+            editor.bottom().saturating_sub(top),
+        );
+        frame
+            .buffer_mut()
+            .set_style(surface, Style::new().bg(INPUT));
+        let target = Rect::new(draft.x, draft.y, self.recipient.width() as u16, 1);
+        frame.render_widget(self.recipient, target);
+        draft.x += prefix;
+        draft.width -= prefix;
+        target
+    }
+}
+
 impl WorkspaceView {
+    pub(crate) fn replay_composer(
+        &self,
+        app: &crate::app::App,
+        width: usize,
+    ) -> Option<ReplayComposer> {
+        let preview = self.view.motion.as_ref().filter(|m| !m.single)?;
+        let composer = ReplayComposer {
+            recipient: Line::styled(format!("@{}", app.active.agent), emphasis(ACCENT)),
+            status: preview.status(),
+        };
+        (width > composer.prefix() + 4).then_some(composer)
+    }
+
     pub(crate) fn live(style: u8) -> Box<Self> {
         Box::new(Self {
             view: Viewer::new(style),

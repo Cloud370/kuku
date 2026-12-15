@@ -487,7 +487,7 @@ impl Viewer {
             } else if running {
                 self.motion
                     .as_ref()
-                    .map_or(("…", ACCENT), |m| m.running(now, &mut line))
+                    .map_or(("…", ACCENT), |m| m.running(&mut line))
             } else if self.motion.as_ref().is_some_and(|m| m.single) {
                 ("✓", ACCENT)
             } else {
@@ -672,7 +672,7 @@ impl Viewer {
                 page.prose(body, "");
             }
             Body::Assistant(text) if text.trim().is_empty() => {
-                if matches!(r.key, Key::Preview(_)) || self.all {
+                if self.all || matches!(r.key, Key::Preview(_)) && self.motion.is_none() {
                     let label = if matches!(r.key, Key::Preview(_)) {
                         t.lab_thinking()
                     } else {

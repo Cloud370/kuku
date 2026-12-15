@@ -188,6 +188,20 @@ impl Replay {
                     Some(HistoryKind::Assistant) => 2700,
                     _ => 210,
                 },
+                _ if self.scene().id == "review" => match step {
+                    Step::Live { event, .. } => match event["type"].as_str() {
+                        Some("tool_start") => 55,
+                        Some("text") => 105,
+                        _ => 170,
+                    },
+                    _ => match step.entry().map(|e| e.kind) {
+                        Some(HistoryKind::ToolCall) => 150,
+                        Some(HistoryKind::ToolResult) => 760,
+                        Some(HistoryKind::TurnSummary) => 110,
+                        Some(HistoryKind::User) => 950,
+                        _ => 420,
+                    },
+                },
                 Step::Live { event, .. } if event["type"] == "text" => 205,
                 Step::Live { .. } => 350,
                 Step::Key(KeyCode::Down) => 450,
@@ -268,7 +282,8 @@ impl Replay {
             }),
         ));
         let frame = entry.id;
-        self.host.commit(frame, Some(entry), None, self.stopped);
+        self.host
+            .commit(frame, Some(entry), None, self.stopped, None);
         // A rejected invocation never produces the recorded running job.
         if self.stopped
             && allow == Some(false)
@@ -288,7 +303,7 @@ impl Replay {
                 .details
                 .insert("summary".into(), json!(ui().history_denied()));
             self.host
-                .commit(denied.id, Some(Box::new(denied)), None, true);
+                .commit(denied.id, Some(Box::new(denied)), None, true, None);
         }
         self.host.resolve();
         self.cursor += offset + 1;
