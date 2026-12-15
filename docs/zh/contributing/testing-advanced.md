@@ -10,7 +10,7 @@
 cargo run --locked -p kuku-app --features ui-lab -- lab
 ```
 
-用 `target/debug/kuku lab --scene motion` 在连续对话中对比同一条 `run_js` 调用。点击「静止」「呼吸」「扫光」或「节拍」重播相同的输入和结果。点击脚本或按 Enter 可亲自展开和收起，Ctrl+O 切换详情。样例放慢了播放节奏以便观察，不会重新执行脚本。几种动效只在该样例内生效。
+用 `target/debug/kuku lab --scene motion` 在连续对话中对比同一条 `run_js` 调用。点击「静止」「呼吸」「扫光」或「节拍」重播相同的输入和结果。默认选中「呼吸」。RGB 终端按显示列平滑扫光，较低色深的运行指示用呼吸代替。点击脚本或按 Enter 可亲自展开和收起，Ctrl+O 切换详情。样例放慢了播放节奏以便观察，不会重新执行脚本。几种动效只在该样例内生效。
 
 同一次构建可以反复运行 `target/debug/kuku lab`。`flow` 自动播放，其他场景默认展示终态。加 `--frame 1` 可暂停在开头。用 `--scene review` 看调用失败与修正，`scripts` 看 `run_js` 子操作，`stream` 看未闭合的 Markdown，`agents` 看跨 Agent 的 Jobs，`decisions` 看提问与授权，`files` 看文件改动和冲突。按 `/` 搜索。
 

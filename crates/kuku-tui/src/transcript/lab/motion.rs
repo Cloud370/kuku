@@ -2,7 +2,7 @@
 use super::Strip;
 use crate::{
     i18n::ui,
-    theme::{ACCENT, MUTED, SURFACE_TEXT, emphasis},
+    theme::{ACCENT, MUTED, SURFACE_TEXT},
 };
 use crossterm::event::KeyCode;
 use ratatui::{
@@ -10,6 +10,8 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Preset {
@@ -60,7 +62,11 @@ impl Preset {
 pub(super) struct Preview {
     preset: Preset,
     pub playing: bool,
+    pub sweep: Option<[Color; 32]>,
     pub wake: Option<Instant>,
+    // This sample has one immutable script. Only wrapping changes on resize.
+    pub script: Vec<Line<'static>>,
+    script_width: usize,
     since: Instant,
     last: Instant,
     amount: f32,
@@ -72,10 +78,24 @@ impl Preview {
         Self {
             preset,
             playing: false,
+            sweep: None,
             wake: None,
+            script: Vec::new(),
+            script_width: 0,
             since: now,
             last: now,
             amount: 0.0,
+        }
+    }
+
+    pub fn prepare(&mut self, source: &str, width: usize) {
+        if !source.is_empty() && self.script_width != width {
+            self.script = crate::markup::CodeLayout::Framed.script(
+                source,
+                width,
+                super::super::MAX_VISUAL_ROWS,
+            );
+            self.script_width = width;
         }
     }
 
@@ -100,7 +120,8 @@ impl Preview {
         self.wake = if self.amount != target {
             Some(now + Duration::from_millis(32))
         } else if self.preset != Preset::Still && running && self.playing {
-            Some(now + Duration::from_millis(80))
+            let ms = if self.sweep.is_some() { 32 } else { 80 };
+            Some(now + Duration::from_millis(ms))
         } else {
             None
         };
@@ -112,28 +133,34 @@ impl Preview {
     }
 
     pub fn running(&self, line: &mut Line<'static>) -> (&'static str, Color) {
-        let tick = (self.last.duration_since(self.since).as_millis() / 90) as usize;
+        let elapsed = self.last.duration_since(self.since);
+        if let Some(colors) = &self.sweep {
+            // Each grapheme takes its tint from the centre of its terminal cells.
+            let title = line.to_string();
+            let radius = 7.0;
+            let centre =
+                (elapsed.as_secs_f32() * 19.0) % (title.width() as f32 + 2.0 * radius) - radius;
+            let mut column = 0.0;
+            *line = Line::from_iter(title.graphemes(true).map(|g| {
+                let width = g.width() as f32;
+                let distance = (column + width * 0.5 - centre).abs();
+                column += width;
+                let t = (1.0 - distance / radius).max(0.0);
+                let strength = t * t * (3.0 - 2.0 * t);
+                let color = colors[(strength * (colors.len() - 1) as f32).round() as usize];
+                Span::styled(g.to_owned(), Style::new().fg(color))
+            }));
+            return ("›", ACCENT);
+        }
+        let tick = (elapsed.as_millis() / 90) as usize;
         match self.preset {
             Preset::Still => ("…", ACCENT),
-            Preset::Pulse => {
+            Preset::Pulse | Preset::Sweep => {
                 let dots = [
                     "·", "·", "◦", "◦", "○", "○", "●", "●", "●", "○", "○", "◦", "◦", "·",
                 ];
                 let n = tick % dots.len();
                 (dots[n], if (4..=10).contains(&n) { ACCENT } else { MUTED })
-            }
-            Preset::Sweep => {
-                let title = line.to_string();
-                let head = tick % (title.chars().count() + 6);
-                *line = Line::from_iter(title.chars().enumerate().map(|(i, c)| {
-                    let style = match head.abs_diff(i + 2) {
-                        0 | 1 => emphasis(ACCENT),
-                        2 | 3 => emphasis(SURFACE_TEXT),
-                        _ => Style::new().fg(MUTED),
-                    };
-                    Span::styled(c.to_string(), style)
-                }));
-                ("›", ACCENT)
             }
             Preset::Steps => {
                 let bars = ["▁", "▃", "▅", "▇", "▅", "▃"];
@@ -141,4 +168,21 @@ impl Preview {
             }
         }
     }
+}
+
+#[test]
+fn sweep_tracks_display_columns_between_character_boundaries() {
+    let mut p = Preview::new(Preset::Sweep);
+    p.sweep = Some(std::array::from_fn(|i| Color::Rgb(i as u8, 0, 0)));
+    // A combining mark and a wide glyph occupy three cells together.
+    let frame = |p: &mut Preview, ms| {
+        p.sample(p.since + Duration::from_millis(ms), false, true);
+        let mut mixed = Line::raw("e\u{301}中test");
+        let mut ascii = Line::raw("123test");
+        p.running(&mut mixed);
+        p.running(&mut ascii);
+        assert_eq!(&mixed.spans[2..], &ascii.spans[3..]);
+        mixed
+    };
+    assert_ne!(frame(&mut p, 485), frame(&mut p, 517));
 }

@@ -197,6 +197,21 @@ impl Default for Palette {
     }
 }
 impl Palette {
+    #[cfg(feature = "ui-lab")]
+    pub(crate) fn sweep_colors(&self) -> Option<[Color; 32]> {
+        let (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) = (
+            self.colors[Slot::Muted as usize],
+            self.colors[Slot::Accent as usize],
+        ) else {
+            return None;
+        };
+        Some(std::array::from_fn(|index| {
+            let t = index as f32 / 31.0;
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+            Color::Rgb(mix(r, x), mix(g, y), mix(b, z))
+        }))
+    }
+
     pub(crate) fn apply(&self, buffer: &mut Buffer) {
         if self.depth == Depth::Mono {
             // Crossterm otherwise emits empty SGR parameters that reset text attributes.

@@ -328,6 +328,14 @@ impl Lab {
                 .view_mut()
                 .motion
                 .get_or_insert_with(|| motion::Preview::new(self.preset));
+            if self.preset == motion::Preset::Sweep {
+                preview.sweep = self
+                    .colors
+                    .preview
+                    .as_ref()
+                    .unwrap_or(&self.baseline)
+                    .sweep_colors();
+            }
             preview.playing = playing;
             preview.wake = None;
         } else {

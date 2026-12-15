@@ -453,10 +453,12 @@ impl Viewer {
             if reader && !(selected || open || running || problem || tool.activity_has_changes()) {
                 continue;
             }
-            let reveal = self
-                .motion
-                .as_mut()
-                .map(|m| m.sample(std::time::Instant::now(), open, running));
+            let (source, _) = tool.script_input();
+            let width = page.width.saturating_sub(2).max(1);
+            let reveal = self.motion.as_mut().map(|m| {
+                m.prepare(source, width);
+                m.sample(std::time::Instant::now(), open, running)
+            });
             let (status, tone) = tool.status_line();
             let mut line = action(tool, page.width, self.style == TERMINAL, open);
             let (icon, ink) = if problem {
@@ -498,7 +500,6 @@ impl Viewer {
             page.row(marker, if selected { ACCENT } else { ink }, line, bg);
             if reveal.map_or(open, |part| part > 0.) {
                 let first = page.lines.len();
-                let width = page.width.saturating_sub(2).max(1);
                 if self.style == FLOW {
                     page.space();
                 }
@@ -513,17 +514,20 @@ impl Viewer {
                     }
                     page.detail(row.line, width);
                 }
-                let (source, _) = tool.script_input();
                 let mut code = page.lines.len();
                 if !source.is_empty() {
                     if self.style == FLOW {
                         page.space();
                     }
                     code = page.lines.len();
-                    for line in
-                        self.code_layout()
-                            .script(source, width, super::super::MAX_VISUAL_ROWS)
-                    {
+                    let lines = match &self.motion {
+                        Some(m) => m.script.clone(),
+                        None => {
+                            self.code_layout()
+                                .script(source, width, super::super::MAX_VISUAL_ROWS)
+                        }
+                    };
+                    for line in lines {
                         page.detail(line, width);
                     }
                 }
