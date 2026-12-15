@@ -133,6 +133,16 @@ fn screen(lab: &mut Lab, w: u16, h: u16) -> String {
         .join("\n")
 }
 
+fn details(lab: &mut Lab) {
+    assert!(lab.input(
+        &Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL
+        )),
+        &ratatui::buffer::Buffer::empty(Rect::ZERO)
+    ));
+}
+
 fn press(lab: &mut Lab, key: KeyCode) {
     assert!(lab.input(
         &Event::Key(key.into()),
@@ -265,9 +275,9 @@ fn every_scene_renders_expanded_and_compact() {
         for style in ['0', '1', '2', '3'] {
             select_style(&mut lab, style);
             let _ = screen(&mut lab, 38, 12);
-            press(&mut lab, KeyCode::Char('a'));
+            details(&mut lab);
             let _ = screen(&mut lab, 120, 42);
-            press(&mut lab, KeyCode::Char('a'));
+            details(&mut lab);
             press(&mut lab, KeyCode::Char('t'));
             press(&mut lab, KeyCode::Char('d'));
             press(&mut lab, KeyCode::F(10));
@@ -344,7 +354,7 @@ fn prompts_are_continuous_and_replies_have_no_header_or_box() {
         assert_eq!(b[(conversation.right() - 3, y)].bg, crate::theme::INPUT);
     }
     assert!(conversation.right() < b.area.right() - 25);
-    for label in ["@audit", "试写消息", "deepseek-flash", "A 全部展开"] {
+    for label in ["@audit", "试写消息", "deepseek-flash", "Ctrl+O 全部展开"] {
         assert!(
             rows.iter().any(|row| row.contains(label)),
             "missing {label}"
@@ -367,6 +377,7 @@ fn opening_a_call_separates_the_result_and_frames_only_the_source() {
     }
     let collapsed = screen(&mut lab, 146, 56);
     press(&mut lab, KeyCode::Enter);
+    lab.replay.view_mut().motion.as_mut().unwrap().settle();
     for width in [146, 46] {
         let mut term = Terminal::new(TestBackend::new(width, 64)).unwrap();
         term.draw(|frame| lab.locale.using(|| lab.draw(frame)))
@@ -414,6 +425,7 @@ fn opening_a_call_separates_the_result_and_frames_only_the_source() {
     assert_eq!(open.matches("provide exactly one").count(), 1);
     assert!(open.contains("matches.output_ref"));
     press(&mut lab, KeyCode::Enter);
+    lab.replay.view_mut().motion.as_mut().unwrap().settle();
     assert_eq!(screen(&mut lab, 146, 56), collapsed);
 }
 
@@ -430,12 +442,14 @@ fn calls_expand_independently_and_keep_their_headers_in_place() {
     let upper = "定位耗时断言";
     let original = snapshot(&mut lab);
     press(&mut lab, KeyCode::Enter);
+    lab.replay.view_mut().motion.as_mut().unwrap().settle();
     let first = snapshot(&mut lab);
     assert_eq!(row(&original, lower), row(&first, lower));
     assert!(row(&first, "\"total\"") < row(&first, "tools.read_file"));
     press(&mut lab, KeyCode::Up);
     let before = snapshot(&mut lab);
     press(&mut lab, KeyCode::Enter);
+    lab.replay.view_mut().motion.as_mut().unwrap().settle();
     let both = snapshot(&mut lab);
     assert_eq!(row(&before, upper), row(&both, upper));
     assert!(both.contains("matches.output_ref") && both.contains("\"total\""));
@@ -450,6 +464,7 @@ fn calls_expand_independently_and_keep_their_headers_in_place() {
     }
     let before_close = snapshot(&mut lab);
     press(&mut lab, KeyCode::Enter);
+    lab.replay.view_mut().motion.as_mut().unwrap().settle();
     let closed = snapshot(&mut lab);
     assert_eq!(row(&before_close, upper), row(&closed, upper));
     assert!(!closed.contains("matches.output_ref") && closed.contains("\"total\""));
@@ -471,8 +486,8 @@ fn replay_inspects_another_agents_job_without_leaving_the_conversation() {
     assert!(lab.replay.host.app.modal.is_none());
     assert_eq!(lab.replay.host.app.active, lab.replay.main);
     assert_eq!(lab.replay.cursor, frame);
-    press(&mut lab, KeyCode::Char('a'));
-    assert!(screen(&mut lab, 150, 55).contains("A 全部收起"));
+    details(&mut lab);
+    assert!(screen(&mut lab, 150, 55).contains("Ctrl+O 全部收起"));
 }
 
 #[test]
@@ -578,6 +593,57 @@ fn checkpoint_seek_restores_the_job_and_pending_request() {
         l.advance();
         assert_eq!(l.replay.host.jobs[0].id, "job-17");
     }
+}
+
+#[test]
+fn review_details_follow_new_calls_without_stepping_or_pausing_the_replay() {
+    let mut lab = Lab::new(Some("review"), Some(1), 1).unwrap();
+    press(&mut lab, KeyCode::Char(' '));
+    let deadline = lab.replay.deadline.unwrap();
+    details(&mut lab);
+    assert_eq!(lab.replay.deadline, Some(deadline));
+    let frame = lab
+        .replay
+        .scene()
+        .steps
+        .iter()
+        .position(|s| {
+            s.entry()
+                .is_some_and(|e| e.kind == HistoryKind::ToolCall && e.details["tool"] == "run_js")
+        })
+        .unwrap()
+        + 1;
+    lab.replay.seek(frame);
+    lab.replay.schedule();
+    let running = screen(&mut lab, 155, 60);
+    let title = running
+        .lines()
+        .find(|s| s.contains("定位耗时断言"))
+        .unwrap();
+    assert!(title.contains("执行中") && !title.contains('⌄'));
+    assert!(lab.replay.view().motion.as_ref().unwrap().wake.is_some());
+    lab.advance();
+    assert_eq!(lab.replay.cursor, frame);
+    lab.replay.seek(usize::MAX);
+    let full = screen(&mut lab, 155, 145);
+    for text in [
+        "tests/test_report.py:26",
+        "provide exactly one",
+        "matches.output_ref",
+        "tools.read_file",
+        "AssertionError: 600 > 500",
+    ] {
+        assert_eq!(full.matches(text).count(), 1, "{text}");
+    }
+    press(&mut lab, KeyCode::Char(' '));
+    assert_eq!(lab.replay.cursor, 1);
+    assert!(lab.replay.view().showing_details());
+    details(&mut lab);
+    assert!(lab.replay.deadline.is_some());
+    lab.replay.seek(usize::MAX);
+    let brief = screen(&mut lab, 155, 60);
+    assert!(brief.contains("部分完成") && !brief.contains("matches.output_ref"));
+    assert!(lab.next_frame().is_none());
 }
 
 #[test]

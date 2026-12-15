@@ -36,8 +36,11 @@ impl Tool {
             for note in script.notes(&outcome.status) {
                 text(&mut rows, &note, width, WARNING);
             }
-            if self.activity_needs_attention() {
-                text(&mut rows, self.activity_diagnostic(), width, SURFACE_TEXT);
+            let diagnostic = self
+                .activity_needs_attention()
+                .then(|| self.activity_diagnostic());
+            if let Some(reason) = diagnostic {
+                text(&mut rows, reason, width, SURFACE_TEXT);
             }
             let value = &script.facts.value;
             if !value.is_null() {
@@ -62,6 +65,20 @@ impl Tool {
                 rows.push(Row::plain(Line::default()));
             }
             for (index, action) in actions.by_ref().take(MAX_INSPECTION_ROWS) {
+                // A failed operation may have only the diagnostic already shown above.
+                if action.result.is_null() && diagnostic == Some(action.summary.as_str()) {
+                    text(
+                        &mut rows,
+                        &format!(
+                            "{}  ·  {}",
+                            super::tool_title(action.tool.name()),
+                            script::status_label(action.status)
+                        ),
+                        width,
+                        MUTED,
+                    );
+                    continue;
+                }
                 rows.extend(script::action_rows(
                     index,
                     action,

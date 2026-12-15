@@ -172,11 +172,12 @@ impl Replay {
         }
     }
 
+    pub fn in_conversation(&self) -> bool {
+        self.cursor > 0 && self.host.app.active == self.main && self.view().style == 1
+    }
+
     pub fn motion_sample(&self) -> bool {
-        self.cursor > 0
-            && self.scene().id == "motion"
-            && self.host.app.active == self.main
-            && self.view().style == 1
+        self.in_conversation() && self.scene().id == "motion"
     }
 
     pub fn schedule(&mut self) {
@@ -343,10 +344,6 @@ impl Replay {
                     self.edit(app.composer_area.contains(Position::new(m.column, m.row)))
                 }
                 Event::Paste(_) => self.edit(true),
-                Event::Key(k) if Shortcut::DETAILS.matches(*k) => {
-                    self.transcript_key(KeyCode::Char('a'));
-                    return true;
-                }
                 Event::Key(k) if self.editing() && k.code == KeyCode::Esc => {
                     self.edit(false);
                     return true;

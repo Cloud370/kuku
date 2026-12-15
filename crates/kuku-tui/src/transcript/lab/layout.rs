@@ -171,7 +171,7 @@ impl Viewer {
     }
 
     fn focus(&mut self, key: Key, toggle: bool) {
-        if toggle && self.motion.is_some() {
+        if toggle && self.motion.as_ref().is_some_and(|m| m.single) {
             self.set_details(!self.open(&key));
             return;
         }
@@ -182,7 +182,11 @@ impl Viewer {
                 self.expanded.push(key.clone());
             }
         }
-        self.pin(Target::Call(key.clone()), toggle && self.open(&key));
+        let opening = toggle && self.open(&key);
+        if toggle && let Some(m) = &mut self.motion {
+            m.toggle(&key, opening);
+        }
+        self.pin(Target::Call(key.clone()), opening);
         self.selected = Some(key);
     }
 
@@ -268,8 +272,23 @@ impl Viewer {
             .or_else(|| self.calls.first())
     }
 
+    pub fn showing_details(&self) -> bool {
+        self.all
+    }
+
+    pub fn toggle_details(&mut self) {
+        self.set_details(!self.all);
+    }
+
     pub fn set_details(&mut self, show: bool) {
-        if let Some(key) = self.active().cloned() {
+        if let Some(m) = &mut self.motion {
+            m.settle();
+        }
+        if (self.main.top.is_some()
+            || self.selected.is_some()
+            || self.motion.as_ref().is_some_and(|m| m.single))
+            && let Some(key) = self.active().cloned()
+        {
             self.pin(Target::Call(key), show);
         }
         self.all = show;
@@ -300,13 +319,9 @@ impl Viewer {
                     self.focus(k.clone(), true);
                 }
             }
-            Char('a') | Enter => {
-                if self.style == 0
-                    && let Some(native) = native
-                {
+            Enter => {
+                if let Some(native) = native {
                     self.all = native.toggle_details();
-                } else {
-                    self.set_details(!self.all);
                 }
             }
             _ => {
@@ -332,20 +347,21 @@ impl Viewer {
         }
     }
 
-    fn markdown(&mut self, r: &Record, text: &str, width: usize) -> Vec<Line<'static>> {
-        if let Some(doc) = self
+    fn document(&mut self, r: &Record, text: &str, width: usize) -> &[Line<'static>] {
+        if let Some(index) = self
             .docs
             .iter()
-            .find(|d| d.key == r.key && d.width == width && d.locale == ui() && d.text == text)
+            .position(|d| d.key == r.key && d.width == width && d.locale == ui() && d.text == text)
         {
-            return doc.lines.clone();
+            return &self.docs[index].lines;
         }
-        let lines = conversation_markdown(
-            text,
-            width,
-            super::super::MAX_VISUAL_ROWS,
-            self.code_layout(),
-        );
+        let limit = super::super::MAX_VISUAL_ROWS;
+        let layout = self.code_layout();
+        let lines = if r.tool().is_some() {
+            layout.script(text, width, limit)
+        } else {
+            conversation_markdown(text, width, limit, layout)
+        };
         self.docs.retain(|d| d.key != r.key);
         if self.docs.len() >= 8 {
             self.docs.pop_front();
@@ -355,9 +371,9 @@ impl Viewer {
             text: text.to_owned(),
             width,
             locale: ui(),
-            lines: lines.clone(),
+            lines,
         });
-        lines
+        &self.docs.back().expect("just inserted").lines
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, t: &mut Transcript) {
@@ -455,10 +471,15 @@ impl Viewer {
             }
             let (source, _) = tool.script_input();
             let width = page.width.saturating_sub(2).max(1);
-            let reveal = self.motion.as_mut().map(|m| {
-                m.prepare(source, width);
-                m.sample(std::time::Instant::now(), open, running)
-            });
+            // Prepare each script once when it arrives, before the first click.
+            if self.motion.is_some() && !source.is_empty() && !open {
+                self.document(r, source, width);
+            }
+            let now = std::time::Instant::now();
+            let reveal = self
+                .motion
+                .as_mut()
+                .map(|m| m.sample(&r.key, now, open, running));
             let (status, tone) = tool.status_line();
             let mut line = action(tool, page.width, self.style == TERMINAL, open);
             let (icon, ink) = if problem {
@@ -466,8 +487,8 @@ impl Viewer {
             } else if running {
                 self.motion
                     .as_ref()
-                    .map_or(("…", ACCENT), |m| m.running(&mut line))
-            } else if self.motion.is_some() {
+                    .map_or(("…", ACCENT), |m| m.running(now, &mut line))
+            } else if self.motion.as_ref().is_some_and(|m| m.single) {
                 ("✓", ACCENT)
             } else {
                 ("·", TURN_RULE)
@@ -490,7 +511,9 @@ impl Viewer {
                 }
                 line.push_span(Span::styled(format!("   {state}"), Style::new().fg(ink)));
             }
-            let marker = if open {
+            let marker = if running && self.motion.is_some() {
+                icon
+            } else if open {
                 "⌄"
             } else if selected {
                 "›"
@@ -508,7 +531,8 @@ impl Viewer {
                     .iter()
                     .find(|(k, _)| k == &r.key)
                     .map(|(_, i)| *i);
-                for row in tool.inline_rows(width, technical, self.motion.is_some(), action) {
+                let details = self.all || self.motion.is_some();
+                for row in tool.inline_rows(width, technical || self.all, details, action) {
                     if let Some(index) = row.script_detail.and_then(|part| part.action()) {
                         page.mark(Target::Action(r.key.clone(), index));
                     }
@@ -520,15 +544,8 @@ impl Viewer {
                         page.space();
                     }
                     code = page.lines.len();
-                    let lines = match &self.motion {
-                        Some(m) => m.script.clone(),
-                        None => {
-                            self.code_layout()
-                                .script(source, width, super::super::MAX_VISUAL_ROWS)
-                        }
-                    };
-                    for line in lines {
-                        page.detail(line, width);
+                    for line in self.document(r, source, width) {
+                        page.detail(line.clone(), width);
                     }
                 }
                 if let Some(part) = reveal
@@ -648,7 +665,7 @@ impl Viewer {
                         | InputSource::Delegation { .. }
                         | InputSource::Result { .. }
                 ) {
-                    self.markdown(r, text, width)
+                    self.document(r, text, width).to_vec()
                 } else {
                     wrap(render_literal(text, Style::new()), width)
                 };
@@ -675,12 +692,12 @@ impl Viewer {
             }
             Body::Assistant(text) => {
                 page.space();
-                let lines = self.markdown(r, text, width);
+                let lines = self.document(r, text, width).to_vec();
                 page.prose(lines, if self.style == FLOW { "•" } else { "" });
             }
             Body::Interrupted(text) => {
                 page.space();
-                page.prose(self.markdown(r, text, width), "");
+                page.prose(self.document(r, text, width).to_vec(), "");
                 page.notice(&r.stop_title(t.history_interrupted()), WARNING);
             }
             Body::Notice(kind, text, color) => {

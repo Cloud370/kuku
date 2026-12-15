@@ -10,15 +10,17 @@ Start `kuku lab` for the offline `flow` walkthrough in the Conversation layout. 
 cargo run --locked -p kuku-app --features ui-lab -- lab
 ```
 
-Use `target/debug/kuku lab --scene motion` to compare motion on a single recorded `run_js` call in the Conversation layout. Click Still, Pulse, Sweep or Steps to replay the same input and output. Pulse is selected initially. Check that its details open quickly, ease closed and keep the script title in place. Sweep moves across terminal columns on RGB displays. At lower color depths its running indicator uses Pulse. Click the script or press Enter to try disclosure yourself. Ctrl+O toggles details. The example slows down playback so that the transitions are visible. It never runs the script again. These alternatives are confined to the sample.
+Use `target/debug/kuku lab --scene motion` to compare motion on a single recorded `run_js` call in the Conversation layout. Click Still, Pulse, Sweep or Steps to replay the same input and output. Pulse is selected initially. Check that its details open quickly, ease closed and keep the script title in place. Sweep moves across terminal columns on RGB displays. At lower color depths its running indicator uses Pulse. Click the script or press Enter to try disclosure yourself. Ctrl+O toggles details. The example slows down playback so that the transitions are visible. It never runs the script again. The four-way comparison is confined to this sample.
 
 Use `target/debug/kuku lab` after building. The `flow` scene starts playing automatically. Other replays start at their last frame. Use `--frame 1` to start paused at the beginning. Use `--scene review` for a failed call followed by recovery, `scripts` for nested `run_js` operations, `stream` for partial Markdown, `agents` for delegated Jobs, `decisions` for questions and authorization, and `files` for edits and conflicts. Press `/` to search.
+
+In `--scene review`, press Space to replay two turns. In the Conversation layout, watch the running indicator and open an individual tool to check the result before the source. Toggle Ctrl+O during playback. Details should follow incoming calls without pausing. Compare the failed `run_js` search and output read with the subsequent CSV analysis. Replay with the same setting to check both turns.
 
 | Compare | Controls |
 | --- | --- |
 | Playback | `←` `→` change scene, `R` replays, Space plays or pauses, `[` `]` move one frame, `Q` exits |
 | Layout | F9 opens **Compare styles** in the same row. Use ←→ or click to preview the same frame, Enter to apply or Esc to cancel. Playback pauses. The `--style` values are `1` Conversation, `2` Commands and scripts, `3` Fold routine steps and `0` Current client. |
-| Details | Click a tool or use ↑↓ or Tab to select it and Enter to toggle it. Use PgUp/PgDn or the wheel to read the surrounding conversation. `A` expands or collapses all. Press `?` to show the shortcuts below the conversation. |
+| Details | Click a tool or use ↑↓ or Tab to select it and Enter to toggle it. Use PgUp/PgDn or the wheel to read the surrounding conversation. Ctrl+O expands or collapses all. Press `?` to show the shortcuts below the conversation. |
 | Color | `C` swaps Sea Salt and Graphite. `P` compares the same frame in both colors. Pick `1` or `2` or press Esc to return. `T` switches light and dark, `D` cycles terminal depth and F10 switches labels. |
 
 For a real conversation, start `target/debug/kuku lab --live` from the intended workspace with the usual [connection options](../reference/cli.md). The normal client, model, permissions and history apply. Sending a prompt can incur charges and execute tools. F9 opens the same style selector. Choose Current client for full history and retained outputs. Alt+O toggles details in the experimental layouts. Alt+C and Alt+T preview colors. The selector consumes the confirmation key and never submits the draft or restarts a request. These choices last only for this run.

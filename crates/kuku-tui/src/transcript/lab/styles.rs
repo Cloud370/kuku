@@ -160,7 +160,7 @@ impl WorkspaceView {
                         return true;
                     }
                     Some(KeyCode::Char('o')) if self.view.style != 0 => {
-                        self.view.key(KeyCode::Char('a'), None);
+                        self.view.toggle_details();
                         return true;
                     }
                     _ => {}

@@ -1,5 +1,6 @@
-//! One offline run_js recording. Animation ticks never advance the recording.
-use super::Strip;
+//! The replay and the display have independent clocks. Only the row the
+//! user toggled changes height. Other rows keep their own disclosure state.
+use super::{super::Key, Strip};
 use crate::{
     i18n::ui,
     theme::{ACCENT, MUTED, SURFACE_TEXT},
@@ -64,45 +65,56 @@ pub(super) struct Preview {
     pub playing: bool,
     pub sweep: Option<[Color; 32]>,
     pub wake: Option<Instant>,
-    // This sample has one immutable script. Only wrapping changes on resize.
-    pub script: Vec<Line<'static>>,
-    script_width: usize,
+    pub single: bool,
+    active: Option<Key>,
     since: Instant,
     last: Instant,
     amount: f32,
 }
 
 impl Preview {
-    pub fn new(preset: Preset) -> Self {
+    pub fn new(comparison: Option<Preset>) -> Self {
         let now = Instant::now();
         Self {
-            preset,
+            preset: comparison.unwrap_or_default(),
             playing: false,
             sweep: None,
             wake: None,
-            script: Vec::new(),
-            script_width: 0,
+            single: comparison.is_some(),
+            active: None,
             since: now,
             last: now,
             amount: 0.0,
         }
     }
 
-    pub fn prepare(&mut self, source: &str, width: usize) {
-        if !source.is_empty() && self.script_width != width {
-            self.script = crate::markup::CodeLayout::Framed.script(
-                source,
-                width,
-                super::super::MAX_VISUAL_ROWS,
-            );
-            self.script_width = width;
+    pub fn toggle(&mut self, key: &Key, opening: bool) {
+        if self.active.as_ref() != Some(key) {
+            self.amount = if opening { 0.0 } else { 1.0 };
+            self.last = Instant::now();
+            self.active = Some(key.clone());
         }
+    }
+
+    pub fn settle(&mut self) {
+        self.active = None;
+    }
+
+    fn schedule(&mut self, now: Instant, ms: u64) {
+        let next = now + Duration::from_millis(ms);
+        self.wake = Some(self.wake.map_or(next, |at| at.min(next)));
     }
 
     /// Animate only the disclosure height. Reversing direction continues
     /// from the last visible fraction instead of jumping to an endpoint.
-    pub fn sample(&mut self, now: Instant, open: bool, running: bool) -> f32 {
+    pub fn sample(&mut self, key: &Key, now: Instant, open: bool, running: bool) -> f32 {
         let target = if open { 1.0 } else { 0.0 };
+        if self.preset != Preset::Still && running && self.playing {
+            self.schedule(now, if self.sweep.is_some() { 32 } else { 80 });
+        }
+        if !self.single && self.active.as_ref() != Some(key) {
+            return target;
+        }
         let elapsed = now.duration_since(self.last).as_secs_f32();
         self.last = now;
         let (delta, frame_ms) = match self.preset {
@@ -118,14 +130,11 @@ impl Preview {
             Preset::Steps => (elapsed.min(0.04) / 0.46, 32),
         };
         self.amount += (target - self.amount).clamp(-delta, delta);
-        self.wake = if self.amount != target {
-            Some(now + Duration::from_millis(frame_ms))
-        } else if self.preset != Preset::Still && running && self.playing {
-            let ms = if self.sweep.is_some() { 32 } else { 80 };
-            Some(now + Duration::from_millis(ms))
+        if self.amount != target {
+            self.schedule(now, frame_ms);
         } else {
-            None
-        };
+            self.active = None;
+        }
         match self.preset {
             Preset::Pulse => 1.0 - (1.0 - self.amount).powi(3),
             Preset::Steps => (self.amount * 4.0).round() / 4.0,
@@ -133,8 +142,8 @@ impl Preview {
         }
     }
 
-    pub fn running(&self, line: &mut Line<'static>) -> (&'static str, Color) {
-        let elapsed = self.last.duration_since(self.since);
+    pub fn running(&self, now: Instant, line: &mut Line<'static>) -> (&'static str, Color) {
+        let elapsed = now.duration_since(self.since);
         if let Some(colors) = &self.sweep {
             // Each grapheme takes its tint from the centre of its terminal cells.
             let title = line.to_string();
@@ -173,15 +182,15 @@ impl Preview {
 
 #[test]
 fn sweep_tracks_display_columns_between_character_boundaries() {
-    let mut p = Preview::new(Preset::Sweep);
+    let mut p = Preview::new(Some(Preset::Sweep));
     p.sweep = Some(std::array::from_fn(|i| Color::Rgb(i as u8, 0, 0)));
     // A combining mark and a wide glyph occupy three cells together.
     let frame = |p: &mut Preview, ms| {
-        p.sample(p.since + Duration::from_millis(ms), false, true);
+        let now = p.since + Duration::from_millis(ms);
         let mut mixed = Line::raw("e\u{301}中test");
         let mut ascii = Line::raw("123test");
-        p.running(&mut mixed);
-        p.running(&mut ascii);
+        p.running(now, &mut mixed);
+        p.running(now, &mut ascii);
         assert_eq!(&mixed.spans[2..], &ascii.spans[3..]);
         mixed
     };

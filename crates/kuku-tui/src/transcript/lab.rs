@@ -23,6 +23,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::i18n::{Locale, ui};
+use crate::keys::Shortcut;
 use crate::theme::{ACCENT, MUTED, PANEL, Palette, SIDEBAR, WARNING, emphasis};
 use catalog::{Catalog, Destination};
 use layout::Viewer;
@@ -81,7 +82,7 @@ impl Lab {
             return;
         }
         let demo = r.motion_sample();
-        if demo && r.deadline.is_none_or(|next| next > Instant::now()) {
+        if r.view().motion.is_some() && r.deadline.is_none_or(|next| next > Instant::now()) {
             return;
         }
         self.locale.using(|| r.seek(r.cursor + 1));
@@ -186,6 +187,23 @@ impl Lab {
         }
         let control = key;
         let button = matches!(input, Event::Mouse(_)) && control.is_some();
+        if !self.colors.compare
+            && r.host.app.modal.is_none()
+            && r.host.app.composer_focused()
+            && ((button && control == Some(Char('o')))
+                || matches!(input, Event::Key(k) if Shortcut::DETAILS.matches(*k)))
+        {
+            if r.view().style == 0 {
+                r.transcript_key(Enter);
+            } else {
+                r.view_mut().toggle_details();
+            }
+            // The single-call comparison scripts its own open/close cycle.
+            if r.motion_sample() {
+                r.deadline = None;
+            }
+            return true;
+        }
         let playback = matches!(input,Event::Key(k) if matches!(k.code,Char(' '|'['|']'))
             && k.modifiers.is_empty() && r.playback_keys());
         if !self.colors.compare && !button && !playback && r.workspace_input(input, screen) {
@@ -253,8 +271,11 @@ impl Lab {
                 r.return_to_main();
                 if key == Char('r') || r.deadline.is_none() {
                     if key == Char('r') || r.stopped || r.cursor == r.scene().steps.len() {
+                        let detailed =
+                            r.view().showing_details() && !r.motion_sample() && r.view().style != 0;
                         r.seek(1);
                         r.view_mut().reset();
+                        r.view_mut().set_details(detailed);
                     }
                     r.schedule();
                 } else {
@@ -314,7 +335,9 @@ impl Lab {
         } else {
             0
         };
-        let motion = r.motion_sample() && !r.view().comparing() && r.host.app.modal.is_none();
+        let conversation =
+            r.in_conversation() && !r.view().comparing() && r.host.app.modal.is_none();
+        let motion = conversation && r.scene().id == "motion";
         let [top, content, keys, foot] = Layout::vertical([
             Constraint::Length(u16::from(motion)),
             Constraint::Fill(1),
@@ -322,13 +345,13 @@ impl Lab {
             Constraint::Length(1),
         ])
         .areas(area);
-        if motion {
+        if conversation && matches!(r.scene().id, "review" | "motion") {
             let playing = r.deadline.is_some();
             let preview = r
                 .view_mut()
                 .motion
-                .get_or_insert_with(|| motion::Preview::new(self.preset));
-            if self.preset == motion::Preset::Sweep {
+                .get_or_insert_with(|| motion::Preview::new(motion.then_some(self.preset)));
+            if motion && self.preset == motion::Preset::Sweep {
                 preview.sweep = self
                     .colors
                     .preview
@@ -383,7 +406,7 @@ impl Lab {
                 (Char('c'), "C", self.colors.name()),
                 (Tab, "↑↓/Tab", t.lab_select()),
                 (Enter, "Enter", t.lab_inspect()),
-                (Char('a'), "A", r.view().all_label()),
+                (Char('o'), Shortcut::DETAILS.label, r.view().all_label()),
                 (Char('e'), "E", t.lab_try_draft()),
                 (Char('p'), "P", t.lab_compare()),
                 (Char('t'), "T", mode),
@@ -413,16 +436,20 @@ impl Lab {
         if r.host.has_conversation() {
             strip.button(F(9), format!(" F9 {}  ", t.lab_style()), false);
         }
-        if motion {
+        if motion
+            || (w >= 40
+                && !r.host.blocked
+                && !r.stopped
+                && r.cursor != 0
+                && r.host.app.modal.is_none())
+        {
             strip.button(
-                Char('a'),
-                format!(
-                    " {} {}  ",
-                    crate::keys::Shortcut::DETAILS.label,
-                    r.view().all_label()
-                ),
+                Char('o'),
+                format!(" {} {}  ", Shortcut::DETAILS.label, r.view().all_label()),
                 false,
             );
+        }
+        if motion {
             let play = if r.deadline.is_some() {
                 t.lab_pause()
             } else if r.cursor == r.scene().steps.len() {
@@ -494,9 +521,6 @@ impl Lab {
         }
         if w >= 54 {
             strip.button(F(5), " F5 Jobs  ", false);
-        }
-        if w >= 40 {
-            strip.button(Char('a'), format!(" A {}  ", r.view().all_label()), false);
         }
         let n = r.scene().steps.len();
         let play = if r.deadline.is_some() {

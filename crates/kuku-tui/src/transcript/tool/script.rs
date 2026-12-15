@@ -1002,7 +1002,7 @@ fn command_state(termination: CommandTermination, result: &Value) -> Cow<'static
     }
 }
 
-fn status_label(status: WorkspaceScriptActionStatus) -> &'static str {
+pub(super) fn status_label(status: WorkspaceScriptActionStatus) -> &'static str {
     match status {
         WorkspaceScriptActionStatus::Ok => ui().tool_step_done(),
         WorkspaceScriptActionStatus::Error => ui().tool_error_state(),
