@@ -354,7 +354,11 @@ fn prompts_are_continuous_and_replies_have_no_header_or_box() {
         assert_eq!(b[(conversation.right() - 3, y)].bg, crate::theme::INPUT);
     }
     assert!(conversation.right() < b.area.right() - 25);
-    for label in ["@audit", "试写消息", "deepseek-flash", "Ctrl+O 全部展开"] {
+    let draft = rows.iter().position(|s| s.contains("试写消息")).unwrap() as u16;
+    let x = conversation.x + 2;
+    assert_ne!(b[(x, draft - 2)].bg, crate::theme::INPUT);
+    assert_eq!(b[(x, draft - 1)].bg, crate::theme::INPUT);
+    for label in ["@audit", "deepseek-flash", "Ctrl+O 全部展开"] {
         assert!(
             rows.iter().any(|row| row.contains(label)),
             "missing {label}"

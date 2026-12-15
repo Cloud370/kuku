@@ -131,8 +131,13 @@ impl ReplayComposer {
         draft: &mut Rect,
     ) -> Rect {
         let prefix = self.prefix() as u16;
+        // Move the top padding below the status without moving the draft.
+        let heading = Rect {
+            y: editor.y,
+            ..heading
+        };
         frame.render_widget(self.status, heading);
-        let top = heading.bottom();
+        let top = heading.bottom().saturating_add(1).min(draft.y);
         let surface = Rect::new(
             editor.x,
             top,

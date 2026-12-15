@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+const STEP_MS: u64 = 180;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Preset {
     Still,
@@ -117,7 +119,7 @@ impl Preview {
     }
 
     fn next_tick(&mut self) {
-        let interval = if self.colors.is_some() { 32 } else { 90 };
+        let interval = if self.colors.is_some() { 32 } else { STEP_MS };
         let remaining = interval - (self.elapsed.as_millis() % u128::from(interval)) as u64;
         self.schedule(self.tick, remaining);
     }
@@ -182,13 +184,13 @@ impl Preview {
             // extremes without discrete changes in size or font weight.
             let phase = (self.elapsed.as_millis() % 1440) as f32 / 1440.0;
             let strength = 0.5 - 0.5 * (std::f32::consts::TAU * phase).cos();
-            return ("●", blend(*colors, strength));
+            return ("•", blend(*colors, strength));
         }
-        let dots = [
-            "·", "·", "◦", "◦", "○", "○", "●", "●", "●", "○", "○", "◦", "◦", "·",
-        ];
-        let n = (self.elapsed.as_millis() / 90) as usize % dots.len();
-        (dots[n], if (4..=10).contains(&n) { ACCENT } else { MUTED })
+        match (self.elapsed.as_millis() / u128::from(STEP_MS)) % 8 {
+            0 | 7 => ("·", MUTED),
+            1 | 6 => ("◦", MUTED),
+            _ => ("•", ACCENT),
+        }
     }
 
     pub fn observe(&mut self, phase: Activity) {
@@ -237,13 +239,13 @@ impl Preview {
             }));
             return ("›", ACCENT);
         }
-        let tick = (elapsed.as_millis() / 90) as usize;
         match self.preset {
             Preset::Still => ("…", ACCENT),
             Preset::Pulse | Preset::Sweep => self.pulse(),
             Preset::Steps => {
                 let bars = ["▁", "▃", "▅", "▇", "▅", "▃"];
-                (bars[(tick / 2) % bars.len()], ACCENT)
+                let tick = (elapsed.as_millis() / u128::from(STEP_MS)) as usize;
+                (bars[tick % bars.len()], ACCENT)
             }
         }
     }
