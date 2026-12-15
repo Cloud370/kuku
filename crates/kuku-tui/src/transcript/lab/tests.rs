@@ -1,3 +1,4 @@
+use super::catalog::{EXAMPLES, Part};
 use super::*;
 use kuku_client::HistoryKind;
 use ratatui::{Terminal, backend::TestBackend};
@@ -33,12 +34,16 @@ fn fixtures_follow_the_registered_tools_and_script_operations() {
     let mut calls = BTreeSet::new();
     let mut actions = BTreeSet::new();
     let mut ids = BTreeSet::new();
+    let mut checkpoints = BTreeSet::new();
     for scene in scenes::all() {
+        for &(id, n) in &scene.checkpoints {
+            assert!(checkpoints.insert(id) && (1..=scene.steps.len()).contains(&n));
+        }
         assert!(ids.insert(scene.id));
-        let mut transcript = Transcript::default();
-        for step in &scene.steps {
-            step.apply(&mut transcript);
-            let Step::Commit(entry) = step else {
+        let mut host = Workspace::new(Part::Replay, 1);
+        for (i, step) in scene.steps.iter().enumerate() {
+            host.apply(step, i + 1);
+            let Some(entry) = step.entry() else {
                 continue;
             };
             assert_ne!(entry.kind, HistoryKind::Other);
@@ -71,7 +76,10 @@ fn fixtures_follow_the_registered_tools_and_script_operations() {
                 }
             }
         }
-        let visible = transcript
+        let visible = host
+            .app
+            .pane()
+            .transcript
             .recent
             .records
             .iter()
@@ -82,12 +90,20 @@ fn fixtures_follow_the_registered_tools_and_script_operations() {
             scene
                 .steps
                 .iter()
-                .filter(|s| matches!(s,Step::Commit(e) if e.kind==HistoryKind::ToolCall))
+                .filter(|s| s.entry().is_some_and(|e| e.kind == HistoryKind::ToolCall))
                 .count(),
             "{} lost a tool",
             scene.id
         );
     }
+    assert_eq!(
+        checkpoints,
+        EXAMPLES
+            .iter()
+            .filter(|e| e.part == Part::Replay)
+            .map(|e| e.id)
+            .collect()
+    );
     assert_eq!(calls, schemas.into_keys().collect());
     assert_eq!(
         actions,
@@ -127,7 +143,7 @@ fn press(lab: &mut Lab, key: KeyCode) {
 #[test]
 fn catalog_separates_components_from_replays_and_keeps_the_active_filter() {
     use KeyCode::*;
-    let mut lab = Lab::new(None, None, 1).unwrap();
+    let mut lab = Lab::new(Some("review"), None, 1).unwrap();
     let initial = screen(&mut lab, 140, 45);
     assert!(initial.contains("F9 对比样式") && initial.contains("运行报告测试"));
     assert!(!initial.contains("命令与脚本") && !initial.contains("当前客户端"));
@@ -328,13 +344,7 @@ fn prompts_are_continuous_and_replies_have_no_header_or_box() {
         assert_eq!(b[(conversation.right() - 3, y)].bg, crate::theme::INPUT);
     }
     assert!(conversation.right() < b.area.right() - 25);
-    for label in [
-        "@audit",
-        "job-3",
-        "试写消息",
-        "deepseek-flash",
-        "A 全部展开",
-    ] {
+    for label in ["@audit", "试写消息", "deepseek-flash", "A 全部展开"] {
         assert!(
             rows.iter().any(|row| row.contains(label)),
             "missing {label}"
@@ -447,12 +457,12 @@ fn calls_expand_independently_and_keep_their_headers_in_place() {
 
 #[test]
 fn replay_inspects_another_agents_job_without_leaving_the_conversation() {
-    let mut lab = Lab::new(None, None, 1).unwrap();
+    let mut lab = Lab::new(Some("agents"), None, 1).unwrap();
     let first = screen(&mut lab, 150, 55);
-    assert!(first.contains("F5 Jobs") && first.contains("job-2"));
+    assert!(first.contains("F5 Jobs") && first.contains("job-19"));
     let frame = lab.replay.cursor;
     press(&mut lab, KeyCode::F(5));
-    press(&mut lab, KeyCode::Down);
+    press(&mut lab, KeyCode::Up);
     let failed = screen(&mut lab, 150, 55);
     assert!(failed.contains("test_retry.py") && failed.contains("AssertionError"));
     press(&mut lab, KeyCode::Enter);
@@ -493,4 +503,79 @@ fn offline_editor_owns_shortcuts_and_keeps_the_draft_across_views() {
     assert!(screen(&mut lab, 85, 29).contains("保留草稿"));
     press(&mut lab, KeyCode::Char('p'));
     assert_eq!(screen(&mut lab, 144, 40).matches("保留草稿").count(), 2);
+}
+
+#[test]
+fn recorded_input_and_local_decisions_share_the_workspace() {
+    use KeyCode::*;
+    let mut lab = Lab::new(None, None, 1).unwrap();
+    let mut panels = Vec::new();
+    for _ in 0..lab.replay.scene().steps.len() {
+        lab.advance();
+        let app = &lab.replay.host.app;
+        let panel = match &app.modal {
+            Some(crate::app::Modal::Prompt(_)) => "question",
+            Some(crate::app::Modal::Approvals(_)) => "approval",
+            Some(crate::app::Modal::Jobs) if app.background.zoom => "zoom",
+            Some(crate::app::Modal::Jobs) => "output",
+            _ => continue,
+        };
+        panels.push(panel);
+    }
+    panels.dedup();
+    assert_eq!(panels, ["question", "approval", "output", "zoom"]);
+    assert!(screen(&mut lab, 145, 40).contains("已生成"));
+    assert!(lab.next_frame().is_none());
+
+    let mut lab = Lab::new(Some("question"), None, 1).unwrap();
+    assert!(lab.replay.host.app.question_prompt().is_some());
+    press(&mut lab, Enter);
+    assert!(lab.replay.host.app.pending.is_empty());
+    assert_eq!(lab.replay.host.app.open_questions().count(), 0);
+    assert!(lab.next_frame().is_some());
+    while lab.next_frame().is_some() && lab.replay.host.app.modal.is_none() {
+        lab.advance();
+    }
+    assert!(screen(&mut lab, 125, 36).contains("python3 report.py"));
+    press(&mut lab, Char('n'));
+    press(&mut lab, Char(']'));
+    let denied = screen(&mut lab, 140, 42);
+    assert!(denied.contains("已拒绝") && !denied.contains("执行中"));
+    assert!(lab.next_frame().is_none() && lab.replay.host.jobs.is_empty());
+    assert!(lab.replay.host.app.pending.is_empty());
+    press(&mut lab, Char('r'));
+    assert!(lab.next_frame().is_some());
+}
+
+#[test]
+fn checkpoint_seek_restores_the_job_and_pending_request() {
+    let mut lab = Lab::new(Some("job-view"), None, 1).unwrap();
+    assert!(screen(&mut lab, 112, 38).contains("[54/80]"));
+    let n = lab.replay.cursor;
+    press(&mut lab, KeyCode::Char(']'));
+    press(&mut lab, KeyCode::Char(']'));
+    assert!(screen(&mut lab, 69, 25).contains("Saved report.html"));
+    press(&mut lab, KeyCode::Char('['));
+    press(&mut lab, KeyCode::Char('['));
+    assert_eq!(lab.replay.cursor, n);
+    assert!(!screen(&mut lab, 112, 38).contains("Saved report.html"));
+    let mut direct = Lab::new(Some("approval"), None, 1).unwrap();
+    for _ in direct.replay.cursor..n {
+        press(&mut lab, KeyCode::Char('['));
+    }
+    assert!(lab.replay.host.jobs.is_empty());
+    for l in [&mut lab, &mut direct] {
+        let approval = screen(l, 102, 34);
+        assert!(
+            approval.contains("python3 report.py") && approval.contains("仅允许这次"),
+            "{approval}"
+        );
+        press(l, KeyCode::F(8));
+        assert!(screen(l, 102, 34).contains("› 审核工具请求"));
+        press(l, KeyCode::Esc);
+        press(l, KeyCode::Char('y'));
+        assert!(l.next_frame().is_some());
+        l.advance();
+        assert_eq!(l.replay.host.jobs[0].id, "job-17");
+    }
 }

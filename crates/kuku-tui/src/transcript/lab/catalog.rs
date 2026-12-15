@@ -1,5 +1,5 @@
 //! Search replays and real components without entering the application's command menu.
-use super::{Replay, scenes::Scene};
+use super::scenes::Scene;
 use crate::{
     i18n::{Locale, ui},
     text::shorten,
@@ -17,15 +17,10 @@ use ratatui::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
     Replay,
-    Sidebar,
-    Job,
-    Stop,
     Roster,
     Composer,
     Queue,
     Commands,
-    Question,
-    Approval,
     Permissions,
     Memory,
     Model,
@@ -67,9 +62,19 @@ impl Example {
 
 use Part::*;
 pub(super) const EXAMPLES: &[Example] = &[
-    Example::new(Sidebar, "sidebar", Locale::lab_part_sidebar, "F6  ·  F7"),
-    Example::new(Job, "job-view", Locale::lab_part_job_view, "F5  ·  /jobs"),
-    Example::new(Stop, "job-stop", Locale::lab_part_job_stop, "/jobs cancel"),
+    Example::new(Replay, "sidebar", Locale::lab_part_sidebar, "F6  ·  F7"),
+    Example::new(
+        Replay,
+        "job-view",
+        Locale::lab_part_job_view,
+        "F5  ·  /jobs",
+    ),
+    Example::new(
+        Replay,
+        "job-stop",
+        Locale::lab_part_job_stop,
+        "/jobs cancel",
+    ),
     Example::new(
         Roster,
         "agent-picker",
@@ -79,8 +84,8 @@ pub(super) const EXAMPLES: &[Example] = &[
     Example::new(Composer, "composer", Locale::lab_part_composer, ""),
     Example::new(Queue, "queue", Locale::lab_part_queue, "Alt+↑"),
     Example::new(Commands, "commands", Locale::lab_part_commands, "/"),
-    Example::new(Question, "question", Locale::lab_part_question, "ask_user"),
-    Example::new(Approval, "approval", Locale::lab_part_approval, "F2"),
+    Example::new(Replay, "question", Locale::lab_part_question, "ask_user"),
+    Example::new(Replay, "approval", Locale::lab_part_approval, "F2"),
     Example::new(
         Permissions,
         "permissions",
@@ -135,20 +140,18 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
-    pub fn component(example: Example) -> Self {
-        Self {
-            index: EXAMPLES
+    pub fn at(replay: &super::replay::Replay) -> Self {
+        let id = replay.example.map(|e| e.id).or_else(|| {
+            replay
+                .scene()
+                .checkpoints
                 .iter()
-                .position(|x| x.part == example.part)
-                .unwrap_or(0),
-            ..Self::default()
-        }
-    }
-
-    pub fn replay(index: usize) -> Self {
+                .find_map(|&(id, frame)| (frame == replay.cursor).then_some(id))
+        });
+        let component = id.and_then(|id| EXAMPLES.iter().position(|e| e.id == id));
         Self {
-            index,
-            stories: true,
+            index: component.unwrap_or(replay.index),
+            stories: component.is_none(),
             ..Self::default()
         }
     }
@@ -175,18 +178,36 @@ impl Catalog {
             }
         }
         if self.stories || !q.is_empty() {
-            for (index, tools) in Replay::matches(scenes, &q) {
-                let scene = &scenes[index];
-                rows.push(Item {
-                    dest: Destination::Replay(index),
-                    title: scene.title(),
-                    id: scene.id,
-                    hint: tools,
-                });
+            for (index, scene) in scenes.iter().enumerate() {
+                let mut names = scene
+                    .tools
+                    .iter()
+                    .chain(scene.actions.iter().filter(|a| !scene.tools.contains(a)))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                names.sort_by_key(|name| !name.contains(&q));
+                let hint = names.join("  ");
+                if hint.contains(&q)
+                    || scene.id.contains(&q)
+                    || scene.title().to_lowercase().contains(&q)
+                {
+                    rows.push(Item {
+                        dest: Destination::Replay(index),
+                        title: scene.title(),
+                        id: scene.id,
+                        hint,
+                    });
+                }
             }
         }
         if !q.is_empty() {
-            rows.sort_by_key(|entry| (entry.id != q, !entry.id.starts_with(&q)));
+            rows.sort_by_key(|entry| {
+                (
+                    entry.id != q,
+                    !entry.id.starts_with(&q),
+                    !matches!(entry.dest,Destination::Replay(i) if scenes[i].tools.contains(&q)),
+                )
+            });
         }
         rows
     }

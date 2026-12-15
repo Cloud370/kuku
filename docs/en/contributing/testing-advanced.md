@@ -4,13 +4,13 @@ Use [Testing](testing.md) to select the routine checks. Run the recipes below on
 
 ## TUI lab
 
-Start with `kuku lab` to read the offline `review` conversation in the Conversation layout. F8 opens the catalog at the current item. Tab switches between interactive components and replays. Type to search both groups by name, ID or tool. Use ↑↓ and Enter or click a row. Esc returns to the current example. Use a stable ID with `--scene` to start on one example. Only replays accept `--frame`.
+Start `kuku lab` for the offline `flow` walkthrough in the Conversation layout. Watch a question, an authorization, a background export, its expanded output and the final result. Press Space to pause or resume. F8 opens the catalog at the current item. Tab switches between components and replays. Search by name, ID or tool, then press Enter or click. Esc returns to the current example. Use `--scene` for a direct jump. Only replays accept `--frame`.
 
 ```bash
 cargo run --locked -p kuku-app --features ui-lab -- lab
 ```
 
-Use `target/debug/kuku lab` for further previews from the same build. Omit `--frame` to see the completed scene. The counter starts at 1. Use `--scene review` for a failed call followed by recovery, `scripts` for nested `run_js` operations, `stream` for partial Markdown, `agents` for a delegation, and `files` for changes and conflicts. Press `/` to find all scenes by ID, title, tool or script operation.
+Use `target/debug/kuku lab` after building. The `flow` scene starts playing automatically. Other replays start at their last frame. Use `--frame 1` to start paused at the beginning. Use `--scene review` for a failed call followed by recovery, `scripts` for nested `run_js` operations, `stream` for partial Markdown, `agents` for delegated Jobs, `decisions` for questions and authorization, and `files` for edits and conflicts. Press `/` to search.
 
 | Compare | Controls |
 | --- | --- |
@@ -27,16 +27,18 @@ The replay uses the full offline workspace. Use F6 to hide or show the sidebar, 
 
 ### Interactive components
 
-Try `--scene sidebar` for Agent selection, resizing and Jobs, `--scene model` for model search, `--scene setup` for the language and provider screens, or `--scene question` for a decision above an existing draft. Use the ordinary controls within the component. Alt+R resets the example, F10 changes the interface language, Alt+C and Alt+T change the palette and lightness, and Alt+P changes the color depth. Return to the catalog with F8. Leaving the catalog with Esc resumes the current example.
+The catalog opens `question`, `approval` and `job-view` at paused frames of `flow`. Open `sidebar` inside `agents` or `job-stop` inside `jobs`. Rewind with `[` and advance with `]`. Playback uses recorded decisions. Interacting with a panel pauses it. Answer with ↑↓ and Enter, or use Y or N for authorization. A matching decision resumes the recording. A different answer or denial stops the recorded sequence. Press R to restart. Text entry and search own typed characters. Controls shown at the bottom are clickable.
 
-An offline component mounts the production view with fictional data in memory. It has no connection, user configuration, credential entry, probe, clipboard or effect executor. A write or submission stops at the preview boundary. Keep this boundary when adding an example. Register the ID, localize its name, reuse the actual view and input handling, and supply only the missing facts. Leave a direct path to the example in the catalog. Live conversations do not load these examples.
+Use `--scene model` for model search or `--scene setup` for the language and provider screens. Component controls include Alt+R to reset, F10 for the UI language, Alt+C and Alt+T for colors and lightness, and Alt+P for depth. F8 opens the catalog.
+
+Offline examples have no transport, credentials, clipboard or effect executor. Answers stay in memory. Add client facts and input to a scene, then mark the checkpoint and register its ID and localized name in the catalog. Keep independent configuration screens on the same workspace and use the ordinary client controls. Live conversations do not load these fixtures.
 
 ### Iterate on one component
 
 1. Record the revision, scene ID, frame, layout, palette, depth, language and terminal dimensions. Name the visible problem and what should stay stable. Use the same frame for the comparison.
 2. Put new facts in the [scene catalog](../../../crates/kuku-tui/src/transcript/lab/scenes.rs). Reuse the transcript reducer, Markdown parser, highlighting and tool inspection. Include a stable ID, realistic arguments, structured results and a visible assertion. Cover progress, partial or failed work and recovery where applicable. Keep credentials, private reasoning and real user records out of fixtures.
 3. Change [layout](../../../crates/kuku-tui/src/transcript/lab/layout.rs), [semantic colors](../../../crates/kuku-tui/src/theme/lab.toml) or the relevant production component. Keep interaction and presentation experiments independent. Compare wide and narrow screens, both languages and basic and unstyled terminals. To reuse an experimental palette, copy the chosen section body under `[theme.colors]` and set the matching [theme base](../reference/config.md#terminal-preferences).
-4. Run the smallest useful check below. Use the installed client to verify input delivery, permissions and execution. A replay only proves presentation.
+4. Run the smallest useful check below. Replay verifies presentation and local interactions. Verify actual delivery, permission enforcement and tool execution in the installed client.
 
 ```bash
 cargo test --locked -p kuku-tui --features ui-lab --lib transcript::lab

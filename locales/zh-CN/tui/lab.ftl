@@ -1,3 +1,5 @@
+lab-walkthrough = 提问 → 授权 → Jobs
+lab-changed = 选择与录制不同，已停止后续演示。
 lab-review = 失败定位与恢复
 lab-scripts = run_js 脚本与子操作
 lab-files = 工作区与文件修改

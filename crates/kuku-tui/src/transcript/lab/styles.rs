@@ -1,6 +1,7 @@
 //! One selector for the offline footer and the live preview header.
 //! Only the live host has its own toolbar. Samples inherit the offline layout.
-use super::{Strip, Transcript, Viewer, colors::Colors};
+use super::{Strip, Viewer, colors::Colors};
+use crate::transcript::Transcript;
 use crate::{
     app::Address,
     i18n::ui,

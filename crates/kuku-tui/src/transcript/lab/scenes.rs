@@ -1,27 +1,37 @@
 //! Only the model and host facts are fixtures. Feed the real event reducer, never ANSI or UI rows.
-use super::super::Transcript;
 use crate::i18n::{Locale, ui};
-use kuku_client::HistoryEntry;
+use crossterm::event::KeyCode;
+use kuku_client::{HistoryEntry, JobSnapshot};
 use serde_json::{Value, json};
 
 pub(super) struct Scene {
     pub id: &'static str,
     title: fn(Locale) -> &'static str,
     pub steps: Vec<Step>,
+    pub checkpoints: Vec<(&'static str, usize)>,
+    pub tools: Vec<String>,
+    pub actions: Vec<String>,
     turn: u64,
     calls: usize,
 }
 
 pub(super) enum Step {
-    Commit(Box<HistoryEntry>),
-    Live { turn: u64, event: Value },
+    Commit {
+        entry: Option<Box<HistoryEntry>>,
+        job: Option<Box<JobSnapshot>>,
+    },
+    Live {
+        turn: u64,
+        event: Value,
+    },
+    Key(KeyCode),
 }
 
 impl Step {
-    pub fn apply(&self, transcript: &mut Transcript) {
+    pub fn entry(&self) -> Option<&HistoryEntry> {
         match self {
-            Self::Commit(entry) => transcript.apply((**entry).clone(), None),
-            Self::Live { turn, event } => transcript.live(*turn, Some(*turn), Some(*turn), event),
+            Self::Commit { entry, .. } => entry.as_deref(),
+            _ => None,
         }
     }
 }
@@ -32,6 +42,9 @@ impl Scene {
             id,
             title,
             steps: vec![],
+            checkpoints: vec![],
+            tools: vec![],
+            actions: vec![],
             turn: 0,
             calls: 0,
         }
@@ -55,7 +68,10 @@ impl Scene {
         ));
         let entry = serde_json::from_value(fields)
             .unwrap_or_else(|e| panic!("{} entry {id}: {e}", self.id));
-        self.steps.push(Step::Commit(Box::new(entry)));
+        self.steps.push(Step::Commit {
+            entry: Some(Box::new(entry)),
+            job: None,
+        });
     }
 
     fn live(&mut self, event: Value) {
@@ -63,6 +79,83 @@ impl Scene {
             turn: self.turn,
             event,
         });
+    }
+
+    fn key(&mut self, key: KeyCode) {
+        self.steps.push(Step::Key(key));
+    }
+
+    fn mark(&mut self, part: &'static str) {
+        self.checkpoints.push((part, self.steps.len()));
+    }
+
+    fn ask(&mut self, id: &str, text: &str, options: &[&str], policy: &str) {
+        self.ok(
+            "ask_user",
+            json!({"question":text,"options":options,"if_unanswered":policy}),
+            id,
+        );
+        self.push(json!({"type":"question","request_id":id,"text":text,
+            "request":{"id":id,"agent":"main","turn":self.turn,"tool_call_id":format!("{}-{}",self.turn,self.calls),
+                "text":text,"options":options,"if_unanswered":policy,"extended":false}}));
+        self.key(KeyCode::F(2));
+    }
+
+    fn approval(&mut self, id: &str, tool: &str, summary: &str, candidate: &str) {
+        self.push(json!({"type":"permission","request_id":id,"text":summary,
+            "request":{"id":id,"conversation":"main","turn":self.turn,"tool_call_id":format!("{}-{}",self.turn,self.calls),
+                "tool":tool,"risk":"high","summary":summary,"candidate":candidate,"source":"tool"}}));
+        self.key(KeyCode::F(2));
+    }
+
+    // The browser reads the snapshot associated with this exact event, including
+    // during a backward seek. The command, owner and retained output stay paired.
+    fn job(
+        &mut self,
+        id: &str,
+        agent: &str,
+        script: &str,
+        title: &str,
+        status: &str,
+        details: Value,
+    ) {
+        // Peer observations carry no main-pane history. Only attach a job to a
+        // matching tool result or job_finished fact, never a neighbouring message.
+        if !self.steps.last().and_then(Step::entry).is_some_and(|e| {
+            e.details.get("job_id").is_some_and(|v| v == id)
+                || e.details
+                    .get("structured")
+                    .is_some_and(|v| v["job_id"] == id)
+        }) {
+            self.steps.push(Step::Commit {
+                entry: None,
+                job: None,
+            });
+        }
+        let frame = self.steps.len();
+        let start = self
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                Step::Commit { job: Some(j), .. } if j.id == id => Some(j.started_at),
+                _ => None,
+            })
+            .unwrap_or(frame as u64);
+        let done = status != "running";
+        let job = serde_json::from_value(json!({
+            "id":id,"agent":agent,"turn":self.turn,"tool_call_id":format!("{}-{}",self.turn,self.calls),
+            "tool":"run_command","status":status,"title":title,"summary":title,
+            "started_at":start,"elapsed_ms":if status=="timed_out" {60000} else if done {2495}else{1000},
+            "command":{"mode":"program","program":"python3","args":[script]},
+            "output_id":format!("out_{id}"),"finished_at":done.then_some(frame),
+            "result":done.then(||json!({"status":if status=="completed" {"ok"}else{"error"},
+                "summary":title,"structured":details,"truncated":false,"output_persistence_failed":false,
+                "cleanup_incomplete":status=="interrupted"}))
+        })).expect("recorded job");
+        let Some(Step::Commit { job: slot, .. }) = self.steps.last_mut() else {
+            unreachable!()
+        };
+        *slot = Some(Box::new(job));
     }
 
     fn user(&mut self, text: &str) {
@@ -85,15 +178,34 @@ impl Scene {
         self.push(json!({"type":"assistant","text":"","reasoning_preview":note}));
     }
 
-    fn tool(&mut self, name: &str, args: Value, mut outcome: Value) {
+    fn call(&mut self, name: &str, args: Value) {
+        if !self.tools.iter().any(|tool| tool == name) {
+            self.tools.push(name.into());
+        }
         self.calls += 1;
         let id = format!("{}-{}", self.turn, self.calls);
         self.push(json!({"type":"tool_call","tool":name,"tool_call_id":id,"args":args}));
         self.live(json!({"type":"tool_start","id":id,"tool":name}));
+    }
+
+    fn result(&mut self, name: &str, mut outcome: Value) {
+        let id = format!("{}-{}", self.turn, self.calls);
+        if let Some(actions) = outcome["structured"]["actions"].as_array() {
+            for tool in actions.iter().filter_map(|action| action["tool"].as_str()) {
+                if !self.actions.iter().any(|name| name == tool) {
+                    self.actions.push(tool.into());
+                }
+            }
+        }
         outcome["type"] = json!("tool_result");
         outcome["tool"] = json!(name);
         outcome["tool_call_id"] = json!(id);
         self.push(outcome);
+    }
+
+    fn tool(&mut self, name: &str, args: Value, outcome: Value) {
+        self.call(name, args);
+        self.result(name, outcome);
     }
 
     fn ok(&mut self, name: &str, args: Value, summary: &str) {
@@ -131,20 +243,20 @@ fn action(name: &str, status: &str, summary: &str, result: Value) -> Value {
     json!({"tool":name,"id":name,"status":status,"truncated":false,"summary":summary,"result":result})
 }
 
-fn command(args: Value, code: i32, log: &str) -> Value {
+fn command(args: Value, id: &str, log: &str) -> Value {
     let n = log.len();
     let lines = log.lines().count();
     json!({"kind":"command_result","invocation":{"mode":"program","program":"python3","args":args},
-        "termination":"exited","started":true,"exit_code":code,"cwd":"/workspace/report","stdin":"null",
+        "termination":"exited","started":true,"exit_code":1,"cwd":"/workspace/report","stdin":"null",
         "duration_ms":1432,"stdout_lines":lines,"stderr_lines":0,"stdout_bytes":n,"stderr_bytes":0,
-        "timed_out":false,"cancelled":false,"output_id":"out_42","output_ref":{"id":"out_42","offset":0,"bytes":n},
+        "timed_out":false,"cancelled":false,"output_id":id,"output_ref":{"id":id,"offset":0,"bytes":n},
         "capture_complete":true,"quota_truncated":false,"cleanup_incomplete":false,"output_filtered":false,
         "preview_truncated":false,"output_preview":log,"lossy_utf8":false,"dropped_events":0,"summary_lines":[],"reported_tests":[],"side_effects_observed":false})
 }
 
 const CSV: &str =
     "name,status,ms\nparse,passed,80\nrender,passed,120\nretry,failed,600\nexport,passed,200";
-const TEST_LOG: &str = "test_parse ... ok\ntest_render ... ok\ntest_retry ... FAIL\ntest_export ... ok\n\nFAIL: test_retry\n  File \"tests/test_report.py\", line 26\n    self.assertLessEqual(elapsed_ms, 500)\nAssertionError: 600 > 500\nRan 4 tests in 1.432s\nFAILED (failures=1)";
+pub(super) const TEST_LOG: &str = "test_parse ... ok\ntest_render ... ok\ntest_retry ... FAIL\ntest_export ... ok\n\nFAIL: test_retry\n  File \"tests/test_report.py\", line 26\n    self.assertLessEqual(elapsed_ms, 500)\nAssertionError: 600 > 500\nRan 4 tests in 1.432s\nFAILED (failures=1)";
 const BROKEN: &str = r#"const matches = await tools.search_text({
   path: "tests", pattern: "elapsed_ms", view: "lines"
 });
@@ -171,7 +283,7 @@ fn review() -> Scene {
     s.read("tests/test_report.py","def test_retry(self):\n    elapsed_ms = measure_retry()\n    self.assertLessEqual(elapsed_ms, 500)");
     let args = json!(["-m", "unittest", "discover", "-s", "tests", "-v"]);
     s.tool("run_command",json!({"program":"python3","args":args,"title":"运行报告测试"}),
-        json!({"status":"ok","summary":"1 failed, 3 passed","structured":command(args,1,TEST_LOG),"model_content":TEST_LOG}));
+        json!({"status":"ok","summary":"1 failed, 3 passed","structured":command(args,"out_42",TEST_LOG),"model_content":TEST_LOG}));
     s.reply("**retry** 花了 600 ms，超过阈值 100 ms。其余 3 项通过。原始日志保留在 `out_42`。");
     s.user("再看一下原始数据，给我一段可以放进 PR 的说明。");
     s.script(
@@ -221,6 +333,14 @@ fn review() -> Scene {
     s
 }
 
+pub(super) fn failure_log() -> String {
+    TEST_LOG
+        .lines()
+        .filter(|line| line.contains("FAIL"))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 fn scripts() -> Scene {
     let mut s = Scene::new("scripts", Locale::lab_scripts);
     s.user("只使用 run_js 保存失败记录。读取快照，查找错误，再写精简报告。");
@@ -250,7 +370,7 @@ return (await tools.list_values({prefix: "retry-"})).result;"#,
                 "run_command",
                 "ok",
                 "exit 1",
-                command(json!(["-m", "unittest", "discover", "-v"]), 1, TEST_LOG),
+                command(json!(["-m", "unittest", "discover", "-v"]), "out_42", TEST_LOG),
             ),
             action(
                 "search_output",
@@ -270,7 +390,7 @@ return (await tools.list_values({prefix: "retry-"})).result;"#,
                 "finish_output",
                 "ok",
                 "out_43",
-                json!({"output_ref":{"id":"out_43","bytes":61,"offset":0},"capture_complete":true}),
+                json!({"output_ref":{"id":"out_43","bytes":failure_log().len(),"offset":0},"capture_complete":true}),
             ),
             action(
                 "save_value",
@@ -534,20 +654,90 @@ Linux      /home/dev/项目/release notes/tests.csv
     s
 }
 
+fn export(s: &mut Scene, approval: bool) {
+    s.call("run_command",json!({"program":"python3","args":["report.py"],"background":true,"title":"导出 HTML 报告"}));
+    if approval {
+        s.approval(
+            "export",
+            "run_command",
+            "运行导出脚本，写入 report.html",
+            "python3 report.py",
+        );
+        s.mark("approval");
+        s.push(json!({"type":"permission_reply","request_id":"export","allow":true}));
+    }
+    s.result("run_command",json!({"status":"ok","structured":{"kind":"job","job_id":"job-17","title":"导出 HTML 报告","status":"running","elapsed_ms":1000,"output_id":"out_job-17"},"summary":"导出已转入后台"}));
+    s.job(
+        "job-17",
+        "main",
+        "report.py",
+        "导出 HTML 报告",
+        "running",
+        Value::Null,
+    );
+}
+
+fn walkthrough() -> Scene {
+    use KeyCode::*;
+    let mut s = Scene::new("flow", Locale::lab_walkthrough);
+    s.user("先问我报告范围，再在后台导出，完成后给我路径。");
+    s.ask(
+        "scope",
+        "这份报告包含哪些用例？",
+        &["全部用例", "只保留失败用例"],
+        "wait",
+    );
+    s.key(Down);
+    s.mark("question");
+    s.push(json!({"type":"question_reply","request_id":"scope","text":"全部用例"}));
+    export(&mut s, true);
+    s.key(F(5));
+    s.mark("job-view");
+    s.key(Enter);
+    s.push(json!({"type":"job_finished","job_id":"job-17","status":"completed","elapsed_ms":2495,"summary":"report.html","command":{"termination":"exited","exit_code":0}}));
+    s.job(
+        "job-17",
+        "main",
+        "report.py",
+        "导出 HTML 报告",
+        "completed",
+        json!({"exit_code":0,"termination":"exited"}),
+    );
+    s.key(Esc);
+    s.reply("已生成 `report.html`，包含全部 **80** 个用例。");
+    s
+}
+
 fn jobs() -> Scene {
     let mut s = Scene::new("jobs", Locale::lab_jobs);
     s.user("并行导出报告，取消旧任务。区分谁请求停止、进程退出和清理情况。");
-    s.tool("run_command",json!({"program":"python3","args":["report.py","--html"],"background":true,"title":"导出 HTML"}),json!({"status":"ok","structured":{"kind":"job","job_id":"job-17","title":"导出 HTML","status":"running","elapsed_ms":1000,"output_id":"out_42"},"summary":"导出已转入后台"}));
+    s.job(
+        "job-16",
+        "main",
+        "legacy.py",
+        "旧导出",
+        "running",
+        Value::Null,
+    );
+    s.key(KeyCode::F(5));
+    s.key(KeyCode::Char('x'));
+    s.mark("job-stop");
+    s.key(KeyCode::Esc);
+    s.key(KeyCode::Esc);
+    export(&mut s, false);
     s.ok(
         "list_jobs",
         json!({}),
         "job-16  旧导出    job-17  生成 HTML",
     );
     s.tool("cancel_job", json!({"job_id":"job-16"}), json!({"status":"ok","summary":"已取消旧导出","structured":{"kind":"job_cancel_result","id":"job-16","status":"cancelled","result":{"status":"cancelled","stop_source":"agent","cleanup_incomplete":false}}}));
-    s.ok(
-        "wait_job",
-        json!({"job_id":"job-17"}),
-        "job-17 · exit 0 · report.html",
+    s.job(
+        "job-16",
+        "main",
+        "legacy.py",
+        "旧导出",
+        "cancelled",
+        json!({"stop_source":"agent"}),
     );
     for (i, status, reason, termination, code, signal) in [
         (17, "completed", "正常退出", "exited", Some(0), None),
@@ -614,7 +804,27 @@ fn jobs() -> Scene {
         if !termination.is_empty() {
             row["command"] = json!({"termination":termination,"exit_code":code,"signal":signal});
         }
+        let details = json!({"termination":termination,"exit_code":code,"signal":signal,"stop_source":row["stop_source"]});
         s.push(row);
+        s.job(
+            &format!("job-{i}"),
+            "main",
+            "report.py",
+            if i == 17 {
+                "导出 HTML 报告"
+            } else {
+                reason
+            },
+            status,
+            details,
+        );
+        if i == 17 {
+            s.ok(
+                "wait_job",
+                json!({"job_id":"job-17"}),
+                "job-17 · exit 0 · report.html",
+            );
+        }
     }
     s.reply("`report.html` 已生成。**job-23 的清理状态未知**，重跑前请先核对磁盘上的输出。");
     s
@@ -641,8 +851,33 @@ fn team() -> Scene {
     );
     s.ok("list_agents", json!({}), "@main · @audit · @tests");
     s.push(json!({"type":"user","source":{"kind":"result","identity":{"agent":"audit","request":"delegate:audit","status":"completed"}},"text":"### 统计复核\n\n共 **4** 个用例，失败率 **25%**。\n\n```python\nassert 80 + 120 + 600 + 200 == 1000\n```"}));
+    s.job(
+        "job-18",
+        "audit",
+        "summary.py",
+        "复核用例计数",
+        "completed",
+        json!({"exit_code":0}),
+    );
     s.push(json!({"type":"user","source":{"kind":"agent","identity":"tests"},"text":"已保留日志。`job-19` 运行中。"}));
+    s.job(
+        "job-19",
+        "tests",
+        "test_retry.py",
+        "复现耗时断言",
+        "running",
+        Value::Null,
+    );
+    s.mark("sidebar");
     s.push(json!({"type":"user","source":{"kind":"result","identity":{"agent":"tests","request":"delegate:tests","status":"failed"}},"text":"## 复现失败\n\n`test_retry` 仍然超时。\n\n> AssertionError: 600 > 500"}));
+    s.job(
+        "job-19",
+        "tests",
+        "test_retry.py",
+        "复现耗时断言",
+        "failed",
+        json!({"exit_code":1}),
+    );
     s.ok(
         "query_session",
         json!({"conversation":"tests","kind":"tool_result"}),
@@ -652,16 +887,21 @@ fn team() -> Scene {
     s
 }
 
+pub(super) fn suite_log() -> String {
+    let mut log = (0..160)
+        .map(|i| format!("test_{i:03}  文件校验完成  ✓\n"))
+        .collect::<String>();
+    log.push_str(TEST_LOG);
+    log
+}
+
 fn outputs() -> Scene {
     let mut s = Scene::new("outputs", Locale::lab_outputs);
     s.user("运行完整套件。保留长输出，按字节提取失败片段，另外保存一份方便后续核查。");
     let args = json!(["-m", "unittest", "discover", "-v"]);
-    let mut log = (0..160)
-        .map(|i| format!("test_{i:03}  文件校验完成  ✓\n"))
-        .collect::<String>();
-    let offset = log.len();
-    log.push_str(TEST_LOG);
-    let mut result = command(args.clone(), 1, &log);
+    let log = suite_log();
+    let offset = log.len() - TEST_LOG.len();
+    let mut result = command(args.clone(), "out_44", &log);
     result["output_preview"] = json!(format!(
         "{}…\n{TEST_LOG}",
         log.lines().take(8).collect::<Vec<_>>().join("\n")
@@ -674,7 +914,7 @@ fn outputs() -> Scene {
     );
     s.ok(
         "search_output",
-        json!({"id":"out_42","text":"FAIL"}),
+        json!({"id":"out_44","text":"FAIL"}),
         &format!(
             "3 matches · offset {}",
             offset + TEST_LOG.find("FAIL").unwrap()
@@ -682,18 +922,18 @@ fn outputs() -> Scene {
     );
     s.ok(
         "read_output",
-        json!({"id":"out_42","offset":offset,"limit":512}),
+        json!({"id":"out_44","offset":offset,"limit":512}),
         TEST_LOG,
     );
     s.ok(
         "save_value",
-        json!({"output_id":"out_42","name":"suite-log"}),
-        "suite-log → out_42",
+        json!({"output_id":"out_44","name":"suite-log"}),
+        "suite-log → out_44",
     );
     s.ok(
         "list_values",
         json!({"prefix":"suite-"}),
-        &format!("suite-log · {} bytes · out_42", log.len()),
+        &format!("suite-log · {} bytes · out_44", log.len()),
     );
     s.ok(
         "read_output",
@@ -711,23 +951,30 @@ fn decisions() -> Scene {
     let mut s = Scene::new("decisions", Locale::lab_decisions);
     s.user("以后这个项目的测试报告附上失败用例名。今天额外给我平均耗时。");
     s.ok("update_memory",json!({"scope":"project","quote":"以后这个项目的测试报告附上失败用例名。","text":"测试报告附上失败用例名。"}),"测试报告附上失败用例名。");
-    let question = "耗时包含失败用例吗？";
-    s.ok("ask_user",json!({"question":question,"options":["包含","只统计通过的用例"],"if_unanswered":"use_first"}),"q-1");
-    s.push(json!({"type":"question","request_id":"q-1","text":question}));
+    s.ask(
+        "q-1",
+        "耗时包含失败用例吗？",
+        &["包含", "只统计通过的用例"],
+        "use_first",
+    );
     s.read("tests.csv", CSV);
     s.push(json!({"type":"question_defaulted","request_id":"q-1","text":"包含"}));
     s.reply("按全部 4 个用例统计，平均耗时 **250 ms**。失败用例是 `retry`。");
     s.user("生成文件前确认名称，清理已有文件也要单独问我。");
-    let question = "输出文件叫什么？";
-    s.ok(
-        "ask_user",
-        json!({"question":question,"options":["report.md","summary.md"],"if_unanswered":"wait"}),
+    s.ask(
         "q-2",
+        "输出文件叫什么？",
+        &["report.md", "summary.md"],
+        "wait",
     );
-    s.push(json!({"type":"question","request_id":"q-2","text":question}));
     s.push(json!({"type":"question_reply","request_id":"q-2","text":"summary.md"}));
     for (target, allow) in [("summary.md", true), ("old.md", false)] {
-        s.push(json!({"type":"permission","request_id":target,"text":format!("{} {target}",if allow {"写入"} else {"删除"})}));
+        s.approval(
+            target,
+            if allow { "write_file" } else { "remove_file" },
+            &format!("{} {target}", if allow { "写入" } else { "删除" }),
+            target,
+        );
         s.push(json!({"type":"permission_reply","request_id":target,"allow":allow}));
     }
     s.reply("已确认文件名 `summary.md`。你拒绝了删除请求，`old.md` 已保留。");
@@ -799,6 +1046,7 @@ fn stream() -> Scene {
 
 pub(super) fn all() -> Vec<Scene> {
     vec![
+        walkthrough(),
         review(),
         scripts(),
         stream(),

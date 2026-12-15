@@ -1,3 +1,5 @@
+lab-walkthrough = Question → approval → Jobs
+lab-changed = Your choice differs from the recording. Playback stopped.
 lab-review = Find and fix a failure
 lab-scripts = run_js and nested actions
 lab-files = Files, edits and Skills

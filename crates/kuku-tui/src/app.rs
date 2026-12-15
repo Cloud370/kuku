@@ -497,7 +497,15 @@ pub(crate) enum StartupSkills {
 
 impl App {
     pub(crate) fn new(workspace: PathBuf, endpoint: Option<String>) -> Self {
-        let active = Address::main(new_id());
+        Self::with_session(workspace, endpoint, new_id())
+    }
+
+    pub(crate) fn with_session(
+        workspace: PathBuf,
+        endpoint: Option<String>,
+        session: String,
+    ) -> Self {
+        let active = Address::main(session);
         let remote = endpoint.is_some();
         Self {
             language: Default::default(),

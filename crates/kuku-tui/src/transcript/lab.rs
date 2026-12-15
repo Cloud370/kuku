@@ -1,10 +1,10 @@
-//! A local view over the same transcript reducer as the normal client.
-//! Playback has no transport. The live path can change view state only.
+//! Offline transport and display controls around one production client.
+//! The live path can change presentation only.
 mod catalog;
 mod colors;
-mod components;
 mod fixtures;
 mod layout;
+mod replay;
 mod scenes;
 mod styles;
 mod workspace;
@@ -21,159 +21,20 @@ use ratatui::widgets::Paragraph;
 use std::io;
 use std::time::{Duration, Instant};
 
-use super::Transcript;
-use crate::app::Address;
 use crate::i18n::{Locale, ui};
-use crate::theme::{ACCENT, MUTED, PANEL, Palette, SIDEBAR, emphasis};
-use catalog::{Catalog, Destination, EXAMPLES, Example, Part};
-use components::Workspace;
+use crate::theme::{ACCENT, MUTED, PANEL, Palette, SIDEBAR, WARNING, emphasis};
+use catalog::{Catalog, Destination};
 use layout::Viewer;
-use scenes::{Scene, Step};
+use replay::Replay;
+use workspace::Workspace;
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-struct Replay {
-    scenes: Vec<Scene>,
-    index: usize,
-    host: Box<Workspace>,
-    main: Address,
-    cursor: usize,
-    deadline: Option<Instant>,
-}
-
-impl Replay {
-    fn new(id: Option<&str>, frame: Option<usize>, style: u8) -> io::Result<Self> {
-        let scenes = scenes::all();
-        let index = if let Some(id) = id {
-            scenes.iter().position(|s| s.id == id).ok_or_else(|| {
-                invalid(format!(
-                    "--scene {id} · {}",
-                    EXAMPLES
-                        .iter()
-                        .map(|e| e.id)
-                        .chain(scenes.iter().map(|s| s.id))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            })?
-        } else {
-            0
-        };
-        let count = scenes[index].steps.len();
-        let frame = frame.unwrap_or(count);
-        if !(1..=count).contains(&frame) {
-            return Err(invalid(format!("--frame {frame} · 1..={count}")));
-        }
-        let host = Workspace::new(Part::Replay, style);
-        let mut out = Self {
-            main: host.app.active.clone(),
-            host,
-            scenes,
-            index,
-            cursor: 0,
-            deadline: None,
-        };
-        out.seek(frame);
-        Ok(out)
-    }
-
-    fn scene(&self) -> &Scene {
-        &self.scenes[self.index]
-    }
-
-    fn seek(&mut self, frame: usize) {
-        self.deadline = None;
-        let frame = frame.clamp(1, self.scene().steps.len());
-        let pane = self
-            .host
-            .app
-            .panes
-            .get_mut(&self.main)
-            .expect("offline main pane");
-        if self.cursor == 0 || frame < self.cursor {
-            pane.transcript = Transcript::default();
-            self.cursor = 0;
-        }
-        for step in &self.scenes[self.index].steps[self.cursor..frame] {
-            step.apply(&mut pane.transcript);
-        }
-        self.cursor = frame;
-    }
-
-    fn schedule(&mut self) {
-        if let Some(step) = self.scene().steps.get(self.cursor) {
-            let ms = match step {
-                Step::Live { event, .. } if event["type"] == "text" => 205,
-                Step::Live { .. } => 350,
-                Step::Commit(_) => 570,
-            };
-            self.deadline = Some(Instant::now() + Duration::from_millis(ms));
-        }
-    }
-
-    fn change(&mut self, index: usize) {
-        self.index = index;
-        self.cursor = 0;
-        self.host.app.modal = None;
-        self.edit(false);
-        self.return_to_main();
-        self.seek(self.scene().steps.len());
-    }
-
-    fn matches(scenes: &[Scene], query: &str) -> Vec<(usize, String)> {
-        let q = query.trim().to_lowercase();
-        let mut matches = scenes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, s)| {
-                let mut names = Vec::new();
-                let mut direct = false;
-                for step in &s.steps {
-                    let Step::Commit(entry) = step else {
-                        continue;
-                    };
-                    if entry.kind == kuku_client::HistoryKind::ToolCall
-                        && let Some(name) = entry.details.get("tool").and_then(|v| v.as_str())
-                    {
-                        direct |= name == q;
-                        if !names.contains(&name) {
-                            names.push(name);
-                        }
-                    }
-                    if let Some(actions) = entry
-                        .details
-                        .get("structured")
-                        .and_then(|v| v["actions"].as_array())
-                    {
-                        for action in actions {
-                            if let Some(name) = action["tool"].as_str()
-                                && !names.contains(&name)
-                            {
-                                names.push(name);
-                            }
-                        }
-                    }
-                }
-                names.sort_by_key(|name| !name.contains(&q));
-                let list = names.join("  ");
-                (list.contains(&q) || s.id.contains(&q) || s.title().to_lowercase().contains(&q))
-                    .then_some((s.id != q, !direct, index, list))
-            })
-            .collect::<Vec<_>>();
-        matches.sort_by_key(|(scene, tool, ..)| (*scene, *tool));
-        matches
-            .into_iter()
-            .map(|(_, _, index, list)| (index, list))
-            .collect()
-    }
-}
-
 pub(crate) struct Lab {
     replay: Replay,
     catalog: Option<Catalog>,
-    preview: Option<(Example, Box<Workspace>)>,
     locale: Locale,
     colors: colors::Colors,
     baseline: Palette,
@@ -183,15 +44,9 @@ pub(crate) struct Lab {
 
 impl Lab {
     pub(crate) fn new(id: Option<&str>, frame: Option<usize>, style: u8) -> io::Result<Self> {
-        let example = EXAMPLES.iter().copied().find(|e| Some(e.id) == id);
-        if example.is_some() && frame.is_some() {
-            return Err(invalid(ui().lab_no_frame().into()));
-        }
         Ok(Self {
-            preview: example.map(|e| (e, Locale::Zh.using(|| Workspace::new(e.part, style)))),
             catalog: None,
-            replay: Locale::Zh
-                .using(|| Replay::new(id.filter(|_| example.is_none()), frame, style))?,
+            replay: Locale::Zh.using(|| Replay::new(id, frame, style))?,
             locale: Locale::Zh,
             colors: colors::Colors::default(),
             baseline: Palette::default(),
@@ -204,9 +59,6 @@ impl Lab {
         if self.catalog.is_some() {
             return None;
         }
-        if let Some((_, preview)) = &self.preview {
-            return preview.refresh.then_some(Duration::ZERO);
-        }
         if self.replay.host.refresh {
             return Some(Duration::ZERO);
         }
@@ -216,10 +68,6 @@ impl Lab {
     }
 
     pub(crate) fn advance(&mut self) {
-        if let Some((_, preview)) = &mut self.preview {
-            preview.refresh = false;
-            return;
-        }
         let r = &mut self.replay;
         if r.host.refresh {
             r.host.refresh = false;
@@ -238,10 +86,7 @@ impl Lab {
         r.deadline = None;
         self.help = false;
         self.colors.compare = false;
-        self.catalog = Some(match &self.preview {
-            Some((example, _)) => Catalog::component(*example),
-            None => Catalog::replay(r.index),
-        });
+        self.catalog = Some(Catalog::at(r));
     }
 
     fn sample_input(&mut self, input: &Event, screen: &ratatui::buffer::Buffer) -> bool {
@@ -251,12 +96,32 @@ impl Lab {
             return false;
         }
         let key = styles::control(input, &self.buttons);
+        if matches!(input, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Up(_))) {
+            if self.catalog.is_none() && !self.colors.compare {
+                self.replay.host.input(input, screen);
+            }
+            return true;
+        }
+        if matches!(
+            input,
+            Event::Resize(..) | Event::FocusGained | Event::FocusLost
+        ) || matches!(input,Event::Key(k) if k.kind==KeyEventKind::Release)
+            || matches!(input, Event::Mouse(m) if matches!(m.kind,MouseEventKind::Moved))
+        {
+            return true;
+        }
         if self.replay.view().comparing() {
             self.replay.view_mut().compare(key);
             return true;
         }
         if key == Some(F(10)) {
-            self.toggle_locale();
+            self.locale = if self.locale == Locale::Zh {
+                Locale::En
+            } else {
+                Locale::Zh
+            };
+            self.replay.host.language(self.locale);
+            self.replay.view_mut().invalidate();
             return true;
         }
         if let Some(catalog) = &mut self.catalog {
@@ -265,22 +130,8 @@ impl Lab {
                 self.catalog = None;
                 match dest {
                     Destination::Close => {}
-                    Destination::Replay(i) => {
-                        self.preview = None;
-                        if i != r.index {
-                            r.change(i);
-                            r.view_mut().reset();
-                        }
-                    }
-                    Destination::Example(e) => {
-                        if self
-                            .preview
-                            .as_ref()
-                            .is_none_or(|(current, _)| current.part != e.part)
-                        {
-                            self.preview = Some((e, Workspace::new(e.part, r.view().style)));
-                        }
-                    }
+                    Destination::Replay(i) => r.change(i, None),
+                    Destination::Example(e) => r.change(r.index, Some(e)),
                 }
             }
             return true;
@@ -289,27 +140,18 @@ impl Lab {
             self.open_catalog();
             return true;
         }
-        if !self.colors.compare
-            && self
-                .preview
-                .as_ref()
-                .map_or(&self.replay.host, |(_, w)| w)
-                .has_conversation()
-            && self.replay.view_mut().compare(key)
-        {
-            self.replay.deadline = None;
+        let r = &mut self.replay;
+        if !self.colors.compare && r.host.has_conversation() && r.view_mut().compare(key) {
+            r.deadline = None;
             self.help = false;
             return true;
         }
-        let Some((example, preview)) = &mut self.preview else {
-            return self.story_input(input, screen, key);
-        };
-        if matches!(input, Event::Mouse(_))
-            || matches!(input, Event::Key(k) if k.modifiers == KeyModifiers::ALT)
-        {
+        let alt = (matches!(input, Event::Mouse(_)) && r.cursor == 0)
+            || matches!(input,Event::Key(k) if k.modifiers==KeyModifiers::ALT);
+        if alt && r.example.is_some() {
             match key {
                 Some(Char('r')) => {
-                    *preview = Workspace::new(example.part, self.replay.view().style);
+                    r.change(r.index, r.example);
                     return true;
                 }
                 Some(Char('p')) => return self.colors.input(Char('d')),
@@ -317,41 +159,20 @@ impl Lab {
                 _ => {}
             }
         }
-        if !preview.input(input, screen) {
-            self.open_catalog();
+        if r.cursor == 0 {
+            if !r.host.input(input, screen) {
+                self.open_catalog();
+            }
+            return true;
         }
-        true
-    }
-
-    fn toggle_locale(&mut self) {
-        self.locale = if self.locale == Locale::Zh {
-            Locale::En
-        } else {
-            Locale::Zh
-        };
-        if let Some((_, preview)) = &mut self.preview {
-            preview.language(self.locale);
-        }
-        let r = &mut self.replay;
-        let cursor = r.cursor;
-        r.cursor = 0;
-        r.host.language(self.locale);
-        self.locale.using(|| r.seek(cursor));
-        r.view_mut().invalidate();
-    }
-
-    fn story_input(
-        &mut self,
-        input: &Event,
-        screen: &ratatui::buffer::Buffer,
-        control: Option<KeyCode>,
-    ) -> bool {
-        use KeyCode::*;
-        let r = &mut self.replay;
+        let control = key;
         let button = matches!(input, Event::Mouse(_)) && control.is_some();
-        if !self.colors.compare && !button && r.workspace_input(input, screen) {
+        let playback = matches!(input,Event::Key(k) if matches!(k.code,Char(' '|'['|']'))
+            && k.modifiers.is_empty() && r.playback_keys());
+        if !self.colors.compare && !button && !playback && r.workspace_input(input, screen) {
             r.deadline = None;
             self.help = false;
+            r.accept_reply();
             return true;
         }
         let key = match input {
@@ -369,8 +190,7 @@ impl Lab {
             key => key,
         };
         if key == F(5) {
-            r.host.app.open_jobs();
-            r.host.resolve();
+            r.host.input(&Event::Key(F(5).into()), screen);
             r.deadline = None;
             return true;
         }
@@ -398,13 +218,13 @@ impl Lab {
             Esc | Char('/') => self.open_catalog(),
             Left | Right => {
                 let n = r.scenes.len();
-                r.change((r.index + if key == Right { 1 } else { n - 1 }) % n);
-                r.view_mut().reset();
+                r.change((r.index + if key == Right { 1 } else { n - 1 }) % n, None);
             }
+            Char(' ' | ']') if r.stopped => {}
             Char(' ' | 'r') => {
                 r.return_to_main();
                 if key == Char('r') || r.deadline.is_none() {
-                    if key == Char('r') || r.cursor == r.scene().steps.len() {
+                    if key == Char('r') || r.stopped || r.cursor == r.scene().steps.len() {
                         r.seek(1);
                         r.view_mut().reset();
                     }
@@ -440,14 +260,6 @@ impl Lab {
             self.buttons.clear();
             if let Some(catalog) = &mut self.catalog {
                 catalog.draw(frame, &self.replay.scenes);
-            } else if let Some((example, preview)) = &mut self.preview {
-                preview.draw(
-                    frame,
-                    *example,
-                    self.replay.view(),
-                    &self.colors,
-                    &mut self.buttons,
-                );
             } else if self.colors.compare {
                 let r = &mut self.replay;
                 self.colors.board(frame, r, &mut self.buttons);
@@ -544,8 +356,22 @@ impl Lab {
         if r.host.has_conversation() {
             strip.button(F(9), format!(" F9 {}  ", t.lab_style()), false);
         }
-        if r.host.app.modal.is_some() {
-            strip.label(format!("   {}   ", t.lab_preview()), MUTED);
+        if r.host.blocked {
+            strip.label(format!("  {}", t.lab_limited()), WARNING);
+            return;
+        }
+        if r.stopped {
+            strip.label(format!("  {}  ", t.lab_changed()), WARNING);
+            strip.button(Char('r'), format!(" R {} ", t.lab_replay()), false);
+            return;
+        }
+        if r.cursor == 0 {
+            let example = r.example.expect("static example");
+            strip.label(
+                format!("  {}  ·  {}  ", t.lab_preview(), example.title()),
+                MUTED,
+            );
+            strip.button(Char('r'), format!(" Alt+R {}  ", t.lab_reset()), false);
             strip.button(
                 F(10),
                 if self.locale == Locale::Zh {
@@ -554,6 +380,32 @@ impl Lab {
                     " F10 中文 "
                 },
                 false,
+            );
+            if r.host.setup.is_some() {
+                strip.label(t.lab_boundary().to_owned(), MUTED);
+            }
+            return;
+        }
+        if r.host.app.modal.is_some() {
+            let action = if r.deadline.is_some() {
+                t.lab_pause()
+            } else {
+                t.lab_play()
+            };
+            if r.playback_keys() {
+                strip.button(Char(' '), format!(" Space {action}  "), false);
+                strip.button(Char('['), " [ ‹ ", false);
+                strip.button(Char(']'), " ] ›  ", false);
+            }
+            strip.label(
+                format!(
+                    "  {}  ·  {}  ·  {}/{}",
+                    t.lab_offline(),
+                    r.scene().id,
+                    r.cursor,
+                    r.scene().steps.len()
+                ),
+                MUTED,
             );
             return;
         }

@@ -1,7 +1,7 @@
 //! Service data for the offline component catalog. No client, file or provider.
 use super::catalog::Part;
 use crate::{
-    app::App,
+    app::{Address, App},
     jobs::{
         Update,
         background::{Preview, Request, Response},
@@ -148,11 +148,6 @@ fn history(agent: &str, part: Part) -> HistoryPage {
             "以后这个项目的耗时都用毫秒。",
             "我提出了一条项目记忆，等你确认。",
         ),
-        Part::Question => (
-            "给我一份统计摘要，先确认口径。",
-            "我先确认平均耗时的计算范围。",
-        ),
-        Part::Approval => ("另外保存一份失败记录。", "准备把失败记录写入 report.md。"),
         _ => (
             "给我一份可以放进 PR 的摘要。",
             "已把失败记录单独列出，原始日志已保留。",
@@ -185,34 +180,28 @@ fn history(agent: &str, part: Part) -> HistoryPage {
 
 pub(super) fn load(app: &mut App, part: Part) {
     let active = &app.active.agent;
-    let team = matches!(
-        part,
-        Part::Replay | Part::Sidebar | Part::Job | Part::Stop | Part::Roster
-    );
-    let roster = if team {
+    let main = app
+        .panes
+        .get(&Address::main(app.active.session.clone()))
+        .and_then(|p| p.snapshot.as_ref());
+    let cursor = if part == Part::Replay {
+        main.map_or(0, |snapshot| snapshot.cursor)
+    } else {
+        65
+    };
+    let roster = if let Some(main) = main {
+        json!(main.agents)
+    } else if matches!(part, Part::Replay | Part::Roster) {
         json!([
             {"address":"main","status":"idle","creation_event_id":1,"pending_inputs":0,"admitted_task":TITLE},
             {"address":"audit","status":"idle","creation_event_id":7,"pending_inputs":0,"admitted_task":"复核统计口径"},
-            {"address":"tests","status":"running","creation_event_id":8,"pending_inputs":0,"admitted_task":"复现失败用例","execution_id":46}
+            {"address":"tests","status":"idle","creation_event_id":8,"pending_inputs":0,"admitted_task":"复现失败用例"}
         ])
     } else {
         json!([])
     };
-    let request = match part {
-        Part::Question => json!([{"id":"question-1","agent":"main","turn":2,"tool_call_id":"ask-1",
-            "text":"报告里的平均耗时应该覆盖哪些用例？","options":["包含全部用例","只计算通过的用例","按结果分别统计"],"if_unanswered":"wait","extended":false}]),
-        _ => json!([]),
-    };
-    let permission = if part == Part::Approval {
-        json!({"id":"permission-1","conversation":"main","turn":2,"tool_call_id":"write-1","tool":"write_file","risk":"high",
-            "summary":"写入 report.md","candidate":"report.md\n+ retry    600 ms    FAIL\n+ threshold: 500 ms","source":"tool"})
-    } else {
-        json!(null)
-    };
     let status = match part {
-        Part::Question | Part::Approval => "waiting",
         Part::Queue => "running",
-        _ if active == "tests" => "running",
         _ => "idle",
     };
     let creation = match active.as_str() {
@@ -221,7 +210,7 @@ pub(super) fn load(app: &mut App, part: Part) {
         _ => 1,
     };
     let mut snapshot: Snapshot = serde_json::from_value(json!({
-        "session_id":app.active.session,"workspace":app.workspace,"cursor":65,
+        "session_id":app.active.session,"workspace":app.workspace,"cursor":cursor,
         "pending":[],"session_costs":kuku_client::SessionCostSummary::default(),"agents":roster,
         "agent":{"address":active,"creation_event_id":creation,"status":status,
             "turn":2,"execution_id":(status!="idle").then_some(46),"pending_inputs":0,
@@ -235,7 +224,7 @@ pub(super) fn load(app: &mut App, part: Part) {
                 "generation_output_tokens":1654,"generation_elapsed_us":12600000,
                 "latest_context":{"input_tokens":13400,"input_limit_tokens":CONTEXT}
             },
-            "questions":request,"permission":permission}
+            "questions":[],"permission":null}
     }))
     .expect("component snapshot");
     snapshot.selection = Some(selection());
@@ -260,26 +249,33 @@ pub(super) fn load(app: &mut App, part: Part) {
             });
         }
     }
-    let mut page = history(active, part);
-    if part == Part::Replay && !app.is_subagent() {
-        page.entries.clear();
-    }
+    let page = if part == Part::Replay && !app.is_subagent() {
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        }
+    } else {
+        history(active, part)
+    };
     app.pane_mut().title = TITLE.to_owned();
     app.update(Update::Loaded(app.selection(), Box::new(snapshot), page));
     app.update(Update::WatchConnected(app.selection()));
 }
 
-fn log(id: &str) -> String {
-    match id{
-        "job-1"=>"parse     80 ms\nrender   120 ms\nretry    600 ms\nexport   200 ms\n4 cases · 1000 ms\n".into(),
-        "job-2"=>"FAIL: test_retry\ntests/test_report.py:26\nAssertionError: 600 > 500\n".into(),
-        _=>{
-            let mut s=String::new();
-            for i in 1..=54{
-                use std::fmt::Write;
+fn log(job: &JobSnapshot) -> String {
+    match job.agent.as_str() {
+        "audit" => "parse     80 ms\nrender   120 ms\nretry    600 ms\nexport   200 ms\n4 cases · 1000 ms\n".into(),
+        "tests" if job.finished_at.is_some() => super::scenes::TEST_LOG.into(),
+        "tests" => "Running test_retry …\n".into(),
+        _ => {
+            use std::fmt::Write;
+            let mut s = String::new();
+            let complete = job.status == kuku_client::JobStatus::Completed;
+            for i in 1..=if complete {80} else {54} {
                 writeln!(s,"[{:02}/80] tests/report_{:02}.csv   {:>3} ms   OK",i,i,48+3*i).unwrap();
             }
-            s.push_str("Exporting report.html …\n");
+            if complete {s.push_str("Saved report.html\n");}
             s
         }
     }
@@ -309,40 +305,33 @@ fn chunk(id: &str, text: String, complete: bool) -> OutputChunk {
     }
 }
 
-pub(super) fn output(id: &str) -> OutputChunk {
-    chunk(id, format!("{}{}", log("job-3"), log("job-2")), true)
+pub(super) fn output(id: &str, jobs: &[JobSnapshot]) -> Option<OutputChunk> {
+    use super::scenes::{TEST_LOG, suite_log};
+    let text = match id {
+        "out_42" => TEST_LOG.into(),
+        "out_43" => super::scenes::failure_log(),
+        "out_44" => suite_log(),
+        _ => {
+            let job = jobs.iter().find(|j| j.output_id.as_deref() == Some(id))?;
+            return Some(chunk(id, log(job), job.finished_at.is_some()));
+        }
+    };
+    Some(chunk(id, text, true))
 }
 
-fn jobs() -> Vec<JobSnapshot> {
-    [
-        ("job-3","main","导出 HTML 报告","report.py","running",None),
-        ("job-2","tests","复现耗时断言","test_retry.py","failed",Some(1)),
-        ("job-1","audit","复核用例计数","summary.py","completed",Some(0)),
-    ].into_iter().enumerate().map(|(i,(id,agent,title,path,status,code))|{
-        let result=code.map(|code|json!({"status":if code==0 {"ok"}else{"error"},
-            "summary":title,"structured":{"exit_code":code},"truncated":false,
-            "output_persistence_failed":false,"cleanup_incomplete":false}));
-        serde_json::from_value(json!({
-            "id":id,"agent":agent,"turn":1,"tool_call_id":format!("call-{i}"),"tool":"run_command","status":status,
-            "title":title,"summary":title,"started_at":30-i,"elapsed_ms":5700-i*1700,
-            "command":{"mode":"program","program":"python3","args":[path]},
-            "output_id":id,"output_bytes":log(id).len(),"finished_at":code.map(|_|42-i),"result":result
-        })).expect("component job")
-    }).collect()
-}
-
-pub(super) fn browser(request: Request, agent: &str) -> Option<Response> {
+pub(super) fn browser(request: Request, agent: &str, jobs: &[JobSnapshot]) -> Option<Response> {
     match request {
         Request::List { current, .. } => Some(Response::List(JobPage {
-            jobs: jobs()
-                .into_iter()
+            jobs: jobs
+                .iter()
                 .filter(|job| !current || job.agent == agent)
+                .cloned()
                 .collect(),
             next_before: None,
         })),
         Request::Preview { key, range, .. } => {
-            let job = jobs().into_iter().find(|j| key.matches(j))?;
-            let output = chunk(&job.id, log(&job.id), job.finished_at.is_some());
+            let job = jobs.iter().find(|j| key.matches(j))?.clone();
+            let output = output(job.output_id.as_deref()?, jobs)?;
             Some(Response::Preview(Box::new(Preview {
                 job,
                 range,

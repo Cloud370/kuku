@@ -4,13 +4,13 @@
 
 ## TUI 试验场
 
-运行 `kuku lab` 默认以「连续对话」打开离线回放 `review`。F8 打开目录并定位到当前条目。Tab 切换交互组件和对话回放。输入名称、ID 或工具名可搜索两组内容，↑↓ 选择后按 Enter 或点击条目打开。Esc 返回原样例。用 `--scene` 加固定 ID 可以直达样例。只有对话回放接受 `--frame`。
+运行 `kuku lab`，默认以「连续对话」自动播放离线场景 `flow`，依次演示提问、授权、后台导出、放大输出和最终结果。空格暂停或继续。F8 打开目录并定位到当前条目。Tab 切换交互组件和对话回放。按名称、ID 或工具搜索，用 Enter 或点击打开。Esc 返回当前样例。`--scene` 直达样例，只有对话回放接受 `--frame`。
 
 ```bash
 cargo run --locked -p kuku-app --features ui-lab -- lab
 ```
 
-同一次构建可以反复运行 `target/debug/kuku lab`。省略 `--frame` 查看场景终态，帧号从 1 开始。用 `--scene review` 看调用失败与修正，`scripts` 看 `run_js` 子操作，`stream` 看未闭合的 Markdown，`agents` 看委派，`files` 看文件改动和冲突。按 `/` 输入场景 ID、标题、工具名或脚本操作名，能找到其余场景。
+同一次构建可以反复运行 `target/debug/kuku lab`。`flow` 自动播放，其他场景默认展示终态。加 `--frame 1` 可暂停在开头。用 `--scene review` 看调用失败与修正，`scripts` 看 `run_js` 子操作，`stream` 看未闭合的 Markdown，`agents` 看跨 Agent 的 Jobs，`decisions` 看提问与授权，`files` 看文件改动和冲突。按 `/` 搜索。
 
 | 比较项 | 操作 |
 | --- | --- |
@@ -27,16 +27,18 @@ cargo run --locked -p kuku-app --features ui-lab -- lab
 
 ### 交互组件
 
-用 `--scene sidebar` 体验 Agent 切换、拖动分栏和 Jobs，用 `--scene model` 搜索模型，用 `--scene setup` 查看首次语言和供应商选择，用 `--scene question` 体验保留草稿时的提问。组件内沿用正式操作。Alt+R 复位当前样例，F10 切换界面语言，Alt+C 和 Alt+T 切换配色和深浅，Alt+P 切换色深。F8 回到目录，Esc 取消浏览并回到当前样例。
+目录中的 `question`、`approval`、`job-view` 直接定位到 `flow` 对应的帧并暂停。`sidebar` 定位到 `agents`，`job-stop` 定位到 `jobs`。按 `[` 后退、`]` 前进。播放时演示录制好的决定，操作面板时暂停。用 ↑↓ 和 Enter 回答问题，用 Y 或 N 处理授权。与录制一致时继续播放，选择其他答案或拒绝原本允许的请求后停止演示，按 R 重播。输入答复或搜索时，字符交给输入框。底部显示的操作也可点击。
 
-离线组件用内存里的虚构数据驱动正式视图。预览不接服务、不读用户配置、不接收凭据、不探测服务，也不接入剪贴板和任务执行器。写入和提交停在预览内。新增样例时保留这条边界，登记固定 ID 和双语名称，复用真实渲染与输入处理，只补必要的示例事实，并保证能从目录直接打开。真实对话模式不加载这些样例。
+用 `--scene model` 搜索模型，用 `--scene setup` 查看首次语言和供应商选择。组件内沿用正式操作。Alt+R 复位当前样例，F10 切换界面语言，Alt+C 和 Alt+T 切换配色和深浅，Alt+P 切换色深。F8 回到目录。
+
+离线样例不接服务、凭据、剪贴板或任务执行器，答复只留在内存。新增交互样例时，先把客户端事实和操作加入场景，再标记对应帧，在目录登记 ID 和双语名称。独立配置页也复用同一工作区和正式操作。真实对话不加载这些样例。
 
 ### 快速迭代一个组件
 
 1. 记录版本、场景 ID、帧、排版、配色、色深、语言和终端尺寸。写清问题以及应保持不变的内容。对照时停在同一帧。
 2. 在[场景目录](../../../crates/kuku-tui/src/transcript/lab/scenes.rs)补事实，复用正式会话记录处理、Markdown、代码高亮和工具详情。保留稳定 ID、真实参数、结构化结果和可见断言。按需覆盖进行中、部分完成、失败和恢复。禁止把密钥、私有推理和真实用户记录放进样例。
 3. 修改[排版](../../../crates/kuku-tui/src/transcript/lab/layout.rs)、[语义色](../../../crates/kuku-tui/src/theme/lab.toml)或对应正式组件。交互和视觉方案独立比较。复查宽窄屏、中英文、基础色和无色终端。复用实验配色时，把对应小节的内容复制到 `[theme.colors]` 下，设置相应的[深浅底色](../reference/config.md#终端偏好)。
-4. 按改动选择下面的短测。回放只验证呈现。输入投递、授权和执行用安装客户端验收。
+4. 按改动选择下面的短测。回放验证呈现和本地交互，实际投递、权限执行和工具运行用安装客户端验收。
 
 ```bash
 cargo test --locked -p kuku-tui --features ui-lab --lib transcript::lab
