@@ -125,6 +125,7 @@ shell-cache-percent = ⚠ 缓存命中 { $percent }%
 shell-last = 上次状态 { $state }
 shell-queue = { $count } 条排队中
 shell-turn = 第 { $id } 轮
+shell-turn-elapsed = 本轮 { $time }
 shell-wait-target = 等待 { $target }
 shell-save-reason = 将 { $level } 设为此模型的默认思考等级？
 shell-effort = 思考等级 · { $level }

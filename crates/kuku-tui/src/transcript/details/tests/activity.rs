@@ -633,7 +633,12 @@ fn first_reply_line_remains_visible_when_the_previous_auto_group_folds() {
     }
     let mut transcript = journal.load();
     let (width, height) = (100, 7);
-    transcript.live(49, Some(7), None, &json!({"type":"thinking"}));
+    transcript.live(
+        49,
+        Some(7),
+        None,
+        &json!({"type":"reasoning_preview","content":"Reviewing the checks"}),
+    );
     assert!(transcript.project(width, height).thinking_row.is_some());
     let old_top = transcript.reply_position.as_ref().unwrap().top.clone();
     transcript.live(49, Some(7), None, &json!({"type":"text","content":format!("First reply line.\n\n{}", "Later paragraph.\n\n".repeat(20))}));
@@ -1242,7 +1247,7 @@ fn a_page_that_settles_the_top_row_keeps_reading_after_the_changed_group() {
     );
     let after = text(&transcript.project(width, height));
     assert!(!after.contains("Read 2 files"), "{after}");
-    assert!(after.contains("Assistant"), "{after}");
+    assert!(after.contains("✦ The files are ready."), "{after}");
 }
 
 #[test]
@@ -1253,6 +1258,7 @@ fn repeated_global_toggles_follow_the_group_state_before_the_next_frame() {
     journal.read(7, "main", "third.txt");
     let mut transcript = journal.load();
     transcript.project(80, 20);
+    assert!(transcript.toggle_details());
     assert!(!transcript.toggle_details());
     assert!(transcript.toggle_details());
     assert!(!transcript.toggle_details());

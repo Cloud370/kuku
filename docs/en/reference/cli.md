@@ -108,7 +108,7 @@ When `Enter` loads a past message or a result from **Input history**, release it
 | `Ctrl+T` | Cycle supported thinking levels at the next safe request boundary. The TUI remembers the main Agent’s choice per connection and model for restarts and `/new`. Existing Sessions and subagents retain their own settings. |
 | **Repair credentials** | Shown after a matching auth failure to update the failing managed local connection and explicitly restart its service (remote connections show server-side instructions). [Recovering from an auth failure](../start/configuration.md#recover-an-authentication-failure) |
 | **Messages** (narrow: **Msg**) | Inspect user, assistant, and tool entries in the current Agent's transcript. Pick an entry, then choose an action (`Full output` opens retained output or full inline content; multi-output JS scripts let you pick individual actions). `Esc` takes you back to the previous panel and selection. |
-| `Ctrl+O` | Expand or collapse visible transcript previews (tool groups and Agent cards). |
+| `Ctrl+O` | Expand or collapse tool previews, Agent cards and individual timestamps. |
 | `S` (in output viewer) | Name the selected retained output (`NAME --replace` overwrites an existing name). |
 | Mouse drag | Highlight text and copy to clipboard on release. |
 | Wheel, `Page Up` / `Page Down` | Scroll the transcript. |

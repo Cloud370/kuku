@@ -40,7 +40,7 @@ fn message_list_aligns_previews_and_keeps_only_the_selected_row_highlighted() {
 }
 
 #[test]
-fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
+fn focus_aligns_roles_and_diffs_and_reveals_local_clocks_in_details() {
     let mut app = app();
     for mut entry in [
         json!({"id": 1, "type": "user","source":{"kind":"user"}, "turn": 1, "turn_number": 1, "text": "甲", "ts": "2026-11-23T09:00:00+08:00"}),
@@ -70,10 +70,10 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
     let x = left + 4;
     let (_, compaction) = text_position(buffer, "Context compacted");
     let (_, edit) = text_position(buffer, "guide.md");
-    let (_, reply) = text_position(buffer, "Assistant");
+    let (_, reply) = cell(buffer, "乙");
     let (_, first_summary) = text_position(buffer, "1 tool");
     let (_, second_turn) = text_position(buffer, "Turn 2");
-    let (_, first_prompt) = text_position(buffer, "Turn 1");
+    let (_, first_prompt) = cell(buffer, "甲");
     let (_, last_reply) = cell(buffer, "丁");
     let (_, paragraph) = cell(buffer, "乙");
     let (_, code_title) = text_position(buffer, "rust");
@@ -83,13 +83,16 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
         .find(|&col| buffer[(col, bottom)].symbol() == "╰")
         .unwrap();
     assert!(paragraph + 1 < code_title);
-    for y in paragraph..=bottom {
-        assert_eq!("│", buffer[(left, y)].symbol(), "guide at row {y}");
+    assert_eq!("✦", buffer[(left, paragraph)].symbol());
+    for y in paragraph + 1..=bottom {
+        assert_eq!(" ", buffer[(left, y)].symbol(), "continuation at row {y}");
     }
     assert_eq!(crate::theme::CODE_BACKGROUND, buffer[(code_x, code_y)].bg);
     for y in first_prompt..=last_reply {
         let background = if y > first_summary && y < second_turn {
             Color::Reset
+        } else if y == second_turn {
+            crate::theme::TURN_CARD
         } else {
             crate::theme::SURFACE
         };
@@ -103,9 +106,11 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
             assert_eq!(expected, buffer[(x, y)].bg, "background at {x},{y}");
         }
     }
-    for text in ["甲", "乙", "丙", "丁"] {
-        let (_, y) = cell(buffer, text);
-        assert_eq!("│", buffer[(left, y)].symbol());
+    for (text, mark) in [("甲", "▎"), ("乙", "✦"), ("丙", "▎"), ("丁", "✦")] {
+        let (column, y) = cell(buffer, text);
+        assert_eq!(column, left + 2);
+        assert_eq!(mark, buffer[(left, y)].symbol());
+        assert_eq!(crate::theme::ACCENT, buffer[(left, y)].fg);
         assert_eq!(" ", buffer[(left - 2, y)].symbol());
         assert_ne!("│", buffer[(x, y)].symbol());
     }
@@ -115,24 +120,31 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
         (removed, removed_row, "-", crate::theme::ERROR),
         (added, added_row, "+", crate::theme::SUCCESS),
     ] {
-        assert_eq!("│", buffer[(left, row)].symbol());
+        assert_eq!(" ", buffer[(left, row)].symbol());
         assert_eq!("│", buffer[(x, row)].symbol());
         assert_eq!("7", buffer[(column - 4, row)].symbol());
         assert_eq!(marker, buffer[(column - 2, row)].symbol());
         assert_eq!(color, buffer[(column - 2, row)].fg);
         assert_eq!(" ", buffer[(column - 1, row)].symbol());
     }
-    for heading in [edit, compaction, reply] {
-        let gap = heading - 2;
+    for (heading, mark) in [(edit, "▸"), (compaction, "▸"), (reply, "✦")] {
+        assert_eq!(mark, buffer[(left, heading)].symbol());
         assert!(
             (session.left()..session.right()).all(|x| buffer[(x, heading - 1)].symbol() == " ")
         );
-        assert_eq!("╭", buffer[(left, heading)].symbol());
-        assert_ne!("│", buffer[(x, heading)].symbol());
-        assert_eq!("╰", buffer[(left, gap)].symbol());
-        assert_eq!("─", buffer[(left + 1, gap)].symbol());
-        assert_eq!(crate::theme::TURN_RULE, buffer[(left, gap)].fg);
     }
+    assert!(super::buffer_rows(buffer).all(|row| !row.contains("T+")));
+    assert_eq!(" ", buffer[(x, second_turn - 1)].symbol());
+    assert_eq!(Color::Reset, buffer[(x, second_turn - 1)].bg);
+
+    key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    let buffer = terminal
+        .draw(|frame| render(frame, &mut app))
+        .unwrap()
+        .buffer;
+    let (_, edit) = text_position(buffer, "guide.md");
+    let (_, compaction) = text_position(buffer, "Context compacted");
+    let (_, reply) = cell(buffer, "乙");
     let clock = |second| {
         let utc = time::OffsetDateTime::parse(
             &format!("2026-11-23T01:00:{second:02}Z"),
@@ -156,11 +168,9 @@ fn turns_share_the_user_surface_and_edit_aligned_card_connectors() {
         (reply, 4, "T+4s · 2.3s"),
     ] {
         let (column, row) = text_position(buffer, &format!("{} · {metric}", clock(second)));
-        assert_eq!((left + 3, heading - 2), (column, row));
+        assert_eq!((left + 2, heading - 2), (column, row));
     }
     assert!(super::buffer_rows(buffer).all(|row| !row.contains(&clock(7))));
-    assert_eq!(" ", buffer[(x, second_turn - 1)].symbol());
-    assert_eq!(Color::Reset, buffer[(x, second_turn - 1)].bg);
 }
 
 #[test]

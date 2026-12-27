@@ -584,6 +584,7 @@ pub(super) fn render_heading(
         line.push_span(Span::styled(status, Style::new().fg(frame.status.color())));
     }
     let activity_width = left_width - thinking_width;
+    let mut phase_elapsed = frame.phase_elapsed;
     if render_metrics {
         let tokens = match frame.status {
             ObservedActivity::Agent(_) | ObservedActivity::PreparingFile => {
@@ -598,12 +599,16 @@ pub(super) fn render_heading(
                 .elapsed
                 .filter(|_| frame.status.clock_runs())
                 .map_or_else(String::new, |seconds| {
-                    ui().shell_turn(format_elapsed(Duration::from_secs(seconds)))
+                    ui().shell_turn_elapsed(format_elapsed(Duration::from_secs(seconds)))
                 }),
         };
         let metric = shorten(&metric, METER_SLOT);
         if !metric.is_empty() && line.width() + 3 + metric.width() <= activity_width {
             line.push_span(Span::styled(format!(" · {metric}"), muted));
+            // Keep a single clock when the Turn duration is already visible.
+            if tokens.is_none() {
+                phase_elapsed = None;
+            }
         }
     }
     if let Some(jobs) = app
@@ -637,7 +642,7 @@ pub(super) fn render_heading(
             }
         }
     }
-    if let Some(seconds) = frame.phase_elapsed {
+    if let Some(seconds) = phase_elapsed.filter(|seconds| *seconds > 0) {
         let duration = format_elapsed(Duration::from_secs(seconds));
         if activity_width.saturating_sub(line.width()) >= gap + duration.width() {
             line.push_span(FIELD_GAP);

@@ -315,7 +315,7 @@ pub(super) fn render_assistant(
         let (mut lines, links) =
             crate::markup::linked_markdown(text, assistant_width(width), MAX_VISUAL_ROWS);
         trim_assistant_end(&mut lines);
-        rows.extend(assistant_body(lines, &links, width, MAX_VISUAL_ROWS));
+        rows.extend(assistant_body(lines, &links, width, MAX_VISUAL_ROWS, true));
         rows.push(Row::plain(Line::default()));
     }
     rows
@@ -336,12 +336,19 @@ pub(super) fn assistant_body<'a>(
     links: &'a crate::markup::LinkLayout,
     width: usize,
     limit: usize,
+    first: bool,
 ) -> impl Iterator<Item = Row> + 'a {
     let frame = crate::theme::CardFrame::timeline(width);
-    render_rows(lines, frame.content_width(), limit, 0).map(move |mut row| {
-        row.links = links.resolve(&mut row.line);
-        row.framed(&frame)
-    })
+    render_rows(lines, frame.content_width(), limit, 0)
+        .enumerate()
+        .map(move |(i, mut row)| {
+            row.links = links.resolve(&mut row.line);
+            if i == 0 && first {
+                row.marked(&frame, "✦ ")
+            } else {
+                row.framed(&frame)
+            }
+        })
 }
 
 pub(super) fn assistant_header(
@@ -375,14 +382,11 @@ pub(super) fn assistant_header(
         rows.push(Row::plain(title));
     }
     if placeholder {
-        if !has_thinking {
-            rows.push(Row::plain(Line::styled(role, emphasis(ASSISTANT))));
-        }
         rows.push(Row::plain(Line::styled(
             ui().activity_thinking(),
             Style::new().fg(MUTED),
         )));
-    } else if has_reply && !joined {
+    } else if has_reply && !joined && frame.content_inset() == 0 {
         let title = Line::styled(role, emphasis(ASSISTANT));
         rows.extend(render_rows(vec![title], width, MAX_VISUAL_ROWS, 0));
     }

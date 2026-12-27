@@ -56,7 +56,7 @@ Use the default glibc target for Linux development and tests. See [Release](docs
 - **Pipe long output through `head` or `tail`.** `cargo test | tail -30` shows failures without burning context on passing tests. Same for `grep -rn` in large repos.
 - **Verify the changed behavior.** Follow [Testing](docs/en/contributing/testing.md) for required Rust integration checks, explicit feature/live-test selection, and documentation-only checks. Reuse valid results instead of rerunning solely for commit or push.
 - **For transcript and theme iteration**, use the regular TUI. Compare the same [recorded Session events](docs/en/contributing/testing-advanced.md#tui-recording-and-replay) at the same terminal size when checking dynamic output. Keep recordings private.
-- **For collaborative TUI debugging, consider tmux.** See [Watch a TUI run together](docs/en/contributing/testing-advanced.md#watch-a-tui-run-together-optional) for an optional workflow to reproduce, edit, rebuild, and compare with a developer.
+- **For collaborative TUI debugging, consider tmux.** See [Watch a TUI run together](docs/en/contributing/testing-advanced.md#watch-a-tui-run-together-optional) for setup. For color reviews, clear inherited `NO_COLOR` on the dedicated preview server before opening windows and verify color escapes with `capture-pane -e`.
 
 ## Workflow
 

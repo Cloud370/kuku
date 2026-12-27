@@ -275,7 +275,7 @@ fn identical_inputs_render_only_when_queued_and_admission_wins_over_a_late_recei
     assert!(
         accepted
             .lines()
-            .any(|line| line.contains("You") && line.contains("Turn 1"))
+            .any(|line| line.trim_start().starts_with('▎') && line.contains(text))
     );
     assert!(!accepted.contains("Pending inputs"));
     assert_eq!(2, accepted.matches(text).count());
@@ -868,6 +868,8 @@ fn generic_tool_details_render_control_bytes_visibly_and_copy_original_reply() {
     assert!(view.contains("let number = 4;"));
     assert!(!view.contains('\u{001b}'));
     key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert!(screen(&mut app, 72, 25).contains("Ctrl+O hide"));
+    key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
     let view = screen(&mut app, 72, 25);
     assert!(view.contains("Ctrl+O show"));
     assert!(!view.contains("before␛[2Jafter"));
@@ -896,7 +898,7 @@ fn user_card_keeps_its_surface_to_the_right_margin() {
         let (_, row) = cell(buffer, token);
         assert_eq!(buffer[(38, row)].bg, crate::theme::SURFACE);
         assert_eq!(buffer[(38, row)].symbol(), " ");
-        assert_eq!(buffer[(1, row)].symbol(), "│");
+        assert_eq!(buffer[(1, row)].symbol(), "▎");
     }
 }
 

@@ -261,11 +261,25 @@ impl Row {
         render: fn(&CardFrame, Line<'static>) -> Line<'static>,
     ) -> Self {
         let text_width = self.line.width();
-        let inset = frame.content_inset() + usize::from(frame.bordered());
+        let inset = frame.content_inset();
         self.line = render(frame, self.line);
         self.inset += inset as u16;
         self.right_inset = self.line.width().saturating_sub(text_width + inset) as u16;
         self
+    }
+
+    pub(super) fn marked(self, frame: &CardFrame, mark: &'static str) -> Self {
+        let mut row = self.framed(frame);
+        if frame.content_inset() != 0 {
+            let prefix = if frame.content_inset() == 1 {
+                mark.trim_end()
+            } else {
+                mark
+            };
+            row.line.spans[0] =
+                Span::styled(prefix, crate::theme::transcript_background().fg(ACCENT));
+        }
+        row
     }
 
     pub(super) fn framed(self, frame: &CardFrame) -> Self {

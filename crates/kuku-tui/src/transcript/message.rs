@@ -18,39 +18,26 @@ pub(super) fn from_agent(source: &kuku_client::InputSource) -> bool {
     )
 }
 
-pub(super) fn render_user(
-    title: &str,
-    text: &str,
-    width: usize,
-    turn: Option<TurnHeading>,
-) -> Vec<Row> {
+pub(super) fn render_user(text: &str, width: usize) -> Vec<Row> {
     let frame = CardFrame::timeline(width);
-    let title_width = frame.content_width();
-    let title = turn.map_or_else(
-        || Line::styled(shorten(title, title_width), emphasis(crate::theme::USER)),
-        |turn| user_turn_title(turn, title_width),
-    );
-    let mut rows = vec![Row::plain(title)];
-    rows.extend(render_rows(
-        render_literal(text, Style::new()),
+    let mut rows: Vec<_> = render_rows(
+        render_literal(text, emphasis(crate::theme::USER)),
         frame.content_width(),
         MAX_VISUAL_ROWS,
         0,
-    ));
-    let mut rows = Row::card(rows, &frame);
-    if turn.is_some()
-        && frame.bordered()
-        && let Some(header) = rows.first_mut()
-    {
-        let space = width.saturating_sub(header.line.width());
-        if space >= 6 {
-            header.line.push_span(Span::styled(
-                format!("  {}", "─".repeat(space - 2)),
-                crate::theme::transcript_background().fg(crate::theme::TURN_RULE),
-            ));
-            header.right_inset += space as u16;
-        }
+    )
+    .map(|row| row.marked(&frame, "▎ "))
+    .collect();
+    if frame.content_inset() == 0 {
+        rows.insert(
+            0,
+            Row::plain(Line::styled(
+                shorten(ui().shell_you(), width),
+                emphasis(crate::theme::USER),
+            )),
+        );
     }
+    rows.push(Row::plain(Line::default()));
     rows
 }
 
@@ -232,30 +219,9 @@ fn turn_label(turn: TurnHeading, width: usize) -> String {
     }
 }
 
-fn user_turn_title(turn: TurnHeading, width: usize) -> Line<'static> {
-    let label = turn_label(turn, width);
-    let separator = if width >= ui().shell_you().width() + 5 + label.width() + 2 {
-        "  ·  "
-    } else {
-        " · "
-    };
-    let mut title = Line::from(vec![
-        Span::styled(ui().shell_you(), emphasis(crate::theme::USER)),
-        Span::styled(separator, Style::new().fg(MUTED)),
-    ]);
-    title.push_span(Span::styled(
-        shorten(&label, width.saturating_sub(title.width())),
-        emphasis(crate::theme::USAGE),
-    ));
-    title
-}
-
 pub(super) fn render_turn(turn: TurnHeading, width: usize) -> Line<'static> {
     let label = turn_label(turn, width);
-    let mut line = Line::from(Span::styled(
-        shorten(&label, width),
-        emphasis(crate::theme::SURFACE_TEXT).bg(crate::theme::TURN_RULE),
-    ));
+    let mut line = Line::from(Span::styled(shorten(&label, width), Style::new().fg(MUTED)));
     line.style = Style::new().bg(crate::theme::TURN_CARD);
     if width >= line.width() + 6 {
         let length = width - line.width() - 2;

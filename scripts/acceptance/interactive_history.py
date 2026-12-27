@@ -255,12 +255,15 @@ def edit_message_in_transcript(client):
         def selected_card():
             screen = terminal.request('screen')['screen']
             rows = screen.splitlines()
-            return next((text for marker, text in zip(rows, rows[1:]) if '▸ You' in marker), '')
+            for index, row in enumerate(rows):
+                if row.lstrip().startswith("❯ "):
+                    return rows[index + 1] if "You · Steer" in row else row
+            return ""
 
         normal_size = {'rows': terminal.rows, 'cols': terminal.cols}
         terminal.request('resize', rows=17, cols=68)
         terminal.press('\x1b[27u\x1b[27u')
-        terminal.expect('↑↓ Select', also=('▸ You',))
+        terminal.expect('↑↓ Select', also=('❯ ',))
         terminal.press('\x1b[A')
         eventually('the preceding steer selected with Up', lambda: before_edit in selected_card())
         terminal.press('\x1b[B')
@@ -270,14 +273,14 @@ def edit_message_in_transcript(client):
         terminal.press('\x1b[<65;10;5M')
         eventually('wheel scroll moved the selected card offscreen', lambda: not selected_card())
         terminal.press('\r')
-        screen = terminal.expect('Editing past message', also=('▸ You', first))['screen']
+        screen = terminal.expect('Editing past message', also=('❯ ' + first,))['screen']
         rows = screen.splitlines()
-        marker = next(index for index, row in enumerate(rows) if '▸ You' in row)
+        marker = next(index for index, row in enumerate(rows) if row.lstrip().startswith('❯ '))
         heading = next(index for index, row in enumerate(rows) if is_composer_heading(row))
-        assert marker < heading and first in rows[marker + 1], screen
+        assert marker < heading and first in rows[marker], screen
         assert first in '\n'.join(rows[heading:]), screen
         terminal.press('\x1b[27u')
-        terminal.expect(old_answer, absent=('Editing past message', '▸ You'))
+        terminal.expect(old_answer, absent=('Editing past message', '❯ '))
         assert history() == baseline
         terminal.request('resize', **normal_size)
 
@@ -299,9 +302,9 @@ def edit_message_in_transcript(client):
         prior_draft = 'Keep this separate unsent draft'
         terminal.type(prior_draft)
         terminal.press('\x10/rewind\r')
-        terminal.expect('↑↓ Select', also=('▸ You',))
+        terminal.expect('↑↓ Select', also=('❯ ',))
         terminal.press('\x03')
-        terminal.expect(prior_draft, also=(old_answer,), absent=('↑↓ Select', '▸ You'))
+        terminal.expect(prior_draft, also=(old_answer,), absent=('↑↓ Select', '❯ '))
         assert history() == baseline
         open_edit('\x10/rewind\r')
         terminal.press('\x1b[27u')
@@ -311,10 +314,12 @@ def edit_message_in_transcript(client):
         ready = terminal.expect('Messages', also=(old_answer,))['screen']
         terminal.click_text(ready, 'Messages')
         picker = terminal.expect('Active messages', also=(original,))['screen']
-        terminal.click_text(picker, original)
+        # A compact transcript can still show the original above the picker.
+        choice = next(row for row in picker.splitlines() if 'User · Steer' in row and original in row)
+        terminal.click_text(picker, choice.strip(' │'))
         actions = terminal.expect('Edit message', also=('Open as a draft',))['screen']
         terminal.click_text(actions, 'Edit message')
-        terminal.expect('Editing past message', also=('▸ You', original))
+        terminal.expect('Editing past message', also=('❯ ', original))
         assert history() == baseline
         terminal.press('\x03')
         terminal.submit(replacement)

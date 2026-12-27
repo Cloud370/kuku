@@ -63,7 +63,7 @@ roles! {
     Focus FOCUS => "selection": 0x34485a,238,0xc1d0cf,251,Reset;
     TurnRule TURN_RULE => "border": 0x46525e,239,0x9eaaa7,248,DarkGray;
     TurnCard TURN_CARD => "turn": 0x171b20,234,0xfbfaf6,231,Reset;
-    Surface SURFACE => "surface": 0x20262c,235,0xedefea,255,Reset;
+    Surface SURFACE => "surface": 0x171b20,234,0xfbfaf6,231,Reset;
     Success SUCCESS => "success": 0x91d8ac,115,0x166542,23,Green;
     Warning WARNING => "warning": 0xeac284,180,0x8d580b,94,Yellow;
     Error ERROR => "error": 0xff9787,210,0xb13728,130,Red;
@@ -221,14 +221,7 @@ mod tests {
                 ..Theme::default()
             };
             for depth in [Depth::Rgb, Depth::Indexed] {
-                let roles = [
-                    Color::Reset,
-                    SURFACE,
-                    INPUT,
-                    CODE_BACKGROUND,
-                    SIDEBAR,
-                    FOCUS,
-                ];
+                let roles = [Color::Reset, PANEL, INPUT, CODE_BACKGROUND, SIDEBAR, FOCUS];
                 let mut screen =
                     Buffer::empty(ratatui::layout::Rect::new(0, 0, roles.len() as u16, 1));
                 for (cell, role) in screen.content.iter_mut().zip(roles) {

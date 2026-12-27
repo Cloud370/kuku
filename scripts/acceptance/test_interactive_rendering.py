@@ -31,21 +31,18 @@ class AcceptanceCaseTests(unittest.TestCase):
         self.assertTrue(is_composer_heading(" │ To audit ▾  ◇  Thinking"))
 
     def test_intent_reads_only_the_last_assistant_card(self):
-        screen = """   ╭─ Assistant
-   │ Reviewing.
+        screen = """   ✦ Reviewing.
+   ▸ Agent reviewer · Result · completed · request-1
+     Child answer
+   ▸ Assistant   View thinking ›
+   ✦ Final answer                               │ Agent  Jobs
 
-   ╭─ Agent reviewer · Result · completed · request-1
-   │ Child answer
-
-   ╭─ Assistant   View thinking ›
-   │ Final answer
-
-   │ One last point.
-   ╰─ Turn 1   3s · 1 tool
+     One last point.                            │ @main
+     Turn 1   3s · 1 tool
    │  ⢎⡱ Finished"""
         self.assertEqual(["Final answer", "One last point."], assistant_lines(screen))
-        self.assertEqual([], assistant_lines("╭─ Agent reviewer\n│ Child answer"))
-        self.assertEqual(["OK"], assistant_lines("╭─ Assistant\n│ OK\n╰─ Turn 2"))
+        self.assertEqual([], assistant_lines("▸ Agent reviewer\n  Child answer"))
+        self.assertEqual(["OK"], assistant_lines("✦ OK\n  Turn 2"))
 
     def test_agent_picker_ignores_activity_repaint_until_selection_moves(self):
         terminal = Mock()

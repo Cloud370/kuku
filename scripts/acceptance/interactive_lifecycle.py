@@ -47,8 +47,10 @@ def lifecycle_checks(binary, bridge, directory):
 
 def verify_restored_tool(terminal, job, history):
     def titles(screen):
-        return [line for line in screen.splitlines() if line.lstrip().startswith("╭─ " + TOOL_PROGRAM)]
+        return [line for line in screen.splitlines() if line.lstrip().startswith("▸ " + TOOL_PROGRAM)]
 
+    terminal.press("\x0f")
+    terminal.expect("Ctrl+O hide")
     if job is not None:
         terminal.press("\x0f")
         terminal.expect("Ctrl+O show")

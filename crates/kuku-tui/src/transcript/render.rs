@@ -190,7 +190,8 @@ impl Transcript {
                 };
                 lines.push(line);
             }
-            let placeholder = 1 + block.note_height();
+            // The changing thinking line is immediately before the trailing gap.
+            let placeholder = block.rows.len().saturating_sub(2) + block.note_height();
             if following
                 && block.thinking
                 && skip <= placeholder
@@ -244,13 +245,9 @@ impl Transcript {
                 let mut end = lines.len();
                 if end == block_end && lines[end - 1].spans.is_empty() {
                     let next = blocks.as_slice().iter().find(|next| next.height() != 0);
-                    let metric = block.timing.line(group_frame.title_width());
-                    // Reserve the same closing edge before and after settlement. Only a
-                    // framed final record owns this gap. Plain notices have no guide.
-                    let close_tail = next.is_none()
-                        && group_frame.bordered()
-                        && (block.grouped || block.rows.first().is_some_and(|row| row.inset > 0));
-                    if let Some(metric) = metric.or_else(|| close_tail.then(Line::default)) {
+                    if self.details == ToolDetails::Expanded
+                        && let Some(metric) = block.timing.line(group_frame.title_width())
+                    {
                         let row = Row::plain(metric).framed_footer(&group_frame);
                         row_insets[end - 1] = row.text_insets();
                         lines[end - 1] = row.line;
@@ -296,7 +293,7 @@ impl Transcript {
     }
 
     pub(super) fn details_can_expand(&self) -> bool {
-        self.details == ToolDetails::Collapsed
+        self.details != ToolDetails::Expanded
             || self.detail_items.has_collapsed_detail()
             || self
                 .detail_items
@@ -313,11 +310,11 @@ fn mark_selected_message(mut line: Line<'static>, title: bool, frame: &CardFrame
     };
     if title {
         if frame.bordered() {
-            line.spans[0].content = "╭▸ ".into();
+            line.spans[0].content = "❯ ".into();
         } else if frame.content_inset() != 0 {
-            line.spans[0].content = "▸".into();
+            line.spans[0].content = "❯".into();
         } else {
-            line.spans.insert(0, Span::raw("▸ "));
+            line.spans.insert(0, Span::raw("❯ "));
         }
     }
     for span in &mut line.spans {

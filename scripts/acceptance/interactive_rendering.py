@@ -64,7 +64,7 @@ def ui_lab(client):
     client.stop()
     note.unlink()
     (client.home / "config.toml").write_text("[invalid", encoding="utf-8")
-    with client.terminal(workspace, "lab", "--replay", recording, confirm_permissions=False) as terminal:
+    with client.terminal(workspace, "lab", "--replay", recording, color=True, confirm_permissions=False) as terminal:
         terminal.request("resize", cols=164, rows=46)
         terminal.expect(first, also=("Replay", prompt, note.name, "No jobs in this session"), absent=(last, draft))
         terminal.press(" ")
@@ -73,7 +73,10 @@ def ui_lab(client):
         client.provider.assert_idle(2.5)
         terminal.expect(first, absent=(last, draft, "xyz123"))
         terminal.press(" ")
-        terminal.expect(last, also=("Replay", first), absent=(draft, "xyz123"))
+        finished = terminal.expect(last, also=("Replay", first, "▎ " + prompt, "✦ " + first), absent=(draft, "xyz123"))
+        assert "╭─ Assistant" not in finished["screen"] and "╭─ You" not in finished["screen"]
+        codes = terminal.request("screen", styled=True)["styled"]
+        assert "38;2;114;218;194" in codes and "48;2;13;18;23" in codes, "Lost Ink accent or sidebar"
         terminal.press("r")
         terminal.expect(first, also=("Replay",), absent=(last,))
         terminal.expect(last)
@@ -332,6 +335,8 @@ def client_clock_history(client):
                            for row in rows[start + 1:end]), (kind, expected, screen)
 
         utc = clocks(timezone.utc)
+        assert "T+" not in terminal.request("screen")["screen"]
+        terminal.press("\x0f")
         screen = terminal.expect(final, also=tuple(utc.values()),
                                  absent=tuple(f"{clock}Z" for clock in utc.values()))["screen"]
         verify_clock_rows(screen, utc)
@@ -340,6 +345,8 @@ def client_clock_history(client):
 
     with patch.dict(client.env, {"TZ": "CST-8"}), client.terminal(workspace) as terminal:
         terminal.resume(prompt)
+        terminal.expect(final, state="Finished")
+        terminal.press("\x0f")
         local = clocks(timezone(timedelta(hours=8)))
         screen = terminal.expect(final, also=tuple(local.values()), absent=tuple(utc.values()))["screen"]
         verify_clock_rows(screen, local)
@@ -389,7 +396,7 @@ def reading_activity_history(client):
 
     def prompt_row(screen):
         row = next((index for index, row in enumerate(screen.splitlines())
-                    if row.lstrip().startswith("│") and first_prompt in row), None)
+                    if row.lstrip().startswith("▎ ") and first_prompt in row), None)
         assert row is not None, screen
         return row
 
@@ -434,7 +441,7 @@ def reading_activity_history(client):
         # acknowledged its new dimensions, but the app may not have redrawn.
         wait_for_resized_transcript(
             terminal, 112, ("Final file verified.", "8 tools", "1 tool"),
-            predicate=lambda screen: any(row.lstrip().startswith("│") and first_prompt in row
+            predicate=lambda screen: any(row.lstrip().startswith("▎ ") and first_prompt in row
                                          for row in screen.splitlines()),
         )
         terminal.press("\x1b[5~")
@@ -527,7 +534,7 @@ def targeted_delegation(client):
             def aligned_cards():
                 screen = terminal.request("screen")["screen"]
                 agent = next((row for row in screen.splitlines()
-                              if row.lstrip().startswith("╭─ Agent writer") and "Open" in row), "")
+                              if row.lstrip().startswith("▸ Agent writer") and "Open" in row), "")
                 code = next((row for row in screen.splitlines() if "╭─ python" in row and "╮" in row), "")
                 if not agent or not code:
                     return False
@@ -537,7 +544,7 @@ def targeted_delegation(client):
                 transcript_width = min(pane - 2 * gutter, 114)
                 left = (pane - transcript_width) // 2
                 right = left + transcript_width - 3
-                return (agent.index("╭") == left
+                return (agent.index("▸") == left
                         and agent.index("→") == right
                         and code.index("╭") == left + 2
                         and code.index("╮") == right)
@@ -742,7 +749,7 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         assert "partial" not in closed_rows[title_row], display
         terminal.click_text(display, title)
         display = terminal.expect("program missing", also=(
-            "│   │ Status · partial", "Actions · 5/7 completed",
+            "    │ Status · partial", "Actions · 5/7 completed",
             "Added    summary.txt", "Edited   summary.txt", "Output · 1 field",
             "verified · 2 fields", "Input · JavaScript",
         ), absent=("const chunk =", "return {verified:", '"verified": {'))["screen"]
@@ -756,15 +763,15 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         assert positions[source].index("Input ·") == positions[host].index("Actions ·"), display
         assert positions[host].index("Actions ·") == positions[returned].index("Output ·"), display
         assert positions[first_action].index("Added ") > positions[host].index("Actions ·"), display
-        assert "│   │   │ verified · 2 fields" in positions[returned + 1], display
+        assert "    │   │ verified · 2 fields" in positions[returned + 1], display
         closed_row = returned
         terminal.click_text(display, "Output · 1 field")
         display = terminal.expect('"verified": {', also=('"path": "summary.txt"', "Output · 1 field"),
                                   absent=("return {verified:",))["screen"]
         rows = display.splitlines()
         returned = next(i for i, line in enumerate(rows) if "Output · 1 field" in line)
-        assert returned == closed_row and "│   │ Output" in rows[returned], display
-        assert "│   │   │ 1 {" in rows[returned + 1], display
+        assert returned == closed_row and "    │ Output" in rows[returned], display
+        assert "    │   │ 1 {" in rows[returned + 1], display
         terminal.click_text(display, "Input · JavaScript")
         display = terminal.expect("return {verified:", also=("Input · JavaScript",),
                                   absent=('"verified": {',))["screen"]
@@ -787,8 +794,8 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
                 if host_command not in row:
                     continue
                 detail = rows[index + 1:index + 6]
-                if (any(line.count("│") >= 2 and "Output · 1 line" in line for line in detail)
-                        and any(line.count("│") >= 2 and "View output" in line for line in detail)):
+                if (any("│" in line and "Output · 1 line" in line for line in detail)
+                        and any("│" in line and "View output" in line for line in detail)):
                     return True
             return False
 
@@ -924,7 +931,7 @@ def windows_diagnostic(client):
         screen = terminal.expect(diagnostic, also=("Check complete.", "exit 1"))["screen"]
         assert "␍" not in screen and "�" not in screen and "command exited" not in screen and "View output" not in screen
         rows = screen.splitlines()
-        header = next(i for i, line in enumerate(rows) if line.lstrip().startswith("╭─ cmd.exe "))
+        header = next(i for i, line in enumerate(rows) if line.lstrip().startswith("▸ cmd.exe "))
         assert command not in rows[header] and "exit 1" in rows[header], screen
         assert command in rows[header + 1] and "Command" in rows[header + 1], screen
         assert "Output" in rows[header + 2] and diagnostic in rows[header + 3], screen
@@ -1272,8 +1279,8 @@ def scroll_mixed_table(client):
         editor_row = next(i for i, row in enumerate(finished) if "Enter send" in row)
         turn_row = next(i for i, row in enumerate(finished) if "Turn 1" in row and "in" in row)
         last_reply = next(row for row in finished if "After table 15" in row)
-        left = last_reply.index("│")
-        assert finished[turn_row].index("╰") == left, finished
+        left = last_reply.index("After table")
+        assert finished[turn_row].index("Turn 1") == left, finished
         terminal.type("preserve draft")
         def rows():
             return [line.rstrip() for line in terminal.request("screen")["screen"].splitlines()]
@@ -1285,10 +1292,12 @@ def scroll_mixed_table(client):
             saw_border |= any("┌" in line for line in frame)
             paragraphs = [i for i, line in enumerate(frame) if "Before table" in line or "After table" in line]
             if paragraphs:
-                # One continuous guide through blank paragraphs and the mixed-width table.
+                # The first reply mark never becomes a vertical border on wrapped paragraphs.
+                for index in paragraphs:
+                    assert re.search("Before table|After table", frame[index]).start() == left, frame
                 for row in frame[paragraphs[0]:paragraphs[-1] + 1]:
-                    assert row.find("│") == left, frame
-                    saw_paragraph_break |= row.strip() == "│"
+                    assert "│" not in row[:left], frame
+                    saw_paragraph_break |= not row.strip()
                 assert all(not frame[i].endswith("│") for i in paragraphs), frame
             if any("Before table 01" in line for line in frame):
                 break

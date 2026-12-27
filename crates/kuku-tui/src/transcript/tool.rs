@@ -322,6 +322,9 @@ impl Tool {
             return None;
         }
         if recorded {
+            if details != ToolDetails::Expanded {
+                return Some(Vec::new());
+            }
             return Some(super::message::render_compact_status(
                 ui().tool_asked(),
                 MUTED,
@@ -625,7 +628,10 @@ impl Tool {
 
     fn render_content(&self, width: usize, details: ToolDetails) -> Vec<Row> {
         let inspecting = details == ToolDetails::Inspection;
-        let expanded = inspecting || details == ToolDetails::Expanded;
+        let expanded = inspecting
+            || details == ToolDetails::Expanded
+            || (details == ToolDetails::Auto
+                && (self.name() != "read_file" || self.activity_needs_attention()));
         let inset = 0;
         let caption = self.file_caption();
         if details == ToolDetails::GroupMember {

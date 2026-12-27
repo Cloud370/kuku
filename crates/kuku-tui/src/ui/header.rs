@@ -125,7 +125,7 @@ pub(super) fn render_session(
     };
     let hint = (hint.width() <= room).then_some(hint);
     let title_width = content_width - hint.as_ref().map_or(0, |hint| hint.width() + 2);
-    append(&mut line, &title, title_width, emphasis(Color::Reset));
+    append(&mut line, &title, title_width, Style::new().fg(MUTED));
     if let Some(hint) = hint {
         line.push_span(" ".repeat(content_width - line.width() - hint.width()));
         line.push_span(Span::styled(hint, Style::default().fg(MUTED)));

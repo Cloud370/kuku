@@ -127,7 +127,7 @@ def replay_release_review(client, *, markers=(), settlements=()):
                 seen.update(marker for marker in markers if marker in screen)
                 for later, metrics in settlements:
                     card = next((i for i, row in enumerate(lines) if later in row), None)
-                    starts = (metrics, "╰─ " + metrics, "│ " + metrics)
+                    starts = (metrics, "│ " + metrics)
                     stats = next((i for i, row in enumerate(lines)
                                   if row.lstrip().startswith(starts) and "Reading history" not in row), None)
                     if card is not None and stats is not None:
@@ -347,8 +347,8 @@ def dense_transcript(client, reference=False):
         r"(?:Read-only activity · \d+ calls|Read (?:file|\d+ files)|Find files|Search text|"
         r"Write file|Edit file|Run command|Tool [a-z_]+)"
         r"(?: ×\d+)? · (?:ok|error|running)\b"
-        r"|^\s*(?:(?:│|╭─)\s*)?(?:\d+ file reads|Wrote\s+|Edited\s+)"
-        rf"|^\s*╭─ {re.escape(TOOL_PROGRAM)}\b.* · running\b"
+        r"|^\s*(?:(?:│|▸)\s*)?(?:\d+ file reads|Wrote\s+|Edited\s+)"
+        rf"|^\s*▸ {re.escape(TOOL_PROGRAM)}\b.* · running\b"
     )
 
     def row_of(screen, text):
@@ -390,8 +390,8 @@ def dense_transcript(client, reference=False):
             assert len(headings) == 21, screen
         else:
             first = next(index for index, line in enumerate(lines) if scenario.activity_group in line)
-            assert lines[first].lstrip().startswith(f"╭─ {scenario.activity_group}"), screen
-            assert all(not row.lstrip().startswith("╭─") for row in lines[first + 1:last + 1]), screen
+            assert lines[first].lstrip().startswith(f"▸ {scenario.activity_group}"), screen
+            assert all(not row.lstrip().startswith("▸ ") for row in lines[first + 1:last + 1]), screen
         assert last >= headings[-1], screen
         return {"summary_rows": len(headings), "tool_rows": last - headings[0] + 1}
 

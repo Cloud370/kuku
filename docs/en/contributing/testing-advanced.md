@@ -115,12 +115,25 @@ review_dir="$(mktemp -d "$PWD/target/kuku-review.XXXXXX")"
 ln "$PWD/target/debug/kuku" "$review_dir/kuku"
 tmux -L kuku-review -f /dev/null new-session -d -s kuku-review -c "$PWD"
 tmux -L kuku-review set-option -g default-terminal tmux-256color
+tmux -L kuku-review set-environment -gu NO_COLOR
 tmux -L kuku-review set-option -t kuku-review mouse on
 tmux -L kuku-review set-option -s escape-time 10
 tmux -L kuku-review set-option -s set-clipboard on
+```
+
+Set colors on the dedicated server so new windows inherit them too. For a true-color client reporting `xterm-256color`, also run the following before starting the client inside tmux.
+
+```sh
+tmux -L kuku-review set-option -as terminal-features ',xterm-256color:RGB'
+tmux -L kuku-review set-environment -g COLORTERM truecolor
+```
+
+Launch the preview and inspect the color codes before attaching.
+
+```sh
 tmux -L kuku-review respawn-pane -k -t kuku-review \
-  env -u NO_COLOR "$review_dir/kuku" --workspace "$PWD"
-tmux -L kuku-review capture-pane -p -t kuku-review
+  "$review_dir/kuku" --workspace "$PWD"
+tmux -L kuku-review capture-pane -pe -t kuku-review
 tmux -L kuku-review attach -t kuku-review
 ```
 

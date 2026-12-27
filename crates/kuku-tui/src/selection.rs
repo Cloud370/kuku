@@ -348,7 +348,7 @@ mod tests {
         );
         app.event(mouse(MouseEventKind::Up(left), end), buffer);
         assert!(
-            matches!(app.effects.as_slice(), [Job::Copy(text)] if text == "中\n  de\u{301}tail\n👩‍💻! after\n\nAssistant\n✓")
+            matches!(app.effects.as_slice(), [Job::Copy(text)] if text == "中\n  de\u{301}tail\n👩‍💻! after\n\n✓")
         );
         assert_eq!("Draft stays here", app.pane().draft.text());
     }

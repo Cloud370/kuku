@@ -390,9 +390,9 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
         .collect::<Vec<_>>()
         .join("\n");
     for evidence in [
-        "│   │ Status · partial",
+        "    │ Status · partial",
         "Actions · 9/11 completed",
-        "│   │   │ Find crates/kuku-cli/src · **/*.rs · 2 entries",
+        "    │   │ Find crates/kuku-cli/src · **/*.rs · 2 entries",
         "Output · 3 fields",
         "verified · true",
         "agentsAndSkills · Text · 2 lines",
@@ -589,7 +589,7 @@ fn script_details_show_source_inside_the_tool_card() {
     assert!(
         view.lines[index + 1]
             .to_string()
-            .contains("│   │ Status · ok")
+            .contains("    │ Status · ok")
     );
     let source = view
         .lines
@@ -617,11 +617,11 @@ fn script_details_show_source_inside_the_tool_card() {
     assert!(text[index].contains(label));
     let source = text
         .iter()
-        .position(|line| line.contains("│   │ Input · JavaScript"))
+        .position(|line| line.contains("    │ Input · JavaScript"))
         .unwrap();
     assert_eq!(source, index + 2);
     assert!(view.lines[source].to_string().contains("4 lines"));
-    assert!(text[source + 1].contains("│   │   │ const marker"));
+    assert!(text[source + 1].contains("    │   │ const marker"));
     assert!(transcript.detail_at(source + 1).is_none());
     assert_eq!(
         view.lines[index].spans[0].style.bg,
@@ -630,7 +630,7 @@ fn script_details_show_source_inside_the_tool_card() {
     assert_eq!(
         1,
         text.iter()
-            .filter(|line| line.contains("│   │ Input · JavaScript"))
+            .filter(|line| line.contains("    │ Input · JavaScript"))
             .count()
     );
     assert!(
@@ -837,6 +837,20 @@ fn reads_separated_by_a_turn_boundary_show_each_path_with_its_actual_line_range(
         }
     }
 
+    let focus = transcript.project(84, 24);
+    assert!(
+        focus
+            .lines
+            .iter()
+            .any(|line| line.to_string().contains("src/lib.rs"))
+    );
+    assert!(
+        !focus
+            .lines
+            .iter()
+            .any(|line| line.to_string().contains("gamma"))
+    );
+    assert!(transcript.toggle_details());
     let view = transcript.project(84, 24);
     let rendered = view
         .lines
@@ -1055,9 +1069,9 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
     assert!(
         inspected
             .iter()
-            .any(|line| line.contains("│   │ Output · 1 line"))
+            .any(|line| line.contains("    │ Output · 1 line"))
     );
-    assert!(inspected.iter().any(|line| line.contains("│   │ 1 GONE")));
+    assert!(inspected.iter().any(|line| line.contains("    │ 1 GONE")));
     assert!(
         !inspected
             .iter()
@@ -1127,8 +1141,8 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
         .join("\n");
     assert!(first.contains("Hide arguments") && first.contains("Hide output"));
     assert!(
-        first.contains("│   │ 1 page one")
-            && first.contains("│   │ 2 partial ")
+        first.contains("    │ 1 page one")
+            && first.contains("    │ 2 partial ")
             && !first.contains("GONE")
     );
     transcript.show_latest();
@@ -1161,8 +1175,8 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        second.contains("│   │ 2 continued")
-            && second.contains("│   │ 3 page two")
+        second.contains("    │ 2 continued")
+            && second.contains("    │ 3 page two")
             && !second.contains("page one")
     );
     assert!(second.contains("Previous output page") && !second.contains("Next output page"));

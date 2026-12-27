@@ -146,6 +146,7 @@ fn queue_observation_and_reopen_share_trusted_input_labels_and_edit_permissions(
         ));
         for app in [&mut live, &mut reopened] {
             let rendered = screen(app, 100, 28);
+            let label = if source.is_user() { "▎ " } else { label };
             assert!(
                 rendered.contains(label) && rendered.contains(body),
                 "{rendered}"

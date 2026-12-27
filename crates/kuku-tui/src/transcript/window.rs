@@ -625,17 +625,19 @@ impl Window {
                     CardTiming::default()
                 }
             });
-            let user_turn = heading.filter(|_| {
-                layout.width >= 14
-                    && matches!(
+            // The first prompt identifies itself. Further Turns share one divider.
+            let heading = heading.filter(|_| {
+                layout.width < crate::theme::MIN_TRANSCRIPT_INDENT_WIDTH
+                    || gap.is_some()
+                    || !matches!(
                         &record.body,
                         Body::User {
                             source: kuku_client::InputSource::User,
+                            steering: false,
                             ..
                         }
                     )
             });
-            let heading = heading.filter(|_| user_turn.is_none());
             let thinking = matches!(record.key, Key::Preview(_))
                 && matches!(&record.body, Body::Assistant(text) if text.trim().is_empty());
             let footer = if let Some(summary) = footer_summary {
@@ -697,7 +699,6 @@ impl Window {
                     },
                     retry_heading,
                     retry_end,
-                    user_turn,
                     grouped,
                     question_link,
                 );
@@ -759,7 +760,9 @@ impl Window {
             });
         }
         blocks.sort_by_key(|block| block.position);
-        super::timing::space_timed_cards(&mut blocks, layout.width);
+        if layout.tools == ToolDetails::Expanded {
+            super::timing::space_timed_cards(&mut blocks, layout.width);
+        }
         blocks
     }
 

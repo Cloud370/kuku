@@ -567,8 +567,9 @@ fn render_transcript(
         app.transcript_area = (usize::from(area.width).max(1), 1);
         return (area, Vec::new(), None);
     }
-    let [header, body] = Layout::vertical([
+    let [header, _, body] = Layout::vertical([
         Constraint::Length(header::session_rows(app, area.height)),
+        Constraint::Length(u16::from(area.height >= 8)),
         Constraint::Min(0),
     ])
     .areas(area);

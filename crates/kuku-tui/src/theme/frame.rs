@@ -113,12 +113,12 @@ impl CardFrame {
                 Span::styled(action, Style::new().fg(color).underlined()),
             ]));
         }
-        let label = shorten(label, columns.start.saturating_sub(5));
-        let fill = columns.start - 5 - label.width();
+        let label = shorten(label, columns.start.saturating_sub(4));
+        let fill = columns.start - 2 - label.width();
         Line::from(vec![
-            Span::styled("╭─ ", self.edge()),
+            Span::styled("▸ ", self.surface.fg(color)),
             Span::styled(label, self.surface.patch(emphasis(color))),
-            Span::styled(" ".repeat(fill + 2), self.edge()),
+            Span::styled(" ".repeat(fill), self.edge()),
             Span::styled(action, self.surface.fg(color).underlined()),
             Span::styled("  ", self.edge()),
         ])
@@ -149,9 +149,14 @@ impl CardFrame {
             return self.line(label);
         }
         if !self.enclosed {
+            let mark = match left {
+                '╭' => "▸ ",
+                '├' => "· ",
+                _ => "  ",
+            };
             label
                 .spans
-                .insert(0, Span::styled(format!("{left}─ "), self.edge()));
+                .insert(0, Span::styled(mark, self.surface.fg(MUTED)));
             return label;
         }
         let (prefix, tail) = if self.padding.left > 0 {
@@ -172,10 +177,12 @@ impl CardFrame {
         let line_width = line.width();
         let room = self.content_width().saturating_sub(line_width);
         let mut spans = Vec::with_capacity(line.spans.len() + 4);
-        if self.bordered {
+        if !self.enclosed && self.bordered {
+            spans.push(Span::styled("  ", self.surface));
+        } else if self.bordered {
             spans.push(Span::styled("│", self.edge()));
         }
-        if self.padding.left != 0 {
+        if self.padding.left != 0 && (self.enclosed || !self.bordered) {
             spans.push(Span::styled(
                 " ".repeat(usize::from(self.padding.left)),
                 self.surface,

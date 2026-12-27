@@ -117,7 +117,9 @@ impl HistoryRequest {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ToolDetails {
+    /// Keep active work visible and leave successful file contents and clocks on demand.
     #[default]
+    Auto,
     Expanded,
     Collapsed,
     GroupMember,
@@ -876,7 +878,6 @@ impl Record {
         layout: Layout<'_>,
         retry_heading: bool,
         retry_end: bool,
-        user_turn: Option<window::TurnHeading>,
         grouped: bool,
         question_link: QuestionLink,
     ) -> (&Key, &[Row], Option<DetailRecord<'_>>) {
@@ -964,7 +965,6 @@ impl Record {
             inline_output: inline_output.map(details::InlineOutput::revision),
             retry_heading,
             retry_end,
-            user_turn,
             question_link,
             elapsed_seconds: match &self.body {
                 Body::Compaction(entry) => entry.elapsed_seconds(),
@@ -984,7 +984,9 @@ impl Record {
                     steering,
                     ..
                 } => {
-                    if message::from_agent(source) {
+                    if source.is_user() && !steering {
+                        render_user(text, width)
+                    } else if message::from_agent(source) {
                         message::render_markdown_record(
                             crate::text::input_heading(source, ui().shell_you()),
                             text,
@@ -999,7 +1001,7 @@ impl Record {
                         } else {
                             crate::text::input_label(source, ui().shell_you())
                         };
-                        render_user(&title, text, width, user_turn.filter(|_| !steering))
+                        message::render_activity_record(&title, crate::theme::USER, text, width)
                     }
                 }
                 Body::Assistant(_) if cache_key.in_timeline && self.reasoning_only() => {
@@ -1174,7 +1176,6 @@ struct PreviewLayout {
     inline_output: Option<(u64, u64)>,
     retry_heading: bool,
     retry_end: bool,
-    user_turn: Option<window::TurnHeading>,
     question_link: QuestionLink,
     elapsed_seconds: Option<u64>,
 }

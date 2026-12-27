@@ -125,6 +125,7 @@ shell-cache-percent = ⚠ Cache hit { $percent }%
 shell-last = Last seen { $state }
 shell-queue = { $count } queued
 shell-turn = Turn { $id }
+shell-turn-elapsed = Turn { $time }
 shell-wait-target = Wait { $target }
 shell-save-reason = Save { $level } as model default?
 shell-effort = Thinking · { $level }

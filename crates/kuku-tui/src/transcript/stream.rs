@@ -46,6 +46,7 @@ impl StreamingReply {
             &tail.links,
             width,
             MAX_VISUAL_ROWS - self.stable_rows,
+            self.stable_rows == 0,
         ));
         self.stable_rows = self.rows.len() - self.heading_rows;
         if self.stable_rows <= MAX_VISUAL_ROWS {
@@ -54,6 +55,7 @@ impl StreamingReply {
                 &tail.links,
                 width,
                 MAX_VISUAL_ROWS - self.stable_rows,
+                self.stable_rows == 0,
             ));
         }
         self.rows.push(Row::plain(Line::default()));
