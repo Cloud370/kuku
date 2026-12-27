@@ -19,6 +19,7 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// A committed change to input delivery for the observed Agent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum InputDelivery {
     /// Inputs admitted together at an execution boundary.
@@ -42,6 +43,7 @@ pub enum InputDelivery {
 
 /// A typed observation frame, carrying either a durable fact or transient preview.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Observation {
     /// A committed Session event advancing the observation cursor.

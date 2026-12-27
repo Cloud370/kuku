@@ -16,6 +16,7 @@ pub(crate) enum Language {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ui-lab", derive(serde::Serialize, Deserialize))]
 pub(crate) enum Locale {
     #[default]
     En,

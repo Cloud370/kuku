@@ -263,7 +263,7 @@ input = "#323f4a"
 selection = "#405969"
 ```
 
-修改文件后重开 TUI。`base` 可选 `dark`（海盐深色）和 `light`（浅色）。`depth` 使用字符串，可选 `auto`、`rgb`、`256`、`16` 和 `mono`。自动模式会读取[终端颜色设置](environment-variables.md#运行时变量)。RGB 直接使用 `#RRGGBB`，256 色选择相近的颜色。基础 ANSI 和无色模式使用终端安全的样式，保留焦点和状态标记。
+修改文件后重开 TUI。墨色主题的 `base` 可选 `dark`（深色）和 `light`（浅色）。`depth` 使用字符串，可选 `auto`、`rgb`、`256`、`16` 和 `mono`。自动模式会读取[终端颜色设置](environment-variables.md#运行时变量)。RGB 直接使用 `#RRGGBB`，256 色选择相近的颜色。基础 ANSI 和无色模式使用终端安全的样式，保留焦点和状态标记。
 
 可覆盖的颜色有 `background`、`text`、`muted`、`accent`、`input`、`agent_header`、`panel`、`sidebar`、`jobs`、`selection`、`border`、`turn`、`surface`、`success`、`warning`、`error`、`model`、`agent`、`activity`、`execution`、`thinking`、`usage`、`user`、`assistant`、`inline_code`、`emphasis`、`code_background`、`code`、`comment`、`keyword`、`string`、`literal`、`field`、`read`、`execute`、`edit`。省略 `theme.colors` 即使用主题默认值。
 

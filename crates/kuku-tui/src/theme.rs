@@ -5,7 +5,7 @@ pub(crate) use frame::CardFrame;
 pub(crate) use palette::*;
 
 use crate::i18n::ui;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Padding;
@@ -46,14 +46,19 @@ pub(crate) fn horizontal_gutter(width: u16) -> u16 {
     }
 }
 
+pub(crate) fn padded_area(outer: Rect) -> Rect {
+    outer.inner(Margin::new(horizontal_gutter(outer.width), 0))
+}
+
 pub(crate) fn session_area(outer: Rect) -> Rect {
-    let gutter = horizontal_gutter(outer.width);
-    Rect::new(
-        outer.x + gutter,
-        outer.y,
-        outer.width.saturating_sub(2 * gutter),
-        outer.height,
-    )
+    // Keep up to 110 text columns inside the transcript guides.
+    let area = padded_area(outer);
+    let width = area.width.min(110 + 2 * TRANSCRIPT_INDENT);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        width,
+        ..area
+    }
 }
 
 pub(crate) fn card_padding(width: usize) -> Padding {

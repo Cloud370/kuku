@@ -19,7 +19,7 @@ enum Base {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Depth {
+enum Depth {
     #[default]
     Auto,
     Rgb,
@@ -49,43 +49,44 @@ macro_rules! roles {
     }
 }
 
+// Ink defaults, with matching 256-color indices for each base.
 roles! {
-    Background BACKGROUND => "background": 0x252d35,234,0xfcfcfb,231,Reset;
-    SurfaceText SURFACE_TEXT => "text": 0xd2dce3,252,0x111e28,233,Reset;
-    Muted MUTED => "muted": 0xa1b2bf,247,0x394e59,238,Reset;
-    Accent ACCENT => "accent": 0x6bd7cc,116,0x005a61,23,Cyan;
-    Input INPUT => "input": 0x354858,237,0xecf3f6,255,Reset;
-    SubagentHeader SUBAGENT_HEADER => "agent_header": 0x303a4b,236,0xe9f1fa,255,Reset;
-    Panel PANEL => "panel": 0x2b353f,235,0xf0f3f5,255,Reset;
-    Sidebar SIDEBAR => "sidebar": 0x1d2833,233,0xe5edf1,254,Reset;
-    Jobs JOBS => "jobs": 0xf1c481,222,0x82490e,94,Yellow;
-    Focus FOCUS => "selection": 0x405f72,24,0xcde5ed,153,Reset;
-    TurnRule TURN_RULE => "border": 0x5b7687,242,0x849ca8,246,DarkGray;
-    TurnCard TURN_CARD => "turn": 0x252d35,234,0xfcfcfb,231,Reset;
-    Surface SURFACE => "surface": 0x2b353f,235,0xf0f3f5,255,Reset;
-    Success SUCCESS => "success": 0x89dba4,114,0x206743,22,Green;
-    Warning WARNING => "warning": 0xedc783,222,0x895017,94,Yellow;
-    Error ERROR => "error": 0xf79c99,210,0xa63138,124,Red;
-    Model MODEL => "model": 0xcaaeff,183,0x614691,61,Magenta;
-    MainAgent MAIN_AGENT => "agent": 0x87d5b9,115,0x005a61,23,Cyan;
-    ActivityMint ACTIVITY_MINT => "activity": 0x89dba4,114,0x206743,22,Green;
-    Execution EXECUTION => "execution": 0x6bd7cc,116,0x005a61,23,Cyan;
-    Thinking THINKING => "thinking": 0xb6c5d0,250,0x273945,235,Reset;
-    Usage USAGE => "usage": 0x98c3e9,110,0x295792,24,Blue;
-    User USER => "user": 0xffb57e,216,0x933e1c,130,Yellow;
-    Assistant ASSISTANT => "assistant": 0x88c6ff,117,0x234d96,25,Blue;
-    InlineCode INLINE_CODE => "inline_code": 0xf6cb8f,223,0x8b440e,130,Yellow;
-    MarkdownEmphasis MARKDOWN_EMPHASIS => "emphasis": 0xdeb1d0,182,0x614691,61,Magenta;
-    CodeBackground CODE_BACKGROUND => "code_background": 0x202933,232,0xeaf0f2,254,Reset;
-    CodeText CODE_TEXT => "code": 0xd2dce3,252,0x111e28,233,Reset;
-    CodeComment CODE_COMMENT => "comment": 0xa1b2bf,247,0x394e59,238,Reset;
-    CodeKeyword CODE_KEYWORD => "keyword": 0xc9ace1,182,0x754187,90,Magenta;
-    CodeString CODE_STRING => "string": 0x96caa8,114,0x206743,22,Green;
-    CodeLiteral CODE_LITERAL => "literal": 0xedc783,222,0x895017,94,Yellow;
-    CodeName CODE_NAME => "field": 0x94c6d0,110,0x005a61,23,Cyan;
-    Read READ => "read": 0xa1b2bf,247,0x394e59,238,Reset;
-    Execute EXECUTE => "execute": 0xa1b2bf,247,0x394e59,238,Reset;
-    Edit EDIT => "edit": 0xa1b2bf,247,0x394e59,238,Reset;
+    Background BACKGROUND => "background": 0x171b20,234,0xfbfaf6,231,Reset;
+    SurfaceText SURFACE_TEXT => "text": 0xe1e7ed,254,0x252f36,236,Reset;
+    Muted MUTED => "muted": 0x96a5b4,109,0x57666b,241,Reset;
+    Accent ACCENT => "accent": 0x72dac2,79,0x006d61,23,Cyan;
+    Input INPUT => "input": 0x293139,236,0xe0e7e4,254,Reset;
+    SubagentHeader SUBAGENT_HEADER => "agent_header": 0x293139,236,0xe0e7e4,254,Reset;
+    Panel PANEL => "panel": 0x20262c,235,0xedefea,255,Reset;
+    Sidebar SIDEBAR => "sidebar": 0x0d1217,233,0xd3dad9,188,Reset;
+    Jobs JOBS => "jobs": 0xeac284,180,0x8d580b,94,Yellow;
+    Focus FOCUS => "selection": 0x34485a,238,0xc1d0cf,251,Reset;
+    TurnRule TURN_RULE => "border": 0x46525e,239,0x9eaaa7,248,DarkGray;
+    TurnCard TURN_CARD => "turn": 0x171b20,234,0xfbfaf6,231,Reset;
+    Surface SURFACE => "surface": 0x20262c,235,0xedefea,255,Reset;
+    Success SUCCESS => "success": 0x91d8ac,115,0x166542,23,Green;
+    Warning WARNING => "warning": 0xeac284,180,0x8d580b,94,Yellow;
+    Error ERROR => "error": 0xff9787,210,0xb13728,130,Red;
+    Model MODEL => "model": 0xb8c5df,152,0x415878,60,Magenta;
+    MainAgent MAIN_AGENT => "agent": 0x72dac2,79,0x006d61,23,Cyan;
+    ActivityMint ACTIVITY_MINT => "activity": 0x91d8ac,115,0x166542,23,Green;
+    Execution EXECUTION => "execution": 0x72dac2,79,0x006d61,23,Cyan;
+    Thinking THINKING => "thinking": 0x96a5b4,109,0x57666b,241,Reset;
+    Usage USAGE => "usage": 0xa4b5c5,146,0x465c66,240,Blue;
+    User USER => "user": 0xf1f5f7,255,0x14272b,235,Yellow;
+    Assistant ASSISTANT => "assistant": 0x99c5ed,117,0x235582,24,Blue;
+    InlineCode INLINE_CODE => "inline_code": 0xb1d4f5,153,0x215687,24,Yellow;
+    MarkdownEmphasis MARKDOWN_EMPHASIS => "emphasis": 0xd1c3f3,183,0x69458a,60,Magenta;
+    CodeBackground CODE_BACKGROUND => "code_background": 0x080a0d,232,0xdbe0db,253,Reset;
+    CodeText CODE_TEXT => "code": 0xdbe6f2,254,0x20323b,236,Reset;
+    CodeComment CODE_COMMENT => "comment": 0x8898ac,103,0x566765,241,Reset;
+    CodeKeyword CODE_KEYWORD => "keyword": 0xbca6f1,147,0x724899,60,Magenta;
+    CodeString CODE_STRING => "string": 0x9cd5b3,151,0x176542,23,Green;
+    CodeLiteral CODE_LITERAL => "literal": 0xeab887,180,0x91450e,94,Yellow;
+    CodeName CODE_NAME => "field": 0x91c8eb,116,0x27597f,24,Cyan;
+    Read READ => "read": 0x96a5b4,109,0x57666b,241,Reset;
+    Execute EXECUTE => "execute": 0x96a5b4,109,0x57666b,241,Reset;
+    Edit EDIT => "edit": 0x96a5b4,109,0x57666b,241,Reset;
 }
 
 #[derive(Debug)]
@@ -95,27 +96,6 @@ pub(crate) struct Palette {
 }
 
 impl Theme {
-    #[cfg(feature = "ui-lab")]
-    pub(crate) fn sample(scheme: Option<&str>, light: bool, depth: Depth) -> Self {
-        use std::collections::BTreeMap;
-        use std::sync::OnceLock;
-        type Charts = BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>;
-        static CHARTS: OnceLock<Charts> = OnceLock::new();
-        let base = if light { "light" } else { "dark" };
-        let mut theme = Self {
-            base: if light { Base::Light } else { Base::Dark },
-            depth,
-            ..Self::default()
-        };
-        if let Some(name) = scheme {
-            let charts = CHARTS.get_or_init(|| {
-                toml::from_str(include_str!("lab.toml")).expect("built-in lab palettes")
-            });
-            theme.colors = charts[name][base].clone();
-        }
-        theme
-    }
-
     pub(crate) fn resolve(&self) -> Result<Palette, String> {
         let term = std::env::var("TERM").unwrap_or_default();
         let hint = std::env::var("COLORTERM").unwrap_or_default();
@@ -197,18 +177,6 @@ impl Default for Palette {
     }
 }
 impl Palette {
-    #[cfg(feature = "ui-lab")]
-    pub(crate) fn motion_colors(&self, pulse: bool) -> Option<[[u8; 3]; 2]> {
-        let rgb = |slot: Slot| match self.colors[slot as usize] {
-            Color::Rgb(r, g, b) => Some([r, g, b]),
-            _ => None,
-        };
-        Some([
-            rgb(if pulse { Slot::TurnRule } else { Slot::Muted })?,
-            rgb(Slot::Accent)?,
-        ])
-    }
-
     pub(crate) fn apply(&self, buffer: &mut Buffer) {
         if self.depth == Depth::Mono {
             // Crossterm otherwise emits empty SGR parameters that reset text attributes.
@@ -246,49 +214,34 @@ impl Palette {
 mod tests {
     use super::*;
     #[test]
-    fn sea_salt_separates_adjacent_surfaces_at_both_color_depths() {
-        for depth in [Depth::Rgb, Depth::Indexed] {
-            let roles = [Color::Reset, SURFACE, INPUT, CODE_BACKGROUND, SIDEBAR];
-            let mut screen = Buffer::empty(ratatui::layout::Rect::new(0, 0, roles.len() as u16, 1));
-            for (cell, role) in screen.content.iter_mut().zip(roles) {
-                cell.set_bg(role);
-            }
-            Theme::default().palette(depth).unwrap().apply(&mut screen);
-            for (index, cell) in screen.content.iter().enumerate() {
-                assert!(
-                    !screen.content[..index]
-                        .iter()
-                        .any(|other| other.bg == cell.bg),
-                    "{depth:?} at {index}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    #[cfg(feature = "ui-lab")]
-    fn comparison_surfaces_remain_distinct_at_256_colors() {
-        for (name, light) in ["graphite", "ink"]
-            .into_iter()
-            .flat_map(|name| [(name, false), (name, true)])
-        {
-            let theme = Theme::sample(Some(name), light, Depth::Indexed);
-            assert_eq!(theme.colors.len(), ROLES.len());
+    fn ink_surfaces_remain_distinct_in_dark_and_light_themes() {
+        for base in [Base::Dark, Base::Light] {
+            let theme = Theme {
+                base,
+                ..Theme::default()
+            };
             for depth in [Depth::Rgb, Depth::Indexed] {
-                let palette = theme.palette(depth).unwrap();
-                let surfaces = [
-                    Slot::Background,
-                    Slot::Panel,
-                    Slot::Sidebar,
-                    Slot::CodeBackground,
-                    Slot::Input,
-                    Slot::Focus,
-                ]
-                .map(|role| palette.colors[role as usize]);
-                for (i, color) in surfaces.iter().enumerate() {
+                let roles = [
+                    Color::Reset,
+                    SURFACE,
+                    INPUT,
+                    CODE_BACKGROUND,
+                    SIDEBAR,
+                    FOCUS,
+                ];
+                let mut screen =
+                    Buffer::empty(ratatui::layout::Rect::new(0, 0, roles.len() as u16, 1));
+                for (cell, role) in screen.content.iter_mut().zip(roles) {
+                    cell.set_bg(role);
+                }
+                theme.palette(depth).unwrap().apply(&mut screen);
+                for (index, cell) in screen.content.iter().enumerate() {
                     assert!(
-                        !surfaces[..i].contains(color),
-                        "{name} light={light} depth={depth:?} repeated {color:?}"
+                        !screen.content[..index]
+                            .iter()
+                            .any(|other| other.bg == cell.bg),
+                        "{base:?} {depth:?} repeated {:?} at {index}",
+                        cell.bg
                     );
                 }
             }

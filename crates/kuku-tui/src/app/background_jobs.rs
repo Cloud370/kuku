@@ -218,6 +218,11 @@ impl App {
     }
 
     pub(crate) fn sync_jobs(&mut self, visible: bool) {
+        #[cfg(feature = "ui-lab")]
+        if self.replay_time.is_some() {
+            // Only recorded list replies can update an offline sidebar.
+            return;
+        }
         let focused = matches!(self.modal, Some(Modal::Jobs));
         let visible = visible || focused;
         if self.background.binding.as_ref().is_some_and(|s| {
@@ -393,7 +398,7 @@ impl App {
         }
     }
 
-    fn jobs_listed(&mut self, page: JobPage) {
+    pub(crate) fn jobs_listed(&mut self, page: JobPage) {
         let focused = matches!(self.modal, Some(Modal::Jobs));
         let b = &mut self.background;
         b.page = page.jobs;

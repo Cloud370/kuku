@@ -34,8 +34,6 @@ pub(crate) use repair_backend::{
     save as save_credential_repair,
 };
 pub(crate) use state::SetupIntent;
-#[cfg(feature = "ui-lab")]
-pub(crate) use state::SetupPreview;
 pub use subscription::SubscriptionSettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -411,11 +411,11 @@ impl Modal {
 }
 
 pub(crate) struct App {
-    #[cfg(feature = "ui-lab")]
-    pub(crate) lab: Option<Box<crate::transcript::lab::WorkspaceView>>,
     pub(crate) sidebar: crate::ui::sidebar::Sidebar,
     pub(crate) background: background_jobs::Browser,
     pub(crate) palette: crate::theme::Palette,
+    #[cfg(feature = "ui-lab")]
+    pub(crate) replay_time: Option<std::time::SystemTime>,
     language: language::State,
     pub(crate) active: Address,
     pub(crate) panes: HashMap<Address, Pane>,
@@ -509,9 +509,9 @@ impl App {
         let remote = endpoint.is_some();
         Self {
             language: Default::default(),
-            #[cfg(feature = "ui-lab")]
-            lab: None,
             palette: Default::default(),
+            #[cfg(feature = "ui-lab")]
+            replay_time: None,
             sidebar: Default::default(),
             background: Default::default(),
             panes: HashMap::from([(active.clone(), Pane::default())]),

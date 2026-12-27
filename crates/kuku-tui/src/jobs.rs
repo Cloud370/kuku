@@ -31,8 +31,6 @@ mod observe;
 mod search;
 use search::find;
 
-#[cfg(feature = "ui-lab")]
-pub(crate) use search::model_choices;
 pub(crate) use search::subscription_labels;
 
 const UPDATE_CAPACITY: usize = 64;

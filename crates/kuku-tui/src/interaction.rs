@@ -100,13 +100,6 @@ impl App {
         ) {
             self.cancel_image_countdown();
         }
-        #[cfg(feature = "ui-lab")]
-        if self.modal.is_none()
-            && let Some(lab) = &mut self.lab
-            && lab.live_input(&event)
-        {
-            return;
-        }
         match event {
             Event::Key(key) => self.key(key),
             Event::Paste(text) => self.paste_transfer(text),

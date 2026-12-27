@@ -16,7 +16,7 @@ use crate::output::OutputViewer;
 use crate::text::{shorten, single_line};
 use crate::theme::{
     ACCENT, ERROR, MAIN_AGENT, MAX_DRAFT_ROWS, MODEL, MUTED, WARNING, composer_padding, emphasis,
-    focused_row, panel, panel_padding, session_area, surface,
+    focused_row, padded_area, panel, panel_padding, session_area, surface,
 };
 
 mod activity;
@@ -31,7 +31,7 @@ mod model_review;
 mod questions;
 mod rewind_picker;
 pub(crate) mod sidebar;
-pub(crate) mod transcript_body;
+mod transcript_body;
 pub(crate) use activity::{ActivityClock, ActivityFrame};
 
 const MAX_BANNER_ROWS: u16 = 5;
@@ -44,11 +44,12 @@ const COMPOSER_SPACE_WIDTH: usize = 42;
 #[cfg(test)]
 pub(crate) fn render(frame: &mut Frame<'_>, app: &mut App) {
     let activity = ActivityFrame::test_frame(app, None);
-    render_at(frame, app, activity);
+    render_at(frame, frame.area(), app, activity);
 }
 
 pub(crate) fn render_at(
     frame: &mut Frame<'_>,
+    area: Rect,
     app: &mut App,
     activity_frame: ActivityFrame,
 ) -> bool {
@@ -60,7 +61,7 @@ pub(crate) fn render_at(
             editor.render(frame);
             return false;
         }
-        let animate = render_workspace(frame, frame.area(), app, activity_frame);
+        let animate = render_workspace(frame, area, app, activity_frame);
         if let Some(editor) = &mut app.model_editor {
             let backdrop = frame.area();
             frame.buffer_mut().set_style(
@@ -76,7 +77,7 @@ pub(crate) fn render_at(
     })
 }
 
-pub(crate) fn render_workspace(
+fn render_workspace(
     frame: &mut Frame<'_>,
     outer: Rect,
     app: &mut App,
@@ -100,14 +101,6 @@ pub(crate) fn render_workspace(
         repair.render(frame);
         return false;
     }
-    // Comparing layouts may hide the sidebar or narrow the conversation.
-    // Keep the live lab controls in the same columns throughout.
-    #[cfg(feature = "ui-lab")]
-    let outer = if let Some(lab) = &mut app.lab {
-        lab.live_header(frame, outer)
-    } else {
-        outer
-    };
     let outer = sidebar::render(frame, outer, app);
     app.contextual_hits.clear();
     app.recipient_area = Rect::ZERO;
@@ -126,19 +119,17 @@ pub(crate) fn render_workspace(
         return false;
     }
     let area = session_area(outer);
-    #[cfg(feature = "ui-lab")]
-    let area = app
-        .lab
-        .as_ref()
-        .map_or(area, |lab| lab.workspace_area(area));
     let width = usize::from(area.width);
+    // The footer can use the full pane for configured fields and service controls.
+    let footer_area = padded_area(outer);
+    let footer_width = usize::from(footer_area.width);
     let footer = app.displayed_statusline().render_rows(
         app,
-        width,
+        footer_width,
         area.height,
         activity_frame.agent_activity(app),
     );
-    let focused_hint = contextual::focused_hint(app, width);
+    let focused_hint = contextual::focused_hint(app, footer_width);
     let status_height = focused_hint.as_ref().map_or(footer.len() as u16, |_| 2);
     let status_gap = u16::from(status_height > 0 && area.height >= FOOTER_SPACE_HEIGHT);
     let below_editor = status_height + status_gap;
@@ -157,8 +148,6 @@ pub(crate) fn render_workspace(
     let anchored = app.modal.as_ref().is_some_and(Modal::composer_anchored);
     let browsing_edits = app.pane().transcript.browsing_edits();
     let focused = unobstructed && app.composer_focused() && !browsing_edits;
-    #[cfg(feature = "ui-lab")]
-    let focused = focused && app.lab.as_ref().and_then(|lab| lab.editing) != Some(false);
     let composer_edge = if app.is_subagent() {
         MODEL
     } else if focused || anchored {
@@ -226,14 +215,6 @@ pub(crate) fn render_workspace(
             && content_width >= COMPOSER_SPACE_WIDTH,
     );
     let draft_limit = usize::from(editor_limit - heading_rows - heading_gap).min(MAX_DRAFT_ROWS);
-    #[cfg(feature = "ui-lab")]
-    let replay = app
-        .lab
-        .as_ref()
-        .filter(|_| heading_rows > 0 && draft_limit > 0)
-        .and_then(|lab| lab.replay_composer(app, content_width));
-    #[cfg(feature = "ui-lab")]
-    let content_width = content_width - replay.as_ref().map_or(0, |c| c.prefix());
     let draft = (draft_limit > 0).then(|| app.pane_mut().draft.project(content_width, draft_limit));
     let editor_height = padding_rows
         + heading_rows
@@ -291,6 +272,11 @@ pub(crate) fn render_workspace(
         Constraint::Length(status_height),
     ])
     .areas(area);
+    let status = Rect {
+        x: footer_area.x,
+        width: footer_area.width,
+        ..status
+    };
     let dock_area = if gap.height > 0 {
         gap
     } else {
@@ -404,21 +390,7 @@ pub(crate) fn render_workspace(
         Constraint::Min(0),
     ])
     .areas(composer.inner(editor));
-    #[cfg(feature = "ui-lab")]
-    let replay_input = replay.is_some();
-    #[cfg(not(feature = "ui-lab"))]
-    let replay_input = false;
-    #[cfg(feature = "ui-lab")]
-    let (heading, inner) = if let Some(composer) = replay {
-        let mut draft = inner;
-        app.recipient_area = composer.draw(frame, editor, heading, &mut draft);
-        (Rect::ZERO, draft)
-    } else {
-        (heading, inner)
-    };
-    if !replay_input {
-        frame.render_widget(composer, editor);
-    }
+    frame.render_widget(composer, editor);
     app.editor_width = content_width.max(1);
     app.composer_area = inner;
     let activity_visible =
@@ -477,19 +449,6 @@ pub(crate) fn render_workspace(
         let pane = app.pane();
         let placeholder =
             (unobstructed && !browsing_edits && pane.draft.text().is_empty()).then(|| {
-                #[cfg(feature = "ui-lab")]
-                if let Some(editing) = app.lab.as_ref().and_then(|lab| lab.editing) {
-                    return shorten(
-                        if editing {
-                            ui().lab_type()
-                        } else if replay_input {
-                            ui().lab_compose()
-                        } else {
-                            ui().lab_draft()
-                        },
-                        content_width,
-                    );
-                }
                 if app.setup_required {
                     return shorten(ui().hint_setup(), content_width);
                 }
@@ -635,14 +594,6 @@ fn render_transcript(
             .iter()
             .map(|agent| (agent.address, agent.status, agent.preview)),
     );
-    #[cfg(feature = "ui-lab")]
-    if let Some(lab) = &mut app.lab
-        && lab.draw_live(frame, body, transcript, &app.active, question)
-    {
-        let messages = header::render_session(frame, header, app, true, None);
-        app.text_selection.set_messages_area(messages);
-        return (body, Vec::new(), None);
-    }
     let mut view = transcript.project_with_panel(width, height, question);
     let dock = dock_width
         .and_then(|width| transcript.turn_dock_unless_visible(width, &view.visible_turn_summaries));
@@ -888,7 +839,7 @@ fn render_modal(
     let modal = app.modal.as_mut()?;
     let rows = match modal {
         Modal::Help(guide) => return Some(guide.render(frame, outer)),
-        Modal::Output(viewer) => return Some(render_output(frame, session_area(outer), viewer)),
+        Modal::Output(viewer) => return Some(render_output(frame, padded_area(outer), viewer)),
         Modal::Jobs => return Some(background::preview(frame, outer, editor, text_x, app)),
         Modal::Language(_) | Modal::ExitConfirmation | Modal::SendRouteConfirmation(_) => {
             return composer_panel::render(frame, editor, text_x, app);
@@ -1342,7 +1293,7 @@ fn render_editor(
     render_editor_view(frame, area, view, focused, placeholder);
 }
 
-pub(crate) fn composer_block(area: Rect, edge: ratatui::style::Color) -> Block<'static> {
+fn composer_block(area: Rect, edge: ratatui::style::Color) -> Block<'static> {
     let mut composer = Block::new().style(surface());
     if area.width >= 4 {
         composer = composer
@@ -1353,7 +1304,7 @@ pub(crate) fn composer_block(area: Rect, edge: ratatui::style::Color) -> Block<'
     composer
 }
 
-pub(crate) fn render_editor_view(
+fn render_editor_view(
     frame: &mut Frame<'_>,
     area: Rect,
     view: EditorView,

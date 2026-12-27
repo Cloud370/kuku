@@ -36,7 +36,7 @@ fn activity_screen(app: &mut App, width: u16, height: u16, step: Option<u128>) -
     let mut visible = false;
     let activity = ActivityFrame::test_frame(app, step);
     terminal
-        .draw(|frame| visible = render_at(frame, app, activity))
+        .draw(|frame| visible = render_at(frame, frame.area(), app, activity))
         .unwrap();
     let text = buffer_rows(terminal.backend().buffer())
         .collect::<Vec<_>>()

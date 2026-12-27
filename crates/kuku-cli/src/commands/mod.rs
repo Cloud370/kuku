@@ -30,21 +30,12 @@ pub fn exit_status(error: &(dyn std::error::Error + 'static)) -> i32 {
 pub async fn dispatch(command: Command, target: &ConnectionArgs) -> CliResult {
     match command {
         #[cfg(feature = "ui-lab")]
-        Command::Lab {
-            live,
-            scene,
-            frame,
-            style,
-        } => {
-            kuku_tui::run_lab(
-                target.options(),
-                kuku_server::BUILD_VERSION,
-                live,
-                scene.as_deref(),
-                frame,
-                style,
-            )
-            .await?;
+        Command::Lab { record, replay } => {
+            if let Some(path) = replay {
+                kuku_tui::replay(&path)?;
+            } else if let Some(path) = record {
+                kuku_tui::record(target.options(), kuku_server::BUILD_VERSION, &path).await?;
+            }
             Ok(())
         }
         Command::Run(args) => run::run(args, target).await,

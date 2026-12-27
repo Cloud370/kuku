@@ -171,9 +171,19 @@ fn spacious_composer_and_picker_use_responsive_insets() {
     let mut compact = Terminal::new(TestBackend::new(44, 12)).unwrap();
     let wide_frame = wide.draw(|frame| render(frame, &mut app)).unwrap();
     let (wide_x, wide_y) = cell(wide_frame.buffer, "甲");
-    assert_eq!(wide_x, 6);
-    assert_eq!("│", wide_frame.buffer[(3, wide_y)].symbol());
-    assert_eq!(crate::theme::INPUT, wide_frame.buffer[(220, wide_y)].bg);
+    let session = crate::theme::session_area(wide_frame.buffer.area);
+    assert_eq!(session.width, 114);
+    assert_eq!(session.x, wide_frame.buffer.area.right() - session.right());
+    assert_eq!(wide_x, session.x + 3);
+    assert_eq!("│", wide_frame.buffer[(session.x, wide_y)].symbol());
+    assert_eq!(
+        crate::theme::INPUT,
+        wide_frame.buffer[(session.right() - 1, wide_y)].bg
+    );
+    assert_eq!(
+        Color::Reset,
+        wide_frame.buffer[(session.right(), wide_y)].bg
+    );
     assert_eq!(
         wide_frame.buffer[(wide_x, wide_y + 1)].bg,
         crate::theme::INPUT
@@ -191,9 +201,43 @@ fn spacious_composer_and_picker_use_responsive_insets() {
     app.picker(PickerKind::Commands, Choice::commands());
     let frame = wide.draw(|frame| render(frame, &mut app)).unwrap();
     let (x, y) = cell(frame.buffer, "›");
+    assert_eq!(x + 1, wide_x);
     assert_ne!(frame.buffer[(x, y)].bg, frame.buffer[(x - 1, y)].bg);
     assert!(!frame.buffer[(x, y)].modifier.contains(Modifier::DIM));
     assert!(!frame.buffer[(0, 0)].modifier.contains(Modifier::DIM));
+}
+
+#[test]
+fn wide_session_centers_next_to_the_sidebar_and_keeps_messages_clickable() {
+    let mut app = app();
+    app.sidebar.show = Some(true);
+    app.pane_mut().draft.insert("draft");
+    app.pane_mut().transcript.apply(
+        serde_json::from_value(json!({
+            "id": 1, "agent": "main", "type": "user", "source": {"kind": "user"},
+            "turn": 1, "text": "First prompt"
+        }))
+        .unwrap(),
+        None,
+    );
+    let mut terminal = Terminal::new(TestBackend::new(223, 32)).unwrap();
+    let buffer = terminal
+        .draw(|frame| render(frame, &mut app))
+        .unwrap()
+        .buffer;
+    let (x, y) = text_position(buffer, "draft");
+    let sidebar = (0..buffer.area.width)
+        .find(|&column| buffer[(column, y)].bg == crate::theme::SIDEBAR)
+        .unwrap();
+    let left = x - 3;
+    assert_eq!(left, (sidebar - 114) / 2);
+    assert_eq!(text_position(buffer, "First prompt").0, left + 2);
+    assert_eq!(app.transcript_area.0, 114);
+    click(&mut app, buffer, text_position(buffer, "Messages"));
+    assert!(
+        matches!(&app.modal, Some(crate::app::Modal::Picker(p)) if p.kind == PickerKind::Messages)
+    );
+    assert_eq!(app.pane().draft.text(), "draft");
 }
 
 #[test]

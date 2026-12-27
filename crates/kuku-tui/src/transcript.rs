@@ -13,8 +13,6 @@ mod compaction;
 mod details;
 mod history;
 mod job;
-#[cfg(feature = "ui-lab")]
-pub(crate) mod lab;
 mod message;
 mod messages;
 mod notes;

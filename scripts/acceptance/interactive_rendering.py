@@ -18,110 +18,70 @@ from interactive_responses import responses_reasoning
 
 
 def ui_lab(client):
-    """Check the opt-in binary against a controlled provider, including an in-flight reply."""
+    """Record a real Session and replay its tool and streamed reply without the service."""
+    client.env.update(LANGUAGE="en", LC_ALL="en_US.UTF-8", LANG="en_US.UTF-8")
     workspace = client.workspace("work-lab")
-    with client.terminal(workspace, "lab", "--scene", "review", "--style", "2") as terminal:
-        terminal.request("resize", rows=46, cols=154)
-        terminal.expect("run_js", also=("tools.search_text", "read_output", "review"))
-        terminal.press("p")
-        compare = terminal.expect("海盐", also=("石墨", "read_output"))["screen"]
-        assert compare.count("定位耗时断言") == 2, compare
-        terminal.press("t2")
-        terminal.expect("石墨", also=("tools.search_text",))
-        terminal.press("\x1b[20~")
-        terminal.expect("› 命令与脚本", also=("Enter 采用",))
-        terminal.press("\x1b[D\r")
-        # Wait until the conversation has replaced the inline script preview.
-        screen = terminal.expect("provide exactly one", also=("运行报告测试",),
-                                 absent=("tools.search_text", "test_parse ... ok"))["screen"]
-        def line_of(screen, marker):
-            return next(i for i, line in enumerate(screen.splitlines()) if marker in line)
+    recording = client.directory / "session.jsonl"
+    note = workspace / "sample.txt"
+    prompt, draft = "Save a sample note", "unsent private draft"
+    first, last = "Midstream text", "Final marker."
+    with client.terminal(workspace) as sender:
+        sender.expect("Ready")
+        sender.submit(prompt)
+        opening = client.provider.next(prompt)
+        # Attach a second client mid-turn, as a developer would with /resume.
+        with client.terminal(workspace, "lab", "--record", recording) as terminal:
+            terminal.request("resize", cols=164, rows=46)
+            terminal.resume(prompt)
+            terminal.expect(prompt, also=("Recording", "No jobs in this session"), absent=("New session",))
+            opening.tool("write_file", "save-note", path=note.name, content="sample")
+            call = client.provider.next("save-note")
+            call.tool_result("save-note")
+            assert note.read_text(encoding="utf-8") == "sample"
+            with call.streaming_text(first, "\n\n" + last):
+                terminal.expect(first, also=("Recording", note.name), absent=(last,))
+                terminal.type(draft)
+                # Leave a visible interval for the replay controls, even on slower PTYs.
+                client.provider.assert_idle(1.5)
+            terminal.expect(last, state="Finished", also=(draft,))
+            snapshot = client.snapshot(workspace, client.session(workspace))
+            assert snapshot["last_output"].strip() == first + "\n\n" + last
+            terminal.press("\x03")
+            terminal.exit_cleanly()
+        sender.expect(last, state="Finished")
+        sender.exit_cleanly()
 
-        terminal.click_text(screen, "run_js")
-        detail = terminal.expect("matches.output_ref", also=("provide exactly one", "试写消息"))["screen"]
-        for marker in ("定位耗时断言", "试写消息"):
-            assert line_of(screen, marker) == line_of(detail, marker), detail
-        for label in ("定位耗时断言", "部分完成", "provide exactly one"):
-            assert detail.count(label) == 1, detail
-        assert line_of(detail, "provide exactly one") < line_of(detail, "tools.search_text")
-        terminal.press("\r")
-        closed = terminal.expect("provide exactly one", absent=("matches.output_ref",))["screen"]
-        assert line_of(screen, "定位耗时断言") == line_of(closed, "定位耗时断言")
-        terminal.click_text(closed, "按用例汇总失败项")
-        second = terminal.expect("tools.read_file", absent=("matches.output_ref",))["screen"]
-        terminal.click_text(second, "定位耗时断言")
-        both = terminal.expect("matches.output_ref", also=('"total"',))["screen"]
-        assert line_of(second, "定位耗时断言") == line_of(both, "定位耗时断言")
-        # Opening both scripts keeps the header pinned, pushing the second source below row 46.
-        terminal.request("resize", rows=55, cols=154)
-        both = terminal.expect("matches.output_ref", also=("tools.read_file",))["screen"]
-        assert line_of(both, '"total"') < line_of(both, "tools.read_file")
-        terminal.click_text(both, "试写消息")
-        terminal.expect("Enter 换行")
-        terminal.type("offline i/q 321")
-        terminal.press("\x1b")
-        terminal.expect("offline i/q 321", absent=("Enter 换行",))
-        terminal.press("/stream\r")
-        terminal.expect("DictReader")
-        terminal.press("r ")
-        terminal.expect("帧 1/", absent=("DictReader",))
-        terminal.press("]")
-        terminal.expect("帧 2/", also=("stream",))
-        terminal.exit_cleanly("q")
-    with client.terminal(workspace, "lab", "--scene", "review", "--style", "4") as terminal:
-        terminal.request("resize", rows=55, cols=165)
-        compact = terminal.expect(
-            "离线回放 · 专注", also=("3 次工具调用", "失败 · exit 1", "部分完成", "2 次工具调用"),
-            absent=("provide exactly one", "@audit"),
-        )["screen"]
-        terminal.click_text(compact, "定位耗时断言")
-        expanded = terminal.expect("matches.output_ref", also=("provide exactly one",))["screen"]
-        assert line_of(compact, "定位耗时断言") == line_of(expanded, "定位耗时断言")
-        assert expanded.count("provide exactly one") == 1
-        terminal.click_text(expanded, "F6 侧栏")
-        terminal.expect("@audit", also=("matches.output_ref",))
-        terminal.exit_cleanly("q")
-    assert not client.discovery.exists(), "offline replay started a managed service"
-    client.provider.assert_idle(0.15)
-    prompt = "Check the lab preview"
-    draft = "keep 1234 in the editor"
-    first, last = "## First marker\n\nMidstream text", "\n\nFinal marker."
-    with client.terminal(workspace, "lab", "--live") as terminal:
-        terminal.request("resize", rows=38, cols=128)
-        terminal.expect("Ready", also=("UI LAB", "Live", "F9 Compare styles", "Conversation"))
-        terminal.submit(prompt)
-        (workspace / "tests.csv").write_text("name,status,ms\nretry,failed,600\n", encoding="utf-8")
-        client.provider.next(prompt).tool(
-            "run_js", "lab-script", title="Check the sample",
-            code='const file = await tools.read_file({path:"tests.csv"});\n'
-                 'if (file.status !== "ok") throw new Error(file.error);\n'
-                 'return {failed: file.result.raw_text.split("\\n")[1]};',
-        )
-        call = client.provider.next("lab-script").expect_tool_output("lab-script", "retry,failed,600")
-        with call.streaming_text(first, last):
-            terminal.expect("Midstream text")
-            terminal.press("\x1bo")
-            terminal.expect("tools.read_file", also=("tests.csv", "retry,failed,600"))
-            terminal.press("\x1bc")
-            terminal.expect("Alt+C Graphite", also=("Midstream text",))
-            terminal.press("\x1bt")
-            terminal.expect("Alt+T Light", also=("Midstream text",))
-            terminal.type(draft)
-            terminal.press("\x1b[20~")
-            for name in ("Commands and scripts", "Fold routine steps", "Focus", "Current client"):
-                terminal.press("\x1b[C")
-                terminal.expect("› " + name, also=(draft, "Midstream text"))
-            terminal.press("\r")
-            terminal.expect("Current client", also=(draft, "Midstream text", "F9 Compare styles"))
-            client.provider.assert_idle(0.15)
-        terminal.expect("Final marker.", state="Finished", also=(draft,))
-        terminal.press("\x1b[20~\x1b[C\r")
-        screen = terminal.expect("Conversation", also=("F9 Compare styles", "Final marker.", draft))["screen"]
-        assert screen.count("Final marker.") == 1, screen
-        assert client.snapshot(workspace, client.session(workspace))["last_output"].strip() == first + last
-        terminal.press("\x03")
-        terminal.exit_cleanly()
-    client.provider.assert_idle(0.15)
+    saved = recording.read_bytes()
+    assert saved and draft.encode() not in saved, "Recording missing or contains an unsent draft"
+    assert client.connection()["token"].encode() not in saved, "Recording contains the service token"
+    if os.name == "posix":
+        assert recording.stat().st_mode & 0o077 == 0, "Recording is accessible to other users"
+    with client.terminal(workspace, "lab", "--record", recording) as terminal:
+        eventually("refusal to overwrite a recording",
+                   lambda: terminal.request("screen")["exit_code"] not in (None, 0))
+    assert recording.read_bytes() == saved, "Recording was overwritten"
+
+    client.stop()
+    note.unlink()
+    (client.home / "config.toml").write_text("[invalid", encoding="utf-8")
+    with client.terminal(workspace, "lab", "--replay", recording, confirm_permissions=False) as terminal:
+        terminal.request("resize", cols=164, rows=46)
+        terminal.expect(first, also=("Replay", prompt, note.name, "No jobs in this session"), absent=(last, draft))
+        terminal.press(" ")
+        terminal.press("xyz123\r")
+        # Remain on the partial reply past the recorded gap, ignoring normal input.
+        client.provider.assert_idle(2.5)
+        terminal.expect(first, absent=(last, draft, "xyz123"))
+        terminal.press(" ")
+        terminal.expect(last, also=("Replay", first), absent=(draft, "xyz123"))
+        terminal.press("r")
+        terminal.expect(first, also=("Replay",), absent=(last,))
+        terminal.expect(last)
+        terminal.exit_cleanly("\x1b")
+    assert not client.discovery.exists(), "Replay started a managed service"
+    assert not note.exists(), "Replay executed a recorded tool"
+    assert recording.read_bytes() == saved, "Replay modified the recording"
+    client.provider.assert_idle()
 
 
 def select_message_action(terminal, screen, action):
@@ -573,11 +533,14 @@ def targeted_delegation(client):
                     return False
                 pane = len(agent.partition("│")[0]) if "│" in agent else columns
                 gutter = 1 if pane < 72 else 2 if pane < 110 else 3
-                transcript_width = pane - 2 * gutter
-                return (agent.index("╭") == gutter
-                        and agent.index("→") == gutter + transcript_width - 3
-                        and code.index("╭") == gutter + 2
-                        and code.index("╮") == gutter + transcript_width - 3)
+                # Center 110 text columns plus the two-column guides on either side.
+                transcript_width = min(pane - 2 * gutter, 114)
+                left = (pane - transcript_width) // 2
+                right = left + transcript_width - 3
+                return (agent.index("╭") == left
+                        and agent.index("→") == right
+                        and code.index("╭") == left + 2
+                        and code.index("╮") == right)
             try:
                 eventually(f"Agent card and code block align at {columns} columns", aligned_cards)
             except AssertionError as error:

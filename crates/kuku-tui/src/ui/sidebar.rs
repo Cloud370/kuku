@@ -283,9 +283,6 @@ impl App {
 pub(super) fn render(frame: &mut Frame<'_>, screen: Rect, app: &mut App) -> Rect {
     let focused = matches!(app.modal, Some(Modal::Jobs));
     let auto_show = screen.width >= 116;
-    #[cfg(feature = "ui-lab")]
-    let auto_show = !app.focus_layout()
-        && (auto_show || app.lab.as_ref().is_some_and(|lab| lab.editing.is_some()));
     let visible =
         app.sidebar.show.unwrap_or(auto_show || focused) && !(focused && app.background.zoom);
     let main = app.sidebar.layout(screen, focused, visible);
@@ -481,6 +478,14 @@ fn agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 fn jobs(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
     let t = ui();
     let b = &app.background;
+    #[cfg(feature = "ui-lab")]
+    if app.replay_time.is_some() && b.fetched_at.is_none() {
+        frame.render_widget(
+            Line::styled(t.lab_no_jobs(), Style::new().fg(MUTED)),
+            row(area, 0),
+        );
+        return;
+    }
     let width = usize::from(area.width);
     let count = b.matching().count();
     let running = b

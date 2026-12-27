@@ -263,7 +263,7 @@ input = "#323f4a"
 selection = "#405969"
 ```
 
-Restart the TUI to apply file edits. Use `dark` (Sea Salt) or `light`. Depth accepts `auto`, `rgb`, `256`, `16` or `mono` as a string. Automatic selection follows the terminal's [color signals](environment-variables.md#runtime-variables). RGB applies `#RRGGBB` overrides directly. The 256-color renderer maps them to nearby colors. Basic ANSI and monochrome use terminal-safe roles and retain focus and status markers.
+Restart the TUI to apply file edits. Use `dark` or `light` for the two Ink palettes. Depth accepts `auto`, `rgb`, `256`, `16` or `mono` as a string. Automatic selection follows the terminal's [color signals](environment-variables.md#runtime-variables). RGB applies `#RRGGBB` overrides directly. The 256-color renderer maps them to nearby colors. Basic ANSI and monochrome use terminal-safe roles and retain focus and status markers.
 
 Available color names are `background`, `text`, `muted`, `accent`, `input`, `agent_header`, `panel`, `sidebar`, `jobs`, `selection`, `border`, `turn`, `surface`, `success`, `warning`, `error`, `model`, `agent`, `activity`, `execution`, `thinking`, `usage`, `user`, `assistant`, `inline_code`, `emphasis`, `code_background`, `code`, `comment`, `keyword`, `string`, `literal`, `field`, `read`, `execute` and `edit`. Omit `theme.colors` to use the selected theme unchanged.
 

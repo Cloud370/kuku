@@ -187,59 +187,87 @@ fn apply_update(
     paint.request(!delta);
 }
 
+/// Only the event source and the clock differ from an ordinary workspace.
+/// No connection, effect executor, preferences or input dispatcher exists here.
 #[cfg(feature = "ui-lab")]
-/// Compare the same presentations against local examples or an explicitly chosen live connection.
-pub async fn run_lab(
-    options: ConnectionOptions,
-    build: &'static str,
-    live: bool,
-    scene: Option<&str>,
-    frame: Option<usize>,
-    style: u8,
-) -> io::Result<()> {
-    use crate::transcript::lab::{Lab, WorkspaceView};
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            ui().service_terminal(),
-        ));
-    }
-    if live {
-        let mut app = connected_app(&options);
-        app.lab = Some(WorkspaceView::live(style));
-        return run_session(app, options, build).await;
-    }
-    // No Jobs, preferences, connection or effect dispatch in the replay loop.
-    let mut lab = Lab::new(scene, frame, style)?;
-    let mut screen = Screen::new(Address::main(String::new()))?;
+pub(crate) fn replay(path: &std::path::Path) -> io::Result<()> {
+    let mut terminal = Screen::new(Address::main(String::new()))?;
     let mut resized = false;
-    loop {
-        if resized {
-            let size = screen.terminal.size()?;
-            screen.terminal.resize(size.into())?;
-            screen.wide_cells.spans.clear();
-            resized = false;
+    'restart: loop {
+        let mut reader = crate::recording::Replay::open(path)?;
+        let mut next = reader.next_frame()?;
+        if next.is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, ui().lab_empty()));
         }
-        let rendered = screen.terminal.draw(|frame| {
-            lab.draw_sample(frame);
-            screen.wide_cells.repair(frame.buffer_mut());
-        })?;
-        if let Some(wait) = lab.next_frame()
-            && !event::poll(wait)?
-        {
-            lab.advance();
-            continue;
-        }
-        let input = event::read()?;
-        resized |= matches!(input, Event::Resize(..));
-        if !lab.input(&input, rendered.buffer) {
-            return Ok(());
+        let mut app = App::with_session(Default::default(), None, String::new());
+        let mut clock = ActivityClock::default();
+        let start = Instant::now();
+        let mut wall_start = SystemTime::now();
+        let mut elapsed = Duration::ZERO;
+        let mut paused = false;
+        loop {
+            let before = Instant::now();
+            for _ in 0..UPDATE_BATCH {
+                if paused || next.as_ref().is_none_or(|f| f.at > elapsed) {
+                    break;
+                }
+                let frame = next.take().unwrap();
+                let at = frame.at;
+                if let Some(time) = frame.wall_time() {
+                    wall_start = time.checked_sub(at).unwrap_or(time);
+                }
+                frame.apply(&mut app);
+                clock.observe(&app, start + at);
+                next = reader.next_frame()?;
+            }
+            let locale = app.locale();
+            terminal.notice = Some(if next.is_none() {
+                locale.lab_finished()
+            } else if paused {
+                locale.lab_paused()
+            } else {
+                locale.lab_replay()
+            });
+            let wall = wall_start.checked_add(elapsed).unwrap_or(wall_start);
+            app.replay_time = Some(wall);
+            let activity = clock.sample(&app, start + elapsed, wall);
+            let animate = activity.changes_with_time() || clock.confirming_phase();
+            terminal.draw(&mut app, activity, std::mem::take(&mut resized))?;
+            app.effects.clear();
+
+            // Sleep through quiet periods, and wait for input indefinitely
+            // when paused or finished. Only time spent playing advances events.
+            if !paused && let Some(frame) = &next {
+                let mut delay = frame.at.saturating_sub(elapsed);
+                if !delay.is_zero() {
+                    delay = delay.max(FRAME_INTERVAL);
+                }
+                if animate {
+                    delay = delay.min(ACTIVITY_SAMPLE_INTERVAL);
+                } else if app.next_deadline().is_some() {
+                    delay = delay.min(Duration::from_secs(1));
+                }
+                let ready = event::poll(delay.saturating_sub(before.elapsed()))?;
+                elapsed += before.elapsed();
+                if !ready {
+                    continue;
+                }
+            }
+            match event::read()? {
+                Event::Resize(..) => resized = true,
+                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Ok(());
+                    }
+                    KeyCode::Char('r' | 'R') => continue 'restart,
+                    KeyCode::Char(' ') if next.is_some() => paused = !paused,
+                    _ => {}
+                },
+                _ => {}
+            }
         }
     }
-}
-
-pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::Result<()> {
-    run_session(connected_app(&options), options, build).await
 }
 
 fn connected_app(options: &ConnectionOptions) -> App {
@@ -255,13 +283,20 @@ fn connected_app(options: &ConnectionOptions) -> App {
     app
 }
 
-async fn run_session(
-    mut app: App,
+pub(crate) async fn run(
     options: ConnectionOptions,
     build: &'static str,
+    #[cfg(feature = "ui-lab")] mut recorder: Option<crate::recording::Recorder>,
 ) -> io::Result<()> {
+    let mut app = connected_app(&options);
     let mut jobs = Jobs::new(options, build);
     let mut terminal = Screen::new(app.active.clone())?;
+    #[cfg(feature = "ui-lab")]
+    let mut recording_error = None;
+    #[cfg(feature = "ui-lab")]
+    if recorder.is_some() {
+        terminal.notice = Some(app.locale().lab_recording());
+    }
     #[cfg(not(windows))]
     let mut events = EventStream::new();
     #[cfg(windows)]
@@ -303,10 +338,22 @@ async fn run_session(
             },
             event = jobs.next() => {
                 if let Some(event) = event {
-                    apply_update(&mut app, event, &mut activity, &mut paint);
+                    let mut apply = |update| {
+                        #[cfg(feature = "ui-lab")]
+                        if let Some(writer) = &mut recorder
+                            && let Err(error) = writer.record(&app, &update)
+                        {
+                            // A full recording volume must not interrupt a real Session.
+                            recorder = None;
+                            recording_error = Some(error);
+                            paint.request(true);
+                        }
+                        apply_update(&mut app, update, &mut activity, &mut paint);
+                    };
+                    apply(event);
                     for _ in 1..UPDATE_BATCH {
                         let Some(event) = jobs.try_next() else { break };
-                        apply_update(&mut app, event, &mut activity, &mut paint);
+                        apply(event);
                     }
                 }
             },
@@ -323,6 +370,14 @@ async fn run_session(
                     paint.request(false);
                 }
                 if paint.ready(start) {
+                    #[cfg(feature = "ui-lab")]
+                    if terminal.notice.is_some() {
+                        terminal.notice = Some(if recording_error.is_some() {
+                            app.locale().lab_failed()
+                        } else {
+                            app.locale().lab_recording()
+                        });
+                    }
                     (screen, activity_visible) = terminal.draw(&mut app, frame.clone(), std::mem::take(&mut resized))?;
                     painted_activity = frame;
                     paint.painted(start, Instant::now());
@@ -333,6 +388,16 @@ async fn run_session(
             write_bell(io::stdout().lock())?;
         }
         dispatch(&mut app, &mut jobs, &mut clipboard);
+    }
+    #[cfg(feature = "ui-lab")]
+    {
+        drop(terminal);
+        if let Some(error) = recording_error {
+            return Err(error);
+        }
+        if let Some(writer) = recorder {
+            writer.finish()?;
+        }
     }
     Ok(())
 }
@@ -360,6 +425,8 @@ fn dispatch(app: &mut App, jobs: &mut Jobs, clipboard: &mut Clipboard) {
 struct Screen {
     terminal: Terminal<FrameBackend<Stdout>>,
     painted_target: Address,
+    #[cfg(feature = "ui-lab")]
+    notice: Option<&'static str>,
     wide_cells: WideCells,
     _restore: Restore,
 }
@@ -374,6 +441,8 @@ impl Screen {
         Ok(Self {
             terminal,
             painted_target,
+            #[cfg(feature = "ui-lab")]
+            notice: None,
             wide_cells: WideCells::default(),
             _restore: restore,
         })
@@ -410,15 +479,26 @@ impl Screen {
         let mut activity_visible = false;
         let wide_cells = &mut self.wide_cells;
         let frame = self.terminal.draw(|frame| {
-            activity_visible = ui::render_at(frame, app, activity);
-            let palette = &app.palette;
+            let area = frame.area();
             #[cfg(feature = "ui-lab")]
-            let palette = app
-                .lab
-                .as_deref()
-                .and_then(crate::transcript::lab::WorkspaceView::live_palette)
-                .unwrap_or(palette);
-            palette.apply(frame.buffer_mut());
+            let area = if let Some(notice) = self.notice
+                && area.height > 1
+                && app.model_editor.is_none()
+            {
+                let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+                frame.render_widget(
+                    ratatui::text::Line::styled(notice, crate::theme::panel()),
+                    footer,
+                );
+                Rect {
+                    height: area.height - 1,
+                    ..area
+                }
+            } else {
+                area
+            };
+            activity_visible = ui::render_at(frame, area, app, activity);
+            app.palette.apply(frame.buffer_mut());
             wide_cells.repair(frame.buffer_mut());
         })?;
         Ok((frame, activity_visible))

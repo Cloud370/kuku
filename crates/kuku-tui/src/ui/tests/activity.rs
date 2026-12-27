@@ -119,7 +119,7 @@ fn attached_activity_keeps_clock_tokens_and_draft_fixed_across_phases() {
         let activity = clock.sample(app, first + passed, wall + passed);
         terminal
             .draw(|frame| {
-                render_at(frame, app, activity);
+                render_at(frame, frame.area(), app, activity);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();

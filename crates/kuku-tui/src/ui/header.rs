@@ -24,10 +24,6 @@ const SESSION_PREFIX_WIDTH: usize = 39;
 const TITLE_RESERVE: usize = 9;
 
 pub(super) fn session_rows(app: &App, height: u16) -> u16 {
-    #[cfg(feature = "ui-lab")]
-    if app.focus_layout() && !app.is_subagent() {
-        return 1 + u16::from(height >= 22);
-    }
     1 + u16::from(height >= 5 && app.visible_recipient().is_some())
 }
 
@@ -38,10 +34,6 @@ pub(super) fn render_session(
     following: bool,
     tool_hint: Option<&str>,
 ) -> Option<Rect> {
-    #[cfg(feature = "ui-lab")]
-    if app.focus_layout() && !app.is_subagent() {
-        return focus_header(frame, area, app);
-    }
     let mut recipient = app.visible_recipient().map(single_line);
     if area.height > 1 {
         if let Some(name) = recipient.take() {
@@ -141,63 +133,11 @@ pub(super) fn render_session(
     frame.render_widget(Paragraph::new(line), title_area);
     if let Some(messages_area) = messages_area {
         frame.render_widget(
-            Paragraph::new(Span::styled(messages_label, emphasis(ACCENT))),
+            Paragraph::new(Span::styled(messages_label, Style::new().fg(MUTED))),
             messages_area,
         );
     }
     messages_area
-}
-
-#[cfg(feature = "ui-lab")]
-fn focus_header(frame: &mut Frame<'_>, area: Rect, app: &App) -> Option<Rect> {
-    if area.is_empty() {
-        return None;
-    }
-    let inset = u16::from(area.width >= 32) * 2;
-    let row = Rect::new(area.x + inset, area.bottom() - 1, area.width - 2 * inset, 1);
-    let mut line = wordmark(row.width >= 24);
-    let messages = ui().shell_messages();
-    let mut available = usize::from(row.width);
-    let target = (row.width >= 32).then(|| {
-        available = available.saturating_sub(messages.width() + 3);
-        let width = messages.width() as u16;
-        let hit = Rect::new(row.right() - width, row.y, width, 1);
-        frame.render_widget(Line::styled(messages, Style::new().fg(MUTED)), hit);
-        hit
-    });
-    let muted = Style::new().fg(MUTED);
-    if available >= 50
-        && let Some(path) = app.workspace.file_name()
-    {
-        let name = single_line(&path.to_string_lossy());
-        line.push_span(Span::styled(
-            format!("   {}  /", shorten_middle(&name, 20)),
-            muted,
-        ));
-    }
-    let title = if app.pane().title.is_empty() {
-        &app.active.session
-    } else {
-        &app.pane().title
-    };
-    let room = available.saturating_sub(line.width() + 2);
-    if room > 0 {
-        line.push_span(Span::styled(
-            format!("  {}", shorten(&single_line(title), room)),
-            emphasis(Color::Reset),
-        ));
-    }
-    if app.agent_count() > 1 {
-        let count = ui().tool_agents(app.agent_count());
-        if let Some(gap) = available
-            .checked_sub(line.width() + count.width())
-            .filter(|g| *g >= 3)
-        {
-            line.push_span(Span::styled(format!("{}{count}", " ".repeat(gap)), muted));
-        }
-    }
-    frame.render_widget(line, row);
-    target
 }
 
 fn render_agent(frame: &mut Frame<'_>, area: Rect, name: &str, app: &App) {

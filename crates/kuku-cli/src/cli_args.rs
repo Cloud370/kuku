@@ -96,21 +96,20 @@ impl ConnectionArgs {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Preview TUI components, replay a conversation or open a live client
+    /// Record a live TUI session or replay a recording offline
     #[cfg(feature = "ui-lab")]
     Lab {
-        /// Use the real service and model instead of offline samples
-        #[arg(long, conflicts_with_all = ["scene","frame"])]
-        live: bool,
-        /// Open a component or conversation by its catalog ID
-        #[arg(long)]
-        scene: Option<String>,
-        /// Stop at a one-based frame for repeatable visual checks
-        #[arg(long)]
-        frame: Option<usize>,
-        /// Start in conversation (1), show commands (2), fold routine steps (3), focus (4) or use the current client (0)
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(0..=4))]
-        style: u8,
+        /// Open the real client and save observed conversation data to a new private file
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with = "replay",
+            required_unless_present = "replay"
+        )]
+        record: Option<PathBuf>,
+        /// Play a local recording without connecting or running tools
+        #[arg(long, value_name = "FILE", required_unless_present = "record")]
+        replay: Option<PathBuf>,
     },
     /// Execute an agent task (non-interactive)
     Run(RunArgs),

@@ -36,10 +36,10 @@ TOOL_PROGRAM = f"./fixture-command{EXE}"
 
 
 def is_composer_heading(line):
-    activity = r"(?:[\u2800-\u28ff]{2}|[↑…◇↓↳✓])\s+\S"
-    # A blank transcript can put the sidebar divider first on the row.
+    # Centering changes the left margin. Exclude sidebar children (↳ @name) by content.
+    activity = r"(?:[\u2800-\u28ff]{2}|[↑…◇↓✓]|↳(?!\s+@))\s+\S"
     recipient = r"(?:(?:Send to|To) [^▾]+ ▾\s+)?"
-    return bool(re.match(r"^ {0,3}[│┃]\s+" + recipient + activity, line))
+    return bool(re.match(r"^ *[│┃]\s+" + recipient + activity, line))
 
 
 def cleanup_path(path):

@@ -12,7 +12,7 @@ Use controlled provider fixtures for routine development and CI. Use [live provi
 | Rust behavior and public contracts | `python3 scripts/acceptance/run.py contract --since HEAD` |
 | Provider encoding, streaming, replay, or settings | `python3 scripts/acceptance/run.py protocol` |
 | Rust changes ready for integration | `python3 scripts/acceptance/run.py integration --since origin/main` |
-| Interactive components, transcript layout, colors or tool presentation | [TUI lab](testing-advanced.md#tui-lab) |
+| Interactive components, transcript layout, colors or tool presentation | [TUI recording and replay](testing-advanced.md#tui-recording-and-replay) |
 | TUI input, Session navigation, service discovery, embedded browser, or packaging | [Installed client acceptance](#installed-client-acceptance) |
 | Acceptance runner or fixture tooling | `python3 -m unittest discover -s scripts/acceptance -p 'test_*.py'` |
 

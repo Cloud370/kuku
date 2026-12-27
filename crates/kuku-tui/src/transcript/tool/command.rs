@@ -631,24 +631,6 @@ impl Tool {
         ui().tool_command()
     }
 
-    #[cfg(feature = "ui-lab")]
-    pub(in crate::transcript) fn program_preview(&self) -> Option<String> {
-        let command = self.state.outcome()?.command_preview.as_ref()?;
-        let CommandInvocation::Program { program, args } = &command.facts.invocation else {
-            return None;
-        };
-        let mut line = display_argument(program);
-        for arg in args {
-            if line.len() > MAX_DETAIL_BYTES {
-                line.push('…');
-                break;
-            }
-            line.push(' ');
-            line.push_str(&display_argument(arg));
-        }
-        Some(line)
-    }
-
     pub(in crate::transcript) fn command_activity_title(&self) -> &str {
         if !self.request_title.is_empty() {
             return &self.request_title;

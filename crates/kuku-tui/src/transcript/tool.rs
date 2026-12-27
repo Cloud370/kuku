@@ -22,8 +22,6 @@ mod activity;
 mod command;
 pub(crate) use command::render_invocation;
 mod file_change;
-#[cfg(feature = "ui-lab")]
-mod inline;
 mod inspection;
 mod outcome;
 mod script;
@@ -944,11 +942,6 @@ impl Tool {
         } else {
             None
         }
-    }
-
-    #[cfg(feature = "ui-lab")]
-    pub(super) fn script_input(&self) -> (&str, usize) {
-        (&self.script_source, self.script_source_lines)
     }
 
     pub(super) fn activity_target(&self) -> &str {

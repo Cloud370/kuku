@@ -25,6 +25,7 @@ class AcceptanceCaseTests(unittest.TestCase):
     def test_subagent_on_sidebar_does_not_start_the_composer(self):
         from interactive_fixture import is_composer_heading
         self.assertFalse(is_composer_heading(" " * 97 + "│   ↳ @reviewer"))
+        self.assertTrue(is_composer_heading(" " * 32 + "│  Send to writer ▾  ✓  Finished"))
         self.assertTrue(is_composer_heading("   │ ↳  Reading"))
         self.assertTrue(is_composer_heading("   │ Send to reviewer ▾  ✓  Finished"))
         self.assertTrue(is_composer_heading(" │ To audit ▾  ◇  Thinking"))

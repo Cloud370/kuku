@@ -326,6 +326,7 @@ pub struct AgentSummary {
 
 /// State and output recorded when one Agent's turn settles.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 pub struct AgentSettlement {
     /// Status after the turn ends or reaches a durable wait.
     pub status: AgentStatus,
@@ -502,6 +503,7 @@ pub struct RetryMetadata {
 
 /// State at one committed Session cursor, suitable for race-free subscription.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 pub struct Snapshot {
     /// Stable Session identity.
     pub session_id: String,
@@ -550,6 +552,7 @@ impl Snapshot {
 
 /// A bounded prefix of the selected Agent's active reply.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 pub struct ReplyPreview {
     /// Identity of the execution currently producing the preview.
     pub execution_id: u64,
@@ -655,6 +658,7 @@ pub enum HistoryKind {
 
 /// One bounded page of displayable entries in ascending event order.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 pub struct HistoryPage {
     /// Entries within the requested Session boundary.
     pub entries: Vec<HistoryEntry>,

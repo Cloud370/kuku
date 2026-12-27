@@ -165,7 +165,11 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
     } else if !app.available() {
         (ui().ask_last().to_owned(), None)
     } else {
-        let now = SystemTime::now()
+        #[cfg(feature = "ui-lab")]
+        let now = app.replay_time.unwrap_or_else(SystemTime::now);
+        #[cfg(not(feature = "ui-lab"))]
+        let now = SystemTime::now();
+        let now = now
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();

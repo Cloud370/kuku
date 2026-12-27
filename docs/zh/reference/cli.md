@@ -55,7 +55,7 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 
 ## 终端界面
 
-开启 `ui-lab` 的开发构建还支持 `kuku lab [--scene ID] [--frame N] [--style 0–4]` 和 `kuku lab --live [--style 0–4]`。默认打开离线对话，F8 查看组件和回放，F9 对比排版。`--frame` 只适用于回放。见 [TUI 试验场](../contributing/testing-advanced.md#tui-试验场)。
+启用 `ui-lab` 的开发构建支持 `kuku lab --record FILE`，在真实 TUI 中把观察到的 Session 数据录到新建的私有文件。使用 `kuku lab --replay FILE` 离线回放。日常查看真实会话直接打开 `kuku` 并使用 `/resume`。详见 [TUI 录制与回放](../contributing/testing-advanced.md#tui-录制与回放)。
 
 ### 发送、编辑与停止
 

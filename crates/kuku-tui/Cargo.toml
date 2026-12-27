@@ -12,7 +12,7 @@ publish = false
 workspace = true
 
 [features]
-ui-lab = []
+ui-lab = ["kuku-client/recording"]
 
 [dependencies]
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }

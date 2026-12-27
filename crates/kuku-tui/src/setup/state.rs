@@ -122,57 +122,6 @@ pub(crate) enum SetupIntent {
     Edit(ModelRef),
 }
 
-/// This view stops before loading a provider. Selecting a real provider can
-/// resolve environment variables, start a sign-in or launch a probe.
-#[cfg(feature = "ui-lab")]
-pub(crate) struct SetupPreview {
-    settings: Settings,
-    state: SetupState,
-}
-
-#[cfg(feature = "ui-lab")]
-impl SetupPreview {
-    pub(crate) fn new(providers: bool) -> Self {
-        let settings = Settings::preview();
-        let mut state = SetupState::initial(&settings, SetupIntent::Default);
-        if providers {
-            state.step = SetupStep::Connection;
-        }
-        Self { settings, state }
-    }
-
-    pub(crate) fn input(&mut self, event: &Event) -> bool {
-        let Event::Key(key) = event else { return true };
-        if !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::Left
-                | KeyCode::Right
-                | KeyCode::Tab
-                | KeyCode::BackTab
-                | KeyCode::Enter
-        ) {
-            if key.code == KeyCode::F(1) {
-                self.state.problem = Some(ui().lab_limited().into());
-            }
-            return true;
-        }
-        if self.state.step == SetupStep::Connection && key.code == KeyCode::Enter {
-            self.state.problem = Some(ui().lab_limited().into());
-            return true;
-        }
-        self.state
-            .handle(event.clone(), &self.settings, SetupMode::FirstRun);
-        self.state.finish.is_none()
-    }
-
-    pub(crate) fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
-        super::ui::render(frame, &self.settings, &mut self.state, SetupMode::FirstRun);
-    }
-}
-
 pub(super) struct SetupState {
     pub(super) choices: Vec<ConnectionChoice>,
     pub(super) selected: usize,

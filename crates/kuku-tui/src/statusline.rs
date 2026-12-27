@@ -105,12 +105,6 @@ impl StatusLine {
         let narrow = width < COMPACT_STATUS_WIDTH;
         let compact = !custom && narrow;
         let fields = self.fields();
-        #[cfg(feature = "ui-lab")]
-        let fields = if !custom && app.focus_layout() {
-            &[Field::Model, Field::Context][..]
-        } else {
-            fields
-        };
         let mut segments: Vec<_> = fields
             .iter()
             .filter(|field| custom || usage.is_some() || !field.is_measurement())

@@ -2,56 +2,28 @@
 
 Use [Testing](testing.md) to select the routine checks. Run the recipes below only when the change needs that evidence. Use the checkout under test and a unique `--run-id` for each paid attempt. The [selector](../../../scripts/acceptance/run.py) provides `--help` for each subcommand.
 
-## TUI lab
+## TUI recording and replay
 
-Start `kuku lab` for the offline `flow` walkthrough in the Conversation layout. Watch a question, an authorization, a background export, its expanded output and the final result. Press Space to pause or resume. F8 opens the catalog at the current item. Tab switches between components and replays. Search by name, ID or tool, then press Enter or click. Esc returns to the current example. Use `--scene` for a direct jump. Only replays accept `--frame`.
+Open `kuku` in the workspace and use `/resume` to inspect a running Session or read a previous one. The normal TUI follows new output. Opening a Session sends no model request. Saved history preserves completed results, but transient text and progress updates disappear.
+
+To check the same stream after a UI edit, build the optional developer feature and record a short interaction. Use a new file for each capture.
 
 ```bash
-cargo run --locked -p kuku-app --features ui-lab -- lab
+cargo build --locked -p kuku-app --features ui-lab --bin kuku
+target/debug/kuku lab --record target/session.jsonl
+target/debug/kuku lab --replay target/session.jsonl
 ```
 
-Use `target/debug/kuku lab --scene review --style 4` to try **Focus** with the Ink palette. Check both turns on a wide and a narrow terminal. The sidebar starts closed. Use F6 to bring it back. Consecutive routine calls collapse into one row. Failures, partial results, running calls and edits remain visible in order. Open a row to see diagnostics, results and source. Check that the draft and the replay frame survive an F9 comparison. The reduced status line applies to the default fields only. The regular client is unchanged.
+Recording opens the real TUI with its usual [connection options](../reference/cli.md#connection-and-workspace-options). Use `/resume` or send a test prompt, then exit normally to finish the file. Real submissions can incur charges or run tools. The recording contains observed snapshots, recent conversation history and timed updates, including streamed output and tool results. Switching Sessions or Agents can include their data too. Keep recordings private. Do not commit or share them without reviewing their contents.
 
-Use `target/debug/kuku lab --scene motion` to compare motion on a single recorded `run_js` call in the Conversation layout. Click Still, Pulse, Sweep or Steps to replay the same input and output. Pulse is selected initially. Check that its details open quickly, ease closed and keep the script title in place. Sweep moves across terminal columns on RGB displays. At lower color depths its running indicator uses Pulse. Click the script or press Enter to try disclosure yourself. Ctrl+O toggles details. The example slows down playback so that the transitions are visible. It never runs the script again. The four-way comparison is confined to this sample.
+Replay runs offline in the same TUI at the current terminal size. Press **Space** to pause or continue, **R** to start over and **Esc** to exit. The final frame stays visible. Replay shows Session events. It cannot reconstruct unsent drafts, key presses or local menus. Check these directly in the interactive client. Use the same recording and terminal dimensions across revisions, then repeat at a narrow width to check wrapping.
 
-Use `target/debug/kuku lab` after building. The `flow` scene starts playing automatically. Other replays start at their last frame. Use `--frame 1` to start paused at the beginning. Use `--scene review` for a failed call followed by recovery, `scripts` for nested `run_js` operations, `stream` for partial Markdown, `agents` for delegated Jobs, `decisions` for questions and authorization, and `files` for edits and conflicts. Press `/` to search.
-
-In `--scene review`, press Space to replay two turns. Press `?` to check the frame number on wide screens. In the Conversation layout a small dot pulses continuously above the draft across tool calls and streamed text. Only the label changes with the work. When space allows, a blank row separates the status from the input background. Pausing freezes playback and the pulse. Check that opening a tool shows its result before the source and keeps playback moving. Toggle Ctrl+O during playback. Details should follow incoming calls without pausing. Compare the failed `run_js` search and output read with the subsequent CSV analysis. Replay with the same setting to check both turns.
-
-| Compare | Controls |
-| --- | --- |
-| Playback | `←` `→` change scene, `R` replays, Space plays or pauses, `[` `]` move one frame, `Q` exits |
-| Layout | F9 opens **Compare styles** in the same row. Use ←→ or click to preview the same frame, Enter to apply or Esc to cancel. Playback pauses. The `--style` values are `1` Conversation, `2` Commands and scripts, `3` Fold routine steps, `4` Focus and `0` Current client. |
-| Details | Click a tool or use ↑↓ or Tab to select it and Enter to toggle it. Use PgUp/PgDn or the wheel to read the surrounding conversation. Ctrl+O expands or collapses all. Press `?` to show the shortcuts below the conversation. |
-| Color | `C` cycles Sea Salt, Graphite and Ink. `P` compares Sea Salt with Ink when Ink is selected, otherwise with Graphite. F9 preserves the chosen palette. Pick `1` or `2` or press Esc to return. `T` switches light and dark, `D` cycles terminal depth and F10 switches labels. |
-
-For a real conversation, start `target/debug/kuku lab --live` from the intended workspace with the usual [connection options](../reference/cli.md). The normal client, model, permissions and history apply. Sending a prompt can incur charges and execute tools. The live toolbar spans the full terminal so the selector stays in place when the sidebar opens. F9 opens the same style selector. Choose Current client for full history and retained outputs. Alt+O toggles details in the experimental layouts. Alt+C and Alt+T preview colors. The selector consumes the confirmation key and never submits the draft or restarts a request. These choices last only for this run.
-
-One click or Enter reveals the result or failure reason, followed by the script or command. Use the same code layout in tool details and Markdown. In Conversation, keep the state next to the tool name on the conversation background. Leave one empty row between the heading, result and source. Frame only the multiline code, sized for its contents and the available space. A short shell command uses a prompt on the text baseline. Commands and scripts shows tool IDs, the actual command, script previews and line numbers. Fold routine steps groups unremarkable calls and keeps ongoing work, failures and file changes visible. Keep single commands compact and omit the single-line count. Keep the tool heading, state and diagnostic visible once. Opening and closing details keeps the selected line in place when space allows. Expand two calls, close the first and check that the other stays open.
-
-The replay uses the full offline workspace. Use F6 to hide or show the sidebar, F7 to split it, and Alt+←/→ to switch Agents. F5 opens Jobs even on a narrow terminal. Select a job to inspect its output, Enter to enlarge it and Esc to return. The example includes running, failed and completed jobs. No process is running behind the sample. The footer offers a clickable detail toggle. Click the composer or press E to edit an Agent’s draft. Enter inserts a line and Esc returns to the controls. Drafts stay in memory. Changing Agent, opening a job or comparing layouts must preserve them.
-
-### Interactive components
-
-The catalog opens `question`, `approval` and `job-view` at paused frames of `flow`. Open `sidebar` inside `agents` or `job-stop` inside `jobs`. Rewind with `[` and advance with `]`. Playback uses recorded decisions. Interacting with a panel pauses it. Answer with ↑↓ and Enter, or use Y or N for authorization. A matching decision resumes the recording. A different answer or denial stops the recorded sequence. Press R to restart. Text entry and search own typed characters. Controls shown at the bottom are clickable.
-
-Use `--scene model` for model search or `--scene setup` for the language and provider screens. Component controls include Alt+R to reset, F10 for the UI language, Alt+C and Alt+T for colors and lightness, and Alt+P for depth. F8 opens the catalog.
-
-Offline examples have no transport, credentials, clipboard or effect executor. Answers stay in memory. Add client facts and input to a scene, then mark the checkpoint and register its ID and localized name in the catalog. Keep independent configuration screens on the same workspace and use the ordinary client controls. Live conversations do not load these fixtures.
-
-### Iterate on one component
-
-1. Record the revision, scene ID, frame, layout, palette, depth, language and terminal dimensions. Name the visible problem and what should stay stable. Use the same frame for the comparison.
-2. Put new facts in the [scene catalog](../../../crates/kuku-tui/src/transcript/lab/scenes.rs). Reuse the transcript reducer, Markdown parser, highlighting and tool inspection. Include a stable ID, realistic arguments, structured results and a visible assertion. Cover progress, partial or failed work and recovery where applicable. Keep credentials, private reasoning and real user records out of fixtures.
-3. Change [layout](../../../crates/kuku-tui/src/transcript/lab/layout.rs), [semantic colors](../../../crates/kuku-tui/src/theme/lab.toml) or the relevant production component. Keep interaction and presentation experiments independent. Compare wide and narrow screens, both languages and basic and unstyled terminals. To reuse an experimental palette, copy the chosen section body under `[theme.colors]` and set the matching [theme base](../reference/config.md#terminal-preferences).
-4. Run the smallest useful check below. Replay verifies presentation and local interactions. Verify actual delivery, permission enforcement and tool execution in the installed client.
+The default build excludes recording and replay. Only explicit recording starts a writer. If the writer cannot keep up, recording stops and the live client continues. Use the installed test for a controlled local service, streamed response and offline replay.
 
 ```bash
-cargo test --locked -p kuku-tui --features ui-lab --lib transcript::lab
+cargo test --locked -p kuku-tui --features ui-lab --lib recording
 python3 scripts/acceptance/run.py interactive --cases ui-lab
 ```
-
-The first check compares examples with the registered Session tools, input fields and script operations. The second builds the opt-in binary, exercises offline controls, then uses a local provider to run `run_js` and pause a streamed reply. It checks draft retention, absence of extra submissions and the final answer. Normal builds and routine acceptance exclude the lab.
 
 ## Installed client recipes
 

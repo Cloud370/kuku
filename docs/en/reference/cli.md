@@ -56,7 +56,7 @@ Without a network flag, `login` uses the saved account setting or follows the en
 
 ## Terminal interface
 
-Developer builds with `ui-lab` also support `kuku lab [--scene ID] [--frame N] [--style 0–4]` and `kuku lab --live [--style 0–4]`. The lab opens an offline conversation. F8 lists components and replays. F9 compares layouts. Use `--frame` only with a replay. See [TUI lab](../contributing/testing-advanced.md#tui-lab).
+Developer builds with `ui-lab` support `kuku lab --record FILE` to open the real TUI and capture observed Session data in a new private file. Use `kuku lab --replay FILE` for offline playback. For an ordinary live Session, open `kuku` and use `/resume`. See [TUI recording and replay](../contributing/testing-advanced.md#tui-recording-and-replay).
 
 ### Sending, editing, and stopping
 
