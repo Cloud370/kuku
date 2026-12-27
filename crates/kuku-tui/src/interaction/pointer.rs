@@ -4,6 +4,7 @@ use ratatui::layout::Position;
 
 use crate::app::{App, Modal};
 use crate::contextual::ContextControl;
+use crate::menu::PromptKind;
 use crate::selection::{ClickTarget, MouseAction};
 
 impl App {
@@ -59,6 +60,26 @@ impl App {
             Some(MouseAction::Click(ClickTarget::Recipient)) => self.open_agents(),
             Some(MouseAction::Click(ClickTarget::Request { target, request_id })) => {
                 self.focus_context_control(ContextControl::Request { target, request_id });
+            }
+            Some(MouseAction::Click(ClickTarget::AnswerChoice {
+                target,
+                request_id,
+                index,
+            })) => {
+                if let Some(Modal::Prompt(prompt)) = &mut self.modal
+                    && let PromptKind::Question {
+                        target: current,
+                        request,
+                        choice,
+                        ..
+                    } = &mut prompt.kind
+                    && *current == target
+                    && request.id == request_id
+                    && prompt.editor.text().is_empty()
+                    && index.is_none_or(|i| i < request.options.len())
+                {
+                    *choice = index;
+                }
             }
             Some(MouseAction::Click(ClickTarget::Permission {
                 target,
@@ -126,11 +147,30 @@ impl App {
                 })
             }
             Some(Modal::Memory(panel)) => panel.hit(position).map(ClickTarget::MemoryEntry),
+            Some(Modal::Prompt(prompt)) => {
+                if !self.request_area.contains(position)
+                    || !prompt.editor.text().is_empty()
+                    || !matches!(prompt.kind, PromptKind::Question { .. })
+                {
+                    return None;
+                }
+                let (target, request_id) = self.request_hit.as_ref()?;
+                let row = usize::from(position.y - self.request_area.y);
+                let (_, index) = self
+                    .questions
+                    .option_rows
+                    .iter()
+                    .find(|(rows, _)| rows.contains(&row))?;
+                Some(ClickTarget::AnswerChoice {
+                    target: target.clone(),
+                    request_id: request_id.clone(),
+                    index: *index,
+                })
+            }
             Some(
                 Modal::Help(_)
                 | Modal::Jobs
                 | Modal::Language(_)
-                | Modal::Prompt(_)
                 | Modal::Output(_)
                 | Modal::StatusLineEditor(_)
                 | Modal::Notifications(_)

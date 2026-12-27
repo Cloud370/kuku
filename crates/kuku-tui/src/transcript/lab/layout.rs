@@ -387,14 +387,20 @@ impl Viewer {
         &self.docs.back().expect("just inserted").lines
     }
 
-    pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, t: &mut Transcript) {
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        t: &mut Transcript,
+        question: Option<&kuku_client::QuestionRequest>,
+    ) {
         self.hits.clear();
         self.main.area = area;
         if area.is_empty() {
             return;
         }
         if self.style == 0 {
-            let view = t.project(area.width as usize, area.height as usize);
+            let view = t.project_with_panel(area.width as usize, area.height as usize, question);
             crate::ui::transcript_body::render(frame, area, view.lines, view.turn_rows);
             return;
         }
@@ -403,7 +409,9 @@ impl Viewer {
             .records
             .iter()
             .filter(|r| {
-                r.visible() && (self.all || !r.reasoning_only() || matches!(r.key, Key::Preview(_)))
+                r.visible()
+                    && !r.in_reply_panel(question)
+                    && (self.all || !r.reasoning_only() || matches!(r.key, Key::Preview(_)))
             })
             .collect();
         self.calls = records

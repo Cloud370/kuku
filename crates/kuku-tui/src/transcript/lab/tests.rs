@@ -581,6 +581,46 @@ fn offline_editor_owns_shortcuts_and_keeps_the_draft_across_views() {
 }
 
 #[test]
+fn answering_shows_the_question_once_and_keeps_it_in_history() {
+    let question = "这份报告包含哪些用例？";
+    for style in 0..=4 {
+        let mut lab = Lab::new(Some("question"), None, style).unwrap();
+        let open = screen(&mut lab, 135, 45);
+        assert_eq!(open.matches(question).count(), 1, "style {style}");
+        assert!(
+            !open.contains("ask_user") && open.contains("Enter 回复"),
+            "style {style}"
+        );
+        press(&mut lab, KeyCode::Esc);
+        let closed = screen(&mut lab, 135, 45);
+        assert!(
+            closed.contains(question) && closed.contains("F2"),
+            "style {style}"
+        );
+    }
+}
+
+#[test]
+fn focus_menu_examples_show_only_the_active_enter_action() {
+    for (scene, hint) in [
+        ("model", "Enter 切换"),
+        ("thinking", "Enter 应用"),
+        ("commands", "Enter 执行"),
+    ] {
+        let mut lab = Lab::new(Some(scene), None, 4).unwrap();
+        let menu = screen(&mut lab, 140, 45);
+        assert!(
+            menu.contains(hint) && !menu.contains("Enter 发送"),
+            "{scene}"
+        );
+        assert!(
+            menu.contains("reports") && !menu.contains("@audit"),
+            "{scene}"
+        );
+    }
+}
+
+#[test]
 fn recorded_input_and_local_decisions_share_the_workspace() {
     use KeyCode::*;
     let mut lab = Lab::new(None, None, 1).unwrap();

@@ -832,6 +832,26 @@ impl Record {
             && self.turn_summary.is_none()
     }
 
+    // Only the reply panel owns the current question while it has focus. Keep
+    // history intact, including unrelated requests with the same wording.
+    fn in_reply_panel(&self, question: Option<&kuku_client::QuestionRequest>) -> bool {
+        let Some(q) = question else { return false };
+        if self.turn != Some(q.turn) || self.owner.as_deref() != Some(&q.agent) {
+            return false;
+        }
+        match (&self.body, &self.key) {
+            (Body::Notice(NoticeKind::Question, ..), _) => {
+                self.question_id.as_deref() == Some(&q.id)
+            }
+            (Body::Tool(tool), Key::Tool { id, .. }) => {
+                *id == q.tool_call_id
+                    && tool.name() == "ask_user"
+                    && !tool.activity_needs_attention()
+            }
+            _ => false,
+        }
+    }
+
     fn visible(&self) -> bool {
         !self.suppress_interruption
             && (matches!((&self.key,&self.body), (Key::Preview(_), Body::Assistant(text)) if text.is_empty())

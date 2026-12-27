@@ -78,11 +78,12 @@ fn inline_answer_separates_scrolling_question_focused_editor_and_actions() {
         matches!(&app.modal, Some(Modal::Prompt(prompt)) if matches!(&prompt.kind, crate::menu::PromptKind::Question { request, .. } if request.id == "question-inline"))
     );
     let wide = screen(&mut app, 82, 28);
+    assert_eq!(wide.matches("Which target?").count(), 1, "{wide}");
     for marker in [
         "Question · main",
         "Which target?",
         "Final check?",
-        "Your reply",
+        "Type your reply",
         "Enter reply",
         "Esc back",
     ] {
@@ -94,14 +95,14 @@ fn inline_answer_separates_scrolling_question_focused_editor_and_actions() {
         .draw(|frame| render(frame, &mut app))
         .unwrap()
         .buffer;
-    let label = super::text_position(buffer, "Your reply");
+    let label = super::text_position(buffer, "Type your reply");
     assert_eq!(buffer[label].bg, crate::theme::focused_row().bg.unwrap());
     let cursor = terminal.get_cursor_position().unwrap();
-    assert_eq!(cursor.y, label.1 + 1);
+    assert_eq!((cursor.x, cursor.y), label);
     let narrow = screen(&mut app, 26, 15);
     for marker in [
         "Which target?",
-        "Your reply",
+        "Type your reply",
         "Enter reply",
         "Esc back",
         "PgUp/PgDn",
@@ -117,7 +118,7 @@ fn inline_answer_separates_scrolling_question_focused_editor_and_actions() {
     }
     let end = screen(&mut app, 26, 15);
     assert!(
-        end.contains("Final check?") && end.contains("Your reply"),
+        end.contains("Final check?") && end.contains("Type your reply"),
         "{end}"
     );
     assert!(
@@ -138,7 +139,7 @@ fn inline_answer_separates_scrolling_question_focused_editor_and_actions() {
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt)) if prompt.editor.text() == "a"));
     let restored = screen(&mut app, 26, 15);
     assert!(
-        restored.contains("Which target?") && restored.contains("Your reply"),
+        restored.contains("Which target?") && restored.contains("+  a"),
         "{restored}"
     );
     app.effects.clear();
@@ -148,6 +149,55 @@ fn inline_answer_separates_scrolling_question_focused_editor_and_actions() {
             if request_id == "question-inline" && text == "a")
     )));
     assert_eq!("independent main draft", app.pane().draft.text());
+}
+
+#[test]
+fn question_clicks_select_wrapped_options_without_sending_or_replacing_a_draft() {
+    let mut app = app();
+    let request = json!({
+        "id":"choose-report", "agent":"main", "turn":1, "tool_call_id":"ask",
+        "text":"Which report?", "options":["Summary","0123456789012345678901234567890123456789 final"]
+    });
+    let waiting = super::snapshot(&app, "waiting", request, json!(null));
+    app.update(Update::Loaded(
+        app.selection(),
+        waiting,
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        },
+    ));
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    app.effects.clear();
+    let mut terminal = Terminal::new(TestBackend::new(40, 30)).unwrap();
+    let mut click_label = |app: &mut crate::app::App, label| {
+        let buffer = terminal.draw(|frame| render(frame, app)).unwrap().buffer;
+        click(app, buffer, super::text_position(buffer, label));
+    };
+    let choice = |app: &crate::app::App| {
+        let crate::menu::PromptKind::Question { choice, .. } = app.question_prompt().unwrap().kind
+        else {
+            panic!("expected a question")
+        };
+        choice
+    };
+    assert_eq!(choice(&app), None);
+    click_label(&mut app, "final");
+    assert_eq!(choice(&app), Some(1));
+    click_label(&mut app, "Or type");
+    assert_eq!(choice(&app), None);
+    click_label(&mut app, "Summary");
+    assert_eq!(choice(&app), Some(0));
+    key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    click_label(&mut app, "final");
+    assert_eq!(choice(&app), None);
+    assert_eq!(app.question_prompt().unwrap().editor.text(), "x");
+    assert!(!app.effects.iter().any(|job| matches!(job, Job::Save(_))));
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.effects.iter().any(|job| matches!(job,
+        Job::Save(command) if matches!(&command.action, Action::ReplyQuestion { text, .. } if text == "x")
+    )));
 }
 
 #[test]

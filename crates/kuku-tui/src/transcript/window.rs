@@ -455,6 +455,14 @@ impl Window {
     }
 
     pub(super) fn blocks<'a>(&'a mut self, layout: Layout<'a>) -> Vec<Block<'a>> {
+        self.visible_blocks(layout, None)
+    }
+
+    pub(super) fn visible_blocks<'a>(
+        &'a mut self,
+        layout: Layout<'a>,
+        question: Option<&kuku_client::QuestionRequest>,
+    ) -> Vec<Block<'a>> {
         let from_start = self.older.is_none();
         let group_frame = CardFrame::timeline(layout.width);
         let latest = self.latest_activity().cloned();
@@ -535,6 +543,7 @@ impl Window {
         let mut current = spans.next();
         let mut records = super::turn_summary::records_in_display_order(window_records)
             .into_iter()
+            .filter(|(_, _, record)| !record.in_reply_panel(question))
             .peekable();
         let mut previous_turn = None;
         let mut retry_turn = None;

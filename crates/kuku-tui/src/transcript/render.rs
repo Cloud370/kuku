@@ -8,6 +8,15 @@ use super::{Block, Key, Layout, Row, ToolDetails, Transcript, TranscriptView, me
 
 impl Transcript {
     pub(crate) fn project(&mut self, width: usize, height: usize) -> TranscriptView {
+        self.project_with_panel(width, height, None)
+    }
+
+    pub(crate) fn project_with_panel(
+        &mut self,
+        width: usize,
+        height: usize,
+        question: Option<&kuku_client::QuestionRequest>,
+    ) -> TranscriptView {
         self.link_recent_agent_cards();
         if let Some(notes) = &mut self.notes {
             notes.fit(width);
@@ -31,7 +40,7 @@ impl Transcript {
             reading.visible_through = super::history::last_visible_card(&blocks, start, height);
             (blocks, start, false)
         } else {
-            let blocks = self.recent.blocks(layout);
+            let blocks = self.recent.visible_blocks(layout, question);
             let start = Block::row_count(&blocks).saturating_sub(height);
             (blocks, start, true)
         };

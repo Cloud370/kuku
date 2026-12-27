@@ -163,9 +163,9 @@ impl ReplayComposer {
 
 impl App {
     pub(crate) fn focus_layout(&self) -> bool {
-        self.lab.as_ref().is_some_and(|lab| {
-            lab.view.style == FOCUS_STYLE && (lab.editing.is_some() || lab.live.is_some())
-        })
+        self.lab
+            .as_ref()
+            .is_some_and(|lab| lab.view.style == FOCUS_STYLE)
     }
 }
 
@@ -218,7 +218,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn workspace_area(&self, area: Rect) -> Rect {
-        if self.editing.is_some() || self.live.is_some() && self.view.style == FOCUS_STYLE {
+        if self.editing.is_some() || self.view.style == FOCUS_STYLE {
             super::layout::column(area, self.view.style)
         } else {
             area
@@ -306,6 +306,7 @@ impl WorkspaceView {
         body: Rect,
         transcript: &mut Transcript,
         active: &Address,
+        question: Option<&kuku_client::QuestionRequest>,
     ) -> bool {
         if self.address.as_ref() != Some(active) {
             if self.address.is_some() {
@@ -316,7 +317,7 @@ impl WorkspaceView {
         if self.view.style == 0 || transcript.recent.records.is_empty() {
             return false;
         }
-        self.view.draw(frame, body, transcript);
+        self.view.draw(frame, body, transcript, question);
         true
     }
 }

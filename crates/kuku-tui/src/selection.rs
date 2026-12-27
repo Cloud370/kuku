@@ -24,6 +24,11 @@ pub(crate) enum ClickTarget {
         target: kuku_client::Target,
         request_id: String,
     },
+    AnswerChoice {
+        target: kuku_client::Target,
+        request_id: String,
+        index: Option<usize>,
+    },
     Permission {
         target: kuku_client::Target,
         request_id: String,

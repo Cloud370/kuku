@@ -14,7 +14,7 @@ use crate::theme::{
     ACCENT, ERROR, MUTED, WARNING, compact_padding, emphasis, focused_row, surface,
 };
 
-use super::{picker_line, render_editor};
+use super::render_editor;
 
 const MAX_WIDTH: u16 = 76;
 
@@ -42,12 +42,15 @@ pub(super) fn render(
                         .as_ref()
                         .is_some_and(|thinking| thinking.declared.is_some()),
                 ) + picker.header.lines().count().min(3) as u16;
-                items
+                let height = items
                     + 4
                     + extra
                     + u16::from(
                         picker.kind == PickerKind::Models && !app.remote && editor.width < 82,
-                    )
+                    );
+                // Taller panels also have outer padding. Leave room for the same
+                // separation between choices, search and keyboard hints.
+                height + 2 * u16::from(height >= 9 && editor.y >= height + 6)
             }
         },
         _ => unreachable!("the modal is anchored to the composer"),
@@ -256,8 +259,13 @@ fn render_choices(
             Rect::new(list.x, list.bottom(), list.width, 1),
         );
     }
+    let visible = picker.visible_choices().len();
+    if usize::from(list.height) >= visible.max(1) + 2 {
+        list.y += 1;
+        list.height -= 2;
+    }
     let count = usize::from(list.height).max(1);
-    let range = picker.composer_rows(count, picker.visible_choices().len());
+    let range = picker.composer_rows(count, visible);
     if list.height >= 2
         && let Some(countdown) = &mut picker.image_auto_send
     {
@@ -274,17 +282,19 @@ fn render_choices(
     } else {
         None
     };
+    // Include the marker in the hit area, without moving the search field.
+    let gutter = u16::from(list.x > 0);
+    let rows = Rect::new(list.x - gutter, list.y, list.width + gutter, list.height);
+    let row_width = usize::from(rows.width);
     let mut lines = Vec::new();
     for (index, choice) in choices.iter().enumerate().take(range.end).skip(range.start) {
-        let active = index == picker.selected;
-        lines.push(choice_line(picker, choice, width, active, model_column));
-        if active && list.x > 0 {
-            let cursor = Rect::new(list.x - 1, list.y + (index - range.start) as u16, 1, 1);
-            frame.render_widget(
-                Paragraph::new("›").style(focused_row().patch(emphasis(ACCENT))),
-                cursor,
-            );
-        }
+        let content = choice_line(picker, choice, row_width.saturating_sub(1), model_column);
+        lines.push(option_row(
+            content,
+            row_width,
+            index == picker.selected,
+            true,
+        ));
     }
     if choices.is_empty() && picker.problem.is_none() {
         let status = if picker.loading {
@@ -294,10 +304,8 @@ fn render_choices(
         };
         lines.push(Line::styled(status, Style::new().fg(MUTED)));
     }
-    frame.render_widget(Paragraph::new(lines), list);
-    let marker = u16::from(list.x > 0);
-    let hit_rows = Rect::new(list.x - marker, list.y, list.width + marker, list.height);
-    picker.set_rows(hit_rows, range, 1);
+    frame.render_widget(Paragraph::new(lines), rows);
+    picker.set_rows(rows, range, 1);
     if model_tools {
         model_actions(frame, footer, picker);
         return (count, field_width);
@@ -326,16 +334,12 @@ fn render_choices(
         .as_ref()
         .and_then(|countdown| countdown.seconds(std::time::Instant::now()))
         .map(|seconds| ui().shell_auto(seconds));
-    let (hint, color) = picker
-        .problem
-        .as_ref()
-        .map_or((countdown.as_deref().unwrap_or(help), MUTED), |error| {
-            (error.as_str(), ERROR)
-        });
-    frame.render_widget(
-        Paragraph::new(shorten(hint, width)).style(Style::new().fg(color)),
-        footer,
-    );
+    let hint = if let Some(error) = &picker.problem {
+        Line::styled(shorten(error, width), emphasis(ERROR))
+    } else {
+        option_hint(countdown.as_deref().unwrap_or(help), width)
+    };
+    frame.render_widget(hint, footer);
     (count, field_width)
 }
 
@@ -424,7 +428,6 @@ fn choice_line(
     picker: &Picker,
     choice: &Choice,
     width: usize,
-    active: bool,
     model_column: Option<usize>,
 ) -> Line<'static> {
     let model_column =
@@ -453,9 +456,8 @@ fn choice_line(
             detail = ui().label_override();
         }
     }
-    let style = if active { focused_row() } else { surface() };
     if detail.is_empty() || label.width() + 3 >= width {
-        return picker_line(&label, width, active, style);
+        return Line::raw(shorten(&label, width));
     }
     let separator = if let Some(column) = model_column {
         format!("{} · ", " ".repeat(column.saturating_sub(label.width())))
@@ -466,10 +468,31 @@ fn choice_line(
     };
     let info = format!("{separator}{}", crate::text::single_line(detail));
     let info = shorten(&info, width - label.width());
-    let padding = " ".repeat(width - label.width() - info.width());
     Line::from(vec![
-        Span::styled(label, style),
-        Span::styled(info, style.fg(MUTED)),
-        Span::styled(padding, style),
+        Span::raw(label),
+        Span::styled(info, Style::new().fg(MUTED)),
     ])
+}
+
+/// Selection belongs to the whole option, including wrapped continuation rows.
+/// A recommendation or saved setting is part of the content, never the cursor.
+pub(super) fn option_row(
+    mut content: Line<'static>,
+    width: usize,
+    selected: bool,
+    first: bool,
+) -> Line<'static> {
+    let marker = if selected && first { "›" } else { " " };
+    content
+        .spans
+        .insert(0, Span::styled(marker, emphasis(ACCENT)));
+    if selected {
+        content.style = focused_row();
+        content.push_span(" ".repeat(width.saturating_sub(content.width())));
+    }
+    content
+}
+
+pub(super) fn option_hint(text: &str, width: usize) -> Line<'static> {
+    Line::styled(shorten(text, width), Style::new().fg(MUTED))
 }

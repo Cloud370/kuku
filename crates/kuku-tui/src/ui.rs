@@ -312,6 +312,7 @@ pub(crate) fn render_workspace(
     } else {
         transcript
     };
+    app.request_area = request_area;
     let (transcript_body, row_insets, dock) = render_transcript(
         frame,
         transcript_view,
@@ -364,7 +365,7 @@ pub(crate) fn render_workspace(
     }
     app.request_hit = if let Some(panel) = question {
         let hit = panel.hit.clone();
-        questions::render(frame, request_area, app, panel);
+        questions::render(frame, request_area, panel);
         Some(hit)
     } else {
         frame.render_widget(Paragraph::new(request.lines), request_area);
@@ -385,7 +386,6 @@ pub(crate) fn render_workspace(
             control,
         });
     }
-    app.request_area = request_area;
     app.delivery_area = delivery_area;
     app.delivery_hits = deliveries.hits;
     app.permission_choice_areas =
@@ -475,40 +475,41 @@ pub(crate) fn render_workspace(
     }
     if let Some(draft) = draft {
         let pane = app.pane();
-        let placeholder = (!browsing_edits && pane.draft.text().is_empty()).then(|| {
-            #[cfg(feature = "ui-lab")]
-            if let Some(editing) = app.lab.as_ref().and_then(|lab| lab.editing) {
-                return shorten(
-                    if editing {
-                        ui().lab_type()
-                    } else if replay_input {
-                        ui().lab_compose()
-                    } else {
-                        ui().lab_draft()
-                    },
+        let placeholder =
+            (unobstructed && !browsing_edits && pane.draft.text().is_empty()).then(|| {
+                #[cfg(feature = "ui-lab")]
+                if let Some(editing) = app.lab.as_ref().and_then(|lab| lab.editing) {
+                    return shorten(
+                        if editing {
+                            ui().lab_type()
+                        } else if replay_input {
+                            ui().lab_compose()
+                        } else {
+                            ui().lab_draft()
+                        },
+                        content_width,
+                    );
+                }
+                if app.setup_required {
+                    return shorten(ui().hint_setup(), content_width);
+                }
+                let paused = pane.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.agent.resume_blocked
+                        || snapshot.agent.job_needing_review().is_some()
+                        || snapshot.cleaning_up
+                });
+                let send = match (paused, pane.value_attachments.is_empty()) {
+                    (true, true) => ui().hint_queue(),
+                    (true, false) => ui().hint_queue_values(),
+                    (false, true) if app.can_continue() => ui().hint_continue(),
+                    (false, true) => ui().hint_send(),
+                    (false, false) => ui().hint_send_values(),
+                };
+                shorten(
+                    &ui().shell_compose(send, Shortcut::ACTIONS.label),
                     content_width,
-                );
-            }
-            if app.setup_required {
-                return shorten(ui().hint_setup(), content_width);
-            }
-            let paused = pane.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot.agent.resume_blocked
-                    || snapshot.agent.job_needing_review().is_some()
-                    || snapshot.cleaning_up
+                )
             });
-            let send = match (paused, pane.value_attachments.is_empty()) {
-                (true, true) => ui().hint_queue(),
-                (true, false) => ui().hint_queue_values(),
-                (false, true) if app.can_continue() => ui().hint_continue(),
-                (false, true) => ui().hint_send(),
-                (false, false) => ui().hint_send_values(),
-            };
-            shorten(
-                &ui().shell_compose(send, Shortcut::ACTIONS.label),
-                content_width,
-            )
-        });
         render_editor_view(frame, inner, draft, focused, placeholder.as_deref());
     }
     if let Some(lines) = focused_hint {
@@ -614,6 +615,14 @@ fn render_transcript(
     .areas(area);
     let (width, height) = (usize::from(body.width), usize::from(body.height));
     app.transcript_area = (width.max(1), height.max(1));
+    let question = if !app.request_area.is_empty()
+        && let Some(Modal::Prompt(p)) = &app.modal
+        && let PromptKind::Question { request, .. } = &p.kind
+    {
+        Some(request.as_ref())
+    } else {
+        None
+    };
     let transcript = &mut app
         .panes
         .get_mut(&app.active)
@@ -628,13 +637,13 @@ fn render_transcript(
     );
     #[cfg(feature = "ui-lab")]
     if let Some(lab) = &mut app.lab
-        && lab.draw_live(frame, body, transcript, &app.active)
+        && lab.draw_live(frame, body, transcript, &app.active, question)
     {
         let messages = header::render_session(frame, header, app, true, None);
         app.text_selection.set_messages_area(messages);
         return (body, Vec::new(), None);
     }
-    let mut view = transcript.project(width, height);
+    let mut view = transcript.project_with_panel(width, height, question);
     let dock = dock_width
         .and_then(|width| transcript.turn_dock_unless_visible(width, &view.visible_turn_summaries));
     if let Some(row) = view.thinking_row {

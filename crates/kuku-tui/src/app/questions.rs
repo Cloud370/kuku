@@ -8,6 +8,8 @@ use crate::menu::{Prompt, PromptKind};
 
 #[derive(Default)]
 pub(crate) struct Questions {
+    // Visible rows relative to the reply panel. None denotes the free-text field.
+    pub(crate) option_rows: Vec<(std::ops::Range<usize>, Option<usize>)>,
     // Keep unsent text in this client only, independent of the selected Agent.
     pub(crate) drafts: HashMap<(Target, String), Box<Prompt>>,
     // The receipt or stream may win the race against an older HTTP snapshot.

@@ -453,7 +453,11 @@ impl Lab {
         }
         let mut strip = Strip::new(frame, foot, &mut self.buttons, SIDEBAR);
         let details = format!(" {} {}  ", Shortcut::DETAILS.label, r.view().all_label());
-        if r.host.app.focus_layout() && r.host.app.modal.is_none() && !r.host.blocked && !r.stopped
+        if r.cursor > 0
+            && r.host.app.focus_layout()
+            && r.host.app.modal.is_none()
+            && !r.host.blocked
+            && !r.stopped
         {
             let column = r.view().viewport();
             if column.width > 0 {
