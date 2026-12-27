@@ -28,7 +28,7 @@ Leave the generation limit to the provider when its protocol allows omission. An
 | Agent | A Session-local stable address with its own context, current configuration, pending input, and resumable execution state |
 | Turn | A recorded round of admitted work for one Agent; ending a Turn does not establish business-task success |
 | Step | One logical model request and the tool calls caused by its response |
-| ToolCall | One action with requested, authorized, dispatched, and settled facts |
+| ToolCall | A proposed tool call from the model, paired with a result. It may cause zero, one or several independently authorized actions |
 | Job | A handle for an existing background execution and output, not another executor or copied result |
 
 Session and Agent are the core persistent objects. Use **flat, readable Agent addresses**, for example `main`, `reviewer`, and `agent-3`, unique and never reassigned within a Session. Titles may change; suspension, reopening, and later work keep the same identity. Humans, model tools, and runtime use that address; cross-Session references add the Session identity. Do not add a hidden parallel Agent UUID/alias system. Example spellings are not frozen API names.
@@ -37,6 +37,7 @@ Record creation relationships separately. A default main Agent has no intrinsic 
 
 ## One execution path
 
+- Session is the SDK execution entry point. The built-in Harness and application Harnesses use the same public Turn operations. Runtime alone commits input, checks authority, dispatches actions and settles Turns. Hosts provide tools and policy through the SDK. Package discovery contributes Skills only.
 - Agent creation and input submission support caller idempotency: retrying the same command returns its original durable receipt; conflicting reuse is rejected. Receipt, model admission, and completion are distinct facts. Context grants no new authority.
 - Delivery, admission, and activation are separate. Default sending wakes an idle recipient; a custom Harness may enqueue without activation and control later advancement. Running Agents admit input only at safe boundaries. Preserve pending input, batch admission, and coalesce wakeups. Explicit stops need authorized continuation.
 - One Agent has at most one advancing execution chain; different Agents can run concurrently. The Session writer serializes commits; model/tool I/O does not hold the writer. Inbox and status are derived from the committed log. Preserve the trusted author, target, purpose and correlation of inputs through admission, display and replay. The default Harness tracks explicit delegations per request. The runtime returns the matching outcome to the delegator once and resumes eligible work at a safe boundary. Ordinary messages and independent Jobs carry no such completion dependency. Explicit tool lists are exact. Returning a result requires no tools. [Agent collaboration](../reference/tools.md)
