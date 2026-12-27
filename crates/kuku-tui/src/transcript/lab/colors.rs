@@ -19,9 +19,27 @@ const DEPTHS: [(&str, Depth); 5] = [
     ("mono", Depth::Mono),
 ];
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Scheme {
+    #[default]
+    Sea,
+    Graphite,
+    Ink,
+}
+
+impl Scheme {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sea => ui().lab_sea(),
+            Self::Graphite => ui().lab_graphite(),
+            Self::Ink => ui().lab_ink(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Colors {
-    graphite: bool,
+    scheme: Scheme,
     pub light: bool,
     depth: usize,
     pub compare: bool,
@@ -29,18 +47,35 @@ pub(super) struct Colors {
 }
 
 impl Colors {
-    pub fn name(&self) -> &'static str {
-        if self.graphite {
-            ui().lab_graphite()
-        } else {
-            ui().lab_sea()
+    pub fn initial(style: u8) -> Self {
+        let mut colors = Self::default();
+        if style == super::layout::FOCUS_STYLE {
+            colors.scheme = Scheme::Ink;
+            colors.refresh();
         }
+        colors
+    }
+
+    fn alternate(&self) -> Scheme {
+        if self.scheme == Scheme::Ink {
+            Scheme::Ink
+        } else {
+            Scheme::Graphite
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.scheme.label()
     }
     pub fn depth_label(&self) -> &'static str {
         DEPTHS[self.depth].0
     }
     pub fn cycle(&mut self) {
-        self.graphite = !self.graphite;
+        self.scheme = match self.scheme {
+            Scheme::Sea => Scheme::Graphite,
+            Scheme::Graphite => Scheme::Ink,
+            Scheme::Ink => Scheme::Sea,
+        };
         self.refresh();
     }
     pub fn switch_light(&mut self) {
@@ -48,10 +83,15 @@ impl Colors {
         self.refresh();
     }
     fn refresh(&mut self) {
-        self.preview = Some(self.palette(self.graphite));
+        self.preview = Some(self.palette(self.scheme));
     }
-    fn palette(&self, graphite: bool) -> Palette {
-        Theme::sample(graphite, self.light, DEPTHS[self.depth].1)
+    fn palette(&self, scheme: Scheme) -> Palette {
+        let name = match scheme {
+            Scheme::Sea => None,
+            Scheme::Graphite => Some("graphite"),
+            Scheme::Ink => Some("ink"),
+        };
+        Theme::sample(name, self.light, DEPTHS[self.depth].1)
             .resolve()
             .expect("valid comparison colors")
     }
@@ -67,7 +107,11 @@ impl Colors {
                 self.refresh();
             }
             Char(c @ '1'..='2') if self.compare => {
-                self.graphite = c == '2';
+                self.scheme = if c == '2' {
+                    self.alternate()
+                } else {
+                    Scheme::Sea
+                };
                 self.refresh();
                 self.compare = false;
             }
@@ -122,7 +166,7 @@ impl Colors {
             foot,
         );
         if a.is_empty() {
-            self.palette(false).apply(frame.buffer_mut());
+            self.palette(Scheme::Sea).apply(frame.buffer_mut());
             return;
         }
         for tile in [&mut a, &mut b] {
@@ -138,20 +182,16 @@ impl Colors {
         }
         // The gutter and footer use the default colors. Resolve the content
         // separately so a terminal index is never read back as a logical slot.
-        self.palette(false).apply(frame.buffer_mut());
+        self.palette(Scheme::Sea).apply(frame.buffer_mut());
         for (i, tile) in [a, b].into_iter().enumerate() {
-            let graphite = i == 1;
+            let scheme = if i == 1 {
+                self.alternate()
+            } else {
+                Scheme::Sea
+            };
             let caption = Rect::new(tile.x, tile.y - 1, tile.width, 1);
-            let name = if graphite {
-                t.lab_graphite()
-            } else {
-                t.lab_sea()
-            };
-            let tick = if graphite == self.graphite {
-                "  ✓"
-            } else {
-                ""
-            };
+            let name = scheme.label();
+            let tick = if scheme == self.scheme { "  ✓" } else { "" };
             let mut heading = Buffer::empty(caption);
             heading.set_style(caption, Style::new().bg(SIDEBAR));
             heading.set_stringn(
@@ -161,17 +201,17 @@ impl Colors {
                 usize::from(caption.width),
                 emphasis(ACCENT),
             );
-            let palette = self.palette(graphite);
+            let palette = self.palette(scheme);
             palette.apply(&mut heading);
             frame.buffer_mut().merge(&heading);
-            if graphite && !tile.is_empty() {
+            if i == 1 && !tile.is_empty() {
                 sample.area = tile;
                 palette.apply(&mut sample);
                 frame.buffer_mut().merge(&sample);
             }
             buttons.push((
                 Rect::new(tile.x, caption.y, tile.width, tile.height + 1),
-                KeyCode::Char(if graphite { '2' } else { '1' }),
+                KeyCode::Char(if i == 1 { '2' } else { '1' }),
             ));
         }
     }

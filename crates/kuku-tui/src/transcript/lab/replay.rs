@@ -106,6 +106,9 @@ impl Replay {
 
     fn start(&mut self, frame: Option<usize>) {
         if let Some(n) = frame {
+            if self.example.is_some_and(|e| e.id == "sidebar") {
+                self.host.app.sidebar.show = Some(true);
+            }
             // Once positioned, the frame itself identifies the active checkpoint.
             self.example = None;
             self.seek(n);
@@ -173,7 +176,9 @@ impl Replay {
     }
 
     pub fn in_conversation(&self) -> bool {
-        self.cursor > 0 && self.host.app.active == self.main && self.view().style == 1
+        self.cursor > 0
+            && self.host.app.active == self.main
+            && (self.view().style == 1 || self.host.app.focus_layout())
     }
 
     pub fn motion_sample(&self) -> bool {

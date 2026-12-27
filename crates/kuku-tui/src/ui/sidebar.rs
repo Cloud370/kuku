@@ -88,18 +88,14 @@ impl Default for Sidebar {
 }
 
 impl Sidebar {
-    fn layout(&mut self, screen: Rect, focused: bool, zoom: bool) -> Rect {
+    fn layout(&mut self, screen: Rect, focused: bool, visible: bool) -> Rect {
         self.screen = screen;
         self.hits.clear();
         self.agents = Rect::ZERO;
         self.jobs = Rect::ZERO;
         self.area = Rect::ZERO;
         self.separator = None;
-        if zoom
-            || screen.width < MAIN_WIDTH + MIN_WIDTH
-            || screen.height < MIN_HEIGHT
-            || !self.show.unwrap_or(screen.width >= 116 || focused)
-        {
+        if !visible || screen.width < MAIN_WIDTH + MIN_WIDTH || screen.height < MIN_HEIGHT {
             self.drag = None;
             return screen;
         }
@@ -286,9 +282,13 @@ impl App {
 
 pub(super) fn render(frame: &mut Frame<'_>, screen: Rect, app: &mut App) -> Rect {
     let focused = matches!(app.modal, Some(Modal::Jobs));
-    let main = app
-        .sidebar
-        .layout(screen, focused, focused && app.background.zoom);
+    let auto_show = screen.width >= 116;
+    #[cfg(feature = "ui-lab")]
+    let auto_show = !app.focus_layout()
+        && (auto_show || app.lab.as_ref().is_some_and(|lab| lab.editing.is_some()));
+    let visible =
+        app.sidebar.show.unwrap_or(auto_show || focused) && !(focused && app.background.zoom);
+    let main = app.sidebar.layout(screen, focused, visible);
     app.sync_jobs(!app.sidebar.jobs.is_empty());
     let area = app.sidebar.area;
     if area.is_empty() {

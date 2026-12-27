@@ -1,4 +1,4 @@
-//! Three conversations over one set of real Records. Keep selection by tool call, never by row.
+//! Alternative layouts over one set of real Records. Keep selection by tool call, never by row.
 use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use super::super::{Body, Key, Record, Tool, ToolDetails, Transcript, turn_summary};
 use crate::i18n::{Locale, ui};
 use crate::markup::{CodeLayout, conversation_markdown, file_source, render_literal, wrap};
-use crate::text::{cap, shorten_middle, single_line};
+use crate::text::{cap, shorten, shorten_middle, single_line};
 use crate::theme::{
     ACCENT, BACKGROUND, CODE_BACKGROUND, ERROR, FOCUS, INPUT, MODEL, MUTED, PANEL, SURFACE_TEXT,
     TURN_RULE, USER, WARNING, emphasis,
@@ -102,6 +102,7 @@ impl Viewer {
             self.comparison = Some((self.style, self.main.top));
             return true;
         };
+        let count = super::styles::names().len() as u8;
         match key {
             Some(Esc | F(9)) => {
                 self.change(original);
@@ -110,9 +111,9 @@ impl Viewer {
                 self.comparison = None;
             }
             Some(Enter) => self.comparison = None,
-            Some(Left | Up | BackTab) => self.change((self.style + 3) % 4),
-            Some(Right | Down | Tab) => self.change((self.style + 1) % 4),
-            Some(Char(c @ '0'..='3')) => self.change(c as u8 - b'0'),
+            Some(Left | Up | BackTab) => self.change((self.style + count - 1) % count),
+            Some(Right | Down | Tab) => self.change((self.style + 1) % count),
+            Some(Char(c @ '0'..='9')) if c as u8 - b'0' < count => self.change(c as u8 - b'0'),
             _ => {}
         }
         true
@@ -215,15 +216,7 @@ impl Viewer {
                         self.pin(Target::Action(key.clone(), index), open);
                         self.selected = Some(key);
                     }
-                    Target::Group(keys) => {
-                        let expand = !keys.iter().all(|k| self.open(k));
-                        self.pin(Target::Group(keys.clone()), expand);
-                        self.expanded.retain(|k| !keys.contains(k));
-                        if expand != self.all {
-                            self.expanded.extend(keys);
-                        }
-                        self.selected = None;
-                    }
+                    Target::Group(keys) => self.toggle_group(keys),
                 }
                 return true;
             }
@@ -242,6 +235,19 @@ impl Viewer {
             }
         }
         false
+    }
+
+    fn toggle_group(&mut self, keys: Vec<Key>) {
+        if let Some(motion) = &mut self.motion {
+            motion.settle();
+        }
+        let expand = !keys.iter().all(|k| self.open(k));
+        self.pin(Target::Group(keys.clone()), expand);
+        self.expanded.retain(|k| !keys.contains(k));
+        if expand != self.all {
+            self.expanded.extend(keys);
+        }
+        self.selected = None;
     }
 
     fn scroll(&mut self, by: isize, native: Option<&mut Transcript>) {
@@ -315,7 +321,12 @@ impl Viewer {
                 self.focus(self.calls[i].clone(), false);
             }
             Enter if self.style != 0 => {
-                if let Some(k) = self.active() {
+                if self.style == FOCUS_STYLE
+                    && self.selected.is_none()
+                    && let Some((_, Target::Group(keys))) = self.hits.first()
+                {
+                    self.toggle_group(keys.clone());
+                } else if let Some(k) = self.active() {
                     self.focus(k.clone(), true);
                 }
             }
@@ -422,7 +433,14 @@ impl Viewer {
                 .take_while(|record| record.tool().is_some())
                 .count();
             let (group, tail) = rest.split_at(count);
-            self.activity(&mut page, group);
+            if self.style == FOCUS_STYLE {
+                // Never move an error, edit or pending action behind completed work.
+                for run in group.chunk_by(|a, b| routine(a) == routine(b)) {
+                    self.activity(&mut page, run);
+                }
+            } else {
+                self.activity(&mut page, group);
+            }
             rest = tail;
         }
         page.display(frame, &mut self.main, &mut self.hits, self.pin.as_ref());
@@ -432,31 +450,49 @@ impl Viewer {
     }
 
     fn activity(&mut self, page: &mut Page, group: &[&Record]) {
+        let focus = self.style == FOCUS_STYLE;
+        let compact = focus && group.len() > 1 && routine(group[0]);
         let reader = self.style == READER;
-        if reader {
+        if compact || reader {
             let expanded = group.iter().all(|r| self.open(&r.key));
             let keys = group.iter().map(|r| r.key.clone()).collect();
             page.mark(Target::Group(keys));
-            let title = if expanded {
-                ui().lab_close()
+            let unit = if group.len() == 1 {
+                ui().history_one_tool()
             } else {
-                ui().lab_more()
+                ui().history_tools()
+            };
+            let count = format!("{} {unit}", group.len());
+            let label = if compact && expanded {
+                count
+            } else if compact {
+                let summary = group
+                    .iter()
+                    .filter_map(|r| r.tool())
+                    .take(3)
+                    .map(step_title)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let more = if group.len() > 3 { " …" } else { "" };
+                shorten(&format!("{count}   {summary}{more}"), page.width)
+            } else {
+                let title = if expanded {
+                    ui().lab_close()
+                } else {
+                    ui().lab_more()
+                };
+                format!("{title}  ·  {count}")
             };
             page.row(
-                if expanded { "⌄" } else { "›" },
+                if expanded {
+                    "⌄"
+                } else if focus {
+                    "▸"
+                } else {
+                    "›"
+                },
                 MUTED,
-                Line::styled(
-                    format!(
-                        "{title}  ·  {} {}",
-                        group.len(),
-                        if group.len() == 1 {
-                            ui().history_one_tool()
-                        } else {
-                            ui().history_tools()
-                        }
-                    ),
-                    Style::new().fg(MUTED),
-                ),
+                Line::styled(label, Style::new().fg(MUTED)),
                 BACKGROUND,
             );
         }
@@ -466,7 +502,9 @@ impl Viewer {
             let open = self.open(&r.key);
             let problem = tool.activity_needs_attention();
             let running = tool.activity_running() || tool.activity_result_missing();
-            if reader && !(selected || open || running || problem || tool.activity_has_changes()) {
+            if (reader || compact)
+                && !(selected || open || running || problem || tool.activity_has_changes())
+            {
                 continue;
             }
             let (source, _) = tool.script_input();
@@ -481,7 +519,29 @@ impl Viewer {
                 .as_mut()
                 .map(|m| m.sample(&r.key, now, open, running));
             let (status, tone) = tool.status_line();
-            let mut line = action(tool, page.width, self.style == TERMINAL, open);
+            let mut line = if focus
+                && matches!(tool.name(), "run_js" | "run_command")
+                && !tool.activity_has_changes()
+            {
+                let subject = if open {
+                    emphasis(SURFACE_TEXT)
+                } else if problem || running {
+                    Style::new().fg(SURFACE_TEXT)
+                } else {
+                    Style::new().fg(MUTED)
+                };
+                let mut title =
+                    Line::styled(shorten_middle(&step_title(tool), page.width), subject);
+                if open {
+                    title.push_span(Span::styled(
+                        format!("   {}", tool.name()),
+                        Style::new().fg(MUTED),
+                    ));
+                }
+                title
+            } else {
+                action(tool, page.width, self.style == TERMINAL, open)
+            };
             let (icon, ink) = if problem {
                 ("!", tone)
             } else if running {
@@ -509,7 +569,15 @@ impl Viewer {
                         Style::new().fg(SURFACE_TEXT),
                     );
                 }
-                line.push_span(Span::styled(format!("   {state}"), Style::new().fg(ink)));
+                let state_color = if focus && running && !problem {
+                    ACCENT
+                } else {
+                    ink
+                };
+                line.push_span(Span::styled(
+                    format!("   {state}"),
+                    Style::new().fg(state_color),
+                ));
             }
             let marker = if running && self.motion.is_some() {
                 icon
@@ -517,6 +585,8 @@ impl Viewer {
                 "⌄"
             } else if selected {
                 "›"
+            } else if focus && !running {
+                "▸"
             } else {
                 icon
             };
@@ -565,7 +635,7 @@ impl Viewer {
                 page.space();
                 continue;
             }
-            if problem {
+            if problem && !focus {
                 let diagnostic = single_line(cap(tool.activity_diagnostic(), 512));
                 if !diagnostic.is_empty() {
                     page.row(
@@ -608,12 +678,22 @@ impl Viewer {
         match &r.body {
             Body::User { source, text, .. } if source.is_user() => {
                 page.space();
+                if self.style == FOCUS_STYLE && page.area.height >= 32 && page.lines.len() > 1 {
+                    page.row(
+                        "",
+                        TURN_RULE,
+                        Line::styled("─".repeat(page.width), Style::new().fg(TURN_RULE)),
+                        BACKGROUND,
+                    );
+                    page.space();
+                }
                 let (mark, bg) = match self.style {
+                    FOCUS_STYLE => ("▎", BACKGROUND),
                     FLOW => ("›", INPUT),
                     TERMINAL => ("❯", BACKGROUND),
                     _ => ("▎", PANEL),
                 };
-                let padded = self.style != TERMINAL && page.area.height >= 26;
+                let padded = matches!(self.style, FLOW | READER) && page.area.height >= 26;
                 if padded {
                     page.padding(bg);
                 }
@@ -623,9 +703,15 @@ impl Viewer {
                 {
                     if self.style == TERMINAL {
                         line.style = emphasis(SURFACE_TEXT);
+                    } else if self.style == FOCUS_STYLE {
+                        line.style = emphasis(USER);
                     }
                     page.row(
-                        if i == 0 { mark } else { "" },
+                        if i == 0 || self.style == FOCUS_STYLE {
+                            mark
+                        } else {
+                            ""
+                        },
                         if self.style == TERMINAL { USER } else { ACCENT },
                         line,
                         bg,
@@ -693,7 +779,14 @@ impl Viewer {
             Body::Assistant(text) => {
                 page.space();
                 let lines = self.document(r, text, width).to_vec();
-                page.prose(lines, if self.style == FLOW { "•" } else { "" });
+                page.prose(
+                    lines,
+                    match self.style {
+                        FLOW => "•",
+                        FOCUS_STYLE => "✦",
+                        _ => "",
+                    },
+                );
             }
             Body::Interrupted(text) => {
                 page.space();
@@ -762,6 +855,24 @@ impl Viewer {
 const FLOW: u8 = 1;
 const TERMINAL: u8 = 2;
 const READER: u8 = 3;
+pub(super) const FOCUS_STYLE: u8 = 4;
+
+fn routine(record: &Record) -> bool {
+    record.tool().is_some_and(|t| {
+        t.workspace_activity()
+            && !t.activity_running()
+            && !t.activity_result_missing()
+            && !t.activity_needs_attention()
+            && !t.activity_has_changes()
+    })
+}
+
+fn step_title(tool: &Tool) -> String {
+    if matches!(tool.name(), "run_js" | "run_command") && !tool.inline_target().is_empty() {
+        return single_line(cap(tool.inline_target(), 128));
+    }
+    super::super::tool::tool_title(tool.name()).into_owned()
+}
 
 fn action(tool: &Tool, width: usize, technical: bool, open: bool) -> Line<'static> {
     let program = (technical && !open)
@@ -829,6 +940,7 @@ pub(super) fn column(mut area: Rect, style: u8) -> Rect {
         FLOW => 124,
         TERMINAL => 160,
         READER => 94,
+        FOCUS_STYLE => 110,
         _ => area.width,
     };
     let margin = area.width.saturating_sub(max) / 2;

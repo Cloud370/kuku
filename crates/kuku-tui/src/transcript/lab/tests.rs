@@ -212,14 +212,14 @@ fn compare_same_frame_in_every_layout_and_step_backward() {
     press(&mut lab, KeyCode::Esc);
     assert_eq!(initial, screen(&mut lab, 145, 46));
     let mut views = BTreeSet::new();
-    for style in ['0', '1', '2', '3'] {
+    for style in ['0', '1', '2', '3', '4'] {
         select_style(&mut lab, style);
         let text = screen(&mut lab, 145, 46);
         assert!(text.contains("DictReader"), "{style} lost streaming code");
         views.insert(text);
         assert_eq!(lab.replay.cursor, 18);
     }
-    assert_eq!(views.len(), 4);
+    assert_eq!(views.len(), 5);
     let text = screen(&mut lab, 145, 46);
     press(&mut lab, KeyCode::Char(']'));
     press(&mut lab, KeyCode::Char('['));
@@ -272,7 +272,7 @@ fn offline_catalog_and_live_input_have_separate_ownership() {
 fn every_scene_renders_expanded_and_compact() {
     let mut lab = Lab::new(Some("review"), None, 1).unwrap();
     for _ in 0..lab.replay.scenes.len() {
-        for style in ['0', '1', '2', '3'] {
+        for style in ['0', '1', '2', '3', '4'] {
             select_style(&mut lab, style);
             let _ = screen(&mut lab, 38, 12);
             details(&mut lab);
@@ -369,6 +369,62 @@ fn prompts_are_continuous_and_replies_have_no_header_or_box() {
         assert!(!page.contains(forbidden), "{forbidden}: {page}");
     }
     assert!(page.contains("read_output") && page.contains("$ python3 -m unittest"));
+}
+
+#[test]
+fn focus_groups_routine_work_without_burying_failures_or_edits() {
+    use KeyCode::*;
+    let mut lab = Lab::new(Some("review"), None, 4).unwrap();
+    let initial = screen(&mut lab, 165, 55);
+    let mut rows = initial.lines();
+    for label in [
+        "3 次工具调用",
+        "失败 · exit 1",
+        "部分完成",
+        "2 次工具调用",
+        "测试结论",
+    ] {
+        assert!(rows.any(|line| line.contains(label)), "{label}");
+    }
+    assert!(!initial.contains("provide exactly one") && !initial.contains("matches.output_ref"));
+    assert_eq!(initial.matches("@main").count(), 1);
+    press(&mut lab, Enter);
+    let open = screen(&mut lab, 165, 55);
+    assert!(open.contains("tests/test_report.py") && open.contains("self.assertLessEqual"));
+    assert!(!open.contains("matches.output_ref"));
+    press(&mut lab, Enter);
+    assert_eq!(initial, screen(&mut lab, 165, 55));
+    let mut files = Lab::new(Some("files"), None, 4).unwrap();
+    let edits = screen(&mut files, 110, 50);
+    assert!(edits.contains("+1") && edits.contains("-1"));
+}
+
+#[test]
+fn focus_preserves_drafts_and_ink_while_comparing_layouts() {
+    use KeyCode::*;
+    let mut lab = Lab::new(Some("review"), None, 4).unwrap();
+    let initial = screen(&mut lab, 165, 55);
+    assert!(!initial.contains("@audit"));
+    let frame = lab.replay.cursor;
+    for key in [Char('e'), Char('稿'), Esc, F(9), Right] {
+        press(&mut lab, key);
+    }
+    assert_eq!(lab.replay.view().style, 0);
+    assert!(screen(&mut lab, 165, 55).contains("@audit"));
+    press(&mut lab, Esc);
+    let restored = screen(&mut lab, 165, 55);
+    assert!(restored.contains('稿') && !restored.contains("@audit"));
+    assert_eq!(lab.replay.cursor, frame);
+    press(&mut lab, F(6));
+    assert!(screen(&mut lab, 165, 55).contains("@audit"));
+    press(&mut lab, F(6));
+    assert!(screen(&mut lab, 38, 20).contains("离线回放"));
+    press(&mut lab, Char('p'));
+    let board = screen(&mut lab, 155, 55);
+    assert!(board.contains("海盐") && board.contains("墨色"));
+    assert_eq!(board.matches('稿').count(), 2);
+    let mut sidebar = Lab::new(Some("sidebar"), None, 4).unwrap();
+    assert!(screen(&mut sidebar, 165, 55).contains("@audit"));
 }
 
 #[test]

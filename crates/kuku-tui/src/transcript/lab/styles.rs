@@ -1,9 +1,9 @@
 //! One selector for the offline footer and the live preview header.
 //! Only the live host has its own toolbar. Samples inherit the offline layout.
-use super::{Strip, Viewer, colors::Colors};
+use super::{Strip, Viewer, colors::Colors, layout::FOCUS_STYLE};
 use crate::transcript::Transcript;
 use crate::{
-    app::Address,
+    app::{Address, App},
     i18n::ui,
     theme::{ACCENT, INPUT, MUTED, PANEL, Palette, WARNING, emphasis},
 };
@@ -36,13 +36,14 @@ pub(super) fn control(event: &Event, buttons: &[(Rect, KeyCode)]) -> Option<KeyC
     }
 }
 
-pub(super) fn names() -> [&'static str; 4] {
+pub(super) fn names() -> [&'static str; 5] {
     let t = ui();
     [
         t.lab_original(),
         t.lab_flow(),
         t.lab_terminal(),
         t.lab_reader(),
+        t.lab_focus(),
     ]
 }
 
@@ -54,6 +55,7 @@ pub(super) fn chooser(bar: &mut Strip<'_, '_>, style: u8) {
         1 => t.lab_style_flow(),
         2 => t.lab_style_commands(),
         3 => t.lab_style_fold(),
+        FOCUS_STYLE => t.lab_style_focus(),
         _ => t.lab_style_native(),
     };
     let selected = style as usize;
@@ -66,9 +68,14 @@ pub(super) fn chooser(bar: &mut Strip<'_, '_>, style: u8) {
         .sum::<usize>();
     let nav = format!("  ←→ {}   ", t.lab_style_preview());
     let width = usize::from(bar.space.width);
+    let nav = if width >= tabs + controls + Line::raw(&nav).width() {
+        nav
+    } else {
+        " ←→  ".to_owned()
+    };
     if width >= tabs + controls + Line::raw(&nav).width() {
         bar.label(nav, MUTED);
-        for i in [1, 2, 3, 0] {
+        for i in (1..names.len()).chain([0]) {
             let mark = if i == selected { '›' } else { ' ' };
             bar.button(
                 Char(char::from(b'0' + i as u8)),
@@ -98,7 +105,6 @@ pub(super) fn chooser(bar: &mut Strip<'_, '_>, style: u8) {
     }
 }
 
-#[derive(Default)]
 struct LiveBar {
     colors: Colors,
     buttons: Vec<(Rect, KeyCode)>,
@@ -155,17 +161,38 @@ impl ReplayComposer {
     }
 }
 
+impl App {
+    pub(crate) fn focus_layout(&self) -> bool {
+        self.lab.as_ref().is_some_and(|lab| {
+            lab.view.style == FOCUS_STYLE && (lab.editing.is_some() || lab.live.is_some())
+        })
+    }
+}
+
 impl WorkspaceView {
     pub(crate) fn replay_composer(
         &self,
         app: &crate::app::App,
         width: usize,
     ) -> Option<ReplayComposer> {
-        let preview = self.view.motion.as_ref().filter(|m| !m.single)?;
-        let composer = ReplayComposer {
-            recipient: Line::styled(format!("@{}", app.active.agent), emphasis(ACCENT)),
-            status: preview.status(),
+        let focus = self.editing.is_some() && app.focus_layout();
+        let status = match &self.view.motion {
+            Some(preview) if !preview.single => preview.status(focus),
+            _ if focus => {
+                let phase = app.pane().composer_activity();
+                if phase.executing() {
+                    Line::styled(phase.label(), Style::new().fg(MUTED))
+                } else {
+                    Line::default()
+                }
+            }
+            _ => return None,
         };
+        let mut recipient = Line::styled(format!("@{}", app.active.agent), emphasis(ACCENT));
+        if focus {
+            recipient.push_span(ratatui::text::Span::styled("  ›", Style::new().fg(MUTED)));
+        }
+        let composer = ReplayComposer { recipient, status };
         (width > composer.prefix() + 4).then_some(composer)
     }
 
@@ -174,7 +201,10 @@ impl WorkspaceView {
             view: Viewer::new(style),
             editing: None,
             address: None,
-            live: Some(LiveBar::default()),
+            live: Some(LiveBar {
+                colors: Colors::initial(style),
+                buttons: Vec::new(),
+            }),
         })
     }
 
@@ -188,7 +218,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn workspace_area(&self, area: Rect) -> Rect {
-        if self.editing.is_some() {
+        if self.editing.is_some() || self.live.is_some() && self.view.style == FOCUS_STYLE {
             super::layout::column(area, self.view.style)
         } else {
             area

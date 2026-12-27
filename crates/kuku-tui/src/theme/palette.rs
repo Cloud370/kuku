@@ -96,7 +96,7 @@ pub(crate) struct Palette {
 
 impl Theme {
     #[cfg(feature = "ui-lab")]
-    pub(crate) fn sample(graphite: bool, light: bool, depth: Depth) -> Self {
+    pub(crate) fn sample(scheme: Option<&str>, light: bool, depth: Depth) -> Self {
         use std::collections::BTreeMap;
         use std::sync::OnceLock;
         type Charts = BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>;
@@ -107,11 +107,11 @@ impl Theme {
             depth,
             ..Self::default()
         };
-        if graphite {
+        if let Some(name) = scheme {
             let charts = CHARTS.get_or_init(|| {
                 toml::from_str(include_str!("lab.toml")).expect("built-in lab palettes")
             });
-            theme.colors = charts["graphite"][base].clone();
+            theme.colors = charts[name][base].clone();
         }
         theme
     }
@@ -268,8 +268,11 @@ mod tests {
     #[test]
     #[cfg(feature = "ui-lab")]
     fn comparison_surfaces_remain_distinct_at_256_colors() {
-        for light in [false, true] {
-            let theme = Theme::sample(true, light, Depth::Indexed);
+        for (name, light) in ["graphite", "ink"]
+            .into_iter()
+            .flat_map(|name| [(name, false), (name, true)])
+        {
+            let theme = Theme::sample(Some(name), light, Depth::Indexed);
             assert_eq!(theme.colors.len(), ROLES.len());
             for depth in [Depth::Rgb, Depth::Indexed] {
                 let palette = theme.palette(depth).unwrap();
@@ -285,7 +288,7 @@ mod tests {
                 for (i, color) in surfaces.iter().enumerate() {
                     assert!(
                         !surfaces[..i].contains(color),
-                        "graphite light={light} depth={depth:?} repeated {color:?}"
+                        "{name} light={light} depth={depth:?} repeated {color:?}"
                     );
                 }
             }

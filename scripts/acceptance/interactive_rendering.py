@@ -50,8 +50,11 @@ def ui_lab(client):
         terminal.click_text(closed, "按用例汇总失败项")
         second = terminal.expect("tools.read_file", absent=("matches.output_ref",))["screen"]
         terminal.click_text(second, "定位耗时断言")
-        both = terminal.expect("matches.output_ref", also=("tools.read_file",))["screen"]
+        both = terminal.expect("matches.output_ref", also=('"total"',))["screen"]
         assert line_of(second, "定位耗时断言") == line_of(both, "定位耗时断言")
+        # Opening both scripts keeps the header pinned, pushing the second source below row 46.
+        terminal.request("resize", rows=55, cols=154)
+        both = terminal.expect("matches.output_ref", also=("tools.read_file",))["screen"]
         assert line_of(both, '"total"') < line_of(both, "tools.read_file")
         terminal.click_text(both, "试写消息")
         terminal.expect("Enter 换行")
@@ -64,6 +67,19 @@ def ui_lab(client):
         terminal.expect("帧 1/", absent=("DictReader",))
         terminal.press("]")
         terminal.expect("帧 2/", also=("stream",))
+        terminal.exit_cleanly("q")
+    with client.terminal(workspace, "lab", "--scene", "review", "--style", "4") as terminal:
+        terminal.request("resize", rows=55, cols=165)
+        compact = terminal.expect(
+            "离线回放 · 专注", also=("3 次工具调用", "失败 · exit 1", "部分完成", "2 次工具调用"),
+            absent=("provide exactly one", "@audit"),
+        )["screen"]
+        terminal.click_text(compact, "定位耗时断言")
+        expanded = terminal.expect("matches.output_ref", also=("provide exactly one",))["screen"]
+        assert line_of(compact, "定位耗时断言") == line_of(expanded, "定位耗时断言")
+        assert expanded.count("provide exactly one") == 1
+        terminal.click_text(expanded, "F6 侧栏")
+        terminal.expect("@audit", also=("matches.output_ref",))
         terminal.exit_cleanly("q")
     assert not client.discovery.exists(), "offline replay started a managed service"
     client.provider.assert_idle(0.15)
@@ -92,7 +108,7 @@ def ui_lab(client):
             terminal.expect("Alt+T Light", also=("Midstream text",))
             terminal.type(draft)
             terminal.press("\x1b[20~")
-            for name in ("Commands and scripts", "Fold routine steps", "Current client"):
+            for name in ("Commands and scripts", "Fold routine steps", "Focus", "Current client"):
                 terminal.press("\x1b[C")
                 terminal.expect("› " + name, also=(draft, "Midstream text"))
             terminal.press("\r")

@@ -203,7 +203,10 @@ impl Preview {
         }
     }
 
-    pub fn status(&self) -> Line<'static> {
+    pub fn status(&self, hide_finished: bool) -> Line<'static> {
+        if self.finished && hide_finished {
+            return Line::default();
+        }
         let ((mark, ink), label) = if self.finished {
             (("✓", SUCCESS), ui().lab_complete())
         } else if self.playing {

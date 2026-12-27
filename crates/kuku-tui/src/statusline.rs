@@ -104,8 +104,14 @@ impl StatusLine {
         let custom = self.fields.is_some();
         let narrow = width < COMPACT_STATUS_WIDTH;
         let compact = !custom && narrow;
-        let mut segments: Vec<_> = self
-            .fields()
+        let fields = self.fields();
+        #[cfg(feature = "ui-lab")]
+        let fields = if !custom && app.focus_layout() {
+            &[Field::Model, Field::Context][..]
+        } else {
+            fields
+        };
+        let mut segments: Vec<_> = fields
             .iter()
             .filter(|field| custom || usage.is_some() || !field.is_measurement())
             .filter_map(|field| {
@@ -119,7 +125,7 @@ impl StatusLine {
                 segments.insert(1, (Field::Connection, notice));
             }
         }
-        if !self.fields().contains(&Field::Cache) {
+        if !fields.contains(&Field::Cache) {
             if let Some(warning) = cache_warning(app) {
                 segments.push((Field::Cache, warning));
             }

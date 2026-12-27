@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 from urllib.parse import quote, urlencode, urlsplit
 
 from evidence import FailureSummary
@@ -728,7 +729,10 @@ class Terminal:
     def click_text(self, screen, text, cell_offset=0):
         row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1) if text in line)
         prefix = line[:line.index(text)]
-        column = len(prefix) + 1 + cell_offset
+        # SGR mouse positions count terminal cells, including both cells of a CJK label.
+        width = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1
+                    for c in prefix if not unicodedata.combining(c))
+        column = width + 1 + cell_offset
         self.press(f"\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m")
         return {"row": row, "column": column}
 

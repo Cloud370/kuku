@@ -100,6 +100,14 @@ pub(crate) fn render_workspace(
         repair.render(frame);
         return false;
     }
+    // Comparing layouts may hide the sidebar or narrow the conversation.
+    // Keep the live lab controls in the same columns throughout.
+    #[cfg(feature = "ui-lab")]
+    let outer = if let Some(lab) = &mut app.lab {
+        lab.live_header(frame, outer)
+    } else {
+        outer
+    };
     let outer = sidebar::render(frame, outer, app);
     app.contextual_hits.clear();
     app.recipient_area = Rect::ZERO;
@@ -599,12 +607,6 @@ fn render_transcript(
         app.transcript_area = (usize::from(area.width).max(1), 1);
         return (area, Vec::new(), None);
     }
-    #[cfg(feature = "ui-lab")]
-    let area = if let Some(lab) = &mut app.lab {
-        lab.live_header(frame, area)
-    } else {
-        area
-    };
     let [header, body] = Layout::vertical([
         Constraint::Length(header::session_rows(app, area.height)),
         Constraint::Min(0),

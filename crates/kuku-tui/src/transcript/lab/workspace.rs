@@ -54,10 +54,8 @@ impl Workspace {
         app.preview_language(ui());
         fixtures::load(&mut app, part);
         let sidebar = matches!(part, Part::Replay | Part::Roster);
-        app.sidebar.show = Some(sidebar);
-        if sidebar {
-            app.sync_jobs(true);
-        }
+        // Leave the replay on its layout default until the user toggles the sidebar.
+        app.sidebar.show = (part != Part::Replay).then_some(sidebar);
         let mut setup = None;
         match part {
             Part::Replay => app.lab.as_mut().unwrap().editing = Some(false),
@@ -87,6 +85,9 @@ impl Workspace {
                 app.connection_problem = Some("localhost · connection refused".into());
                 app.pane_mut().draft.set_text(fixtures::DRAFT.into());
             }
+        }
+        if sidebar && !app.focus_layout() {
+            app.sync_jobs(true);
         }
         let mut sample = Box::new(Self {
             app,
@@ -207,7 +208,7 @@ impl Workspace {
                         } else {
                             fixtures::load(app, self.part);
                         }
-                        app.sync_jobs(app.sidebar.show == Some(true));
+                        app.sync_jobs(app.sidebar.show.unwrap_or_else(|| !app.focus_layout()));
                         continue;
                     }
                     Job::PendingApprovals(s) => {

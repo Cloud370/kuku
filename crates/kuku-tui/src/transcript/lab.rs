@@ -51,7 +51,7 @@ impl Lab {
             catalog: None,
             replay: Locale::Zh.using(|| Replay::new(id, frame, style))?,
             locale: Locale::Zh,
-            colors: colors::Colors::default(),
+            colors: colors::Colors::initial(style),
             baseline: Palette::default(),
             help: false,
             preset: motion::Preset::default(),
@@ -249,8 +249,8 @@ impl Lab {
         } else {
             key
         };
-        if key == F(5) {
-            r.host.input(&Event::Key(F(5).into()), screen);
+        if key == F(5) || button && key == F(6) {
+            r.host.input(&Event::Key(key.into()), screen);
             r.deadline = None;
             return true;
         }
@@ -453,6 +453,54 @@ impl Lab {
         }
         let mut strip = Strip::new(frame, foot, &mut self.buttons, SIDEBAR);
         let details = format!(" {} {}  ", Shortcut::DETAILS.label, r.view().all_label());
+        if r.host.app.focus_layout() && r.host.app.modal.is_none() && !r.host.blocked && !r.stopped
+        {
+            let column = r.view().viewport();
+            if column.width > 0 {
+                strip.space = Rect::new(column.x, foot.y, column.width, foot.height);
+            }
+            let finished = r.cursor == r.scene().steps.len();
+            let play = if r.deadline.is_some() {
+                t.lab_pause()
+            } else if finished {
+                t.lab_replay()
+            } else {
+                t.lab_play()
+            };
+            let tag = if strip.space.width < 44 {
+                format!("{} ", t.lab_offline())
+            } else if self.help {
+                format!(
+                    "{}  {}/{} ",
+                    t.lab_offline(),
+                    r.cursor,
+                    r.scene().steps.len()
+                )
+            } else {
+                format!("{} · {} ", t.lab_offline(), t.lab_focus())
+            };
+            let reserve = Line::raw(&tag).width();
+            for (key, label) in [
+                (Char(' '), format!(" Space {play}  ")),
+                (F(9), format!(" F9 {}  ", t.lab_style())),
+                (F(8), format!(" F8 {}  ", t.lab_catalog())),
+                (F(6), format!(" F6 {}  ", t.lab_sidebar())),
+                (Char('o'), details),
+                (Char('?'), format!(" ? {} ", t.lab_help())),
+            ] {
+                if key == F(6) && w < 80 {
+                    continue;
+                }
+                if Line::raw(&label).width() + reserve > usize::from(strip.space.width) {
+                    break;
+                }
+                strip.button(key, label, false);
+            }
+            if let Some(gap) = usize::from(strip.space.width).checked_sub(reserve) {
+                strip.label(format!("{}{tag}", " ".repeat(gap)), MUTED);
+            }
+            return;
+        }
         if r.view().motion.is_some() && !r.host.blocked && !r.stopped {
             let play = if r.deadline.is_some() {
                 t.lab_pause()
