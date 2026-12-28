@@ -13,7 +13,9 @@ use crate::permission::{
     ActionAuthorization, DispatchAccess, ToolAuthorization, ToolAuthorizer, authorize_action,
 };
 use crate::session::runtime::ScriptOwner;
-use crate::tool::builtin::common::{ExecutorObservation, changed_file_target, prepare_file_target};
+use crate::tool::builtin::common::{
+    ExecutorObservation, changed_workspace_target, prepare_file_target,
+};
 use crate::tool::builtin::run_command::ModelOutputAccess;
 use crate::tool::run_js::{
     self, ScriptCall, ScriptExecution, ScriptFuture, ScriptHost, ScriptOperation, WorkspaceActions,
@@ -542,16 +544,9 @@ impl WorkspaceHost {
         }
         if receipt.adapter.is_none()
             && let Some(blocked) =
-                changed_file_target(name, &action.args, &self.actions.workspace, &self.home)
+                changed_workspace_target(name, &action.args, &self.actions.workspace, &self.home)
         {
             return Ok(blocked);
-        }
-        if *operation == ScriptOperation::RunCommand {
-            if let Some(blocked) =
-                crate::tool::builtin::run_command::changed_command_directory(&action.args)
-            {
-                return Ok(blocked);
-            }
         }
         let access = if receipt.definition.read_only {
             DispatchAccess::Read

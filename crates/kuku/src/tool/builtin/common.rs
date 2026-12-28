@@ -93,28 +93,40 @@ pub(crate) fn prepare_file_target(
     workspace: &Path,
     data_dir: &Path,
 ) -> Result<(), ToolResultEnvelope> {
-    if let Some(path) = prepare_workspace_path(name, args, workspace)? {
-        if matches!(name, "edit_file" | "write_file" | "remove_file") {
-            if crate::skill::bundle::is_managed_path(data_dir, &path) {
-                return Err(ToolResultEnvelope::blocked(
-                    "built-in Skill files are read-only",
-                    "bundled Skill files are managed by kuku and cannot be changed with file tools",
-                ));
-            }
-            if managed_memory_file(data_dir, &path) {
-                return Err(ToolResultEnvelope::blocked(
-                    "memory files are read-only to file tools",
-                    "Only an authorized memory action can change these files.",
-                ));
-            }
-        }
-        let relative = path.strip_prefix(workspace).unwrap_or(&path);
-        let target = relative.to_str().ok_or_else(|| {
-            ToolResultEnvelope::error("invalid file path", "target must be valid Unicode")
-        })?;
-        args["path"] = if target.is_empty() { "." } else { target }.into();
+    if let Some(target) = file_target(name, args, workspace, data_dir)? {
+        args["path"] = target.into();
     }
     Ok(())
+}
+
+fn file_target(
+    name: &str,
+    args: &Value,
+    workspace: &Path,
+    data_dir: &Path,
+) -> Result<Option<String>, ToolResultEnvelope> {
+    let Some(path) = prepare_workspace_path(name, args, workspace)? else {
+        return Ok(None);
+    };
+    if matches!(name, "edit_file" | "write_file" | "remove_file") {
+        if crate::skill::bundle::is_managed_path(data_dir, &path) {
+            return Err(ToolResultEnvelope::blocked(
+                "built-in Skill files are read-only",
+                "bundled Skill files are managed by kuku and cannot be changed with file tools",
+            ));
+        }
+        if managed_memory_file(data_dir, &path) {
+            return Err(ToolResultEnvelope::blocked(
+                "memory files are read-only to file tools",
+                "Only an authorized memory action can change these files.",
+            ));
+        }
+    }
+    let relative = path.strip_prefix(workspace).unwrap_or(&path);
+    let target = relative.to_str().ok_or_else(|| {
+        ToolResultEnvelope::error("invalid file path", "target must be valid Unicode")
+    })?;
+    Ok(Some(if target.is_empty() { "." } else { target }.into()))
 }
 
 fn managed_memory_file(home: &Path, target: &Path) -> bool {
@@ -147,17 +159,21 @@ fn managed_memory_file(home: &Path, target: &Path) -> bool {
         })
 }
 
-pub(crate) fn changed_file_target(
+/// Recheck the prepared target after authorization, before either caller records dispatch.
+pub(crate) fn changed_workspace_target(
     name: &str,
     args: &Value,
     workspace: &Path,
     data_dir: &Path,
 ) -> Option<ToolResultEnvelope> {
-    let mut current = args.clone();
-    if let Err(result) = prepare_file_target(name, &mut current, workspace, data_dir) {
-        return Some(result);
+    if name == "run_command" {
+        return super::run_command::changed_command_directory(args);
     }
-    (current != *args).then(workspace_target_changed)
+    match file_target(name, args, workspace, data_dir) {
+        Ok(Some(path)) if args["path"] != path => Some(workspace_target_changed()),
+        Ok(_) => None,
+        Err(result) => Some(result),
+    }
 }
 
 pub(super) fn required_path<'a>(

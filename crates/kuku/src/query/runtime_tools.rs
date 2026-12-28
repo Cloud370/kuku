@@ -13,7 +13,7 @@ use crate::context::ToolSchema;
 use crate::event::EventPayload;
 use crate::permission::{ActionAuthorization, DispatchAccess, ToolAuthorization, authorize_action};
 use crate::session::runtime::{AskUser, JobControl};
-use crate::tool::builtin::common::{changed_file_target, prepare_file_target};
+use crate::tool::builtin::common::{changed_workspace_target, prepare_file_target};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Error, Result};
 
@@ -238,11 +238,6 @@ async fn dispatch(
 
     let call = &queued.tool_call;
     let name = call.name.as_str();
-    if let Some(result) =
-        changed_file_target(name, &call.args, &pending.workspace, &pending.kuku_home)
-    {
-        return finish_inline(pending, queued, result);
-    }
     let session = pending.session.clone();
     let limits = &session.inner.options.limits;
     let agent = pending.conversation.as_str();
@@ -317,6 +312,11 @@ async fn dispatch(
         Ok(target) => target,
         Err(error) => return output_admission_failed(pending, queued, error),
     };
+    if let Some(result) =
+        changed_workspace_target(name, &call.args, &pending.workspace, &pending.kuku_home)
+    {
+        return finish_inline(pending, queued, result);
+    }
     match session.mark_tool_dispatch(
         agent,
         pending.execution,

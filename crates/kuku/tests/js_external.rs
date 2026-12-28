@@ -13,35 +13,39 @@ use tokio::time::timeout;
 use common::SESSION_EVENT_TIMEOUT as WAIT;
 use kuku::event::{EventPayload, ModelStopReason};
 use kuku::execution::{WorkspaceActionReceipt, WorkspaceActionState};
-use kuku::permission::{AuthorizationDecision, ToolAuthorization, ToolAuthorizer};
+use kuku::permission::{AuthorizationDecision, PermissionMode, ToolAuthorization, ToolAuthorizer};
 use kuku::{
     AdapterFuture, AgentConfig, AgentStatus, Input, InputSource, JobStatus, ModelAdapter,
-    ModelEvent, ModelRequest, ModelStream, Session, SessionOptions, ToolAccess, ToolAdapter,
-    ToolCancellation, ToolOutput, ToolSpec, ToolStatus, WorkspaceExecutionHost,
+    ModelEvent, ModelRequest, ModelStream, PermissionRequest, Session, SessionOptions, ToolAccess,
+    ToolAdapter, ToolCancellation, ToolOutput, ToolSpec, ToolStatus, WorkspaceExecutionHost,
     WorkspaceScriptActionStatus, WorkspaceScriptFacts, WorkspaceScriptOperation,
 };
 
 const REMOTE: &str = "mcp__tickets__issue.lookup-by-id";
 
 #[derive(Debug)]
-struct Script(Mutex<Option<&'static str>>);
+struct OneCall {
+    id: &'static str,
+    name: &'static str,
+    args: Mutex<Option<Value>>,
+}
 
-impl ModelAdapter for Script {
+impl ModelAdapter for OneCall {
     fn stream(&self, request: ModelRequest) -> AdapterFuture<'_, ModelStream> {
         Box::pin(async move {
             let mut events = vec![ModelEvent::StreamStart {
                 request_id: request.request_id,
             }];
-            let reason = if let Some(code) = self.0.lock().unwrap().take() {
+            let reason = if let Some(args) = self.args.lock().unwrap().take() {
                 events.extend([
                     ModelEvent::ToolCallStart {
                         index: 0,
-                        id: "script".into(),
-                        name: "run_js".into(),
+                        id: self.id.into(),
+                        name: self.name.into(),
                     },
                     ModelEvent::ToolCallArgDelta {
                         index: 0,
-                        fragment: json!({"code":code}).to_string(),
+                        fragment: args.to_string(),
                     },
                     ModelEvent::ToolCallStop { index: 0 },
                 ]);
@@ -63,12 +67,23 @@ struct Host {
     checks: Mutex<Vec<ToolAuthorization>>,
     executed: Mutex<Vec<ToolAuthorization>>,
     changed: AtomicBool,
+    revoked: AtomicBool,
+    remove_cwd: Mutex<Option<std::path::PathBuf>>,
     running: Notify,
 }
 
 impl ToolAuthorizer for Host {
     fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
         self.checks.lock().unwrap().push(action.clone());
+        if action.tool.name == "run_command"
+            && let Some(cwd) = self.remove_cwd.lock().unwrap().as_ref()
+        {
+            assert_eq!(&action.workspace, cwd);
+            fs::remove_dir(cwd).unwrap();
+        }
+        if action.tool.name == REMOTE && self.revoked.load(Ordering::Acquire) {
+            return Ok(AuthorizationDecision::Deny);
+        }
         if action.args["key"] == "switch-account" {
             self.changed.store(true, Ordering::Release);
         }
@@ -166,11 +181,28 @@ fn remote() -> ToolSpec {
     spec("placeholder").mcp("tickets", "issue.lookup-by-id", "team")
 }
 
-fn options(root: &tempfile::TempDir, host: &Arc<Host>, code: &'static str) -> SessionOptions {
+fn assert_remote(action: &ToolAuthorization, workspace: &std::path::Path, args: &Value) {
+    let spec = remote();
+    assert_eq!(action.session_id, "external");
+    assert_eq!(action.agent, "main");
+    assert_eq!(action.source, InputSource::External("ticket".into()));
+    assert_eq!(action.tool.name, REMOTE);
+    assert_eq!(action.tool.description, spec.description);
+    assert_eq!(action.tool.input_schema, spec.input_schema);
+    assert_eq!(action.binding, spec.binding);
+    assert_eq!(&action.args, args);
+    assert_eq!(action.workspace.as_path(), workspace);
+}
+
+fn options(root: &tempfile::TempDir, host: &Arc<Host>, code: &str) -> SessionOptions {
     let mut options =
         SessionOptions::new(root.path(), root.path().join("data"), common::test_config());
     options.session_id = Some("external".into());
-    options.model_adapter = Some(Arc::new(Script(Mutex::new(Some(code)))));
+    options.model_adapter = Some(Arc::new(OneCall {
+        id: "script",
+        name: "run_js",
+        args: Mutex::new(Some(json!({"code":code}))),
+    }));
     options.workspace_host = WorkspaceExecutionHost::new(1, 1).unwrap();
     options.limits.job_foreground_wait_ms = 60_000;
     options.authorizer = host.clone();
@@ -351,14 +383,10 @@ async fn discovery_and_exact_handles_share_the_selected_registry_without_install
         );
         let action = &checked[1];
         assert_eq!(action.tool_call_id, "script/action_1");
-        assert_eq!(action.binding, remote().binding);
-        assert_eq!(action.tool.input_schema, remote().input_schema);
-        assert_eq!(action.args, json!({"key":"first"}));
-        assert_eq!(action.agent, "main");
-        assert_eq!(action.source, InputSource::External("ticket".into()));
-        assert_eq!(
-            action.workspace.canonicalize().unwrap(),
-            root.path().canonicalize().unwrap()
+        assert_remote(
+            action,
+            &root.path().canonicalize().unwrap(),
+            &json!({"key":"first"}),
         );
         let executed = host.executed.lock().unwrap();
         assert_eq!(executed.len(), 2);
@@ -482,6 +510,198 @@ async fn unconfirmed_remote_effect_stops_follow_up_even_after_successful_cleanup
         Some(true)
     );
     session.close().await.unwrap();
+}
+
+// Isolate the journals while keeping the workspace, caller, policy and adapter identical.
+// Only the direct approval can survive a restart. The script must keep its worker.
+async fn pending_pair(
+    root: &tempfile::TempDir,
+    host: &Arc<Host>,
+    tool: &'static str,
+    args: Value,
+) -> [(Session, PermissionRequest); 2] {
+    // run_command rejects with error.status, while the adapter resolves with reply.status.
+    let code = format!("return (await tools['{tool}']({args}).catch(error => error)).status;");
+    let mut script = options(root, host, &code);
+    script.permission_mode = PermissionMode::Ask;
+    let mut direct = script.clone();
+    direct.data_dir = root.path().join("direct");
+    let (name, args) = if tool == REMOTE {
+        ("call_tool", json!({"name":tool,"arguments":args}))
+    } else {
+        (tool, args)
+    };
+    direct.model_adapter = Some(Arc::new(OneCall {
+        id: "direct",
+        name,
+        args: Mutex::new(Some(args)),
+    }));
+    let selected = ["run_js", tool];
+    let original = start(direct.clone(), &selected).await;
+    let waiting = original.wait_for_agent("main").await.unwrap();
+    assert_eq!(
+        waiting.status,
+        AgentStatus::Waiting,
+        "{:?}",
+        waiting.last_error
+    );
+    let first = waiting.permission.unwrap();
+    original.close().await.unwrap();
+    drop(original);
+    let direct = Session::open(direct).await.unwrap();
+    assert_eq!(direct.pending_permissions(), std::slice::from_ref(&first));
+    let script = start(script, &selected).await;
+    let nested = until(&script, || script.pending_permissions().pop()).await;
+    assert_eq!(first.tool_call_id, "direct");
+    assert_eq!(nested.tool_call_id, "script");
+    assert!(nested.id.ends_with("script/action_1"));
+    assert_eq!(first.tool, tool);
+    assert_eq!(nested.tool, first.tool);
+    assert_eq!(nested.binding, first.binding);
+    assert_eq!(nested.arguments, first.arguments);
+    assert_eq!(nested.workspace, first.workspace);
+    assert_eq!(nested.source, first.source);
+    assert_eq!(nested.risk, first.risk);
+    assert!(host.executed.lock().unwrap().is_empty());
+    [(direct, first), (script, nested)]
+}
+
+async fn grant((session, request): (Session, PermissionRequest), expected: &str) {
+    session
+        .reply_permission("grant", "main", &request.id, true)
+        .unwrap();
+    let dispatched = if request.tool_call_id == "script" {
+        let (_, facts) = finished(&session, "ok").await;
+        assert_eq!(facts.value, expected);
+        assert_eq!(facts.actions.len(), 1);
+        assert_eq!(facts.actions[0].tool.tool_name(), request.tool);
+        assert_eq!(json!(facts.actions[0].status), expected);
+        actions(&session)
+            .iter()
+            .filter(|a| a.status == WorkspaceActionState::Dispatched)
+            .count()
+    } else {
+        let agent = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(agent.status, AgentStatus::Idle, "{:?}", agent.last_error);
+        let events = session.events(0, 256).unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::ToolResult {
+                    tool_call_id,
+                    status,
+                    ..
+                } if tool_call_id == "direct" => Some(status.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, [expected]);
+        events
+            .iter()
+            .filter(|e| e.payload.kind_name() == "runtime.tool_dispatched")
+            .count()
+    };
+    assert_eq!(dispatched, usize::from(expected == "ok"), "{}", request.id);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reopened_call_tool_and_live_script_recheck_the_same_remote_action_before_dispatch() {
+    enum Change {
+        None,
+        HostDenies,
+        ReadOnly,
+        Account,
+    }
+    for change in [
+        Change::None,
+        Change::HostDenies,
+        Change::ReadOnly,
+        Change::Account,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::default());
+        let args = json!({"key":"approve-ticket"});
+        let pair = pending_pair(&root, &host, REMOTE, args.clone()).await;
+        let workspace = root.path().canonicalize().unwrap();
+        let request = &pair[0].1;
+        assert_eq!(request.source, "host");
+        assert_eq!(request.binding, remote().binding);
+        assert_eq!(request.arguments.as_ref(), Some(&args));
+        assert_eq!(request.workspace.as_ref(), Some(&workspace));
+        match change {
+            Change::None => {}
+            Change::HostDenies => host.revoked.store(true, Ordering::Release),
+            Change::ReadOnly => {
+                for (session, _) in &pair {
+                    session.set_permission_mode(PermissionMode::ReadOnly);
+                }
+            }
+            Change::Account => host.changed.store(true, Ordering::Release),
+        }
+        let allowed = matches!(change, Change::None);
+        for pending in pair {
+            grant(pending, if allowed { "ok" } else { "blocked" }).await;
+        }
+        let checked = host.checks.lock().unwrap();
+        let executed = host.executed.lock().unwrap();
+        let remote_checks: Vec<_> = checked.iter().filter(|a| a.tool.name != "run_js").collect();
+        for action in remote_checks.iter().copied().chain(executed.iter()) {
+            assert_remote(action, &workspace, &args);
+        }
+        let rechecked = matches!(change, Change::None | Change::HostDenies);
+        let ids = ["direct", "script/action_1"];
+        let checked_ids: Vec<_> = remote_checks
+            .iter()
+            .map(|a| a.tool_call_id.as_str())
+            .collect();
+        let executed_ids: Vec<_> = executed.iter().map(|a| a.tool_call_id.as_str()).collect();
+        assert_eq!(checked_ids, ids.repeat(1 + usize::from(rechecked)));
+        assert_eq!(executed_ids, ids.repeat(usize::from(allowed)));
+    }
+}
+
+#[tokio::test]
+async fn direct_and_nested_commands_cannot_dispatch_after_the_approved_directory_disappears() {
+    for during_recheck in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::default());
+        let work = root.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let args = json!({"program":"git","cwd":"work"});
+        let pair = pending_pair(&root, &host, "run_command", args).await;
+        let cwd = work.canonicalize().unwrap();
+        let prepared = json!({"program":"git","args":[],"cwd":cwd});
+        let request = &pair[0].1;
+        assert_eq!(request.source, "permission_mode");
+        assert_eq!(request.workspace.as_ref(), Some(&cwd));
+        assert_eq!(request.arguments.as_ref(), Some(&prepared));
+        {
+            let checked = host.checks.lock().unwrap();
+            let commands: Vec<_> = checked
+                .iter()
+                .filter(|a| a.tool.name == "run_command")
+                .collect();
+            assert_eq!(commands.len(), 2);
+            for action in commands {
+                assert_eq!(action.args, prepared);
+                assert_eq!(action.workspace, cwd);
+            }
+        }
+        if during_recheck {
+            *host.remove_cwd.lock().unwrap() = Some(cwd);
+        } else {
+            fs::remove_dir(&work).unwrap();
+        }
+        let [direct, nested] = pair;
+        grant(nested, "blocked").await;
+        if during_recheck {
+            // Give the second callback the same existing directory to remove.
+            fs::create_dir(&work).unwrap();
+        }
+        grant(direct, "blocked").await;
+        assert!(!work.try_exists().unwrap());
+    }
 }
 
 #[tokio::test]
@@ -657,8 +877,13 @@ async fn interrupted_external_actions_and_old_approvals_are_never_replayed_on_re
     let journal = fs::read(session.events_path()).unwrap();
     session.close().await.unwrap();
     drop(session);
-    host.changed.store(true, Ordering::Release);
-    for (length, state) in [(dispatched + 1, "unknown"), (events.len(), "ok")] {
+    let checks = host.checks.lock().unwrap().len();
+    for (length, state, changed) in [
+        (dispatched + 1, "unknown", true),
+        (events.len(), "ok", true),
+        (events.len(), "ok", false),
+    ] {
+        host.changed.store(changed, Ordering::Release);
         let copy = tempfile::tempdir().unwrap();
         let mut restored = options.clone();
         restored.data_dir = copy.path().to_owned();
@@ -702,6 +927,7 @@ async fn interrupted_external_actions_and_old_approvals_are_never_replayed_on_re
                 "{results:?}"
             );
             assert!(results[0].contains("team") && !results[0].contains("another-account"));
+            assert_eq!(host.checks.lock().unwrap().len(), checks);
             assert_eq!(host.executed.lock().unwrap().len(), 1);
             reopened.close().await.unwrap();
         }
