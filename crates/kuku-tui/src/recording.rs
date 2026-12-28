@@ -7,12 +7,14 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant, SystemTime};
 
-use kuku_client::{HistoryPage, JobPage, Observation, Snapshot};
+use kuku_client::{HistoryPage, JobPage, MemorySnapshot, Observation, Snapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{Address, App};
 use crate::i18n::Locale;
-use crate::jobs::{Selection, Update, background::Response};
+use crate::interaction::memory::MemoryBanner;
+use crate::jobs::{LoadedHistory, Selection, Update, background::Response};
+use crate::transcript::HistoryRequest;
 
 // Leave room for a client observation (up to 16 MiB) or a snapshot plus history.
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -27,10 +29,12 @@ enum Event<H, O> {
         wall_time: SystemTime,
         locale: Locale,
         snapshot: Box<Snapshot>,
+        memory: MemoryBanner,
         title: String,
         history: Option<H>,
     },
     Observation(O),
+    RecentHistory(H),
     Jobs {
         current_only: bool,
         page: JobPage,
@@ -152,6 +156,17 @@ impl Recorder {
                     model.capabilities = Default::default();
                 }
                 let agent = &mut snapshot.agent;
+                // Keep the banner metadata. The memory inspector and its
+                // source documents, edits and evidence are never replayed.
+                let memory = MemoryBanner::from(agent.memory.as_ref());
+                if !agent.memory.supplied.is_empty() || memory.latest.is_some() {
+                    agent.memory = MemorySnapshot {
+                        mode: agent.memory.mode,
+                        unavailable: agent.memory.unavailable.clone(),
+                        ..Default::default()
+                    }
+                    .into();
+                }
                 for config in std::iter::once(&mut agent.config).chain(&mut agent.active_config) {
                     config.instructions = None;
                     config.tools = None;
@@ -161,12 +176,20 @@ impl Recorder {
                     wall_time,
                     locale: app.locale(),
                     snapshot,
+                    memory,
                     title: app.pane().title.clone(),
                     history: match update {
                         Update::Loaded(_, _, page) => Some(page),
                         _ => None,
                     },
                 })
+            }
+            Update::History(selection, HistoryRequest::Recent, Ok(LoadedHistory::Before(page)))
+                if self.selected.as_ref() == Some(selection)
+                    && current(selection)
+                    && app.accepts_recent_history() =>
+            {
+                Some(Event::RecentHistory(page))
             }
             Update::Observation(
                 selection,
@@ -291,7 +314,7 @@ impl RecordedFrame {
     pub(crate) fn wall_time(&self) -> Option<SystemTime> {
         match &self.event {
             Event::Snapshot { wall_time, .. } => Some(*wall_time),
-            Event::Observation(_) | Event::Jobs { .. } => None,
+            Event::Observation(_) | Event::RecentHistory(_) | Event::Jobs { .. } => None,
         }
     }
 
@@ -299,6 +322,7 @@ impl RecordedFrame {
         match self.event {
             Event::Snapshot {
                 snapshot,
+                memory,
                 locale,
                 title,
                 history,
@@ -331,14 +355,26 @@ impl RecordedFrame {
                     app.endpoint = None;
                 }
                 let selection = app.selection();
+                let cursor = snapshot.cursor;
                 if let Some(page) = history {
                     app.update(Update::Loaded(selection.clone(), snapshot, page));
                 } else {
                     app.update(Update::Refreshed(selection.clone(), Ok(snapshot)));
                 }
+                if app
+                    .pane()
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.cursor == cursor)
+                {
+                    app.pane_mut().replay_memory = Some(memory);
+                }
                 app.update(Update::WatchConnected(selection));
             }
             Event::Observation(event) => app.update(Update::Observation(app.selection(), event)),
+            Event::RecentHistory(page) => {
+                app.apply_loaded_history(HistoryRequest::Recent, LoadedHistory::Before(page));
+            }
             Event::Jobs { current_only, page } => {
                 app.background.current_only = current_only;
                 app.jobs_listed(page);
@@ -459,6 +495,63 @@ mod tests {
         assert_eq!(app.pane().snapshot.as_ref().unwrap().cursor, 6);
         assert!(text(&mut app).contains("complete reply"));
         assert!(replay.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn consecutive_rewinds_replay_only_the_accepted_recent_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session");
+        let mut recorder = Recorder::create(&path).unwrap();
+        let mut online = App::with_session("/workspace".into(), None, "one".into());
+        online.update(Update::Connected {
+            endpoint: "http://localhost".into(),
+            workspace: online.workspace.clone(),
+        });
+        let selection = online.selection();
+        let mut deliver = |app: &mut App, update: Update| {
+            recorder.record(app, &update).unwrap();
+            app.update(update);
+        };
+        let initial = loaded(&online);
+        deliver(&mut online, initial);
+        for (id, operation) in [(6, "message_rewind"), (7, "history_jump")] {
+            let event = serde_json::from_value(json!({
+                "type":"committed", "id":id, "agent":"main",
+                "kind":"runtime.operation", "operation":operation
+            }))
+            .unwrap();
+            deliver(&mut online, Update::Observation(selection.clone(), event));
+        }
+        let recent = |target, message: &str| {
+            let page = serde_json::from_value(json!({
+                "entries":[{"id":2,"agent":"main","type":"user","text":message,
+                    "source":{"kind":"user"},"turn":1}],
+                "rewind_groups":[{"rewind_event_id":6,"target_event_id":4,"agent":"main","turn_number":2}]
+            })).unwrap();
+            Update::History(
+                target,
+                HistoryRequest::Recent,
+                Ok(LoadedHistory::Before(page)),
+            )
+        };
+        deliver(&mut online, recent(selection.clone(), "superseded branch"));
+        assert!(online.accepts_recent_history());
+        let mut old = selection.clone();
+        old.generation = old.generation.wrapping_add(1);
+        deliver(&mut online, recent(old, "unrelated branch"));
+        deliver(&mut online, recent(selection, "retained prompt"));
+        recorder.finish().unwrap();
+        let data = fs::read_to_string(&path).unwrap();
+        assert!(!data.contains("superseded branch") && !data.contains("unrelated branch"));
+        let mut replay = Replay::open(&path).unwrap();
+        let mut offline = App::with_session(Default::default(), None, String::new());
+        while let Some(frame) = replay.next_frame().unwrap() {
+            frame.apply(&mut offline);
+            assert!(offline.effects.is_empty());
+        }
+        let expected = text(&mut online);
+        assert!(expected.contains("retained prompt") && !expected.contains("sent prompt"));
+        assert_eq!(text(&mut offline), expected);
     }
 
     #[test]

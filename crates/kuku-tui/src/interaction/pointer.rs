@@ -86,8 +86,9 @@ impl App {
                 request_id,
                 allow,
             })) => {
-                if self.focus_context_control(ContextControl::Request { target, request_id }) {
-                    self.pane_mut().permission_choice = Some(allow);
+                if self.focus_permission(target.clone(), request_id.clone(), Some(allow)) {
+                    self.pane_mut().contextual_focus.cursor =
+                        Some(ContextControl::Request { target, request_id });
                 }
             }
             Some(MouseAction::Click(ClickTarget::Contextual(control))) => {

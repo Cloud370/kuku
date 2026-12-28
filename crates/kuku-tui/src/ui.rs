@@ -177,8 +177,7 @@ fn render_workspace(
     };
     let hint_width = reading.as_ref().map_or(0, Line::width);
     let stats_width = content_width.saturating_sub(hint_width + usize::from(hint_width > 0));
-    let expanded_request = app.pane().keyboard_focus == crate::app::KeyboardFocus::Request
-        && app.pane().permission().is_some();
+    let expanded_request = app.pane().focused_permission_id().is_some();
     let answering = app.question_prompt().is_some();
     let question = questions::panel(
         app,

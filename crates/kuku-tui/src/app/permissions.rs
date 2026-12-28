@@ -13,7 +13,7 @@ use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap_bounded};
 use crate::theme::{ACCENT, MUTED, emphasis};
 
-use super::{Address, App, Modal};
+use super::{Address, App, KeyboardFocus, Modal};
 
 pub(crate) const MODES: [PermissionMode; 3] = [
     PermissionMode::Full,
@@ -183,28 +183,29 @@ impl App {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApprovalChoice {
     Allow,
     Deny,
     Full,
 }
 
-const APPROVAL_CHOICES: [ApprovalChoice; 3] = [
-    ApprovalChoice::Allow,
-    ApprovalChoice::Deny,
-    ApprovalChoice::Full,
-];
-
 #[derive(Debug)]
 pub(crate) struct ApprovalEditor {
     address: Address,
     request_id: String,
-    selected: usize,
+    selected: ApprovalChoice,
     detail_offset: Cell<usize>,
 }
 
 impl ApprovalEditor {
+    fn choice(&self, can_trust: bool) -> ApprovalChoice {
+        match self.selected {
+            ApprovalChoice::Full if !can_trust => ApprovalChoice::Deny,
+            selected => selected,
+        }
+    }
+
     fn can_trust(approval: &PendingApproval, mode: Option<PermissionMode>) -> bool {
         mode == Some(PermissionMode::Ask) && approval.request.source == "permission_mode"
     }
@@ -254,12 +255,13 @@ impl ApprovalEditor {
                 details.push_str(&arguments);
             }
         }
-        let labels = [ui().perm_once(), ui().perm_deny(), ui().perm_trust()];
-        let count = if Self::can_trust(approval, mode) {
-            3
-        } else {
-            2
-        };
+        let labels = [
+            (ApprovalChoice::Allow, ui().perm_once()),
+            (ApprovalChoice::Deny, ui().perm_deny()),
+            (ApprovalChoice::Full, ui().perm_trust()),
+        ];
+        let can_trust = Self::can_trust(approval, mode);
+        let count = if can_trust { 3 } else { 2 };
         let rows = usize::from(area.height)
             .saturating_sub(lines.len() + count + 2)
             .max(1);
@@ -276,8 +278,8 @@ impl ApprovalEditor {
         if scrollable {
             lines.push(Line::styled(ui().perm_scroll(), emphasis(MUTED)));
         }
-        for (index, label) in labels.into_iter().take(count).enumerate() {
-            let active = self.selected.min(count - 1) == index;
+        for (choice, label) in labels.into_iter().take(count) {
+            let active = self.choice(can_trust) == choice;
             let cursor = if active { "›" } else { " " };
             lines.push(Line::styled(
                 format!("{cursor} {label}"),
@@ -458,6 +460,10 @@ impl App {
     }
 
     pub(crate) fn open_approvals(&mut self) -> bool {
+        // If the list arrived while deciding inline, keep that exact request.
+        if let Some(id) = self.pane().focused_permission_id().map(str::to_owned) {
+            return self.open_approval(&id);
+        }
         let Some(item) = self.approvals().iter().find(|item| {
             let address = Address::new(
                 self.active.session.clone(),
@@ -473,7 +479,7 @@ impl App {
                 item.request.conversation.as_str().into(),
             ),
             request_id: item.request.id.clone(),
-            selected: 0,
+            selected: ApprovalChoice::Allow,
             detail_offset: Cell::default(),
         }));
         true
@@ -483,10 +489,20 @@ impl App {
         if !self.approval_available(&self.active, request_id) {
             return false;
         }
+        // Transfer the decision to the editor that will consume Enter.
+        let pane = self.pane_mut();
+        let mut selected = ApprovalChoice::Allow;
+        if pane.focused_permission_id() == Some(request_id) {
+            if pane.permission_choice.take() == Some(false) {
+                selected = ApprovalChoice::Deny;
+            }
+            pane.focused_request = None;
+            pane.keyboard_focus = KeyboardFocus::Composer;
+        }
         self.modal = Some(Modal::Approvals(ApprovalEditor {
             address: self.active.clone(),
             request_id: request_id.into(),
-            selected: 0,
+            selected,
             detail_offset: Cell::default(),
         }));
         true
@@ -499,6 +515,9 @@ impl App {
         let Some(Modal::Approvals(mut editor)) = self.modal.take() else {
             return;
         };
+        if Shortcut::ENTER.matches(key) {
+            self.wait_for_enter_release = true;
+        }
         if editor.address.session != self.active.session {
             self.problem(ui().perm_done_session());
             return;
@@ -517,23 +536,32 @@ impl App {
         };
         let approval = &approvals[index];
         let can_trust = ApprovalEditor::can_trust(approval, self.permission_mode);
-        let last = if can_trust { 2 } else { 1 };
+        let selected = editor.choice(can_trust);
         let choice = match (key.code, Shortcut::tab_offset(key)) {
             (_, Some(offset)) => {
-                let index = (index as isize + offset).rem_euclid(approvals.len() as isize) as usize;
-                let next = &approvals[index];
-                editor.request_id = next.request.id.clone();
-                editor.address.agent = next.request.conversation.as_str().into();
-                editor.selected = 0;
-                editor.detail_offset.set(0);
+                let next = (index as isize + offset).rem_euclid(approvals.len() as isize) as usize;
+                if next != index {
+                    let next = &approvals[next];
+                    editor.request_id = next.request.id.clone();
+                    editor.address.agent = next.request.conversation.as_str().into();
+                    editor.selected = ApprovalChoice::Allow;
+                    editor.detail_offset.set(0);
+                }
                 None
             }
             (KeyCode::Up, None) => {
-                editor.selected = editor.selected.min(last).saturating_sub(1);
+                editor.selected = match selected {
+                    ApprovalChoice::Full => ApprovalChoice::Deny,
+                    _ => ApprovalChoice::Allow,
+                };
                 None
             }
             (KeyCode::Down, None) => {
-                editor.selected = (editor.selected + 1).min(last);
+                editor.selected = match selected {
+                    ApprovalChoice::Allow => ApprovalChoice::Deny,
+                    _ if can_trust => ApprovalChoice::Full,
+                    _ => ApprovalChoice::Deny,
+                };
                 None
             }
             (KeyCode::PageUp | KeyCode::PageDown, None) => {
@@ -543,9 +571,7 @@ impl App {
                     .set(editor.detail_offset.get().saturating_add_signed(amount));
                 None
             }
-            (KeyCode::Enter, None) if Shortcut::ENTER.matches(key) => {
-                Some(APPROVAL_CHOICES[editor.selected.min(last)])
-            }
+            (KeyCode::Enter, None) if Shortcut::ENTER.matches(key) => Some(selected),
             (KeyCode::Char(character), None)
                 if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE =>
             {

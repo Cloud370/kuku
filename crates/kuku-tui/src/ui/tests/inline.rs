@@ -599,6 +599,53 @@ fn request_card_is_visible_without_focus_and_question_answer_is_scoped_and_stale
 }
 
 #[test]
+fn first_watch_retry_reconfirms_waiting_requests_without_a_new_commit() {
+    let mut app = app();
+    let question = json!({
+        "id":"q-idle","agent":"main","turn":1,"tool_call_id":"ask","text":"Which target?"
+    });
+    let permission = json!({
+        "id":"p-idle","conversation":"main","turn":2,"tool_call_id":"write",
+        "tool":"write_file","risk":"high","summary":"Change file","candidate":"diff","source":"tool"
+    });
+    let waiting = snapshot(&app, "waiting", question, permission.clone());
+    load(&mut app, waiting.clone());
+    let selection = app.selection();
+    let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
+        {"request":permission,"job_id":null,"blocks_turn":true}
+    ]))
+    .unwrap();
+    app.update(Update::WatchReconnecting(
+        selection.clone(),
+        kuku_client::Error::HttpStatus(503),
+    ));
+    app.update(Update::PendingApprovals(
+        selection.clone(),
+        Ok(list.clone()),
+    ));
+    app.effects.clear();
+    app.update(Update::WatchConnected(selection.clone()));
+    app.update(Update::Observation(
+        selection.clone(),
+        kuku_client::Observation::Lagged { skipped: 0 },
+    ));
+    assert!(app.pane().permission().is_none() && app.approvals().is_empty());
+    assert!(app.open_questions().next().is_none());
+    assert!(
+        matches!(app.effects.as_slice(), [crate::jobs::Job::RefreshProgress(s)] if s == &selection)
+    );
+    app.effects.clear();
+    app.update(Update::Refreshed(selection.clone(), Ok(waiting)));
+    assert_eq!(app.pane().pending_request_id(), Some("p-idle"));
+    assert_eq!(app.open_questions().next().unwrap().id, "q-idle");
+    assert!(
+        matches!(app.effects.as_slice(), [crate::jobs::Job::PendingApprovals(s)] if s == &selection)
+    );
+    app.update(Update::PendingApprovals(selection, Ok(list)));
+    assert_eq!(app.approvals()[0].request.id, "p-idle");
+}
+
+#[test]
 fn reconnect_shortcut_survives_permission_request_focus_without_answering_it() {
     let mut app = app();
     let permission = json!({
@@ -907,8 +954,7 @@ fn approval_reply_pending_and_acknowledged_are_not_reusable() {
     assert!(!app.activate_request_id(app.selection().target, "p-ack".into()));
 }
 
-#[test]
-fn peer_commit_invalidates_approval_and_deferred_full_reply_before_refresh() {
+fn with_peer_approval() -> App {
     let mut app = app();
     app.permission_mode = Some(kuku_client::PermissionMode::Ask);
     let permission = json!({
@@ -928,6 +974,36 @@ fn peer_commit_invalidates_approval_and_deferred_full_reply_before_refresh() {
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list)));
+    app.effects.clear();
+    app
+}
+
+#[test]
+fn repeated_enter_after_peer_approval_cannot_submit_the_main_draft() {
+    let mut app = with_peer_approval();
+    event(&mut app, Event::Paste("independent".into()));
+    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let command = saved_input(&app);
+    assert_eq!(command.target.agent, "worker");
+    assert!(matches!(command.action,
+        Action::ReplyPermission { request_id, allow: true } if request_id == "p-peer"));
+    app.effects.clear();
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+    assert!(app.effects.is_empty());
+    assert_eq!(app.pane().draft.text(), "independent");
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let sent = saved_input(&app);
+    assert_eq!(sent.target.agent, "main");
+    assert!(matches!(sent.action, Action::Send { text, .. } if text == "independent"));
+}
+
+#[test]
+fn peer_commit_invalidates_approval_and_deferred_full_reply_before_refresh() {
+    let mut app = with_peer_approval();
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert!(matches!(app.modal, Some(Modal::Approvals(_))));
     app.effects.clear();
@@ -1253,6 +1329,67 @@ fn question_reply_is_rejected_after_switching_panes() {
     assert!(app.modal.is_none());
     app.select(main, true, "Main".into());
     assert_eq!("keep this draft", app.pane().draft.text());
+}
+
+#[test]
+fn permission_click_keeps_its_decision_before_and_after_approvals_load() {
+    for (label, allow) in [("Deny", false), ("Allow once", true)] {
+        for (loaded_before_click, open_after_click) in
+            [(false, false), (true, false), (false, true)]
+        {
+            let mut app = app();
+            app.permission_mode = Some(kuku_client::PermissionMode::Ask);
+            let permission = json!({
+                "id":"p-click", "conversation":"main", "turn":1,
+                "tool_call_id":"write", "tool":"write_file", "risk":"high",
+                "summary":"Change file", "candidate":"diff", "source":"permission_mode"
+            });
+            let waiting = snapshot(&app, "waiting", json!(null), permission.clone());
+            load(&mut app, waiting);
+            let approvals = |app: &mut App| {
+                let list = serde_json::from_value(json!([
+                    {"request":{"id":"script:other","conversation":"worker","turn":1,
+                        "tool_call_id":"script","tool":"run_js","risk":"write",
+                        "summary":"Other file","candidate":"path","source":"script"},
+                        "job_id":"job-23","blocks_turn":false},
+                    {"request":permission,"job_id":null,"blocks_turn":true}
+                ]))
+                .unwrap();
+                app.update(Update::PendingApprovals(app.selection(), Ok(list)));
+            };
+            if loaded_before_click {
+                approvals(&mut app);
+            }
+            app.effects.clear();
+            app.pane_mut().draft.insert("independent");
+            let mut terminal = Terminal::new(TestBackend::new(84, 22)).unwrap();
+            let buffer = terminal
+                .draw(|frame| render(frame, &mut app))
+                .unwrap()
+                .buffer;
+            click(&mut app, buffer, super::text_position(buffer, label));
+            if open_after_click {
+                approvals(&mut app);
+                key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+            }
+            assert_eq!(
+                matches!(app.modal, Some(Modal::Approvals(_))),
+                loaded_before_click || open_after_click
+            );
+            assert!(app.effects.is_empty());
+            let _ = screen(&mut app, 84, 22);
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let command = saved_input(&app);
+            assert_eq!(command.target.agent, "main");
+            assert!(matches!(command.action,
+                Action::ReplyPermission { request_id, allow: actual }
+                    if request_id == "p-click" && actual == allow));
+            app.effects.clear();
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.effects.is_empty());
+            assert_eq!(app.pane().draft.text(), "independent");
+        }
+    }
 }
 
 #[test]

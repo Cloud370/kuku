@@ -11,7 +11,8 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::interaction::memory::{
-    Item, MODES, MemoryPanel, Tab, View, action_label, mode_label, supplied_count,
+    ChangeLabel, Item, MODES, MemoryBanner, MemoryPanel, Tab, View, action_label, mode_label,
+    supplied_count,
 };
 use crate::markup::{render_literal, wrap};
 use crate::text::{shorten, single_line, single_line_path};
@@ -32,22 +33,21 @@ fn unavailable(scopes: &[MemoryScope]) -> Option<String> {
     Some(ui().memory_unavailable(names.join(", ")))
 }
 
-fn change_label(update: &MemoryUpdate) -> String {
-    let edit = &update.change.edit;
+fn change_label(update: ChangeLabel) -> String {
     let status = match update.status {
-        MemoryStatus::Saved if edit.after.is_none() => ui().memory_forgotten(),
-        MemoryStatus::Saved if edit.before.is_some() => ui().memory_corrected(),
+        MemoryStatus::Saved if !update.has_after => ui().memory_forgotten(),
+        MemoryStatus::Saved if update.had_before => ui().memory_corrected(),
         MemoryStatus::Saved => ui().memory_saved(),
         MemoryStatus::Suggested => ui().memory_suggested(),
         MemoryStatus::Rejected => ui().memory_rejected(),
         MemoryStatus::Undone => ui().memory_undone(),
     };
-    format!("{status} · {}", scope(edit.scope))
+    format!("{status} · {}", scope(update.scope))
 }
 
 fn summary(update: &MemoryUpdate) -> String {
     let edit = &update.change.edit;
-    let mut text = change_label(update);
+    let mut text = change_label(update.into());
     if let Some(value) = edit.after.as_ref().or(edit.before.as_ref()) {
         text.push_str(&format!(" · {}", single_line(value)));
     }
@@ -59,8 +59,10 @@ pub(super) fn append_banner(app: &App, width: usize, rows: usize, lines: &mut Ve
         return;
     };
     let memory = &snapshot.agent.memory;
-    let count = supplied_count(memory);
-    let latest = memory.updates.last();
+    let banner = MemoryBanner::from(memory.as_ref());
+    #[cfg(feature = "ui-lab")]
+    let banner = app.pane().replay_memory.unwrap_or(banner);
+    let MemoryBanner { count, latest } = banner;
     if latest.is_none() && count == 0 && memory.unavailable.is_empty() {
         return;
     }
@@ -87,7 +89,10 @@ pub(super) fn append_banner(app: &App, width: usize, rows: usize, lines: &mut Ve
     }
     let mut header = parts.join(" · ");
     if let Some(update) = latest {
-        let message = summary(update);
+        let message = memory
+            .updates
+            .last()
+            .map_or_else(|| change_label(update), summary);
         if rows > 1
             && unicode_width::UnicodeWidthStr::width(header.as_str())
                 + 3
@@ -331,7 +336,7 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
                         && index == panel.selected
                         && count == 1
                     {
-                        change_label(update)
+                        change_label(update.into())
                     } else {
                         item.summary()
                     };

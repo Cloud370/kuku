@@ -77,7 +77,7 @@ impl App {
             self.save_question_draft(prompt);
         }
         if matches!(controls.as_slice(), [ContextControl::Request { .. }])
-            && (question_open || self.pane().keyboard_focus == KeyboardFocus::Request)
+            && (question_open || self.pane().focused_permission_id().is_some())
         {
             return true;
         }
@@ -110,7 +110,7 @@ impl App {
         self.deactivate_context_focus();
         match control {
             ContextControl::Request { target, request_id } => {
-                self.focus_request_id(target, request_id);
+                self.activate_request_id(target, request_id);
             }
             ContextControl::RepairCredentials { request } => self.open_credential_repair(request),
             ContextControl::Interrupt { .. } => self.interrupt(),

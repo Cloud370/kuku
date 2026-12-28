@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::composer_panel::{option_hint, option_row};
-use crate::app::{App, KeyboardFocus, Modal};
+use crate::app::{App, Modal};
 use crate::editor::EditorView;
 use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap, wrap_with_indent};
@@ -135,10 +135,7 @@ fn answer_hints(
 pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionPanel> {
     app.questions.schedule_countdown(None);
     app.questions.option_rows.clear();
-    if limit == 0
-        || width == 0
-        || app.pane().keyboard_focus == KeyboardFocus::Request && app.pane().permission().is_some()
-    {
+    if limit == 0 || width == 0 || app.pane().focused_permission_id().is_some() {
         return None;
     }
     let questions = app.question_list();

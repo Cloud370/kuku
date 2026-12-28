@@ -94,6 +94,66 @@ fn load(app: &mut App, memory: MemorySnapshot) {
     ));
 }
 
+#[cfg(feature = "ui-lab")]
+#[test]
+fn recording_keeps_the_memory_banner_without_notes_edits_or_evidence() {
+    use crate::recording::{Recorder, Replay};
+
+    let mut online = app();
+    let mut private = document();
+    private.scope = MemoryScope::Global;
+    private.content = "hidden personal note".into();
+    private.entries.clear();
+    load(
+        &mut online,
+        MemorySnapshot {
+            supplied: vec![private, document()],
+            updates: vec![activity(MemoryStatus::Saved)],
+            ..Default::default()
+        },
+    );
+    let state = online.pane().snapshot.clone().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session");
+    let mut recorder = Recorder::create(&path).unwrap();
+    let page = HistoryPage {
+        entries: vec![],
+        rewind_groups: vec![],
+        next_before: None,
+    };
+    recorder
+        .record(
+            &online,
+            &Update::Loaded(online.selection(), state.clone(), page),
+        )
+        .unwrap();
+    recorder
+        .record(&online, &Update::Refreshed(online.selection(), Ok(state)))
+        .unwrap();
+    recorder.finish().unwrap();
+    let data = std::fs::read_to_string(&path).unwrap();
+    for hidden in [
+        "hidden personal note",
+        "Include p50",
+        "bench-fast",
+        "tools/bench.ini",
+        "source-session",
+    ] {
+        assert!(!data.contains(hidden), "recorded {hidden}");
+    }
+    assert!(screen(&mut online, 100, 30).contains("Saved · Project · Include p50"));
+    let mut replay = Replay::open(&path).unwrap();
+    let mut offline = App::with_session(Default::default(), None, String::new());
+    for _ in 0..2 {
+        replay.next_frame().unwrap().unwrap().apply(&mut offline);
+        let banner = screen(&mut offline, 100, 30);
+        assert!(
+            banner.contains("3 supplied to main") && banner.contains("Saved · Project"),
+            "{banner}"
+        );
+    }
+}
+
 fn documents_ticket(app: &App) -> u64 {
     let Some(Job::MemoryDocuments(selection, ticket)) = app.effects.last() else {
         panic!("opening memory should request editable notes");

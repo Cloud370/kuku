@@ -78,6 +78,44 @@ pub(crate) fn supplied_count(memory: &MemorySnapshot) -> usize {
     memory.supplied.iter().map(document_rows).sum()
 }
 
+// Replay needs the same banner metadata without the notes or their evidence.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "ui-lab", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct MemoryBanner {
+    pub(crate) count: usize,
+    pub(crate) latest: Option<ChangeLabel>,
+}
+
+impl From<&MemorySnapshot> for MemoryBanner {
+    fn from(memory: &MemorySnapshot) -> Self {
+        Self {
+            count: supplied_count(memory),
+            latest: memory.updates.last().map(ChangeLabel::from),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "ui-lab", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct ChangeLabel {
+    pub(crate) status: MemoryStatus,
+    pub(crate) scope: MemoryScope,
+    pub(crate) had_before: bool,
+    pub(crate) has_after: bool,
+}
+
+impl From<&MemoryUpdate> for ChangeLabel {
+    fn from(update: &MemoryUpdate) -> Self {
+        let edit = &update.change.edit;
+        Self {
+            status: update.status,
+            scope: edit.scope,
+            had_before: edit.before.is_some(),
+            has_after: edit.after.is_some(),
+        }
+    }
+}
+
 pub(crate) fn mode_label(value: MemoryMode) -> &'static str {
     match value {
         MemoryMode::Auto => ui().memory_auto(),

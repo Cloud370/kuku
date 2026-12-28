@@ -772,6 +772,44 @@ async fn interactive_subscription_reports_connection_loss_before_resuming() {
 }
 
 #[tokio::test]
+async fn first_attachment_retry_reports_one_gap_before_idle_heartbeats() {
+    async fn attach(State(attempts): State<Arc<AtomicUsize>>) -> Response {
+        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        (
+            [(header::CONTENT_TYPE, "application/x-ndjson")],
+            "{\"type\":\"heartbeat\"}\n",
+        )
+            .into_response()
+    }
+
+    let router = Router::new()
+        .route("/sessions/{id}/observe", get(attach))
+        .with_state(Arc::new(AtomicUsize::new(0)));
+    let (client, _server) = start(router).await;
+    let mut stream = client.subscribe_with_agent_activity(&target(), 20);
+    assert!(matches!(
+        stream.next_update().await.unwrap(),
+        SubscriptionUpdate::Reconnecting(kuku_client::Error::HttpStatus(503))
+    ));
+    assert!(matches!(
+        stream.next_update().await.unwrap(),
+        SubscriptionUpdate::Connected
+    ));
+    assert!(matches!(
+        stream.next_update().await.unwrap(),
+        SubscriptionUpdate::Observation(Observation::Lagged { skipped: 0 })
+    ));
+    assert_eq!(stream.cursor(), 20);
+    // Reading the heartbeat and EOF must not produce another gap.
+    assert!(matches!(
+        stream.next_update().await.unwrap(),
+        SubscriptionUpdate::Reconnecting(kuku_client::Error::ObservationEnded)
+    ));
+}
+
+#[tokio::test]
 async fn authorization_error_does_not_report_a_transport_reconnect() {
     let router = Router::new().route(
         "/sessions/{id}/observe",

@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Entry, Observation, Snapshot, Target } from "@/api/sessions";
 import { useConversation } from "./conversation";
@@ -112,6 +112,98 @@ describe("observation lifetime", () => {
       unmount();
     }
   });
+
+  it.each(["message_rewind", "history_jump"])(
+    "reloads the selected branch on replayed %s and discards an earlier page still in flight",
+    async (operation) => {
+      const after: number[] = [];
+      const before: number[] = [];
+      let cursor = 8;
+      let disconnect!: () => void;
+      let finishOlder!: (page: Response) => void;
+      const olderPage = new Promise<Response>((resolve) => {
+        finishOlder = resolve;
+      });
+      let olderSignal: AbortSignal | null | undefined;
+      const change = (id: number, agent: string): Observation => ({
+        type: "committed",
+        id,
+        agent,
+        kind: "runtime.operation",
+        operation,
+        state_changed: true,
+      });
+      vi.stubGlobal("fetch", (path: string, init?: RequestInit) => {
+        const url = new URL(path, location.origin);
+        if (url.pathname.endsWith("/snapshot")) return Response.json(snapshot(target, cursor));
+        if (url.pathname.endsWith("/history")) {
+          const boundary = Number(url.searchParams.get("before"));
+          before.push(boundary);
+          if (boundary === 7) {
+            olderSignal = init?.signal;
+            return olderPage;
+          }
+          return Response.json(
+            boundary === 9
+              ? { ok: true, entries: [message(7, "main", "Hidden branch")], next_before: 7 }
+              : { ok: true, entries: [message(12, "main", "Replacement")], next_before: null },
+          );
+        }
+        const since = Number(url.searchParams.get("after"));
+        after.push(since);
+        if (since === 8) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                disconnect = () => {
+                  controller.close();
+                };
+                for (const frame of [change(9, "reviewer"), committed(message(10, "main", "Old"))])
+                  controller.enqueue(encoder.encode(`${JSON.stringify(frame)}\n`));
+              },
+            }),
+          );
+        }
+        return observations(
+          since === 10
+            ? [change(11, "main")]
+            : [committed(message(14, "main", "New branch reply"))],
+          init?.signal,
+        );
+      });
+      const { result, unmount } = renderHook(() => useConversation(target));
+      const ids = () => result.current.view.entries.map(({ id }) => id);
+      try {
+        await waitFor(() => {
+          expect(ids()).toEqual([7, 10]);
+        });
+        const preserveScroll = vi.fn();
+        act(() => {
+          result.current.loadOlder(preserveScroll);
+        });
+        expect(olderSignal?.aborted).toBe(false);
+        cursor = 13;
+        disconnect();
+        await waitFor(() => {
+          expect(ids()).toEqual([12, 14]);
+        });
+        expect(olderSignal?.aborted).toBe(true);
+        await act(async () => {
+          finishOlder(
+            Response.json({ ok: true, entries: [message(3, "main", "Late")], next_before: 3 }),
+          );
+          await olderPage;
+        });
+        expect(ids()).toEqual([12, 14]);
+        expect(result.current.view.before).toBeNull();
+        expect(preserveScroll).not.toHaveBeenCalled();
+        expect(after).toEqual([8, 10, 13]);
+        expect(before).toEqual([9, 7, 14]);
+      } finally {
+        unmount();
+      }
+    },
+  );
 
   it("aborts the old Agent subscription and ignores a frame that arrives after it was aborted", async () => {
     let oldController: ReadableStreamDefaultController<Uint8Array> | undefined;

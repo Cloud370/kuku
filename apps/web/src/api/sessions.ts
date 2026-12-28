@@ -271,6 +271,7 @@ export type Observation =
       id: number;
       agent?: string;
       kind: string;
+      operation?: string;
       entry?: Entry;
       state_changed?: boolean;
     }

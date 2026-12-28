@@ -127,6 +127,17 @@ export function useConversation(target: Target | undefined) {
             if (cancelled()) return;
             if (frame.type === "committed") {
               if (frame.id <= cursor) continue;
+              if (
+                (frame.agent ?? "main") === selected.agent &&
+                (frame.operation === "message_rewind" || frame.operation === "history_jump")
+              ) {
+                // The active branch changed. Retire outstanding pages and attach
+                // again at a fresh snapshot boundary, including during replay.
+                controller.abort();
+                setView(emptyConversation);
+                setAttempt((count) => count + 1);
+                return;
+              }
               cursor = frame.id;
               if (frame.state_changed) void refresh();
             }

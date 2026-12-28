@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use kuku_client::{Error, RewindGroupPage};
 
-use crate::jobs::{Job, Selection};
+use crate::jobs::{Job, LoadedHistory, Selection};
 use crate::menu::{Choice, ChoiceKind, Picker, RewindLoad, Ticket};
 use crate::transcript::{HistoryRequest, MAX_RECORDS, RewindGroupRequest};
 
@@ -78,11 +78,17 @@ impl App {
         }
     }
 
+    #[cfg(feature = "ui-lab")]
+    pub(crate) fn accepts_recent_history(&self) -> bool {
+        let pane = self.pane();
+        pane.history_in_flight == Some(HistoryRequest::Recent) && !pane.history_invalidated
+    }
+
     pub(super) fn apply_history_update(
         &mut self,
         selection: Selection,
         request: HistoryRequest,
-        result: Result<crate::jobs::LoadedHistory, Error>,
+        result: Result<LoadedHistory, Error>,
     ) {
         if selection != self.selection() {
             return;
@@ -94,27 +100,29 @@ impl App {
             pane.history_in_flight = Some(request);
             self.effects.push(Job::History(selection, request));
         } else {
-            self.pane_mut().history_in_flight = None;
             match result {
-                Ok(loaded) => {
-                    let transcript = &mut self.pane_mut().transcript;
-                    match loaded {
-                        crate::jobs::LoadedHistory::Before(page) => {
-                            transcript.apply_page(request, page)
-                        }
-                        crate::jobs::LoadedHistory::After(page) => {
-                            transcript.apply_forward_page(request, page)
-                        }
-                    }
-                    if let Some(older) = transcript.edit_page_direction() {
-                        self.navigate_message_edits(older);
-                    }
-                }
+                Ok(loaded) => self.apply_loaded_history(request, loaded),
                 Err(error) => {
+                    self.pane_mut().history_in_flight = None;
                     self.pane_mut().transcript.edit_page_direction();
                     self.problem(ui().app_history_scroll(crate::feedback::message(&error)));
                 }
             }
+        }
+    }
+
+    // Replays contain only accepted pages. A superseded response that would
+    // have cleared the invalidation flag online is deliberately absent.
+    pub(crate) fn apply_loaded_history(&mut self, request: HistoryRequest, loaded: LoadedHistory) {
+        let pane = self.pane_mut();
+        pane.history_in_flight = None;
+        pane.history_invalidated = false;
+        match loaded {
+            LoadedHistory::Before(page) => pane.transcript.apply_page(request, page),
+            LoadedHistory::After(page) => pane.transcript.apply_forward_page(request, page),
+        }
+        if let Some(older) = pane.transcript.edit_page_direction() {
+            self.navigate_message_edits(older);
         }
     }
 

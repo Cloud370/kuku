@@ -130,6 +130,8 @@ pub(crate) struct Pane {
     pub(crate) request_scroll: usize,
     pub(crate) request_detail_page_size: usize,
     pub(crate) snapshot: Option<Box<Snapshot>>,
+    #[cfg(feature = "ui-lab")]
+    pub(crate) replay_memory: Option<crate::interaction::memory::MemoryBanner>,
     pub(crate) task_excerpt: Option<String>,
     permission_state_floor: u64,
     // A cache may have missed request changes while a different observer was
@@ -194,6 +196,14 @@ impl Pane {
 
     pub(crate) fn pending_request_id(&self) -> Option<&str> {
         self.permission().map(|request| request.id.as_str())
+    }
+
+    // Focus can outlive a snapshot. Never present or confirm a choice for
+    // a replacement request that happens to occupy the same card.
+    pub(crate) fn focused_permission_id(&self) -> Option<&str> {
+        let id = self.focused_request.as_deref()?;
+        (self.keyboard_focus == KeyboardFocus::Request && self.pending_request_id() == Some(id))
+            .then_some(id)
     }
 
     // A request can already have changed in the durable observation stream

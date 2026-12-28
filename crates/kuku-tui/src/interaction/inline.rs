@@ -48,8 +48,17 @@ impl App {
         {
             return self.answer_question(&target, &request_id);
         }
+        self.focus_permission(target, request_id, None)
+    }
+
+    pub(super) fn focus_permission(
+        &mut self,
+        target: Target,
+        request_id: String,
+        choice: Option<bool>,
+    ) -> bool {
         if self.selection().target != target
-            || self.pending_request_id().as_deref() != Some(request_id.as_str())
+            || self.pane().pending_request_id() != Some(request_id.as_str())
         {
             self.problem(ui().actions_gone());
             return false;
@@ -58,29 +67,16 @@ impl App {
             self.problem(ui().app_answer_pending());
             return false;
         }
-        if self.open_approval(&request_id) {
-            return true;
-        }
-        self.focus_request_id(target, request_id)
-    }
-
-    pub(crate) fn focus_request_id(&mut self, target: Target, request_id: String) -> bool {
-        let current = self.pending_request_id();
-        if self.selection().target != target || current.as_deref() != Some(request_id.as_str()) {
-            self.problem(ui().actions_gone());
-            return false;
-        }
         let pane = self.pane_mut();
-        pane.focused_request = Some(request_id);
-        pane.permission_choice = None;
+        if choice.is_some() || pane.focused_permission_id() != Some(request_id.as_str()) {
+            pane.permission_choice = choice;
+        }
+        pane.focused_request = Some(request_id.clone());
         pane.request_scroll = 0;
         pane.selected_queue_input = None;
         pane.keyboard_focus = KeyboardFocus::Request;
+        self.open_approval(&request_id);
         true
-    }
-
-    fn pending_request_id(&self) -> Option<String> {
-        self.pane().pending_request_id().map(str::to_owned)
     }
 
     fn queue_key(&mut self, key: KeyEvent) -> bool {
@@ -131,13 +127,14 @@ impl App {
     }
 
     fn request_key(&mut self, key: KeyEvent) -> bool {
-        let focused = self.pane().focused_request.clone();
-        let current = self.pending_request_id();
-        if focused.is_none() || focused != current {
+        if Shortcut::ENTER.matches(key) {
+            self.wait_for_enter_release = true;
+        }
+        let Some(focused) = self.pane().focused_permission_id() else {
             self.pane_mut().keyboard_focus = KeyboardFocus::Composer;
             self.problem(ui().actions_gone());
             return true;
-        }
+        };
         if key.code == KeyCode::PageUp {
             let page = self.pane().request_detail_page_size.max(1);
             let end = self.request_scroll_end(page);
@@ -166,7 +163,7 @@ impl App {
             let Some(allow) = self.pane().permission_choice else {
                 return true;
             };
-            let request_id = focused.expect("validated request");
+            let request_id = focused.to_owned();
             self.issue(
                 self.active.clone(),
                 Action::ReplyPermission { request_id, allow },

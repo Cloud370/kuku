@@ -23,6 +23,8 @@ def ui_lab(client):
     workspace = client.workspace("work-lab")
     recording = client.directory / "session.jsonl"
     note = workspace / "sample.txt"
+    private_note = "Private memory not opened in the terminal"
+    (client.home / "memory.md").write_text(f"# Personal notes\n- {private_note}\n", encoding="utf-8")
     prompt, draft = "Save a sample note", "unsent private draft"
     first, last = "Midstream text", "Final marker."
     with client.terminal(workspace) as sender:
@@ -46,6 +48,7 @@ def ui_lab(client):
             terminal.expect(last, state="Finished", also=(draft,))
             snapshot = client.snapshot(workspace, client.session(workspace))
             assert snapshot["last_output"].strip() == first + "\n\n" + last
+            assert private_note in json.dumps(snapshot["memory"]["supplied"])
             terminal.press("\x03")
             terminal.exit_cleanly()
         sender.expect(last, state="Finished")
@@ -53,6 +56,7 @@ def ui_lab(client):
 
     saved = recording.read_bytes()
     assert saved and draft.encode() not in saved, "Recording missing or contains an unsent draft"
+    assert private_note.encode() not in saved, "Recording contains private memory from the snapshot"
     assert client.connection()["token"].encode() not in saved, "Recording contains the service token"
     if os.name == "posix":
         assert recording.stat().st_mode & 0o077 == 0, "Recording is accessible to other users"

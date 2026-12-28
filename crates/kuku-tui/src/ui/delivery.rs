@@ -386,7 +386,7 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
             detail_page_size: 0,
         };
     }
-    let focused = app.pane().keyboard_focus == KeyboardFocus::Request;
+    let focused = app.pane().focused_permission_id().is_some();
     let Some(request) = app.pane().permission() else {
         return RequestView {
             lines: Vec::new(),

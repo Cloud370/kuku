@@ -210,7 +210,6 @@ impl Subscription {
                 }
                 Err(error) => {
                     self.reader = None;
-                    self.reconnect = true;
                     if let Some(update) = self.retry(error, true)? {
                         return Ok(update);
                     }
@@ -244,6 +243,9 @@ impl Subscription {
         else {
             return Err(error);
         };
+        // The snapshot can predate a failed first attachment too. Notify
+        // observers once after recovery, even if the stream stays idle.
+        self.reconnect = true;
         self.failures += 1;
         self.retry_at = Some(Instant::now() + Duration::from_millis(*delay));
         Ok(report.then(|| SubscriptionUpdate::Reconnecting(error)))
