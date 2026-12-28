@@ -99,7 +99,7 @@ pub(super) fn commit_context(
     pending: &mut TurnState,
     context: &mut ContextCommit,
     confirmation: serde_json::Value,
-    optional: bool,
+    request_id: Option<&str>,
 ) -> Result<Option<u64>> {
     // Reuse the prefix hash's serialization outside the journal lock. Only
     // near-limit messages need block sizing, and only a committed batch may
@@ -148,7 +148,7 @@ pub(super) fn commit_context(
     let mut batch = None;
     session.commit_model_batch(pending.conversation.as_str(), execution, |first| {
         let payloads = context_batch(pending, context, confirmation, first, &large)?;
-        if optional {
+        if request_id.is_none() {
             match EventStore::validate_batch_records(first, &payloads) {
                 Err(Error::InvalidArgument(_)) => return Ok(Vec::new()),
                 result => result?,
@@ -170,7 +170,7 @@ pub(super) fn commit_context(
         context.messages.clone(),
         context.source_head,
         encoding,
-        !optional,
+        request_id.map(|id| (pending.turn, id)),
     )?;
     // commit installs the confirmed segment, admissions
     // and source watermark. Never skip an intervening write from another task.

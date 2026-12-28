@@ -62,7 +62,7 @@ pub(crate) fn budget_new_evidence(
         return;
     }
 
-    // Reserve each receipt first. A JSON document can use its share in full or
+    // Reserve each receipt first. An atomic result can use its share in full or
     // return it to the pool. Split the remainder evenly, keeping small texts whole.
     let mut remaining = limit;
     let per_result = limit / results.len();
@@ -81,13 +81,13 @@ pub(crate) fn budget_new_evidence(
             views.push(view);
         }
     }
-    views.sort_unstable_by_key(|view| (!view.json, view.removable(), view.id));
+    views.sort_unstable_by_key(|view| (!view.atomic, view.removable(), view.id));
     let mut views = views.into_iter();
     while let Some(view) = views.next() {
         let share = remaining / (views.len() + 1);
         if view.removable() <= share {
             remaining -= view.removable();
-        } else if view.json {
+        } else if view.atomic {
             view.shorten(0);
         } else {
             // All later texts are at least this large. Ignore the rounding
@@ -244,7 +244,7 @@ enum Evidence<'a> {
         turn: u64,
         name: &'a str,
         id: &'a str,
-        status: &'a str,
+        status: &'a mut String,
         summary: &'a str,
         fields: Option<&'a Value>,
         text: &'a mut String,
@@ -266,7 +266,7 @@ impl<'a> Evidence<'a> {
             turn,
             name,
             id: &result.tool_call_id,
-            status: &result.status,
+            status: &mut result.status,
             summary: &result.summary,
             fields: result.structured.as_ref(),
             text: &mut result.model_content,
@@ -300,6 +300,37 @@ impl<'a> Evidence<'a> {
                 text,
                 truncated,
             } => {
+                if name == "use_skill"
+                    && let Some(skill) = fields.filter(|fields| fields["reused"] == false)
+                {
+                    // A single bounded Skill is the recovery path for a
+                    // crowded batch. Never interpret a partial revision.
+                    if *truncated || matches!(budget, Budget::SingleTool) {
+                        return None;
+                    }
+                    let notice = match budget {
+                        Budget::Batch => {
+                            "Skill not loaded. Call use_skill alone with the same skill_name this Turn to load the full revision."
+                        }
+                        _ => {
+                            "Skill not loaded. The full revision did not fit the model request limit."
+                        }
+                    };
+                    return Some(View {
+                        id,
+                        range: 0..text.len(),
+                        text,
+                        truncated: Some(truncated),
+                        notice: json!({
+                            "status":"error", "notice":notice, "skill_name":skill["name"],
+                            "revision":skill["revision"], "turn":turn, "tool_call_id":id
+                        })
+                        .to_string(),
+                        atomic: true,
+                        fail_on_omission: Some(status),
+                    });
+                }
+                let status = status.as_str();
                 let summary = &summary[..summary.floor_char_boundary(192)];
                 let fields = fields.filter(|value| value["kind"] != "image_view");
                 let end = text.len();
@@ -382,7 +413,8 @@ impl<'a> Evidence<'a> {
                     truncated: Some(truncated),
                     range: start..end,
                     notice,
-                    json,
+                    atomic: json,
+                    fail_on_omission: None,
                 })
             }
             Self::Delivery {
@@ -427,7 +459,8 @@ impl<'a> Evidence<'a> {
                     truncated: None,
                     range: prefix.len() + start..end,
                     notice,
-                    json,
+                    atomic: json,
+                    fail_on_omission: None,
                 })
             }
         }
@@ -471,6 +504,7 @@ fn starts_with_json(body: &str) -> bool {
 pub(super) fn project_result(mut result: Value) -> Option<Value> {
     let mut fields = json!({});
     let keys: &[&str] = match result["kind"].as_str() {
+        Some("skill_load") => &["name", "revision", "reused"],
         Some("image_view") => {
             return crate::execution::ModelImage::from_tool_result(&result)
                 .map(|image| image.model_facts());
@@ -572,7 +606,8 @@ struct View<'a> {
     truncated: Option<&'a mut bool>,
     range: Range<usize>,
     notice: String,
-    json: bool,
+    atomic: bool,
+    fail_on_omission: Option<&'a mut String>,
 }
 
 impl View<'_> {
@@ -582,7 +617,10 @@ impl View<'_> {
 
     fn shorten(self, share: usize) {
         let mut start = self.range.start;
-        if !self.json {
+        if let Some(status) = self.fail_on_omission {
+            "error".clone_into(status);
+        }
+        if !self.atomic {
             start = self.text.floor_char_boundary(start + share);
             if let Some(line) = self.text[self.range.start..start].rfind('\n')
                 && line >= share / 2
@@ -604,6 +642,35 @@ impl View<'_> {
             *truncated = true;
         }
     }
+}
+
+#[test]
+fn a_skill_that_exceeds_the_hard_request_limit_has_no_partial_instructions() {
+    use crate::context::ToolUse;
+
+    let call = [MessageBlock::ToolUse(ToolUse {
+        id: "skill".into(),
+        name: "use_skill".into(),
+        args: json!({"skill_name":"review"}),
+    })];
+    let mut result = ToolResult {
+        tool_call_id: "skill".into(),
+        status: "ok".into(),
+        summary: "Skill instructions for 'review'".into(),
+        model_content: format!("<!-- loaded: review -->\n{}", "body".repeat(1000)),
+        structured: project_result(json!({
+            "kind":"skill_load", "name":"review", "reused":false, "revision":"pinned"
+        })),
+        truncated: false,
+    };
+    assert!(ToolCalls::new(&call).limit_result(1, &mut result, 256));
+    assert!(result.truncated);
+    assert_eq!(result.status, "error");
+    assert!(!result.model_content.contains("body"));
+    let notice: Value = serde_json::from_str(&result.model_content).unwrap();
+    assert_eq!(notice["revision"], "pinned");
+    assert!(notice["notice"].as_str().unwrap().contains("request limit"));
+    assert!(!ToolCalls::new(&call).limit_result(1, &mut result, 64));
 }
 
 #[test]

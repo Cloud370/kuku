@@ -62,6 +62,19 @@ fn response(message: Value, reason: &str) -> String {
     )
 }
 
+fn native_response(label: &str) -> String {
+    let delta = json!({
+        "content":format!("{label}_COMPLETE"),
+        "reasoning":format!("{label}_THINKING"),
+        "reasoning_details":[{"index":0, "type":"reasoning.encrypted", "data":format!("{label}_STATE")}],
+    });
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"id":"native","choices":[{"delta":delta,"finish_reason":null}]}),
+        json!({"id":"native","choices":[{"delta":{},"finish_reason":"stop"}]})
+    )
+}
+
 async fn settled(session: &Session, address: &str) -> kuku::AgentSnapshot {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -2226,6 +2239,201 @@ async fn explicit_endpoint_reopen_keeps_the_prefix_and_blocks_passive_query_drif
 }
 
 #[tokio::test]
+async fn undoing_compaction_replays_only_the_returning_routes_native_state() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut original, path) = options(&server, workspace.path(), data.path());
+    add_alternate_connection(&mut original);
+    let other = format!("{path}/other");
+    original
+        .config
+        .providers
+        .get_mut("other")
+        .unwrap()
+        .options
+        .endpoint_url = Some(server.url(&other));
+    let first = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200).body(native_response("FIRST"));
+        })
+        .await;
+    let second = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&other);
+            then.status(200).body(native_response("SECOND"));
+        })
+        .await;
+    let session = Session::open(original.clone()).await.unwrap();
+    let route = |connection: &str| AgentConfig {
+        connection: Some(connection.into()),
+        model: Some("context-fixture".into()),
+        ..agent()
+    };
+    session
+        .create_agent("create", "main", route("openai"))
+        .unwrap();
+    session
+        .send(Input::new("seed", "main", "ORIGINAL_GOAL ".repeat(420)))
+        .unwrap();
+    idle(&session, "main").await;
+    session.compact_command("compact", "main").unwrap();
+    idle(&session, "main").await;
+    first.assert_hits_async(2).await;
+    first.delete_async().await;
+    session
+        .configure_agent("switch", "main", route("other"))
+        .unwrap();
+    session
+        .send(Input::new("other", "main", "OTHER_TASK"))
+        .unwrap();
+    idle(&session, "main").await;
+    second.assert_hits_async(1).await;
+
+    let returned = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200).body(native_response("RETURNED"));
+        })
+        .await;
+    session
+        .configure_agent("return", "main", route("openai"))
+        .unwrap();
+    session
+        .send(Input::new("back", "main", "RETURN_TASK"))
+        .unwrap();
+    idle(&session, "main").await;
+    session.restore_context_command("undo", "main").unwrap();
+    original.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    let reopened = Session::open(original).await.unwrap();
+    for id in ["restored", "warm"] {
+        reopened.send(Input::new(id, "main", id)).unwrap();
+        idle(&reopened, "main").await;
+    }
+    let events = EventStore::replay(reopened.events_path()).unwrap();
+    reopened.close().await.unwrap();
+    returned.assert_hits_async(3).await;
+    let requests = common::take_http_requests(&path);
+    assert_eq!(requests.len(), 5);
+    assert_wire_prefix(&requests[0], &requests[3]);
+    assert_wire_prefix(&requests[3], &requests[4]);
+    for request in &requests[2..] {
+        let history = request["messages"].to_string();
+        assert_eq!(history.matches("SECOND_COMPLETE").count(), 1);
+        assert!(!history.contains("SECOND_STATE"));
+        assert!(!history.contains("SECOND_THINKING"));
+    }
+    let restored = requests[3]["messages"].to_string();
+    assert!(restored.contains("FIRST_STATE"));
+    assert!(restored.contains("RETURNED_STATE"));
+    let steps = facts(&events, "runtime.step_prepared", "main");
+    assert_eq!(steps[0]["segment"], steps[3]["segment"]);
+    assert_eq!(steps[3]["segment"], steps[4]["segment"]);
+    // The restored cursor only reads the new suffix and one authorization record.
+    let suffix = steps[4]["source_head"].as_u64().unwrap() - steps[3]["id"].as_u64().unwrap();
+    assert!(steps[4]["context_events_read"].as_u64().unwrap() <= suffix + 1);
+}
+
+#[tokio::test]
+async fn undoing_compaction_measures_the_restored_prefix_before_dispatch() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut original, path) = options(&server, workspace.path(), data.path());
+    original.config.handoff.enabled = true;
+    let model = original.config.default_model.clone();
+    original
+        .config
+        .models
+        .get_mut(&model)
+        .unwrap()
+        .context_window = Some(64_000);
+    let reply = |tokens: u32| {
+        common::openai_sse_response(json!({
+            "choices":[{"message":{"content":"ANSWER"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":tokens,"completion_tokens":10},
+        }))
+    };
+    let seed = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path);
+            then.status(200).body(reply(15_350));
+        })
+        .await;
+    let session = Session::open(original.clone()).await.unwrap();
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                tools: Some(Vec::new()),
+                ..agent()
+            },
+        )
+        .unwrap();
+    session
+        .send(Input::new("seed", "main", "abc ".repeat(14_000)))
+        .unwrap();
+    idle(&session, "main").await;
+    seed.assert_hits_async(1).await;
+    seed.delete_async().await;
+
+    let short = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200).body(reply(1_430));
+        })
+        .await;
+    session.compact_command("compact", "main").unwrap();
+    idle(&session, "main").await;
+    session
+        .send(Input::new("small", "main", "SHORT_PREFIX"))
+        .unwrap();
+    idle(&session, "main").await;
+    session.restore_context_command("undo", "main").unwrap();
+    original.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    short.assert_hits_async(2).await;
+    assert_eq!(common::take_http_requests(&path).len(), 2);
+
+    // A smaller window changes the request limit without changing the route.
+    original
+        .config
+        .models
+        .get_mut(&model)
+        .unwrap()
+        .context_window = Some(6_837);
+    let reopened = Session::open(original).await.unwrap();
+    reopened
+        .send(Input::new("next", "main", "AFTER_UNDO"))
+        .unwrap();
+    idle(&reopened, "main").await;
+    let events = EventStore::replay(reopened.events_path()).unwrap();
+    reopened.close().await.unwrap();
+    let started = facts(&events, "runtime.compaction_started", "main");
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[1]["trigger"], "token_budget");
+    assert_eq!(started[1]["input_limit_tokens"], 5_000);
+    assert!(started[1]["estimated_input_tokens"].as_u64().unwrap() >= 15_350);
+    let requests = common::take_http_requests(&path);
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].to_string().contains("Write a checkpoint"));
+    assert!(requests[1].to_string().contains("AFTER_UNDO"));
+    assert!(!requests[1].to_string().contains("abc abc abc"));
+    let steps = facts(&events, "runtime.step_prepared", "main");
+    assert_prepared_body(steps.last().unwrap(), &requests[1]);
+}
+
+#[tokio::test]
 async fn undoing_compaction_does_not_reauthorize_a_changed_endpoint() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
@@ -2253,8 +2461,7 @@ async fn undoing_compaction_does_not_reauthorize_a_changed_endpoint() {
                 .path(&other)
                 .query_param("version", "1")
                 .matches(common::capture_http_request);
-            then.status(200)
-                .body(response(json!({"content":"B_COMPLETE"}), "stop"));
+            then.status(200).body(native_response("B"));
         })
         .await;
     let drifted = server
@@ -2319,7 +2526,7 @@ async fn undoing_compaction_does_not_reauthorize_a_changed_endpoint() {
     let requests = common::take_http_requests(&other);
     let history = requests.last().unwrap()["messages"].to_string();
     assert!(history.contains("A_HISTORY"));
-    for marker in ["B_HISTORY", "B_COMPLETE", "AFTER_UNDO"] {
+    for marker in ["B_HISTORY", "B_COMPLETE", "B_STATE", "AFTER_UNDO"] {
         assert_eq!(1, history.matches(marker).count(), "{marker}");
     }
 }

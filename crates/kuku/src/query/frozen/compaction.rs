@@ -44,7 +44,7 @@ impl ContextCommit {
         pending: &mut TurnState,
         completion: serde_json::Value,
     ) -> Result<bool> {
-        let Some(segment) = super::commit_context(pending, self, completion, true)? else {
+        let Some(segment) = super::commit_context(pending, self, completion, None)? else {
             return Ok(false);
         };
         debug_assert_eq!(self.segment.id, segment);

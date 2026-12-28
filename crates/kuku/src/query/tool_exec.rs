@@ -112,7 +112,15 @@ fn skill_load_result(
             ),
         );
     }
-    let (mut structured, _) = crate::skill::search::skill_item(def, true);
+    let (mut structured, _) = crate::skill::search::skill_item(def, reused);
+    // A tool result precedes context admission. Only reuse can attest that
+    // this revision is already present, even if the next request never fits.
+    if !reused {
+        structured
+            .as_object_mut()
+            .expect("Skill catalog entries are objects")
+            .remove("loaded");
+    }
     structured["kind"] = json!("skill_load");
     structured["conversation"] = json!(conversation);
     structured["revision"] = json!(def.hash);
@@ -127,7 +135,7 @@ fn skill_load_result(
         );
         (summary.clone(), summary)
     } else {
-        (format!("loaded skill: {}", def.name), body)
+        (format!("Skill instructions for '{}'", def.name), body)
     };
     ToolResultEnvelope::ok(summary, content, structured)
 }

@@ -996,7 +996,12 @@ fn an_orphan_segment_does_not_hide_a_later_prepared_head_of_the_active_segment()
         .unwrap();
     let first = writer.append(segment("main", "prepared system")).unwrap();
     writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"main","segment":first.id,"ordinal":0,"turn":1,"origin":"input","admitted_at":first.id,"source_head":first.id,"message":CanonicalMessage::user_text("first input")}))).unwrap();
-    writer.append(EventPayload::Unknown(json!({"kind":"runtime.step_prepared","agent":"main","segment":first.id,"context_head":1,"source_head":first.id}))).unwrap();
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.step_prepared","agent":"main","segment":first.id,
+            "turn":1,"request_id":"reply","context_head":1,"source_head":first.id
+        })))
+        .unwrap();
     let reply = writer
         .append(EventPayload::ModelResponse {
             ts: "ts".into(),
@@ -1013,7 +1018,12 @@ fn an_orphan_segment_does_not_hide_a_later_prepared_head_of_the_active_segment()
     let orphan = writer.append(segment("main", "unprepared system")).unwrap();
     writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"main","segment":orphan.id,"ordinal":0,"turn":1,"origin":"input","admitted_at":orphan.id,"source_head":orphan.id,"message":CanonicalMessage::user_text("orphan input")}))).unwrap();
     writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted","agent":"main","segment":first.id,"ordinal":1,"turn":1,"origin":"response","admitted_at":reply.id,"source_head":reply.id,"message":CanonicalMessage::assistant(vec![MessageBlock::Text("accepted response".into())])}))).unwrap();
-    writer.append(EventPayload::Unknown(json!({"kind":"runtime.step_prepared","agent":"main","segment":first.id,"context_head":2,"source_head":reply.id}))).unwrap();
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.step_prepared","agent":"main","segment":first.id,
+            "turn":1,"request_id":"next","context_head":2,"source_head":reply.id
+        })))
+        .unwrap();
     let mut cursor = ContextCursor::default();
     cursor.refresh(&path, "main", 16 * 1024).unwrap();
     assert_eq!(
@@ -1021,10 +1031,29 @@ fn an_orphan_segment_does_not_hide_a_later_prepared_head_of_the_active_segment()
         cursor.segment.as_ref().map(|segment| segment.id)
     );
     assert_eq!(2, cursor.admitted.len());
+    assert_eq!(cursor.measured_input, Some((1, 100)));
     assert_eq!(
         CanonicalMessage::assistant(vec![MessageBlock::Text("accepted response".into())]),
         cursor.history(&ConversationAddress::MAIN)[1].message
     );
+
+    // An unmatched response cannot measure the newer prefix or supply its
+    // private reasoning, even when the Agent and Turn are identical.
+    let mut unrelated = reply.payload;
+    if let EventPayload::ModelResponse {
+        thinking,
+        input_tokens_total,
+        ..
+    } = &mut unrelated
+    {
+        *thinking = Some("private".into());
+        *input_tokens_total = Some(5);
+    }
+    writer.append(unrelated).unwrap();
+    cursor.refresh(&path, "main", 16 * 1024).unwrap();
+    assert_eq!(cursor.measured_input, Some((1, 100)));
+    let history = cursor.history(&ConversationAddress::MAIN);
+    assert_eq!(history[2].message, history[1].message);
 }
 fn append_read(writer: &mut EventStore, turn: u64, file: u64, prior: Option<u64>) -> u64 {
     writer

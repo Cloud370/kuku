@@ -457,6 +457,95 @@ async fn first_request_keeps_one_hundred_descriptions_that_fit() {
 }
 
 #[tokio::test]
+async fn a_large_skill_retries_the_same_revision_in_full_and_reuses_it_after_reopen() {
+    const TARGET: &str = "large-skill";
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = workspace.path().join(".kuku");
+    let dir = root.join("skills").join(TARGET);
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = format!("START_MARKER {} END_MARKER", "读".repeat(32_000));
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {TARGET}\ndescription: Test full admission.\n---\n{body}"),
+    )
+    .unwrap();
+    let load = |id| Reply::Call(id, "use_skill", json!({"skill_name":TARGET}));
+    let model = Model::new(
+        data.path(),
+        [
+            Reply::Batch(vec![
+                ("crowded", "use_skill", json!({"skill_name":TARGET})),
+                ("other", "list_skills", json!({})),
+            ]),
+            load("single"),
+            load("repeat"),
+            Reply::Call("check", "search_skills", json!({"query":TARGET})),
+            Reply::Text,
+            load("reopen"),
+            Reply::Text,
+        ],
+    );
+    let mut settings = options(
+        workspace.path(),
+        data.path(),
+        model.clone(),
+        Arc::new(Gate::default()),
+    );
+    settings.config.discovery.extra_project_paths = vec![root];
+    settings
+        .config
+        .models
+        .get_mut(&settings.config.default_model)
+        .unwrap()
+        .context_window = Some(262_144);
+    let session = Session::open(settings.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    session
+        .send(Input::new("first", "main", "Load project instructions."))
+        .unwrap();
+    settled(&session, AgentStatus::Idle).await;
+    let (_, _, crowded) = tool_result(&session, "crowded");
+    let (_, full, single) = tool_result(&session, "single");
+    assert!(crowded.get("loaded").is_none());
+    assert_eq!(crowded["revision"], single["revision"]);
+    assert_eq!(single["reused"], false);
+    assert!(full.contains(&body));
+    assert_eq!(tool_result(&session, "repeat").2["reused"], true);
+    let hit = &tool_result(&session, "check").2["skills"][0];
+    assert_eq!(hit["name"], TARGET);
+    assert_eq!(hit["loaded"], true);
+    settings.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let reopened = Session::open(settings).await.unwrap();
+    reopened
+        .send(Input::new("next", "main", "Confirm reuse."))
+        .unwrap();
+    settled(&reopened, AgentStatus::Idle).await;
+    assert_eq!(tool_result(&reopened, "reopen").2["reused"], true);
+    reopened.close().await.unwrap();
+
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    let batch = requests[1].0.to_string();
+    assert!(batch.contains("Skill not loaded") && batch.contains("use_skill alone"));
+    assert!(!batch.contains("START_MARKER"));
+    for (request, _) in &requests[2..] {
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["content"] == full)
+                .count(),
+            1
+        );
+        assert_eq!(request.to_string().matches("START_MARKER").count(), 1);
+    }
+}
+
+#[tokio::test]
 async fn thousand_plus_skills_are_discovered_on_demand_and_revision_reuse_survives() {
     const FILLER_SKILLS: usize = 1_200;
     const TARGET: &str = "zz-project-fixture";

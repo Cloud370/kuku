@@ -11,7 +11,7 @@ use crate::context::runtime::{
     AdmittedMessage, CheckpointFileChanges, FrozenSegment, MessageOrigin, RouteSelectors,
     budget_new_evidence,
 };
-use crate::context::{CanonicalMessage, ContextInput, EnvironmentSource, MessageBlock};
+use crate::context::{CanonicalMessage, ContextInput, EnvironmentSource};
 use crate::prompt::PromptCatalog;
 use crate::provider::prepare::adapt_new_segment_tools;
 use crate::provider::types::{
@@ -80,7 +80,7 @@ pub(super) async fn prepare(
     let configuration = cursor.configuration_for(&route_selectors);
     let endpoint_hash = resolved_endpoint_hash(resolved)?;
     // Authorize against the latest confirmed route, even when undo selected
-    // an older prefix. Native state must also match that prefix's route.
+    // an older prefix. Each response's native data is checked separately.
     let route_changed = {
         let latest = cursor.route_after_cut(&pending.events_path)?;
         let projected = cursor.segment.as_deref();
@@ -189,17 +189,6 @@ pub(super) async fn prepare(
             pending.config.handoff().keep_turns,
         );
     }
-    if route_changed {
-        for admitted in &mut messages {
-            admitted.message.blocks.retain(|block| {
-                !matches!(
-                    block,
-                    MessageBlock::ProviderReplay { .. } | MessageBlock::Thinking(_)
-                )
-            });
-        }
-        messages.retain(|admitted| !admitted.message.blocks.is_empty());
-    }
     let date_already_admitted = date_in_policy
         || messages.iter().any(|admitted| {
             admitted.origin == MessageOrigin::Runtime && admitted.message == date_message
@@ -226,6 +215,7 @@ pub(super) async fn prepare(
         segment.tools = tools;
         adapt_new_segment_tools(resolved, &mut segment.tools);
     }
+    cursor.retain_native_replay(&mut messages, &segment);
     let frozen_head = if new_segment {
         0
     } else {
@@ -368,7 +358,7 @@ pub(super) fn record_prepared(
         "input_skills":context.input_skills});
     // Even a Step with no new admissions confirms which checkpoint results
     // are now visible to file tools, just as replaying its receipt does.
-    commit_context(pending, context, payload, false)?;
+    commit_context(pending, context, payload, Some(request_id))?;
     context.new_segment = false;
     context.prefix_context_head = context.messages.len();
     context.context_prepare_us = 0;
@@ -551,11 +541,12 @@ fn route_differs(
     selectors: &RouteSelectors,
     endpoint_hash: &str,
 ) -> bool {
-    segment.connection != resolved.connection_name
-        || segment.protocol != resolved.kind.format().as_str()
-        || segment.model != resolved.model
-        || segment.endpoint_hash != endpoint_hash
-        || &segment.route_selectors != selectors
+    !segment.matches_native_route(
+        &resolved.connection_name,
+        resolved.kind.format().as_str(),
+        &resolved.model,
+        endpoint_hash,
+    ) || &segment.route_selectors != selectors
 }
 
 fn check_route_snapshot(

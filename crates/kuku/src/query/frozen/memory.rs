@@ -6,8 +6,9 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{AdmittedMessage, CanonicalMessage, MessageBlock, MessageOrigin, TurnState};
+use super::{AdmittedMessage, CanonicalMessage, MessageOrigin, TurnState};
 use crate::Result;
+use crate::context::MessageBlock;
 use crate::context::runtime::ContextCursor;
 use crate::memory::{MemoryScope, MemoryStatus, MemoryUpdate, store::MemoryStore};
 

@@ -57,6 +57,21 @@ pub(crate) struct FrozenSegment {
     pub(crate) checkpoint_files_omitted: bool,
 }
 
+impl FrozenSegment {
+    pub(crate) fn matches_native_route(
+        &self,
+        connection: &str,
+        protocol: &str,
+        model: &str,
+        endpoint_hash: &str,
+    ) -> bool {
+        self.connection == connection
+            && self.protocol == protocol
+            && self.model == model
+            && self.endpoint_hash == endpoint_hash
+    }
+}
+
 fn read_segment(path: &Path, id: u64) -> Result<FrozenSegment> {
     let EventPayload::Unknown(value) = read_indexed_event(path, id)?.payload else {
         return Err(Error::InvalidEventStream(format!(
@@ -141,6 +156,47 @@ impl PrefixEncoding {
     }
 }
 
+// A restored segment can be followed by raw responses from several discarded
+// successors. Only a request prepared on the selected prefix can measure it.
+#[derive(Debug)]
+struct PreparedStep {
+    turn: u64,
+    request_id: String,
+    source: StepSource,
+}
+
+#[derive(Debug)]
+enum StepSource {
+    Prefix(usize),
+    Successor(Arc<ReplayRoute>),
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplayRoute {
+    connection: String,
+    protocol: String,
+    model: String,
+    endpoint_hash: String,
+}
+
+impl PreparedStep {
+    fn matches(&self, turn: u64, request_id: &str) -> bool {
+        self.turn == turn && self.request_id == request_id
+    }
+
+    fn from_receipt(value: &serde_json::Value, selected: bool) -> Option<Self> {
+        Some(Self {
+            turn: value["turn"].as_u64()?,
+            request_id: value["request_id"].as_str()?.into(),
+            source: if selected {
+                StepSource::Prefix(usize::try_from(value["context_head"].as_u64()?).ok()?)
+            } else {
+                StepSource::Successor(Arc::new(ReplayRoute::deserialize(value).ok()?))
+            },
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ContextCursor {
     pub(crate) after: u64,
@@ -153,6 +209,9 @@ pub(crate) struct ContextCursor {
     prepared_results: Vec<usize>,
     configurations: HashMap<RouteSelectors, u64>,
     pub(crate) measured_input: Option<(usize, u32)>,
+    prepared_step: Option<PreparedStep>,
+    // Only unadmitted responses from other segments need a route of their own.
+    successor_routes: BTreeMap<u64, Arc<ReplayRoute>>,
     pub(crate) events_read: u64,
     latest_turn: Option<u64>,
     tail: Vec<StoredEvent>,
@@ -174,7 +233,6 @@ impl ContextCursor {
             .saturating_add(self.prepared_results.capacity() * size_of::<usize>())
             .saturating_add(segment.endpoint_hash.len());
         if self.latest_turn != Some(turn)
-            || self.latest_segment != Some(segment.id)
             || !self.tail.is_empty()
             || !self.pending_admissions.is_empty()
             || bytes > MAX_RECENT_HISTORY_BYTES
@@ -302,6 +360,7 @@ impl ContextCursor {
             })?;
             if cut.message_rewind {
                 self.measured_input = None;
+                self.prepared_step = None;
                 self.pending_admissions.clear();
                 self.pending_source_head = None;
                 self.pending_bytes = 0;
@@ -335,7 +394,7 @@ impl ContextCursor {
 
     pub(crate) fn observe(
         &mut self,
-        event: StoredEvent,
+        mut event: StoredEvent,
         agent: &str,
         max_bytes: usize,
     ) -> Result<()> {
@@ -353,6 +412,8 @@ impl ContextCursor {
                     .retain(|admission| admission.id < target_event_id || admission.id >= event.id);
                 self.tail
                     .retain(|source| source.id < target_event_id || source.id >= event.id);
+                self.successor_routes
+                    .retain(|id, _| *id < target_event_id || *id >= event.id);
                 if self
                     .segment
                     .as_ref()
@@ -364,6 +425,7 @@ impl ContextCursor {
                     self.pending_source_head = None;
                 }
                 self.measured_input = None;
+                self.prepared_step = None;
                 self.recount_after_rewind()?;
                 return Ok(());
             }
@@ -392,25 +454,57 @@ impl ContextCursor {
                     *latest = (*latest).max(event.id);
                 }
             }
-            if value["agent"] == agent
-                && self
+            if value["agent"] == agent {
+                let selected = self
                     .segment
                     .as_ref()
-                    .is_some_and(|segment| value["segment"] == segment.id)
-                && (value["kind"] == "runtime.context_admitted" || context_confirmation(value))
-            {
-                return self.observe_batch(event, max_bytes, None);
+                    .is_some_and(|segment| value["segment"] == segment.id);
+                if value["kind"] == "runtime.step_prepared" {
+                    self.prepared_step = PreparedStep::from_receipt(value, selected);
+                }
+                if selected
+                    && (value["kind"] == "runtime.context_admitted" || context_confirmation(value))
+                {
+                    return self.observe_batch(event, max_bytes, None);
+                }
+                if value["kind"] == "runtime.provider_replay" {
+                    let Some(step) = self.prepared_step.as_ref().filter(|step| {
+                        value["turn"] == step.turn && value["request_id"] == step.request_id
+                    }) else {
+                        return Ok(());
+                    };
+                    // A torn append can end on a native item before its
+                    // response. That item is then the assistant's source ID.
+                    if let StepSource::Successor(route) = &step.source {
+                        self.successor_routes.insert(event.id, Arc::clone(route));
+                    }
+                }
             }
         }
         if let EventPayload::ModelResponse {
             conversation,
+            turn,
+            request_id,
+            thinking,
             input_tokens_total,
             ..
-        } = &event.payload
+        } = &mut event.payload
+            && conversation == agent
         {
-            if conversation == agent {
-                self.measured_input = input_tokens_total
-                    .map(|tokens| (self.admitted.len(), tokens.min(u64::from(u32::MAX)) as u32));
+            let step = self
+                .prepared_step
+                .take()
+                .filter(|step| step.matches(*turn, request_id));
+            match step.map(|step| step.source) {
+                Some(StepSource::Prefix(head)) => {
+                    self.measured_input = input_tokens_total
+                        .map(|tokens| (head, tokens.min(u64::from(u32::MAX)) as u32));
+                }
+                Some(StepSource::Successor(route)) => {
+                    // A complete assistant message uses the response event ID.
+                    self.successor_routes.insert(event.id, route);
+                }
+                None => *thinking = None,
             }
         }
         let source =
@@ -563,6 +657,49 @@ impl ContextCursor {
         result
     }
 
+    pub(crate) fn retain_native_replay(
+        &self,
+        messages: &mut Vec<AdmittedMessage>,
+        target: &FrozenSegment,
+    ) {
+        let same_prefix_route = self.segment.as_ref().is_some_and(|segment| {
+            target.matches_native_route(
+                &segment.connection,
+                &segment.protocol,
+                &segment.model,
+                &segment.endpoint_hash,
+            )
+        });
+        if same_prefix_route && self.successor_routes.is_empty() {
+            return;
+        }
+        messages.retain_mut(|entry| {
+            if entry.origin != MessageOrigin::Response {
+                return true;
+            }
+            let matches =
+                self.successor_routes
+                    .get(&entry.admitted_at)
+                    .map_or(same_prefix_route, |route| {
+                        target.matches_native_route(
+                            &route.connection,
+                            &route.protocol,
+                            &route.model,
+                            &route.endpoint_hash,
+                        )
+                    });
+            if !matches {
+                entry.message.blocks.retain(|block| {
+                    !matches!(
+                        block,
+                        MessageBlock::ProviderReplay { .. } | MessageBlock::Thinking(_)
+                    )
+                });
+            }
+            !entry.message.blocks.is_empty()
+        });
+    }
+
     fn confirm_admissions(
         &mut self,
         prepared: &serde_json::Value,
@@ -643,7 +780,7 @@ impl ContextCursor {
         admitted: Arc<Vec<AdmittedMessage>>,
         source_head: u64,
         encoding: PrefixEncoding,
-        step: bool,
+        request: Option<(u64, &str)>,
     ) -> Result<()> {
         if self
             .segment
@@ -654,10 +791,17 @@ impl ContextCursor {
             self.prepared_head = 0;
         }
         self.admitted_encoding = encoding;
-        self.latest_segment = Some(segment.id);
+        // Undo can append to an older segment. The index still authorizes
+        // against the most recently created and confirmed segment.
+        self.latest_segment = self.latest_segment.max(Some(segment.id));
         self.segment = Some(segment);
         self.admitted = admitted;
-        self.index_prepared_results(step);
+        self.prepared_step = request.map(|(turn, request_id)| PreparedStep {
+            turn,
+            request_id: request_id.into(),
+            source: StepSource::Prefix(self.admitted.len()),
+        });
+        self.index_prepared_results(request.is_some());
         self.pending_admissions.clear();
         self.pending_bytes = 0;
         self.pending_source_head = None;
@@ -750,6 +894,7 @@ impl ContextCursor {
 
     fn drop_consumed_tail(&mut self, source_head: u64) -> Result<()> {
         self.tail.retain(|event| event.id > source_head);
+        self.successor_routes.retain(|id, _| *id > source_head);
         self.tail_bytes = encoded_events_size(&self.tail)?;
         self.selection_receipts = None;
         Ok(())
