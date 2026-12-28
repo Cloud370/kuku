@@ -115,6 +115,7 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
             m.insert("current-date".into(), p!("runtime", "current-date"));
             m.insert("question-pending".into(), p!("runtime", "question-pending"));
             m.insert("permission-mode".into(), p!("runtime", "permission-mode"));
+            m.insert("settings".into(), p!("runtime", "settings"));
             m.insert("model-modalities".into(), p!("runtime", "model-modalities"));
             m.insert(
                 "chat-tool-image-continuation".into(),

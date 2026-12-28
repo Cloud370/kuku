@@ -22,6 +22,7 @@ fn rebuilds_and_assembles_context_from_events_and_explicit_sources() {
             source: kuku::InputSource::User,
             delivery: kuku::event::types::MessageDelivery {
                 command_id: "input".into(),
+                channel: None,
                 steering: false,
                 values: Vec::new(),
             },
@@ -201,6 +202,7 @@ fn rebuilds_multi_group_tool_history_at_crate_boundary() {
             source: kuku::InputSource::User,
             delivery: kuku::event::types::MessageDelivery {
                 command_id: "input".into(),
+                channel: None,
                 steering: false,
                 values: Vec::new(),
             },
@@ -330,6 +332,7 @@ fn rebuild_history_replays_non_main_scoped_tool_result() {
                 source: kuku::InputSource::Agent("main".to_string()),
                 delivery: kuku::event::types::MessageDelivery {
                     command_id: "input".into(),
+                    channel: None,
                     steering: false,
                     values: Vec::new(),
                 },
@@ -405,6 +408,7 @@ fn rebuilding_the_conversation_ignores_frozen_assets_and_admission_copies() {
             source: kuku::InputSource::User,
             delivery: kuku::event::types::MessageDelivery {
                 command_id: "input".into(),
+                channel: None,
                 steering: false,
                 values: Vec::new(),
             },

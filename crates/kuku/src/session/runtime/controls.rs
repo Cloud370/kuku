@@ -469,7 +469,7 @@ impl Session {
     }
 
     /// Replace an unadmitted message from the trusted source in its original queue position.
-    /// The replacement is text-only. Use the marker-aware variant to retain selected images.
+    /// Use [`Self::replace_queued_input`] to specify a client or retain selected images.
     pub fn replace_queued(
         &self,
         command_id: &str,
@@ -478,21 +478,36 @@ impl Session {
         text: &str,
         source: &super::InputSource,
     ) -> Result<Receipt> {
-        self.replace_queued_with_images(command_id, address, input_command_id, text, source, &[])
+        self.replace_queued_input(
+            command_id,
+            address,
+            input_command_id,
+            super::QueuedEdit {
+                text,
+                source,
+                channel: None,
+                image_markers: &[],
+            },
+        )
     }
 
     /// Replace queued text and retain exactly the original images identified by the new markers.
     /// Repeating the same command returns its committed receipt without waking the agent.
-    pub fn replace_queued_with_images(
+    pub fn replace_queued_input(
         &self,
         command_id: &str,
         address: &str,
         input_command_id: &str,
-        text: &str,
-        source: &super::InputSource,
-        markers: &[crate::execution::ImageMarker],
+        edit: super::QueuedEdit<'_>,
     ) -> Result<Receipt> {
+        let super::QueuedEdit {
+            text,
+            source,
+            channel,
+            image_markers: markers,
+        } = edit;
         validate_key(input_command_id)?;
+        super::receipts::validate_input_channel(source, channel)?;
         let command = command(
             command_id,
             address,
@@ -502,6 +517,7 @@ impl Session {
                 input_command_id,
                 text,
                 source,
+                channel,
                 markers,
             ),
         )?;
@@ -576,6 +592,7 @@ impl Session {
                 address: address.into(),
                 input_command_id: input_command_id.into(),
                 text: text.into(),
+                channel: channel.map(str::to_owned),
                 images,
             },
         )?;

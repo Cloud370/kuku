@@ -1265,16 +1265,19 @@ async fn queued_images_follow_the_edit_and_stay_in_separate_messages() {
                 .unwrap();
         } else if id == "kept" {
             session
-                .replace_queued_with_images(
+                .replace_queued_input(
                     "edit-kept",
                     "main",
                     id,
-                    "Revised caption [Image #1]",
-                    &input.source,
-                    &[kuku::execution::ImageMarker {
-                        offset: "Revised caption ".len(),
-                        label: "[Image #1]".into(),
-                    }],
+                    kuku::session::QueuedEdit {
+                        text: "Revised caption [Image #1]",
+                        source: &input.source,
+                        channel: None,
+                        image_markers: &[kuku::execution::ImageMarker {
+                            offset: "Revised caption ".len(),
+                            label: "[Image #1]".into(),
+                        }],
+                    },
                 )
                 .unwrap();
         }

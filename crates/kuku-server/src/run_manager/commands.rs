@@ -26,11 +26,23 @@ impl RunManager {
         if replay_only && !replayed {
             return Err(ApiError::receipt_not_found());
         }
-        if replayed && let Command::ReplyQuestion { request_id, text } = &command {
+        if replayed
+            && let Command::ReplyQuestion {
+                request_id,
+                text,
+                channel,
+            } = &command
+        {
             // A lost response must not wake a later assignment or re-run a queued answer.
             let receipt = open
                 .session
-                .reply_question_receipt(command_id, address, request_id, text)?
+                .reply_question_receipt_with_channel(
+                    command_id,
+                    address,
+                    request_id,
+                    text,
+                    channel.as_deref(),
+                )?
                 .ok_or_else(ApiError::receipt_not_found)?;
             let status = input_status(&open.session, &receipt);
             return Ok(CommandResult::new(receipt, true, status));
@@ -105,10 +117,17 @@ impl RunManager {
                     .manage_memory(command_id, address, action)
                     .await
             }
-            Command::ReplyQuestion { request_id, text } => {
-                open.session
-                    .reply_question(command_id, address, &request_id, &text)
-            }
+            Command::ReplyQuestion {
+                request_id,
+                text,
+                channel,
+            } => open.session.reply_question_with_channel(
+                command_id,
+                address,
+                &request_id,
+                text,
+                channel.as_deref(),
+            ),
             Command::ExtendQuestion { request_id } => {
                 open.session
                     .extend_question(command_id, address, &request_id, super::now_ms())
@@ -136,14 +155,18 @@ impl RunManager {
             Command::ReplaceQueued {
                 input_command_id,
                 text,
+                channel,
                 image_markers,
-            } => open.session.replace_queued_with_images(
+            } => open.session.replace_queued_input(
                 command_id,
                 address,
                 &input_command_id,
-                &text,
-                &kuku::InputSource::User,
-                &image_markers,
+                kuku::session::QueuedEdit {
+                    text: &text,
+                    source: &kuku::InputSource::User,
+                    channel: channel.as_deref(),
+                    image_markers: &image_markers,
+                },
             ),
             Command::RewindMessage {
                 target_event_id,

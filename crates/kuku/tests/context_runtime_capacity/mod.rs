@@ -90,7 +90,9 @@ async fn resumed_compaction(manual: bool) {
         .send(Input::new(
             "prior",
             "main",
-            format!("{EARLY} {}", "verified facts ".repeat(1400)),
+            // Leave room for the real system prompt and the three active inputs.
+            // The HTTP fixture must trigger overflow after reopen.
+            format!("{EARLY} {}", "verified facts ".repeat(768)),
         ))
         .unwrap();
     idle(&session, "main").await;

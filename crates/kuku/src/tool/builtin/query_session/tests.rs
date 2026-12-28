@@ -31,6 +31,7 @@ fn message(turn: u64, agent: &str, text: &str, source: crate::InputSource) -> Ev
         source,
         delivery: MessageDelivery {
             command_id: format!("input-{turn}"),
+            channel: None,
             steering: false,
             values: Vec::new(),
         },

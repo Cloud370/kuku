@@ -841,15 +841,20 @@ async fn busy_delivery_is_durable_and_rejects_conflicting_payload_recipient_timi
         })
         .await;
     let held = provider.next().await;
-    let queued_payload = json!({"type":"send","command_id":"queued","text":"keep for later","timing":"next_turn","config_patch":{"no_agents":true}});
+    let queued_payload = json!({"type":"send","command_id":"queued","text":"keep for later","timing":"next_turn","config_patch":{"no_agents":true},"channel":"kuku CLI"});
     let delivery = server.submit(id, queued_payload.clone()).await;
     assert_eq!("queued", delivery["status"]);
+    assert_eq!(
+        "kuku CLI",
+        server.snapshot(id, "main").await["pending"][0]["input"]["channel"]
+    );
     assert_eq!(
         delivery["receipt"],
         server.submit(id, queued_payload.clone()).await["receipt"]
     );
     for (field, change) in [
         ("text", json!("changed")),
+        ("channel", json!("kuku TUI")),
         ("agent", json!("other")),
         ("timing", json!("steer")),
         ("config_patch", json!({"no_skills":true})),
@@ -957,6 +962,7 @@ async fn queued_replacement_replays_and_observes_exact_delivery_ids_after_restar
             .send(Input {
                 activation: Activation::Enqueue,
                 timing: InputTiming::NextTurn,
+                channel: Some("kuku CLI".into()),
                 ..Input::new(command_id, "main", "identical follow-up")
             })
             .unwrap();
@@ -965,7 +971,7 @@ async fn queued_replacement_replays_and_observes_exact_delivery_ids_after_restar
     let start = server.snapshot(id, "main").await;
     let after = start["cursor"].as_u64().unwrap().to_string();
 
-    let replacement = json!({"type":"replace_queued", "command_id":"replacement",
+    let replacement = json!({"type":"replace_queued", "command_id":"replacement", "channel":"kuku TUI",
         "input_command_id":"first", "text":"edited follow-up", "agent":"main", "workspace":server.workspace.path()});
     let unconsumed = server.command_response(id, replacement.clone()).await;
     assert_eq!(200, unconsumed.status());
@@ -976,6 +982,8 @@ async fn queued_replacement_replays_and_observes_exact_delivery_ids_after_restar
         snapshot["pending"][0]["receipt"]["command_id"]
     );
     assert_eq!("edited follow-up", snapshot["pending"][0]["input"]["text"]);
+    assert_eq!("kuku TUI", snapshot["pending"][0]["input"]["channel"]);
+    assert_eq!("kuku CLI", snapshot["pending"][1]["input"]["channel"]);
     assert_eq!("next_turn", snapshot["pending"][0]["input"]["timing"]);
     assert_eq!(start["pending"][1], snapshot["pending"][1]);
     let receipt = snapshot["pending"][0]["receipt"].clone();
@@ -1009,6 +1017,9 @@ async fn queued_replacement_replays_and_observes_exact_delivery_ids_after_restar
     assert_eq!(true, replay["replayed"]);
     assert_eq!(receipt, replay["receipt"]);
     assert_eq!("queued", replay["status"]);
+    let mut changed_client = replacement.clone();
+    changed_client["channel"] = json!("kuku CLI");
+    assert_eq!(409, server.command(id, changed_client).await.0);
     let mut conflicting = replacement.clone();
     conflicting["input_command_id"] = json!("second");
     let (status, conflict) = server.command(id, conflicting).await;
@@ -1312,15 +1323,22 @@ async fn next_turn_send_cannot_wake_a_recovered_question_reply_at_capacity() {
         .wait_for_snapshot(id, "main", |view| view["agent"]["status"] == "waiting")
         .await;
     let answer = json!({
-        "type":"reply_question","command_id":"answer","text":"chosen-name",
+        "type":"reply_question","command_id":"answer","text":"chosen-name","channel":"kuku Web",
         "request_id":waiting["agent"]["questions"][0]["id"]
     });
-    let reply = server.submit(id, answer).await;
+    let mut reply = server.submit(id, answer.clone()).await;
     finish_work(&server, id, provider.next().await).await;
     restart_after_reply(&mut server, id, &reply).await;
     assert_eq!(1, operations(&server, id, "question_replied"));
-
+    // Opening the recovered Session makes its queued reply eligible for dispatch.
     let ongoing = start_work(&server, &mut provider, "occupied").await;
+    assert_eq!(
+        "kuku Web",
+        server.snapshot(id, "main").await["pending"][0]["input"]["channel"]
+    );
+    reply["status"] = json!("queued");
+    assert_replays(&server, id, answer, reply, ("channel", json!("kuku TUI"))).await;
+
     let next =
         json!({"type":"send","command_id":"next","text":"separate-task","timing":"next_turn"});
     let queued = server.submit(id, next.clone()).await;

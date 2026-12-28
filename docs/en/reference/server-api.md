@@ -52,6 +52,8 @@ Pass `workspace` as a query parameter for both permission endpoints. Workspace m
 
 Choose a unique Session ID and command ID before the initial send. The body includes the absolute path to the workspace on the server, the target Agent address and the command identity. Include `create` with initial Agent configuration when sending to a new Session.
 
+`send`, `replace_queued` and `reply_question` accept an optional `channel` label. Use up to 64 UTF-8 bytes with at least one letter or digit. Internal spaces and `.-_+` are allowed. Omit the label when unknown. The model can see it. Never put credentials in it or use it for authorization.
+
 Each entry in the optional `images` array on `send` contains `label`, `offset`, and `data`. The label must match `text` at the given UTF-8 byte offset. `data` contains base64-encoded PNG or JPEG bytes. Send at most four images of 1 MiB each before base64 encoding. Images are stored under the recipient in the Session and admitted only by an image-capable route. The command identity covers the image contents as well as the text.
 
 `set_context_limit` uses the same command and receipt endpoint. A positive `tokens` value sets the limit. A null value resets it. Set `session: true` to change the shared setting for Agents that inherit it. The `agent` field still addresses an existing Agent for the receipt.

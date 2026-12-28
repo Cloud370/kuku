@@ -2,14 +2,48 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{Acknowledgement, Action, Client, Command, Error, Target};
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Submission<T> {
+    pub(crate) channel: Option<String>,
+    pub(crate) command: T,
+}
+
+impl<'a> Submission<&'a Command> {
+    pub(crate) fn new(command: &'a Command, channel: Option<&str>) -> Self {
+        let channel = match command.action {
+            Action::Send { .. } | Action::ReplyQuestion { .. } | Action::ReplaceQueued { .. } => {
+                channel.map(str::to_owned)
+            }
+            _ => None,
+        };
+        Self { channel, command }
+    }
+}
+
+impl Submission<Command> {
+    // Use the caller's immutable borrow after checking the entire saved intent.
+    // An absent channel in an existing record is itself a recorded fact.
+    fn checked(self, command: &Command) -> Result<Submission<&Command>, Error> {
+        if self.command != *command {
+            return Err(Error::PendingConflict(command.command_id.clone()));
+        }
+        Ok(Submission {
+            channel: self.channel,
+            command,
+        })
+    }
+}
 
 /// Filesystem-backed pending commands that survive closing the client.
 #[derive(Debug, Clone)]
 pub struct PendingStore {
     path: PathBuf,
+    pub(crate) channel: Option<std::sync::Arc<str>>,
 }
 
 impl PendingStore {
@@ -18,23 +52,34 @@ impl PendingStore {
         kuku::util::private_directory(path)?;
         Ok(Self {
             path: path.to_path_buf(),
+            channel: None,
         })
     }
 
-    /// Persist the command before starting its network request.
+    /// Persist the command before starting its network request. Standalone stores
+    /// record an unknown channel here. Retrying a saved command preserves its origin.
     pub fn save(&self, command: &Command) -> Result<(), Error> {
+        self.persist(Submission::new(command, self.channel.as_deref()))
+            .map(|_| ())
+    }
+
+    fn persist<'a>(
+        &self,
+        saved: Submission<&'a Command>,
+    ) -> Result<Submission<&'a Command>, Error> {
         let _lock = self.lock()?;
+        let command = saved.command;
         let path = self.command_path(&command.target, &command.command_id)?;
         if let Some(existing) = read(&path)? {
-            return check_same(&existing, command);
+            return existing.checked(command);
         }
         let mut file = tempfile::NamedTempFile::new_in(&self.path)?;
-        serde_json::to_writer(&mut file, command).map_err(io::Error::other)?;
+        serde_json::to_writer(&mut file, &saved).map_err(io::Error::other)?;
         file.flush()?;
         file.as_file().sync_all()?;
         file.persist_noclobber(&path).map_err(|error| error.error)?;
         self.sync_directory()?;
-        Ok(())
+        Ok(saved)
     }
 
     /// List the recoverable commands still held in this store.
@@ -48,8 +93,8 @@ impl PendingStore {
                 .extension()
                 .is_some_and(|extension| extension == "json")
             {
-                if let Some(command) = read(&entry.path())? {
-                    commands.push(command);
+                if let Some(saved) = read(&entry.path())? {
+                    commands.push(saved.command);
                 }
             }
         }
@@ -70,42 +115,66 @@ impl PendingStore {
 
     /// Remove a confirmed or deliberately discarded command by its exact intent.
     pub fn remove(&self, command: &Command) -> Result<(), Error> {
+        self.remove_checked(command, None)
+    }
+
+    fn remove_checked(
+        &self,
+        command: &Command,
+        channel: Option<&Option<String>>,
+    ) -> Result<(), Error> {
         let _lock = self.lock()?;
         let path = self.command_path(&command.target, &command.command_id)?;
         if let Some(existing) = read(&path)? {
-            check_same(&existing, command)?;
+            let saved = existing.checked(command)?;
+            if channel.is_some_and(|expected| *expected != saved.channel) {
+                return Err(Error::PendingConflict(command.command_id.clone()));
+            }
             fs::remove_file(path)?;
             self.sync_directory()?;
         }
         Ok(())
     }
 
-    /// Persist and issue a command, removing it when the exchange has a definitive outcome.
+    /// Persist a new command with the client's channel, or retry the matching saved intent.
+    /// A definitive outcome removes the record except for rejected queue edits.
     pub async fn submit(
         &self,
         client: &Client,
         command: &Command,
     ) -> Result<Acknowledgement, Error> {
-        self.save(command)?;
-        self.submit_saved(client, command).await
+        let saved = self.persist(Submission::new(command, client.channel.as_deref()))?;
+        self.issue(client, saved).await
     }
 
-    /// Submit a saved intent, retaining rejected queue edits for explicit recovery.
+    /// Submit a saved intent with its recorded channel. Missing and conflicting
+    /// records fail before sending. Rejected queue edits remain recoverable.
     pub async fn submit_saved(
         &self,
         client: &Client,
         command: &Command,
     ) -> Result<Acknowledgement, Error> {
-        let result = client.submit(command).await;
-        match &result {
-            Ok(_) => self.remove(command)?,
-            Err(error)
-                if error.definitively_rejected()
-                    && !matches!(command.action, Action::ReplaceQueued { .. }) =>
-            {
-                self.remove(command)?
+        let saved = self.load(command).await?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "pending command no longer exists")
+        })?;
+        self.issue(client, saved).await
+    }
+
+    async fn issue(
+        &self,
+        client: &Client,
+        saved: Submission<&Command>,
+    ) -> Result<Acknowledgement, Error> {
+        let result = client.submit_inner(&saved, false).await;
+        let definitive = match &result {
+            Ok(_) => true,
+            Err(error) => {
+                error.definitively_rejected()
+                    && !matches!(saved.command.action, Action::ReplaceQueued { .. })
             }
-            Err(_) => {}
+        };
+        if definitive {
+            self.remove_checked(saved.command, Some(&saved.channel))?;
         }
         result
     }
@@ -116,11 +185,30 @@ impl PendingStore {
         client: &Client,
         command: &Command,
     ) -> Result<Option<Acknowledgement>, Error> {
-        let result = client.recover(command).await?;
+        let Some(saved) = self.load(command).await? else {
+            // An explicit CLI command ID can identify an already acknowledged command.
+            return client
+                .recover_inner(&Submission::new(command, client.channel.as_deref()))
+                .await;
+        };
+        let result = client.recover_inner(&saved).await?;
         if result.is_some() {
-            self.remove(command)?;
+            self.remove_checked(command, Some(&saved.channel))?;
         }
         Ok(result)
+    }
+
+    // Records are atomically published and never modified in place. Read just the
+    // requested file off the async executor and release it before any HTTP call.
+    pub(crate) async fn load<'a>(
+        &self,
+        command: &'a Command,
+    ) -> Result<Option<Submission<&'a Command>>, Error> {
+        let path = self.command_path(&command.target, &command.command_id)?;
+        let saved = tokio::task::spawn_blocking(move || read(&path))
+            .await
+            .map_err(io::Error::other)??;
+        saved.map(|record| record.checked(command)).transpose()
     }
 
     pub(crate) fn for_service(data_dir: &Path, scope: &str) -> Result<Self, Error> {
@@ -156,24 +244,18 @@ impl PendingStore {
     }
 }
 
-fn read(path: &Path) -> Result<Option<Command>, Error> {
+fn read(path: &Path) -> Result<Option<Submission<Command>>, Error> {
     match File::open(path) {
-        Ok(file) => serde_json::from_reader(file).map(Some).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("read pending command {}: {error}", path.display()),
-            )
-            .into()
-        }),
+        Ok(file) => serde_json::from_reader(io::BufReader::new(file))
+            .map(Some)
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("read pending command {}: {error}", path.display()),
+                )
+                .into()
+            }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
-    }
-}
-
-fn check_same(existing: &Command, command: &Command) -> Result<(), Error> {
-    if existing == command {
-        Ok(())
-    } else {
-        Err(Error::PendingConflict(command.command_id.clone()))
     }
 }

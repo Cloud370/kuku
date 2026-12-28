@@ -1608,6 +1608,7 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
                 source: kuku::InputSource::User,
                 delivery: MessageDelivery {
                     command_id: "candidate".into(),
+                    channel: None,
                     steering: false,
                     values: Vec::new(),
                 },
@@ -2459,3 +2460,6 @@ async fn ambiguous_chat_stream_keeps_partial_reply_out_of_the_reopened_context()
     }
     reopened.close().await.unwrap();
 }
+
+#[path = "context_runtime/context_runtime_channels.rs"]
+mod channels;

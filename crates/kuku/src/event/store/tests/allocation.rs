@@ -60,6 +60,7 @@ fn oversized_known_and_unknown_payloads_do_not_allocate_another_input_sized_copy
                     source: crate::InputSource::User,
                     delivery: crate::event::types::MessageDelivery {
                         command_id: "input".into(),
+                        channel: None,
                         steering: false,
                         values: Vec::new(),
                     },

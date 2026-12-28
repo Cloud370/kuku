@@ -69,7 +69,7 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 
 ## 输入来源
 
-在 `message.user` 中，`conversation` 是接收方。`delivery.command_id` 关联原输入，`delivery.steering` 表示消息是否加入已有 Turn。输出引用存入 `delivery.values`，与正文 `text` 分开。Job 的预览即使被缩短，接收方仍能从这里找到结果和控制台输出的引用。Job 交还自己的输出不会新增授权或延长保留期。在正文里粘贴引用不能授予访问权。队列与[服务端历史](server-api.md#快照历史与观察)共用相同的来源结构。
+在 `message.user` 中，`conversation` 是接收方。可选的 `delivery.channel` 记录用户输入和问题回复的客户端名称，不授予任何权限。`delivery.command_id` 关联原输入，`delivery.steering` 表示消息是否加入已有 Turn。输出引用存入 `delivery.values`，与正文 `text` 分开。Job 的预览即使被缩短，接收方仍能从这里找到结果和控制台输出的引用。Job 交还自己的输出不会新增授权或延长保留期。在正文里粘贴引用不能授予访问权。队列与[服务端历史](server-api.md#快照历史与观察)共用相同的来源结构。
 
 只用 `events.jsonl` 可以恢复回执、[命名值](sdk.md#命名值)元数据、已授予的访问权和已接纳的消息。要读取原始字节，请保留 Session 的 `outputs/` 文件。捕获文件丢失时，SDK 仍可核对原投递的回执。读取该内容或把它附到新输入时会返回 `Error::OutputUnavailable`。
 

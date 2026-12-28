@@ -78,11 +78,26 @@ describe("shared interactive protocol", () => {
     vi.stubGlobal("fetch", fetchMock);
     await expect(sendCommand(intent)).resolves.toEqual(fixture.receipt);
     expect(fetchMock.mock.calls[0]?.[0]).toBe("/sessions/fixture/commands");
-    expect(postBody(fetchMock, 0)).toEqual(fixture.first_send);
+    expect(postBody(fetchMock, 0)).toEqual({ ...fixture.first_send, channel: "kuku Web" });
     await expect(sendCommand(intent)).rejects.toMatchObject({
       code: fixture.error.code,
       status: 409,
     });
+  });
+
+  it("identifies Web answers without attributing authorization to a channel", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(Response.json(fixture.receipt)));
+    vi.stubGlobal("fetch", fetchMock);
+    await sendCommand({
+      ...intent,
+      command: { type: "reply_question", request_id: "q", text: "yes" },
+    });
+    await sendCommand({
+      ...intent,
+      command: { type: "reply_permission", request_id: "p", allow: true },
+    });
+    expect(postBody(fetchMock, 0)).toHaveProperty("channel", "kuku Web");
+    expect(postBody(fetchMock, 1)).not.toHaveProperty("channel");
   });
 
   it("reads fragmented observations and keeps one durable reply and its Turn summary", async () => {
@@ -145,7 +160,7 @@ describe("shared interactive protocol", () => {
       "/sessions/fixture/receipts/send-example?workspace=%2Fwork%2Fkuku",
     );
     expect(fetchMock.mock.calls[3]?.[0]).toBe("/sessions/fixture/commands?replay_only=true");
-    expect(postBody(fetchMock, 3)).toEqual(fixture.first_send);
+    expect(postBody(fetchMock, 3)).toEqual({ ...fixture.first_send, channel: "kuku Web" });
     expect(reloaded.getState().outcome?.result.status).toBe("accepted");
     expect(reloaded.getState().pending).toHaveLength(0);
     expect(sessionStorage.getItem(storedCommands)).toBeNull();
@@ -164,7 +179,7 @@ describe("shared interactive protocol", () => {
     expect(useCommands.getState().pending[0]?.status).toBe("missing");
     expect(fetchMock).toHaveBeenCalledTimes(2);
     await useCommands.getState().retry(commandId);
-    expect(postBody(fetchMock, 2)).toEqual(fixture.first_send);
+    expect(postBody(fetchMock, 2)).toEqual({ ...fixture.first_send, channel: "kuku Web" });
     expect(useCommands.getState().pending).toHaveLength(0);
   });
 });

@@ -23,6 +23,7 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
             source: kuku::InputSource::User,
             delivery: kuku::event::types::MessageDelivery {
                 command_id: "input".into(),
+                channel: None,
                 steering: false,
                 values: Vec::new(),
             },
@@ -38,6 +39,7 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
             source: kuku::InputSource::User,
             delivery: kuku::event::types::MessageDelivery {
                 command_id: "input".into(),
+                channel: None,
                 steering: false,
                 values: Vec::new(),
             },
@@ -225,6 +227,7 @@ async fn history_pages_are_bounded_by_the_requested_snapshot_cursor() {
             source: kuku::InputSource::User,
             delivery: kuku::event::types::MessageDelivery {
                 command_id: "input".into(),
+                channel: None,
                 steering: false,
                 values: Vec::new(),
             },
@@ -361,6 +364,7 @@ fn append_group_user(store: &mut EventStore, agent: &str, turn: u64, text: &str)
             source: kuku::InputSource::User,
             delivery: kuku::event::types::MessageDelivery {
                 command_id: "input".into(),
+                channel: None,
                 steering: false,
                 values: Vec::new(),
             },
@@ -440,6 +444,7 @@ async fn history_preserves_sources_across_reopen_and_only_human_messages_are_dra
                 source: source.clone(),
                 delivery: kuku::event::types::MessageDelivery {
                     command_id: "input".into(),
+                    channel: None,
                     steering: false,
                     values: Vec::new(),
                 },

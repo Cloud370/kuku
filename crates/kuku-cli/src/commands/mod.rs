@@ -34,7 +34,12 @@ pub async fn dispatch(command: Command, target: &ConnectionArgs) -> CliResult {
             if let Some(path) = replay {
                 kuku_tui::replay(&path)?;
             } else if let Some(path) = record {
-                kuku_tui::record(target.options(), kuku_server::BUILD_VERSION, &path).await?;
+                kuku_tui::record(
+                    target.options().with_channel("kuku TUI"),
+                    kuku_server::BUILD_VERSION,
+                    &path,
+                )
+                .await?;
             }
             Ok(())
         }

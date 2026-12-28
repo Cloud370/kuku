@@ -56,6 +56,7 @@ impl ConnectionArgs {
     /// Copy CLI choices into the shared client's connection options.
     pub fn options(&self) -> ConnectionOptions {
         ConnectionOptions {
+            channel: Some("kuku CLI".into()),
             workspace: self.workspace.clone(),
             data_dir: self.data_dir.clone(),
             config: self.config.clone(),

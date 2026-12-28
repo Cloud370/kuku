@@ -40,7 +40,7 @@ async fn ledger_events_decode_known_and_unknown_payloads_from_the_server_envelop
             {"id":9,"payload":EventPayload::MessageUser {
                 ts:"2026-11-20T00:00:00Z".into(),conversation:"main".into(),turn:7,
                 text:"retained input".into(),source: kuku::InputSource::User,
-                delivery: kuku::event::types::MessageDelivery { command_id: "input".into(), steering: false, values: Vec::new() },
+                delivery: kuku::event::types::MessageDelivery { command_id: "input".into(), channel: None, steering: false, values: Vec::new() },
                 images: Vec::new(),
             }},
             {"id":10,"payload":EventPayload::Unknown(json!({
@@ -384,6 +384,230 @@ fn message_rewind_protocol_preserves_exact_event_text_and_restore_opt_in() {
         action,
         serde_json::from_value(encoded).expect("rewind action round-trips")
     );
+}
+
+#[tokio::test]
+async fn recovering_on_another_client_preserves_only_the_saved_input_channel() {
+    let router = Router::new()
+        .route("/workspaces/resolve", get(|| async { Json(json!({"workspace":target().workspace})) }))
+        .route("/sessions/{id}/receipts/{command_id}", get(|| async {
+            Json(json!({"receipt":{"command_id":"answer","agent":"main","event_id":4},"replayed":false}))
+        }))
+        .route("/sessions/{id}/commands", post(|Query(query): Query<SubmitQuery>, Json(body): Json<Value>| async move {
+            match body["command_id"].as_str().unwrap() {
+                "answer" => {
+                    assert!(query.replay_only);
+                    assert_eq!(body["channel"], "kuku CLI");
+                }
+                "resend" => assert_eq!(body["channel"], "kuku CLI"),
+                "edit" => assert_eq!(body["channel"], "kuku TUI"),
+                "unknown" | "advance" => assert!(body.get("channel").is_none()),
+                id => panic!("unexpected command {id}"),
+            }
+            Json(json!({"receipt":{"command_id":body["command_id"],"agent":"main","event_id":4},"replayed":query.replay_only}))
+        }));
+    let (service, _server) = start(router).await;
+    let directory = tempfile::tempdir().unwrap();
+    let options = kuku_client::ConnectionOptions {
+        workspace: Some(target().workspace),
+        data_dir: Some(directory.path().to_owned()),
+        remote: Some(service.endpoint().into()),
+        token: Some("integration-fixture".into()),
+        ..Default::default()
+    };
+    let mut command = Command {
+        target: target(),
+        command_id: "unknown".into(),
+        action: Action::ReplyQuestion {
+            request_id: "question".into(),
+            text: "answer".into(),
+        },
+    };
+    options
+        .connect()
+        .await
+        .unwrap()
+        .pending
+        .save(&command)
+        .unwrap();
+    command.command_id = "answer".into();
+    let cli = options
+        .clone()
+        .with_channel("kuku CLI")
+        .connect()
+        .await
+        .unwrap();
+    cli.pending.save(&command).unwrap();
+    let tui = options.with_channel("kuku TUI").connect().await.unwrap();
+    // The TUI's history path sends directly, then archives the input itself.
+    assert!(
+        tui.client
+            .recover(&command)
+            .await
+            .unwrap()
+            .unwrap()
+            .replayed
+    );
+    assert!(
+        tui.pending
+            .reconcile(&tui.client, &command)
+            .await
+            .unwrap()
+            .unwrap()
+            .replayed
+    );
+    let recovered = tui.pending.list().unwrap();
+    assert_eq!(recovered.len(), 1);
+    for saved in recovered {
+        tui.pending.submit_saved(&tui.client, &saved).await.unwrap();
+    }
+    command.command_id = "resend".into();
+    cli.pending.save(&command).unwrap();
+    tui.client.submit(&command).await.unwrap();
+    tui.pending.remove(&command).unwrap();
+    command.command_id = "edit".into();
+    command.action = Action::ReplaceQueued {
+        input_command_id: "original".into(),
+        text: "edit".into(),
+        image_markers: Vec::new(),
+        draft_images: Vec::new(),
+    };
+    tui.pending.submit(&tui.client, &command).await.unwrap();
+    command.command_id = "advance".into();
+    command.action = Action::Advance;
+    tui.client.submit(&command).await.unwrap();
+}
+
+#[tokio::test]
+async fn standalone_pending_store_replays_its_own_channel_including_unknown() {
+    let router = Router::new()
+        .route("/sessions/{id}/receipts/{command_id}", get(|Path((_, id)): Path<(String, String)>| async move {
+            Json(json!({"receipt":{"command_id":id,"agent":"main","event_id":4},"replayed":false}))
+        }))
+        .route("/sessions/{id}/commands", post(|Query(query): Query<SubmitQuery>, Json(body): Json<Value>| async move {
+            if body["command_id"] == "named" {
+                assert_eq!(body["channel"], "kuku CLI");
+                if !query.replay_only {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            } else {
+                assert!(body.get("channel").is_none());
+            }
+            Json(json!({"receipt":{"command_id":body["command_id"],"agent":"main","event_id":4},"replayed":query.replay_only})).into_response()
+        }));
+    let (service, _server) = start(router).await;
+    let options = kuku_client::ConnectionOptions {
+        remote: Some(service.endpoint().into()),
+        token: Some("integration-fixture".into()),
+        ..Default::default()
+    };
+    let cli = options
+        .clone()
+        .with_channel("kuku CLI")
+        .client()
+        .await
+        .unwrap();
+    let tui = options.with_channel("kuku TUI").client().await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = PendingStore::open(directory.path()).unwrap();
+    let mut command = Command {
+        target: target(),
+        command_id: "unknown-submit".into(),
+        action: Action::ReplyQuestion {
+            request_id: "question".into(),
+            text: "answer".into(),
+        },
+    };
+    store.save(&command).unwrap();
+    store.submit_saved(&tui, &command).await.unwrap();
+    command.command_id = "unknown-replay".into();
+    store.save(&command).unwrap();
+    assert!(
+        store
+            .reconcile(&tui, &command)
+            .await
+            .unwrap()
+            .unwrap()
+            .replayed
+    );
+    command.command_id = "named".into();
+    assert!(matches!(
+        store.submit(&cli, &command).await,
+        Err(kuku_client::Error::HttpStatus(503))
+    ));
+    drop(store);
+    let reopened = PendingStore::open(directory.path()).unwrap();
+    assert!(
+        reopened
+            .reconcile(&tui, &command)
+            .await
+            .unwrap()
+            .unwrap()
+            .replayed
+    );
+    assert!(reopened.list().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn changed_pending_intent_is_rejected_before_any_http_even_after_listing() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/workspaces/resolve",
+            get(|| async { Json(json!({"workspace":target().workspace})) }),
+        )
+        .fallback(|State(requests): State<Arc<AtomicUsize>>| async move {
+            requests.fetch_add(1, Ordering::SeqCst);
+            StatusCode::BAD_REQUEST
+        })
+        .with_state(requests.clone());
+    let (service, _server) = start(router).await;
+    let directory = tempfile::tempdir().unwrap();
+    let connection = kuku_client::ConnectionOptions {
+        workspace: Some(target().workspace),
+        data_dir: Some(directory.path().to_owned()),
+        remote: Some(service.endpoint().into()),
+        token: Some("integration-fixture".into()),
+        channel: Some("kuku TUI".into()),
+        ..Default::default()
+    }
+    .connect()
+    .await
+    .unwrap();
+    let store = &connection.pending;
+    let client = &connection.client;
+    let original = Command {
+        target: target(),
+        command_id: "same-id".into(),
+        action: Action::ReplyQuestion {
+            request_id: "question".into(),
+            text: "answer".into(),
+        },
+    };
+    store.save(&original).unwrap();
+    let mut changed = store.list().unwrap().pop().unwrap();
+    changed.action = Action::ReplyQuestion {
+        request_id: "question".into(),
+        text: "different".into(),
+    };
+    for error in [
+        store.submit_saved(client, &changed).await.unwrap_err(),
+        store.reconcile(client, &changed).await.unwrap_err(),
+        store.submit(client, &changed).await.unwrap_err(),
+        client.submit(&changed).await.unwrap_err(),
+        client.recover(&changed).await.unwrap_err(),
+    ] {
+        assert!(matches!(error, kuku_client::Error::PendingConflict(id) if id == "same-id"));
+    }
+    assert_eq!(
+        store.list().unwrap().as_slice(),
+        std::slice::from_ref(&original)
+    );
+    store.remove(&original).unwrap();
+    assert!(
+        matches!(store.submit_saved(client, &original).await, Err(kuku_client::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

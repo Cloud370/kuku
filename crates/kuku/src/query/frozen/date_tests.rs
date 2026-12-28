@@ -47,3 +47,35 @@ fn midnight_date_change_does_not_reorder_admitted_tool_turn_input() {
     assert_eq!(MessageOrigin::Runtime, messages.last().unwrap().origin);
     assert_eq!(2, messages.last().unwrap().admitted_at);
 }
+
+#[test]
+fn changed_facts_follow_prior_steps_and_belong_to_the_first_affected_input() {
+    let input = |at| AdmittedMessage {
+        turn: 1,
+        origin: MessageOrigin::Input,
+        message: CanonicalMessage::user_text(format!("input {at}")),
+        admitted_at: at,
+    };
+    let notice = |messages: &mut Vec<_>, model, frozen| {
+        super::append_changed_notice(
+            messages,
+            1,
+            &CanonicalMessage::user_text(model),
+            MessageOrigin::RuntimeSettings,
+            frozen,
+        );
+    };
+    let mut batch = vec![input(10), input(20)];
+    notice(&mut batch, "A", 0);
+    assert_eq!(batch[0].admitted_at, 10);
+    batch.retain(|entry| entry.admitted_at < 20);
+    assert_eq!(batch.len(), 2);
+    notice(&mut batch, "A high", 2);
+    notice(&mut batch, "B", 0);
+    notice(&mut batch, "B", 0);
+    assert_eq!(batch.len(), 4);
+    assert_eq!(
+        batch.last().unwrap().message,
+        CanonicalMessage::user_text("B")
+    );
+}

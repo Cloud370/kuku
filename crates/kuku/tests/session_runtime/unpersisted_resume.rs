@@ -191,6 +191,7 @@ async fn recovery_records_only_the_missing_message_from_a_partially_written_batc
                 source: kuku::InputSource::User,
                 delivery: MessageDelivery {
                     command_id: INPUTS[0].0.into(),
+                    channel: None,
                     steering: false,
                     values: Vec::new(),
                 },

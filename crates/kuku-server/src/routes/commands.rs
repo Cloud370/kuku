@@ -140,6 +140,7 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
             input_command_id,
             text,
             image_markers,
+            ..
         } => {
             validate_command_id(input_command_id)?;
             if image_markers.len() > kuku::execution::MAX_INPUT_IMAGES {

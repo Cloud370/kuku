@@ -241,6 +241,25 @@ pub(super) async fn prepare(
         (!date_already_admitted).then_some(&date_message),
         frozen_head,
     )?;
+    // Resolve settings for this request, independent of the frozen system and tool prefix.
+    let settings = json!({
+        "agent": pending.conversation.as_str(),
+        "model": resolved.model,
+        "reasoning_effort": resolved.settings.reasoning_effort,
+        "service_tier": resolved.settings.service_tier,
+        "host_guidance": pending.session.inner.options.host_guidance.as_deref(),
+    });
+    let text = segment.catalog.render(
+        "runtime/settings.md",
+        minijinja::context! { settings => settings.to_string().replace('<', r"\u003c") },
+    )?;
+    append_changed_notice(
+        &mut messages,
+        pending.turn,
+        &CanonicalMessage::user_text(text),
+        MessageOrigin::RuntimeSettings,
+        frozen_head,
+    );
     append_permission_mode(
         pending,
         &mut messages,
@@ -262,7 +281,7 @@ pub(super) async fn prepare(
     let mut current_input = messages
         .iter()
         .rposition(|entry| {
-            entry.origin == MessageOrigin::Input
+            entry.origin.is_input()
                 && (compact_only || entry.turn == pending.turn || accepted.contains(&entry.turn))
         })
         .ok_or_else(|| {
@@ -635,7 +654,7 @@ fn append_dynamic(
     let admitted_at = messages
         .iter()
         .rev()
-        .find(|message| message.turn == pending.turn && message.origin == MessageOrigin::Input)
+        .find(|message| message.turn == pending.turn && message.origin.is_input())
         .map_or(0, |message| message.admitted_at);
     if let Some(date_message) = date_message {
         insert_runtime_notice(
@@ -656,7 +675,8 @@ fn append_dynamic(
         )?;
         let index = messages
             .iter()
-            .rposition(|entry| entry.turn == pending.turn && entry.origin == MessageOrigin::Input)
+            .rposition(|entry| entry.turn == pending.turn && entry.origin.is_input())
+            .map(|index| admission::before_input(messages, index))
             .filter(|index| *index >= frozen_head)
             .unwrap_or(messages.len());
         let evidence_at = messages
@@ -714,11 +734,15 @@ fn append_changed_notice(
     origin: MessageOrigin,
     frozen_head: usize,
 ) {
-    let last = messages.iter().rev().find(|entry| entry.origin == origin);
-    if last.is_none_or(|entry| entry.message != *message) {
-        let admitted_at = messages.last().map_or(0, |entry| entry.admitted_at);
-        insert_runtime_notice(messages, turn, message, origin, frozen_head, admitted_at);
+    let last = messages.iter().rposition(|entry| entry.origin == origin);
+    if last.is_some_and(|i| messages[i].message == *message) {
+        return;
     }
+    // A new route can unfreeze the entire Turn. Its current facts must still
+    // follow later Steps in that Turn which superseded the initial settings.
+    let start = frozen_head.max(last.map_or(0, |i| i + 1));
+    let tail = messages.last().map_or(0, |entry| entry.admitted_at);
+    insert_runtime_notice(messages, turn, message, origin, start, tail);
 }
 
 fn insert_runtime_notice(
@@ -729,15 +753,19 @@ fn insert_runtime_notice(
     frozen_head: usize,
     admitted_at: u64,
 ) -> usize {
-    let current_input = messages
+    let insertion_index = messages
         .iter()
-        .position(|admitted| admitted.turn == turn && admitted.origin == MessageOrigin::Input)
+        .enumerate()
+        .skip(frozen_head)
+        .find(|(_, entry)| entry.turn == turn && entry.origin.is_input())
+        .map(|(index, _)| admission::before_input(messages, index))
+        .filter(|index| *index >= frozen_head)
         .unwrap_or(messages.len());
-    let insertion_index = if current_input < frozen_head {
-        messages.len()
-    } else {
-        current_input
-    };
+    // Rewinding a later member of a batch must preserve earlier inputs and
+    // every notice that already preceded them in the submitted request.
+    let admitted_at = messages
+        .get(insertion_index)
+        .map_or(admitted_at, |m| m.admitted_at);
     messages.insert(
         insertion_index,
         AdmittedMessage {

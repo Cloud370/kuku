@@ -8,6 +8,7 @@ use wreq::header::HeaderValue;
 use wreq::{Method, RequestBuilder, Response};
 
 use crate::local::{LocalError, LocalService};
+use crate::pending::{PendingStore, Submission};
 use crate::subscription::SubscriptionScope;
 use crate::{
     Acknowledgement, AgentConfig, AgentSummary, ApiError, Command, EventPage, HistoryDestinations,
@@ -104,6 +105,8 @@ pub struct Client {
     endpoint: Url,
     authorization: HeaderValue,
     http: wreq::Client,
+    pub(crate) channel: Option<std::sync::Arc<str>>,
+    pub(crate) pending: Option<std::sync::Arc<PendingStore>>,
 }
 
 impl Client {
@@ -141,6 +144,8 @@ impl Client {
             endpoint,
             authorization,
             http,
+            channel: None,
+            pending: None,
         })
     }
 
@@ -220,9 +225,23 @@ impl Client {
         Ok(response.workspace)
     }
 
+    // The TUI can archive the input itself after a successful HTTP exchange.
+    // Even a direct submission must verify any pending intent before sending.
+    async fn submission<'a>(&self, command: &'a Command) -> Result<Submission<&'a Command>, Error> {
+        if let Some(store) = &self.pending
+            && let Some(saved) = store.load(command).await?
+        {
+            return Ok(saved);
+        }
+        Ok(Submission::new(command, self.channel.as_deref()))
+    }
+
     /// Submit an immutable command and return its committed receipt.
+    /// A workspace connection checks its pending record first and preserves the
+    /// recorded channel. A different intent under the same ID fails locally.
     pub async fn submit(&self, command: &Command) -> Result<Acknowledgement, Error> {
-        self.submit_inner(command, false).await
+        let submission = self.submission(command).await?;
+        self.submit_inner(&submission, false).await
     }
 
     /// Look up a receipt without issuing or replaying a command.
@@ -242,7 +261,17 @@ impl Client {
     }
 
     /// Verify an existing receipt against the exact pending command, without initiating work.
+    /// A local pending conflict fails before contacting the service.
     pub async fn recover(&self, command: &Command) -> Result<Option<Acknowledgement>, Error> {
+        let submission = self.submission(command).await?;
+        self.recover_inner(&submission).await
+    }
+
+    pub(crate) async fn recover_inner(
+        &self,
+        submission: &Submission<&Command>,
+    ) -> Result<Option<Acknowledgement>, Error> {
+        let command = submission.command;
         if self
             .receipt(&command.target, &command.command_id)
             .await?
@@ -250,7 +279,10 @@ impl Client {
         {
             return Ok(None);
         }
-        optional(self.submit_inner(command, true).await, "receipt_not_found")
+        optional(
+            self.submit_inner(submission, true).await,
+            "receipt_not_found",
+        )
     }
 
     /// Get the selected Agent and its Session state at a common durable cursor.
@@ -863,16 +895,19 @@ impl Client {
             .header(wreq::header::AUTHORIZATION, self.authorization.clone())
     }
 
-    async fn submit_inner(
+    pub(crate) async fn submit_inner(
         &self,
-        command: &Command,
+        submission: &Submission<&Command>,
         replay_only: bool,
     ) -> Result<Acknowledgement, Error> {
+        let command = submission.command;
         #[derive(Serialize)]
         struct Envelope<'a> {
             #[serde(flatten)]
             target: TargetQuery<'a>,
             command_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            channel: Option<&'a str>,
             #[serde(flatten)]
             action: &'a crate::Action,
         }
@@ -909,6 +944,7 @@ impl Client {
             .json(request.json(&Envelope {
                 target: TargetQuery::new(&command.target),
                 command_id: &command.command_id,
+                channel: submission.channel.as_deref(),
                 action: &action,
             }))
             .await?;

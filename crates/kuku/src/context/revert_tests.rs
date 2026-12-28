@@ -30,6 +30,7 @@ fn ui(id: u64, turn: u64, text: &str) -> StoredEvent {
             source: crate::InputSource::User,
             delivery: crate::event::types::MessageDelivery {
                 command_id: "input".into(),
+                channel: None,
                 steering: false,
                 values: Vec::new(),
             },

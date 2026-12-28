@@ -1158,6 +1158,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
                 source: kuku::InputSource::User,
                 delivery: kuku::event::types::MessageDelivery {
                     command_id: "input".into(),
+                    channel: None,
                     steering: false,
                     values: Vec::new(),
                 },

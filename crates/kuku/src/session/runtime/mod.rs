@@ -62,15 +62,16 @@ pub use history::{
     FileRewindChange, FileRewindPreview, MessageRewind, SessionHistory, UserMessagePreview,
 };
 pub use observe::{Observation, ReplyPreview, ReplyPreviews, SessionObserver};
-pub use receipts::InputOutcome;
+pub use receipts::{ForegroundWait, InputOutcome};
 pub use record::InputWithValues;
 pub use turns::{HistoryPoint, TurnIndex};
 pub use types::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning,
     ContextUsage, CostTotals, DelegationStatus, IfUnanswered, Input, InputSource, InputStatus,
     InputTiming, JobPage, JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample,
-    PendingInput, QuestionRequest, Receipt, RuntimeLimits, SessionCostSummary, SessionOptions,
-    StopRequester, StopSource, TurnSummary, UsageTotals, Withdrawal, WorkspaceIoLimits,
+    PendingInput, QuestionRequest, QueuedEdit, Receipt, RuntimeLimits, SessionCostSummary,
+    SessionOptions, StopRequester, StopSource, TurnSummary, UsageTotals, Withdrawal,
+    WorkspaceIoLimits,
 };
 pub use values::{
     MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource,
@@ -252,6 +253,13 @@ impl Session {
         creation: Option<(Command, AgentConfig, bool)>,
     ) -> Result<Self> {
         options.limits.validate()?;
+        if let Some(hint) = &options.host_guidance
+            && (hint.len() > 4096 || hint.trim().is_empty())
+        {
+            return Err(Error::InvalidArgument(
+                "host_guidance must be nonblank and at most 4096 bytes".into(),
+            ));
+        }
         let tool_adapters = selection::register_tools(&options)?;
         options.workspace = std::fs::canonicalize(&options.workspace)
             .map_err(|_| Error::InvalidWorkspacePath(options.workspace.display().to_string()))?;

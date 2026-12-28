@@ -358,7 +358,10 @@ think = "off"
     let inputs: Vec<&str> = events
         .iter()
         .filter_map(|event| match &event.payload {
-            kuku::event::EventPayload::MessageUser { text, .. } => Some(text.as_str()),
+            kuku::event::EventPayload::MessageUser { text, delivery, .. } => {
+                assert_eq!(delivery.channel.as_deref(), Some("kuku CLI"));
+                Some(text.as_str())
+            }
             _ => None,
         })
         .collect();

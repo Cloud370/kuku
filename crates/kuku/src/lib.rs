@@ -62,11 +62,11 @@ pub use query::{
 };
 pub use session::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, ContextUsage,
-    DelegationStatus, IfUnanswered, Input, InputOutcome, InputSource, InputStatus, InputTiming,
-    JobPage, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES,
-    ModelUsageSample, NamedValue, NamedValueKind, NamedValueSource, Observation, OutputChunk,
-    OutputRead, OutputSegment, OutputStream, PendingInput, QuestionRequest, Receipt, ReplyPreview,
-    RuntimeLimits, Session, SessionObserver, SessionOptions, StopRequester, StopSource,
-    TurnSummary, UsageTotals, Withdrawal,
+    DelegationStatus, ForegroundWait, IfUnanswered, Input, InputOutcome, InputSource, InputStatus,
+    InputTiming, JobPage, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES,
+    MAX_VALUE_NAME_BYTES, ModelUsageSample, NamedValue, NamedValueKind, NamedValueSource,
+    Observation, OutputChunk, OutputRead, OutputSegment, OutputStream, PendingInput,
+    QuestionRequest, Receipt, ReplyPreview, RuntimeLimits, Session, SessionObserver,
+    SessionOptions, StopRequester, StopSource, TurnSummary, UsageTotals, Withdrawal,
 };
 pub use session::{SessionStatus, SessionSummary, delete_session, list_sessions};

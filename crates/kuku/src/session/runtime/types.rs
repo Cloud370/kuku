@@ -228,6 +228,9 @@ pub struct SessionOptions {
     pub managed_cli: Option<PathBuf>,
     /// Optional external prompt asset directory.
     pub prompts_dir: Option<PathBuf>,
+    /// Short host-specific interaction guidance for this open. Supplied to the model and
+    /// recorded in the journal. Never include credentials or untrusted client messages.
+    pub host_guidance: Option<String>,
     /// Session resource limits.
     pub limits: RuntimeLimits,
     /// Capacity shared by disposable script workers on this host.
@@ -290,6 +293,7 @@ impl SessionOptions {
             model_config_updates: None,
             managed_cli: None,
             prompts_dir: None,
+            host_guidance: None,
             limits: RuntimeLimits::default(),
             workspace_host: crate::WorkspaceExecutionHost::default(),
             allow_memory_writes: false,
@@ -735,6 +739,14 @@ pub struct Input {
     pub command_id: String,
     /// Trusted origin supplied by the caller boundary.
     pub source: InputSource,
+    /// Client name for this user input or question reply. Never grants permissions.
+    /// Leave absent when unknown. See [`Self::validate_channel`] for accepted names.
+    #[serde(
+        default,
+        deserialize_with = "Input::deserialize_channel",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub channel: Option<String>,
     /// Flat, stable agent address.
     pub target: String,
     /// Material selected for this recipient's independent context.
@@ -764,6 +776,7 @@ impl Input {
         Self {
             command_id: command_id.into(),
             source: InputSource::User,
+            channel: None,
             target: target.into(),
             text: text.into(),
             images: Vec::new(),
@@ -772,6 +785,33 @@ impl Input {
             timing: InputTiming::NextStep,
             bootstrap_skill: None,
         }
+    }
+
+    /// Check a client name before submitting it. Names have at most 64 UTF-8 bytes,
+    /// contain a letter or number and may include internal spaces and `.-_+`.
+    pub fn validate_channel(name: &str) -> Result<()> {
+        if name.len() > 64
+            || name.trim() != name
+            || !name.chars().any(char::is_alphanumeric)
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '+'))
+        {
+            return Err(Error::InvalidArgument(
+                "input channel must be a client name of up to 64 bytes using letters, numbers, internal spaces or .-_+".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deserialize_channel<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<String>, D::Error> {
+        let channel = Option::<String>::deserialize(deserializer)?;
+        if let Some(name) = &channel {
+            Self::validate_channel(name).map_err(serde::de::Error::custom)?;
+        }
+        Ok(channel)
     }
 }
 
@@ -805,6 +845,19 @@ pub struct PendingInput {
     pub receipt: Receipt,
     /// Original input and requested timing.
     pub input: Input,
+}
+
+/// Replacement content for an unaccepted message at its existing queue position.
+#[derive(Debug, Clone, Copy)]
+pub struct QueuedEdit<'a> {
+    /// Must match the trusted author of the original input.
+    pub source: &'a InputSource,
+    /// Client submitting this edit, if known. Independent of the original client.
+    pub channel: Option<&'a str>,
+    /// Replacement message body.
+    pub text: &'a str,
+    /// Original images to retain at the indicated positions in the replacement.
+    pub image_markers: &'a [crate::execution::ImageMarker],
 }
 
 /// The durable outcome of attempting to withdraw one delivered input.

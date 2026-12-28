@@ -3,7 +3,7 @@ use crate::tool::builtin::run_command::output::validate_output_id;
 use crate::{Error, Result};
 
 use super::jobs::JOB_DELIVERY_PREFIX;
-use super::record::{Record, State, fingerprint};
+use super::record::{InputWait, Record, State, fingerprint};
 use super::{
     AgentConfig, AgentStatus, Input, InputSource, InputStatus, MAX_INPUT_VALUES, Receipt, Session,
 };
@@ -47,7 +47,88 @@ pub enum InputOutcome {
     },
 }
 
+/// One action available to the host on the current foreground dependency chain.
+/// A snapshot only. Replies and wakeups are checked again against their exact IDs.
+#[derive(Debug)]
+pub enum ForegroundWait {
+    /// Review the precise tool action, including a foreground script's inner action.
+    Permission(Box<crate::PermissionRequest>),
+    /// A required question for this Turn.
+    Question(super::QuestionRequest),
+    /// A matching delivery can start after the host reserves capacity.
+    Wake(Receipt),
+    /// Manual recovery or an unrelated assignment is blocking progress.
+    Blocked,
+}
+
 impl Session {
+    /// Find the next actionable wait without activating anything. Use this when
+    /// a user follows one Agent, not to service unrelated Agents or detached Jobs.
+    /// If no decision is due, wait for a new committed event before checking again.
+    pub fn foreground_wait(&self, address: &str) -> Result<Option<ForegroundWait>> {
+        let state = self.inner.state.lock().unwrap();
+        let options = &self.inner.options;
+        let mut agent = state.agent(address)?;
+        // Only follow the request the sender actually awaits. A target can be
+        // processing an unrelated request, even one from the same sender.
+        for _ in 0..state.agents.len() {
+            let snapshot = &agent.snapshot;
+            if snapshot.resume_blocked
+                || snapshot.job_needing_review().is_some()
+                || agent.external_harness && !options.harnesses.contains_key(&snapshot.address)
+            {
+                return Ok(Some(ForegroundWait::Blocked));
+            }
+            if let Some(request) = agent
+                .pending_permission()
+                .or_else(|| state.foreground_script_permission(&snapshot.address, snapshot.turn?))
+            {
+                return Ok(Some(ForegroundWait::Permission(Box::new(request.clone()))));
+            }
+            if snapshot.status != AgentStatus::Waiting {
+                return Ok(None);
+            }
+            if let Some(receipt) = agent.pending_wake(&state, Some(options), None) {
+                if agent.blocked_input(&state, &options.limits).is_some() {
+                    return Ok(Some(ForegroundWait::Blocked));
+                }
+                return Ok(Some(ForegroundWait::Wake(receipt.clone())));
+            }
+            match &agent.waiting_for {
+                Some(InputWait::Delegation(request)) => {
+                    let Some(target) = snapshot.pending_delegations.get(request) else {
+                        return Ok(None);
+                    };
+                    agent = state.agent(target)?;
+                    if !agent
+                        .snapshot
+                        .assignment
+                        .as_ref()
+                        .is_some_and(|assignment| {
+                            assignment.sender == snapshot.address && &assignment.request == request
+                        })
+                    {
+                        return Ok((agent.snapshot.status != AgentStatus::Running)
+                            .then_some(ForegroundWait::Blocked));
+                    }
+                }
+                Some(InputWait::Question) => {
+                    return Ok(snapshot
+                        .questions
+                        .iter()
+                        .find(|q| {
+                            Some(q.turn) == snapshot.turn
+                                && q.if_unanswered != super::IfUnanswered::Skip
+                        })
+                        .cloned()
+                        .map(ForegroundWait::Question));
+                }
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(ForegroundWait::Blocked))
+    }
+
     /// Resolve a delivery receipt in this Session without advancing any work.
     /// Rewinding a message preserves the first Turn's committed outcome.
     ///
@@ -276,12 +357,42 @@ impl Session {
         request_id: &str,
         text: &str,
     ) -> Result<Option<Receipt>> {
-        let digest = question_fingerprint(command_id, address, request_id, text)?;
+        self.reply_question_receipt_with_channel(command_id, address, request_id, text, None)
+    }
+
+    /// Verify the exact reply, including the submitting client, without resuming the Agent.
+    pub fn reply_question_receipt_with_channel(
+        &self,
+        command_id: &str,
+        address: &str,
+        request_id: &str,
+        text: &str,
+        channel: Option<&str>,
+    ) -> Result<Option<Receipt>> {
+        let digest = question_fingerprint(command_id, address, request_id, text, channel)?;
         self.inner.state.lock().unwrap().retry(command_id, &digest)
     }
 }
 
 impl State {
+    fn foreground_script_permission(
+        &self,
+        address: &str,
+        turn: u64,
+    ) -> Option<&crate::PermissionRequest> {
+        self.script_permissions.values().find(|request| {
+            request.turn == turn
+                && request.conversation.as_str() == address
+                && (self
+                    .jobs
+                    .foreground(address, turn)
+                    .is_some_and(|job| job.tool_call_id == request.tool_call_id)
+                    || !self
+                        .jobs
+                        .capture_active(address, turn, &request.tool_call_id))
+        })
+    }
+
     fn open_input_outcome(&self, address: &str, turn: u64) -> Result<(InputOutcome, Option<u64>)> {
         let agent = self.agent(address)?;
         // Recovery can leave a Turn without a settlement. Never borrow a later
@@ -296,19 +407,7 @@ impl State {
             },
             AgentStatus::Stopped => InputOutcome::Stopped { turn },
             AgentStatus::Waiting => InputOutcome::Waiting { turn },
-            AgentStatus::Running
-                if self.script_permissions.values().any(|request| {
-                    request.turn == turn
-                        && request.conversation.as_str() == address
-                        && (self
-                            .jobs
-                            .foreground(address, turn)
-                            .is_some_and(|job| job.tool_call_id == request.tool_call_id)
-                            || !self
-                                .jobs
-                                .capture_active(address, turn, &request.tool_call_id))
-                }) =>
-            {
+            AgentStatus::Running if self.foreground_script_permission(address, turn).is_some() => {
                 InputOutcome::Waiting { turn }
             }
             AgentStatus::Idle | AgentStatus::Running => InputOutcome::Accepted { turn },
@@ -332,6 +431,7 @@ pub(super) fn input_fingerprint_with_values(
 ) -> Result<String> {
     validate_key(&input.command_id)?;
     validate_address(&input.target)?;
+    validate_input_channel(&input.source, input.channel.as_deref())?;
     if let Some(skill) = &input.bootstrap_skill {
         if !crate::skill::loader::is_valid_skill_name(skill) {
             return Err(Error::InvalidArgument(format!(
@@ -384,6 +484,21 @@ pub(super) fn input_fingerprint_with_values(
     fingerprint(&("send", input, values))
 }
 
+pub(super) fn validate_input_channel(source: &InputSource, channel: Option<&str>) -> Result<()> {
+    if let Some(channel) = channel {
+        if !matches!(
+            source,
+            InputSource::User | InputSource::QuestionReply { .. }
+        ) {
+            return Err(Error::InvalidArgument(
+                "only user messages and question replies may specify an input channel".into(),
+            ));
+        }
+        Input::validate_channel(channel)?;
+    }
+    Ok(())
+}
+
 pub(super) fn edited_input_fingerprint(
     input: &Input,
     values: &[OutputReference],
@@ -408,14 +523,18 @@ pub(super) fn question_fingerprint(
     address: &str,
     request_id: &str,
     text: &str,
+    channel: Option<&str>,
 ) -> Result<String> {
     validate_reply(command_id, address, request_id)?;
+    if let Some(channel) = channel {
+        Input::validate_channel(channel)?;
+    }
     if text.len() > 262_144 {
         return Err(Error::InvalidArgument(
             "question reply exceeds the supported byte limit".into(),
         ));
     }
-    fingerprint(&("reply_question", address, request_id, text))
+    fingerprint(&("reply_question", address, request_id, text, channel))
 }
 
 fn validate_reply(command_id: &str, address: &str, request_id: &str) -> Result<()> {

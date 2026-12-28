@@ -52,6 +52,8 @@
 
 首次发送前选定唯一的 Session ID 和命令 ID。请求体包含服务端工作区的绝对路径、目标 Agent 地址和命令标识。向新 Session 发送时，在 `create` 中写入 Agent 初始配置。
 
+`send`、`replace_queued` 和 `reply_question` 可带 `channel` 渠道名称，未知时省略。名称最多 64 个 UTF-8 字节，至少含一个字母或数字，也允许内部空格和 `.-_+`。模型可以看到名称，请勿填入凭据或用它判断权限。
+
 `send` 可携带 `images` 数组。每个元素包含 `label`、`offset` 和 `data`。`label` 必须出现在 `text` 的指定 UTF-8 字节偏移处，`data` 是 PNG 或 JPEG 的 Base64 数据。每条消息最多四张，编码前每张最多 1 MiB。图片保存在 Session 下，归接收 Agent 所有，只允许有图像输入能力的路由接纳。命令身份校验同时覆盖文本和图片内容。
 
 `set_context_limit` 使用同一个命令与回执接口。`tokens` 为正整数时设置上限，为 null 时恢复默认。`session: true` 修改跟随会话的 Agent 共用的设置。`agent` 仍应指向已有 Agent，用来关联回执。

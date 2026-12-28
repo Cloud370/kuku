@@ -12,6 +12,13 @@ pub use super::stored_event::StoredEvent;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageDelivery {
     pub command_id: String,
+    /// Client name recorded for this user input or reply, when supplied.
+    #[serde(
+        default,
+        deserialize_with = "crate::Input::deserialize_channel",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub channel: Option<String>,
     pub steering: bool,
     /// Output references sent to the recipient, including its own Job captures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

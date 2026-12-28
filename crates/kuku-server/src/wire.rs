@@ -30,6 +30,7 @@ pub(crate) struct CommandRequest {
 pub(crate) enum Command {
     Send {
         text: String,
+        channel: Option<String>,
         #[serde(default)]
         timing: SendTiming,
         original_message: Option<u64>,
@@ -54,6 +55,7 @@ pub(crate) enum Command {
     ReplyQuestion {
         request_id: String,
         text: String,
+        channel: Option<String>,
     },
     ExtendQuestion {
         request_id: String,
@@ -68,6 +70,7 @@ pub(crate) enum Command {
     ReplaceQueued {
         input_command_id: String,
         text: String,
+        channel: Option<String>,
         #[serde(default)]
         image_markers: Vec<ImageMarker>,
     },
@@ -161,6 +164,7 @@ impl Command {
     pub(crate) fn input(&self, command_id: &str, address: &str) -> kuku::Result<Option<Input>> {
         let Self::Send {
             text,
+            channel,
             timing,
             bootstrap_skill,
             config_patch,
@@ -179,6 +183,7 @@ impl Command {
             ));
         }
         let mut input = Input::new(command_id, address, text);
+        input.channel.clone_from(channel);
         input.bootstrap_skill.clone_from(bootstrap_skill);
         input.timing = match timing {
             SendTiming::Steer => InputTiming::NextStep,
@@ -951,6 +956,7 @@ mod retry_tests {
                 source,
                 delivery: kuku::event::types::MessageDelivery {
                     command_id: "input".into(),
+                    channel: None,
                     steering: false,
                     values: Vec::new(),
                 },
@@ -973,6 +979,7 @@ mod retry_tests {
         };
         *delivery = kuku::event::types::MessageDelivery {
             command_id: "result".into(),
+            channel: None,
             steering: true,
             values: vec![kuku::OutputReference {
                 id: "out-1".into(),

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::context::{CanonicalMessage, MessageBlock, Role, ToolSchema};
+use crate::context::{CanonicalMessage, MessageBlock, ToolSchema};
 use crate::conversation::address::ConversationAddress;
 pub(crate) use crate::event::store::RouteSelectors;
 use crate::event::{EventPayload, EventStore, StoredEvent};
@@ -71,7 +71,11 @@ fn read_segment(path: &Path, id: u64) -> Result<FrozenSegment> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MessageOrigin {
+    /// A user message or a user's reply to a question.
     Input,
+    Delivery,
+    InputChannel,
+    RuntimeSettings,
     Response,
     ToolResults,
     Memory,
@@ -82,18 +86,8 @@ pub(crate) enum MessageOrigin {
 }
 
 impl MessageOrigin {
-    fn of(message: &CanonicalMessage) -> Self {
-        if message.role == Role::Assistant {
-            Self::Response
-        } else if message
-            .blocks
-            .iter()
-            .any(|block| matches!(block, MessageBlock::ToolResult(_)))
-        {
-            Self::ToolResults
-        } else {
-            Self::Input
-        }
+    pub(crate) fn is_input(self) -> bool {
+        matches!(self, Self::Input | Self::Delivery)
     }
 }
 
@@ -107,6 +101,9 @@ pub(crate) struct AdmittedMessage {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PrefixEncoding {
+    // Index the trusted fact as the prefix is encoded, including on reopen
+    // and rewind. Neither the Session tail nor input text identifies it.
+    channel_notice: Option<usize>,
     hasher: Sha256,
     bytes: usize,
 }
@@ -115,13 +112,20 @@ impl Default for PrefixEncoding {
     fn default() -> Self {
         let mut hasher = Sha256::new();
         hasher.update(b"[");
-        Self { hasher, bytes: 0 }
+        Self {
+            channel_notice: None,
+            hasher,
+            bytes: 0,
+        }
     }
 }
 
 impl PrefixEncoding {
-    pub(crate) fn append(&mut self, message: &CanonicalMessage) -> Result<usize> {
-        let encoded = serde_json::to_vec(message)?;
+    pub(crate) fn append(&mut self, index: usize, entry: &AdmittedMessage) -> Result<usize> {
+        let encoded = serde_json::to_vec(&entry.message)?;
+        if entry.origin == MessageOrigin::InputChannel {
+            self.channel_notice = Some(index);
+        }
         if self.bytes != 0 {
             self.hasher.update(b",");
         }
@@ -540,24 +544,17 @@ impl ContextCursor {
                 turns.entry(turn).or_default().push(event);
             }
         }
+        let mut channel = self
+            .admitted_encoding
+            .channel_notice
+            .and_then(|index| self.admitted[index].input_channel());
         for (turn, events) in turns {
-            let stop = events.iter().find_map(|event| {
-                matches!(
-                    event.payload,
-                    EventPayload::TurnCancelled { .. } | EventPayload::TurnInterrupted { .. }
-                )
-                .then_some(event.id)
-            });
             result.extend(
-                super::replay::rebuild_history_with_provenance(events, conversation)
+                super::replay::rebuild_history_with_provenance(events, conversation, &mut channel)
                     .into_iter()
-                    .map(|(message, admitted_at)| AdmittedMessage {
+                    .map(|(message, admitted_at, origin)| AdmittedMessage {
                         turn,
-                        origin: if stop == Some(admitted_at) {
-                            MessageOrigin::Runtime
-                        } else {
-                            MessageOrigin::of(&message)
-                        },
+                        origin,
                         message,
                         admitted_at,
                     }),
@@ -614,13 +611,14 @@ impl ContextCursor {
             let admitted_at = value["admitted_at"].as_u64().ok_or_else(|| {
                 Error::InvalidEventStream("context admission has no provenance boundary".into())
             })?;
-            self.admitted_encoding.append(&message)?;
-            Arc::make_mut(&mut self.admitted).push(AdmittedMessage {
+            let entry = AdmittedMessage {
                 turn,
                 origin,
                 message,
                 admitted_at,
-            });
+            };
+            self.admitted_encoding.append(self.admitted.len(), &entry)?;
+            Arc::make_mut(&mut self.admitted).push(entry);
         }
         self.pending_source_head = None;
         if count > 0 && pending.next().is_some() {
@@ -763,8 +761,8 @@ impl ContextCursor {
         self.prepared_head = 0;
         self.index_prepared_results(step);
         self.admitted_encoding = PrefixEncoding::default();
-        for admitted in self.admitted.iter() {
-            self.admitted_encoding.append(&admitted.message)?;
+        for (index, admitted) in self.admitted.iter().enumerate() {
+            self.admitted_encoding.append(index, admitted)?;
         }
         self.tail_bytes = encoded_events_size(&self.tail)?;
         self.pending_bytes = encoded_events_size(&self.pending_admissions)?;

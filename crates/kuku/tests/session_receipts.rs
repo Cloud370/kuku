@@ -139,6 +139,9 @@ fn rewind_input(session: &Session, receipt: &Receipt) {
 async fn approval_reopen_joins_steering_and_keeps_the_next_turn_separate() {
     let root = tempfile::tempdir().unwrap();
     let (session, mut calls) = open(&root).await;
+    session
+        .create_agent("create-other", "other", AgentConfig::default())
+        .unwrap();
     let batched = session
         .send(Input {
             activation: Activation::Enqueue,
@@ -169,6 +172,11 @@ async fn approval_reopen_joins_steering_and_keeps_the_next_turn_separate() {
         wait(&session, &original).await,
         InputOutcome::Waiting { turn }
     );
+    assert!(matches!(
+        session.foreground_wait("main").unwrap(),
+        Some(kuku::ForegroundWait::Permission(_))
+    ));
+    assert!(session.foreground_wait("other").unwrap().is_none());
     let queued = session
         .send(Input {
             timing: InputTiming::NextTurn,

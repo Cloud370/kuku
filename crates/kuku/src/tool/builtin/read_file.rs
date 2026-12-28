@@ -1072,6 +1072,7 @@ mod tests {
                 source: crate::InputSource::User,
                 delivery: crate::event::types::MessageDelivery {
                     command_id: "input".into(),
+                    channel: None,
                     steering: false,
                     values: Vec::new(),
                 },

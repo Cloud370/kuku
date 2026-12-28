@@ -368,8 +368,21 @@ impl Session {
         request_id: &str,
         text: impl Into<String>,
     ) -> Result<Receipt> {
+        self.reply_question_with_channel(command_id, address, request_id, text, None)
+    }
+
+    /// Deliver the user's answer with the name of the client that submitted this reply.
+    pub fn reply_question_with_channel(
+        &self,
+        command_id: &str,
+        address: &str,
+        request_id: &str,
+        text: impl Into<String>,
+        channel: Option<&str>,
+    ) -> Result<Receipt> {
         let text = text.into();
-        let digest = super::receipts::question_fingerprint(command_id, address, request_id, &text)?;
+        let digest =
+            super::receipts::question_fingerprint(command_id, address, request_id, &text, channel)?;
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(command_id, &digest)? {
@@ -387,6 +400,7 @@ impl Session {
             .ok_or_else(|| Error::QuestionRequestNotPending(request_id.into()))?;
         let turn = question.turn;
         let mut input = Input::new(command_id, address, text);
+        input.channel = channel.map(str::to_owned);
         input.correlation = Some(request_id.into());
         input.source = InputSource::QuestionReply {
             if_unanswered: question.if_unanswered,

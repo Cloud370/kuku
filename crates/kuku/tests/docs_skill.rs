@@ -18,7 +18,7 @@ mod lifecycle;
 
 const NAME: &str = "kuku-docs";
 const TOOL: &str = "read_file";
-const SKILL_BODY: &str = "Identify the running kuku version if known";
+const SKILL_BODY: &str = "Use the bundled docs for this build";
 const INDEX: &str = "references/docs/en/index.md";
 
 #[derive(Debug)]

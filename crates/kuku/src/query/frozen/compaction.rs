@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::admission::ChannelSelection;
 use super::{ContextCommit, MessageOrigin, OwnedRequestBase, model_history};
 use crate::context::runtime::{
     AdmittedMessage, CheckpointFileChanges, ToolCalls, read_indexed_event,
@@ -139,9 +140,7 @@ impl ContextCommit {
         let mut goal = self.messages[..source_end]
             .iter()
             .enumerate()
-            .filter(|(index, entry)| {
-                retained.contains(index) && entry.origin == MessageOrigin::Input
-            })
+            .filter(|(index, entry)| retained.contains(index) && entry.origin.is_input())
             .flat_map(|(_, entry)| &entry.message.blocks)
             .filter_map(|block| match block {
                 MessageBlock::Text(text) => Some(text.as_str()),
@@ -162,7 +161,12 @@ impl ContextCommit {
                 .iter()
                 .enumerate()
                 .filter(|(index, entry)| {
-                    entry.origin != MessageOrigin::Checkpoint && !retained.contains(index)
+                    // A channel fact may move to a surviving input. It is
+                    // not independent material for another summary request.
+                    !matches!(
+                        entry.origin,
+                        MessageOrigin::Checkpoint | MessageOrigin::InputChannel
+                    ) && !retained.contains(index)
                 })
                 .map(|(_, entry)| &entry.message),
         )
@@ -174,15 +178,26 @@ impl ContextCommit {
         input_turns: Option<&HashSet<u64>>,
         manual: bool,
     ) -> Result<(HashSet<usize>, usize)> {
-        let latest = |origin| {
-            self.messages
-                .iter()
-                .rposition(|entry| entry.origin == origin)
-        };
+        let mut permission_mode = None;
+        let mut directory = None;
+        let mut settings = None;
+        for (index, entry) in self.messages.iter().enumerate().rev() {
+            let latest = match entry.origin {
+                MessageOrigin::PermissionMode => &mut permission_mode,
+                MessageOrigin::ToolDirectory => &mut directory,
+                MessageOrigin::RuntimeSettings => &mut settings,
+                _ => continue,
+            };
+            latest.get_or_insert(index);
+            if permission_mode.is_some() && directory.is_some() && settings.is_some() {
+                break;
+            }
+        }
         let mut retained: HashSet<usize> = [
             self.runtime_date_index,
-            latest(MessageOrigin::PermissionMode),
-            latest(MessageOrigin::ToolDirectory),
+            permission_mode,
+            directory,
+            settings,
         ]
         .into_iter()
         .flatten()
@@ -336,11 +351,26 @@ impl ContextCommit {
         }];
         let mut current_input = 0;
         let mut updates = super::memory::DiscardedTools::default();
+        let mut channels = ChannelSelection::default();
         // The original request stays available if compaction fails. Copy
         // only the entries that survive into the successor.
         for (index, entry) in self.messages.iter().enumerate() {
+            if entry.origin == MessageOrigin::InputChannel {
+                channels.pending = Some(index);
+                self.checkpointed_messages += 1;
+                continue;
+            }
             if retained.contains(&index) || entry.origin == MessageOrigin::Memory {
-                if entry.origin == MessageOrigin::Input {
+                if entry.origin == MessageOrigin::Input
+                    && let Some(notice) = channels.take_notice(&self.messages, &history)
+                {
+                    let mut notice = self.messages[notice].clone();
+                    notice.turn = entry.turn;
+                    notice.admitted_at = entry.admitted_at;
+                    history.push(notice);
+                    self.checkpointed_messages -= 1;
+                }
+                if entry.origin.is_input() {
                     current_input = history.len();
                 }
                 history.push(entry.clone());
@@ -569,7 +599,7 @@ fn retain_pending(
             MessageOrigin::ToolResults if !sampled && index >= active.start => {
                 retained.insert(index);
             }
-            MessageOrigin::Input if input_turns.contains(&entry.turn) => {
+            origin if origin.is_input() && input_turns.contains(&entry.turn) => {
                 if sampled
                     && matches!(
                         read_indexed_event(events_path, entry.admitted_at)?.payload,
@@ -737,6 +767,7 @@ fn only_a_task_response_consumes_job_and_delegation_results() {
         text: "Identical input text".into(),
         delivery: crate::event::types::MessageDelivery {
             command_id: "input".into(),
+            channel: None,
             steering: false,
             values: Vec::new(),
         },

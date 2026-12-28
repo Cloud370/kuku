@@ -13,8 +13,173 @@ use sha2::{Digest, Sha256};
 fn delivery(command_id: impl Into<String>, steering: bool) -> MessageDelivery {
     MessageDelivery {
         command_id: command_id.into(),
+        channel: None,
         steering,
         values: Vec::new(),
+    }
+}
+
+fn channel_input(id: u64, source: crate::InputSource, channel: Option<&str>) -> EventPayload {
+    EventPayload::MessageUser {
+        conversation: "main".into(),
+        turn: 1,
+        ts: "t".into(),
+        text: format!("input {id}"),
+        source,
+        delivery: MessageDelivery {
+            channel: channel.map(str::to_owned),
+            ..delivery(format!("input-{id}"), id != 1)
+        },
+        images: vec![],
+    }
+}
+
+#[test]
+fn channel_changes_follow_accepted_user_inputs_and_replies_only() {
+    use crate::{IfUnanswered, InputSource};
+
+    let mut cursor = ContextCursor::default();
+    let mut other = channel_input(7, InputSource::User, Some("other"));
+    if let EventPayload::MessageUser { conversation, .. } = &mut other {
+        *conversation = "reviewer".into();
+    }
+    let reply = InputSource::QuestionReply {
+        request: "choice".into(),
+        turn: 1,
+        question: "Continue?".into(),
+        if_unanswered: IfUnanswered::Wait,
+    };
+    let queued = EventPayload::Unknown(json!({
+        "kind":"runtime.operation", "record":{"operation":"input_delivered",
+        "input":{"target":"main","channel":"queued"}}
+    }));
+    for (id, payload) in [
+        channel_input(1, InputSource::User, None),
+        channel_input(2, InputSource::User, Some("TUI")),
+        channel_input(3, InputSource::Job("job".into()), None),
+        channel_input(4, InputSource::Agent("reviewer".into()), None),
+        queued,
+        channel_input(6, InputSource::User, Some("TUI")),
+        other,
+        channel_input(8, reply, Some("T3 Code")),
+        channel_input(9, InputSource::User, None),
+        channel_input(10, InputSource::User, None),
+        channel_input(11, InputSource::User, Some("T3 Code")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cursor
+            .observe(
+                StoredEvent {
+                    id: id as u64 + 1,
+                    payload,
+                },
+                "main",
+                4096,
+            )
+            .unwrap();
+    }
+    let history = cursor.history(&ConversationAddress::MAIN);
+    let hints = history
+        .windows(2)
+        .filter(|pair| pair[0].origin == MessageOrigin::InputChannel)
+        .map(|pair| {
+            assert_eq!(pair[0].admitted_at, pair[1].admitted_at);
+            assert_eq!(pair[1].origin, MessageOrigin::Input);
+            (pair[0].admitted_at, pair[0].input_channel())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        hints,
+        [
+            (2, Some("TUI")),
+            (8, Some("T3 Code")),
+            (9, None),
+            (11, Some("T3 Code"))
+        ]
+    );
+    assert_eq!(history.len(), 13);
+    assert_eq!(history[2].message, CanonicalMessage::user_text("input 2"));
+    assert_eq!(
+        history[8].message,
+        CanonicalMessage::user_text(
+            "<kuku_channel>Input channel for this message is unknown.</kuku_channel>"
+        )
+    );
+}
+
+#[test]
+fn channel_state_tracks_confirmed_prefix_on_reopen_and_rewind() {
+    use crate::InputSource;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut writer = EventStore::open(&path).unwrap();
+    let segment = writer.append(segment("main", "system")).unwrap().id;
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.step_prepared","agent":"main","segment":segment,
+            "context_head":0,"source_head":0
+        })))
+        .unwrap();
+    writer
+        .append(channel_input(1, InputSource::User, Some("TUI")))
+        .unwrap();
+    let switch = writer
+        .append(channel_input(2, InputSource::User, Some("Web")))
+        .unwrap()
+        .id;
+    let mut cursor = ContextCursor::default();
+    cursor.refresh(&path, "main", 4096).unwrap();
+    let history = cursor.history(&ConversationAddress::MAIN);
+    assert_eq!(history.len(), 4);
+    for (ordinal, entry) in history.iter().enumerate() {
+        writer
+            .append(EventPayload::Unknown(json!({
+                "kind":"runtime.context_admitted","agent":"main","segment":segment,
+                "ordinal":ordinal,"turn":entry.turn,"origin":entry.origin,
+                "source_head":switch,"admitted_at":entry.admitted_at,"message":entry.message
+            })))
+            .unwrap();
+    }
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.step_prepared","agent":"main","segment":segment,
+            "context_head":history.len(),"source_head":switch
+        })))
+        .unwrap();
+    writer
+        .append(channel_input(3, InputSource::User, Some("Web")))
+        .unwrap();
+    let mut reopened = ContextCursor::default();
+    reopened.refresh(&path, "main", 4096).unwrap();
+    assert_cursor_accounting(&reopened);
+    let continued = reopened.history(&ConversationAddress::MAIN);
+    assert_eq!(continued.len(), 5);
+    assert_eq!(continued[4].message, CanonicalMessage::user_text("input 3"));
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.operation",
+            "record":{"operation":"message_rewind","address":"main","target_event_id":switch}
+        })))
+        .unwrap();
+    writer
+        .append(channel_input(4, InputSource::User, Some("TUI")))
+        .unwrap();
+    writer
+        .append(channel_input(5, InputSource::User, Some("Web")))
+        .unwrap();
+    for mut cursor in [reopened, ContextCursor::default()] {
+        cursor.refresh(&path, "main", 4096).unwrap();
+        assert_cursor_accounting(&cursor);
+        let selected = cursor.history(&ConversationAddress::MAIN);
+        assert_eq!(selected.len(), 5);
+        assert_eq!(selected[0].input_channel(), Some("TUI"));
+        assert_eq!(selected[1].message, CanonicalMessage::user_text("input 1"));
+        assert_eq!(selected[2].message, CanonicalMessage::user_text("input 4"));
+        assert_eq!(selected[3].input_channel(), Some("Web"));
+        assert_eq!(selected[4].message, CanonicalMessage::user_text("input 5"));
     }
 }
 

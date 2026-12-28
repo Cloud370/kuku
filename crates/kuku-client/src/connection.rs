@@ -6,6 +6,8 @@ use crate::{Client, Error, PendingStore};
 /// Shared local and explicit remote connection choices for non-UI and interactive clients.
 #[derive(Clone, Default)]
 pub struct ConnectionOptions {
+    /// Display name of the client submitting new user inputs. Omit when unknown.
+    pub channel: Option<String>,
     /// Workspace selected by the client; required for remote Session operations.
     pub workspace: Option<PathBuf>,
     /// User data directory, including client-side pending records.
@@ -19,6 +21,23 @@ pub struct ConnectionOptions {
 }
 
 impl ConnectionOptions {
+    /// Identify the origin of new inputs without changing the service or workspace scope.
+    #[must_use]
+    pub fn with_channel(mut self, channel: impl Into<String>) -> Self {
+        self.channel = Some(channel.into());
+        self
+    }
+
+    fn build_client(&self, endpoint: &str, token: &str) -> Result<Client, Error> {
+        let mut client = Client::remote(endpoint, token)?;
+        if let Some(name) = &self.channel {
+            kuku::Input::validate_channel(name)
+                .map_err(|error| Error::Options(error.to_string()))?;
+            client.channel = Some(name.as_str().into());
+        }
+        Ok(client)
+    }
+
     /// Get the local path used for private client state and a managed service.
     pub fn data_dir(&self) -> Result<PathBuf, Error> {
         self.data_dir.clone().map_or_else(
@@ -76,7 +95,7 @@ impl ConnectionOptions {
             .ok_or_else(|| {
                 Error::Options("remote authentication requires --token or KUKU_TOKEN".into())
             })?;
-        Client::remote(endpoint, &token).map(Some)
+        self.build_client(endpoint, &token).map(Some)
     }
 
     /// Prepare an authenticated client without selecting a workspace.
@@ -101,7 +120,7 @@ impl ConnectionOptions {
             Some(policy) => service.connect_build(policy).await?,
             None => service.connect().await?,
         };
-        let client = Client::remote(connection.endpoint(), connection.token())?;
+        let client = self.build_client(connection.endpoint(), connection.token())?;
         Ok((client, Some(service)))
     }
 
@@ -117,13 +136,15 @@ impl ConnectionOptions {
 
     async fn connect_with(&self, build: Option<BuildPolicy<'_>>) -> Result<Connection, Error> {
         let workspace = self.workspace()?;
-        let (client, local) = self.open(build).await?;
+        let (mut client, local) = self.open(build).await?;
         let workspace = client.workspace(workspace).await?;
         let (data_dir, scope) = match &local {
             Some(service) => (service.data_dir().to_path_buf(), "local"),
             None => (self.data_dir()?, client.endpoint()),
         };
-        let pending = PendingStore::for_service(&data_dir, scope)?;
+        let mut pending = PendingStore::for_service(&data_dir, scope)?;
+        pending.channel.clone_from(&client.channel);
+        client.pending = Some(std::sync::Arc::new(pending.clone()));
         Ok(Connection {
             client,
             workspace,

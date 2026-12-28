@@ -109,10 +109,10 @@ pub(super) async fn append_updates(
             .iter()
             .enumerate()
             .skip(frozen_head)
-            .find(|(_, message)| {
-                message.turn == pending.turn && message.origin == MessageOrigin::Input
-            })
-            .map_or(messages.len(), |(index, _)| index);
+            .find(|(_, message)| message.turn == pending.turn && message.origin.is_input())
+            .map_or(messages.len(), |(index, _)| {
+                super::admission::before_input(messages, index)
+            });
         messages.splice(index..index, changes);
     }
     Ok(())

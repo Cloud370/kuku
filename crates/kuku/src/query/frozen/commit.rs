@@ -140,7 +140,7 @@ pub(super) fn commit_context(
         .enumerate()
         .skip(context.prefix_context_head)
     {
-        if encoding.append(&admitted.message)? > BLOCK_BUDGET && admitted.message.blocks.len() > 1 {
+        if encoding.append(ordinal, admitted)? > BLOCK_BUDGET && admitted.message.blocks.len() > 1 {
             large.push(ordinal);
         }
     }

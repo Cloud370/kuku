@@ -1,5 +1,6 @@
 use serde_json::json;
 
+use crate::context::runtime::MessageOrigin;
 use crate::context::{CanonicalMessage, MessageBlock};
 use crate::conversation::address::ConversationAddress;
 use crate::event::{EventPayload, ModelStopReason};
@@ -35,7 +36,7 @@ fn only_an_unchanged_answer_keeps_the_native_response_and_its_provenance() {
         turn_end(4, 1, "csv"),
     ];
     let replay = |events: &[crate::event::StoredEvent]| {
-        super::super::rebuild_history_with_provenance(events, &ConversationAddress::MAIN)
+        super::super::rebuild_history_with_provenance(events, &ConversationAddress::MAIN, &mut None)
     };
     let unchanged = replay(&events);
     assert_eq!(unchanged.len(), 2);
@@ -52,11 +53,20 @@ fn only_an_unchanged_answer_keeps_the_native_response_and_its_provenance() {
     assert_eq!(
         replay(&events),
         [
-            (CanonicalMessage::user_text("choose a format"), 1),
-            (CanonicalMessage::user_text("use plain text"), 4),
+            (
+                CanonicalMessage::user_text("choose a format"),
+                1,
+                MessageOrigin::Input
+            ),
+            (
+                CanonicalMessage::user_text("use plain text"),
+                4,
+                MessageOrigin::Input
+            ),
             (
                 CanonicalMessage::assistant(vec![MessageBlock::Text("txt".into())]),
-                5
+                5,
+                MessageOrigin::Response
             ),
         ]
     );
@@ -101,10 +111,20 @@ fn interrupted_turn_keeps_the_input_and_stop_notice_but_excludes_partial_respons
             ),
         ];
 
-        let messages =
-            super::super::rebuild_history_with_provenance(&events, &ConversationAddress::MAIN);
+        let messages = super::super::rebuild_history_with_provenance(
+            &events,
+            &ConversationAddress::MAIN,
+            &mut None,
+        );
         assert_eq!(2, messages.len());
-        assert_eq!((CanonicalMessage::user_text("continue"), 1), messages[0]);
+        assert_eq!(
+            (
+                CanonicalMessage::user_text("continue"),
+                1,
+                MessageOrigin::Input
+            ),
+            messages[0]
+        );
         assert_eq!(4, messages[1].1);
         assert!(
             matches!(&messages[1].0.blocks[..], [MessageBlock::Text(text)]

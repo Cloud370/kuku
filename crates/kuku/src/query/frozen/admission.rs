@@ -52,7 +52,70 @@ pub(super) fn select_turns(
             retained.pop_first();
         }
     }
-    messages.retain(|message| active(message.turn) || retained.contains(&message.turn));
+    // Filter in place. A discarded Turn may have introduced the channel of
+    // a later retained input, possibly with unrelated deliveries in between.
+    let mut channels = ChannelSelection::default();
+    let mut write = 0;
+    for index in 0..messages.len() {
+        let entry = &messages[index];
+        if entry.origin == MessageOrigin::InputChannel {
+            channels.pending = Some(index);
+            continue;
+        }
+        if !active(entry.turn) && !retained.contains(&entry.turn) {
+            continue;
+        }
+        if entry.origin == MessageOrigin::Input
+            && let Some(notice) = channels.take_notice(messages, &messages[..write])
+        {
+            messages.swap(write, notice);
+            messages[write].turn = messages[index].turn;
+            messages[write].admitted_at = messages[index].admitted_at;
+            write += 1;
+        }
+        // A delivery can move into the pending notice's slot before the
+        // next user input. Keep track of where the swap leaves that notice.
+        if channels.pending == Some(write) {
+            channels.pending = Some(index);
+        }
+        messages.swap(write, index);
+        write += 1;
+    }
+    messages.truncate(write);
+}
+
+/// A successor can omit any number of channel switches. Carry the exact
+/// admitted fact to the first surviving user input only if still needed.
+#[derive(Default)]
+pub(super) struct ChannelSelection {
+    pub(super) pending: Option<usize>,
+    visible: Option<usize>,
+}
+
+impl ChannelSelection {
+    pub(super) fn take_notice(
+        &mut self,
+        source: &[AdmittedMessage],
+        selected: &[AdmittedMessage],
+    ) -> Option<usize> {
+        let pending = self.pending.take()?;
+        let previous = self
+            .visible
+            .and_then(|index| selected[index].input_channel());
+        if previous == source[pending].input_channel() {
+            return None;
+        }
+        self.visible = Some(selected.len());
+        Some(pending)
+    }
+}
+
+pub(super) fn before_input(messages: &[AdmittedMessage], index: usize) -> usize {
+    if index > 0 && messages[index - 1].origin == MessageOrigin::InputChannel {
+        index - 1
+    } else {
+        index
+    }
 }
 
 pub(super) fn input_admissions(
@@ -61,8 +124,7 @@ pub(super) fn input_admissions(
     resume_input_turn: Option<u64>,
 ) -> impl DoubleEndedIterator<Item = &AdmittedMessage> {
     messages.iter().filter(move |entry| {
-        entry.origin == MessageOrigin::Input
-            && (entry.turn == turn || Some(entry.turn) == resume_input_turn)
+        entry.origin.is_input() && (entry.turn == turn || Some(entry.turn) == resume_input_turn)
     })
 }
 

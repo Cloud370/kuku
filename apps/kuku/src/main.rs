@@ -16,7 +16,13 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
-        None => kuku_tui::run(cli.target.options(), kuku_server::BUILD_VERSION).await?,
+        None => {
+            kuku_tui::run(
+                cli.target.options().with_channel("kuku TUI"),
+                kuku_server::BUILD_VERSION,
+            )
+            .await?
+        }
         Some(Command::ManagedServer(args)) => {
             kuku_server::service::serve_managed(args.into_server_args(&cli.target), web::assets())
                 .await?;

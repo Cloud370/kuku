@@ -37,7 +37,7 @@ pub(crate) fn budget_new_evidence(
                     }
                 }
             }
-            MessageOrigin::Input => {
+            MessageOrigin::Delivery => {
                 if let Some(EventPayload::MessageUser {
                     source: source @ (InputSource::Job(_) | InputSource::Result { .. }),
                     delivery,
@@ -957,6 +957,7 @@ fn automatic_deliveries_share_the_tool_budget_and_keep_their_sources() {
                 images: vec![],
                 delivery: MessageDelivery {
                     command_id: format!("input-{index}"),
+                    channel: None,
                     steering: false,
                     values,
                 },

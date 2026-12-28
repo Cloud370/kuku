@@ -39,6 +39,11 @@ impl SessionFile {
         &self.path
     }
 
+    /// Read the lightweight picker summary only for this entry.
+    pub fn read_summary(&self) -> SessionSummary {
+        self.summary(EventStore::journal_summary(self.events_path()).unwrap_or_default())
+    }
+
     pub fn listing(&self, open: Option<&Session>) -> Result<SessionListing> {
         let (facts, agents, pending_title) = Session::listing(&self.path, open)?;
         let mut summary = self.summary(facts);
@@ -91,9 +96,7 @@ impl SessionFile {
 pub fn list_sessions(kuku_home: &Path, workspace: Option<&Path>) -> Result<Vec<SessionSummary>> {
     Ok(session_files(kuku_home, workspace)?
         .into_iter()
-        .map(|file| {
-            file.summary(EventStore::journal_summary(file.events_path()).unwrap_or_default())
-        })
+        .map(|file| file.read_summary())
         .collect())
 }
 

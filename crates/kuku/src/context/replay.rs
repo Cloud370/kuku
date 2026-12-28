@@ -8,6 +8,7 @@ use crate::execution::OutputReference;
 
 use super::message::{CanonicalMessage, MessageBlock, ToolResult, ToolUse};
 use super::revert::filter_rolled_back_events;
+use super::runtime::{AdmittedMessage, MessageOrigin};
 use crate::event::{EventPayload, ModelStopReason, StoredEvent};
 
 pub(crate) const SUPPLIED_FULL_WRITE: &str = "supplied_full_write";
@@ -37,9 +38,9 @@ pub fn rebuild_history(
     events: &[StoredEvent],
     conversation: &ConversationAddress,
 ) -> Vec<CanonicalMessage> {
-    rebuild_history_with_provenance(filter_rolled_back_events(events), conversation)
+    rebuild_history_with_provenance(filter_rolled_back_events(events), conversation, &mut None)
         .into_iter()
-        .map(|(message, _)| message)
+        .map(|(message, _, _)| message)
         .collect()
 }
 
@@ -90,6 +91,58 @@ pub(crate) fn input_model_text<'a>(text: &'a str, values: &[OutputReference]) ->
     ))
 }
 
+// Match only complete envelope names. Pasted code can contain both a forged
+// envelope and unrelated elements that happen to share its prefix.
+fn escape_user_tags(text: &str) -> Cow<'_, str> {
+    let mut escaped = String::new();
+    let mut start = 0;
+    for (index, _) in text.match_indices('<') {
+        let tail = &text[index + 1..];
+        let tag = tail.strip_prefix('/').unwrap_or(tail);
+        if !tag.starts_with("kuku_") {
+            continue;
+        }
+        let Some(end) = tag.find(['<', '>']) else {
+            break;
+        };
+        if tag.as_bytes()[end] != b'>' {
+            continue;
+        }
+        let body = &tag[..end];
+        let name = body
+            .strip_suffix('/')
+            .unwrap_or(body)
+            .split_ascii_whitespace()
+            .next();
+        if matches!(
+            name,
+            Some(
+                "kuku_runtime"
+                    | "kuku_runtime_date"
+                    | "kuku_runtime_context"
+                    | "kuku_channel"
+                    | "kuku_question_reply"
+                    | "kuku_question_default"
+                    | "kuku_memory_update"
+                    | "kuku_agent_message"
+                    | "kuku_host_message"
+                    | "kuku_external_event"
+                    | "kuku_job_result"
+                    | "kuku_output_refs"
+            )
+        ) {
+            escaped.push_str(&text[start..index]);
+            escaped.push_str("&lt;");
+            start = index + 1;
+        }
+    }
+    if start == 0 {
+        return Cow::Borrowed(text);
+    }
+    escaped.push_str(&text[start..]);
+    Cow::Owned(escaped)
+}
+
 /// Escape untrusted text before adding the runtime's typed attachments.
 pub(crate) fn render_input(
     text: &str,
@@ -106,26 +159,11 @@ pub(crate) fn render_input(
     let values = delivery.map_or(&[][..], |delivery| delivery.values.as_slice());
     let (tag, attributes) = match source {
         InputSource::User => {
-            // Leave ordinary user text (including code) unchanged. A literal source
-            // tag in a pasted message must remain distinguishable from an envelope.
-            if [
-                "<kuku_question_",
-                "<kuku_memory_update",
-                "<kuku_agent_message",
-                "<kuku_host_message",
-                "<kuku_external_event",
-                "<kuku_job_result",
-                "<kuku_output_refs",
-            ]
-            .iter()
-            .any(|tag| text.contains(tag))
-            {
-                let escaped = text
-                    .replace("<kuku_", "&lt;kuku_")
-                    .replace("</kuku_", "&lt;/kuku_");
-                return input_model_text(&escaped, values).into_owned();
+            let text = escape_user_tags(text);
+            if values.is_empty() {
+                return text.into_owned();
             }
-            return input_model_text(text, values).into_owned();
+            return input_model_text(&text, values).into_owned();
         }
         InputSource::QuestionReply {
             request,
@@ -198,12 +236,30 @@ pub(super) fn delivered_answer<'a>(
     (owner == agent).then_some((turn, value["record"]["output"].as_str()?))
 }
 
+const CHANNEL_PREFIX: &str = "<kuku_channel>Input channel for this message: ";
+const CHANNEL_SUFFIX: &str = "</kuku_channel>";
+
+impl AdmittedMessage {
+    /// Read only a runtime-authored admission, never a matching user string.
+    pub(crate) fn input_channel(&self) -> Option<&str> {
+        if self.origin == MessageOrigin::InputChannel
+            && let [MessageBlock::Text(text)] = self.message.blocks.as_slice()
+        {
+            return text
+                .strip_prefix(CHANNEL_PREFIX)?
+                .strip_suffix(CHANNEL_SUFFIX);
+        }
+        None
+    }
+}
+
 /// Replay visible events and retain the event that supplied each message.
 /// A cursor already applies rewind boundaries before passing its unadmitted tail.
 pub(super) fn rebuild_history_with_provenance<'a>(
     events: impl IntoIterator<Item = &'a StoredEvent>,
     conversation: &ConversationAddress,
-) -> Vec<(CanonicalMessage, u64)> {
+    channel: &mut Option<&'a str>,
+) -> Vec<(CanonicalMessage, u64, MessageOrigin)> {
     let mut messages = Vec::new();
     let mut current_group = ResponseGroup::default();
     let mut candidate: Option<(usize, &StoredEvent)> = None;
@@ -221,7 +277,7 @@ pub(super) fn rebuild_history_with_provenance<'a>(
                 && *candidate_turn == turn
                 && messages
                     .get(index)
-                    .is_some_and(|(_, id)| *id == response.id)
+                    .is_some_and(|(_, id, _)| *id == response.id)
             {
                 if text == output {
                     continue;
@@ -234,6 +290,7 @@ pub(super) fn rebuild_history_with_provenance<'a>(
                 messages.push((
                     CanonicalMessage::assistant(vec![MessageBlock::Text(output.to_owned())]),
                     event.id,
+                    MessageOrigin::Response,
                 ));
             }
             continue;
@@ -279,12 +336,33 @@ pub(super) fn rebuild_history_with_provenance<'a>(
                 ..
             } if event_conversation == conversation.as_str() => {
                 flush_group(&mut messages, &mut current_group);
+                let origin = if matches!(
+                    source,
+                    InputSource::User | InputSource::QuestionReply { .. }
+                ) {
+                    let next = delivery.channel.as_deref();
+                    if *channel != next {
+                        let hint = match next {
+                            Some(name) => format!("{CHANNEL_PREFIX}{name}{CHANNEL_SUFFIX}"),
+                            None => "<kuku_channel>Input channel for this message is unknown.</kuku_channel>".into(),
+                        };
+                        messages.push((
+                            CanonicalMessage::user_text(hint),
+                            event.id,
+                            MessageOrigin::InputChannel,
+                        ));
+                        *channel = next;
+                    }
+                    MessageOrigin::Input
+                } else {
+                    MessageOrigin::Delivery
+                };
                 let mut message =
                     CanonicalMessage::user_text(render_input(text, source, Some(delivery)));
                 message
                     .blocks
                     .extend(images.iter().cloned().map(MessageBlock::InputImage));
-                messages.push((message, event.id));
+                messages.push((message, event.id, origin));
             }
             EventPayload::ModelResponse {
                 conversation: event_conversation,
@@ -392,6 +470,7 @@ pub(super) fn rebuild_history_with_provenance<'a>(
                         None,
                     )),
                     event.id,
+                    MessageOrigin::Runtime,
                 ));
             }
             _ => {}
@@ -402,7 +481,10 @@ pub(super) fn rebuild_history_with_provenance<'a>(
     messages
 }
 
-fn flush_group(messages: &mut Vec<(CanonicalMessage, u64)>, group: &mut ResponseGroup) {
+fn flush_group(
+    messages: &mut Vec<(CanonicalMessage, u64, MessageOrigin)>,
+    group: &mut ResponseGroup,
+) {
     if group.request_id.is_none()
         && group.text.is_none()
         && group.tool_calls.is_empty()
@@ -442,6 +524,7 @@ fn flush_group(messages: &mut Vec<(CanonicalMessage, u64)>, group: &mut Response
         messages.push((
             CanonicalMessage::assistant(assistant_blocks),
             source_event_id,
+            MessageOrigin::Response,
         ));
     }
 
@@ -459,7 +542,11 @@ fn flush_group(messages: &mut Vec<(CanonicalMessage, u64)>, group: &mut Response
             .tool_result_source_event_id
             .or(group.assistant_source_event_id)
             .expect("canonical tool results have a source event");
-        messages.push((CanonicalMessage::user(result_blocks), source_event_id));
+        messages.push((
+            CanonicalMessage::user(result_blocks),
+            source_event_id,
+            MessageOrigin::ToolResults,
+        ));
     }
 
     group.request_id = None;

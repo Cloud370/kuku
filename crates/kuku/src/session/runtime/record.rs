@@ -135,6 +135,12 @@ pub(super) enum Record {
         address: String,
         input_command_id: String,
         text: String,
+        #[serde(
+            default,
+            deserialize_with = "Input::deserialize_channel",
+            skip_serializing_if = "Option::is_none"
+        )]
+        channel: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<crate::execution::InputImage>,
     },
@@ -810,6 +816,7 @@ impl State {
                 address,
                 input_command_id,
                 text,
+                channel,
                 images,
             } => {
                 let position = self
@@ -832,6 +839,7 @@ impl State {
                 entry.receipt = receipt;
                 entry.input.command_id = command_id;
                 entry.input.text = text;
+                entry.input.channel = channel;
                 entry.input.images = images;
                 agent.update_inbox();
             }

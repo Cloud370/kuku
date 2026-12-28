@@ -904,6 +904,7 @@ mod tests {
                 source: kuku::InputSource::User,
                 delivery: kuku::event::types::MessageDelivery {
                     command_id: "input".into(),
+                    channel: None,
                     steering: false,
                     values: Vec::new(),
                 },

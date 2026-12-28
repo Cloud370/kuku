@@ -354,6 +354,7 @@ export async function sendCommand(
     agent,
     command_id: commandId,
     ...command,
+    ...(command.type === "send" || command.type === "reply_question" ? { channel: "kuku Web" } : {}),
   });
   if (
     !result?.ok ||

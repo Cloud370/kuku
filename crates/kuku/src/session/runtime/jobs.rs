@@ -895,6 +895,7 @@ impl Session {
         Input {
             command_id: format!("{JOB_DELIVERY_PREFIX}{}", job.id),
             source: InputSource::Job(job.id.clone()),
+            channel: None,
             target: job.agent.clone(),
             text,
             activation: Activation::Wake,

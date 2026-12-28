@@ -304,6 +304,7 @@ fn event_filter_excludes_main_facts_from_non_main_conversation() {
                 source: kuku::InputSource::User,
                 delivery: kuku::event::types::MessageDelivery {
                     command_id: "input".into(),
+                    channel: None,
                     steering: false,
                     values: Vec::new(),
                 },
