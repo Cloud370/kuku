@@ -107,14 +107,10 @@ impl Session {
         let events = EventStore::read_page_before(events_path, target_event_id.checked_add(1), 1)?;
         if !events.first().is_some_and(|event| {
             event.id == target_event_id
-                && matches!(
-                    &event.payload, EventPayload::Unknown(value)
-                    if value["kind"] == "runtime.operation"
-                        && value["record"]["operation"] == "turn_settled"
-                        && value["record"]["status"] == "idle"
-                        && value["record"]["address"] == address
-                        && value["record"]["turn"].is_u64()
-                )
+                && event
+                    .payload
+                    .completed_turn()
+                    .is_some_and(|(agent, _)| agent == address)
         }) {
             return Err(Error::InvalidArgument(
                 "Select a finished Turn belonging to this Agent".into(),
@@ -280,12 +276,9 @@ impl SessionHistory {
             .find(|message| message.event_id <= through)
     }
 
-    /// Resolve the Agent shown in a transcript, including older events scoped through their Turn.
+    /// Resolve the transcript Agent, using the admitted Turn for permission events.
     pub fn agent<'a>(&'a self, event: &'a StoredEvent) -> &'a str {
-        event_owner_with(event, |turn| {
-            self.owners.get(&turn).map(|owner| owner.last.as_str())
-        })
-        .unwrap_or("main")
+        event_owner_with(event, |turn| self.owners.get(&turn).map(String::as_str)).unwrap_or("main")
     }
 
     /// Move an exclusive transcript cursor across a rewound range to its nearest group anchor.

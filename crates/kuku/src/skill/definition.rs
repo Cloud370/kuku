@@ -39,35 +39,20 @@ pub struct SkillDefinition {
     pub source: SkillSource,
     pub hash: String,
     pub source_path: Option<String>,
-    pub allowed_tools: Option<Vec<String>>,
-    pub disallowed_tools: Option<Vec<String>>,
-    pub max_turns: Option<u32>,
-    pub model: Option<String>,
     pub license: Option<String>,
     pub compatibility: Option<String>,
+    /// Descriptive frontmatter. It grants no tools and does not configure execution.
     pub metadata: serde_json::Value,
 }
 
 impl SkillDefinition {
     pub fn compute_hash(&self) -> String {
         use sha2::{Digest, Sha256};
-        let allowed = match &self.allowed_tools {
-            Some(v) => v.join(","),
-            None => String::new(),
-        };
-        let disallowed = match &self.disallowed_tools {
-            Some(v) => v.join(","),
-            None => String::new(),
-        };
         let canonical = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}",
             self.name,
             self.description,
             self.instructions,
-            allowed,
-            disallowed,
-            self.max_turns.map_or(String::new(), |v| v.to_string()),
-            self.model.as_deref().unwrap_or(""),
             self.license.as_deref().unwrap_or(""),
             self.compatibility.as_deref().unwrap_or(""),
         );
@@ -88,10 +73,6 @@ mod tests {
             source: SkillSource::Project,
             hash: String::new(),
             source_path: None,
-            allowed_tools: None,
-            disallowed_tools: None,
-            max_turns: None,
-            model: None,
             license: None,
             compatibility: None,
             metadata: serde_json::Value::Null,

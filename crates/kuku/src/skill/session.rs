@@ -1,59 +1,35 @@
-use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
 use crate::context::{CanonicalMessage, MessageBlock};
 use crate::error::{Error, Result};
-
-use crate::config::DiscoveryConfig;
-use crate::context::revert::filter_rolled_back_events;
-use crate::event::{EventPayload, StoredEvent};
-use crate::plugin::PluginRegistry;
+use crate::event::history::{hidden_history, hidden_range};
+use crate::event::store::{MAX_RECORD_BYTES, SKILL_CATALOG_CHUNK};
+use crate::event::{EventPayload, EventStore, StoredEvent};
 
 use super::registry::SkillRegistry;
 
-/// Build a skill registry including plugin-contributed skills.
+/// Discover Skills for a fresh Turn, including enabled user and project packages.
 pub fn build_registry_snapshot_for_host(
     kuku_home: &Path,
     workspace: &Path,
     config: &crate::config::Config,
 ) -> crate::error::Result<SkillRegistry> {
-    let plugin_registry = if config.plugin.enabled {
-        Some(
-            crate::plugin::PluginRegistry::builder()
-                .load_packages(kuku_home, workspace)?
-                .build()?,
-        )
-    } else {
-        None
-    };
-
-    build_registry_snapshot(workspace, &config.discovery, plugin_registry.as_ref())
+    let mut builder =
+        SkillRegistry::builder().build_with_discovery(workspace, &config.discovery)?;
+    if config.plugin.enabled {
+        for dir in super::package::discover(kuku_home, workspace)? {
+            builder = builder.load_from_dir(&dir.path, dir.scope.into())?;
+        }
+    }
+    Ok(builder.with_docs().build())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnSkillSnapshot {
-    pub conversation: String,
     pub registry: SkillRegistry,
     pub catalog_id: String,
-    pub bootstrap_loaded: Vec<String>,
-}
-
-pub(crate) fn build_registry_snapshot(
-    workspace: &Path,
-    discovery_config: &DiscoveryConfig,
-    plugin_registry: Option<&PluginRegistry>,
-) -> crate::error::Result<SkillRegistry> {
-    let mut builder = SkillRegistry::builder().build_with_discovery(workspace, discovery_config)?;
-    if let Some(plugin_registry) = plugin_registry {
-        for (skill_dir, tier) in plugin_registry.skill_dirs() {
-            builder = builder.load_from_dir(skill_dir, (*tier).into())?;
-        }
-    }
-    Ok(builder.with_docs().build())
 }
 
 /// Render the exact material admitted by both explicit selection and use_skill.
@@ -76,198 +52,85 @@ pub(crate) fn admission_body(registry: &SkillRegistry, name: &str) -> Option<Str
 }
 
 pub(crate) fn has_admission(message: &CanonicalMessage, body: &str) -> bool {
+    // A portable Session may extract the same built-in bundle elsewhere.
+    // The complete revision marker, bundle ID and instructions must still match.
+    fn pinned_builtin(text: &str) -> Option<&str> {
+        let (location, revision) = text.strip_prefix("<!-- loaded: ")?.split_once('\n')?;
+        location.strip_suffix(" -->")?;
+        revision.strip_prefix("<!-- skill-revision: builtin ")
+    }
+
+    let pinned = pinned_builtin(body);
+    let matches = |text: &str| {
+        text == body || pinned.is_some_and(|expected| pinned_builtin(text) == Some(expected))
+    };
     message.blocks.iter().any(|block| match block {
-        MessageBlock::Text(text) => {
-            text == body
-                || text
-                    .match_indices("<kuku_skill_input>")
-                    .any(|(offset, tag)| {
-                        let rest = &text[offset + tag.len()..];
-                        rest.strip_prefix(body)
-                            .is_some_and(|end| end.starts_with("</kuku_skill_input>"))
-                    })
-        }
+        MessageBlock::Text(text) => matches(text),
         // The provider replay intentionally strips most structured tool facts.
         // Match the actual full body rather than metadata erased by that projection.
         MessageBlock::ToolResult(result) => {
-            result.status == "ok" && !result.truncated && result.model_content == body
+            result.status == "ok" && !result.truncated && matches(&result.model_content)
         }
         _ => false,
     })
 }
 
-fn catalog_path(home: &Path, digest: &str) -> PathBuf {
-    home.join("skill-catalogs").join(format!("{digest}.json"))
+pub(crate) fn catalog_id(data: &str) -> String {
+    format!("{:x}", Sha256::digest(data))
 }
 
-/// Record just a reference in the journal. The immutable snapshot is shared by
-/// unchanged Turns; reopening a Turn never reads changed workspace files in its place.
-pub(crate) fn persist_catalog(
-    home: &Path,
-    registry: &SkillRegistry,
-    last_durable: Option<&Mutex<Option<String>>>,
-) -> Result<String> {
-    persist_catalog_with_sync(home, registry, last_durable, |path| {
-        crate::util::fs_sync::sync_parent(path)?;
-        #[cfg(unix)]
-        crate::util::fs_sync::sync_parent(path.parent().expect("catalog has a parent"))?;
-        Ok(())
-    })
+pub(crate) fn catalog_chunks(mut data: &str) -> Vec<EventPayload> {
+    // Compact JSON contains no raw control characters. Escaping it as a JSON
+    // string can at most double its length. Leave room for the record envelope.
+    const CHUNK_BYTES: usize = (MAX_RECORD_BYTES - 512) / 2;
+    let mut chunks = Vec::new();
+    while !data.is_empty() {
+        let (chunk, rest) = data.split_at(data.floor_char_boundary(CHUNK_BYTES));
+        chunks.push(EventPayload::Unknown(serde_json::json!({
+            "kind": SKILL_CATALOG_CHUNK,
+            "part": chunks.len(),
+            "data": chunk,
+        })));
+        data = rest;
+    }
+    chunks
 }
 
-fn persist_catalog_with_sync(
-    home: &Path,
-    registry: &SkillRegistry,
-    last_durable: Option<&Mutex<Option<String>>>,
-    sync: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<String> {
-    let bytes = serde_json::to_vec(registry)?;
-    let digest = format!("{:x}", Sha256::digest(&bytes));
-    let path = catalog_path(home, &digest);
-    if last_durable.is_some_and(|last| last.lock().unwrap().as_ref() == Some(&digest))
-        && path.is_file()
-    {
-        return Ok(digest);
-    }
-    if !path.is_file() {
-        let parent = path.parent().expect("catalog has a parent");
-        crate::util::private_directory(parent)?;
-        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        staged.write_all(&bytes)?;
-        staged.as_file().sync_all()?;
-        match staged.persist_noclobber(&path) {
-            Ok(_) => {}
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.error.into()),
-        }
-    }
-    // Another writer can publish the name before finishing its durability barrier.
-    sync(&path)?;
-    if let Some(last) = last_durable {
-        *last.lock().unwrap() = Some(digest.clone());
-    }
-    Ok(digest)
-}
-
-pub(crate) fn read_catalog_id(home: &Path, digest: &str) -> Result<SkillRegistry> {
-    if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err(Error::InvalidEventStream(
-            "invalid Skill catalog reference".into(),
-        ));
-    }
-    let bytes = std::fs::read(catalog_path(home, digest))?;
-    if format!("{:x}", Sha256::digest(&bytes)) != digest {
+pub(crate) fn read_catalog_id(events_path: &Path, digest: &str) -> Result<SkillRegistry> {
+    let data = EventStore::read_skill_catalog(events_path, digest)?;
+    if catalog_id(&data) != digest {
         return Err(Error::InvalidEventStream(
             "Skill catalog failed integrity check".into(),
         ));
     }
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
-fn prepared_input_skills(value: &serde_json::Value) -> impl Iterator<Item = &str> {
-    value["input_skills"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
+    Ok(serde_json::from_str(&data)?)
 }
 
 pub(crate) fn restore_turn_snapshot(
-    home: &Path,
+    events_path: &Path,
     events: &[StoredEvent],
     conversation: &str,
     turn: u64,
 ) -> Result<Option<TurnSkillSnapshot>> {
-    find_snapshot(home, events, conversation, |candidate| candidate == turn)
-}
-
-pub(crate) fn previous_snapshot_before_turn(
-    home: &Path,
-    events: &[StoredEvent],
-    conversation: &str,
-    turn: u64,
-) -> Result<Option<TurnSkillSnapshot>> {
-    find_snapshot(home, events, conversation, |candidate| candidate < turn)
-}
-
-fn find_snapshot(
-    home: &Path,
-    events: &[StoredEvent],
-    conversation: &str,
-    matches_turn: impl Fn(u64) -> bool,
-) -> Result<Option<TurnSkillSnapshot>> {
-    let filtered = filter_rolled_back_events(events);
-    for event in filtered.into_iter().rev() {
+    let hidden = hidden_history(events.iter(), conversation);
+    for event in events.iter().rev() {
         if let EventPayload::ContextSkills {
             conversation: agent,
-            turn,
+            turn: candidate,
             catalog_id,
-            bootstrap_loaded,
             ..
         } = &event.payload
             && agent == conversation
-            && matches_turn(*turn)
+            && *candidate == turn
+            && hidden_range(&hidden, event.id).is_none()
         {
             return Ok(Some(TurnSkillSnapshot {
-                conversation: agent.clone(),
-                registry: read_catalog_id(home, catalog_id)?,
+                registry: read_catalog_id(events_path, catalog_id)?,
                 catalog_id: catalog_id.clone(),
-                bootstrap_loaded: bootstrap_loaded.clone(),
             }));
         }
     }
     Ok(None)
-}
-
-pub(crate) fn loaded_skill_names(events: &[StoredEvent], conversation: &str) -> Vec<String> {
-    let filtered = filter_rolled_back_events(events);
-    let mut loaded = BTreeSet::<String>::new();
-    let mut pending_use_skill = HashMap::<String, String>::new();
-
-    for event in filtered {
-        match &event.payload {
-            EventPayload::ContextSkills {
-                conversation: event_conversation,
-                bootstrap_loaded,
-                ..
-            } if event_conversation == conversation => {
-                loaded.extend(bootstrap_loaded.iter().cloned());
-            }
-            EventPayload::ToolCall {
-                conversation: Some(event_conversation),
-                tool_call_id,
-                tool,
-                args,
-                ..
-            } if tool == "use_skill" && event_conversation == conversation => {
-                if let Some(skill_name) = args.get("skill_name").and_then(|value| value.as_str()) {
-                    pending_use_skill.insert(tool_call_id.clone(), skill_name.to_string());
-                }
-            }
-            EventPayload::ToolResult {
-                conversation: Some(event_conversation),
-                tool_call_id,
-                status,
-                truncated,
-                ..
-            } if status == "ok" && event_conversation == conversation => {
-                if *truncated {
-                    continue;
-                }
-                if let Some(skill_name) = pending_use_skill.get(tool_call_id) {
-                    loaded.insert(skill_name.clone());
-                }
-            }
-            EventPayload::Unknown(value)
-                if value["kind"] == "runtime.step_prepared" && value["agent"] == conversation =>
-            {
-                loaded.extend(prepared_input_skills(value).map(str::to_owned));
-            }
-            _ => {}
-        }
-    }
-
-    loaded.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -285,10 +148,6 @@ mod tests {
             source: SkillSource::Project,
             hash: String::new(),
             source_path: Some(format!("/skills/{name}")),
-            allowed_tools: None,
-            disallowed_tools: None,
-            max_turns: None,
-            model: None,
             license: None,
             compatibility: None,
             metadata: serde_json::Value::Null,
@@ -306,516 +165,159 @@ mod tests {
             .build()
     }
 
-    fn event(id: u64, payload: EventPayload) -> StoredEvent {
-        StoredEvent { id, payload }
+    fn snapshot_facts(registry: &SkillRegistry, turn: u64) -> Vec<EventPayload> {
+        let data = serde_json::to_string(registry).unwrap();
+        let mut facts = catalog_chunks(&data);
+        facts.push(EventPayload::ContextSkills {
+            conversation: "main".into(),
+            turn,
+            ts: format!("t{turn}"),
+            catalog_id: catalog_id(&data),
+        });
+        facts
     }
 
     #[test]
-    fn a_visible_catalog_is_not_a_durable_reference_until_synced() {
+    fn only_a_complete_committed_catalog_can_be_reused() {
         let home = tempfile::tempdir().unwrap();
-        let registry = skill_registry(&["alpha"]);
-        let last_durable = Mutex::new(None);
-        let sync_error =
-            |_: &Path| Err(std::io::Error::other("publication interrupted before sync"));
-
-        assert!(persist_catalog_with_sync(home.path(), &registry, None, sync_error).is_err());
-        assert_eq!(
-            std::fs::read_dir(home.path().join("skill-catalogs"))
-                .unwrap()
-                .count(),
-            1
-        );
+        let path = home.path().join("events.jsonl");
+        let mut skill = definition("alpha");
+        skill.instructions = "用户目录\"".repeat(140_000);
+        skill.hash = skill.compute_hash();
+        let registry = SkillRegistry::builder().with_definition(skill).build();
+        let data = serde_json::to_string(&registry).unwrap();
+        assert!(data.len() > MAX_RECORD_BYTES);
+        let digest = catalog_id(&data);
+        let mut store = EventStore::open(&path).unwrap();
+        store.fail_next_write_for_test();
         assert!(
-            persist_catalog_with_sync(home.path(), &registry, Some(&last_durable), sync_error)
+            store
+                .append_batch(|_| Ok(snapshot_facts(&registry, 1)))
                 .is_err()
         );
-        assert!(last_durable.lock().unwrap().is_none());
+        assert!(!store.has_skill_catalog(&digest));
+        assert_eq!(0, store.last_id());
+        drop(store);
 
-        let reference = persist_catalog(home.path(), &registry, Some(&last_durable)).unwrap();
-        assert_eq!(read_catalog_id(home.path(), &reference).unwrap(), registry);
-        assert_eq!(
-            persist_catalog_with_sync(home.path(), &registry, Some(&last_durable), |_| {
-                panic!("already durable catalog must not force a new sync")
-            })
-            .unwrap(),
-            reference
-        );
+        // The OS may have persisted only a prefix. Even a matching reference
+        // after a gap cannot publish it. A new complete sequence can.
+        let mut store = EventStore::open(&path).unwrap();
+        let mut facts = snapshot_facts(&registry, 1);
+        let reference = facts.pop().unwrap();
+        assert!(facts.len() > 2);
+        facts.remove(1);
+        store.append_batch(|_| Ok(facts)).unwrap();
+        drop(store);
+        let mut store = EventStore::open(&path).unwrap();
+        store.append(reference).unwrap();
+        assert!(!store.has_skill_catalog(&digest));
+        assert!(read_catalog_id(&path, &digest).is_err());
+        store
+            .append_batch(|_| Ok(snapshot_facts(&registry, 2)))
+            .unwrap();
+        assert!(store.has_skill_catalog(&digest));
+        assert_eq!(read_catalog_id(&path, &digest).unwrap(), registry);
     }
 
     #[test]
-    fn restores_current_and_previous_turn_snapshots() {
+    fn restores_only_the_visible_catalog_for_the_selected_agent_and_turn() {
         let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("events.jsonl");
         let alpha = skill_registry(&["alpha"]);
         let beta = skill_registry(&["beta"]);
-        let alpha_id = persist_catalog(home.path(), &alpha, None).unwrap();
-        let beta_id = persist_catalog(home.path(), &beta, None).unwrap();
-        let events = vec![
-            event(
-                1,
-                EventPayload::ContextSkills {
-                    conversation: "main".to_string(),
-                    turn: 1,
-                    ts: "t1".to_string(),
-                    catalog_id: alpha_id.clone(),
-                    bootstrap_loaded: vec!["bootstrap-alpha".to_string()],
-                },
-            ),
-            event(
-                2,
-                EventPayload::ContextSkills {
-                    conversation: "main".to_string(),
-                    turn: 2,
-                    ts: "t2".to_string(),
-                    catalog_id: beta_id.clone(),
-                    bootstrap_loaded: vec!["bootstrap-beta".to_string()],
-                },
-            ),
-        ];
-
+        let mut store = EventStore::open(&path).unwrap();
+        store
+            .append_batch(|_| Ok(snapshot_facts(&alpha, 1)))
+            .unwrap();
+        store
+            .append_batch(|_| Ok(snapshot_facts(&beta, 2)))
+            .unwrap();
+        let mut events = EventStore::replay(&path).unwrap();
         assert_eq!(
-            restore_turn_snapshot(home.path(), &events, "main", 2).unwrap(),
-            Some(TurnSkillSnapshot {
-                conversation: "main".to_string(),
-                registry: beta,
-                catalog_id: beta_id,
-                bootstrap_loaded: vec!["bootstrap-beta".to_string()],
-            })
+            restore_turn_snapshot(&path, &events, "main", 2)
+                .unwrap()
+                .unwrap()
+                .registry,
+            beta
+        );
+        assert!(
+            restore_turn_snapshot(&path, &events, "review", 2)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            restore_turn_snapshot(&path, &events, "main", 3)
+                .unwrap()
+                .is_none()
+        );
+
+        let target = store.last_id();
+        events.push(store.append(EventPayload::Unknown(json!({
+            "kind": "runtime.operation",
+            "record": {"operation": "message_rewind", "address": "main", "target_event_id": target}
+        }))).unwrap());
+        drop(store);
+        assert!(
+            restore_turn_snapshot(&path, &events, "main", 2)
+                .unwrap()
+                .is_none()
         );
         assert_eq!(
-            previous_snapshot_before_turn(home.path(), &events, "main", 2).unwrap(),
-            Some(TurnSkillSnapshot {
-                conversation: "main".to_string(),
-                registry: alpha,
-                catalog_id: alpha_id,
-                bootstrap_loaded: vec!["bootstrap-alpha".to_string()],
-            })
-        );
-    }
-
-    #[test]
-    fn loaded_skill_names_only_include_successful_use_skill_results() {
-        let events = vec![
-            event(
-                1,
-                EventPayload::ContextSkills {
-                    conversation: "main".to_string(),
-                    turn: 3,
-                    ts: "t1".to_string(),
-                    catalog_id: "fixture".into(),
-                    bootstrap_loaded: vec!["bootstrap-beta".to_string(), "alpha".to_string()],
-                },
-            ),
-            event(
-                2,
-                EventPayload::ToolCall {
-                    turn: 3,
-                    ts: "t2".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_ok".to_string(),
-                    request_id: "req_3".to_string(),
-                    index: 0,
-                    tool: "use_skill".to_string(),
-                    args: json!({ "skill_name": "alpha" }),
-                },
-            ),
-            event(
-                3,
-                EventPayload::ToolResult {
-                    turn: 3,
-                    ts: "t3".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_ok".to_string(),
-                    status: "ok".to_string(),
-                    summary: "loaded skill: alpha".to_string(),
-                    model_content: "alpha".to_string(),
-                    truncated: false,
-                    files_read: Vec::new(),
-                    files_changed: Vec::new(),
-                    commands_run: Vec::new(),
-                    structured: None,
-                },
-            ),
-            event(
-                4,
-                EventPayload::ToolCall {
-                    turn: 3,
-                    ts: "t4".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_blocked".to_string(),
-                    request_id: "req_3".to_string(),
-                    index: 1,
-                    tool: "use_skill".to_string(),
-                    args: json!({ "skill_name": "beta" }),
-                },
-            ),
-            event(
-                5,
-                EventPayload::ToolResult {
-                    turn: 3,
-                    ts: "t5".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_blocked".to_string(),
-                    status: "error".to_string(),
-                    summary: "blocked".to_string(),
-                    model_content: "blocked".to_string(),
-                    truncated: false,
-                    files_read: Vec::new(),
-                    files_changed: Vec::new(),
-                    commands_run: Vec::new(),
-                    structured: None,
-                },
-            ),
-        ];
-
-        assert_eq!(
-            loaded_skill_names(&events, "main"),
-            vec!["alpha".to_string(), "bootstrap-beta".to_string(),]
+            restore_turn_snapshot(&path, &events, "main", 1)
+                .unwrap()
+                .unwrap()
+                .registry,
+            alpha
         );
     }
 
     #[test]
-    fn loaded_skill_names_ignores_blocked_use_skill_results() {
-        let events = vec![
-            event(
-                1,
-                EventPayload::ContextSkills {
-                    conversation: "main".to_string(),
-                    turn: 4,
-                    ts: "t1".to_string(),
-                    catalog_id: "fixture".into(),
-                    bootstrap_loaded: vec![],
-                },
-            ),
-            event(
-                2,
-                EventPayload::ToolCall {
-                    turn: 4,
-                    ts: "t2".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_alpha".to_string(),
-                    request_id: "req_4".to_string(),
-                    index: 0,
-                    tool: "use_skill".to_string(),
-                    args: json!({ "skill_name": "alpha" }),
-                },
-            ),
-            event(
-                3,
-                EventPayload::ToolResult {
-                    turn: 4,
-                    ts: "t3".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_alpha".to_string(),
-                    status: "ok".to_string(),
-                    summary: "loaded skill: alpha".to_string(),
-                    model_content: "alpha".to_string(),
-                    truncated: false,
-                    files_read: Vec::new(),
-                    files_changed: Vec::new(),
-                    commands_run: Vec::new(),
-                    structured: None,
-                },
-            ),
-            event(
-                4,
-                EventPayload::ToolCall {
-                    turn: 4,
-                    ts: "t4".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_beta".to_string(),
-                    request_id: "req_4".to_string(),
-                    index: 1,
-                    tool: "use_skill".to_string(),
-                    args: json!({ "skill_name": "beta" }),
-                },
-            ),
-            event(
-                5,
-                EventPayload::ToolResult {
-                    turn: 4,
-                    ts: "t5".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_beta".to_string(),
-                    status: "blocked".to_string(),
-                    summary: "blocked".to_string(),
-                    model_content: "blocked".to_string(),
-                    truncated: false,
-                    files_read: Vec::new(),
-                    files_changed: Vec::new(),
-                    commands_run: Vec::new(),
-                    structured: None,
-                },
-            ),
-        ];
-
-        assert_eq!(
-            loaded_skill_names(&events, "main"),
-            vec!["alpha".to_string()]
-        );
+    fn only_the_extraction_path_can_change_for_admitted_builtin_instructions() {
+        let registry = SkillRegistry::builder().with_docs().build();
+        let body = admission_body(&registry, crate::skill::bundle::NAME).unwrap();
+        let admitted = CanonicalMessage::user_text(&body);
+        let moved = body.replacen("builtin:kuku-docs", "/new/cache/kuku-docs", 1);
+        assert_ne!(moved, body);
+        assert!(has_admission(&admitted, &moved));
+        assert!(!has_admission(&admitted, &format!("{moved} changed")));
+        assert!(!has_admission(
+            &admitted,
+            &moved.replace(registry.docs_bundle().unwrap(), "changed")
+        ));
+        let local = admission_body(&skill_registry(&["alpha"]), "alpha").unwrap();
+        assert!(!has_admission(
+            &CanonicalMessage::user_text(&local),
+            &local.replace("/skills/", "/other/")
+        ));
     }
 
     #[test]
-    fn loaded_skill_names_ignores_truncated_use_skill_results() {
-        let events = vec![
-            event(
-                1,
-                EventPayload::ContextSkills {
-                    conversation: "main".to_string(),
-                    turn: 4,
-                    ts: "t1".to_string(),
-                    catalog_id: "fixture".into(),
-                    bootstrap_loaded: vec![],
-                },
-            ),
-            event(
-                2,
-                EventPayload::ToolCall {
-                    turn: 4,
-                    ts: "t2".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_alpha".to_string(),
-                    request_id: "req_4".to_string(),
-                    index: 0,
-                    tool: "use_skill".to_string(),
-                    args: json!({ "skill_name": "alpha" }),
-                },
-            ),
-            event(
-                3,
-                EventPayload::ToolResult {
-                    turn: 4,
-                    ts: "t3".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_alpha".to_string(),
-                    status: "ok".to_string(),
-                    summary: "loaded skill: alpha".to_string(),
-                    model_content: "partial alpha".to_string(),
-                    truncated: true,
-                    files_read: Vec::new(),
-                    files_changed: Vec::new(),
-                    commands_run: Vec::new(),
+    fn skill_admission_requires_exact_input_or_a_complete_successful_tool_result() {
+        let body = admission_body(&skill_registry(&["alpha"]), "alpha").unwrap();
+        assert!(has_admission(&CanonicalMessage::user_text(&body), &body));
+        assert!(!has_admission(
+            &CanonicalMessage::user_text(format!("quoted {body}")),
+            &body
+        ));
+        for (status, truncated, expected) in [
+            ("ok", false, true),
+            ("ok", true, false),
+            ("blocked", false, false),
+            ("error", false, false),
+            ("cancelled", false, false),
+        ] {
+            let message = CanonicalMessage::user(vec![MessageBlock::ToolResult(
+                crate::context::ToolResult {
+                    tool_call_id: "load".into(),
+                    status: status.into(),
+                    summary: String::new(),
+                    model_content: body.clone(),
                     structured: None,
+                    truncated,
                 },
-            ),
-        ];
-
-        assert!(loaded_skill_names(&events, "main").is_empty());
-    }
-
-    #[test]
-    fn loaded_skill_names_ignores_error_and_cancelled_use_skill_results() {
-        let events = vec![
-            event(
-                1,
-                EventPayload::ContextSkills {
-                    conversation: "main".to_string(),
-                    turn: 5,
-                    ts: "t1".to_string(),
-                    catalog_id: "fixture".into(),
-                    bootstrap_loaded: vec![],
-                },
-            ),
-            event(
-                2,
-                EventPayload::ToolCall {
-                    turn: 5,
-                    ts: "t2".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_alpha".to_string(),
-                    request_id: "req_5".to_string(),
-                    index: 0,
-                    tool: "use_skill".to_string(),
-                    args: json!({ "skill_name": "alpha" }),
-                },
-            ),
-            event(
-                3,
-                EventPayload::ToolResult {
-                    turn: 5,
-                    ts: "t3".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_alpha".to_string(),
-                    status: "ok".to_string(),
-                    summary: "loaded skill: alpha".to_string(),
-                    model_content: "alpha".to_string(),
-                    truncated: false,
-                    files_read: Vec::new(),
-                    files_changed: Vec::new(),
-                    commands_run: Vec::new(),
-                    structured: None,
-                },
-            ),
-            event(
-                4,
-                EventPayload::ToolCall {
-                    turn: 5,
-                    ts: "t4".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_beta".to_string(),
-                    request_id: "req_5".to_string(),
-                    index: 1,
-                    tool: "use_skill".to_string(),
-                    args: json!({ "skill_name": "beta" }),
-                },
-            ),
-            event(
-                5,
-                EventPayload::ToolResult {
-                    turn: 5,
-                    ts: "t5".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_beta".to_string(),
-                    status: "error".to_string(),
-                    summary: "failed".to_string(),
-                    model_content: "failed".to_string(),
-                    truncated: false,
-                    files_read: Vec::new(),
-                    files_changed: Vec::new(),
-                    commands_run: Vec::new(),
-                    structured: None,
-                },
-            ),
-            event(
-                6,
-                EventPayload::ToolCall {
-                    turn: 5,
-                    ts: "t6".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_gamma".to_string(),
-                    request_id: "req_5".to_string(),
-                    index: 2,
-                    tool: "use_skill".to_string(),
-                    args: json!({ "skill_name": "gamma" }),
-                },
-            ),
-        ];
-
-        assert_eq!(
-            loaded_skill_names(&events, "main"),
-            vec!["alpha".to_string()]
-        );
-    }
-
-    #[test]
-    fn loaded_skill_names_remain_cumulative_across_turns() {
-        let events = vec![
-            event(
-                1,
-                EventPayload::ContextSkills {
-                    conversation: "main".to_string(),
-                    turn: 1,
-                    ts: "t1".to_string(),
-                    catalog_id: "fixture".into(),
-                    bootstrap_loaded: vec![],
-                },
-            ),
-            event(
-                2,
-                EventPayload::ToolCall {
-                    turn: 1,
-                    ts: "t2".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_alpha".to_string(),
-                    request_id: "req_1".to_string(),
-                    index: 0,
-                    tool: "use_skill".to_string(),
-                    args: json!({ "skill_name": "alpha" }),
-                },
-            ),
-            event(
-                3,
-                EventPayload::ToolResult {
-                    turn: 1,
-                    ts: "t3".to_string(),
-                    conversation: Some("main".to_string()),
-                    tool_call_id: "tool_alpha".to_string(),
-                    status: "ok".to_string(),
-                    summary: "loaded skill: alpha".to_string(),
-                    model_content: "alpha".to_string(),
-                    truncated: false,
-                    files_read: Vec::new(),
-                    files_changed: Vec::new(),
-                    commands_run: Vec::new(),
-                    structured: None,
-                },
-            ),
-            event(
-                4,
-                EventPayload::ContextSkills {
-                    conversation: "main".to_string(),
-                    turn: 2,
-                    ts: "t4".to_string(),
-                    catalog_id: "fixture".into(),
-                    bootstrap_loaded: vec!["beta".to_string()],
-                },
-            ),
-        ];
-
-        assert_eq!(
-            loaded_skill_names(&events, "main"),
-            vec!["alpha".to_string(), "beta".to_string()]
-        );
-    }
-
-    #[test]
-    fn loaded_skill_names_are_conversation_scoped() {
-        let events = vec![
-            event(
-                1,
-                EventPayload::ContextSkills {
-                    conversation: "main".to_string(),
-                    turn: 1,
-                    ts: "t1".to_string(),
-                    catalog_id: "fixture".into(),
-                    bootstrap_loaded: vec![],
-                },
-            ),
-            event(
-                2,
-                EventPayload::ContextSkills {
-                    conversation: "review".to_string(),
-                    turn: 1,
-                    ts: "t2".to_string(),
-                    catalog_id: "fixture".into(),
-                    bootstrap_loaded: vec![],
-                },
-            ),
-            event(
-                3,
-                EventPayload::ToolCall {
-                    turn: 1,
-                    ts: "t3".to_string(),
-                    conversation: Some("review".to_string()),
-                    tool_call_id: "tool_review".to_string(),
-                    request_id: "req_1".to_string(),
-                    index: 0,
-                    tool: "use_skill".to_string(),
-                    args: json!({ "skill_name": "review" }),
-                },
-            ),
-            event(
-                4,
-                EventPayload::ToolResult {
-                    turn: 1,
-                    ts: "t4".to_string(),
-                    conversation: Some("review".to_string()),
-                    tool_call_id: "tool_review".to_string(),
-                    status: "ok".to_string(),
-                    summary: "loaded skill: review".to_string(),
-                    model_content: "review".to_string(),
-                    truncated: false,
-                    files_read: Vec::new(),
-                    files_changed: Vec::new(),
-                    commands_run: Vec::new(),
-                    structured: None,
-                },
-            ),
-        ];
-
-        assert!(loaded_skill_names(&events, "main").is_empty());
-        assert_eq!(
-            loaded_skill_names(&events, "review"),
-            vec!["review".to_string()]
-        );
+            )]);
+            assert_eq!(expected, has_admission(&message, &body));
+            assert!(!has_admission(&message, "other revision"));
+        }
     }
 }

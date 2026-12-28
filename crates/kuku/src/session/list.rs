@@ -78,7 +78,7 @@ impl SessionFile {
             title: facts.title.unwrap_or_default(),
             created_at: facts.created_at,
             turn_count: facts.turns,
-            status: session_status(&self.path.with_file_name("lock"), facts.main_completed),
+            status: session_status(&self.path, facts.main_completed),
             mtime: self.mtime.clone(),
             size: self.size,
         }
@@ -147,14 +147,9 @@ fn collect_sessions(
     Ok(())
 }
 
-fn session_status(lock_path: &Path, completed: bool) -> SessionStatus {
-    if let Ok(content) = fs::read_to_string(lock_path) {
-        let pid_str = content.lines().next().unwrap_or("");
-        if let Ok(pid) = pid_str.parse::<i32>() {
-            if super::process_alive(pid) {
-                return SessionStatus::Active;
-            }
-        }
+fn session_status(path: &Path, completed: bool) -> SessionStatus {
+    if super::runtime::is_open(path) {
+        return SessionStatus::Active;
     }
     if completed {
         SessionStatus::Done

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
+pub(super) use crate::util::json::fingerprint;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::event::{EventPayload, StoredEvent};
 use crate::execution::{ModelImage, OutputReference};
@@ -15,7 +15,7 @@ use super::observe::ReplyPreview;
 use super::retention::{CaptureOrigin, OutputStore, output_id};
 use super::types::{
     AgentConfig, AgentSnapshot, AgentStatus, AgentView, Input, InputSource, InputStatus,
-    PendingInput, QuestionRequest, Receipt, UsageTotals,
+    PendingInput, QuestionRequest, Receipt, SessionOptions, UsageTotals,
 };
 use super::usage::{AgentUsage, SummaryRequest};
 use super::values::{NamedBinding, ValueState};
@@ -68,6 +68,8 @@ pub(super) enum Record {
         claim: CreationClaim,
     },
     AgentCreated {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        external_harness: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         task: Option<Box<InputWithValues>>,
         command_id: String,
@@ -158,6 +160,8 @@ pub(super) enum Record {
     },
     ExecutionStarted {
         address: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        external_harness: bool,
     },
     ExecutionDeferred {
         address: String,
@@ -247,11 +251,6 @@ pub(super) enum Record {
         request_id: String,
         reason: String,
     },
-    ScriptRecoveryCompleted {
-        address: String,
-        turn: u64,
-        tool_call_id: String,
-    },
     CleanupFailed {
         address: String,
         message: String,
@@ -280,6 +279,11 @@ pub(super) enum Record {
         address: String,
         request: QuestionRequest,
         guidance: String,
+    },
+    DelegationWaiting {
+        address: String,
+        turn: u64,
+        request: String,
     },
     QuestionWaiting {
         address: String,
@@ -360,8 +364,21 @@ pub(super) struct ManualCompaction {
     pub(super) finished: bool,
 }
 
+/// A committed wait survives scheduling until its input is admitted. A pending
+/// question alone does not imply a wait, e.g. while awaiting tool approval.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) enum InputWait {
+    Question,
+    Delegation(String),
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct AgentState {
+    pub(super) external_harness: bool,
+    pub(super) waiting_for: Option<InputWait>,
+    // Replaying a wait restores its correlation, not a Host activation grant.
+    #[serde(skip)]
+    pub(super) wake_on_result: bool,
     pub(super) memory_versions: super::memory::Versions,
     pub(super) memory_origin: Option<u64>,
     #[serde(skip)]
@@ -374,11 +391,11 @@ pub(super) struct AgentState {
     #[serde(skip)]
     pub(super) tool_io: HashMap<String, crate::query::ToolIoPhase>,
     pub(super) permission_reply: Option<(String, bool)>,
+    pub(super) submitted_batch_turn: Option<u64>,
     #[serde(skip)]
     pub(super) active_epoch: Option<u64>,
     pub(super) stopped_at: Option<u64>,
     pub(super) continue_queued: bool,
-    discard_cancelled_turn: bool,
     pub(super) model_usage: AgentUsage,
     pub(super) manual_compaction: Option<ManualCompaction>,
     pub(super) summary_request: Option<SummaryRequest>,
@@ -389,8 +406,30 @@ impl AgentState {
         !self.accepted.is_empty()
     }
 
-    pub(super) fn discard_on_resume(&self) -> bool {
-        self.stopped_at.is_some() && self.discard_cancelled_turn
+    pub(super) fn has_resumable_batch(&self) -> bool {
+        self.continuing_turn()
+            && self.stopped_at.is_none()
+            && self.submitted_batch_turn.is_some()
+            && self.submitted_batch_turn == self.snapshot.turn
+    }
+
+    /// Work that can continue on explicit advance even with an empty inbox.
+    pub(super) fn has_resumable_work(&self, turns: &TurnIndex) -> bool {
+        if self.permission_reply.is_some() || self.has_resumable_batch() {
+            return true;
+        }
+        // Admission consumes the wait. Keep the task and its reply together
+        // until settlement so a restart cannot repeat the delegation.
+        let Some(turn) = self.snapshot.turn else {
+            return false;
+        };
+        self.stopped_at.is_none()
+            && turns.end_event_id(&self.snapshot.address, turn).is_none()
+            && self.accepted.iter().rev().any(|entry| {
+                entry.accepted_turn == Some(turn)
+                    && (entry.input.source.is_question_resolution()
+                        || matches!(entry.input.source, InputSource::Result { .. }))
+            })
     }
 
     pub(super) fn can_admit(&self, input: &Input) -> bool {
@@ -451,6 +490,9 @@ impl AgentState {
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct State {
+    /// The current Host supplies policy on each open. It is never replayed.
+    #[serde(skip)]
+    pub(super) permission_mode: crate::permission::PermissionMode,
     pub(super) memory_mode: crate::memory::MemoryMode,
     pub(super) memory_publication: Option<Box<super::memory::Publication>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -462,6 +504,7 @@ pub(super) struct State {
     pub(super) commands: HashMap<String, (String, Receipt)>,
     pub(super) message_rewind_warnings: HashMap<String, Vec<String>>,
     pub(super) deliveries: HashMap<String, InputStatus>,
+    pub(super) input_turns: HashMap<String, u64>,
     pub(super) withdrawals: HashMap<String, InputStatus>,
     pub(super) creation: Option<CreationClaim>,
     pub(super) default_model: Option<crate::config::ModelRef>,
@@ -480,7 +523,8 @@ pub(super) struct State {
     pub(super) script_permissions: BTreeMap<String, crate::query::PermissionRequest>,
     #[serde(default)]
     pub(super) recoverable_scripts: BTreeSet<(u64, String, String)>,
-    pub(super) inline_calls: Vec<super::recovery::InlineCall>,
+    #[serde(with = "crate::event::checkpoint_map")]
+    pub(super) inline_calls: BTreeMap<(u64, String), super::recovery::InlineCall>,
 }
 
 impl State {
@@ -492,7 +536,19 @@ impl State {
             .map(std::num::NonZeroU32::get)
     }
 
-    pub(super) fn acknowledge_job_result(&mut self, agent: &str, job_id: &str) -> Result<()> {
+    fn accept_delivery(&mut self, command_id: String, turn: u64) {
+        self.deliveries
+            .insert(command_id.clone(), InputStatus::Accepted);
+        // A retry can admit the same messages again after an interrupted Turn.
+        self.input_turns.entry(command_id).or_insert(turn);
+    }
+
+    pub(super) fn acknowledge_job_result(
+        &mut self,
+        agent: &str,
+        job_id: &str,
+        turn: u64,
+    ) -> Result<()> {
         let command_id = format!("{JOB_DELIVERY_PREFIX}{job_id}");
         let agent = self.agent_mut(agent)?;
         if let Some(position) = agent
@@ -502,7 +558,8 @@ impl State {
         {
             agent.inbox.remove(position);
             agent.update_inbox();
-            self.deliveries.insert(command_id, InputStatus::Accepted);
+            // The control result consumes the notification in the caller's Turn.
+            self.accept_delivery(command_id, turn);
         }
         Ok(())
     }
@@ -536,6 +593,18 @@ impl State {
         record: Record,
         ts: Option<&str>,
     ) -> Result<Vec<String>> {
+        if let Record::TurnSettled {
+            status: AgentStatus::Idle,
+            turn,
+            output,
+            ..
+        } = &record
+            && turn.is_some() != output.is_some()
+        {
+            return Err(Error::InvalidEventStream(
+                "a completed Turn requires both its ID and its answer".into(),
+            ));
+        }
         let wake = self.settle_delegations(event_id, ts, &record)?;
         match record {
             Record::MemoryMode {
@@ -591,6 +660,7 @@ impl State {
                 }
             }
             Record::AgentCreated {
+                external_harness,
                 task,
                 command_id,
                 fingerprint,
@@ -600,6 +670,9 @@ impl State {
                 self.agents.insert(
                     address.clone(),
                     AgentState {
+                        external_harness,
+                        waiting_for: None,
+                        wake_on_result: false,
                         memory_versions: Default::default(),
                         memory_origin: None,
                         pending_memory: None,
@@ -638,10 +711,10 @@ impl State {
                         reply_preview: None,
                         tool_io: HashMap::new(),
                         permission_reply: None,
+                        submitted_batch_turn: None,
                         active_epoch: None,
                         stopped_at: None,
                         continue_queued: false,
-                        discard_cancelled_turn: false,
                         model_usage: AgentUsage::default(),
                         manual_compaction: None,
                         summary_request: None,
@@ -784,33 +857,24 @@ impl State {
                         agent.set_active_config(None);
                         agent.model_usage.settle(abandoned_turn);
                     }
-                    let ids: HashSet<_> = removed_input_ids.into_iter().collect();
-                    if ids.is_empty() {
-                        Vec::new()
-                    } else {
-                        let mut removed = Vec::new();
-                        agent.accepted.retain(|delivery| {
-                            if ids.contains(&delivery.input.command_id) {
-                                removed.push(delivery.input.command_id.clone());
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        agent.inbox.retain(|delivery| {
-                            if ids.contains(&delivery.input.command_id) {
-                                removed.push(delivery.input.command_id.clone());
-                                false
-                            } else {
-                                true
-                            }
-                        });
+                    let mut ids: HashSet<_> = removed_input_ids.into_iter().collect();
+                    let mut removed = Vec::new();
+                    if !ids.is_empty() {
+                        let mut keep = |delivery: &QueuedDelivery| {
+                            let Some(id) = ids.take(&delivery.input.command_id) else {
+                                return true;
+                            };
+                            removed.push(id);
+                            false
+                        };
+                        agent.accepted.retain(&mut keep);
+                        agent.inbox.retain(keep);
                         if !removed.is_empty() {
                             agent.snapshot.admitted_task = None;
                         }
                         agent.update_inbox();
-                        removed
                     }
+                    removed
                 };
                 self.values.release_turn(&address, abandoned_turn);
                 for id in removed {
@@ -850,8 +914,12 @@ impl State {
                 snapshot.admitted_task = None;
                 self.remember_command(command, event_id, address);
             }
-            Record::ExecutionStarted { address } => {
+            Record::ExecutionStarted {
+                address,
+                external_harness,
+            } => {
                 let agent = self.agent_mut(&address)?;
+                agent.external_harness |= external_harness;
                 agent.reply_preview = None;
                 agent.tool_io.clear();
                 if !agent.continuing_turn() || agent.snapshot.active_config.is_none() {
@@ -906,9 +974,6 @@ impl State {
                 if previous_turn != Some(admitted_turn) {
                     self.values.release_turn(&address, previous_turn);
                 }
-                for id in &input_ids {
-                    self.deliveries.insert(id.clone(), InputStatus::Accepted);
-                }
                 let mut turn_preview = None;
                 for id in input_ids {
                     let agent = self.agent_mut(&address)?;
@@ -923,6 +988,13 @@ impl State {
                         })?;
                     let mut input = agent.inbox.remove(index).expect("input position exists");
                     let first_admission = input.accepted_turn.is_none();
+                    if agent
+                        .waiting_for
+                        .as_ref()
+                        .is_some_and(|wait| wait.admits(&input.input.source))
+                    {
+                        agent.waiting_for = None;
+                    }
                     if message_input_ids.contains(&id) {
                         input.accepted_turn = Some(admitted_turn);
                     } else {
@@ -957,6 +1029,7 @@ impl State {
                         .map(|image| image.key(&address))
                         .collect();
                     agent.accepted.push(input);
+                    self.accept_delivery(id, admitted_turn);
                     for key in image_keys {
                         if let Some(id) = self.model_image_ids.get(&key)
                             && let Some(retained) = self.model_images.get_mut(id)
@@ -1019,6 +1092,7 @@ impl State {
                 }
                 agent.snapshot.permission = None;
                 agent.permission_reply = None;
+                agent.submitted_batch_turn = None;
             }
             Record::AgentStopped {
                 address,
@@ -1054,10 +1128,7 @@ impl State {
                 agent.update_inbox();
                 agent.snapshot.permission = None;
                 agent.permission_reply = None;
-                // A later Stop can revoke the queue wake without undoing the
-                // interruption's cancellation of the accepted Turn.
-                agent.discard_cancelled_turn =
-                    agent.discard_on_resume() || mode != StopMode::Cancel;
+                agent.submitted_batch_turn = None;
                 agent.stopped_at = Some(event_id);
                 agent.continue_queued = mode == StopMode::Interrupt;
                 for id in withdrawn {
@@ -1072,31 +1143,50 @@ impl State {
                 if let Some(command) = command {
                     self.remember_command(command, event_id, address.clone());
                 }
-                // If the service stopped before the interruption could settle, keep
-                // its accepted turn out of the next execution on explicit recovery.
-                let discarded_turn = restore && self.agent(&address)?.discard_on_resume();
-                if discarded_turn {
-                    self.values
-                        .release_turn(&address, self.agent(&address)?.snapshot.turn);
-                }
-                let agent = self.agent_mut(&address)?;
+                let agent = self.agent(&address)?;
                 if restore {
+                    let continuing_turn =
+                        agent.waiting_for.is_some() || agent.has_resumable_work(&self.turns);
+                    if agent.stopped_at.is_some() {
+                        // Every stop cancels the admitted work, even if cleanup
+                        // was interrupted. Cancel may still retain a late reply.
+                        let turn = agent.snapshot.turn;
+                        self.values.release_turn(&address, turn);
+                        let agent = self.agent_mut(&address)?;
+                        agent.accepted.clear();
+                        // A fresh task cannot inherit a stopped request's reply or wake.
+                        agent.snapshot.pending_delegations.clear();
+                        if agent
+                            .inbox
+                            .iter()
+                            .any(|entry| !entry.input.source.is_outcome())
+                        {
+                            let mut retired = Vec::new();
+                            agent.inbox.retain(|entry| {
+                                if matches!(entry.input.source, InputSource::Result { .. }) {
+                                    retired.push(entry.input.command_id.clone());
+                                    return false;
+                                }
+                                true
+                            });
+                            agent.update_inbox();
+                            for id in retired {
+                                self.deliveries.insert(id, InputStatus::Withdrawn);
+                            }
+                        }
+                    }
+                    let agent = self.agent_mut(&address)?;
                     agent.snapshot.status = AgentStatus::Idle;
                     agent.snapshot.execution_id = None;
                     agent.snapshot.resume_blocked = false;
                     agent.stopped_at = None;
                     agent.continue_queued = false;
-                    agent.discard_cancelled_turn = false;
-                    if agent.permission_reply.is_none() {
+                    if !continuing_turn {
                         agent.set_active_config(None);
-                        if discarded_turn {
-                            agent.accepted.clear();
-                        } else {
-                            // Admission order wins over original arrival time. A reply can
-                            // continue the active assignment ahead of older queued work.
-                            for entry in agent.accepted.drain(..).rev() {
-                                agent.inbox.push_front(entry);
-                            }
+                        // Admission order wins over original arrival time. A reply can
+                        // continue the active assignment ahead of older queued work.
+                        for entry in agent.accepted.drain(..).rev() {
+                            agent.inbox.push_front(entry);
                         }
                         agent.update_inbox();
                     }
@@ -1121,14 +1211,9 @@ impl State {
                 agent.permission_reply = Some((request_id, allow));
                 agent.snapshot.status = AgentStatus::Idle;
             }
-            Record::ScriptPermissionWaiting {
-                address, request, ..
-            } => {
-                self.recoverable_scripts.insert((
-                    request.turn,
-                    address,
-                    request.tool_call_id.clone(),
-                ));
+            Record::ScriptPermissionWaiting { request, .. } => {
+                // An approval can arrive after the script has become a Job.
+                // Only an unpaired run_js dispatch needs a parent ToolResult.
                 self.script_permissions.insert(request.id.clone(), request);
             }
             Record::ScriptPermissionReplied {
@@ -1143,14 +1228,6 @@ impl State {
             }
             Record::ScriptPermissionEnded { request_id, .. } => {
                 self.script_permissions.remove(&request_id);
-            }
-            Record::ScriptRecoveryCompleted {
-                address,
-                turn,
-                tool_call_id,
-            } => {
-                self.recoverable_scripts
-                    .remove(&(turn, address, tool_call_id));
             }
             Record::SessionClosed => {}
             Record::JobFinished {
@@ -1211,12 +1288,36 @@ impl State {
                 );
                 self.agent_mut(&address)?.snapshot.questions.push(request);
             }
-            Record::QuestionWaiting { address, .. } => {
+            Record::DelegationWaiting {
+                address,
+                turn,
+                request,
+            } => {
                 let agent = self.agent_mut(&address)?;
+                if agent.snapshot.turn != Some(turn)
+                    || !agent.snapshot.pending_delegations.contains_key(&request)
+                {
+                    return Err(Error::InvalidEventStream(
+                        "delegation wait has no matching request in this Turn".into(),
+                    ));
+                }
+                agent.reply_preview = None;
+                agent.snapshot.status = AgentStatus::Waiting;
+                agent.waiting_for = Some(InputWait::Delegation(request));
+            }
+            Record::QuestionWaiting { address, turn } => {
+                let agent = self.agent_mut(&address)?;
+                if agent.snapshot.turn != Some(turn) {
+                    return Err(Error::InvalidEventStream(
+                        "question wait has no matching Turn".into(),
+                    ));
+                }
                 agent.reply_preview = None;
                 agent.snapshot.permission = None;
                 agent.permission_reply = None;
+                agent.submitted_batch_turn = None;
                 agent.snapshot.status = AgentStatus::Waiting;
+                agent.waiting_for = Some(InputWait::Question);
             }
             Record::QuestionExtended {
                 command,
@@ -1318,7 +1419,12 @@ impl State {
         })
     }
 
-    pub(super) fn view(&self, address: &str, cursor: u64) -> Result<AgentView> {
+    pub(super) fn view(
+        &self,
+        address: &str,
+        cursor: u64,
+        options: Option<&SessionOptions>,
+    ) -> Result<AgentView> {
         Ok(AgentView {
             session_default_model: self.default_model.clone(),
             session_context_limit: self.context_limit,
@@ -1327,7 +1433,7 @@ impl State {
             agents: self.snapshots(),
             cursor,
             pending_inputs: self.pending_inputs(address)?,
-            pending_question_wakes: self.pending_question_wakes(),
+            pending_wakes: self.pending_wakes(options),
         })
     }
 
@@ -1349,8 +1455,18 @@ impl State {
         snapshot
     }
 
-    pub(super) fn observe_script_dispatch(&mut self, payload: &crate::event::EventPayload) {
-        if let crate::event::EventPayload::Unknown(data) = payload
+    pub(super) fn observe_script_dispatch(&mut self, payload: &EventPayload) {
+        if let EventPayload::ToolResult {
+            turn,
+            conversation,
+            tool_call_id,
+            ..
+        } = payload
+            && !self.recoverable_scripts.is_empty()
+        {
+            self.recoverable_scripts
+                .remove(&(*turn, conversation.clone(), tool_call_id.clone()));
+        } else if let EventPayload::Unknown(data) = payload
             && data["kind"] == "runtime.tool_dispatched"
             && data["tool"] == "run_js"
             && let (Some(turn), Some(agent), Some(id)) = (
@@ -1370,7 +1486,7 @@ impl State {
                 || agent.snapshot.status == AgentStatus::Stopped
                     && agent.snapshot.execution_id.is_some()
             {
-                if agent.permission_reply.is_none() {
+                if agent.waiting_for.is_none() && !agent.has_resumable_work(&self.turns) {
                     agent.set_active_config(None);
                 }
                 let snapshot = &mut agent.snapshot;
@@ -1474,10 +1590,6 @@ fn task_preview(text: &str) -> Option<String> {
     let text = text.trim();
     (!text.is_empty())
         .then(|| text[..text.floor_char_boundary(text.len().min(TASK_PREVIEW_BYTES))].to_owned())
-}
-
-pub(super) fn fingerprint(value: &impl Serialize) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
 pub(super) fn timestamp() -> Result<String> {

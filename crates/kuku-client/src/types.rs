@@ -405,7 +405,7 @@ pub enum RetrySource {
     /// A provider request retry decision.
     #[serde(rename = "runtime.model_retry")]
     Provider,
-    /// A model-output recovery.
+    /// Model-output recovery in a client preview or recording.
     #[serde(rename = "model.recovery")]
     Recovery,
     /// An event source introduced by a newer runtime.
@@ -464,7 +464,7 @@ pub enum RetryStopReason {
     Unknown,
 }
 
-/// Structured metadata from a durable model retry or recovery event.
+/// Provider retry metadata shared by progress snapshots and history entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryMetadata {
     /// The source event kind, when known.
@@ -479,13 +479,13 @@ pub struct RetryMetadata {
     pub max_attempts: Option<u64>,
     /// Authoritative provider failure kind.
     pub failed_kind: Option<RetryFailureKind>,
-    /// Recovery reason, when this is a model recovery event.
+    /// Recovery reason carried by a client preview.
     pub reason: Option<String>,
     /// Request associated with a provider retry.
     pub request_id: Option<String>,
-    /// Request that triggered a model recovery.
+    /// Request that triggered recovery in a client preview.
     pub from_request_id: Option<String>,
-    /// Request created by a model recovery.
+    /// Request created by recovery in a client preview.
     pub to_request_id: Option<String>,
     /// Policy-selected wait duration in milliseconds.
     pub delay_ms: Option<u64>,
@@ -647,7 +647,7 @@ pub enum HistoryKind {
     Status,
     /// Persisted execution failure.
     Error,
-    /// A durable provider retry or model recovery decision.
+    /// A durable provider retry decision.
     Retry,
     /// Progress or a terminal outcome of context compaction.
     Compaction,

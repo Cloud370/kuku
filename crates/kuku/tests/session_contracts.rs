@@ -87,7 +87,11 @@ async fn idle(session: &Session) -> AgentSnapshot {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let snapshot = session.agent("main").unwrap();
-            if snapshot.status != AgentStatus::Running {
+            // A submitted review can release the worker until its reply arrives.
+            if snapshot.status != AgentStatus::Running
+                && !(snapshot.status == AgentStatus::Waiting
+                    && !snapshot.pending_delegations.is_empty())
+            {
                 assert_eq!(AgentStatus::Idle, snapshot.status, "{snapshot:?}");
                 return snapshot;
             }

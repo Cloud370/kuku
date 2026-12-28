@@ -5,14 +5,16 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::time::Instant;
 
+use crate::conversation::address::ConversationAddress;
 use crate::event::{EventPayload, EventStore};
+use crate::permission::DispatchAccess;
 use crate::{Error, JobStatus, Session};
 
 use crate::config::{
     Config, DiscoveryConfig, HandoffConfig, LogsConfig, PluginConfig, UpdateConfig,
 };
 
-use super::super::{AgentConfig, SessionOptions};
+use super::super::{AgentConfig, ScriptOwner, SessionOptions};
 use super::{JobRequest, Record, timestamp};
 
 fn dispatch_recorded_call(path: &Path, tool: &str, id: &str, turn: u64) -> EventStore {
@@ -21,7 +23,7 @@ fn dispatch_recorded_call(path: &Path, tool: &str, id: &str, turn: u64) -> Event
         .append(EventPayload::ToolCall {
             turn,
             ts: timestamp().unwrap(),
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             tool_call_id: id.into(),
             request_id: "req_1".into(),
             index: 0,
@@ -52,17 +54,31 @@ fn session_options(root: &Path) -> SessionOptions {
     SessionOptions::new(root, root.join("data"), config)
 }
 
-#[tokio::test]
-async fn queued_input_wins_at_script_dispatch_and_stays_latched_after_transfer() {
-    use super::super::{Activation, Input, ScriptOwner};
-    use std::sync::atomic::Ordering;
+fn job_request(turn: u64, call: &str) -> JobRequest {
+    JobRequest {
+        agent: "main".into(),
+        execution_id: turn,
+        turn,
+        tool_call_id: call.into(),
+        tool: "run_command".into(),
+        output_activity: Default::default(),
+        output_id: Default::default(),
+        command: None,
+        summary: call.into(),
+        started: Instant::now(),
+        stop: Default::default(),
+        lifetime_ms: 300_000,
+        blocks_next_step: false,
+    }
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let session = Session::open(session_options(dir.path())).await.unwrap();
+async fn active_script(root: &Path) -> (Session, ScriptOwner) {
+    let session = Session::open(session_options(root)).await.unwrap();
     session
         .commit(
             &mut session.inner.state.lock().unwrap(),
             Record::AgentCreated {
+                external_harness: false,
                 task: None,
                 command_id: "create".into(),
                 fingerprint: String::new(),
@@ -75,26 +91,124 @@ async fn queued_input_wins_at_script_dispatch_and_stays_latched_after_transfer()
         .commit(
             &mut session.inner.state.lock().unwrap(),
             Record::ExecutionStarted {
+                external_harness: false,
                 address: "main".into(),
             },
         )
         .unwrap();
+    {
+        let mut state = session.inner.state.lock().unwrap();
+        let agent = state.agent_mut("main").unwrap();
+        agent.active_epoch = Some(execution_id);
+        agent.snapshot.turn = Some(execution_id);
+    }
     let owner = ScriptOwner {
+        agent: ConversationAddress::MAIN,
         execution_id,
+        turn: execution_id,
+        tool_call_id: "script".into(),
+        skill_names: Vec::new(),
         detached: Default::default(),
         steered: Default::default(),
         stop: Default::default(),
     };
+    (session, owner)
+}
+
+#[tokio::test]
+async fn only_the_current_execution_or_its_running_job_owns_script_receipts() {
+    use crate::tool::ToolResultEnvelope;
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (session, owner) = active_script(dir.path()).await;
+    let turn = owner.turn;
+    let record = || {
+        session.commit_script_action(&owner, EventPayload::Unknown(json!({
+        "kind":"workspace.action", "ts":timestamp().unwrap(), "agent":"main", "turn":turn, "tool_call_id":"script",
+        "action_id":"script/action_1", "tool":"write_file", "target":"file", "status":"ok", "facts":{}
+    })))
+    };
+    let dispatch = || {
+        session
+            .mark_script_action_dispatched(&owner, DispatchAccess::Read, None)
+            .unwrap()
+    };
+    let stale = || {
+        let before = session.events(0, 128).unwrap();
+        assert!(!dispatch());
+        assert!(matches!(record(), Err(Error::ExecutionNotActive(id)) if id == owner.execution_id));
+        assert_eq!(session.events(0, 128).unwrap(), before);
+    };
+    assert!(dispatch());
+    for (execution, current_turn, epoch) in [
+        (turn + 1, turn, Some(turn + 1)),
+        (turn, turn + 1, Some(turn)),
+        (turn, turn, None),
+    ] {
+        {
+            let mut state = session.inner.state.lock().unwrap();
+            let agent = state.agent_mut("main").unwrap();
+            agent.snapshot.execution_id = Some(execution);
+            agent.snapshot.turn = Some(current_turn);
+            agent.active_epoch = epoch;
+        }
+        stale();
+    }
+    owner.detached.store(true, Ordering::Release);
+    stale();
+    {
+        let mut state = session.inner.state.lock().unwrap();
+        dispatch_recorded_call(session.events_path(), "run_js", "script", turn);
+        let agent = state.agent_mut("main").unwrap();
+        agent.active_epoch = Some(turn + 1);
+        agent.snapshot.execution_id = Some(turn + 1);
+        agent.snapshot.turn = Some(turn + 1);
+        session
+            .register_job(
+                &mut state,
+                &JobRequest {
+                    tool: "run_js".into(),
+                    stop: owner.stop.clone(),
+                    ..job_request(turn, "script")
+                },
+            )
+            .unwrap();
+    }
+    assert!(dispatch());
+    owner.stop.set(crate::StopSource::User).unwrap();
+    assert!(!dispatch());
+    record().unwrap();
+    session
+        .finish_job(
+            "main",
+            "job-1",
+            ToolResultEnvelope::cancelled("stopped"),
+            1,
+            &owner.stop,
+        )
+        .unwrap();
+    stale();
+    session.close().await.unwrap();
+    stale();
+}
+
+#[tokio::test]
+async fn queued_input_wins_at_script_dispatch_and_stays_latched_after_transfer() {
+    use super::super::{Activation, Input};
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (session, owner) = active_script(dir.path()).await;
     let mut input = Input::new("stop", "main", "stop writing");
     input.activation = Activation::Enqueue;
     session.send(input).unwrap();
     let dispatch = || {
         session
             .mark_script_action_dispatched(
-                "main",
                 &owner,
-                &[],
-                EventPayload::Unknown(json!({"kind":"test.dispatch"})),
+                DispatchAccess::Write,
+                Some(EventPayload::Unknown(json!({"kind":"test.dispatch"}))),
             )
             .unwrap()
     };
@@ -107,7 +221,7 @@ async fn queued_input_wins_at_script_dispatch_and_stays_latched_after_transfer()
 }
 
 #[tokio::test]
-async fn reopening_settles_a_script_and_its_dispatched_sibling_before_the_first_approval() {
+async fn reopening_settles_only_the_interrupted_script_before_its_first_approval() {
     let dir = tempfile::tempdir().unwrap();
     let mut options = session_options(dir.path());
     options.session_id = Some("script-recovery".into());
@@ -119,6 +233,7 @@ async fn reopening_settles_a_script_and_its_dispatched_sibling_before_the_first_
             .commit(
                 &mut state,
                 Record::AgentCreated {
+                    external_harness: false,
                     task: None,
                     command_id: "fixture-agent".into(),
                     fingerprint: String::new(),
@@ -150,9 +265,9 @@ async fn reopening_settles_a_script_and_its_dispatched_sibling_before_the_first_
             Ok(())
         })
         .unwrap();
-        assert_eq!(2, results.len());
+        assert_eq!(1, results.len());
         assert!(results["script"].contains("Restart the remaining script steps"));
-        assert!(results["sibling"].contains("prior effects are unknown"));
+        assert!(!results.contains_key("sibling"));
         assert!(reopened.pending_permissions().is_empty());
         reopened.close().await.unwrap();
         drop(reopened);
@@ -172,6 +287,7 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
             .commit(
                 &mut state,
                 Record::AgentCreated {
+                    external_harness: false,
                     task: None,
                     command_id: "fixture-agent".into(),
                     fingerprint: String::new(),
@@ -185,15 +301,12 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
             .append(EventPayload::ToolResult {
                 turn: 3,
                 ts: timestamp().unwrap(),
-                conversation: Some("main".into()),
+                conversation: "main".into(),
                 tool_call_id: "unrelated".into(),
                 status: "ok".into(),
                 summary: "unrelated output".into(),
                 model_content: String::new(),
                 truncated: false,
-                files_read: Vec::new(),
-                files_changed: Vec::new(),
-                commands_run: Vec::new(),
                 structured: Some(json!({"kind": "job", "job_id": "job-42", "tool": "run_command"})),
             })
             .unwrap();
@@ -306,25 +419,6 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
     use crate::tool::ToolResultEnvelope;
     use crate::{Activation, Input, InputStatus};
 
-    fn job_request(turn: u64, call: &str) -> JobRequest {
-        JobRequest {
-            agent: "main".into(),
-            execution_id: turn,
-            turn,
-            tool_call_id: call.into(),
-            tool: "run_command".into(),
-            output_activity: Default::default(),
-            output_id: Default::default(),
-            command: None,
-            summary: call.into(),
-            started: Instant::now(),
-            stop: Default::default(),
-
-            lifetime_ms: 300_000,
-            blocks_next_step: false,
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let mut options = session_options(dir.path());
     options.session_id = Some("isolated-job-error".into());
@@ -338,6 +432,7 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
                 .commit(
                     &mut state,
                     Record::AgentCreated {
+                        external_harness: false,
                         task: None,
                         command_id: format!("create-{address}"),
                         fingerprint: String::new(),
@@ -350,11 +445,14 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
                 .commit(
                     &mut state,
                     Record::ExecutionStarted {
+                        external_harness: false,
                         address: address.into(),
                     },
                 )
                 .unwrap();
-            state.agent_mut(address).unwrap().snapshot.turn = Some(execution);
+            let agent = state.agent_mut(address).unwrap();
+            agent.active_epoch = Some(execution);
+            agent.snapshot.turn = Some(execution);
             executions.push(execution);
         }
         let main_execution = executions[0];
@@ -434,7 +532,7 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
     );
     assert_eq!(None, session.agent("other").unwrap().job_needing_review());
     assert!(matches!(
-        session.mark_tool_dispatch("main", main_execution, main_execution, "blocked", "write_file", false),
+        session.mark_tool_dispatch("main", main_execution, main_execution, "blocked", "write_file", DispatchAccess::Write),
         Err(Error::JobCleanupReviewRequired(job)) if job == "job-1"
     ));
     session
@@ -444,7 +542,7 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
             main_execution,
             "read",
             "read_file",
-            true,
+            DispatchAccess::Read,
         )
         .unwrap();
     session
@@ -454,7 +552,7 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
             other_execution,
             "other-write",
             "write_file",
-            false,
+            DispatchAccess::Write,
         )
         .unwrap();
 

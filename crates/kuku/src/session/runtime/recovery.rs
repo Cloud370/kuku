@@ -12,6 +12,7 @@ use crate::tool::ToolResultEnvelope;
 
 use super::jobs::JobReplay;
 use super::record::{AgentState, Record, State};
+use super::turns::TurnProgress;
 use super::{InputStatus, Session, reduce_event, retention};
 
 // Packed projections are rebuilt from the journal when their derived fields change.
@@ -76,12 +77,18 @@ pub(super) fn open(
     output_dir: &Path,
     id: &str,
     max_bytes: usize,
-) -> Result<(EventStore, Projection)> {
+) -> Result<(EventStore, Projection, super::boundary::PendingAdmissions)> {
     let mut checkpoint = Projection::new(output_dir, id, max_bytes)?;
-    let writer = EventStore::open_replaying(events, |replay| checkpoint.observe(replay, None))?;
+    let mut pending = super::boundary::PendingAdmissions::default();
+    let writer = EventStore::open_replaying(events, |replay| {
+        if let Replay::Event(event) = &replay {
+            pending.observe(event);
+        }
+        checkpoint.observe(replay, None)
+    })?;
     checkpoint.state.restore_memory_views(events)?;
     checkpoint.startup = checkpoint.startup.at_limit(max_bytes);
-    Ok((writer, checkpoint))
+    Ok((writer, checkpoint, pending))
 }
 
 pub(super) fn pack(writer: EventStore, events: &Path, id: &str, max_bytes: usize) -> Result<()> {
@@ -188,16 +195,35 @@ fn recover_state(
     Ok((state, cursor, summary))
 }
 
-// Replay retains only open calls and event IDs. A confirmed effect can outlive
-// the worker that normally appends its ToolResult, including across a checkpoint.
+// A denial or an inline receipt can outlive the worker that normally writes
+// its ToolResult. Turn IDs are Session-wide, including for permission events
+// that carry no Agent address. Retain no argument or output copies here.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct InlineCall {
     agent: String,
-    turn: u64,
-    id: String,
     tool: String,
-    dispatched: bool,
-    receipt: Option<u64>,
+    state: InlineState,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum InlineState {
+    Proposed,
+    Denied(String),
+    Dispatched(Option<u64>),
+}
+
+impl AgentState {
+    fn consume_permission(&mut self, turn: u64, id: &str) {
+        if self
+            .snapshot
+            .permission
+            .as_ref()
+            .is_some_and(|p| p.turn == turn && p.tool_call_id == id)
+        {
+            self.snapshot.permission = None;
+            self.permission_reply = None;
+        }
+    }
 }
 
 impl State {
@@ -205,64 +231,118 @@ impl State {
         match payload {
             EventPayload::ToolCall {
                 turn,
-                conversation: Some(agent),
+                conversation: agent,
                 tool_call_id,
                 tool,
                 ..
-            } if matches!(tool.as_str(), "ask_user" | "update_memory") => {
-                self.inline_calls.push(InlineCall {
-                    agent: agent.clone(),
-                    turn: *turn,
-                    id: tool_call_id.clone(),
-                    tool: tool.clone(),
-                    dispatched: false,
-                    receipt: None,
-                });
+            } => {
+                self.inline_calls
+                    .entry((*turn, tool_call_id.clone()))
+                    .or_insert_with(|| InlineCall {
+                        agent: agent.clone(),
+                        tool: tool.clone(),
+                        state: InlineState::Proposed,
+                    });
+            }
+            EventPayload::Unknown(data) if data["kind"] == "runtime.tool_batch_submitted" => {
+                if let (Some(address), Some(turn)) = (data["agent"].as_str(), data["turn"].as_u64())
+                    && let Some(agent) = self.agents.get_mut(address)
+                    && agent.snapshot.turn == Some(turn)
+                    && agent.stopped_at.is_none()
+                {
+                    // Keep the Turn here. Recovery verifies the submitted calls
+                    // before admitting any of them.
+                    agent.submitted_batch_turn = Some(turn);
+                }
+            }
+            EventPayload::PermissionDeny {
+                turn,
+                tool_call_id,
+                tool,
+                reason,
+                ..
+            } => {
+                if let Some(call) = self.inline_calls.get_mut(&(*turn, tool_call_id.clone()))
+                    && call.tool == *tool
+                    && matches!(call.state, InlineState::Proposed)
+                {
+                    call.state = InlineState::Denied(reason.clone());
+                    if let Some(agent) = self.agents.get_mut(&call.agent) {
+                        agent.consume_permission(*turn, tool_call_id);
+                    }
+                }
             }
             EventPayload::Unknown(data) if data["kind"] == "runtime.tool_dispatched" => {
-                let Some(call) = self.inline_calls.iter_mut().find(|c| {
-                    data["agent"] == c.agent
-                        && data["turn"] == c.turn
-                        && data["tool_call_id"] == c.id
-                        && data["tool"] == c.tool
-                }) else {
+                let (Some(address), Some(turn), Some(id)) = (
+                    data["agent"].as_str(),
+                    data["turn"].as_u64(),
+                    data["tool_call_id"].as_str(),
+                ) else {
                     return;
                 };
-                call.dispatched = true;
-                // The dispatch consumed this approval. Don't replay run.decide.
-                if let Some(agent) = self.agents.get_mut(&call.agent)
-                    && agent
-                        .snapshot
-                        .permission
-                        .as_ref()
-                        .is_some_and(|p| p.turn == call.turn && p.tool_call_id == call.id)
+                if let Some(agent) = self.agents.get_mut(address) {
+                    agent.consume_permission(turn, id);
+                }
+                let key = (turn, id.to_owned());
+                if let Some(call) = self.inline_calls.get_mut(&key)
+                    && call.agent == address
                 {
-                    agent.snapshot.permission = None;
-                    agent.permission_reply = None;
+                    if matches!(call.tool.as_str(), "ask_user" | "update_memory")
+                        && data["tool"] == call.tool
+                    {
+                        if !matches!(call.state, InlineState::Dispatched(_)) {
+                            call.state = InlineState::Dispatched(None);
+                        }
+                    } else {
+                        // A generic dispatch has no recoverable inline receipt.
+                        self.inline_calls.remove(&key);
+                    }
                 }
             }
             EventPayload::ToolResult {
                 turn,
-                conversation: Some(agent),
+                conversation: address,
                 tool_call_id,
                 ..
-            } => self
-                .inline_calls
-                .retain(|c| c.agent != *agent || c.turn != *turn || c.id != *tool_call_id),
-            EventPayload::TurnCompleted {
-                conversation, turn, ..
+            } => {
+                if let Some(agent) = self.agents.get_mut(address) {
+                    agent.consume_permission(*turn, tool_call_id);
+                }
+                let key = (*turn, tool_call_id.clone());
+                if self
+                    .inline_calls
+                    .get(&key)
+                    .is_some_and(|call| call.agent == *address)
+                {
+                    self.inline_calls.remove(&key);
+                }
             }
-            | EventPayload::TurnCancelled {
-                conversation, turn, ..
-            }
-            | EventPayload::TurnInterrupted {
+            EventPayload::ModelResponse {
                 conversation, turn, ..
             } => {
-                self.inline_calls
-                    .retain(|c| c.dispatched || c.turn != *turn || c.agent != *conversation);
+                if let Some(agent) = self.agents.get_mut(conversation)
+                    && agent.submitted_batch_turn == Some(*turn)
+                {
+                    agent.submitted_batch_turn = None;
+                }
             }
-            _ => {}
+            _ => {
+                if let Some((agent, turn)) = payload.terminal_turn() {
+                    self.finish_inline(agent, turn);
+                }
+            }
         }
+    }
+
+    fn finish_inline(&mut self, address: &str, turn: u64) {
+        if let Some(agent) = self.agents.get_mut(address)
+            && agent.submitted_batch_turn == Some(turn)
+        {
+            agent.submitted_batch_turn = None;
+        }
+        self.inline_calls.retain(|(owner, _), call| {
+            *owner != turn || !matches!(call.state, InlineState::Proposed)
+        });
     }
 
     pub(super) fn inline_receipt(
@@ -273,60 +353,111 @@ impl State {
         turn: u64,
         id: &str,
     ) {
-        if let Some(call) = self.inline_calls.iter_mut().find(|call| {
-            call.dispatched
-                && call.agent == agent
-                && call.turn == turn
-                && call.id == id
-                && call.tool == tool
-        }) {
-            call.receipt = Some(event);
+        if let Some(call) = self.inline_calls.get_mut(&(turn, id.to_owned()))
+            && call.agent == agent
+            && call.tool == tool
+            && let InlineState::Dispatched(receipt) = &mut call.state
+        {
+            *receipt = Some(event);
         }
     }
 }
 
 impl Session {
+    /// Finish a torn transcript/settlement pair after tool and Job recovery.
+    /// Replay queues delegation results but never grants a wake on reopen.
+    pub(super) fn recover_terminal_turns(&self) -> Result<()> {
+        let mut state = self.inner.state.lock().unwrap();
+        let pending = state
+            .agents
+            .values()
+            .filter_map(|agent| self.terminal_settlement(&state, agent))
+            .collect::<Vec<_>>();
+        for record in pending {
+            self.append_record(&mut state, record)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn terminal_settlement(&self, state: &State, agent: &AgentState) -> Option<Record> {
+        let address = &agent.snapshot.address;
+        let turn = agent.snapshot.turn.filter(|_| agent.continuing_turn())?;
+        let failure = match state.turns.progress(address, turn)? {
+            TurnProgress::Started { .. } => return None,
+            TurnProgress::Cancelled => state.cleanup_failures.get(address).cloned(),
+            TurnProgress::Interrupted(reason) => Some(reason.clone()),
+        };
+        let blocked = agent.snapshot.resume_blocked;
+        let error = if blocked {
+            agent.snapshot.last_error.clone()
+        } else {
+            failure
+        };
+        Some(self.unfinished_settlement(agent, error, blocked))
+    }
+
     pub(super) fn recover_inline_results(&self) -> Result<()> {
-        let calls = std::mem::take(&mut self.inner.state.lock().unwrap().inline_calls);
-        for call in calls.into_iter().filter(|call| call.dispatched) {
-            let result = if let Some(id) = call.receipt {
-                let page = EventStore::read_page(self.events_path(), id - 1, 1)?;
-                let receipt = page
-                    .first()
-                    .filter(|e| e.id == id)
-                    .map(Record::from_event)
-                    .transpose()?
-                    .flatten();
-                match receipt {
-                    Some(Record::QuestionRequested {
-                        request, guidance, ..
-                    }) => request.tool_result(&guidance)?,
-                    Some(Record::MemoryUpdated { updates, .. }) => match updates.as_slice() {
-                        [update] => crate::memory::MemoryUpdate::tool_result(Some(update))?,
-                        _ => ToolResultEnvelope::error(
-                            "memory update unconfirmed",
-                            "The write could not be confirmed. Inspect memory before retrying.",
-                        ),
-                    },
-                    _ => {
-                        return Err(crate::Error::InvalidEventStream(format!(
-                            "missing inline tool receipt at event {id}"
-                        )));
+        let mut state = self.inner.state.lock().unwrap();
+        let calls = std::mem::take(&mut state.inline_calls);
+        for ((turn, tool_call_id), call) in calls {
+            let result = match call.state {
+                InlineState::Proposed => {
+                    // Replay already retired terminal proposals. Keep the current
+                    // batch so a denial after reopening consumes its exact request.
+                    if state
+                        .agents
+                        .get(&call.agent)
+                        .is_some_and(|agent| agent.snapshot.turn == Some(turn))
+                    {
+                        state.inline_calls.insert((turn, tool_call_id), call);
+                    }
+                    continue;
+                }
+                InlineState::Denied(reason) => ToolResultEnvelope::blocked(
+                    &reason,
+                    format!("The action was not dispatched. {reason}."),
+                ),
+                InlineState::Dispatched(Some(id)) => {
+                    let page = EventStore::read_page(self.events_path(), id - 1, 1)?;
+                    let receipt = page
+                        .first()
+                        .filter(|e| e.id == id)
+                        .map(Record::from_event)
+                        .transpose()?
+                        .flatten();
+                    match receipt {
+                        Some(Record::QuestionRequested {
+                            request, guidance, ..
+                        }) => request.tool_result(&guidance)?,
+                        Some(Record::MemoryUpdated { updates, .. }) => match updates.as_slice() {
+                            [update] => crate::memory::MemoryUpdate::tool_result(Some(update))?,
+                            _ => ToolResultEnvelope::error(
+                                "memory update unconfirmed",
+                                "The write could not be confirmed. Inspect memory before retrying.",
+                            ),
+                        },
+                        _ => {
+                            return Err(crate::Error::InvalidEventStream(format!(
+                                "missing inline tool receipt at event {id}"
+                            )));
+                        }
                     }
                 }
-            } else {
-                // No question or publication intent was journaled before the
-                // crash. Neither tool can have taken effect without that record.
-                let reason = format!("{} interrupted before taking effect", call.tool);
-                let mut result = ToolResultEnvelope::cancelled(&reason);
-                result.model_content = reason;
-                result
+                InlineState::Dispatched(None) => {
+                    // No question or publication intent was journaled before the
+                    // crash. Neither tool can have taken effect without that record.
+                    let reason = format!("{} interrupted before taking effect", call.tool);
+                    let mut result = ToolResultEnvelope::cancelled(&reason);
+                    result.model_content = reason;
+                    result
+                }
             };
-            EventStore::open(self.events_path())?.append(
+            self.append_execution_fact(
+                &mut state,
                 super::controls::cancelled_tool_result(
                     &call.agent,
-                    call.turn,
-                    &call.id,
+                    turn,
+                    &tool_call_id,
                     result,
                     None,
                 )?,
@@ -372,6 +503,7 @@ mod tests {
                 writer
                     .append(
                         Record::AgentCreated {
+                            external_harness: false,
                             task: None,
                             command_id: format!("create-{address}"),
                             fingerprint: "fingerprint".into(),
@@ -428,6 +560,7 @@ mod tests {
         let created = writer
             .append(
                 Record::AgentCreated {
+                    external_harness: false,
                     task: None,
                     command_id: "create".into(),
                     fingerprint: "fingerprint".into(),
@@ -445,19 +578,20 @@ mod tests {
                 turn: 1,
             })
             .unwrap();
-        let prompt = writer
-            .append(EventPayload::MessageUser {
+        let pending = writer
+            .append(EventPayload::ToolCall {
                 ts: String::new(),
                 conversation: "main".into(),
                 turn: 1,
-                text: "a".repeat(20_000),
-                source: crate::InputSource::User,
-                delivery: None,
-                images: Vec::new(),
+                request_id: "req_1".into(),
+                tool_call_id: "write".into(),
+                index: 0,
+                tool: "write_file".into(),
+                args: serde_json::json!({"path":"file", "content":"a".repeat(20_000)}),
             })
             .unwrap();
         let mut saved = Projection::new(&outputs, "session", original_limit).unwrap();
-        for event in [created, started, prompt.clone()] {
+        for event in [created, started, pending.clone()] {
             saved.observe(Replay::Event(event), None).unwrap();
         }
         assert!(saved.startup.read(&events, "main").is_err());
@@ -478,7 +612,7 @@ mod tests {
             .read(&events, "main")
             .unwrap();
         let expected = StartupCache::new(new_limit).read(&events, "main").unwrap();
-        assert!(actual.contains(&prompt));
+        assert!(actual.contains(&pending));
         assert_eq!(actual, expected);
 
         let mut packing = Projection::new(&outputs, "session", new_limit).unwrap();

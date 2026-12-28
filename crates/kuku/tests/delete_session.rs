@@ -1,3 +1,5 @@
+mod common;
+
 use kuku::session::{delete_session, list_sessions};
 use std::fs;
 use tempfile::tempdir;
@@ -7,13 +9,9 @@ fn write_session(dir: &std::path::Path, id: &str) {
     fs::create_dir_all(&session_dir).unwrap();
     fs::write(
         session_dir.join("events.jsonl"),
-        "{\"id\":1,\"ts\":\"2026-05-01T00:00:00Z\",\"kind\":\"session.created\",\"session_id\":\"s_test\",\"created_at\":\"2026-05-01T00:00:00Z\"}\n{\"id\":3,\"ts\":\"2026-05-01T00:00:01Z\",\"kind\":\"message.user\",\"source\":{\"kind\":\"user\"},\"conversation\":\"main\",\"turn\":1,\"text\":\"hello\"}\n{\"id\":4,\"ts\":\"2026-05-01T00:00:01Z\",\"kind\":\"turn.started\",\"conversation\":\"main\",\"turn\":1}\n{\"id\":5,\"ts\":\"2026-05-01T00:00:02Z\",\"kind\":\"turn.completed\",\"conversation\":\"main\",\"turn\":1}\n",
-    ).unwrap();
-}
-
-fn write_lock(dir: &std::path::Path, id: &str, pid: i32) {
-    let lock_path = dir.join(id).join("lock");
-    fs::write(&lock_path, format!("{pid}\n2026-05-01T00:00:00Z\n")).unwrap();
+        common::session_events(id, "2026-05-01T00:00:00Z", "hello", "done"),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -58,7 +56,8 @@ fn delete_active_session_returns_locked_error() {
     std::fs::create_dir_all(&sessions_dir).unwrap();
 
     write_session(&sessions_dir, "s_active");
-    write_lock(&sessions_dir, "s_active", std::process::id() as i32);
+    let path = sessions_dir.join("s_active/events.jsonl");
+    let _writer = kuku::event::EventStore::open(&path).unwrap();
 
     let result = delete_session(home, Some(&workspace), "s_active");
     assert!(result.is_err());
@@ -66,7 +65,7 @@ fn delete_active_session_returns_locked_error() {
 }
 
 #[test]
-fn delete_with_dead_lock_succeeds() {
+fn delete_after_writer_release_succeeds() {
     let dir = tempdir().unwrap();
     let home = dir.path();
     let workspace = std::fs::canonicalize(dir.path()).unwrap();
@@ -76,7 +75,7 @@ fn delete_with_dead_lock_succeeds() {
     std::fs::create_dir_all(&sessions_dir).unwrap();
 
     write_session(&sessions_dir, "s_dead");
-    write_lock(&sessions_dir, "s_dead", 99999);
+    drop(kuku::event::EventStore::open(sessions_dir.join("s_dead/events.jsonl")).unwrap());
 
     delete_session(home, Some(&workspace), "s_dead").unwrap();
     assert!(!sessions_dir.join("s_dead").exists());

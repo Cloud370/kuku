@@ -8,38 +8,37 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, OwnedSemaphorePermit, oneshot};
 
-use crate::event::{EventPayload, EventStore};
-use crate::permission::{ActionAuthorization, ToolAuthorization, ToolAuthorizer, authorize_action};
+use crate::event::EventPayload;
+use crate::permission::{
+    ActionAuthorization, DispatchAccess, ToolAuthorization, ToolAuthorizer, authorize_action,
+};
 use crate::session::runtime::ScriptOwner;
 use crate::tool::builtin::common::{ExecutorObservation, changed_file_target, prepare_file_target};
 use crate::tool::run_js::{
     self, ScriptCall, ScriptExecution, ScriptFuture, ScriptHost, ScriptOperation, WorkspaceActions,
 };
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
-use crate::{Error, Result, Session};
+use crate::{Error, Result};
 
 use super::helpers::{display_summary, now_timestamp, permission_candidate};
 use super::job_slots::{ForegroundJob, JobExecution};
 use super::types::{
-    ExecSlot, PendingRun, PermissionRequest, QueuedToolCall, SlotEvent, ToolKind, WorkspaceAccess,
+    ExecSlot, PermissionRequest, QueuedToolCall, SlotEvent, ToolKind, TurnState, WorkspaceAccess,
 };
 
 pub(super) fn spawn(
-    pending: &PendingRun,
+    pending: &TurnState,
     queued: &QueuedToolCall,
     (job, completion): (Box<ForegroundJob>, oneshot::Sender<SlotEvent>),
-) -> Result<ExecSlot> {
-    let session = Session {
-        inner: pending
-            .query
-            .runtime
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(|| {
-                Error::InvalidArgument("workspace execution requires an open Session".into())
-            })?,
-    };
-    let limits = pending.query.runtime_limits.workspace_script.clone();
+) -> ExecSlot {
+    let (session, execution_id) = (pending.session.clone(), pending.execution);
+    let limits = pending
+        .session
+        .inner
+        .options
+        .limits
+        .workspace_script
+        .clone();
     let host_capacity = session.workspace_execution_host();
     let job_execution = job.execution();
     let host = Arc::new(WorkspaceHost {
@@ -49,15 +48,19 @@ pub(super) fn spawn(
             limits.result_bytes,
         ),
         job: job_execution.clone(),
-        owner: ScriptOwner {
+        owner: Arc::new(ScriptOwner {
+            agent: pending.conversation.clone(),
+            turn: pending.turn,
+            tool_call_id: queued.tool_call.id.clone(),
+            skill_names: pending
+                .skill_registry
+                .as_ref()
+                .map_or_else(Vec::new, |registry| registry.names().to_vec()),
             detached: job.detached_flag(),
             steered: job_execution.steered.clone(),
             stop: job.stop_handle(),
-            execution_id: pending
-                .query
-                .runtime_execution
-                .expect("Session owns the script"),
-        },
+            execution_id,
+        }),
         host_result_limit: limits.host_bytes / 2,
         actions: WorkspaceActions {
             session,
@@ -65,26 +68,20 @@ pub(super) fn spawn(
             original_turn: pending.turn,
             tool_call_id: queued.tool_call.id.clone(),
             workspace: pending.workspace.clone(),
-            preview_bytes: pending.query.runtime_limits.max_preview_bytes,
-            io_limits: pending.query.runtime_limits.workspace_io,
-            max_command_seconds: pending.query.runtime_limits.max_command_seconds,
-            max_command_memory_bytes: pending.query.runtime_limits.max_command_memory_bytes,
+            preview_bytes: pending.session.inner.options.limits.max_preview_bytes,
+            io_limits: pending.session.inner.options.limits.workspace_io,
+            max_command_seconds: pending.session.inner.options.limits.max_command_seconds,
+            max_command_memory_bytes: pending
+                .session
+                .inner
+                .options
+                .limits
+                .max_command_memory_bytes,
         },
-        call_id: queued.tool_call.id.clone(),
-        turn: pending.turn,
         home: pending.kuku_home.clone(),
-        plugins: pending.plugin_registry.clone(),
-        source: pending.query.input_source.clone(),
-        authority: pending
-            .query
-            .authorizer
-            .clone()
-            .expect("Session provides authority"),
+        source: pending.input_source.clone(),
+        authority: pending.session.inner.options.authorizer.clone(),
         methods: selected_methods(pending),
-        skill_names: pending
-            .skill_registry
-            .as_ref()
-            .map_or_else(Vec::new, |registry| registry.names().to_vec()),
     });
     let code = queued.tool_call.args["code"].as_str().map(str::to_owned);
     let cancel = Arc::new(Notify::new());
@@ -111,19 +108,19 @@ pub(super) fn spawn(
         job_execution.finish_observation();
         let _ = completion.send(SlotEvent::Done(outcome));
     });
-    Ok(ExecSlot {
+    ExecSlot {
         tool_call_id: queued.tool_call.id.clone(),
-        conversation: Some(pending.conversation.clone()),
+        conversation: pending.conversation.clone(),
         kind: ToolKind::Simple,
         workspace_access: WorkspaceAccess::Exclusive,
         label: queued.display_summary.clone(),
         cancel,
         stop_source: None,
         job: Some(job),
-    })
+    }
 }
 
-pub(super) fn method_hint(pending: &PendingRun, name: &str) -> Option<String> {
+pub(super) fn method_hint(pending: &TurnState, name: &str) -> Option<String> {
     super::run::find_tool_definition(pending, "run_js")?;
     selected_methods(pending)
         .iter()
@@ -131,7 +128,7 @@ pub(super) fn method_hint(pending: &PendingRun, name: &str) -> Option<String> {
         .then(|| format!("Use run_js and call tools.{name}(args) inside the JavaScript code."))
 }
 
-fn selected_methods(pending: &PendingRun) -> Vec<ToolDefinition> {
+fn selected_methods(pending: &TurnState) -> Vec<ToolDefinition> {
     run_js::method_definitions(|op| {
         let definition = super::run::find_tool_definition(pending, op.name())?;
         Some(if op == ScriptOperation::ReadOutput {
@@ -145,15 +142,11 @@ fn selected_methods(pending: &PendingRun) -> Vec<ToolDefinition> {
 struct WorkspaceHost {
     console: console::ScriptConsole,
     job: JobExecution,
-    owner: ScriptOwner,
+    owner: Arc<ScriptOwner>,
     actions: WorkspaceActions,
     host_result_limit: usize,
     methods: Vec<ToolDefinition>,
-    skill_names: Vec<String>,
-    call_id: String,
-    turn: u64,
     home: PathBuf,
-    plugins: Option<Arc<crate::plugin::PluginRegistry>>,
     source: crate::InputSource,
     authority: Arc<dyn ToolAuthorizer>,
 }
@@ -207,12 +200,19 @@ impl ScriptHost for WorkspaceHost {
     }
 }
 impl WorkspaceHost {
-    fn has_step_input(&self) -> Result<bool> {
-        self.actions.session.script_has_step_input(
-            &self.actions.agent,
-            &self.owner,
-            &self.skill_names,
-        )
+    fn can_dispatch(&self, execution: &ScriptExecution) -> Result<bool> {
+        if execution.is_cancelled() {
+            return Ok(false);
+        }
+        if self.actions.session.script_can_dispatch(&self.owner)? {
+            return Ok(true);
+        }
+        if self.owner.steered.load(Ordering::Acquire) {
+            execution.stop_for_new_input();
+        } else {
+            execution.stop();
+        }
+        Ok(false)
     }
 
     async fn perform(
@@ -221,10 +221,9 @@ impl WorkspaceHost {
         execution: Arc<ScriptExecution>,
         mut permit: OwnedSemaphorePermit,
     ) -> Result<ToolResultEnvelope> {
-        if self.has_step_input()? {
-            execution.stop_for_new_input();
+        if !self.can_dispatch(&execution)? {
             return Ok(ToolResultEnvelope::cancelled(
-                "new input arrived at the workspace action boundary",
+                "run_js stopped before dispatch",
             ));
         }
         let name = call.op.name();
@@ -234,8 +233,7 @@ impl WorkspaceHost {
                 name,
             ));
         };
-        if (!definition.read_only
-            || super::runtime_tools::pre_execute_hooks(self.plugins.as_deref()))
+        if !definition.read_only
             && let Some(job_id) = self
                 .actions
                 .session
@@ -243,31 +241,13 @@ impl WorkspaceHost {
         {
             return Ok(super::runtime_tools::job_review_blocked(&job_id));
         }
-        let id = format!("{}/{}", self.call_id, call.id);
-        let mut context = vec![];
-        let prepared = super::tool_exec::prepare_host_action(
-            self.plugins.as_deref(),
-            self.actions.session.events_path(),
-            &self.actions.workspace,
-            self.turn,
-            name,
-            &call.args,
-            &id,
-            &mut context,
-        )
-        .await?;
-        if let Some(block) = prepared.block {
-            return Ok(ToolResultEnvelope::blocked(
-                "workspace action blocked by hook",
-                block.reason,
-            ));
-        }
-        let mut args = prepared.args;
+        let id = format!("{}/{}", self.owner.tool_call_id, call.id);
+        let mut args = call.args.clone();
         if call.op == ScriptOperation::ReadOutput {
             super::runtime_tools::output::prepare_local(
                 &self.actions.session,
                 &self.actions.agent,
-                self.turn,
+                self.owner.turn,
                 &mut args,
             )?;
         }
@@ -275,7 +255,7 @@ impl WorkspaceHost {
             super::runtime_tools::output::prepare_search(
                 &self.actions.session,
                 &self.actions.agent,
-                self.turn,
+                self.owner.turn,
                 &mut args,
             )?;
         }
@@ -283,7 +263,7 @@ impl WorkspaceHost {
             super::runtime_tools::values::prepare_save(
                 &self.actions.session,
                 &self.actions.agent,
-                self.turn,
+                self.owner.turn,
                 &args,
             )?;
         }
@@ -304,15 +284,15 @@ impl WorkspaceHost {
             }
             self.actions.workspace.clone()
         };
-        let candidate = permission_candidate(name, &args);
+        let target = action_target(call.op, &args)?;
         let schema = super::runtime_tools::schema(definition);
         let action = ToolAuthorization {
             session_id: self.actions.session.id().into(),
             agent: self.actions.agent.clone(),
             source: self.source.clone(),
-            tool_call_id: id.clone(),
+            tool_call_id: id,
             tool: schema,
-            args: args.clone(),
+            args,
             workspace,
         };
         let decision = authorize_action(
@@ -321,27 +301,22 @@ impl WorkspaceHost {
             self.authority.as_ref(),
             &action,
         )?;
-        if self.has_step_input()? {
-            execution.stop_for_new_input();
-        }
-        if execution.is_cancelled() {
+        if !self.can_dispatch(&execution)? {
             return Ok(ToolResultEnvelope::cancelled(
                 "run_js stopped before dispatch",
             ));
         }
-        let mutating = !definition.read_only;
-        let target = args
-            .get("path")
-            .or(args.get("id"))
-            .or(args.get("name"))
-            .unwrap_or(&Value::Null);
-        match decision {
-            ActionAuthorization::Allow => {}
+        let receipt = ScriptReceipt {
+            id: &action.tool_call_id,
+            definition,
+            target,
+            owner: &self.owner,
+        };
+        let approved = match decision {
+            ActionAuthorization::Allow => false,
             ActionAuthorization::Deny { source, reason } => {
                 self.record(
-                    &id,
-                    name,
-                    target,
+                    &receipt,
                     "blocked",
                     json!({"source":source, "reason":reason}),
                 )?;
@@ -353,18 +328,16 @@ impl WorkspaceHost {
             ActionAuthorization::Defer { source } => {
                 drop(permit);
                 let allowed = self
-                    .approve(&action, source, &definition.risk, &candidate, &execution)
+                    .approve(&action, source, &definition.risk, &execution)
                     .await?;
-                if execution.is_cancelled() {
+                if !self.can_dispatch(&execution)? {
                     return Ok(ToolResultEnvelope::cancelled(
                         "run_js stopped before dispatch",
                     ));
                 }
                 if !allowed {
                     self.record(
-                        &id,
-                        name,
-                        target,
+                        &receipt,
                         "blocked",
                         json!({"source":source, "reason":"approval denied"}),
                     )?;
@@ -373,27 +346,26 @@ impl WorkspaceHost {
                         "the prepared operation was not dispatched",
                     ));
                 }
-                if self.has_step_input()? {
-                    execution.stop_for_new_input();
-                }
                 let Some(resumed_permit) = execution.operation_permit(call.op).await else {
                     return Ok(ToolResultEnvelope::cancelled(
                         "run_js stopped before dispatch",
                     ));
                 };
                 permit = resumed_permit;
-                if let Some(reason) = authorize_action(
+                let current = authorize_action(
                     self.actions.session.permission_mode(),
                     definition.read_only,
                     self.authority.as_ref(),
                     &action,
-                )?
-                .rejection_after_approval(source)
-                {
+                )?;
+                if !self.can_dispatch(&execution)? {
+                    return Ok(ToolResultEnvelope::cancelled(
+                        "run_js stopped before dispatch",
+                    ));
+                }
+                if let Some(reason) = current.rejection_after_approval(source) {
                     self.record(
-                        &id,
-                        name,
-                        target,
+                        &receipt,
                         "blocked",
                         json!({"source":"active_policy", "reason":reason}),
                     )?;
@@ -402,23 +374,27 @@ impl WorkspaceHost {
                         "the approved operation no longer satisfies the active policy",
                     ));
                 }
+                true
             }
-        }
+        };
         let supplied_full_write = call.op == ScriptOperation::WriteFile
             && call.args["content"]
                 .as_str()
-                .is_some_and(|content| args["content"].as_str() == Some(content));
-        let mut result = self
-            .execute_authorized(&call, args, execution.clone(), mutating, permit)
+                .is_some_and(|content| action.args["content"].as_str() == Some(content));
+        let result = self
+            .execute_authorized(
+                &call,
+                action.args,
+                execution.clone(),
+                &receipt,
+                approved,
+                permit,
+            )
             .await?;
         if supplied_full_write {
             if let Some(observation) = ExecutorObservation::committed_write(&result) {
                 execution.stage_observation(&call.id, observation);
             }
-        }
-        if !context.is_empty() {
-            result.model_content.push('\n');
-            result.model_content.push_str(&context.join("\n"));
         }
         Ok(result)
     }
@@ -428,38 +404,33 @@ impl WorkspaceHost {
         action: &ToolAuthorization,
         source: &str,
         risk: &str,
-        candidate: &str,
         execution: &ScriptExecution,
     ) -> Result<bool> {
         let request = PermissionRequest {
             id: format!(
                 "script:{}:{}:{}",
-                self.actions.agent, self.turn, action.tool_call_id
+                self.actions.agent, self.owner.turn, action.tool_call_id
             ),
-            tool_call_id: self.call_id.clone(),
-            turn: self.turn,
-            conversation: crate::conversation::address::ConversationAddress::parse(
-                &self.actions.agent,
-            )
-            .map_err(Error::InvalidArgument)?,
+            tool_call_id: self.owner.tool_call_id.clone(),
+            turn: self.owner.turn,
+            conversation: self.owner.agent.clone(),
             tool: action.tool.name.clone(),
             risk: risk.into(),
             summary: display_summary(&action.tool.name, &action.args, Some(256)),
-            candidate: candidate.into(),
+            candidate: permission_candidate(&action.tool.name, &action.args),
             source: source.into(),
             workspace: Some(action.workspace.clone()),
             arguments: Some(action.args.clone()),
         };
         let id = request.id.clone();
         let session = &self.actions.session;
-        let approval = session.request_script_permission(request, self.owner.clone())?;
         tokio::select! {
             biased;
             _ = execution.cancelled() => {
                 session.end_script_permission(&id, "the script stopped before the operation was approved")?;
                 Ok(false)
             }
-            reply = approval => Ok(reply.unwrap_or(false)),
+            reply = session.request_script_permission(request, &self.owner) => reply,
         }
     }
 
@@ -468,19 +439,13 @@ impl WorkspaceHost {
         call: &ScriptCall,
         args: Value,
         execution: Arc<ScriptExecution>,
-        mutating: bool,
+        receipt: &ScriptReceipt<'_>,
+        approved: bool,
         permit: OwnedSemaphorePermit,
     ) -> Result<ToolResultEnvelope> {
         let local_id = &call.id;
         let operation = call.op;
-        let id = format!("{}/{local_id}", self.call_id);
         let name = operation.name();
-        let target = args
-            .get("path")
-            .or(args.get("id"))
-            .or(args.get("name"))
-            .cloned()
-            .unwrap_or(Value::Null);
         if execution.is_cancelled() {
             return Ok(ToolResultEnvelope::cancelled(
                 "stopped before prepared action dispatch",
@@ -497,35 +462,49 @@ impl WorkspaceHost {
                 return Ok(blocked);
             }
         }
-        if mutating {
+        let (access, dispatch) = if receipt.definition.read_only {
+            (DispatchAccess::Read, None)
+        } else {
+            let access = if approved {
+                DispatchAccess::ApprovedWrite
+            } else {
+                DispatchAccess::Write
+            };
             let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&args)?));
-            let payload = self.action_event(
-                &id,
-                name,
-                &target,
-                "dispatched",
-                json!({"args_sha256":hash}),
-            )?;
-            match self.actions.session.mark_script_action_dispatched(
-                &self.actions.agent,
-                &self.owner,
-                &self.skill_names,
-                payload,
-            ) {
-                Ok(true) => {}
-                Ok(false) => {
-                    if self.owner.steered.load(Ordering::Acquire) {
-                        execution.stop_for_new_input();
-                    }
-                    return Ok(ToolResultEnvelope::cancelled(
-                        "stopped before prepared action dispatch",
-                    ));
+            (
+                access,
+                Some(receipt.event("dispatched", json!({"args_sha256":hash}))?),
+            )
+        };
+        match self
+            .actions
+            .session
+            .mark_script_action_dispatched(receipt.owner, access, dispatch)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                if self.owner.steered.load(Ordering::Acquire) {
+                    execution.stop_for_new_input();
                 }
-                Err(Error::JobCleanupReviewRequired(job_id)) => {
-                    return Ok(super::runtime_tools::job_review_blocked(&job_id));
-                }
-                Err(error) => return Err(error),
+                return Ok(ToolResultEnvelope::cancelled(
+                    "stopped before prepared action dispatch",
+                ));
             }
+            Err(Error::JobCleanupReviewRequired(job_id)) => {
+                return Ok(super::runtime_tools::job_review_blocked(&job_id));
+            }
+            Err(Error::InvalidArgument(reason)) => {
+                self.record(
+                    receipt,
+                    "blocked",
+                    json!({"source":"active_policy", "reason":reason}),
+                )?;
+                return Ok(ToolResultEnvelope::blocked(
+                    reason,
+                    "the prepared operation was not dispatched",
+                ));
+            }
+            Err(error) => return Err(error),
         }
         let result = match operation {
             ScriptOperation::ReadOutput => {
@@ -580,16 +559,16 @@ impl WorkspaceHost {
         let result = result.unwrap_or_else(|e| {
             ToolResultEnvelope::error("workspace action failed", e.to_string())
         });
-        if mutating {
-            let mut receipt = json!({"truncated":result.truncated,"cleanup_incomplete":result.faults.cleanup_incomplete});
+        if !receipt.definition.read_only {
+            let mut facts = json!({"truncated":result.truncated,"cleanup_incomplete":result.faults.cleanup_incomplete});
             if let Some(detail) = &result.structured {
                 if operation == ScriptOperation::SaveValue {
                     if let Some(reference) = detail.get("reference") {
-                        receipt["output_ref"] = reference.clone();
+                        facts["output_ref"] = reference.clone();
                     }
                 }
                 if detail.get("commit_state").is_some() {
-                    receipt["mutation"] = detail["kind"].clone();
+                    facts["mutation"] = detail["kind"].clone();
                 }
                 for key in [
                     "commit_state",
@@ -604,11 +583,11 @@ impl WorkspaceHost {
                     "quota_truncated",
                 ] {
                     if let Some(fact) = detail.get(key) {
-                        receipt[key] = fact.clone();
+                        facts[key] = fact.clone();
                     }
                 }
             }
-            if let Err(err) = self.record(&id, name, &target, &result.status, receipt) {
+            if let Err(err) = self.record(receipt, &result.status, facts) {
                 return Ok(ToolResultEnvelope::output_failure(
                     "action receipt could not be saved",
                     err.to_string(),
@@ -620,30 +599,53 @@ impl WorkspaceHost {
         Ok(result)
     }
 
-    fn record(
-        &self,
-        id: &str,
-        name: &str,
-        target: &Value,
-        status: &str,
-        facts: Value,
-    ) -> Result<()> {
-        EventStore::open(self.actions.session.events_path())?
-            .append(self.action_event(id, name, target, status, facts)?)?;
-        Ok(())
+    fn record(&self, receipt: &ScriptReceipt<'_>, status: &str, facts: Value) -> Result<()> {
+        self.actions
+            .session
+            .commit_script_action(receipt.owner, receipt.event(status, facts)?)
     }
+}
 
-    fn action_event(
-        &self,
-        id: &str,
-        name: &str,
-        target: &Value,
-        status: &str,
-        facts: Value,
-    ) -> Result<EventPayload> {
+struct ScriptReceipt<'a> {
+    owner: &'a ScriptOwner,
+    id: &'a str,
+    definition: &'a ToolDefinition,
+    target: Option<String>,
+}
+
+impl ScriptReceipt<'_> {
+    fn event(&self, status: &str, facts: Value) -> Result<EventPayload> {
         Ok(EventPayload::Unknown(json!({
-            "kind":"workspace.action","ts":now_timestamp()?,"agent":self.actions.agent,"turn":self.turn,
-            "tool_call_id":self.call_id,"action_id":id,"tool":name,"target":target,"status":status,"facts":facts
+            "kind":"workspace.action","ts":now_timestamp()?,"agent":self.owner.agent.as_str(),
+            "turn":self.owner.turn,"tool_call_id":self.owner.tool_call_id,"action_id":self.id,
+            "tool":self.definition.name,"target":self.target,"status":status,"facts":facts
         })))
     }
+}
+
+// Bind the receipt to the actual selector before asking for permission. In
+// particular, draft output IDs otherwise reach the executor only after dispatch.
+fn action_target(operation: ScriptOperation, args: &Value) -> Result<Option<String>> {
+    use ScriptOperation as Op;
+    let field = match operation {
+        Op::RunCommand | Op::CreateOutput | Op::ListValues => return Ok(None),
+        Op::AppendOutput if !args["text"].is_string() => {
+            return Err(Error::InvalidArgument(
+                "append_output requires string text".into(),
+            ));
+        }
+        Op::AppendOutput | Op::FinishOutput | Op::ReadOutput | Op::SearchOutput => "id",
+        Op::SaveValue => "name",
+        Op::FindFiles
+        | Op::SearchText
+        | Op::ReadFile
+        | Op::StatFile
+        | Op::WriteFile
+        | Op::EditFile
+        | Op::RemoveFile => "path",
+    };
+    let target = args[field].as_str().ok_or_else(|| {
+        Error::InvalidArgument(format!("{} requires a string {field}", operation.name()))
+    })?;
+    Ok(Some(target.into()))
 }

@@ -1,23 +1,17 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::event::history::event_turn;
 use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::{Error, Result};
 
-use super::{MAX_SELECTION_BYTES_FACTOR, SnapshotCache, belongs};
+use super::{MAX_SELECTION_BYTES_FACTOR, SnapshotCache, read_indexed_event};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct StartupCache {
     after: u64,
     budget: usize,
-    session: Option<StoredEvent>,
     agents: BTreeMap<String, AgentStartup>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct AgentStartup {
-    selection: Selection,
-    failure: Option<String>,
 }
 
 impl StartupCache {
@@ -25,7 +19,6 @@ impl StartupCache {
         Self {
             after: 0,
             budget: max_bytes.saturating_mul(MAX_SELECTION_BYTES_FACTOR),
-            session: None,
             agents: BTreeMap::new(),
         }
     }
@@ -43,350 +36,284 @@ impl StartupCache {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.session = None;
         self.agents.clear();
     }
 
     pub(crate) fn observe(&mut self, event: &StoredEvent) {
         self.after = event.id;
-        if matches!(&event.payload, EventPayload::SessionCreated { .. }) {
-            self.session = Some(event.clone());
-            for (address, startup) in &mut self.agents {
-                startup.observe(event, address);
+        // Only permission records identify the Agent by its Session-unique Turn.
+        let address = match &event.payload {
+            EventPayload::PermissionRequested { turn, .. }
+            | EventPayload::PermissionAllow { turn, .. }
+            | EventPayload::PermissionDeny { turn, .. } => {
+                if let Some((agent, startup)) = self
+                    .agents
+                    .iter_mut()
+                    .find(|(_, startup)| startup.latest_turn == Some(*turn))
+                {
+                    startup.observe(event, agent);
+                }
+                return;
             }
-            return;
-        }
-        match startup_owner(&event.payload) {
-            Some(StartupOwner::Agent(address)) => {
-                let startup = self.agents.entry(address.into()).or_insert_with(|| {
-                    let mut startup = AgentStartup::new(self.budget);
-                    if let Some(session) = &self.session {
-                        startup.observe(session, address);
+            EventPayload::TurnStarted { conversation, .. }
+            | EventPayload::ContextSkills { conversation, .. }
+            | EventPayload::ModelResponse { conversation, .. }
+            | EventPayload::ModelError { conversation, .. }
+            | EventPayload::ToolCall { conversation, .. }
+            | EventPayload::ToolResult { conversation, .. } => conversation.as_str(),
+            EventPayload::Unknown(value) => {
+                let Some(agent) = value["agent"].as_str() else {
+                    return;
+                };
+                match value["kind"].as_str() {
+                    Some("runtime.context_admitted" | "runtime.step_prepared") => {
+                        self.agent(agent).snapshots.observe_context(value);
+                        return;
                     }
-                    startup
-                });
-                startup.observe(event, address);
-            }
-            Some(StartupOwner::Turn(turn)) => {
-                for (address, startup) in &mut self.agents {
-                    if startup.selection.latest_turn == Some(turn) {
-                        startup.observe(event, address);
+                    Some(
+                        "runtime.tool_batch_submitted"
+                        | "runtime.tool_prepared"
+                        | "runtime.tool_dispatched"
+                        | "runtime.model_rejected"
+                        | "runtime.compaction_started",
+                    ) => agent,
+                    Some("runtime.model_retry")
+                        if value["recovery"] == "regenerate_tool_arguments" =>
+                    {
+                        agent
                     }
+                    _ => return,
                 }
             }
-            None => {}
-        }
+            _ => return,
+        };
+        self.agent(address).observe(event, address);
     }
 
-    pub(crate) fn read(&mut self, path: &Path, agent: &str) -> Result<Vec<StoredEvent>> {
+    fn agent(&mut self, address: &str) -> &mut AgentStartup {
+        self.agents
+            .entry(address.into())
+            .or_insert_with(|| AgentStartup::new(self.budget))
+    }
+
+    fn refresh(&mut self, path: &Path, agent: &str) -> Result<Option<&mut AgentStartup>> {
         EventStore::visit_after_path(path, self.after, |event| {
             self.observe(&event);
             Ok(())
         })?;
-        if let Some(startup) = self.agents.get_mut(agent) {
-            if let Some(failure) = &startup.failure {
-                return Err(Error::InvalidArgument(failure.clone()));
-            }
-            return startup.selection.events();
+        let startup = self.agents.get_mut(agent);
+        if let Some(failure) = startup
+            .as_ref()
+            .and_then(|startup| startup.failure.as_ref())
+        {
+            return Err(Error::InvalidArgument(failure.clone()));
         }
-        Ok(self.session.iter().cloned().collect())
-    }
-}
-
-impl AgentStartup {
-    fn new(budget: usize) -> Self {
-        Self {
-            selection: Selection::new(budget),
-            failure: None,
-        }
+        Ok(startup)
     }
 
-    fn observe(&mut self, event: &StoredEvent, address: &str) {
-        if self.failure.is_none() {
-            if let Err(error) = self.selection.observe(event.clone(), address) {
-                self.failure = Some(match error {
-                    Error::InvalidArgument(message) => message,
-                    error => error.to_string(),
-                });
-                self.selection = Selection::new(self.selection.budget);
-            }
-        }
+    // Borrow call identities and result cursors without restoring pending actions
+    // or materializing snapshots from other Turns.
+    pub(crate) fn current(&mut self, path: &Path, agent: &str) -> Result<&[StoredEvent]> {
+        Ok(self
+            .refresh(path, agent)?
+            .map_or(&[], |startup| startup.current.as_slice()))
     }
-}
 
-enum StartupOwner<'a> {
-    Agent(&'a str),
-    Turn(u64),
-}
-
-fn startup_owner(payload: &EventPayload) -> Option<StartupOwner<'_>> {
-    match payload {
-        EventPayload::PromptSnapshot { conversation, .. }
-        | EventPayload::ContextSkills { conversation, .. }
-        | EventPayload::MessageUser { conversation, .. }
-        | EventPayload::TurnStarted { conversation, .. }
-        | EventPayload::TurnCompleted { conversation, .. }
-        | EventPayload::TurnCancelled { conversation, .. }
-        | EventPayload::TurnInterrupted { conversation, .. }
-        | EventPayload::ModelResponse { conversation, .. }
-        | EventPayload::ModelError { conversation, .. }
-        | EventPayload::ModelRecovery { conversation, .. } => {
-            Some(StartupOwner::Agent(conversation))
+    pub(crate) fn read(&mut self, path: &Path, agent: &str) -> Result<Vec<StoredEvent>> {
+        match self.refresh(path, agent)? {
+            Some(startup) => startup.events(path),
+            None => Ok(Vec::new()),
         }
-        EventPayload::ToolCall {
-            turn, conversation, ..
-        }
-        | EventPayload::ToolResult {
-            turn, conversation, ..
-        } => Some(
-            conversation
-                .as_deref()
-                .map_or(StartupOwner::Turn(*turn), StartupOwner::Agent),
-        ),
-        EventPayload::PermissionRequested { turn, .. }
-        | EventPayload::PermissionAllow { turn, .. }
-        | EventPayload::PermissionDeny { turn, .. } => Some(StartupOwner::Turn(*turn)),
-        EventPayload::Unknown(value) => {
-            let record = &value["record"];
-            match value["kind"].as_str() {
-                Some("runtime.operation")
-                    if matches!(
-                        record["operation"].as_str(),
-                        Some("agent_created" | "agent_configured")
-                    ) =>
-                {
-                    record["address"].as_str().map(StartupOwner::Agent)
-                }
-                Some(
-                    "runtime.context_admitted"
-                    | "runtime.step_prepared"
-                    | "runtime.tool_prepared"
-                    | "runtime.tool_dispatched"
-                    | "runtime.model_rejected"
-                    | "runtime.compaction_started"
-                    | "runtime.model_retry",
-                ) => value["agent"].as_str().map(StartupOwner::Agent),
-                _ => None,
-            }
-        }
-        _ => None,
     }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Selection {
+struct AgentStartup {
+    failure: Option<String>,
     latest_turn: Option<u64>,
-    metadata: BTreeMap<String, StoredEvent>,
     current: Vec<StoredEvent>,
+    pending: BTreeMap<String, PendingTool>,
+    pending_bytes: usize,
     skills: Vec<StoredEvent>,
     snapshots: SnapshotCache,
-    metadata_bytes: usize,
     current_bytes: usize,
     skills_bytes: usize,
     budget: usize,
 }
 
-impl Selection {
+// The current Turn keeps proposal identities in model order for accounting
+// and batch validation. Only unpaired calls need the action and its authority.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct PendingTool {
+    arguments: Vec<(u64, serde_json::Value)>,
+    actions: Vec<StoredEvent>,
+    deferred: Vec<u64>,
+    bytes: usize,
+}
+
+impl AgentStartup {
     fn new(budget: usize) -> Self {
         Self {
+            failure: None,
             latest_turn: None,
-            metadata: BTreeMap::new(),
             current: Vec::new(),
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
             skills: Vec::new(),
             snapshots: SnapshotCache::default(),
-            metadata_bytes: 2,
             current_bytes: 2,
             skills_bytes: 2,
             budget,
         }
     }
 
-    fn observe(&mut self, mut event: StoredEvent, agent: &str) -> Result<()> {
-        let mut changed = false;
-        let key = match &event.payload {
-            EventPayload::SessionCreated { .. } => Some("session".into()),
-            EventPayload::PromptSnapshot { conversation, .. } if conversation == agent => {
-                Some("prompt".into())
-            }
-            EventPayload::Unknown(value)
-                if value["kind"] == "runtime.operation"
-                    && value["record"]["address"] == agent
-                    && matches!(
-                        value["record"]["operation"].as_str(),
-                        Some("agent_created" | "agent_configured")
-                    ) =>
-            {
-                value["record"]["operation"].as_str().map(str::to_string)
-            }
-            _ => None,
-        };
-        if let Some(key) = key {
-            self.metadata.insert(key, event);
-            self.metadata_bytes = serde_json::to_vec(&self.metadata)?.len();
-            return Ok(());
+    fn reset_turn(&mut self, turn: Option<u64>) {
+        self.latest_turn = turn;
+        self.current = Vec::new();
+        self.current_bytes = 2;
+        self.pending.clear();
+        self.pending_bytes = 0;
+    }
+
+    fn observe(&mut self, event: &StoredEvent, agent: &str) {
+        if let Err(error) = self.reduce(event, agent) {
+            self.failure = Some(match error {
+                Error::InvalidArgument(message) => message,
+                error => error.to_string(),
+            });
+            // Keep observing cross-Turn evidence and the next Turn's boundary.
+            self.reset_turn(None);
         }
-        if let EventPayload::ContextSkills { conversation, .. } = &event.payload {
-            if conversation == agent {
+    }
+
+    fn reduce(&mut self, event: &StoredEvent, agent: &str) -> Result<()> {
+        let turn = match &event.payload {
+            EventPayload::ContextSkills { .. } => {
                 if self.skills.len() == 2 {
                     self.skills.remove(0);
                 }
-                self.skills.push(event);
+                self.skills.push(event.clone());
                 self.skills_bytes = serde_json::to_vec(&self.skills)?.len();
+                return Ok(());
             }
+            EventPayload::TurnStarted { turn, .. } => {
+                self.failure = None;
+                self.reset_turn(Some(*turn));
+                self.current_bytes = json_array_bytes(1, serde_json::to_vec(event)?.len());
+                self.current.push(event.clone());
+                return Ok(());
+            }
+            EventPayload::Unknown(value) => value["turn"].as_u64(),
+            payload => event_turn(payload),
+        };
+        let current = turn.is_some() && turn == self.latest_turn;
+        if !current && !matches!(event.payload, EventPayload::ToolResult { .. }) {
             return Ok(());
         }
-        if let EventPayload::TurnStarted {
-            turn, conversation, ..
-        } = &event.payload
-        {
-            if conversation == agent {
-                self.latest_turn = Some(*turn);
-                self.current.clear();
-                self.current_bytes = json_array_bytes(1, serde_json::to_vec(&event)?.len());
-                self.current.push(event);
-            }
+        let mut event = event.clone();
+        let changed = self.snapshots.observe_result(&mut event, agent)?;
+        if current {
+            self.record_current(event)?;
+        } else if !changed {
             return Ok(());
         }
-        if let EventPayload::Unknown(value) = &event.payload {
-            if value["agent"] == agent {
-                self.snapshots.observe_context(value);
-            }
-        }
-        changed |= self
-            .snapshots
-            .observe_result(&mut event, agent, self.latest_turn)?;
-        let turn = match &event.payload {
-            EventPayload::ToolCall {
-                turn, conversation, ..
-            }
-            | EventPayload::ToolResult {
-                turn, conversation, ..
-            } if belongs(conversation.as_deref(), *turn, agent, self.latest_turn) => Some(*turn),
-            EventPayload::PermissionRequested { turn, .. }
-            | EventPayload::PermissionAllow { turn, .. }
-            | EventPayload::PermissionDeny { turn, .. } => Some(*turn),
-            EventPayload::ModelRecovery {
-                turn, conversation, ..
-            }
-            | EventPayload::ModelResponse {
-                turn, conversation, ..
-            }
-            | EventPayload::ModelError {
-                turn, conversation, ..
-            } if conversation == agent => Some(*turn),
-            EventPayload::TurnCompleted {
-                turn, conversation, ..
-            }
-            | EventPayload::TurnCancelled {
-                turn, conversation, ..
-            }
-            | EventPayload::TurnInterrupted {
-                turn, conversation, ..
-            }
-            | EventPayload::MessageUser {
-                turn, conversation, ..
-            } if conversation == agent => Some(*turn),
+        // Evict the same snapshots during replay and live observation, regardless
+        // of whether a reader visited this intermediate state of the batch.
+        let base = self.current_bytes + self.skills_bytes;
+        let active = base + self.pending_bytes;
+        let bytes = if fits_without_snapshots(active, self.budget) {
+            active
+        } else {
+            base
+        };
+        trim_snapshot_cache(bytes, &mut self.snapshots, self.budget)
+    }
+
+    fn record_current(&mut self, mut event: StoredEvent) -> Result<()> {
+        let action = match &event.payload {
+            EventPayload::PermissionRequested { tool_call_id, .. }
+            | EventPayload::PermissionAllow { tool_call_id, .. } => Some(tool_call_id.as_str()),
             EventPayload::Unknown(value)
-                if value["agent"] == agent
-                    && matches!(
-                        value["kind"].as_str(),
-                        Some(
-                            "runtime.tool_prepared"
-                                | "runtime.tool_dispatched"
-                                | "runtime.model_rejected"
-                                | "runtime.compaction_started"
-                        )
-                    ) =>
+                if matches!(
+                    value["kind"].as_str(),
+                    Some("runtime.tool_prepared" | "runtime.tool_dispatched")
+                ) =>
             {
-                value["turn"].as_u64()
-            }
-            EventPayload::Unknown(value)
-                if value["agent"] == agent
-                    && value["kind"] == "runtime.step_prepared"
-                    && value["input_skills"]
-                        .as_array()
-                        .is_some_and(|skills| !skills.is_empty()) =>
-            {
-                value["turn"].as_u64()
-            }
-            EventPayload::Unknown(value)
-                if value["agent"] == agent
-                    && value["kind"] == "runtime.model_retry"
-                    && value["recovery"] == "regenerate_tool_arguments" =>
-            {
-                value["turn"].as_u64()
+                value["tool_call_id"].as_str()
             }
             _ => None,
         };
-        if turn.is_some() && turn == self.latest_turn {
-            match &mut event.payload {
-                EventPayload::ModelResponse { text, thinking, .. } => {
-                    text.clear();
-                    *thinking = None;
-                }
-                EventPayload::ModelError { message, .. } => {
-                    message.clear();
-                }
-                EventPayload::ToolCall { conversation, .. }
-                | EventPayload::ToolResult { conversation, .. } => {
-                    *conversation = Some(agent.into());
-                }
-                _ => {}
+        if let Some(pending) = action.and_then(|id| self.pending.get_mut(id)) {
+            if pending.reserve(
+                event.id,
+                serde_json::to_vec(&event)?.len() + 1,
+                &mut self.pending_bytes,
+                self.budget,
+            ) {
+                pending.actions.push(event);
             }
-            if let EventPayload::ToolResult {
+            return Ok(());
+        }
+        match &mut event.payload {
+            EventPayload::ModelResponse { text, thinking, .. } => {
+                *text = String::new();
+                *thinking = None;
+            }
+            EventPayload::ModelError { message, .. } => {
+                *message = String::new();
+            }
+            EventPayload::ToolCall {
+                tool_call_id, args, ..
+            } => {
+                let pending = self.pending.entry(tool_call_id.clone()).or_default();
+                let body = args.take();
+                // Account for the null argument marker in the permanent projection.
+                let bytes = serde_json::to_vec(&body)?
+                    .len()
+                    .saturating_sub(b"null".len());
+                if pending.reserve(event.id, bytes, &mut self.pending_bytes, self.budget) {
+                    pending.arguments.push((event.id, body));
+                }
+            }
+            EventPayload::ToolResult {
+                tool_call_id,
                 model_content,
                 summary,
                 structured,
-                files_read,
-                files_changed,
-                commands_run,
                 ..
-            } = &mut event.payload
-            {
-                model_content.clear();
-                summary.clear();
-                *structured = structured.as_ref().and_then(|result| {
-                    if result["kind"] != "skill_load" {
-                        return None;
-                    }
-                    let name = result["name"].as_str().filter(|name| name.len() <= 64)?;
-                    let version = result["version"]
-                        .as_str()
-                        .filter(|version| version.len() == 64)?;
-                    Some(
-                        serde_json::json!({"kind": "skill_load", "name": name, "version": version}),
-                    )
-                });
-                files_read.clear();
-                files_changed.clear();
-                commands_run.clear();
+            } => {
+                if let Some(pending) = self.pending.remove(tool_call_id) {
+                    self.pending_bytes -= pending.bytes;
+                }
+                *model_content = String::new();
+                *summary = String::new();
+                *structured = None;
             }
-            self.current_bytes +=
-                serde_json::to_vec(&event)?.len() + usize::from(!self.current.is_empty());
-            self.current.push(event);
-            changed = true;
+            EventPayload::PermissionDeny { reason, source, .. } => {
+                *reason = String::new();
+                *source = String::new();
+            }
+            _ => {}
         }
-        if !changed {
-            return Ok(());
-        }
-        trim_snapshot_cache(
-            self.metadata_bytes + self.current_bytes + self.skills_bytes,
-            &mut self.snapshots,
-            self.budget,
-        )?;
+        self.current_bytes +=
+            serde_json::to_vec(&event)?.len() + usize::from(!self.current.is_empty());
+        self.current.push(event);
         Ok(())
     }
 
-    fn events(&mut self) -> Result<Vec<StoredEvent>> {
+    fn events(&mut self, path: &Path) -> Result<Vec<StoredEvent>> {
         trim_snapshot_cache(
-            self.metadata_bytes + self.current_bytes + self.skills_bytes,
+            self.current_bytes + self.skills_bytes + self.pending_bytes,
             &mut self.snapshots,
             self.budget,
         )?;
-        let selected = self
-            .metadata
-            .values()
-            .chain(&self.current)
+        for pending in self.pending.values_mut() {
+            pending.restore(path)?;
+        }
+        let mut selected = self
+            .current
+            .iter()
+            .chain(self.pending.values().flat_map(|pending| &pending.actions))
             .chain(&self.skills)
             .chain(
                 self.snapshots
@@ -398,15 +325,53 @@ impl Selection {
                     })
                     .map(|(_, snapshot)| &snapshot.event),
             )
-            .map(|event| (event.id, event))
+            .map(|event| (event.id, event.clone()))
             .collect::<BTreeMap<_, _>>();
-        let result = selected.into_values().cloned().collect::<Vec<_>>();
+        for pending in self.pending.values() {
+            for (id, body) in &pending.arguments {
+                if let Some(StoredEvent {
+                    payload: EventPayload::ToolCall { args, .. },
+                    ..
+                }) = selected.get_mut(id)
+                {
+                    *args = body.clone();
+                }
+            }
+        }
+        let result = selected.into_values().collect::<Vec<_>>();
         if serde_json::to_vec(&result)?.len() > self.budget {
             return Err(Error::InvalidArgument(
                 "agent startup facts exceed the context selection byte limit".into(),
             ));
         }
         Ok(result)
+    }
+}
+
+impl PendingTool {
+    fn restore(&mut self, path: &Path) -> Result<()> {
+        while let Some(&id) = self.deferred.last() {
+            let event = read_indexed_event(path, id)?;
+            if let EventPayload::ToolCall { args, .. } = event.payload {
+                self.arguments.push((id, args));
+            } else {
+                self.actions.push(event);
+            }
+            self.deferred.pop();
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, id: u64, bytes: usize, total: &mut usize, budget: usize) -> bool {
+        self.bytes += bytes;
+        *total += bytes;
+        // A large batch can briefly exceed the budget while replay passes its
+        // proposals. Only look up overflow records if they still need recovery.
+        if *total > budget {
+            self.deferred.push(id);
+            return false;
+        }
+        true
     }
 }
 
@@ -434,15 +399,19 @@ fn trim_snapshot_cache(
             })
             .sum();
         let snapshot_bytes = json_array_bytes(snapshots.entries.len(), entry_bytes);
-        if json_array_bytes(4, other_bytes + snapshot_bytes) <= budget {
+        if json_array_bytes(3, other_bytes + snapshot_bytes) <= budget {
             return Ok(());
         }
-        if !snapshots.remove_oldest() {
+        if !fits_without_snapshots(other_bytes, budget) || !snapshots.remove_oldest() {
             return Err(Error::InvalidArgument(
                 "agent startup facts exceed the context selection byte limit".into(),
             ));
         }
     }
+}
+
+fn fits_without_snapshots(other_bytes: usize, budget: usize) -> bool {
+    json_array_bytes(3, other_bytes + json_array_bytes(0, 0)) <= budget
 }
 
 fn json_array_bytes(entries: usize, content_bytes: usize) -> usize {
@@ -453,8 +422,134 @@ fn json_array_bytes(entries: usize, content_bytes: usize) -> usize {
 mod tests {
     use serde_json::json;
 
-    use super::{EventPayload, SnapshotCache, StoredEvent, trim_snapshot_cache};
+    use super::{
+        EventPayload, EventStore, SnapshotCache, StartupCache, StoredEvent, trim_snapshot_cache,
+    };
     use crate::context::runtime::{FileSnapshot, SnapshotKey};
+
+    fn start(turn: u64) -> EventPayload {
+        EventPayload::TurnStarted {
+            ts: String::new(),
+            conversation: "main".into(),
+            turn,
+        }
+    }
+
+    #[test]
+    fn transient_overflow_releases_only_paired_actions_across_checkpoint_replay() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let mut writer = EventStore::open(&path).unwrap();
+        let mut cache = StartupCache::new(4096);
+        writer.append(start(1)).unwrap();
+        for (index, id, size) in [(0, "large", 12_000), (1, "pending", 6_000)] {
+            writer
+                .append(EventPayload::ToolCall {
+                    ts: String::new(),
+                    conversation: "main".into(),
+                    turn: 1,
+                    index,
+                    tool_call_id: id.into(),
+                    request_id: "req_1".into(),
+                    tool: "write_file".into(),
+                    args: json!({"path": id, "content": "x".repeat(size)}),
+                })
+                .unwrap();
+        }
+        writer
+            .append(EventPayload::Unknown(json!({
+                "kind":"runtime.tool_batch_submitted", "agent":"main", "turn":1,
+                "request_id":"req_1", "origin":"model", "definitions":{"write_file":"reviewed"},
+                "tool_call_ids":["large","pending"]
+            })))
+            .unwrap();
+        for id in ["large", "pending"] {
+            writer
+                .append(EventPayload::Unknown(json!({
+                    "kind":"runtime.tool_prepared", "agent":"main", "turn":1, "tool_call_id":id,
+                    "args":{"path":id,"content":"y".repeat(6_000)},
+                    "workspace":"project", "source":crate::InputSource::User
+                })))
+                .unwrap();
+        }
+        writer
+            .append(EventPayload::Unknown(json!({
+                "kind":"runtime.tool_dispatched", "agent":"main", "turn":1, "tool_call_id":"large"
+            })))
+            .unwrap();
+        assert!(cache.read(&path, "main").is_err());
+        let checkpoint = serde_json::to_vec(&cache).unwrap();
+        let mut restored: StartupCache = serde_json::from_slice(&checkpoint).unwrap();
+        let result = |id: &str| EventPayload::ToolResult {
+            ts: String::new(),
+            conversation: "main".into(),
+            turn: 1,
+            tool_call_id: id.into(),
+            status: "error".into(),
+            summary: String::new(),
+            model_content: "z".repeat(32_000),
+            truncated: false,
+            structured: None,
+        };
+        writer.append(result("large")).unwrap();
+        let selected = cache.read(&path, "main").unwrap();
+        assert_eq!(selected, restored.read(&path, "main").unwrap());
+        assert_eq!(
+            selected,
+            StartupCache::new(4096).read(&path, "main").unwrap()
+        );
+        assert!(
+            matches!(&selected[1].payload, EventPayload::ToolCall { args, .. } if args.is_null())
+        );
+        assert!(
+            matches!(&selected[2].payload, EventPayload::ToolCall { args, conversation, .. }
+            if args["content"] == "x".repeat(6_000) && conversation == "main")
+        );
+        assert!(matches!(&selected[3].payload, EventPayload::Unknown(value)
+            if value["tool_call_ids"] == json!(["large","pending"])
+                && value["definitions"]["write_file"] == "reviewed"));
+        assert!(matches!(&selected[4].payload, EventPayload::Unknown(value)
+            if value["tool_call_id"] == "pending" && value["args"]["content"] == "y".repeat(6_000)));
+        assert!(
+            matches!(&selected[5].payload, EventPayload::ToolResult { status, .. } if status == "error")
+        );
+        assert_eq!(selected.len(), 6);
+        writer.append(result("pending")).unwrap();
+        cache.read(&path, "main").unwrap();
+        assert!(serde_json::to_vec(&cache).unwrap().len() < 4096);
+    }
+
+    #[test]
+    fn oversized_pending_arguments_are_released_at_the_next_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let mut writer = EventStore::open(&path).unwrap();
+        let mut cache = StartupCache::new(4096);
+        writer.append(start(1)).unwrap();
+        writer
+            .append(EventPayload::ToolCall {
+                ts: String::new(),
+                conversation: "main".into(),
+                turn: 1,
+                tool_call_id: "write".into(),
+                request_id: "req_1".into(),
+                index: 0,
+                tool: "write_file".into(),
+                args: json!({"path":"file", "content":"x".repeat(20_000)}),
+            })
+            .unwrap();
+        assert!(matches!(
+            cache.read(&path, "main"),
+            Err(crate::Error::InvalidArgument(_))
+        ));
+        let next = writer.append(start(2)).unwrap();
+        let selected = cache.read(&path, "main").unwrap();
+        assert_eq!(selected, [next]);
+        assert_eq!(
+            selected,
+            StartupCache::new(4096).read(&path, "main").unwrap()
+        );
+    }
 
     #[test]
     fn snapshot_budget_matches_the_encoded_selection_at_the_eviction_boundary() {
@@ -463,14 +558,12 @@ mod tests {
             payload: EventPayload::Unknown(json!({"text":"a\\b\n文"})),
         };
         let accessed = 1000;
-        let metadata = json!({"snapshot": "fixture"});
         let current = [&event];
         let skills = [&event];
-        let exact_size = serde_json::to_vec(&(&metadata, current, skills, [(accessed, &event)]))
+        let exact_size = serde_json::to_vec(&(current, skills, [(accessed, &event)]))
             .unwrap()
             .len();
-        let other_bytes = serde_json::to_vec(&metadata).unwrap().len()
-            + serde_json::to_vec(&current).unwrap().len()
+        let other_bytes = serde_json::to_vec(&current).unwrap().len()
             + serde_json::to_vec(&skills).unwrap().len();
         let mut snapshots = SnapshotCache::default();
         snapshots.entries.insert(

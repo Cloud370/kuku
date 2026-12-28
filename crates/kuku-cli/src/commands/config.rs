@@ -370,14 +370,19 @@ async fn test_model(
     let service_tier = registered.service_tier.clone();
     let (check, trial) = match check {
         ModelTestKind::Text => {
-            // Resolve portable `think` using the actual test's settings, not Session defaults.
+            // Subscription trials omit the cap. Leave any explicit model limit for SDK validation.
+            let max_output_tokens = provider
+                .options
+                .subscription
+                .is_none()
+                .then_some(TRIAL_OUTPUT_TOKENS);
             let settings = inspect_model(
                 config,
                 &AgentConfig {
                     connection: Some(route.connection.clone()),
                     model: Some(route.model.clone()),
                     reasoning_effort,
-                    max_output_tokens: Some(TRIAL_OUTPUT_TOKENS),
+                    max_output_tokens,
                     output: Some(RequestedOutput::Text),
                     ..AgentConfig::default()
                 },

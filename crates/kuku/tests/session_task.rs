@@ -6,11 +6,12 @@ mod example;
 use std::fs;
 use std::path::Path;
 
-use httpmock::prelude::{MockServer, POST};
+use httpmock::prelude::{HttpMockRequest, MockServer, POST};
 use serde_json::{Value, json};
 
-use kuku::Session;
-use kuku::event::{EventPayload, EventStore};
+use kuku::event::{EventPayload, EventStore, StoredEvent};
+use kuku::session::TurnIndex;
+use kuku::{Activation, AgentStatus, Input, Session, SessionOptions};
 
 const CONTEXT_TOKENS: u32 = 16_384;
 #[tokio::test]
@@ -52,7 +53,7 @@ async fn example_separates_request_bytes_from_context_tokens_and_reports_settlem
     assert!(error.ends_with(&format!("bytes, limit {CONTEXT_TOKENS} bytes)")));
     assert_eq!(0, failed["agent"]["usage"]["model_requests"]);
     assert_eq!(json!([]), failed["provider_settings"]);
-    assert_terminal(&failed, "turn.interrupted");
+    assert_terminal(&failed);
     provider.assert_hits_async(0).await;
 
     let completed = run_example(root, "completed.json", &[], true).await;
@@ -69,7 +70,151 @@ async fn example_separates_request_bytes_from_context_tokens_and_reports_settlem
     assert_eq!(request_byte_limit, settings["max_request_bytes"]);
     assert_eq!(1024, settings["max_output_tokens"]);
     assert!(settings["request_bytes"].as_u64().unwrap() > u64::from(CONTEXT_TOKENS));
-    assert_terminal(&completed, "turn.completed");
+    assert_terminal(&completed);
+    provider.assert_hits_async(1).await;
+}
+
+#[tokio::test]
+async fn delivery_retries_report_the_original_turn_and_leave_other_work_queued() {
+    let server = MockServer::start_async().await;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    prepare(
+        root,
+        &server,
+        &"same prompt, different commands\n".repeat(160),
+    );
+    let provider = server
+        .mock_async(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(common::openai_sse_response(json!({
+                    "choices": [{"message": {"content": "second answer"}, "finish_reason": "stop"}],
+                })));
+        })
+        .await;
+    let first = ["--session-id", "retry", "--command-id", "first"];
+    let second = ["--session-id", "retry", "--command-id", "second"];
+    let mut limited = first.to_vec();
+    limited.extend(["--max-request-bytes", "4096"]);
+    let failed = run_example(root, "failed.json", &limited, false).await;
+    assert_eq!("interrupted", failed["input_outcome"]["status"]);
+    assert_eq!(
+        failed["agent"]["last_error"],
+        failed["input_outcome"]["error"]
+    );
+    let completed = run_example(root, "completed.json", &second, true).await;
+    assert_eq!("second answer", completed["input_outcome"]["output"]);
+    assert_eq!(
+        completed["agent"]["turn"],
+        completed["input_outcome"]["turn"]
+    );
+    assert_ne!(failed["agent"]["turn"], completed["agent"]["turn"]);
+    assert_eq!(1, completed["streaming"]["model_request_events"]);
+
+    let config = kuku::config::load_config(&root.join("config.toml"))
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let mut options =
+        SessionOptions::new(root.join("workspace"), root.join("session-data"), config);
+    options.session_id = Some("retry".into());
+    let session = Session::open(options).await.unwrap();
+    session
+        .send(Input {
+            activation: Activation::Enqueue,
+            ..Input::new("later", "main", "leave this queued")
+        })
+        .unwrap();
+    session.close().await.unwrap();
+
+    for (args, original, success) in [(&first, failed, false), (&second, completed, true)] {
+        let retry = run_example(root, "retry.json", args, success).await;
+        assert_eq!(original["receipt"], retry["receipt"]);
+        assert_eq!(original["input_outcome"], retry["input_outcome"]);
+        assert_eq!(original["error"], retry["error"]);
+        assert_eq!("second answer", retry["agent"]["last_output"]);
+        assert_eq!(1, retry["agent"]["pending_inputs"]);
+        assert_eq!(0, retry["streaming"]["model_request_events"]);
+    }
+    provider.assert_hits_async(1).await;
+}
+
+#[tokio::test]
+async fn unanswered_question_returns_waiting_without_timing_out_or_resubmitting() {
+    fn asked(request: &HttpMockRequest) -> bool {
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|msg| msg["role"] == "tool")
+    }
+
+    let server = MockServer::start_async().await;
+    let root = tempfile::tempdir().unwrap();
+    prepare(root.path(), &server, "wait for a choice");
+    let question = json!({"tool_calls": [{
+        "id": "choice", "type": "function", "function": {
+            "name": "ask_user",
+            "arguments": json!({"question": "Which one?", "options": ["A", "B"], "if_unanswered": "wait"}).to_string(),
+        },
+    }]});
+    let mut mocks = Vec::new();
+    for (matcher, message, finish) in [
+        (
+            asked as fn(&HttpMockRequest) -> bool,
+            json!({"content": "pending choice"}),
+            "stop",
+        ),
+        (|request| !asked(request), question, "tool_calls"),
+    ] {
+        mocks.push(
+            server
+                .mock_async(|when, then| {
+                    when.method(POST).path("/chat/completions").matches(matcher);
+                    then.status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(common::openai_sse_response(json!({
+                            "choices": [{"message": message, "finish_reason": finish}],
+                        })));
+                })
+                .await,
+        );
+    }
+    let args = ["--session-id", "question", "--command-id", "task"];
+    let waiting = run_example(root.path(), "waiting.json", &args, false).await;
+    assert_eq!(false, waiting["task_deadline_elapsed"]);
+    assert_eq!("waiting", waiting["agent"]["status"]);
+    assert_eq!("waiting", waiting["input_outcome"]["status"]);
+    assert_eq!(waiting["agent"]["turn"], waiting["input_outcome"]["turn"]);
+    assert!(waiting["error"].as_str().unwrap().contains("waiting"));
+    let retry = run_example(root.path(), "retry.json", &args, false).await;
+    assert_eq!(waiting["receipt"], retry["receipt"]);
+    assert_eq!(waiting["input_outcome"], retry["input_outcome"]);
+    for mock in mocks {
+        mock.assert_hits_async(1).await;
+    }
+}
+
+#[tokio::test]
+async fn timeout_cancels_the_turn_without_reporting_success() {
+    let server = MockServer::start_async().await;
+    let root = tempfile::tempdir().unwrap();
+    prepare(root.path(), &server, "wait for cancellation");
+    let provider = server
+        .mock_async(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(200).delay(std::time::Duration::from_secs(10));
+        })
+        .await;
+    let report = run_example(root.path(), "cancelled.json", &["--timeout", "1"], false).await;
+    assert_eq!(true, report["task_deadline_elapsed"]);
+    assert_eq!("stopped", report["agent"]["status"]);
+    assert_eq!("stopped", report["input_outcome"]["status"]);
+    assert_eq!(report["agent"]["turn"], report["input_outcome"]["turn"]);
+    assert_terminal(&report);
     provider.assert_hits_async(1).await;
 }
 
@@ -206,28 +351,12 @@ async fn run_example(root: &Path, output: &str, extra_args: &[&str], passed: boo
     report
 }
 
-fn assert_terminal(report: &Value, terminal_kind: &str) {
+fn assert_terminal(report: &Value) {
     let path = Path::new(report["events_path"].as_str().unwrap());
     let persisted = Session::read_agents(path).unwrap();
     assert_eq!(report["agents"], json!(persisted));
     let events = EventStore::replay(path).unwrap();
-    let terminals = events
-        .iter()
-        .filter(|event| match &event.payload {
-            EventPayload::TurnCompleted {
-                conversation, turn, ..
-            }
-            | EventPayload::TurnInterrupted {
-                conversation, turn, ..
-            }
-            | EventPayload::TurnCancelled {
-                conversation, turn, ..
-            } => conversation == "main" && report["agent"]["turn"] == *turn,
-            _ => false,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(1, terminals.len());
-    assert_eq!(terminal_kind, terminals[0].payload.kind_name());
+    let turn = report["agent"]["turn"].as_u64().unwrap();
     let settlements = events
         .iter()
         .filter_map(|event| match &event.payload {
@@ -235,17 +364,90 @@ fn assert_terminal(report: &Value, terminal_kind: &str) {
                 if value["kind"] == "runtime.operation"
                     && value["record"]["operation"] == "turn_settled" =>
             {
-                Some((event.id, &value["record"]))
+                Some((event, &value["record"]))
             }
             _ => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(1, settlements.len());
-    let (id, settlement) = settlements[0];
-    assert!(terminals[0].id < id);
-    assert_eq!(report["agent"]["turn"], settlement["turn"]);
+    let (event, settlement) = settlements[0];
+    assert_eq!("main", settlement["address"]);
+    assert_eq!(turn, settlement["turn"]);
     assert_eq!(report["agent"]["status"], settlement["status"]);
-    assert_eq!(report["error"], settlement["error"]);
+    assert_eq!(report["agent"]["last_error"], settlement["error"]);
+    let terminals = events
+        .iter()
+        .filter(|item| {
+            item.payload.completed_turn().is_some()
+                || (item.payload.kind_name().starts_with("turn.")
+                    && !matches!(item.payload, EventPayload::TurnStarted { .. }))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(1, terminals.len());
+    let terminal = terminals[0];
+    if report["runtime_completed"] == true {
+        assert_eq!(terminal.id, event.id);
+        assert_eq!(event.payload.completed_turn(), Some(("main", turn)));
+        assert_eq!(report["agent"]["last_output"], settlement["output"]);
+        assert_eq!(1, report["facts"]["turns_completed"]);
+        let (index, _) = TurnIndex::read(path).unwrap();
+        assert_eq!(turn, index.summary_at(event.id).unwrap().0);
+        assert_eq!(
+            event.id,
+            index.history_points("main", u64::MAX, 1)[0].event_id
+        );
+        assert_settlement_boundary(&events, event.id, turn, &settlement["output"]);
+    } else {
+        assert!(terminal.id < event.id);
+        assert!(event.payload.completed_turn().is_none());
+        assert!(report["facts"].get("turns_completed").is_none());
+        let (agent, id, status) = match &terminal.payload {
+            EventPayload::TurnInterrupted {
+                conversation, turn, ..
+            } => (conversation, *turn, "interrupted"),
+            EventPayload::TurnCancelled {
+                conversation, turn, ..
+            } => (conversation, *turn, "stopped"),
+            other => panic!("unexpected terminal event {other:?}"),
+        };
+        assert_eq!(("main", turn), (agent.as_str(), id));
+        assert_eq!(status, settlement["status"]);
+    }
+}
+
+fn assert_settlement_boundary(events: &[StoredEvent], settlement: u64, turn: u64, output: &Value) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut journal = Vec::new();
+    for event in events.iter().take_while(|event| event.id <= settlement) {
+        serde_json::to_writer(&mut journal, event).unwrap();
+        journal.push(b'\n');
+    }
+    // Without the terminating newline, even a complete JSON object is an uncommitted tail.
+    fs::write(&path, &journal[..journal.len() - 1]).unwrap();
+    let (before, cursor) = Session::read_agents_with_cursor(&path).unwrap();
+    assert!(cursor < settlement);
+    assert_eq!(before[0].status, AgentStatus::Interrupted);
+    assert!(before[0].last_output.is_none());
+    assert!(
+        TurnIndex::read(&path)
+            .unwrap()
+            .0
+            .summary_at(settlement)
+            .is_none()
+    );
+
+    fs::write(&path, journal).unwrap();
+    let (after, cursor) = Session::read_agents_with_cursor(&path).unwrap();
+    assert_eq!(cursor, settlement);
+    assert_eq!(after[0].status, AgentStatus::Idle);
+    assert_eq!(after[0].last_output.as_deref(), output.as_str());
+    let (index, _) = TurnIndex::read(&path).unwrap();
+    assert_eq!(turn, index.summary_at(settlement).unwrap().0);
+    assert_eq!(
+        settlement,
+        index.history_points("main", u64::MAX, 1)[0].event_id
+    );
 }
 
 fn config(server: &MockServer) -> String {

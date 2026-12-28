@@ -7,7 +7,7 @@ use crate::provider::ProviderChunkStream;
 use crate::provider::chunk::ProviderChunk;
 use crate::provider::error::classify_stream_error;
 use crate::provider::types::{ProviderFailure, ProviderFailureKind};
-use crate::query::types::PendingRun;
+use crate::query::types::TurnState;
 
 pub(super) const MAX_PROVIDER_ATTEMPTS: u8 = 6;
 
@@ -108,20 +108,16 @@ pub(super) fn scheduled_retry_delay(failed_attempt: u8, retry_after: Option<Dura
     retry_delay(failed_attempt, retry_after, jitter_units)
 }
 
-pub(crate) fn record_retry_event(pending: &PendingRun, event: RetryEvent<'_>) -> Result<()> {
+pub(crate) fn record_retry_event(pending: &TurnState, event: RetryEvent<'_>) -> Result<()> {
     let message = event.failure.kind.safe_retry_message();
     record_retry_event_with_message(pending, event, message)
 }
 
 fn record_retry_event_with_message(
-    pending: &PendingRun,
+    pending: &TurnState,
     event: RetryEvent<'_>,
     message: &str,
 ) -> Result<()> {
-    let Some(execution) = pending.query.runtime_execution else {
-        return Ok(());
-    };
-    let session = super::runtime_session(pending, execution)?;
     let payload = crate::event::EventPayload::Unknown(serde_json::json!({
         "kind": "runtime.model_retry",
         "ts": crate::query::helpers::now_timestamp()?,
@@ -143,11 +139,11 @@ fn record_retry_event_with_message(
         "status": event.failure.status,
         "stop_reason": event.stop_reason.map(RetryStopReason::as_str),
     }));
-    session.commit_model_facts(pending.conversation.as_str(), execution, [payload])
+    super::commit_model_fact(pending, payload)
 }
 
 pub(crate) fn record_terminal_stop(
-    pending: &mut PendingRun,
+    pending: &mut TurnState,
     request_id: &str,
     attempt: u8,
     reason: &ModelStopReason,
@@ -189,12 +185,6 @@ pub(crate) fn record_terminal_stop(
         },
         diagnostic.unwrap_or_else(|| kind.safe_retry_message()),
     )?;
-    super::super::helpers::append_turn_interrupted(
-        &pending.events_path,
-        &pending.conversation,
-        pending.turn,
-        reason.wire_value(),
-    )?;
     pending.flush_runtime_logs();
     Ok(crate::error::Error::Provider {
         kind,
@@ -204,53 +194,26 @@ pub(crate) fn record_terminal_stop(
     })
 }
 
-pub(super) enum PreflightError {
-    Failure(ProviderFailure),
-    Cancelled,
-}
-
 pub(super) async fn preflight_stream(
     mut stream: ProviderChunkStream,
-    cancel_token: &tokio::sync::Notify,
-) -> std::result::Result<ProviderChunkStream, PreflightError> {
+) -> std::result::Result<ProviderChunkStream, ProviderFailure> {
     use tokio_stream::StreamExt;
 
-    let notified = cancel_token.notified();
-    tokio::pin!(notified);
-    if notified.as_mut().enable() {
-        return Err(PreflightError::Cancelled);
-    }
     let mut prefix = Vec::new();
-    let mut saw_stream_start = false;
-    loop {
-        let item = tokio::select! {
-            _ = &mut notified => return Err(PreflightError::Cancelled),
-            item = stream.next() => item,
-        };
-        let Some(item) = item else { break };
-        match item {
-            Err(failure) => return Err(PreflightError::Failure(failure)),
-            Ok(received) => {
-                if let ProviderChunk::ServerError { code, message } = &received.chunk {
-                    return Err(PreflightError::Failure(classify_stream_error(
-                        code, message,
-                    )));
-                }
-                let is_stream_start = matches!(&received.chunk, ProviderChunk::StreamStart { .. });
-                if is_stream_start && saw_stream_start {
-                    return Err(PreflightError::Failure(
-                        crate::provider::prepare::invalid_response(
-                            "provider emitted duplicate stream-start metadata",
-                        ),
-                    ));
-                }
-                prefix.push(Ok(received));
-                if is_stream_start {
-                    saw_stream_start = true;
-                } else {
-                    break;
-                }
-            }
+    while let Some(item) = stream.next().await {
+        let received = item?;
+        if let ProviderChunk::ServerError { code, message } = &received.chunk {
+            return Err(classify_stream_error(code, message));
+        }
+        let start = matches!(&received.chunk, ProviderChunk::StreamStart { .. });
+        if start && !prefix.is_empty() {
+            return Err(crate::provider::prepare::invalid_response(
+                "provider emitted duplicate stream-start metadata",
+            ));
+        }
+        prefix.push(Ok(received));
+        if !start {
+            break;
         }
     }
     Ok(Box::pin(tokio_stream::iter(prefix).chain(stream)))

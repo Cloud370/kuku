@@ -8,15 +8,22 @@ use crate::{Error, PromptCatalog, Result};
 
 use super::{AgentConfig, Session, SessionOptions};
 
+fn session_tools(skills_enabled: bool) -> impl Iterator<Item = ToolDefinition> {
+    crate::tool::registry::session_registry(skills_enabled)
+        .into_iter()
+        .chain(crate::query::runtime_tool_definitions())
+}
+
 pub(super) fn register_tools(options: &SessionOptions) -> Result<BTreeMap<String, RegisteredTool>> {
+    if options.tools.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     if options.tools.len() > 128 {
         return Err(Error::InvalidArgument(
             "at most 128 host tools are supported".into(),
         ));
     }
-    let reserved = crate::tool::builtin_registry(true)
-        .into_iter()
-        .chain(crate::query::runtime_tool_definitions())
+    let reserved = session_tools(true)
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
     let mut tools = BTreeMap::new();
@@ -61,17 +68,18 @@ pub(crate) fn resolve_agent_model(
     config: &AgentConfig,
     max_output_tokens_per_request: Option<u32>,
 ) -> Result<ResolvedProvider> {
-    resolve_config(ResolveConfigInput {
-        connection: config.connection.clone(),
-        model: config.model.clone(),
-        reasoning_effort: config.reasoning_effort.clone(),
-        output: config.output,
-        service_tier: config.service_tier.clone(),
-        max_output_tokens: config.max_output_tokens,
-        max_output_tokens_per_request,
-        config: Some(host_config),
-        ..Default::default()
-    })
+    resolve_config(
+        host_config,
+        ResolveConfigInput {
+            connection: config.connection.clone(),
+            model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort.clone(),
+            output: config.output,
+            service_tier: config.service_tier.clone(),
+            max_output_tokens: config.max_output_tokens,
+            max_output_tokens_per_request,
+        },
+    )
 }
 
 pub(super) fn validate_initial_model(
@@ -168,7 +176,7 @@ impl Session {
         })
     }
 
-    pub(super) fn selected_tools(
+    pub(crate) fn selected_tools(
         &self,
         address: &str,
         config: &AgentConfig,
@@ -177,16 +185,13 @@ impl Session {
         let disabled_collaboration_tool = |name: &str| {
             config.no_agents && matches!(name, "delegate" | "send_message" | "list_agents")
         };
-        let available = crate::tool::registry::session_registry(!config.no_skills)
-            .into_iter()
-            .chain(crate::query::runtime_tool_definitions())
+        let available = session_tools(!config.no_skills)
             .chain(
                 self.inner
                     .tool_adapters
                     .values()
                     .map(|tool| tool.spec.definition()),
             )
-            .filter(|tool| tool.name != "fetch_web")
             .filter(|tool| !disabled_collaboration_tool(tool.name.as_str()))
             .filter(|tool| {
                 crate::query::runtime_tool_supported(
@@ -307,7 +312,7 @@ fn resolve_defaults(
         },
     };
     let registry = crate::agent::registry::AgentRegistry::builder()
-        .builtins(&catalog)
+        .builtins(&catalog)?
         .build_with_discovery(
             config.workspace.as_ref().unwrap_or(&options.workspace),
             &options.config.discovery,
@@ -335,22 +340,7 @@ fn resolve_defaults(
         config.model.clone_from(&definition.model);
     }
     bind_session_model(&mut config, options.config.default_model());
-    config.tools.get_or_insert_with(|| {
-        definition
-            .tools
-            .clone()
-            .unwrap_or_else(|| {
-                definition
-                    .tool_profile
-                    .allowed_tools()
-                    .iter()
-                    .map(|tool| (*tool).into())
-                    .collect()
-            })
-            .into_iter()
-            .filter(|name| name != "fetch_web")
-            .collect()
-    });
+    config.tools.get_or_insert_with(|| definition.tools.clone());
     if config.instructions.is_none() {
         let instructions = if definition.source
             == crate::agent::definition::DefinitionSource::Builtin
@@ -364,7 +354,10 @@ fn resolve_defaults(
                 configured_tools => minijinja::value::Serde(config.tools.as_deref()),
                 workspace_root => config.workspace.as_ref().unwrap_or(&options.workspace).to_string_lossy().as_ref(),
             })?;
-            crate::agent::loader::split_frontmatter(&rendered).1
+            crate::util::yaml::split_yaml_frontmatter(&rendered)
+                .1
+                .trim()
+                .to_owned()
         } else {
             definition.instructions.clone()
         };
@@ -377,5 +370,43 @@ fn bind_session_model(config: &mut AgentConfig, default: &crate::config::ModelRe
     if config.connection.is_none() && config.model.is_none() {
         config.connection = Some(default.connection.clone());
         config.model = Some(default.model.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_selected_preset_supplies_a_default_tool_list() {
+        let mut options = SessionOptions::new(".", ".", crate::config::test_config());
+        options.config.discovery.auto_discover = false;
+        let resolve = |preset: Option<&str>, tools| {
+            let config = AgentConfig {
+                preset: preset.map(str::to_owned),
+                tools,
+                ..Default::default()
+            };
+            resolve_defaults(&options, config, || Ok(None))
+                .unwrap()
+                .tools
+        };
+        // With no preset, main keeps the Session's dynamic capabilities and host tools.
+        assert_eq!(resolve(None, None), None);
+        assert_eq!(
+            resolve(Some("review"), None).unwrap(),
+            [
+                "find_files",
+                "read_file",
+                "search_text",
+                "fetch_url",
+                "read_output"
+            ]
+        );
+        assert!(resolve(Some("review"), Some(vec![])).unwrap().is_empty());
+        assert_eq!(
+            resolve(Some("review"), Some(vec!["ask_user".into()])).unwrap(),
+            ["ask_user"]
+        );
     }
 }

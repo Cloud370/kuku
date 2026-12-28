@@ -876,7 +876,7 @@ async fn image_error_after_stream_end_does_not_override_terminal_validation() {
         session.events(0, 100).unwrap().iter().any(|event| matches!(
             &event.payload,
             EventPayload::ModelResponse {
-                stop_reason: Some(kuku::event::ModelStopReason::InvalidResponse),
+                stop_reason: kuku::event::ModelStopReason::InvalidResponse,
                 ..
             }
         )),

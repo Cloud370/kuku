@@ -154,7 +154,7 @@ async fn original_value_survives_name_replacement_in_a_durable_child_input() {
             .iter()
             .any(|event| matches!(
                 &event.payload,
-                EventPayload::MessageUser { text, delivery: Some(delivery), .. }
+                EventPayload::MessageUser { text, delivery, .. }
                     if text == READ_TASK && delivery.values == values
             ))
     );

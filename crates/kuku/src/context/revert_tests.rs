@@ -15,11 +15,7 @@ fn ts(id: u64, turn: u64) -> StoredEvent {
 fn te(id: u64, turn: u64) -> StoredEvent {
     StoredEvent {
         id,
-        payload: EventPayload::TurnCompleted {
-            turn,
-            ts: "t".into(),
-            conversation: "main".into(),
-        },
+        payload: crate::event::history::successful_settlement("main", turn, "done"),
     }
 }
 
@@ -32,7 +28,11 @@ fn ui(id: u64, turn: u64, text: &str) -> StoredEvent {
             conversation: "main".into(),
             text: text.into(),
             source: crate::InputSource::User,
-            delivery: None,
+            delivery: crate::event::types::MessageDelivery {
+                command_id: "input".into(),
+                steering: false,
+                values: Vec::new(),
+            },
             images: Vec::new(),
         },
     }
@@ -51,15 +51,12 @@ fn tool_result_read_with_flags(
         payload: EventPayload::ToolResult {
             turn,
             ts: "t".into(),
-            conversation: None,
+            conversation: "main".into(),
             tool_call_id: "tc1".into(),
             status: "ok".into(),
             summary: String::new(),
             model_content: String::new(),
             truncated: false,
-            files_read: Vec::new(),
-            files_changed: Vec::new(),
-            commands_run: Vec::new(),
             structured: Some(json!({
                 "kind": "file_content",
                 "canonical_path": path,
@@ -77,15 +74,12 @@ fn tr(id: u64, turn: u64, tc: &str, kind: &str, path: &str, content: &str) -> St
         payload: EventPayload::ToolResult {
             turn,
             ts: "t".into(),
-            conversation: None,
+            conversation: "main".into(),
             tool_call_id: tc.into(),
             status: "ok".into(),
             summary: String::new(),
             model_content: String::new(),
             truncated: false,
-            files_read: Vec::new(),
-            files_changed: Vec::new(),
-            commands_run: Vec::new(),
             structured: Some(
                 json!({"kind": kind, "canonical_path": path, "raw_text_after": content}),
             ),
@@ -108,7 +102,7 @@ fn tr_in(
         ..
     } = &mut event.payload
     {
-        *owner = Some(conversation.into());
+        *owner = conversation.into();
     }
     event
 }

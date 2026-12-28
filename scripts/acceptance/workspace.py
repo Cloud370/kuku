@@ -11,7 +11,7 @@ import shutil
 import tempfile
 from urllib.parse import urlencode, urlsplit
 
-from evidence import comparison_path, inspect_sdk
+from evidence import comparison_path, inspect_sdk, is_completed_turn
 from interactive_fixture import CONFIG, EXE, InstalledClient, Provider, http_fixture, scratch_directory, serve
 from interactive_intent import history, sanitize_report, save_screen, submit, wait_for_turn
 from paid_model import REQUIRED_WORKSPACE_TOOLS, RequestBoundary, RunLimits, paid_budget, route_for
@@ -581,8 +581,9 @@ def verify_handoff(turn, sdk, entries, seed, workspace, evidence):
     seeded = next((identity for identity, record in operations if record.get("operation") == "named_value_saved"
                    and record["agent"] == "main" and record["binding"]["value"] == saved.get("binding")), None)
     first_request = next((event["id"] for event in entries if event.get("kind") == "runtime.step_prepared"), None)
-    settled = next((identity for identity, record in operations if record.get("operation") == "turn_settled"
-                    and record["address"] == REVIEWER and record["turn"] == reviewer.get("turn")), None)
+    settled = next((identity for identity, record in operations if is_completed_turn(record)
+                    and record["address"] == REVIEWER and record["turn"] == reviewer.get("turn")
+                    and record["output"] == reviewer.get("last_output")), None)
     child_reply = reviewer.get("last_output") or ""
     parent_reply = (sdk.get("agent") or {}).get("last_output") or ""
     actual = read_artifact(workspace, evidence, REVIEW_FILE)
@@ -610,7 +611,7 @@ def verify_handoff(turn, sdk, entries, seed, workspace, evidence):
         "reviewer_read_shared_report": read_shared_report(reviewer_tools, reference, seed),
         "reviewer_wrote_verified_review": actual == expected and review_was_written(tool_actions(reviewer_tools))
             and not review_was_written(tool_actions(tools)),
-        "received_one_matching_reviewer_reply": len(results) == 1 and not polls
+        "received_one_matching_reviewer_reply": settled is not None and len(results) == 1 and not polls
             and results[0]["turn"] == turn["number"] and results[0]["text"] == child_reply and audit_id in child_reply
             and results[0]["source"]["identity"] == {"agent": REVIEWER, "request": request, "status": "completed"},
         "parent_reported_audit": audit_id in parent_reply,

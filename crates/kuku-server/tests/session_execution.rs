@@ -258,6 +258,8 @@ async fn one_observer_gets_selected_text_and_bounded_activity_from_a_streaming_p
         |frame| frame["agent"] == "reviewer" && frame["operation"] == "turn_settled",
     )
     .await;
+    assert_eq!("turn.completed", end["kind"]);
+    assert_eq!(true, end["state_changed"]);
     assert_eq!("idle", end["settlement"]["status"]);
     assert_eq!(preview, end["settlement"]["output"]);
     assert!(end["entry"].is_null());

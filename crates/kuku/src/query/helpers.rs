@@ -4,38 +4,18 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::context::{InstructionSource, MemorySource};
-use crate::conversation::address::ConversationAddress;
 use crate::error::Result;
-use crate::event::{EventPayload, EventStore};
-use crate::provider::types::ProviderKind;
+use crate::event::EventPayload;
+use crate::provider::types::ProviderToolCall;
 use crate::session::{global_memory_path, project_memory_path};
 
-use super::types::{PendingRun, PermissionChoice, PermissionRequest};
+use super::types::{PermissionRequest, TurnState};
 
 pub(super) fn is_skill_tool(name: &str) -> bool {
     matches!(name, "list_skills" | "search_skills" | "use_skill")
 }
 
-pub(super) fn resolved_tool_available(pending: &PendingRun, name: &str) -> bool {
-    if is_skill_tool(name) && pending.query.disable_skills {
-        return false;
-    }
-    if let Some(resolved) = pending.resolved.as_ref() {
-        return resolved.registry.iter().any(|tool| tool.name == name);
-    }
-    if let Some(registry) = pending.tool_registry_override.as_ref() {
-        return registry.iter().any(|tool| tool.name == name);
-    }
-    crate::tool::builtin_registry(!pending.query.disable_skills)
-        .iter()
-        .any(|tool| tool.name == name)
-}
-
 // ---------- Permission helpers ----------
-
-pub(super) fn permission_rule(name: &str, args: &serde_json::Value) -> String {
-    format!("{}({})", name, permission_candidate(name, args))
-}
 
 pub(super) fn permission_candidate(name: &str, args: &serde_json::Value) -> String {
     match name {
@@ -95,11 +75,6 @@ pub(super) fn display_summary(
             .or_else(|| args["shell"].as_str())
             .unwrap_or(tool)
             .to_string(),
-        "agent" => args
-            .get("to")
-            .and_then(|v| v.as_str())
-            .unwrap_or("agent")
-            .to_string(),
         "use_skill" => args
             .get("skill_name")
             .and_then(|v| v.as_str())
@@ -126,22 +101,16 @@ pub(super) fn display_summary(
     }
 }
 
-fn append_event(events_path: &std::path::Path, payload: EventPayload) -> Result<()> {
-    let mut store = EventStore::open(events_path)?;
-    store.append(payload)?;
-    Ok(())
-}
-
 pub(super) fn append_permission_request(
-    events_path: &std::path::Path,
-    _conversation: &ConversationAddress,
-    turn: u64,
+    pending: &TurnState,
     request: &PermissionRequest,
 ) -> Result<()> {
-    append_event(
-        events_path,
-        EventPayload::PermissionRequested {
-            turn,
+    pending.session.commit_tool_facts(
+        pending.conversation.as_str(),
+        pending.execution,
+        pending.turn,
+        [EventPayload::PermissionRequested {
+            turn: request.turn,
             ts: now_timestamp()?,
             tool_call_id: request.tool_call_id.clone(),
             tool: request.tool.clone(),
@@ -150,224 +119,39 @@ pub(super) fn append_permission_request(
             candidate: request.candidate.clone(),
             source: request.source.clone(),
             workspace: request.workspace.clone(),
-        },
-    )
-}
-
-pub(super) fn append_turn_started(
-    events_path: &std::path::Path,
-    conversation: &ConversationAddress,
-    turn: u64,
-) -> Result<()> {
-    append_event(
-        events_path,
-        EventPayload::TurnStarted {
-            ts: now_timestamp()?,
-            conversation: conversation.as_str().to_string(),
-            turn,
-        },
-    )
-}
-
-pub(super) fn append_message_user_with_sender(
-    events_path: &std::path::Path,
-    conversation: &ConversationAddress,
-    turn: u64,
-    text: &str,
-    source: &crate::session::InputSource,
-    delivery: Option<crate::event::types::MessageDelivery>,
-    images: Vec<crate::execution::InputImage>,
-) -> Result<()> {
-    append_event(
-        events_path,
-        EventPayload::MessageUser {
-            turn,
-            ts: now_timestamp()?,
-            conversation: conversation.as_str().to_string(),
-            text: text.to_owned(),
-            source: source.clone(),
-            delivery,
-            images,
-        },
+        }],
     )
 }
 
 pub(super) fn append_permission_decision(
-    events_path: &std::path::Path,
-    turn: u64,
-    tool_call_id: &str,
-    choice: PermissionChoice,
+    pending: &TurnState,
+    call: &ProviderToolCall,
     source: &str,
-    rule: &str,
+    rejection: Option<&str>,
 ) -> Result<()> {
-    let payload = match choice {
-        PermissionChoice::Deny => EventPayload::PermissionDeny {
-            turn,
+    let payload = match rejection {
+        Some(reason) => EventPayload::PermissionDeny {
+            turn: pending.turn,
             ts: now_timestamp()?,
-            tool_call_id: tool_call_id.to_string(),
-            tool: rule.split('(').next().unwrap_or("").trim().to_string(),
-            reason: rule.to_string(),
+            tool_call_id: call.id.clone(),
+            tool: call.name.clone(),
+            reason: reason.to_owned(),
             source: source.to_string(),
         },
-        PermissionChoice::Once => EventPayload::PermissionAllow {
-            turn,
+        None => EventPayload::PermissionAllow {
+            turn: pending.turn,
             ts: now_timestamp()?,
-            tool_call_id: tool_call_id.to_string(),
-            tool: rule.split('(').next().unwrap_or("").trim().to_string(),
-            scope: "once".to_owned(),
-            matcher: rule.to_string(),
+            tool_call_id: call.id.clone(),
+            tool: call.name.clone(),
             source: source.to_string(),
         },
     };
-    append_event(events_path, payload)
-}
-
-pub(super) fn append_model_error(
-    events_path: &std::path::Path,
-    conversation: &ConversationAddress,
-    turn: u64,
-    request_id: String,
-    kind: &str,
-    message: &str,
-) -> Result<()> {
-    append_event(
-        events_path,
-        EventPayload::ModelError {
-            conversation: conversation.as_str().to_string(),
-            turn,
-            ts: now_timestamp()?,
-            request_id,
-            kind: kind.to_string(),
-            message: message.to_string(),
-        },
+    pending.session.commit_tool_facts(
+        pending.conversation.as_str(),
+        pending.execution,
+        pending.turn,
+        [payload],
     )
-}
-
-fn has_terminal_event(
-    events_path: &std::path::Path,
-    conversation: &ConversationAddress,
-    turn: u64,
-) -> Result<bool> {
-    Ok(turn_terminal_facts(events_path, conversation, turn)?.0)
-}
-
-fn turn_terminal_facts(
-    events_path: &std::path::Path,
-    conversation: &ConversationAddress,
-    turn: u64,
-) -> Result<(bool, Option<u64>)> {
-    EventStore::open(events_path)?.turn_terminal(conversation.as_str(), turn)
-}
-
-pub(super) fn append_turn_completed(
-    events_path: &std::path::Path,
-    conversation: &ConversationAddress,
-    turn: u64,
-) -> Result<()> {
-    if has_terminal_event(events_path, conversation, turn)? {
-        return Ok(());
-    }
-    append_event(
-        events_path,
-        EventPayload::TurnCompleted {
-            ts: now_timestamp()?,
-            conversation: conversation.as_str().to_string(),
-            turn,
-        },
-    )
-}
-
-pub(super) fn append_turn_cancelled(
-    events_path: &std::path::Path,
-    conversation: &ConversationAddress,
-    turn: u64,
-    stop_source: crate::StopSource,
-) -> Result<()> {
-    let (terminal, stop_event_id) = turn_terminal_facts(events_path, conversation, turn)?;
-    if terminal {
-        return Ok(());
-    }
-    append_event(
-        events_path,
-        EventPayload::TurnCancelled {
-            ts: now_timestamp()?,
-            conversation: conversation.as_str().to_string(),
-            turn,
-            stop_source,
-            stop_event_id,
-        },
-    )
-}
-
-pub(super) fn append_turn_interrupted(
-    events_path: &std::path::Path,
-    conversation: &ConversationAddress,
-    turn: u64,
-    reason: &str,
-) -> Result<()> {
-    if has_terminal_event(events_path, conversation, turn)? {
-        return Ok(());
-    }
-    append_event(
-        events_path,
-        EventPayload::TurnInterrupted {
-            ts: now_timestamp()?,
-            conversation: conversation.as_str().to_string(),
-            turn,
-            partial_reply: None,
-            reason: reason.to_string(),
-        },
-    )
-}
-
-pub(super) fn append_interrupted_active_turn(
-    events_path: &std::path::Path,
-    events: &[crate::event::StoredEvent],
-    conversation: &ConversationAddress,
-    reason: &str,
-) -> Result<()> {
-    if let Some(active_turn) = crate::conversation::active_turn(events, conversation) {
-        append_turn_interrupted(events_path, conversation, active_turn.turn, reason)?;
-    }
-    Ok(())
-}
-
-// ---------- Env / utility helpers ----------
-
-pub(super) fn validate_existing_session(events: &[crate::event::StoredEvent]) -> Result<()> {
-    if events.is_empty() {
-        return Ok(());
-    }
-
-    let mut events = events.iter();
-    let first = events.next();
-    let metadata = match first.map(|event| &event.payload) {
-        Some(EventPayload::Unknown(value))
-            if value["kind"] == "runtime.operation"
-                && value["record"]["operation"] == "session_claimed" =>
-        {
-            events.next()
-        }
-        _ => first,
-    };
-    match metadata.map(|event| &event.payload) {
-        Some(EventPayload::SessionCreated { .. }) => Ok(()),
-        _ => Err(crate::error::Error::InvalidEventStream(
-            "first event must be session.created".to_string(),
-        )),
-    }
-}
-
-pub(super) fn next_turn(events: &[crate::event::StoredEvent]) -> u64 {
-    events
-        .iter()
-        .filter_map(|event| match &event.payload {
-            EventPayload::TurnStarted { turn, .. } => Some(*turn),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0)
-        + 1
 }
 
 pub(super) fn platform_label() -> &'static str {
@@ -456,13 +240,19 @@ pub(super) struct Notes {
 }
 
 pub(super) fn load_memory_sources(
-    pending: &PendingRun,
+    pending: &TurnState,
 ) -> impl Future<Output = Result<Notes>> + Send + use<> {
     use crate::memory::MemoryScope;
 
     let home = pending.kuku_home.to_path_buf();
     let workspace = pending.workspace.to_path_buf();
-    let limit = pending.query.runtime_limits.workspace_io.context_file_bytes;
+    let limit = pending
+        .session
+        .inner
+        .options
+        .limits
+        .workspace_io
+        .context_file_bytes;
     let main = pending.conversation.is_main();
     async move {
         tokio::task::spawn_blocking(move || {
@@ -530,52 +320,58 @@ fn load_context_text(path: &std::path::Path, max_bytes: usize) -> Result<Option<
     }
 }
 
-pub(super) fn last_input_tokens(
-    kind: &ProviderKind,
-    events: &[crate::event::StoredEvent],
-    conversation: &str,
-) -> Option<u32> {
-    let _ = kind;
-    events.iter().rev().find_map(|event| match &event.payload {
-        EventPayload::ModelResponse {
-            input_tokens_total,
-            conversation: response_conversation,
-            ..
-        } if response_conversation == conversation => {
-            input_tokens_total.and_then(|value| u32::try_from(value).ok())
-        }
-        _ => None,
-    })
-}
-
-#[cfg(test)]
-pub(super) fn extract_input_tokens(kind: &ProviderKind, usage: &serde_json::Value) -> Option<u32> {
-    let total = match kind {
-        ProviderKind::Anthropic | ProviderKind::OpenAiResponses => {
-            let input = usage
-                .get("input_tokens")
-                .and_then(serde_json::Value::as_u64)?;
-            let cache_read = usage
-                .get("cache_read_input_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let cache_creation = usage
-                .get("cache_creation_input_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            input + cache_read + cache_creation
-        }
-        ProviderKind::OpenAiCompatible => usage
-            .get("prompt_tokens")
-            .and_then(serde_json::Value::as_u64)?,
-    };
-    u32::try_from(total).ok().filter(|&v| v > 0)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::extract_input_tokens;
-    use crate::provider::types::ProviderKind;
+    use super::{EventPayload, ProviderToolCall, append_permission_decision, display_summary};
+
+    #[tokio::test]
+    async fn permission_events_keep_the_tool_name_and_the_actual_denial_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::Session::open(crate::SessionOptions::new(
+            dir.path(),
+            dir.path().join("data"),
+            crate::config::test_config(),
+        ))
+        .await
+        .unwrap();
+        let (execution, turn) = session.begin_test_turn("main");
+        let setup = session
+            .turn_setup(
+                "main",
+                crate::AgentConfig {
+                    no_skills: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_stop, cancel) = tokio::sync::watch::channel(None);
+        let pending = setup
+            .start_turn(execution, turn, &cancel)
+            .await
+            .unwrap()
+            .work;
+        let call = |id: &str, name: &str| ProviderToolCall {
+            id: id.into(),
+            name: name.into(),
+            index: 0,
+            args: serde_json::json!({}),
+        };
+        append_permission_decision(&pending, &call("read", "read_file"), "host", None).unwrap();
+        let reason = "the host denied this action";
+        append_permission_decision(&pending, &call("write", "write_file"), "host", Some(reason))
+            .unwrap();
+        let events = session.events(execution, 2).unwrap();
+        assert!(matches!(
+            &events[0].payload,
+            EventPayload::PermissionAllow { tool, tool_call_id, source, .. }
+                if tool == "read_file" && tool_call_id == "read" && source == "host"
+        ));
+        assert!(matches!(
+            &events[1].payload,
+            EventPayload::PermissionDeny { tool, tool_call_id, source, reason: recorded, .. }
+                if tool == "write_file" && tool_call_id == "write" && source == "host" && recorded == reason
+        ));
+    }
 
     #[test]
     fn platform_label_adds_architecture_and_only_the_reported_linux_release_fields() {
@@ -630,41 +426,6 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn extract_input_tokens_sums_anthropic_cache_fields() {
-        let usage = serde_json::json!({
-            "input_tokens": 845,
-            "output_tokens": 106,
-            "cache_read_input_tokens": 181888,
-            "cache_creation_input_tokens": 0,
-        });
-        let result = extract_input_tokens(&ProviderKind::Anthropic, &usage);
-        assert_eq!(result, Some(845 + 181888));
-    }
-
-    #[test]
-    fn extract_input_tokens_uses_openai_prompt_tokens() {
-        let usage = serde_json::json!({
-            "prompt_tokens": 500,
-            "completion_tokens": 100,
-            "total_tokens": 600,
-        });
-        let result = extract_input_tokens(&ProviderKind::OpenAiCompatible, &usage);
-        assert_eq!(result, Some(500));
-    }
-
-    #[test]
-    fn extract_input_tokens_returns_none_for_empty_usage() {
-        let usage = serde_json::json!({});
-        assert_eq!(extract_input_tokens(&ProviderKind::Anthropic, &usage), None);
-        assert_eq!(
-            extract_input_tokens(&ProviderKind::OpenAiCompatible, &usage),
-            None
-        );
-    }
-
-    use super::display_summary;
 
     #[test]
     fn display_summary_find_files_with_path() {

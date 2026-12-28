@@ -237,7 +237,7 @@ mod tests {
             url: "http://localhost/v1/messages".into(),
             body: PreparedBody::from_json(json!({})),
             settings: Default::default(),
-            correlation_id: None,
+            correlation_id: Some("kuku-anonymous-id".into()),
             fields: Default::default(),
         }
     }
@@ -247,8 +247,9 @@ mod tests {
             config,
             &request.url,
             &mut json!({}),
-            super::super::request_fields::RequestPurpose::Inference,
-            request.correlation_id.as_deref(),
+            super::super::request_fields::RequestPurpose::Inference(
+                request.correlation_id.as_deref().unwrap(),
+            ),
             || None,
         )
         .unwrap();
@@ -323,7 +324,6 @@ mod tests {
             .unwrap(),
         );
         let mut request = prepared(&config);
-        request.correlation_id = Some("kuku-anonymous-id".into());
         with_preset(&config, &mut request);
         let first = request_headers(&config, &request, "fixture-token").unwrap();
         let retry = request_headers(&config, &request, "fixture-token").unwrap();

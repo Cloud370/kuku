@@ -164,22 +164,10 @@ fn apply_command_defaults(
 }
 
 pub(crate) fn command_permission_candidate(args: &Value) -> String {
-    if let Some(candidate) = resolved_candidate(args) {
-        return candidate;
-    }
-    let mut args = args.clone();
-    let definition =
-        crate::tool::registry::run_command_definition(&super::available_shells(), false);
-    apply_command_defaults(&mut args, &definition)
-        .ok()
-        .and_then(|()| resolved_candidate(&args))
-        .unwrap_or_default()
-}
-
-fn resolved_candidate(args: &Value) -> Option<String> {
-    let cwd = args.get("cwd")?.as_str()?;
-    let invocation = invocation(args).ok()?;
-    Some(serde_json::json!({"cwd": cwd, "invocation": invocation}).to_string())
+    let (Some(cwd), Ok(invocation)) = (args["cwd"].as_str(), invocation(args)) else {
+        return String::new();
+    };
+    serde_json::json!({"cwd": cwd, "invocation": invocation}).to_string()
 }
 
 pub(super) fn run_command_request(

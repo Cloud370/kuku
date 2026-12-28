@@ -86,16 +86,12 @@ pub fn to_wire(event: &UiEvent) -> Option<serde_json::Value> {
             "candidate": request.candidate,
             "source": request.source,
         })),
-        UiEvent::Done {
-            output,
-            usage,
-            turn,
-        } => Some(json!({
+        UiEvent::Done { output } => Some(json!({
             "type": "done",
             "session_id": output.session_id,
             "text": output.text,
-            "turn": turn,
-            "usage": usage,
+            "turn": output.turn,
+            "usage": output.usage,
             "model_request_count": output.model_request_count,
             "thinking_duration_ms": output.thinking_duration_ms,
             "tool_summary": output.tool_summary,
@@ -107,11 +103,6 @@ pub fn to_wire(event: &UiEvent) -> Option<serde_json::Value> {
         UiEvent::Cancelled { turn } => Some(json!({
             "type": "cancelled",
             "turn": turn,
-        })),
-        UiEvent::Error { code, message } => Some(json!({
-            "type": "error",
-            "code": code,
-            "message": message,
         })),
         UiEvent::ModelRequest {
             model,
@@ -128,16 +119,6 @@ pub fn to_wire(event: &UiEvent) -> Option<serde_json::Value> {
             "turn": turn,
             "request_id": request_id,
             "request_ordinal": request_ordinal,
-        })),
-        UiEvent::ModelRecovery { info } => Some(json!({
-            "type": "model_recovery",
-            "conversation": info.conversation,
-            "turn": info.turn,
-            "from_request_id": info.from_request_id,
-            "to_request_id": info.to_request_id,
-            "reason": info.reason,
-            "attempt": info.attempt,
-            "max_attempts": info.max_attempts,
         })),
         UiEvent::Log { record } => Some(json!({
             "type": "log",
@@ -165,7 +146,7 @@ fn tool_event_to_wire(event: &crate::query::ToolEvent) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::{PermissionRequest, RunOutput, ToolEvent, ToolKind, UiEvent};
+    use crate::query::{PermissionRequest, ToolEvent, ToolKind, TurnOutput, UiEvent};
 
     #[test]
     fn text_delta_wire_format() {
@@ -276,27 +257,13 @@ mod tests {
     #[test]
     fn done_wire_format() {
         let event = UiEvent::Done {
-            output: RunOutput::new("s1".to_string(), "done".to_string(), None, 1),
-            usage: None,
-            turn: 1,
+            output: TurnOutput::new("s1".to_string(), "done".to_string(), None, 1),
         };
         let wire = to_wire(&event).unwrap();
         assert_eq!(wire["type"], "done");
         assert_eq!(wire["session_id"], "s1");
         assert_eq!(wire["text"], "done");
         assert_eq!(wire["turn"], 1);
-    }
-
-    #[test]
-    fn error_wire_format() {
-        let event = UiEvent::Error {
-            code: "provider_rate_limit".to_string(),
-            message: "rate limited".to_string(),
-        };
-        let wire = to_wire(&event).unwrap();
-        assert_eq!(wire["type"], "error");
-        assert_eq!(wire["code"], "provider_rate_limit");
-        assert_eq!(wire["message"], "rate limited");
     }
 
     #[test]
@@ -326,7 +293,7 @@ mod tests {
     #[test]
     fn done_wire_format_includes_metrics() {
         use crate::query::ToolSummary;
-        let mut output = RunOutput::new("sid".into(), "hello".into(), None, 1);
+        let mut output = TurnOutput::new("sid".into(), "hello".into(), None, 1);
         output.model_request_count = 3;
         output.thinking_duration_ms = 3200;
         output.tool_summary = ToolSummary {
@@ -336,11 +303,7 @@ mod tests {
             errors: 1,
             rounds: 1,
         };
-        let event = UiEvent::Done {
-            output,
-            usage: None,
-            turn: 1,
-        };
+        let event = UiEvent::Done { output };
         let val = to_wire(&event).unwrap();
         assert_eq!(val["type"], "done");
         assert_eq!(val["model_request_count"], 3);

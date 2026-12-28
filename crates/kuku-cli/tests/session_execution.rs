@@ -218,7 +218,16 @@ async fn expect_main_output(
                 assert_eq!(Some(expected), snapshot.agent.last_output.as_deref());
                 break;
             }
-            assert_eq!(AgentStatus::Running, snapshot.agent.status);
+            // The worker's reply can already be durable while the host is
+            // reserving capacity to resume its sender. No human input is due.
+            if snapshot.agent.status == AgentStatus::Waiting {
+                assert!(!snapshot.agent.pending_delegations.is_empty());
+                assert!(snapshot.agent.pending_inputs > 0);
+                assert!(snapshot.agent.permission.is_none());
+                assert!(snapshot.agent.questions.is_empty());
+            } else {
+                assert_eq!(AgentStatus::Running, snapshot.agent.status);
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })

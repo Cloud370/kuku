@@ -156,6 +156,109 @@ async fn interrupted_foreground_question_recovers_the_pending_result() {
     session.close().await.unwrap();
 }
 
+#[cfg(feature = "test_support")]
+#[tokio::test]
+async fn immediate_reply_before_paused_worker_exit_settles_once_without_a_live_observer() {
+    use kuku::InputOutcome;
+
+    for disconnect in [false, true] {
+        let (_root, session, mut calls, _) = open_model().await;
+        let task = session
+            .send(Input::new("task", "main", "prepare report"))
+            .unwrap();
+        let observer = disconnect.then(|| session.observe(task.event_id));
+        let initial = next_call(&mut calls).await;
+        let turn = initial.request.turn;
+        let progress = ask(initial, &mut calls, "Which zone?", "wait").await;
+        let original = session.agent("main").unwrap().execution_id.unwrap();
+
+        // Bind this waiter to the old worker before the reply can replace it.
+        let mut old_worker = tokio_test::task::spawn(session.wait_for_agent("main"));
+        assert!(old_worker.poll().is_pending());
+        let paused = kuku::test_support::pause_next_question_exit(session.events_path());
+        progress.response.send(Reply::Text("waiting")).unwrap();
+        let release = tokio::time::timeout(WAIT, paused)
+            .await
+            .expect("worker did not reach the committed question wait")
+            .unwrap();
+        let (waiting, cursor) = session.agent_with_cursor("main").unwrap();
+        assert!(session.active_executions().is_empty());
+        assert_eq!(
+            session.input_outcome(&task).unwrap(),
+            InputOutcome::Waiting { turn }
+        );
+        if let Some(mut observer) = observer {
+            // Disconnect after catching up through the wait, before answering.
+            while observer.cursor() < cursor {
+                assert!(matches!(
+                    observer.try_next().unwrap(),
+                    Some(Observation::Committed(_))
+                ));
+            }
+        }
+
+        let reply = session
+            .reply_question("answer", "main", &waiting.questions[0].id, "custom-zone")
+            .unwrap();
+        let resumed = next_call(&mut calls).await;
+        let execution = session.agent("main").unwrap().execution_id.unwrap();
+        assert_ne!(execution, original);
+        assert_eq!(resumed.request.turn, turn);
+        let body = resumed.request.body.to_string();
+        assert_eq!(body.matches("custom-zone").count(), 1);
+
+        // Keep the resumed model call in flight until the stale worker has exited.
+        release.send(()).unwrap();
+        old_worker.await.unwrap();
+        assert_eq!(
+            session.active_executions(),
+            [("main".to_owned(), execution)]
+        );
+        assert_eq!(
+            session.input_outcome(&reply).unwrap(),
+            InputOutcome::Accepted { turn }
+        );
+        resumed.response.send(Reply::Text("finished")).unwrap();
+        let done = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(done.status, AgentStatus::Idle);
+        assert!(done.questions.is_empty());
+        for receipt in [task, reply] {
+            assert_eq!(
+                session.input_outcome(&receipt).unwrap(),
+                InputOutcome::Completed {
+                    turn,
+                    output: Some("finished".into()),
+                }
+            );
+        }
+        session.close().await.unwrap();
+        assert!(calls.try_recv().is_err());
+
+        let mut admissions = Vec::new();
+        let mut settlements = Vec::new();
+        for event in session.events(0, 128).unwrap() {
+            if let EventPayload::Unknown(value) = &event.payload {
+                let record = &value["record"];
+                match record["operation"].as_str() {
+                    Some("inputs_accepted") => admissions.push(record["input_ids"].clone()),
+                    Some("turn_settled") => {
+                        assert_eq!(event.payload.completed_turn(), Some(("main", turn)));
+                        assert_eq!(record["output"], "finished");
+                        assert_eq!(session.turn_summary_at(event.id).unwrap().0, turn);
+                        settlements.push(event.id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(admissions, [json!(["task"]), json!(["answer"])]);
+        assert_eq!(
+            settlements,
+            [session.history_points("main", u64::MAX, 1)[0].event_id]
+        );
+    }
+}
+
 #[tokio::test]
 async fn wait_releases_capacity_and_resumes_only_the_matching_turn_once() {
     let (root, session, mut calls, _) = open_authorized(
@@ -225,14 +328,10 @@ async fn wait_releases_capacity_and_resumes_only_the_matching_turn_once() {
         let mut completions = 0;
         while let Some(observation) = observer.try_next().unwrap() {
             if let Observation::Live { event, .. } = observation
-                && let kuku::UiEvent::Done {
-                    output,
-                    usage,
-                    turn,
-                } = *event
+                && let kuku::UiEvent::Done { output } = *event
             {
                 completions += 1;
-                assert_eq!(turn, question.turn);
+                assert_eq!(output.turn, question.turn);
                 assert_eq!(output.model_request_count, 3);
                 assert_eq!(
                     output.tool_summary,
@@ -243,9 +342,8 @@ async fn wait_releases_capacity_and_resumes_only_the_matching_turn_once() {
                         ..Default::default()
                     }
                 );
-                assert_eq!(output.usage, usage);
                 assert_eq!(
-                    usage,
+                    output.usage,
                     Some(kuku::ProviderUsage {
                         input_tokens: Some(300),
                         output_tokens: Some(60),
@@ -274,7 +372,7 @@ async fn wait_releases_capacity_and_resumes_only_the_matching_turn_once() {
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e.payload, EventPayload::TurnCompleted { .. }))
+            .filter(|e| e.payload.completed_turn().is_some())
             .count(),
         2
     );
@@ -433,6 +531,46 @@ async fn answer_during_independent_work_beats_timer_and_final_text() {
         session.wait_for_agent("main").await.unwrap().turn,
         Some(q.turn)
     );
+    session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn withdrawing_steering_before_admission_preserves_the_question_wait() {
+    let (_root, session, mut calls, _) = open_model().await;
+    let question = pause(&session, &mut calls, "main", "wait").await;
+
+    // No await between scheduling the worker and withdrawing its only input.
+    let steering = session
+        .send(Input::new("steer", "main", "also check the build number"))
+        .unwrap();
+    assert_eq!(session.agent("main").unwrap().status, AgentStatus::Running);
+    let withdrawn = session
+        .withdraw_input("undo", "main", &steering.command_id)
+        .unwrap();
+    assert_eq!(withdrawn.status, InputStatus::Withdrawn);
+    let waiting = tokio::select! {
+        result = session.wait_for_agent("main") => result.unwrap(),
+        _ = calls.recv() => panic!("withdrawn steering caused an empty model request"),
+    };
+    assert_eq!(waiting.status, AgentStatus::Waiting);
+    assert_eq!(waiting.turn, Some(question.turn));
+    assert_eq!(waiting.questions, std::slice::from_ref(&question));
+    assert!(session.active_executions().is_empty());
+
+    session
+        .reply_question("answer", "main", &question.id, "Tokyo")
+        .unwrap();
+    let resumed = next_call(&mut calls).await;
+    assert_eq!(resumed.request.turn, question.turn);
+    let body = resumed.request.body.to_string();
+    assert_eq!(body.matches("Tokyo").count(), 1);
+    assert!(!body.contains("also check the build number"));
+    resumed.response.send(Reply::Text("finished")).unwrap();
+    let done = session.wait_for_agent("main").await.unwrap();
+    assert_eq!(done.status, AgentStatus::Idle);
+    assert_eq!(done.turn, Some(question.turn));
+    assert!(done.questions.is_empty());
+    assert!(calls.try_recv().is_err());
     session.close().await.unwrap();
 }
 

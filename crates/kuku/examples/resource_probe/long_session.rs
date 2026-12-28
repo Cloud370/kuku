@@ -420,13 +420,13 @@ fn shape(path: &Path, rewind_event: u64) -> Result<(JournalShape, u64), AnyError
                 "checkpoint_segment"
             }
             Some("message.user") => "user",
-            Some("message.assistant") => "assistant",
             Some("runtime.operation") if value["record"]["operation"] == "turn_settled" => {
                 "turn_settled"
             }
             Some("tool.call") => "tool_call",
             Some("tool.result") => "tool_result",
             Some("model.response") if value["thinking"].is_string() => "response_with_reasoning",
+            Some("model.response") => "model_response",
             Some("runtime.context_admitted") => "context_admission",
             _ => "other",
         };

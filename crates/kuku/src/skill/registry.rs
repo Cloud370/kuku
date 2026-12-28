@@ -72,12 +72,12 @@ impl SkillRegistry {
         &mut self,
         home: &Path,
         stop: Option<&tokio::sync::watch::Receiver<Option<crate::StopSource>>>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let Some(path) = self
             .install_docs(home, super::bundle::Verify::Entry, stop)
             .await?
         else {
-            return Ok(false);
+            return Ok(());
         };
         let path = path.to_str().ok_or_else(|| {
             crate::Error::InvalidArgument("built-in Skill directory must be valid Unicode".into())
@@ -86,11 +86,8 @@ impl SkillRegistry {
             .definitions
             .get_mut(super::bundle::NAME)
             .expect("bundled Skill exists");
-        if definition.source_path.as_deref() == Some(path) {
-            return Ok(false);
-        }
         definition.source_path = Some(path.into());
-        Ok(true)
+        Ok(())
     }
 
     pub(crate) async fn verify_docs_references(&self, home: &Path) -> Result<()> {
@@ -259,8 +256,18 @@ pub fn detect_skill_changes(old: &SkillRegistry, new: &SkillRegistry) -> Option<
     let mut updated: Vec<String> = new_names
         .intersection(&old_names)
         .filter(|name| {
-            (**name == super::bundle::NAME && old.docs_bundle != new.docs_bundle)
-                || new.get(name) != old.get(name)
+            if **name == super::bundle::NAME
+                && let (Some(before), Some(after)) = (old.get(name), new.get(name))
+                && before.source == SkillSource::Builtin
+                && after.source == SkillSource::Builtin
+            {
+                // Extraction is local to this open. Compare the entire pinned
+                // definition except for its regenerated directory.
+                let mut pinned = before.clone();
+                pinned.source_path.clone_from(&after.source_path);
+                return old.docs_bundle != new.docs_bundle || pinned != *after;
+            }
+            new.get(name) != old.get(name)
         })
         .map(|name| (*name).to_string())
         .collect();
@@ -492,10 +499,6 @@ mod tests {
             source: SkillSource::Project,
             hash: String::new(),
             source_path: Some(format!("/skills/{name}")),
-            allowed_tools: None,
-            disallowed_tools: None,
-            max_turns: None,
-            model: None,
             license: None,
             compatibility: None,
             metadata: serde_json::Value::Null,

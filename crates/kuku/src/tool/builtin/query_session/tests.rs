@@ -1,5 +1,7 @@
 use super::*;
-use crate::event::{EventPayload, EventStore};
+use crate::event::history::successful_settlement;
+use crate::event::types::MessageDelivery;
+use crate::event::{EventPayload, EventStore, ModelStopReason};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -20,16 +22,24 @@ fn ts(s: &str) -> String {
     s.to_string()
 }
 
-fn message_user(turn: u64, text: &str) -> EventPayload {
+fn message(turn: u64, agent: &str, text: &str, source: crate::InputSource) -> EventPayload {
     EventPayload::MessageUser {
         turn,
         ts: ts("t"),
-        conversation: "main".into(),
+        conversation: agent.into(),
         text: text.into(),
-        source: crate::InputSource::User,
-        delivery: None,
+        source,
+        delivery: MessageDelivery {
+            command_id: format!("input-{turn}"),
+            steering: false,
+            values: Vec::new(),
+        },
         images: Vec::new(),
     }
+}
+
+fn message_user(turn: u64, text: &str) -> EventPayload {
+    message(turn, "main", text, crate::InputSource::User)
 }
 
 #[test]
@@ -46,15 +56,11 @@ fn query_session_filters_by_kind() {
                 request_id: "r1".into(),
                 text: "hi".into(),
                 thinking: None,
-                stop_reason: None,
+                stop_reason: ModelStopReason::EndTurn,
                 input_tokens_total: None,
                 output_tokens_total: None,
             },
-            EventPayload::TurnCompleted {
-                turn: 1,
-                ts: ts("t"),
-                conversation: "main".into(),
-            },
+            successful_settlement("main", 1, "hi"),
         ],
     );
     let result = query_session(&json!({"kind": "message.user"}), &path);
@@ -80,12 +86,14 @@ fn query_session_default_results_exclude_context_skills() {
     let path = write_events(
         dir.path(),
         &[
+            EventPayload::Unknown(json!({
+                "kind": SKILL_CATALOG_CHUNK, "part": 0, "data": "private fixture"
+            })),
             EventPayload::ContextSkills {
                 conversation: "main".into(),
                 turn: 1,
                 ts: ts("t"),
                 catalog_id: "fixture".into(),
-                bootstrap_loaded: vec!["bootstrap-alpha".into()],
             },
             message_user(1, "hello"),
         ],
@@ -95,12 +103,19 @@ fn query_session_default_results_exclude_context_skills() {
     assert_eq!(default_result.status, "ok");
     assert!(default_result.model_content.contains("hello"));
     assert!(!default_result.model_content.contains("context.skills"));
-    assert!(!default_result.model_content.contains("bootstrap-alpha"));
+    assert!(!default_result.model_content.contains(SKILL_CATALOG_CHUNK));
+    assert!(!default_result.model_content.contains("fixture"));
+
+    let chunks = query_session(
+        &json!({"kind": SKILL_CATALOG_CHUNK, "skip_rolled_back": false}),
+        &path,
+    );
+    assert_eq!(chunks.structured.unwrap()["events"], json!([]));
 
     let explicit_result = query_session(&json!({"kind": "context.skills"}), &path);
     assert_eq!(explicit_result.status, "ok");
     assert!(explicit_result.model_content.contains("context.skills"));
-    assert!(explicit_result.model_content.contains("bootstrap-alpha"));
+    assert!(explicit_result.model_content.contains("fixture"));
 }
 
 #[test]
@@ -108,7 +123,7 @@ fn query_session_text_search() {
     let dir = tempdir().unwrap();
     let path = write_events(
         dir.path(),
-        &[message_user(1, "build auth"), message_user(1, "fix bug")],
+        &[message_user(1, "build auth"), message_user(2, "fix bug")],
     );
     let result = query_session(&json!({"search": "auth"}), &path);
     assert_eq!(result.status, "ok");
@@ -121,7 +136,7 @@ fn query_session_respects_limit() {
     let dir = tempdir().unwrap();
     let mut payloads = Vec::new();
     for i in 0..30 {
-        payloads.push(message_user(1, &format!("msg {i}")));
+        payloads.push(message_user(i + 1, &format!("msg {i}")));
     }
     let path = write_events(dir.path(), &payloads);
     let result = query_session(&json!({"limit": 5}), &path);
@@ -136,40 +151,29 @@ fn query_session_turn_filtering() {
     let path = write_events(
         dir.path(),
         &[
-            EventPayload::MessageUser {
-                turn: 1,
-                ts: ts("t"),
-                conversation: "main".into(),
-                text: "first turn".into(),
-                source: crate::InputSource::User,
-                delivery: None,
-                images: Vec::new(),
-            },
-            EventPayload::TurnCompleted {
-                turn: 1,
-                ts: ts("t"),
-                conversation: "main".into(),
-            },
-            EventPayload::MessageUser {
-                turn: 2,
-                ts: ts("t"),
-                conversation: "main".into(),
-                text: "second turn".into(),
-                source: crate::InputSource::User,
-                delivery: None,
-                images: Vec::new(),
-            },
-            EventPayload::TurnCompleted {
-                turn: 2,
-                ts: ts("t"),
-                conversation: "main".into(),
-            },
+            message_user(1, "first turn"),
+            successful_settlement("main", 1, "first answer"),
+            message_user(2, "second turn"),
+            successful_settlement("review", 3, "peer answer"),
+            successful_settlement("main", 2, "second answer"),
         ],
     );
-    let result = query_session(&json!({"from_turn": 0, "to_turn": 0}), &path);
+    let result = query_session(
+        &json!({"conversation": "main", "from_turn": 0, "to_turn": 0}),
+        &path,
+    );
     assert_eq!(result.status, "ok");
     assert!(result.model_content.contains("second turn"));
+    assert!(result.model_content.contains("second answer"));
+    assert!(!result.model_content.contains("peer answer"));
+    assert!(!result.model_content.contains("first answer"));
     assert!(!result.model_content.contains("first turn"));
+    let previous = query_session(
+        &json!({"conversation": "main", "from_turn": 1, "to_turn": 1}),
+        &path,
+    );
+    assert!(previous.model_content.contains("first answer"));
+    assert!(!previous.model_content.contains("second answer"));
 }
 
 #[test]
@@ -179,6 +183,28 @@ fn query_session_empty_events() {
     let result = query_session(&json!({}), &path);
     assert_eq!(result.status, "ok");
     assert_eq!(result.structured.unwrap()["events"], json!([]));
+}
+
+#[test]
+fn abbreviated_settlement_preserves_the_agent_and_turn() {
+    let dir = tempdir().unwrap();
+    let path = write_events(
+        dir.path(),
+        &[successful_settlement("review", 7, &"x".repeat(1000))],
+    );
+    let result = query_session(
+        &json!({"conversation":"review","kind":"runtime.operation"}),
+        &path,
+    );
+    let found = &result.structured.unwrap()["events"][0];
+    assert_eq!(found["abbreviated"], true);
+    assert_eq!(
+        found["record"],
+        json!({
+            "operation":"turn_settled", "address":"review", "turn":7, "status":"idle"
+        })
+    );
+    assert!(found.to_string().len() <= MAX_EVENT_BYTES);
 }
 
 #[test]
@@ -206,15 +232,12 @@ fn long_input_previews_keep_the_author_recipient_and_request() {
     };
     let path = write_events(
         dir.path(),
-        &[EventPayload::MessageUser {
-            ts: ts("t"),
-            conversation: "developer".into(),
-            turn: 1,
-            text: "review notes ".repeat(100),
-            source: source.clone(),
-            delivery: None,
-            images: Vec::new(),
-        }],
+        &[message(
+            1,
+            "developer",
+            &"review notes ".repeat(100),
+            source.clone(),
+        )],
     );
     let result = query_session(&json!({}), &path);
     let event = &result.structured.unwrap()["events"][0];
@@ -230,7 +253,7 @@ fn query_session_output_cap_drops_earliest_events() {
     let big_text = "y".repeat(3000);
     let mut payloads = Vec::new();
     for i in 0..20 {
-        payloads.push(message_user(1, &format!("msg_{i}_{big_text}")));
+        payloads.push(message_user(i + 1, &format!("msg_{i}_{big_text}")));
     }
     let path = write_events(dir.path(), &payloads);
     let result = query_session(&json!({}), &path);
@@ -321,8 +344,6 @@ fn query_session_type_filter_permission_allow_and_deny() {
                 ts: ts("t"),
                 tool_call_id: "toolu_allow".into(),
                 tool: "run_command".into(),
-                scope: "session".into(),
-                matcher: "cargo test".into(),
                 source: "user".into(),
             },
             EventPayload::PermissionDeny {
@@ -341,7 +362,10 @@ fn query_session_type_filter_permission_allow_and_deny() {
 
     assert_eq!(allow.status, "ok");
     assert!(allow.model_content.contains("permission.allow"));
-    assert!(allow.model_content.contains("cargo test"));
+    assert_eq!(
+        allow.structured.unwrap()["events"][0]["tool_call_id"],
+        "toolu_allow"
+    );
     assert!(!allow.model_content.contains("permission.deny"));
     assert!(!allow.model_content.contains("hello"));
     assert_eq!(deny.status, "ok");
@@ -352,29 +376,94 @@ fn query_session_type_filter_permission_allow_and_deny() {
 }
 
 #[test]
+fn permission_queries_follow_the_admitted_agent_across_rewind_and_jump() {
+    let dir = tempdir().unwrap();
+    let admission = |turn: u64, agent: &str| {
+        let command_id = format!("input-{turn}");
+        EventPayload::Unknown(json!({
+            "kind":"runtime.operation", "ts":"t", "record":{
+                "operation":"inputs_accepted", "address":agent,
+                "input_ids":[command_id], "message_input_ids":[command_id]
+            }
+        }))
+    };
+    let start = |turn, agent: &str| EventPayload::TurnStarted {
+        ts: ts("t"),
+        conversation: agent.into(),
+        turn,
+    };
+    let allow = |turn| EventPayload::PermissionAllow {
+        turn,
+        ts: ts("t"),
+        tool_call_id: "same-call-id".into(),
+        tool: "run_command".into(),
+        source: "user".into(),
+    };
+    let change = |operation: &str, target_event_id: u64| {
+        EventPayload::Unknown(json!({
+            "kind":"runtime.operation", "ts":"t", "record":{
+                "operation":operation, "address":"main",
+                "target_event_id":target_event_id, "target_turn":1
+            }
+        }))
+    };
+    let path = write_events(
+        dir.path(),
+        &[
+            admission(1, "main"),
+            start(1, "main"),
+            message_user(1, "main work"),
+            admission(4, "review"),
+            start(4, "review"),
+            message(4, "review", "review work", crate::InputSource::User),
+            allow(1),
+            allow(4),
+            successful_settlement("main", 1, "done"),
+            successful_settlement("review", 4, "reviewed"),
+            change("message_rewind", 3),
+        ],
+    );
+    let permissions = |mut args: Value| {
+        args["kind"] = json!("permission.allow");
+        query_session(&args, &path).structured.unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["turn"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(permissions(json!({})), [4]);
+    assert_eq!(permissions(json!({"conversation":"review"})), [4]);
+    assert!(permissions(json!({"conversation":"main"})).is_empty());
+    assert_eq!(
+        permissions(json!({"conversation":"main", "skip_rolled_back":false})),
+        [1]
+    );
+
+    let mut store = EventStore::open(&path).unwrap();
+    store.append(change("history_jump", 9)).unwrap();
+    assert_eq!(permissions(json!({"conversation":"main"})), [1]);
+    assert_eq!(permissions(json!({"conversation":"review"})), [4]);
+}
+
+#[test]
 fn query_session_filters_single_conversation() {
     let dir = tempdir().unwrap();
     let path = write_events(
         dir.path(),
         &[
-            EventPayload::MessageUser {
-                ts: ts("t"),
-                conversation: "review".into(),
-                turn: 1,
-                text: "review text".into(),
-                source: crate::InputSource::Agent("main".into()),
-                delivery: None,
-                images: Vec::new(),
-            },
-            EventPayload::MessageUser {
-                ts: ts("t"),
-                conversation: "explore".into(),
-                turn: 1,
-                text: "explore text".into(),
-                source: crate::InputSource::Agent("main".into()),
-                delivery: None,
-                images: Vec::new(),
-            },
+            message(
+                1,
+                "review",
+                "review text",
+                crate::InputSource::Agent("main".into()),
+            ),
+            message(
+                2,
+                "explore",
+                "explore text",
+                crate::InputSource::Agent("main".into()),
+            ),
         ],
     );
 
@@ -400,15 +489,11 @@ fn query_session_main_conversation_includes_main_model_response() {
                 request_id: "r1".into(),
                 text: "main answer".into(),
                 thinking: None,
-                stop_reason: None,
+                stop_reason: ModelStopReason::EndTurn,
                 input_tokens_total: None,
                 output_tokens_total: None,
             },
-            EventPayload::TurnCompleted {
-                turn: 1,
-                ts: ts("t"),
-                conversation: "main".into(),
-            },
+            successful_settlement("main", 1, "main answer"),
         ],
     );
 
@@ -424,7 +509,7 @@ fn query_session_filters_after_event_id() {
     let dir = tempdir().unwrap();
     let path = write_events(
         dir.path(),
-        &[message_user(1, "first"), message_user(1, "second")],
+        &[message_user(1, "first"), message_user(2, "second")],
     );
 
     let result = query_session(&json!({"after": 1}), &path);

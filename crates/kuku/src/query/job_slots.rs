@@ -8,10 +8,10 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::Result;
 use crate::session::runtime::{JobRequest, ToolIoObserver};
-use crate::tool::{ToolFaults, ToolResultEnvelope};
+use crate::tool::ToolResultEnvelope;
 
 use super::runtime_tools;
-use super::types::{PendingRun, QueuedToolCall, Run, RunState, SlotEvent, UiEvent};
+use super::types::{QueuedToolCall, SlotEvent, TurnState, TurnWorker, UiEvent, WorkerPhase};
 
 const BACKGROUND_OBSERVATION: Duration = Duration::from_secs(1);
 const DEFAULT_LIFETIME_SECONDS: u64 = 300;
@@ -35,7 +35,7 @@ pub(super) struct JobExecution {
     admit_by: Instant,
     finish_by: Instant,
     stop: Arc<std::sync::OnceLock<crate::StopSource>>,
-    observer: Option<Arc<ToolIoObserver>>,
+    observer: Arc<ToolIoObserver>,
     pub(super) steered: Arc<AtomicBool>,
     pub(super) output_activity: Arc<crate::tool::builtin::run_command::output::OutputActivity>,
 }
@@ -43,34 +43,26 @@ pub(super) struct JobExecution {
 impl JobExecution {
     pub(super) fn admitted(&self) {
         self.admitted.send_replace(Some(Instant::now()));
-        if let Some(observer) = &self.observer {
-            observer.executing();
-        }
+        self.observer.executing();
     }
 
     pub(super) fn waiting_for_capacity(&self) {
-        if let Some(observer) = &self.observer {
-            observer.waiting_for_capacity();
-        }
+        self.observer.waiting_for_capacity();
     }
 
     pub(super) fn waiting_for_worker(&self) {
-        if let Some(observer) = &self.observer {
-            observer.waiting_for_worker();
-        }
+        self.observer.waiting_for_worker();
     }
 
     pub(super) async fn command_capacity(
         &self,
         capacity: Arc<Semaphore>,
     ) -> Option<OwnedSemaphorePermit> {
-        ToolIoObserver::acquire(self.observer.as_deref(), capacity).await
+        ToolIoObserver::acquire(Some(&self.observer), capacity).await
     }
 
     pub(super) fn finish_observation(&self) {
-        if let Some(observer) = &self.observer {
-            observer.finish();
-        }
+        self.observer.finish();
     }
 
     pub(super) fn can_start(&self) -> bool {
@@ -106,9 +98,7 @@ impl JobExecution {
         };
         let deadline_requested_stop = self.stop.set(crate::StopSource::Timeout).is_ok();
         cancel.notify_one();
-        if let Some(observer) = &self.observer {
-            observer.confirming_after_timeout();
-        }
+        self.observer.confirming_after_timeout();
         let mut result = match timeout(CLEANUP_GRACE, &mut task).await {
             Ok(result) => result.unwrap_or_else(lost_execution),
             Err(_) => {
@@ -168,7 +158,7 @@ fn lost_execution(error: tokio::task::JoinError) -> ToolResultEnvelope {
 
 impl ForegroundJob {
     pub(super) fn start(
-        pending: &PendingRun,
+        pending: &TurnState,
         queued: &QueuedToolCall,
         output_id: Option<String>,
     ) -> (Box<Self>, oneshot::Sender<SlotEvent>) {
@@ -177,10 +167,10 @@ impl ForegroundJob {
         let observation = if background {
             BACKGROUND_OBSERVATION
         } else {
-            Duration::from_millis(pending.query.runtime_limits.job_foreground_wait_ms)
+            Duration::from_millis(pending.session.inner.options.limits.job_foreground_wait_ms)
         };
         let started = Instant::now();
-        let limits = &pending.query.runtime_limits;
+        let limits = &pending.session.inner.options.limits;
         let lifetime_seconds = queued.tool_call.args["timeout"]
             .as_u64()
             .unwrap_or(DEFAULT_LIFETIME_SECONDS)
@@ -232,86 +222,33 @@ impl ForegroundJob {
     }
 }
 
-enum SlotProgress {
+pub(super) enum SlotProgress {
     Event(String, SlotEvent),
     Promote(String),
     Input,
-    Cancel,
 }
 
-impl Run {
-    pub(super) fn holds_job(&self) -> bool {
-        matches!(&self.state, RunState::Pending(pending) if pending.waiting_for_job_input.is_some())
-    }
-
-    pub(super) async fn poll_tool(
-        &mut self,
-        wait_for_input: bool,
-    ) -> Result<Option<(UiEvent, ToolFaults)>> {
-        match self.wait_for_slot(wait_for_input).await? {
-            SlotProgress::Event(id, event) if self.slots.contains_key(&id) => {
-                self.on_slot_event(&id, event)
-            }
-            SlotProgress::Event(..) => Ok(None),
-            SlotProgress::Promote(id) => self
-                .promote_job(&id)
-                .map(|event| Some((event, ToolFaults::default()))),
-            SlotProgress::Input => {
-                if let RunState::Pending(pending) = &mut self.state {
-                    pending.waiting_for_job_input = None;
-                }
-                Ok(None)
-            }
-            SlotProgress::Cancel => {
-                self.cancel();
-                Ok(None)
-            }
-        }
-    }
-
-    fn on_slot_event(
-        &mut self,
-        id: &str,
-        event: SlotEvent,
-    ) -> Result<Option<(UiEvent, ToolFaults)>> {
-        let job_control = matches!(&event, SlotEvent::JobControlDone(_));
-        let event = match event {
-            SlotEvent::Output(event) => UiEvent::ToolOutput {
-                id: id.into(),
-                event,
-            },
-            SlotEvent::Done(result) | SlotEvent::JobControlDone(result) => {
-                let faults = result.faults;
-                let event = self.finish_slot(id, result, job_control)?;
-                if faults.output_persistence_failed || faults.cleanup_incomplete {
-                    self.cancel_with_source(crate::StopSource::Unknown);
-                }
-                return Ok(Some((event, faults)));
-            }
-        };
-        Ok(Some((event, ToolFaults::default())))
-    }
-
+impl TurnWorker {
     pub(super) fn job_wait_required(&self) -> bool {
-        matches!(&self.state, RunState::Pending(pending) if pending.waiting_for_job_input.is_some())
+        matches!(self.phase, WorkerPhase::Ready) && self.batch.waiting_for_job_input.is_some()
     }
 
-    async fn wait_for_slot(&mut self, wait_for_input: bool) -> Result<SlotProgress> {
-        let has_active_slot = !self.slots.is_empty();
-        let foreground = self.slots.values_mut().find_map(|slot| {
+    pub(super) async fn wait_for_slot(&mut self, wait_for_input: bool) -> Result<SlotProgress> {
+        let has_active_slot = !self.batch.slots.is_empty();
+        let foreground = self.batch.slots.values_mut().find_map(|slot| {
             slot.job
                 .as_mut()
                 .map(|job| (slot.tool_call_id.clone(), job))
         });
-        let boundary = match &self.state {
-            RunState::Pending(pending) if wait_for_input || foreground.is_some() => Some((
-                runtime_tools::runtime_session(pending)?,
-                pending.conversation.as_str(),
-                pending
+        let boundary = match &self.phase {
+            WorkerPhase::Ready if wait_for_input || foreground.is_some() => Some((
+                self.work.session.clone(),
+                self.work.conversation.as_str(),
+                self.work
                     .skill_registry
                     .as_ref()
                     .map_or(&[][..], |registry| registry.names()),
-                pending.waiting_for_job_input.as_deref(),
+                self.batch.waiting_for_job_input.as_deref(),
             )),
             _ => None,
         };
@@ -330,7 +267,6 @@ impl Run {
         });
         let progress = tokio::select! {
             biased;
-            _ = self.cancel_token.notified() => SlotProgress::Cancel,
             input = async {
                 let Some((session, agent, skills, Some(job_id))) = &boundary else { return pending().await };
                 session.wait_for_job_input(agent, skills, job_id).await
@@ -357,9 +293,11 @@ impl Run {
                     pending().await
                 }
             } => { trigger?; ready_or_promote(receiver) },
-            event = self.slot_event_rx.recv(), if has_active_slot => match event {
+            event = self.batch.slot_event_rx.recv(), if has_active_slot => match event {
                 Some((id, event)) => SlotProgress::Event(id, event),
-                None => SlotProgress::Cancel,
+                None => return Err(crate::Error::InvalidEventStream(
+                    "tool event channel closed with active calls".into(),
+                )),
             },
             outcome = async {
                 let Some((id, completion)) = &mut receiver else { return pending().await };
@@ -369,20 +307,20 @@ impl Run {
         Ok(progress)
     }
 
-    fn promote_job(&mut self, id: &str) -> Result<UiEvent> {
-        let RunState::Pending(pending) = &mut self.state else {
-            unreachable!("Job promotion occurs at a pending tool boundary");
-        };
-        let slot = self.slots.get_mut(id).expect("running tool slot exists");
+    pub(super) fn promote_job(&mut self, id: &str) -> Result<UiEvent> {
+        debug_assert!(matches!(self.phase, WorkerPhase::Ready));
+        let pending = &mut self.work;
+        let slot = self
+            .batch
+            .slots
+            .get_mut(id)
+            .expect("running tool slot exists");
         let job = slot.job.as_mut().expect("slot supports Job promotion");
-        let session = runtime_tools::runtime_session(pending)?;
-        let (job_id, handle) = session.detach_job(
+        let (session, execution_id) = (pending.session.clone(), pending.execution);
+        let (_, handle) = session.detach_job(
             JobRequest {
                 agent: pending.conversation.as_str().to_owned(),
-                execution_id: pending
-                    .query
-                    .runtime_execution
-                    .expect("Session query has execution identity"),
+                execution_id,
                 turn: pending.turn,
                 tool_call_id: id.to_owned(),
                 tool: job.tool.clone(),
@@ -421,10 +359,9 @@ impl Run {
             },
         )?;
         job.execution.finish_observation();
-        if !job.background {
-            pending.waiting_for_job_input = Some(job_id);
-        }
-        self.slots.remove(id);
+        self.batch.waiting_for_job_input =
+            session.foreground_job_id(pending.conversation.as_str(), pending.turn);
+        self.batch.slots.remove(id);
         Ok(UiEvent::ToolEnd {
             id: id.into(),
             status: handle.status,

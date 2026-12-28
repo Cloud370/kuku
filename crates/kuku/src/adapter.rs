@@ -326,8 +326,7 @@ impl ContextStatus {
         if let Some(tokens) = agent_limit_tokens.or(session_limit_tokens) {
             resolved.max_context_tokens = tokens;
         }
-        let headroom =
-            resolved.context_headroom(resolved.max_output_tokens, resolved.think_level, None);
+        let headroom = resolved.context_headroom(resolved.max_output_tokens);
         Self {
             route: crate::config::ModelRef::new(resolved.connection_name, resolved.model),
             session_limit_tokens,

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kuku::event::{EventPayload, ModelStopReason};
+use kuku::event::{EventPayload, EventStore, ModelStopReason};
 use kuku::permission::{AuthorizationDecision, ToolAuthorization, ToolAuthorizer};
 use kuku::{
     AdapterFuture, AgentConfig, AgentSnapshot, AgentStatus, Input, ModelAdapter, ModelEvent,
@@ -173,23 +173,23 @@ async fn settled(session: &Session, status: AgentStatus) -> AgentSnapshot {
 }
 
 fn tool_result(session: &Session, id: &str) -> (String, String, Value) {
-    session
-        .events(0, 512)
-        .unwrap()
-        .into_iter()
-        .find_map(|event| match event.payload {
-            EventPayload::ToolResult {
-                tool_call_id,
-                status,
-                model_content,
-                structured,
-                ..
-            } if tool_call_id == id => {
-                Some((status, model_content, structured.unwrap_or(Value::Null)))
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing result for {id}"))
+    let mut result = None;
+    EventStore::visit_committed_before(session.events_path(), None, |event| {
+        if let EventPayload::ToolResult {
+            tool_call_id,
+            status,
+            model_content,
+            structured,
+            ..
+        } = event.payload
+            && tool_call_id == id
+        {
+            result = Some((status, model_content, structured.unwrap_or(Value::Null)));
+        }
+        Ok(result.is_none())
+    })
+    .unwrap();
+    result.unwrap_or_else(|| panic!("missing result for {id}"))
 }
 
 #[tokio::test]
@@ -335,14 +335,13 @@ async fn configured_docs_skill_remains_loaded_while_the_body_is_in_context() {
             Reply::Text,
         ],
     );
-    let session = Session::open(options(
+    let mut settings = options(
         workspace.path(),
         data.path(),
         model.clone(),
         Arc::new(Gate::default()),
-    ))
-    .await
-    .unwrap();
+    );
+    let session = Session::open(settings.clone()).await.unwrap();
     session
         .create_agent("create", "main", AgentConfig::default())
         .unwrap();
@@ -350,6 +349,9 @@ async fn configured_docs_skill_remains_loaded_while_the_body_is_in_context() {
         .send(Input::new("ordinary", "main", "Say hello."))
         .unwrap();
     settled(&session, AgentStatus::Idle).await;
+    settings.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let session = Session::open(settings).await.unwrap();
     session
         .configure_agent(
             "enable",
@@ -390,7 +392,22 @@ async fn configured_docs_skill_remains_loaded_while_the_body_is_in_context() {
             .iter()
             .all(|(body, _)| body.to_string().matches(SKILL_BODY).count() == 1)
     );
-    assert!(session.events(0, 512).unwrap().iter().all(|record| {
+    let events = session.events(0, 512).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.payload.kind_name() == "runtime.skill_catalog")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.payload, EventPayload::ContextSkills { .. }))
+            .count(),
+        3
+    );
+    assert!(events.iter().all(|record| {
         !matches!(&record.payload, EventPayload::Unknown(value) if value["kind"] == "runtime.context_segment"
             && value["prelude"].to_string().contains(SKILL_BODY))
     }));
@@ -587,6 +604,7 @@ async fn thousand_plus_skills_are_discovered_on_demand_and_revision_reuse_surviv
             assert_eq!(wire.matches("<kuku_skill_changes>").count(), 1);
             assert!(wire.contains("Added: added-catalog-skill"));
             assert!(wire.contains("Updated: zz-project-fixture (new revision)"));
+            assert!(!wire.contains("Updated: kuku-docs"));
             assert!(wire.contains("Removed: other-0001"));
         }
         assert!(
@@ -598,7 +616,12 @@ async fn thousand_plus_skills_are_discovered_on_demand_and_revision_reuse_surviv
         assert!(!requests[4].0.to_string().contains(NEXT_REVISION));
         assert_eq!(requests[6].0.to_string().matches(NEXT_REVISION).count(), 1);
     }
-    let records = session.events(0, 512).unwrap();
+    let records = EventStore::replay(session.events_path()).unwrap();
+    assert!(
+        !serde_json::to_string(&records)
+            .unwrap()
+            .contains("bystander-body-mark")
+    );
     let refs: Vec<_> = records
         .iter()
         .filter_map(|event| match &event.payload {

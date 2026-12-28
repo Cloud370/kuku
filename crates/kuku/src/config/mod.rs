@@ -3,6 +3,7 @@ mod model_capabilities;
 mod mutate;
 mod pricing;
 
+pub(crate) use endpoint::{journal_url, request_url_hash};
 pub use endpoint::{resolve_models_url, resolve_request_url};
 pub use model_capabilities::{
     CustomServiceTier, ImageInputSupport, MediaAdapterSupport, ModelCapabilityDeclaration,
@@ -30,7 +31,7 @@ pub use subscription::{SubscriptionAccount, SubscriptionChannel};
 pub use types::{
     ApiKey, Config, ConfigFile, DiscoveryConfig, HandoffConfig, LogsConfig, ModelConfig,
     ModelEntry, ModelInfo, ModelRef, PluginConfig, ProviderConfig, ProviderEntry, ProviderFormat,
-    ResolvedThinking, ThinkLevel, UpdateConfig,
+    ThinkLevel, UpdateConfig,
 };
 
 #[cfg(test)]

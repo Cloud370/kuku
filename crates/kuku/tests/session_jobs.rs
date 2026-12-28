@@ -1,6 +1,8 @@
 mod common;
 #[path = "session_jobs/control.rs"]
 mod control;
+#[path = "session_jobs/foreground.rs"]
+mod foreground;
 
 use std::fs;
 use std::path::PathBuf;
@@ -372,11 +374,28 @@ async fn model_fixture_with_delay<'a>(
     args: Value,
     continuation_delay: Duration,
 ) -> (Mock<'a>, Mock<'a>) {
+    batch_fixture(
+        server,
+        route,
+        &[tool_call(CALL, tool, args)],
+        continuation_delay,
+    )
+    .await
+}
+
+fn tool_call(id: &str, tool: &str, args: Value) -> Value {
+    json!({"id":id,"type":"function","function":{"name":tool,"arguments":args.to_string()}})
+}
+
+async fn batch_fixture<'a>(
+    server: &'a MockServer,
+    route: &str,
+    calls: &[Value],
+    continuation_delay: Duration,
+) -> (Mock<'a>, Mock<'a>) {
     let path = format!("{route}/chat/completions");
     let first = common::openai_sse_response(json!({
-        "choices":[{"message":{"tool_calls":[{
-            "id":CALL,"type":"function","function":{"name":tool,"arguments":args.to_string()}
-        }]},"finish_reason":"tool_calls"}],
+        "choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}],
         "usage":{"prompt_tokens":100,"completion_tokens":20}
     }));
     let continuation = common::openai_sse_response(json!({

@@ -107,20 +107,8 @@ pub enum Error {
         holder_pid: i32,
     },
 
-    #[error("delegated conversation requested permission: {tool} on {candidate}")]
-    DelegatedPermissionRequested { tool: String, candidate: String },
-
-    #[error("plugin manifest error in {0:?}: {1}")]
-    PluginManifest(std::path::PathBuf, String),
-
-    #[error("plugin validation: {0}")]
-    PluginValidation(String),
-
-    #[error("plugin hook timeout: {0} ({1:?})")]
-    PluginHookTimeout(String, std::time::Duration),
-
-    #[error("plugin hook spawn error in {0:?}: {1}")]
-    PluginHookSpawn(std::path::PathBuf, std::io::Error),
+    #[error("package manifest error in {0:?}: {1}")]
+    PackageManifest(std::path::PathBuf, String),
 }
 
 /// Convenience alias for `std::result::Result<T, kuku::Error>`.
@@ -168,11 +156,7 @@ impl Error {
             Error::ConfigLoad(_) | Error::ConfigField { .. } => "internal",
             Error::InvalidArgument(_) => "invalid_request",
             Error::SessionLocked { .. } => "session_locked",
-            Error::DelegatedPermissionRequested { .. } => "internal",
-            Error::PluginManifest(_, _) => "internal",
-            Error::PluginValidation(_) => "invalid_request",
-            Error::PluginHookTimeout(_, _) => "internal",
-            Error::PluginHookSpawn(_, _) => "internal",
+            Error::PackageManifest(_, _) => "internal",
         }
     }
 }

@@ -272,7 +272,7 @@ fn assert_tools(events: &[StoredEvent], expected: &[(&str, &str)]) {
     let reasons = events
         .iter()
         .filter_map(|event| match &event.payload {
-            EventPayload::ModelResponse { stop_reason, .. } => stop_reason.clone(),
+            EventPayload::ModelResponse { stop_reason, .. } => Some(stop_reason.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -359,7 +359,7 @@ async fn readable_responses_continue(profile: ProviderProfile) {
         &[("gateway_4", "find_files"), ("gateway_6", "read_file")],
     );
     assert!(events.iter().any(|event| matches!(&event.payload,
-        EventPayload::ModelResponse { text, thinking: Some(thinking), stop_reason: Some(ModelStopReason::ToolUse), .. }
+        EventPayload::ModelResponse { text, thinking: Some(thinking), stop_reason: ModelStopReason::ToolUse, .. }
             if text.is_empty() && thinking == "Let me read seed.txt first."
     )));
     assert!(events.iter().any(|event| matches!(&event.payload, EventPayload::Unknown(value) if value["kind"] == "runtime.provider_report" && value["report"]["cost_usd"] == 0.000157636)));
@@ -954,7 +954,7 @@ async fn chat_conflicting_finish_reason_does_not_dispatch_tools() {
     let turn = snapshot.turn.unwrap();
     assert_interrupted_without_tools(&events, turn, "invalid_response");
     assert!(events.iter().any(|event| matches!(&event.payload,
-        EventPayload::ModelResponse { conversation: agent, turn: requested, stop_reason: Some(ModelStopReason::InvalidResponse), .. }
+        EventPayload::ModelResponse { conversation: agent, turn: requested, stop_reason: ModelStopReason::InvalidResponse, .. }
             if agent == "main" && *requested == turn
     )));
     first.assert_hits_async(1).await;

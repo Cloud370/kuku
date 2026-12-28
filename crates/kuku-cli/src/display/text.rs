@@ -133,19 +133,6 @@ impl Display {
         }
     }
 
-    pub fn model_recovery(&self, info: &kuku::query::ModelRecoveryInfo) -> String {
-        match self.mode {
-            RenderMode::Pretty => format!(
-                "recovery: output limit reached; discarded incomplete response; retrying {} as {} ({}/{})",
-                info.from_request_id, info.to_request_id, info.attempt, info.max_attempts
-            ),
-            RenderMode::Raw => format!(
-                "recovery output_limit discarded {} -> {} {}/{}",
-                info.from_request_id, info.to_request_id, info.attempt, info.max_attempts
-            ),
-        }
-    }
-
     pub fn tool_result(&self, status: &str, summary: &str, _tool_call_id: &str) -> String {
         match self.mode {
             RenderMode::Pretty => format!("{} {} \u{b7} {}", RESULT_PREFIX, status, summary),
@@ -162,7 +149,7 @@ impl Display {
         }
     }
 
-    pub fn permission_decision(&self, decision: &str, tool: &str, rule: &str) -> String {
+    pub fn permission_decision(&self, decision: &str, tool: &str, source: &str) -> String {
         match self.mode {
             RenderMode::Pretty => {
                 let prefix = if decision == "allow" {
@@ -170,9 +157,9 @@ impl Display {
                 } else {
                     PERM_DENY_PREFIX
                 };
-                format!("{} {} \u{b7} {} \u{b7} {}", prefix, decision, tool, rule)
+                format!("{} {} \u{b7} {} \u{b7} {}", prefix, decision, tool, source)
             }
-            RenderMode::Raw => format!("{} {} \u{b7} {}", decision, tool, rule),
+            RenderMode::Raw => format!("{} {} \u{b7} {}", decision, tool, source),
         }
     }
 
@@ -247,7 +234,7 @@ impl Display {
         cache_creation_input_tokens: u64,
         duration: Duration,
         usage: &RunUsageSummary,
-        tools: Option<&kuku::query::ToolSummary>,
+        tools: Option<&kuku::ToolSummary>,
         response: &str,
     ) -> String {
         let base = self.session_completed(

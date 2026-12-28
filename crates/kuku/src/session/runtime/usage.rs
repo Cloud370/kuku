@@ -3,12 +3,13 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::event::history::event_turn;
 use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::provider::RequestCost;
 use crate::{Error, ProviderUsage, Result};
 
-use super::record::{Record, State, timestamp};
-use super::{ContextUsage, CostTotals, ModelUsageSample, Session, UsageTotals};
+use super::record::{AgentState, Record, State, timestamp};
+use super::{AgentStatus, ContextUsage, CostTotals, ModelUsageSample, Session, UsageTotals};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct SummaryRequest {
@@ -271,7 +272,73 @@ impl Session {
     ) -> Result<()> {
         let mut state = self.inner.state.lock().unwrap();
         self.executing_agent(&state, address, execution)?;
-        self.append_model_facts(&mut state, address, build)
+        self.append_execution_facts(&mut state, build).map(drop)
+    }
+
+    pub(crate) fn commit_tool_facts(
+        &self,
+        address: &str,
+        execution: u64,
+        turn: u64,
+        payloads: impl IntoIterator<Item = EventPayload>,
+    ) -> Result<()> {
+        let mut state = self.inner.state.lock().unwrap();
+        self.executing_turn(&state, address, execution, turn)?;
+        // A response and its proposals can share a barrier. Permission events
+        // carry only the Session-wide Turn identity.
+        let payloads: Vec<_> = payloads.into_iter().collect();
+        if !payloads.iter().all(|payload| match payload {
+            EventPayload::Unknown(data) => data["agent"] == address && data["turn"] == turn,
+            EventPayload::PermissionRequested { .. }
+            | EventPayload::PermissionAllow { .. }
+            | EventPayload::PermissionDeny { .. } => event_turn(payload) == Some(turn),
+            _ => payload.agent_address() == Some(address) && event_turn(payload) == Some(turn),
+        }) {
+            return Err(Error::ExecutionNotActive(execution));
+        }
+        self.append_execution_facts(&mut state, |_| Ok(payloads))
+            .map(drop)
+    }
+
+    pub(crate) fn commit_tool_result(
+        &self,
+        execution: u64,
+        payload: EventPayload,
+        job_control: bool,
+    ) -> Result<StoredEvent> {
+        let EventPayload::ToolResult {
+            turn,
+            conversation: address,
+            ..
+        } = &payload
+        else {
+            return Err(Error::InvalidEventStream("tool result has no owner".into()));
+        };
+        let mut state = self.inner.state.lock().unwrap();
+        let agent = state.agent(address)?;
+        // Stop and close prevent new dispatches. The worker still owns its
+        // outstanding results until it releases the Turn or a successor takes it.
+        if state.closed
+            || agent.active_epoch.is_none()
+            || agent.snapshot.execution_id != Some(execution)
+            || agent.snapshot.turn != Some(*turn)
+            || !matches!(
+                agent.snapshot.status,
+                AgentStatus::Running | AgentStatus::Stopped
+            )
+        {
+            return Err(Error::ExecutionNotActive(execution));
+        }
+        self.ensure_journal_healthy()?;
+        let control = job_control
+            .then(|| state.validate_job_control_result(&payload))
+            .transpose()?;
+        let turn = *turn;
+        let event = self.append_execution_fact(&mut state, payload)?;
+        if let Some((agent, id)) = control {
+            state.acknowledge_job_result(&agent, &id, turn)?;
+        }
+        Ok(event)
     }
 
     pub(crate) fn commit_compaction_accounting(
@@ -285,7 +352,7 @@ impl Session {
         if agent.active_epoch.is_none() || agent.snapshot.execution_id != Some(execution) {
             return Err(Error::ExecutionNotActive(execution));
         }
-        self.append_model_facts(&mut state, address, |_| Ok(vec![payload]))
+        self.append_execution_fact(&mut state, payload).map(drop)
     }
 
     pub(super) fn settle_open_summary(
@@ -296,32 +363,51 @@ impl Session {
     ) -> Result<()> {
         if let Some(summary) = state.agent(address)?.summary_request.as_ref() {
             let terminal = summary.terminal(address, end)?;
-            self.append_model_facts(state, address, |_| Ok(vec![terminal]))?;
+            self.append_execution_fact(state, terminal)?;
         }
         Ok(())
     }
 
-    fn append_model_facts(
+    pub(super) fn append_execution_fact(
         &self,
         state: &mut State,
-        address: &str,
+        payload: EventPayload,
+    ) -> Result<StoredEvent> {
+        Ok(self
+            .append_execution_facts(state, |_| Ok(vec![payload]))?
+            .pop()
+            .expect("one event was submitted"))
+    }
+
+    pub(super) fn append_execution_facts(
+        &self,
+        state: &mut State,
         build: impl FnOnce(u64) -> Result<Vec<EventPayload>>,
-    ) -> Result<()> {
+    ) -> Result<Vec<StoredEvent>> {
         let mut writer = self.inner.writer.lock().unwrap();
         let writer = writer
             .as_mut()
             .ok_or_else(|| Error::InvalidArgument("session resources are closed".into()))?;
-        for event in writer.append_batch(build)? {
-            state.turns.observe(&event, None);
+        let events = writer.append_batch(build)?;
+        for event in &events {
+            state.turns.observe(event, None);
             if matches!(
                 event.payload.kind_name(),
                 "runtime.step_prepared" | "runtime.model_retry" | "model.response" | "model.error"
-            ) {
-                state.agent_mut(address)?.reply_preview = None;
+            ) && let Some(agent) = event
+                .payload
+                .agent_address()
+                .and_then(|address| state.agents.get_mut(address))
+            {
+                agent.reply_preview = None;
             }
-            reduce_model_fact(state, &event)?;
+            reduce_execution_fact(state, event).map_err(|error| {
+                let failure = self.remember_journal_failure(error);
+                writer.changed().notify_waiters();
+                failure
+            })?;
         }
-        Ok(())
+        Ok(events)
     }
 }
 
@@ -333,7 +419,7 @@ pub(super) struct MemoryPrelude {
 }
 
 impl MemoryPrelude {
-    fn apply(self, agent: &mut super::record::AgentState, origin: Option<u64>) {
+    fn apply(self, agent: &mut AgentState, origin: Option<u64>) {
         agent.memory_origin = origin;
         agent.memory_versions =
             super::memory::Versions::from_context(&self.workspace, &self.memory);
@@ -372,7 +458,13 @@ impl State {
     }
 }
 
-pub(super) fn reduce_model_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
+pub(super) fn reduce_execution_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
+    state.observe_inline(&event.payload);
+    state.observe_script_dispatch(&event.payload);
+    reduce_model_fact(state, event)
+}
+
+fn reduce_model_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
     use serde::Deserialize;
 
     let EventPayload::Unknown(value) = &event.payload else {
@@ -632,6 +724,7 @@ mod tests {
         store
             .append(
                 Record::AgentCreated {
+                    external_harness: false,
                     task: None,
                     command_id: format!("create-{address}"),
                     fingerprint: String::new(),
@@ -665,7 +758,7 @@ mod tests {
             .append(EventPayload::Unknown(json!({
                 "kind": "runtime.operation",
                 "record": {"operation": "turn_settled", "address": address,
-                    "status": "idle", "turn": turn, "usage": usage}
+                    "status": "idle", "turn": turn, "output": "done", "usage": usage}
             })))
             .unwrap();
     }

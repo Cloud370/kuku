@@ -69,7 +69,9 @@ class PairedReportTests(unittest.TestCase):
             scripted = event('tool.result', 7, status='ok', structured={
                 'kind': 'workspace_script_result', 'actions': [{'status': 'ok', 'result': write_b}],
             })
-            completed = event('turn.completed', 10)
+            completed = event('runtime.operation', 10, record={
+                'operation': 'turn_settled', 'address': 'main', 'turn': 1, 'status': 'idle', 'output': SECRET,
+            })
 
             def write(events):
                 journal.write_text(''.join(json.dumps(row) + '\n' for row in events))
@@ -287,7 +289,9 @@ def local_evidence(directory, passed, *, ledger=False):
         {'kind': 'tool.call', 'args': SECRET},
         {'kind': 'tool.result', 'status': 'error', 'summary': SECRET},
         {'kind': 'tool.result', 'status': 'blocked', 'summary': SECRET},
-        {'kind': 'turn.completed'} if passed else {'kind': 'turn.interrupted', 'reason': 'length'},
+        {'kind': 'runtime.operation', 'record': {'operation': 'turn_settled', 'address': 'main',
+                                                'status': 'idle', 'turn': 5, 'output': SECRET}}
+        if passed else {'kind': 'turn.interrupted', 'reason': 'length'},
     ]), encoding='utf-8')
 
 
@@ -476,6 +480,8 @@ class FrontierReportTests(unittest.TestCase):
             self.assertEqual(one['result']['terminal_event'], 'turn.interrupted')
             self.assertEqual(one['result']['interrupt_reason'], 'length')
             self.assertEqual(two['result']['terminal_event'], 'turn.completed')
+            self.assertTrue(two['result']['durable_turn_settled'])
+            self.assertEqual(two['result']['settled_status'], 'idle')
             self.assertEqual(two['provenance'], {'sdk_binary_sha256': SDK_SHA, 'checkout_commit': GIT_COMMIT})
             self.assertEqual(two['configuration']['max_requests'], 2)
             self.assertEqual(two['configuration']['max_output_tokens'], 8192)
@@ -519,7 +525,9 @@ class FrontierReportTests(unittest.TestCase):
                          'error_kind': error_kind, 'message': SECRET},
                         {'kind': 'turn.interrupted', 'conversation': 'main', 'turn': 5, 'reason': reason},
                         {'kind': 'model.error', 'conversation': SECRET, 'turn': 5, 'error_kind': 'authentication'},
-                        {'kind': 'turn.completed', 'conversation': SECRET, 'turn': 5},
+                        {'kind': 'runtime.operation', 'record': {
+                            'operation': 'turn_settled', 'address': SECRET, 'turn': 5, 'status': 'idle', 'output': SECRET,
+                        }},
                         {'kind': 'runtime.operation', 'record': {
                             'operation': 'turn_settled', 'address': 'main', 'turn': 5,
                             'status': 'interrupted', 'error': 'provider error: ' + SECRET,

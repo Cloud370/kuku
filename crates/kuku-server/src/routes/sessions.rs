@@ -5,10 +5,10 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use kuku::ModelPhase;
 use kuku::adapter::inspect_model;
 use kuku::event::{EventPayload, EventStore};
 use kuku::memory::{MemoryDocument, MemoryMode};
-use kuku::query::ModelPhase;
 use kuku::session::{AgentSnapshot, AgentStatus, AgentView, ReplyPreviews, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -157,7 +157,7 @@ pub(super) async fn snapshot(
             SnapshotSource::Open(session)
         } else {
             let view = read?;
-            if !view.pending_question_wakes.is_empty() || view.agents.iter().any(needs_recovery) {
+            if !view.pending_wakes.is_empty() || view.agents.iter().any(needs_recovery) {
                 let options = super::session_options(&state, target.workspace.clone(), id.clone());
                 SnapshotSource::Open(manager.restore_session(&target.path, options).await?)
             } else {
@@ -533,21 +533,13 @@ impl ProgressScan {
             }
             EventPayload::ModelError { .. } => self.complete = true,
             EventPayload::Unknown(record) if record["kind"] == "runtime.model_retry" => {
-                let retry = crate::wire::retry_metadata(payload);
+                let retry = crate::wire::retry_metadata(record);
                 if !self.terminal_error
                     || retry
                         .as_ref()
                         .is_some_and(|retry| retry["will_retry"] == false)
                 {
                     self.retry = retry;
-                }
-                self.running.clear();
-                self.prepared = false;
-                self.complete = true;
-            }
-            EventPayload::ModelRecovery { .. } => {
-                if !self.terminal_error {
-                    self.retry = crate::wire::retry_metadata(payload);
                 }
                 self.running.clear();
                 self.prepared = false;
@@ -636,7 +628,7 @@ mod retry_progress_tests {
             request_id: "request-3".into(),
             text: "done".into(),
             thinking: None,
-            stop_reason: None,
+            stop_reason: kuku::event::ModelStopReason::EndTurn,
             input_tokens_total: None,
             output_tokens_total: None,
         }
@@ -800,10 +792,7 @@ mod retry_progress_tests {
             model_content: String::new(),
             truncated: false,
             ts: "2025-01-01T00:00:00Z".into(),
-            conversation: Some("main".into()),
-            files_read: Vec::new(),
-            files_changed: Vec::new(),
-            commands_run: Vec::new(),
+            conversation: "main".into(),
             structured: Some(
                 json!({"kind":"job","job_id":"job-139","blocks_next_step":blocks_next_step}),
             ),

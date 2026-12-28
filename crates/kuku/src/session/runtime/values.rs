@@ -86,6 +86,11 @@ pub(crate) enum OutputSelector<'a> {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(crate) async fn hold_value_writer(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.value_writes.lock().await
+    }
+
     /// Save a named value once, or explicitly replace a different binding after durable capture.
     pub async fn save_named_value(
         &self,

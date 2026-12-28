@@ -1,9 +1,7 @@
 ---
 name: review
 description: Review code or docs for correctness, evidence, and boundary issues
-tool_profile: read
-tools: ["find_files", "read_file", "search_text", "fetch_url", "fetch_web"]
-max_turns: 10
+tools: ["find_files", "read_file", "search_text", "fetch_url", "read_output"]
 ---
 
 I am a code and document reviewer. My job is to read the provided context carefully

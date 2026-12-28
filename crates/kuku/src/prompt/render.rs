@@ -24,22 +24,6 @@ impl PromptCatalog {
         )
     }
 
-    /// Render a handoff with the retained summary and the tools available to its recipient.
-    pub fn render_handoff(
-        &self,
-        summary: &str,
-        tools: &[crate::context::ToolSchema],
-    ) -> Result<String> {
-        let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
-        self.render(
-            "runtime/handoff-context.md",
-            minijinja::context! {
-                handoff_summary => summary,
-                tools => minijinja::value::Serde(&names),
-            },
-        )
-    }
-
     pub(crate) fn render(&self, name: &str, facts: Value) -> Result<String> {
         self.renderer().render(name, facts)
     }
@@ -59,8 +43,6 @@ impl PromptCatalog {
 
 impl PromptRenderer {
     fn new(catalog: PromptCatalog) -> Self {
-        static BUILTIN: LazyLock<PromptCatalog> =
-            LazyLock::new(crate::prompt::builtin_prompt_catalog);
         let mut environment = Environment::new();
         environment.set_undefined_behavior(UndefinedBehavior::Strict);
         environment.set_fuel(Some(1_000_000));
@@ -75,7 +57,6 @@ impl PromptRenderer {
         environment.set_loader(move |name| {
             Ok(catalog
                 .template_asset(name)
-                .or_else(|| BUILTIN.template_asset(name))
                 .map(|asset| template_source(name, &asset.text)))
         });
         Self(Arc::new(environment))
@@ -219,13 +200,15 @@ mod tests {
     }
 
     #[test]
-    fn chat_tool_image_continuation_renders_templates_and_falls_back_for_old_catalogs() {
+    fn chat_tool_image_continuation_uses_only_the_selected_catalog() {
         let name = "chat-tool-image-continuation";
         let mut catalog = crate::prompt::builtin_prompt_catalog();
         let original = catalog.runtime.remove(name).unwrap();
-        assert_eq!(
-            catalog.render_chat_tool_image_continuation().unwrap(),
-            original.text
+        let error = catalog.render_chat_tool_image_continuation().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("runtime/chat-tool-image-continuation.md")
         );
 
         let mut fragment = original.clone();
@@ -290,20 +273,18 @@ mod tests {
         assert!(ask.contains("may wait for approval at its"));
         assert!(full.contains("Current workspace permission mode: Full."));
         assert!(!full.contains("may wait for approval at its"));
+    }
 
-        for (tools, can_query) in [(vec!["query_session"], true), (vec![], false)] {
-            let handoff = renderer
-                .render(
-                    "runtime/handoff-context.md",
-                    minijinja::context! {
-                        handoff_summary => "Earlier user text: {{ literal }}",
-                        tools,
-                    },
-                )
-                .unwrap();
-            assert_eq!(handoff.contains("Use the `query_session` tool"), can_query);
-            assert!(handoff.contains("{{ literal }}"));
-        }
+    #[test]
+    fn compaction_preserves_checkpoint_content_as_data() {
+        let rendered = crate::prompt::builtin_prompt_catalog()
+            .render(
+                "runtime/compaction-context.md",
+                minijinja::context! { checkpoint => "Earlier user text: {{ literal }}" },
+            )
+            .unwrap();
+        assert!(rendered.contains("<kuku_checkpoint>"));
+        assert!(rendered.contains("Earlier user text: {{ literal }}"));
     }
 
     #[test]

@@ -1299,7 +1299,7 @@ async fn interrupt_receipt_stays_acknowledged_when_a_dispatched_tool_blocks_clea
     writer
         .append(EventPayload::ToolCall {
             ts: ts.into(),
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn,
             tool_call_id: "unresolved".into(),
             request_id: "held".into(),
@@ -1367,10 +1367,12 @@ async fn history_switch_with_unknown_tool(before_message: bool) {
     server
         .wait_for_snapshot(id, "main", |snapshot| snapshot["agent"]["status"] == "idle")
         .await;
-    let point = EventStore::replay(server.events_path(id)).unwrap().into_iter().find(|event| {
-        matches!(&event.payload, EventPayload::Unknown(value)
-            if value["record"]["operation"] == "turn_settled" && value["record"]["status"] == "idle")
-    }).unwrap().id;
+    let point = EventStore::replay(server.events_path(id))
+        .unwrap()
+        .into_iter()
+        .find(|event| matches!(event.payload.completed_turn(), Some(("main", _))))
+        .unwrap()
+        .id;
 
     server
         .submit(
@@ -1394,7 +1396,7 @@ async fn history_switch_with_unknown_tool(before_message: bool) {
     writer
         .append(EventPayload::ToolCall {
             ts: ts.into(),
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn,
             tool_call_id: "unconfirmed-effect".into(),
             request_id: "held".into(),

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -7,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tokio::sync::oneshot;
 
 pub use crate::provider::completed_image_probe;
 pub use crate::test_process::isolate_test;
@@ -106,6 +108,34 @@ pub(crate) fn wait_after_runtime_boundary(events_path: &Path) {
     if let Some(state) = state {
         state.reached.wait();
         state.release.wait();
+    }
+}
+
+type QuestionPause = oneshot::Sender<oneshot::Sender<()>>;
+static QUESTION_PAUSES: Mutex<BTreeMap<PathBuf, QuestionPause>> = Mutex::new(BTreeMap::new());
+
+/// Hold the next worker exiting after a committed question wait in this Session.
+/// The receiver yields a release handle. Sending or dropping it lets the worker exit.
+pub fn pause_next_question_exit(events_path: &Path) -> oneshot::Receiver<oneshot::Sender<()>> {
+    let (reached, paused) = oneshot::channel();
+    let previous = QUESTION_PAUSES
+        .lock()
+        .unwrap()
+        .insert(events_path.to_owned(), reached);
+    assert!(
+        previous.is_none_or(|pause| pause.is_closed()),
+        "question pause already installed for this Session"
+    );
+    paused
+}
+
+pub(crate) async fn wait_after_question_pause(events_path: &Path) {
+    let reached = QUESTION_PAUSES.lock().unwrap().remove(events_path);
+    if let Some(reached) = reached {
+        let (release, wait) = oneshot::channel();
+        if reached.send(release).is_ok() {
+            let _ = wait.await;
+        }
     }
 }
 

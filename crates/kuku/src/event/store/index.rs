@@ -1,11 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use rpds::HashTrieMapSync;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::message_index::MessageIndex;
-use super::{EventOffset, EventPayload, StoredEvent};
+use super::reader::EventRecord;
+use super::{EventOffset, EventPayload, INDEX_STRIDE, StoredEvent};
 use crate::event::history::{hidden_history, hidden_range};
 use crate::{Error, Result};
 
@@ -25,23 +27,31 @@ pub(crate) struct SegmentMark {
 #[derive(Default)]
 pub(crate) struct ContextMarks {
     pub(crate) segment: Option<SegmentMark>,
+    /// History cuts change the projected prefix, not the Agent's last confirmed route.
+    pub(crate) latest_segment: Option<u64>,
     pub(crate) checkpoint: Option<u64>,
-    pub(crate) configurations: BTreeMap<u64, RouteSelectors>,
-    pub(crate) hidden: Vec<Range<u64>>,
+    pub(crate) configurations: HashMap<RouteSelectors, u64>,
+    pub(crate) hidden: Vec<ContextCut>,
     pub(crate) hidden_corrections: Vec<u64>,
+}
+
+pub(crate) struct ContextCut {
+    pub(crate) range: Range<u64>,
+    /// An admission after a message can still describe an earlier source.
+    pub(crate) message_rewind: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RouteSelectors {
-    pub(crate) query_connection: Option<String>,
-    pub(crate) query_model: Option<String>,
+    pub(crate) connection: Option<String>,
+    pub(crate) model: Option<String>,
 }
 
 impl RouteSelectors {
     pub(crate) fn from_agent_config(config: &serde_json::Value) -> Self {
         Self {
-            query_connection: config["connection"].as_str().map(str::to_owned),
-            query_model: config["model"].as_str().map(str::to_owned),
+            connection: config["connection"].as_str().map(str::to_owned),
+            model: config["model"].as_str().map(str::to_owned),
         }
     }
 }
@@ -68,13 +78,7 @@ pub struct MessageRewind {
     pub agent: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct TurnOwners {
-    pub(crate) first: String,
-    pub(crate) last: String,
-}
-
-pub(crate) type TurnOwnerIndex = HashTrieMapSync<u64, TurnOwners>;
+pub(crate) type TurnOwnerIndex = HashTrieMapSync<u64, String>;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(crate) struct JournalSummary {
@@ -93,12 +97,14 @@ impl JournalSummary {
                     self.main_completed = false;
                 }
             }
-            EventPayload::TurnCompleted { conversation, .. }
-            | EventPayload::TurnCancelled { conversation, .. }
+            EventPayload::TurnCancelled { conversation, .. }
             | EventPayload::TurnInterrupted { conversation, .. }
                 if conversation == "main" =>
             {
-                self.main_completed = matches!(event.payload, EventPayload::TurnCompleted { .. });
+                self.main_completed = false;
+            }
+            payload if matches!(payload.completed_turn(), Some(("main", _))) => {
+                self.main_completed = true;
             }
             EventPayload::MessageUser {
                 text,
@@ -134,13 +140,17 @@ pub(super) struct JournalIndex {
     rewinds: Vec<StoredEvent>,
     turn_owners: TurnOwnerIndex,
     pub(super) files: Vec<FileFact>,
+    pub(super) skill_catalogs: HashMap<String, Range<u64>>,
+    #[serde(skip)]
+    pending_catalog: Option<(EventOffset, Sha256)>,
+    #[serde(skip)]
+    pub(super) recent_ends: VecDeque<EventOffset>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct AgentFacts {
     turns: HashMap<u64, (bool, Option<u64>)>,
     messages: MessageIndex,
-    admissions: Vec<u64>,
     turn: Option<u64>,
     #[serde(with = "crate::event::checkpoint_map")]
     configurations: HashMap<RouteSelectors, u64>,
@@ -153,7 +163,49 @@ struct AgentFacts {
 }
 
 impl JournalIndex {
-    pub(super) fn observe_location(&mut self, event: &StoredEvent, offset: u64, bytes: usize) {
+    pub(super) fn observe_location(&mut self, record: &EventRecord) {
+        let event = &record.event;
+        let offset = record.offset;
+        // Context and observer cursors usually point into the newest stride.
+        // Keep the end of each record so a refresh skips the entire last batch.
+        if self.recent_ends.len() == INDEX_STRIDE {
+            self.recent_ends.pop_front();
+        }
+        self.recent_ends.push_back(EventOffset {
+            id: event.id,
+            offset: offset + record.bytes as u64,
+        });
+        if let Some(chunk) = &record.skill_chunk
+            && let EventPayload::Unknown(value) = &event.payload
+        {
+            let part = value["part"].as_u64();
+            if part == Some(0) {
+                self.pending_catalog = Some((
+                    EventOffset {
+                        id: event.id,
+                        offset,
+                    },
+                    Sha256::new(),
+                ));
+            }
+            if let Some((first, digest)) = &mut self.pending_catalog
+                && part == event.id.checked_sub(first.id)
+            {
+                digest.update(chunk);
+            } else {
+                self.pending_catalog = None;
+            }
+            return;
+        }
+        // Only the immediately following reference can commit a contiguous
+        // sequence. A partial batch is harmless, including across a reopen.
+        if let Some((first, digest)) = self.pending_catalog.take()
+            && let EventPayload::ContextSkills { catalog_id, .. } = &event.payload
+            && format!("{:x}", digest.finalize()) == *catalog_id
+        {
+            self.skill_catalogs
+                .insert(catalog_id.clone(), first.offset..offset);
+        }
         self.observe(event);
         if let EventPayload::ToolResult {
             structured: Some(value),
@@ -169,56 +221,22 @@ impl JournalIndex {
                         id: event.id,
                         offset,
                     },
-                    bytes,
+                    bytes: record.bytes,
                 });
             }
         }
     }
 
     pub(super) fn observe(&mut self, event: &StoredEvent) {
-        use crate::event::history::{event_conversation, event_turn};
         self.summary.observe(event);
-        if let (Some(turn), Some(owner)) = (
-            event_turn(&event.payload),
-            event_conversation(&event.payload),
-        ) {
-            match self.turn_owners.get(&turn) {
-                Some(owners) if owners.last == owner => {}
-                Some(owners) => {
-                    let first = owners.first.clone();
-                    self.turn_owners.insert_mut(
-                        turn,
-                        TurnOwners {
-                            first,
-                            last: owner.into(),
-                        },
-                    );
-                }
-                None => self.turn_owners.insert_mut(
-                    turn,
-                    TurnOwners {
-                        first: owner.into(),
-                        last: owner.into(),
-                    },
-                ),
-            }
+        if let Some((agent, turn)) = event.payload.terminal_turn() {
+            self.agent(agent).turns.entry(turn).or_default().0 = true;
         }
         match &event.payload {
             EventPayload::TurnStarted {
                 conversation, turn, ..
             } => {
                 self.agent(conversation).turn = Some(*turn);
-            }
-            EventPayload::TurnCompleted {
-                conversation, turn, ..
-            }
-            | EventPayload::TurnCancelled {
-                conversation, turn, ..
-            }
-            | EventPayload::TurnInterrupted {
-                conversation, turn, ..
-            } => {
-                self.agent(conversation).turns.entry(*turn).or_default().0 = true;
             }
             EventPayload::MessageUser {
                 conversation,
@@ -235,13 +253,6 @@ impl JournalIndex {
             EventPayload::Unknown(value) => self.observe_runtime(event.id, value),
             _ => {}
         }
-    }
-
-    pub(super) fn last_turn_owners(&self) -> HashMap<u64, String> {
-        self.turn_owners
-            .iter()
-            .map(|(turn, owners)| (*turn, owners.last.clone()))
-            .collect()
     }
 
     pub(super) fn history_marks(
@@ -289,22 +300,6 @@ impl JournalIndex {
                 HashMap::new()
             },
         }
-    }
-
-    pub(super) fn rewind_start(&self, address: &str, target: u64) -> u64 {
-        let Some(agent) = self.agents.get(address) else {
-            return target.saturating_sub(1);
-        };
-        let last_before = |ids: &[u64]| {
-            ids[..ids.partition_point(|id| *id < target)]
-                .last()
-                .copied()
-        };
-        agent.messages.latest_before(target).max(
-            last_before(&agent.admissions)
-                .unwrap_or_default()
-                .saturating_sub(1),
-        )
     }
 
     pub(super) fn rewind_controls(&self) -> Vec<StoredEvent> {
@@ -369,21 +364,19 @@ impl JournalIndex {
             .filter(|mark| mark.checkpoint)
             .or_else(|| segments.find(|mark| mark.checkpoint).copied())
             .map(|mark| mark.id);
-        // Rewinds can keep admissions recorded later for messages that survived the cut.
-        let jumps = self.rewinds.iter().filter(|event| {
-            matches!(&event.payload, EventPayload::Unknown(value)
-                if value["record"]["operation"] == "history_jump")
-        });
+        let hidden = hidden.into_iter().map(|range| {
+            let index = self.rewinds.partition_point(|event| event.id < range.end);
+            let message_rewind = matches!(&self.rewinds[index].payload, EventPayload::Unknown(value)
+                if value["record"]["operation"] == "message_rewind");
+            ContextCut { range, message_rewind }
+        }).collect();
         Ok(ContextMarks {
             segment,
+            latest_segment: agent.confirmed_segments.last().map(|mark| mark.id),
             checkpoint,
-            hidden: hidden_history(jumps, address),
+            hidden,
             hidden_corrections,
-            configurations: agent
-                .configurations
-                .iter()
-                .map(|(selectors, id)| (*id, selectors.clone()))
-                .collect(),
+            configurations: agent.configurations.clone(),
         })
     }
 
@@ -490,7 +483,10 @@ impl JournalIndex {
                     }
                 }
             }
-            "inputs_accepted" => self.agent(address).admissions.push(id),
+            // A new Turn takes the admission event ID. Steering reuses that Turn.
+            "inputs_accepted" if record["turn"].is_null() => {
+                self.turn_owners.insert_mut(id, address.into());
+            }
             "message_rewind" | "history_jump" => {
                 let target = record["target_event_id"].as_u64();
                 let has_corrections = !self.memory_corrections.is_empty();
@@ -548,18 +544,29 @@ mod tests {
 
     use super::{JournalIndex, StoredEvent};
 
-    fn message(
+    fn admit_message(
+        index: &mut JournalIndex,
         id: u64,
-        turn: u64,
-        agent: &str,
+        turn: Option<u64>,
         text: &str,
         source: crate::InputSource,
-    ) -> StoredEvent {
-        serde_json::from_value(json!({
-            "id":id,"kind":"message.user","ts":"","conversation":agent,
-            "turn":turn,"text":text,"source":source
+    ) {
+        let command_id = format!("input-{id}");
+        index.observe_operation(
+            id,
+            &json!({
+                "operation":"inputs_accepted", "address":"main", "turn":turn,
+                "input_ids":[command_id], "message_input_ids":[command_id]
+            }),
+        );
+        let message_id = if turn.is_some() { id + 1 } else { id + 2 };
+        let event: StoredEvent = serde_json::from_value(json!({
+            "id":message_id, "kind":"message.user", "ts":"", "conversation":"main",
+            "turn":turn.unwrap_or(id), "text":text, "source":source,
+            "delivery":{"command_id":command_id, "steering":turn.is_some()}
         }))
-        .unwrap()
+        .unwrap();
+        index.observe(&event);
     }
 
     #[test]
@@ -596,52 +603,55 @@ mod tests {
     #[test]
     fn history_views_share_index_entries_across_reads_and_committed_updates() {
         let mut index = JournalIndex::default();
-        index.observe(&message(
+        admit_message(
+            &mut index,
             1,
-            1,
-            "main",
+            None,
             "First message",
             crate::InputSource::User,
-        ));
-        index.observe(&message(
-            2,
-            2,
-            "main",
+        );
+        admit_message(
+            &mut index,
+            4,
+            None,
             "Second message",
             crate::InputSource::User,
-        ));
-        index.observe(&message(
-            3,
-            2,
-            "main",
+        );
+        admit_message(
+            &mut index,
+            7,
+            Some(4),
             "Job output",
             crate::InputSource::Job("job-1".into()),
-        ));
-        let old = index.history_marks(true, true, 3);
-        let same = index.history_marks(true, true, 3);
+        );
+        let old = index.history_marks(true, true, 8);
+        let same = index.history_marks(true, true, 8);
         assert!(old.turn_owners.ptr_eq(&same.turn_owners));
         assert!(old.editable["main"].ptr_eq(&same.editable["main"]));
 
-        index.observe(&message(
-            4,
-            2,
-            "main",
+        admit_message(
+            &mut index,
+            9,
+            Some(4),
             "Follow-up",
             crate::InputSource::User,
-        ));
-        index.observe(&message(
-            5,
-            2,
-            "peer",
-            "Peer message",
-            crate::InputSource::User,
-        ));
-        let current = index.history_marks(true, true, 5);
-        assert_eq!("main", old.turn_owners[&2].last);
-        assert_eq!("main", current.turn_owners[&2].first);
-        assert_eq!("peer", current.turn_owners[&2].last);
-        assert_eq!(1, old.editable["main"][&2].len());
-        assert_eq!(2, current.editable["main"][&2].len());
+        );
+        // A crash can leave only the first event of the peer's admission batch.
+        index.observe_operation(
+            11,
+            &json!({
+                "operation":"inputs_accepted", "address":"peer",
+                "input_ids":["peer-input"], "message_input_ids":["peer-input"]
+            }),
+        );
+        let current = index.history_marks(true, true, 11);
+        assert!(old.turn_owners.get(&11).is_none());
+        assert!(current.turn_owners.get(&7).is_none());
+        assert!(current.turn_owners.get(&9).is_none());
+        assert_eq!("main", current.turn_owners[&4]);
+        assert_eq!("peer", current.turn_owners[&11]);
+        assert_eq!(1, old.editable["main"][&4].len());
+        assert_eq!(2, current.editable["main"][&4].len());
         assert!(std::ptr::eq(
             &old.editable["main"][&1][0],
             &current.editable["main"][&1][0]
@@ -650,16 +660,17 @@ mod tests {
         let saved = serde_json::to_value(&index).unwrap();
         assert_eq!(
             json!([
-                {"id":1,"turn":1,"preview":"First message"},
-                {"id":2,"turn":2,"preview":"Second message"},
-                {"id":3,"turn":2,"preview":null},
-                {"id":4,"turn":2,"preview":"Follow-up"}
+                {"id":3,"turn":1,"preview":"First message"},
+                {"id":6,"turn":4,"preview":"Second message"},
+                {"id":8,"turn":4,"preview":null},
+                {"id":10,"turn":4,"preview":"Follow-up"}
             ]),
             saved["agents"]["main"]["messages"]
         );
         let restored: JournalIndex = serde_json::from_value(saved).unwrap();
-        let history = restored.history_marks(true, true, 5);
-        assert_eq!("Follow-up", history.editable["main"][&2][1].text);
-        assert!(restored.agents["main"].messages.contains(3));
+        let history = restored.history_marks(true, true, 11);
+        assert_eq!("peer", history.turn_owners[&11]);
+        assert_eq!("Follow-up", history.editable["main"][&4][1].text);
+        assert!(restored.agents["main"].messages.contains(8));
     }
 }

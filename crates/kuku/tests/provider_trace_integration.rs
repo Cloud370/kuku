@@ -1,11 +1,41 @@
 mod common;
+#[path = "common/provider_session.rs"]
+mod provider_session;
 
 use std::path::Path;
 
-use common::{TestEnv, openai_sse_response, test_config};
+use common::{TestEnv, openai_sse_response};
 use httpmock::prelude::*;
-use kuku::{Provider, query};
+use kuku::config::{ApiKey, ProviderFormat};
+use kuku::{AgentStatus, ProviderTraceMode, Session, SessionOptions};
+use provider_session::{open_main, provider_config, send_and_wait};
 use serde_json::Value;
+
+async fn trace_session(
+    env: &TestEnv,
+    server: &MockServer,
+    id: &str,
+    format: ProviderFormat,
+    key: &str,
+    mode: ProviderTraceMode,
+) -> Session {
+    let model = match format {
+        ProviderFormat::OpenAiChat => "test-chat",
+        ProviderFormat::OpenAiResponses => "test-responses",
+        ProviderFormat::Anthropic => unreachable!(),
+    };
+    let config = provider_config(
+        format,
+        model,
+        server.base_url(),
+        ApiKey::Plaintext(key.into()),
+    );
+    let mut options = SessionOptions::new(&env.workspace, &env.home, config);
+    options.session_id = Some(id.into());
+    options.provider_trace = mode;
+    options.limits.retry_transient_provider_errors = false;
+    open_main(options).await
+}
 
 fn trace_contents(home: &Path, session_id: &str) -> String {
     let root = home.join("logs").join("provider-trace");
@@ -85,40 +115,29 @@ async fn openai_adapters_write_redacted_provider_traces() {
             ));
     });
 
-    query("chat trace")
-        .session("s_trace_chat")
-        .provider_trace(kuku::ProviderTraceMode::Full)
-        .provider(Provider::OpenAiCompatible)
-        .model("test-chat")
-        .base_url(server.base_url())
-        .api_key("chat-secret")
-        .config(test_config())
-        .run()
-        .await
-        .unwrap();
-
-    query("responses trace")
-        .session("s_trace_responses")
-        .provider_trace(kuku::ProviderTraceMode::Full)
-        .provider(Provider::OpenAiResponses)
-        .model("test-responses")
-        .base_url(server.base_url())
-        .api_key("responses-secret")
-        .config(test_config())
-        .run()
-        .await
-        .unwrap();
-
-    assert_redacted_trace(
-        &trace_contents(env.home.as_path(), "s_trace_chat"),
-        "openai-compatible",
-        "chat-secret",
-    );
-    assert_redacted_trace(
-        &trace_contents(env.home.as_path(), "s_trace_responses"),
-        "openai-responses",
-        "responses-secret",
-    );
+    for (id, format, key, prompt, answer) in [
+        (
+            "s_trace_chat",
+            ProviderFormat::OpenAiChat,
+            "chat-secret",
+            "chat trace",
+            "chat ok",
+        ),
+        (
+            "s_trace_responses",
+            ProviderFormat::OpenAiResponses,
+            "responses-secret",
+            "responses trace",
+            "responses ok",
+        ),
+    ] {
+        let session = trace_session(&env, &server, id, format, key, ProviderTraceMode::Full).await;
+        let snapshot = send_and_wait(&session, "input", prompt, AgentStatus::Idle).await;
+        assert_eq!(snapshot.last_output.as_deref(), Some(answer));
+        session.close().await.unwrap();
+        // Both formats use the same named connection in provider_config.
+        assert_redacted_trace(&trace_contents(&env.home, id), "openai", key);
+    }
 
     let request = server.mock(|when, then| {
         when.method(POST)
@@ -134,43 +153,35 @@ async fn openai_adapters_write_redacted_provider_traces() {
                 "data: MALFORMED_SECRET\n\n",
             ));
     });
-    for (session, mode) in [
-        ("s_default_trace", kuku::ProviderTraceMode::Auto),
-        ("s_trace_diagnostic", kuku::ProviderTraceMode::Diagnostic),
+    for (id, mode) in [
+        ("s_default_trace", ProviderTraceMode::Auto),
+        ("s_trace_diagnostic", ProviderTraceMode::Diagnostic),
+        ("s_trace_disabled", ProviderTraceMode::Off),
     ] {
-        assert!(
-            query("REQUEST_SECRET")
-                .session(session)
-                .provider(Provider::OpenAiCompatible)
-                .model("test-chat")
-                .base_url(server.base_url())
-                .api_key("HEADER_SECRET")
-                .config(test_config())
-                .provider_trace(mode)
-                .run()
-                .await
-                .is_err()
-        );
+        let session = trace_session(
+            &env,
+            &server,
+            id,
+            ProviderFormat::OpenAiChat,
+            "HEADER_SECRET",
+            mode,
+        )
+        .await;
+        send_and_wait(
+            &session,
+            "input",
+            "REQUEST_SECRET",
+            AgentStatus::Interrupted,
+        )
+        .await;
+        session.close().await.unwrap();
     }
-    request.assert_hits(2);
+    request.assert_hits(3);
     let raw = trace_contents(env.home.as_path(), "s_trace_diagnostic");
     let auto = trace_contents(env.home.as_path(), "s_default_trace");
     assert!(auto.contains("REQUEST_SECRET") && auto.contains("RESPONSE_HEADER_VALUE"));
     assert!(auto.contains("REPLY_SECRET"));
     assert!(auto.contains("<redacted>") && !auto.contains("Bearer HEADER_SECRET"));
-    assert!(
-        query("REQUEST_SECRET")
-            .session("s_trace_disabled")
-            .provider_trace(kuku::ProviderTraceMode::Off)
-            .provider(Provider::OpenAiCompatible)
-            .model("test-chat")
-            .base_url(server.base_url())
-            .api_key("HEADER_SECRET")
-            .config(test_config())
-            .run()
-            .await
-            .is_err()
-    );
     assert!(trace_contents(env.home.as_path(), "s_trace_disabled").is_empty());
     assert!(
         !raw.contains("SECRET") && !raw.contains("RESPONSE_HEADER_VALUE"),
@@ -220,23 +231,20 @@ async fn http_failure_trace_keeps_a_bounded_redacted_body_only_in_full_mode() {
             .header("x-request-id", RESPONSE_REQUEST_ID)
             .body(error_body);
     });
-    for (session, mode) in [
-        ("s_http_full", kuku::ProviderTraceMode::Full),
-        ("s_http_diagnostic", kuku::ProviderTraceMode::Diagnostic),
+    for (id, mode) in [
+        ("s_http_full", ProviderTraceMode::Full),
+        ("s_http_diagnostic", ProviderTraceMode::Diagnostic),
     ] {
-        assert!(
-            query("A normal request body")
-                .session(session)
-                .provider(Provider::OpenAiCompatible)
-                .model("test-chat")
-                .base_url(server.base_url())
-                .api_key(API_KEY)
-                .config(test_config())
-                .provider_trace(mode)
-                .run()
-                .await
-                .is_err()
-        );
+        let session =
+            trace_session(&env, &server, id, ProviderFormat::OpenAiChat, API_KEY, mode).await;
+        send_and_wait(
+            &session,
+            "input",
+            "A normal request body",
+            AgentStatus::Interrupted,
+        )
+        .await;
+        session.close().await.unwrap();
     }
     request.assert_hits(2);
 

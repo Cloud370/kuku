@@ -13,10 +13,10 @@ use super::types::{
     PreparedRequestFields, ProviderCorrelation, ProviderFailure, ProviderKind, ResolvedProvider,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RequestPurpose {
-    Inference,
-    SingleRequest,
+#[derive(Clone, Copy)]
+pub(super) enum RequestPurpose<'a> {
+    Inference(&'a str),
+    Trial,
 }
 
 pub(super) fn correlation_id(correlation: &ProviderCorrelation) -> String {
@@ -36,8 +36,7 @@ pub(super) fn prepare(
     config: &ResolvedProvider,
     url: &str,
     body: &mut Value,
-    purpose: RequestPurpose,
-    session_id: Option<&str>,
+    purpose: RequestPurpose<'_>,
     make_cache_key: impl Fn() -> Option<String>,
 ) -> Result<PreparedRequestFields, ProviderFailure> {
     let mut fields = defaults(config, url, purpose)?;
@@ -86,7 +85,10 @@ pub(super) fn prepare(
     }
     let key = OnceCell::new();
     let lookup = |value: &str| match value {
-        "{{session_id}}" => session_id.map(str::to_owned),
+        "{{session_id}}" => match purpose {
+            RequestPurpose::Inference(id) => Some(id.to_owned()),
+            RequestPurpose::Trial => None,
+        },
         "{{prompt_cache_key}}" => key.get_or_init(&make_cache_key).clone(),
         _ => Some(value.to_owned()),
     };
@@ -140,7 +142,7 @@ fn chatgpt_subscription(config: &ResolvedProvider) -> bool {
 fn defaults(
     config: &ResolvedProvider,
     url: &str,
-    purpose: RequestPurpose,
+    purpose: RequestPurpose<'_>,
 ) -> Result<RequestFields, ProviderFailure> {
     static PRESETS: OnceLock<BTreeMap<String, RequestFields>> = OnceLock::new();
     let presets = PRESETS.get_or_init(|| {
@@ -169,7 +171,7 @@ fn defaults(
             overlay(&mut fields, &presets["openrouter_reports"]);
         }
     }
-    if purpose == RequestPurpose::SingleRequest {
+    if matches!(purpose, RequestPurpose::Trial) {
         return Ok(fields);
     }
     if config.capabilities.prompt_cache_control

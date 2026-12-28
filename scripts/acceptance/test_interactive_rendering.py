@@ -19,6 +19,7 @@ from interactive_rendering import (
     queued_input_click_position,
     select_message_action,
 )
+from interactive_review import replay_release_review
 
 
 class AcceptanceCaseTests(unittest.TestCase):
@@ -43,6 +44,21 @@ class AcceptanceCaseTests(unittest.TestCase):
         self.assertEqual(["Final answer", "One last point."], assistant_lines(screen))
         self.assertEqual([], assistant_lines("▸ Agent reviewer\n  Child answer"))
         self.assertEqual(["OK"], assistant_lines("✦ OK\n  Turn 2"))
+
+    def test_release_review_requires_a_nonempty_assistant_reply_in_the_transcript(self):
+        client = MagicMock()
+        terminal = client.terminal.return_value.__enter__.return_value
+
+        def replay(row):
+            screen = "\n".join(["kuku", "", row, "  ▸ Edited test.py"] + [""] * 46)
+            terminal.request.return_value = {"screen": screen, "styled": ""}
+            with patch("interactive_review.eventually", side_effect=AssertionError("No earlier page")):
+                return replay_release_review(client, markers=("Assistant", "Edited"))
+
+        self.assertEqual({"174", "76"}, set(replay("  ✦ 结算导出修复       │ Agent  Jobs")))
+        for row in ("  ▸ Assistant   View thinking", "  ▎ ✦ Quoted text", "  ✦     │ Agent", "        │ ✦ Sidebar"):
+            with self.subTest(row=row), self.assertRaisesRegex(AssertionError, "missing .*Assistant"):
+                replay(row)
 
     def test_agent_picker_ignores_activity_repaint_until_selection_moves(self):
         terminal = Mock()

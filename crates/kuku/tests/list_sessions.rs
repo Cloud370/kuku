@@ -1,22 +1,11 @@
+mod common;
+
+use common::session_events;
 use kuku::event::{EventPayload, EventStore};
 use kuku::session::{SessionStatus, list_sessions};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tempfile::tempdir;
-
-fn session_events(session_id: &str, created_at: &str, prompt: &str) -> String {
-    format!(
-        concat!(
-            "{{\"id\":1,\"ts\":\"{created_at}\",\"kind\":\"session.created\",\"session_id\":\"{session_id}\",\"created_at\":\"{created_at}\"}}\n",
-            "{{\"id\":3,\"ts\":\"{created_at}\",\"kind\":\"message.user\",\"source\":{{\"kind\":\"user\"}},\"conversation\":\"main\",\"turn\":1,\"text\":\"{prompt}\"}}\n",
-            "{{\"id\":4,\"ts\":\"{created_at}\",\"kind\":\"turn.started\",\"conversation\":\"main\",\"turn\":1}}\n",
-            "{{\"id\":5,\"ts\":\"{created_at}\",\"kind\":\"turn.completed\",\"conversation\":\"main\",\"turn\":1}}\n"
-        ),
-        session_id = session_id,
-        created_at = created_at,
-        prompt = prompt,
-    )
-}
 
 fn write_session(dir: &Path, id: &str, events: &str) {
     let session_dir = dir.join(id);
@@ -52,7 +41,7 @@ fn finds_sessions_in_workspace() {
     write_session(
         &sessions_dir,
         "s_test1",
-        &session_events("s_test1", "2026-05-01T00:00:00Z", "hello world"),
+        &session_events("s_test1", "2026-05-01T00:00:00Z", "hello world", "done"),
     );
 
     let _writer = EventStore::open(sessions_dir.join("s_test1").join("events.jsonl")).unwrap();
@@ -87,13 +76,13 @@ fn global_lists_all_workspaces() {
     write_session(
         &ws1,
         "s_aaa",
-        &session_events("s_aaa", "2026-05-01T00:00:00Z", "proj a"),
+        &session_events("s_aaa", "2026-05-01T00:00:00Z", "proj a", "done"),
     );
     std::thread::sleep(std::time::Duration::from_millis(50));
     write_session(
         &ws2,
         "s_bbb",
-        &session_events("s_bbb", "2026-05-02T00:00:00Z", "proj b"),
+        &session_events("s_bbb", "2026-05-02T00:00:00Z", "proj b", "done"),
     );
 
     let sessions = list_sessions(home, None).unwrap();
@@ -130,7 +119,7 @@ fn corrupted_json_lines_are_skipped() {
     write_session(
         &sessions_dir,
         "s_corrupt",
-        &(session_events("s_corrupt", "2026-05-01T00:00:00Z", "hello").replacen(
+        &(session_events("s_corrupt", "2026-05-01T00:00:00Z", "hello", "done").replacen(
             '\n',
             "\nNOT JSON HERE\n",
             1,
@@ -176,7 +165,7 @@ fn pruning_logs_does_not_break_session_listing() {
     write_session(
         &sessions_dir,
         "s_keep",
-        &session_events("s_keep", "2026-05-01T00:00:00Z", "keep session"),
+        &session_events("s_keep", "2026-05-01T00:00:00Z", "keep session", "done"),
     );
     let events_path = sessions_dir.join("s_keep/events.jsonl");
     let before = EventStore::replay(&events_path).unwrap();
@@ -213,7 +202,7 @@ fn pruning_logs_does_not_break_session_listing() {
 }
 
 #[test]
-fn oversized_final_event_line_still_marks_session_done() {
+fn only_a_committed_large_settlement_marks_session_done() {
     let dir = tempdir().unwrap();
     let home = dir.path();
     let workspace = std::fs::canonicalize(dir.path()).unwrap();
@@ -221,15 +210,12 @@ fn oversized_final_event_line_still_marks_session_done() {
     std::fs::create_dir_all(&sessions_dir).unwrap();
 
     let large_text = "x".repeat(5000);
-    write_session(
-        &sessions_dir,
-        "s_large_tail",
-        &format!(
-            "{{\"id\":1,\"ts\":\"2026-05-01T00:00:00Z\",\"kind\":\"session.created\",\"session_id\":\"s_large_tail\",\"created_at\":\"2026-05-01T00:00:00Z\"}}\n{{\"id\":3,\"ts\":\"2026-05-01T00:00:01Z\",\"kind\":\"message.user\",\"source\":{{\"kind\":\"user\"}},\"conversation\":\"main\",\"turn\":1,\"text\":\"hello\"}}\n{{\"id\":4,\"ts\":\"2026-05-01T00:00:01Z\",\"kind\":\"turn.started\",\"conversation\":\"main\",\"turn\":1}}\n{{\"id\":5,\"ts\":\"2026-05-01T00:00:02Z\",\"kind\":\"turn.completed\",\"conversation\":\"main\",\"turn\":1,\"summary\":\"{}\"}}\n",
-            large_text
-        ),
-    );
+    let journal = session_events("s_large_tail", "2026-05-01T00:00:00Z", "hello", &large_text);
+    write_session(&sessions_dir, "s_large_tail", journal.trim_end());
+    let sessions = list_sessions(home, Some(&workspace)).unwrap();
+    assert_eq!(sessions[0].status, SessionStatus::Interrupted);
 
+    write_session(&sessions_dir, "s_large_tail", &journal);
     let sessions = list_sessions(home, Some(&workspace)).unwrap();
 
     assert_eq!(sessions.len(), 1);

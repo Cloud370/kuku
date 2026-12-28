@@ -5,13 +5,13 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::Session;
 use crate::query::types::{
-    ExecSlot, PendingRun, QueuedToolCall, SlotEvent, ToolKind, WorkspaceAccess,
+    ExecSlot, QueuedToolCall, SlotEvent, ToolKind, TurnState, WorkspaceAccess,
 };
 use crate::tool::{ToolResultEnvelope, builtin::read_image};
 
 pub(super) fn spawn(
     session: Session,
-    pending: &PendingRun,
+    pending: &TurnState,
     queued: &QueuedToolCall,
     event_tx: mpsc::Sender<(String, SlotEvent)>,
 ) -> ExecSlot {
@@ -67,7 +67,7 @@ pub(super) fn spawn(
     });
     ExecSlot {
         tool_call_id: queued.tool_call.id.clone(),
-        conversation: Some(pending.conversation.clone()),
+        conversation: pending.conversation.clone(),
         kind: ToolKind::Simple,
         workspace_access: WorkspaceAccess::Read,
         label: queued.display_summary.clone(),

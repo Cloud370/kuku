@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use httpmock::prelude::{GET, MockServer, POST};
+use httpmock::prelude::{GET, MockServer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,7 +18,7 @@ use kuku::event::{EventPayload, ModelStopReason};
 use kuku::permission::{AuthorizationDecision, ToolAuthorization, ToolAuthorizer};
 use kuku::{
     AdapterFuture, AgentConfig, AgentStatus, Error, Input, ModelAdapter, ModelEvent, ModelRequest,
-    ModelStream, OutputRead, Provider, Session, SessionOptions, UiEvent, query,
+    ModelStream, OutputChunk, OutputRead, Session, SessionOptions,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -372,14 +372,7 @@ async fn fetch_body_is_model_readable_and_agent_scoped_after_reopen() {
     let page = reopened
         .read_agent_output("main", &binary_id, &OutputRead::default())
         .unwrap();
-    let bytes: Vec<u8> = page
-        .segments
-        .iter()
-        .flat_map(|segment| segment.as_bytes())
-        .copied()
-        .collect();
-    assert_eq!(BINARY, bytes);
-    assert!(page.complete && !page.has_more && !page.capture_truncated);
+    assert_complete_page(&page, BINARY);
     assert!(
         page.segments
             .iter()
@@ -389,6 +382,16 @@ async fn fetch_body_is_model_readable_and_agent_scoped_after_reopen() {
     reopened.close().await.unwrap();
     txt.assert_hits_async(1).await;
     bin.assert_hits_async(1).await;
+}
+
+fn assert_complete_page(page: &OutputChunk, expected: &[u8]) {
+    assert!(page.complete && !page.has_more && !page.capture_truncated);
+    assert!(
+        page.segments
+            .iter()
+            .flat_map(|segment| segment.as_bytes())
+            .eq(expected)
+    );
 }
 
 fn assert_download(
@@ -417,68 +420,45 @@ fn assert_download(
 }
 
 #[tokio::test]
-async fn standalone_query_downloads_with_the_same_filename_are_independent() {
+async fn downloads_with_the_same_filename_have_independent_output_references() {
     let server = MockServer::start_async().await;
     let download = server
         .mock_async(|when, then| {
             when.method(GET).path("/document.bin");
-            then.status(200).body(BINARY);
-        })
-        .await;
-    let args = json!({"url":server.url("/document.bin")});
-    let tool_calls: Vec<_> = ["first-download", "second-download"]
-        .into_iter()
-        .map(|id| json!({"id":id,"function":{"name":"fetch_url","arguments":args.to_string()}}))
-        .collect();
-    server
-        .mock_async(|when, then| {
-            when.method(POST).path("/v1/chat/completions");
             then.status(200)
-                .header("content-type", "text/event-stream")
-                .body(common::openai_sse_response(json!({
-                    "id": "fixture", "model": "fixture-model", "choices": [{
-                        "message": {"tool_calls": tool_calls}, "finish_reason": "tool_calls",
-                    }]
-                })));
+                .header("content-type", "application/octet-stream")
+                .body(BINARY);
         })
         .await;
     let workspace = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let mut run = query("retrieve the response body twice")
-        .provider(Provider::OpenAiCompatible)
-        .model("fixture-model")
-        .base_url(server.url("/v1"))
-        .api_key("fixture-key")
-        .workspace(workspace.path())
-        .kuku_home(home.path())
-        .start()
-        .await
-        .unwrap();
-    let paths = tokio::time::timeout(WAIT, async {
-        let mut paths = Vec::new();
-        while paths.len() < 2 {
-            if let UiEvent::ToolEnd {
-                status,
-                result: Some(facts),
-                ..
-            } = run.next().await.unwrap().unwrap()
-            {
-                assert_eq!("ok", status);
-                assert_eq!("document.bin", facts["filename"]);
-                assert!(facts.get("output_ref").is_none());
-                let path = PathBuf::from(facts["file_path"].as_str().unwrap());
-                assert_eq!(BINARY, fs::read(&path).unwrap());
-                paths.push(path);
-            }
-        }
-        paths
-    })
-    .await
-    .unwrap();
-    assert_ne!(paths[0], paths[1]);
-    for path in paths {
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
+    let data = tempfile::tempdir().unwrap();
+    let (options, mut calls) = options(workspace.path(), data.path());
+    let session = open(options).await;
+    let args = json!({"url":server.url("/document.bin")});
+    next_call(&mut calls).await.tools(&[
+        ("first-download", "fetch_url", args.clone()),
+        ("second-download", "fetch_url", args),
+    ]);
+    let continuation = next_call(&mut calls).await;
+    let [first, second] = ["first-download", "second-download"].map(|call| {
+        let id = assert_download(
+            &session,
+            call,
+            200,
+            "application/octet-stream",
+            "document.bin",
+            BINARY,
+        );
+        let page = session
+            .read_agent_output("main", &id, &OutputRead::default())
+            .unwrap();
+        assert_complete_page(&page, BINARY);
+        id
+    });
+    assert_ne!(first, second);
+    continuation.done();
+    idle(&session).await;
+    session.close().await.unwrap();
     download.assert_hits_async(2).await;
 }
 
@@ -518,14 +498,7 @@ async fn fragmented_download_fits_the_exact_framed_quota() {
             },
         )
         .unwrap();
-    let stored: Vec<_> = page
-        .segments
-        .iter()
-        .flat_map(|segment| segment.as_bytes())
-        .copied()
-        .collect();
-    assert_eq!(payload, stored);
-    assert!(page.complete && !page.has_more && !page.capture_truncated);
+    assert_complete_page(&page, &payload);
     last.done();
     idle(&session).await;
     session.close().await.unwrap();

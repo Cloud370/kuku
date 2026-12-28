@@ -1,7 +1,6 @@
 use crate::error::Result;
-use crate::event::types::{ContextMessage, EventPayload, StoredEvent};
 
-use super::message::{CanonicalMessage, MessageBlock};
+use super::message::CanonicalMessage;
 use super::provenance::FileSource;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,13 +36,6 @@ pub struct ToolSchema {
     pub input_schema: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct HostResponseContract {
-    pub surface: String,
-    pub locale: String,
-    pub preferences: Option<String>,
-}
-
 /// All sources needed to assemble a provider request context.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextInput {
@@ -60,15 +52,13 @@ pub struct ContextInput {
     pub runtime_blocks: Option<String>,
     pub enable_memory: bool,
     pub agent_instructions: String,
-    pub response_contract: Option<HostResponseContract>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 /// Assembled system prompt, prelude messages, history, and tool schemas ready for the provider.
 pub struct ContextAssembly {
     pub system_prompt: String,
-    /// Snapshot prelude messages (layers 2-6): project_policy, identity,
-    /// catalog+skills (injected by caller), tool_guidance, memory*.
+    /// Stable guidance, Agent identity, project instructions, and memory in Session order.
     pub prelude_messages: Vec<CanonicalMessage>,
     pub history: Vec<CanonicalMessage>,
     pub tools: Vec<ToolSchema>,
@@ -78,77 +68,15 @@ pub struct ContextAssembly {
     /// Runtime context text injected into the current user turn (before human input).
     /// None if no runtime blocks are present.
     pub runtime_context: Option<String>,
-    /// Handoff summary from the most recent handoff event, if any.
-    /// Set by the caller after `rebuild_history()` returns it.
-    pub handoff_summary: Option<String>,
 }
 
-impl ContextAssembly {
-    /// Snapshot the clean prelude messages (layers 2-6)
-    /// before any turn-specific content is added.
-    pub fn snapshot_prelude(&self) -> Vec<ContextMessage> {
-        self.prelude_messages
-            .iter()
-            .map(|msg| {
-                let content = msg
-                    .blocks
-                    .iter()
-                    .map(|b| match b {
-                        MessageBlock::Text(t) => t.as_str(),
-                        MessageBlock::Thinking(t) => t.as_str(),
-                        MessageBlock::ToolUse(_)
-                        | MessageBlock::ToolResult(_)
-                        | MessageBlock::InputImage(_)
-                        | MessageBlock::ProviderReplay { .. } => "",
-                    })
-                    .collect::<Vec<_>>()
-                    .join("");
-                ContextMessage {
-                    role: "user".to_string(),
-                    content,
-                }
-            })
-            .collect()
-    }
-}
-
-/// Restore frozen prompt snapshot messages for a conversation.
-pub fn restore_prompt_snapshot(
-    events: &[StoredEvent],
-    conversation: &str,
-) -> Option<Vec<CanonicalMessage>> {
-    let filtered = super::revert::filter_rolled_back_events(events);
-    let prelude = filtered.iter().rev().find_map(|ev| match &ev.payload {
-        EventPayload::PromptSnapshot {
-            conversation: event_conversation,
-            messages,
-            ..
-        } if event_conversation == conversation => Some(messages),
-        _ => None,
-    })?;
-
-    Some(
-        prelude
-            .iter()
-            .map(|cm| CanonicalMessage::user_text(&cm.content))
-            .collect(),
-    )
-}
-
-/// Assemble the prelude for a standalone Query.
+/// Assemble a prelude in Session order without route-specific capabilities.
 pub fn assemble_context(
     input: ContextInput,
     catalog: &crate::prompt::PromptCatalog,
 ) -> Result<ContextAssembly> {
-    assemble_context_for_model(input, catalog, agent_prompt_facts(None, false))
-}
-
-pub(crate) fn assemble_context_for_model(
-    input: ContextInput,
-    catalog: &crate::prompt::PromptCatalog,
-    agent: minijinja::Value,
-) -> Result<ContextAssembly> {
-    assemble_context_inner(input, catalog, false, agent).map(|(assembly, _)| assembly)
+    assemble_segment_context(input, catalog, agent_prompt_facts(None, false))
+        .map(|(assembly, _)| assembly)
 }
 
 pub(crate) fn agent_prompt_facts(
@@ -207,9 +135,7 @@ fn segment_facts(
     agent: minijinja::Value,
 ) -> Result<minijinja::Value> {
     let tools: Vec<_> = input.tools.iter().map(|tool| tool.name.as_str()).collect();
-    let models = (!input.models.is_empty()
-        && (tools.contains(&"delegate") || tools.contains(&"fetch_web")))
-    .then(|| {
+    let models = (!input.models.is_empty() && tools.contains(&"delegate")).then(|| {
         input
             .models
             .iter()
@@ -269,21 +195,9 @@ pub(crate) fn assemble_segment_context(
     catalog: &crate::prompt::PromptCatalog,
     agent: minijinja::Value,
 ) -> Result<(ContextAssembly, usize)> {
-    assemble_context_inner(input, catalog, true, agent)
-}
-
-fn assemble_context_inner(
-    input: ContextInput,
-    catalog: &crate::prompt::PromptCatalog,
-    common_first: bool,
-    agent: minijinja::Value,
-) -> Result<(ContextAssembly, usize)> {
     let renderer = catalog.renderer();
     let facts = segment_facts(&input, catalog, &renderer, agent)?;
     let project_policy_text = renderer.render("blocks/project-policy.md", facts.clone())?;
-
-    // ---- Layer 3: agent identity ----
-    let identity_text = input.agent_instructions.clone();
 
     let has_tool = |name: &str| input.tools.iter().any(|tool| tool.name == name);
     let guidance = [
@@ -330,23 +244,8 @@ fn assemble_context_inner(
         String::new()
     };
 
-    // ---- Runtime context (per-turn) ----
-    let runtime_blocks = if let Some(ref contract) = input.response_contract {
-        let mut parts = Vec::new();
-        parts.push(format!(
-            "<kuku_response_contract>\nsurface: {}\nlocale: {}\npreferences: {}\n</kuku_response_contract>",
-            contract.surface,
-            contract.locale,
-            contract.preferences.as_deref().unwrap_or(""),
-        ));
-        if let Some(ref blocks) = input.runtime_blocks {
-            parts.push(blocks.clone());
-        }
-        Some(parts.join("\n"))
-    } else {
-        input.runtime_blocks.clone()
-    };
-    let runtime_context = runtime_blocks
+    let runtime_context = input
+        .runtime_blocks
         .filter(|blocks| !blocks.is_empty())
         .map(|blocks| {
             renderer.render(
@@ -359,7 +258,6 @@ fn assemble_context_inner(
         })
         .transpose()?;
 
-    // ---- Assemble prelude messages (snapshot layers 2-6) ----
     let mut prelude = Vec::new();
     let mut rendered_guidance = Vec::new();
     for (key, _) in guidance.iter().filter(|(_, selected)| *selected) {
@@ -371,38 +269,20 @@ fn assemble_context_inner(
             }
         }
     }
-    let identity_slot = if common_first {
-        let slot = prelude.len();
-        if !identity_text.is_empty() {
-            prelude.push(CanonicalMessage::user_text(identity_text));
-        }
-        if !project_policy_text.is_empty() {
-            prelude.push(CanonicalMessage::user_text(project_policy_text));
-        }
-        slot
-    } else {
-        let mut leading = Vec::new();
-        if !project_policy_text.is_empty() {
-            leading.push(CanonicalMessage::user_text(project_policy_text));
-        }
-        let slot = leading.len();
-        if !identity_text.is_empty() {
-            leading.push(CanonicalMessage::user_text(identity_text));
-        }
-        leading.append(&mut prelude);
-        prelude = leading;
-        slot
-    };
+    let identity_slot = prelude.len();
+    if !input.agent_instructions.is_empty() {
+        prelude.push(CanonicalMessage::user_text(input.agent_instructions));
+    }
+    if !project_policy_text.is_empty() {
+        prelude.push(CanonicalMessage::user_text(project_policy_text));
+    }
     if !global_rendered.is_empty() {
         prelude.push(CanonicalMessage::user_text(global_rendered));
     }
     if !project_rendered.is_empty() {
         prelude.push(CanonicalMessage::user_text(project_rendered));
     }
-    // Layer 6 (agent catalog + loaded skills) is appended by the caller after
-    // this prelude is built, immediately following the memory blocks above.
 
-    // ---- Sources for provenance ----
     let mut prompt_asset_sources: Vec<FileSource> = vec![FileSource {
         path: catalog.system.path.clone(),
         hash: catalog.system.hash.clone(),
@@ -436,8 +316,7 @@ fn assemble_context_inner(
             prompt_asset_sources,
             project_instruction_sources: input.project_instructions,
             memory_sources,
-            runtime_context, // per-turn runtime blocks (consumed by query provider)
-            handoff_summary: None,
+            runtime_context,
         },
         identity_slot,
     ))
@@ -496,54 +375,28 @@ mod tests {
                 runtime_blocks: None,
                 enable_memory: true,
                 agent_instructions: String::new(),
-                response_contract: None,
             },
             &builtin_prompt_catalog(),
         )
         .unwrap();
 
-        // With enable_memory=true and empty identity:
-        // [0] project_policy, [1] tool_guidance, [2] memory_guidance,
-        // [3] global_memory, [4] project_memory
-        assert_eq!(assembly.prelude_messages.len(), 5);
-
-        // [0] project_policy
-        let msg0 = match &assembly.prelude_messages[0].blocks[..] {
-            [MessageBlock::Text(t)] => t.clone(),
-            other => panic!("expected text, got {other:?}"),
-        };
-        assert!(msg0.contains("<kuku_project_context>"));
-        assert!(msg0.contains("instr"));
-        assert!(!msg0.contains("Current date:"));
-
-        // [1] tool_guidance
-        let msg1 = match &assembly.prelude_messages[1].blocks[..] {
-            [MessageBlock::Text(t)] => t.clone(),
-            other => panic!("expected text, got {other:?}"),
-        };
-        assert!(msg1.contains("<kuku_tool_guidance>"));
-
-        // [2] memory_guidance
-        let msg2 = match &assembly.prelude_messages[2].blocks[..] {
-            [MessageBlock::Text(t)] => t.clone(),
-            other => panic!("expected text, got {other:?}"),
-        };
-        assert!(msg2.contains("<kuku_memory_guidance>"));
-
-        // [3] global_memory
-        let msg3 = match &assembly.prelude_messages[3].blocks[..] {
-            [MessageBlock::Text(t)] => t.clone(),
-            other => panic!("expected text, got {other:?}"),
-        };
-        assert!(msg3.contains("<kuku_global_memory>"));
-        assert!(msg3.contains("mem"));
-
-        // [4] project_memory (no content but template still rendered)
-        let msg4 = match &assembly.prelude_messages[4].blocks[..] {
-            [MessageBlock::Text(t)] => t.clone(),
-            other => panic!("expected text, got {other:?}"),
-        };
-        assert!(msg4.contains("<kuku_project_memory>"));
+        let prelude = assembly
+            .prelude_messages
+            .iter()
+            .map(|message| match &message.blocks[..] {
+                [MessageBlock::Text(text)] => text.as_str(),
+                other => panic!("expected text, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(5, prelude.len());
+        assert!(prelude[0].contains("<kuku_tool_guidance>"));
+        assert!(prelude[1].contains("<kuku_memory_guidance>"));
+        assert!(prelude[2].contains("<kuku_project_context>"));
+        assert!(prelude[2].contains("instr"));
+        assert!(!prelude[2].contains("Current date:"));
+        assert!(prelude[3].contains("<kuku_global_memory>"));
+        assert!(prelude[3].contains("mem"));
+        assert!(prelude[4].contains("<kuku_project_memory>"));
     }
 
     #[test]
@@ -564,7 +417,6 @@ mod tests {
                 runtime_blocks: None,
                 enable_memory: false,
                 agent_instructions: String::new(),
-                response_contract: None,
             },
             &builtin_prompt_catalog(),
         )
@@ -591,7 +443,6 @@ mod tests {
                 runtime_blocks: None,
                 enable_memory: false,
                 agent_instructions: "<kuku_identity>code reviewer</kuku_identity>".into(),
-                response_contract: None,
             },
             &builtin_prompt_catalog(),
         )
@@ -599,16 +450,14 @@ mod tests {
 
         assert_eq!(assembly.prelude_messages.len(), 2);
 
-        // [1] should be identity
-        let msg1 = match &assembly.prelude_messages[1].blocks[..] {
-            [MessageBlock::Text(t)] => t.clone(),
-            other => panic!("expected text, got {other:?}"),
-        };
-        assert_eq!(msg1, "<kuku_identity>code reviewer</kuku_identity>");
+        assert_eq!(
+            assembly.prelude_messages[0],
+            CanonicalMessage::user_text("<kuku_identity>code reviewer</kuku_identity>")
+        );
     }
 
     #[test]
-    fn runtime_context_not_in_prelude_snapshot() {
+    fn runtime_context_is_separate_from_the_stable_prelude() {
         let assembly = assemble_context(
             ContextInput {
                 environment: EnvironmentSource {
@@ -627,7 +476,6 @@ mod tests {
                 ),
                 enable_memory: false,
                 agent_instructions: String::new(),
-                response_contract: None,
             },
             &builtin_prompt_catalog(),
         )
@@ -646,14 +494,11 @@ mod tests {
             "should wrap in runtime_context template"
         );
 
-        // prelude snapshot must NOT contain runtime context
-        let snapshot = assembly.snapshot_prelude();
-        for msg in &snapshot {
-            assert!(
-                !msg.content.contains("<kuku_agent_catalog>"),
-                "prelude must not contain catalog"
-            );
-        }
+        assert_eq!(assembly.prelude_messages.len(), 1);
+        assert!(matches!(
+            &assembly.prelude_messages[0].blocks[..],
+            [MessageBlock::Text(text)] if !text.contains("<kuku_agent_catalog>")
+        ));
     }
 
     #[test]
@@ -674,7 +519,6 @@ mod tests {
                 runtime_blocks: None,
                 enable_memory: false,
                 agent_instructions: String::new(),
-                response_contract: None,
             },
             &builtin_prompt_catalog(),
         )

@@ -1,12 +1,22 @@
 use super::{
     CheckpointFileChanges, ContextCursor, MAX_CACHED_FILE_SNAPSHOTS, MAX_SELECTION_BYTES_FACTOR,
-    ProviderCapabilities, project_source, read_agent_events, read_frozen_catalog,
+    MessageOrigin, ProviderCapabilities, StartupCache, project_source, read_agent_events,
+    read_frozen_catalog,
 };
 use crate::context::{CanonicalMessage, MessageBlock, ToolResult};
 use crate::conversation::address::ConversationAddress;
-use crate::event::{EventPayload, EventStore, StoredEvent};
+use crate::event::types::MessageDelivery;
+use crate::event::{EventPayload, EventStore, ModelStopReason, StoredEvent};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+
+fn delivery(command_id: impl Into<String>, steering: bool) -> MessageDelivery {
+    MessageDelivery {
+        command_id: command_id.into(),
+        steering,
+        values: Vec::new(),
+    }
+}
 
 fn assert_cursor_accounting(cursor: &ContextCursor) {
     let messages = cursor
@@ -34,67 +44,31 @@ fn assert_cursor_accounting(cursor: &ContextCursor) {
     );
 }
 
-fn rendered_provider_body(
-    history: Vec<CanonicalMessage>,
-    prelude_messages: Vec<CanonicalMessage>,
-    handoff_summary: Option<String>,
-) -> serde_json::Value {
-    let catalog = crate::prompt::builtin_prompt_catalog();
-    let request = crate::provider::types::ProviderRequest {
-        assembly: crate::context::ContextAssembly {
-            system_prompt: String::new(),
-            prelude_messages,
-            history,
-            tools: Vec::new(),
-            prompt_asset_sources: Vec::new(),
-            project_instruction_sources: Vec::new(),
-            memory_sources: Vec::new(),
-            runtime_context: None,
-            handoff_summary,
-        },
-        catalog: &catalog,
-        current_input: crate::provider::types::CanonicalPromptInput { parts: Vec::new() },
-        model: "fixture".into(),
+fn provider_request<'a>(
+    catalog: &'a crate::prompt::PromptCatalog,
+    history: &'a [CanonicalMessage],
+) -> crate::provider::types::ProviderRequest<'a> {
+    crate::provider::types::ProviderRequest {
+        system_prompt: "",
+        prelude_messages: &[],
+        history,
+        tools: &[],
+        catalog,
+        model: "fixture",
         max_output_tokens: Some(128),
-        temperature: None,
-        stream: true,
-        think_level: crate::config::ThinkLevel::Off,
-        thinking: Default::default(),
-    };
-    crate::provider::openai_compat::render_body(&request).unwrap()
+    }
 }
 
 #[test]
 fn tool_result_projection_keeps_the_wire_view_in_every_protocol() {
     let catalog = crate::prompt::builtin_prompt_catalog();
     let render = |events: &[StoredEvent]| {
-        let (_, history) =
-            super::super::replay::rebuild_history(events, &ConversationAddress::MAIN);
-        let request = crate::provider::types::ProviderRequest {
-            assembly: crate::context::ContextAssembly {
-                system_prompt: String::new(),
-                prelude_messages: Vec::new(),
-                history,
-                tools: Vec::new(),
-                prompt_asset_sources: Vec::new(),
-                project_instruction_sources: Vec::new(),
-                memory_sources: Vec::new(),
-                runtime_context: None,
-                handoff_summary: None,
-            },
-            catalog: &catalog,
-            current_input: crate::provider::types::CanonicalPromptInput { parts: Vec::new() },
-            model: "fixture".into(),
-            max_output_tokens: Some(128),
-            temperature: None,
-            stream: true,
-            think_level: crate::config::ThinkLevel::Off,
-            thinking: Default::default(),
-        };
+        let history = crate::context::rebuild_history(events, &ConversationAddress::MAIN);
+        let request = provider_request(&catalog, &history);
         [
-            crate::provider::openai_compat::render_body(&request).unwrap(),
-            crate::provider::anthropic::render_body(&request).unwrap(),
-            crate::provider::openai_responses::render_body(&request).unwrap(),
+            crate::provider::openai_compat::render_body(&request),
+            crate::provider::anthropic::render_body(&request),
+            crate::provider::openai_responses::render_body(&request),
         ]
     };
     for status in ["ok", "error", "cancelled"] {
@@ -105,7 +79,7 @@ fn tool_result_projection_keeps_the_wire_view_in_every_protocol() {
                     payload: EventPayload::ToolCall {
                         turn: 1,
                         ts: String::new(),
-                        conversation: Some("main".into()),
+                        conversation: "main".into(),
                         tool_call_id: "tool".into(),
                         request_id: "req_1".into(),
                         index: 0,
@@ -118,15 +92,12 @@ fn tool_result_projection_keeps_the_wire_view_in_every_protocol() {
                     payload: EventPayload::ToolResult {
                         turn: 1,
                         ts: String::new(),
-                        conversation: Some("main".into()),
+                        conversation: "main".into(),
                         tool_call_id: "tool".into(),
                         status: status.into(),
                         summary: "DIAGNOSTIC_SUMMARY".into(),
                         model_content: model_content.into(),
                         truncated: true,
-                        files_read: vec!["read".into()],
-                        files_changed: vec!["changed".into()],
-                        commands_run: vec!["command".into()],
                         structured: Some(json!({"diagnostic":"x".repeat(65_536)})),
                     },
                 },
@@ -134,7 +105,7 @@ fn tool_result_projection_keeps_the_wire_view_in_every_protocol() {
             let projected = events
                 .iter()
                 .cloned()
-                .filter_map(|event| project_source(event, "main", Some(1)))
+                .filter_map(|event| project_source(event, "main"))
                 .collect::<Vec<_>>();
             assert!(matches!(
                 &projected[1].payload,
@@ -178,18 +149,7 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
             conversation: "main".into(),
         })
         .unwrap();
-    let catalog = crate::prompt::builtin_prompt_catalog();
-    let segment = writer
-        .append(EventPayload::Unknown(json!({
-            "kind":"runtime.context_segment", "agent":"main", "signature":"fixture",
-            "configuration":1, "handoff":0, "system_prompt":"system", "prelude":[],
-            "tools":[], "catalog":catalog, "connection":"", "protocol":"", "model":"",
-            "endpoint":"", "behavior":"", "identity_slot":1, "workspace":"",
-            "capabilities":ProviderCapabilities::default(), "route_selectors":{},
-            "project_instruction_sources":[], "memory":[], "memory_unavailable":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
-        })))
-        .unwrap()
-        .id;
+    let segment = writer.append(segment("main", "system")).unwrap().id;
     writer
         .append(EventPayload::Unknown(json!({
             "kind":"runtime.step_prepared", "agent":"main", "segment":segment,
@@ -204,14 +164,14 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
             request_id: "first".into(),
             text: "earlier assistant".into(),
             thinking: None,
-            stop_reason: None,
+            stop_reason: ModelStopReason::ToolUse,
             input_tokens_total: None,
             output_tokens_total: None,
         })
         .unwrap();
     let tool_call = writer
         .append(EventPayload::ToolCall {
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn: 1,
             ts: "t".into(),
             tool_call_id: "tool-1".into(),
@@ -224,7 +184,7 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
         .id;
     let tool_result = writer
         .append(EventPayload::ToolResult {
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             turn: 1,
             ts: "t".into(),
             tool_call_id: "tool-1".into(),
@@ -232,9 +192,6 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
             summary: "earlier tool result".into(),
             model_content: "earlier tool result".into(),
             truncated: false,
-            files_read: Vec::new(),
-            files_changed: Vec::new(),
-            commands_run: Vec::new(),
             structured: None,
         })
         .unwrap()
@@ -246,7 +203,7 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
             ts: "t".into(),
             text: "steering input".into(),
             source: crate::InputSource::User,
-            delivery: None,
+            delivery: delivery("steer", true),
             images: Vec::new(),
         })
         .unwrap()
@@ -257,9 +214,9 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
             turn: 1,
             ts: "t".into(),
             request_id: "second".into(),
-            text: "later answer".into(),
+            text: "later answer".repeat(2048),
             thinking: None,
-            stop_reason: None,
+            stop_reason: ModelStopReason::EndTurn,
             input_tokens_total: None,
             output_tokens_total: None,
         })
@@ -307,19 +264,10 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
     let assert_provider_body = |cursor: &ContextCursor| {
         assert_cursor_accounting(cursor);
         let history = cursor.history(&ConversationAddress::MAIN);
-        let body = serde_json::to_string(&rendered_provider_body(
-            history
-                .iter()
-                .map(|admitted| admitted.message.clone())
-                .collect(),
-            cursor
-                .segment
-                .as_ref()
-                .map(|segment| segment.prelude.clone())
-                .unwrap_or_default(),
-            None,
-        ))
-        .unwrap();
+        let catalog = crate::prompt::builtin_prompt_catalog();
+        let messages: Vec<_> = history.iter().map(|item| item.message.clone()).collect();
+        let request = provider_request(&catalog, &messages);
+        let body = crate::provider::openai_compat::render_body(&request).to_string();
         assert_eq!(2, history.len());
         assert_eq!(
             vec![tool_call, tool_result],
@@ -343,204 +291,89 @@ fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reope
     );
 
     let mut reopened = ContextCursor::default();
-    reopened.refresh(&path, "main", 1024 * 1024).unwrap();
+    // The discarded response and its admission each exceed this budget.
+    reopened.refresh(&path, "main", 4096).unwrap();
+    assert_eq!(reopened.admitted.len(), 2);
+    assert_eq!(
+        cursor.history_prefix_hash(2),
+        reopened.history_prefix_hash(2)
+    );
     assert_provider_body(&reopened);
 }
 
 #[test]
-fn reopened_cursor_drops_rewound_handoff_summary_and_frozen_prelude() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("events.jsonl");
-    let mut writer = EventStore::open(&path).unwrap();
-    writer
-        .append(EventPayload::TurnStarted {
-            turn: 1,
-            ts: "t".into(),
+fn reopening_selects_only_checkpoints_before_the_rewind_target() {
+    for rewind_first in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let mut writer = EventStore::open(&path).unwrap();
+        let input = |turn, text: &str| EventPayload::MessageUser {
             conversation: "main".into(),
-        })
-        .unwrap();
-    let catalog = crate::prompt::builtin_prompt_catalog();
-    let prelude =
-        CanonicalMessage::assistant(vec![MessageBlock::Text("removed handoff prelude".into())]);
-    let segment = writer
-        .append(EventPayload::Unknown(json!({
-            "kind":"runtime.context_segment", "agent":"main", "signature":"old",
-            "configuration":1, "handoff":2, "system_prompt":"system", "prelude":[prelude],
-            "tools":[], "catalog":catalog, "connection":"", "protocol":"", "model":"",
-            "endpoint":"", "behavior":"", "identity_slot":1, "workspace":"",
-            "capabilities":ProviderCapabilities::default(), "route_selectors":{},
-            "project_instruction_sources":[], "memory":[], "memory_unavailable":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
-        })))
-        .unwrap()
-        .id;
-    writer
-        .append(EventPayload::Unknown(json!({
-            "kind":"runtime.step_prepared", "agent":"main", "segment":segment,
-            "context_head":0, "source_head":0
-        })))
-        .unwrap();
-    writer
-        .append(EventPayload::Handoff {
-            turn: 1,
+            turn,
             ts: "t".into(),
-            request_id: "handoff".into(),
-            summary: "removed handoff summary".into(),
-            keep_turns: 1,
-        })
-        .unwrap();
-    writer
-        .append(EventPayload::Unknown(json!({
-            "kind":"runtime.operation",
-            "record":{"operation":"message_rewind","address":"main","target_event_id":1}
-        })))
-        .unwrap();
-
-    let mut reopened = ContextCursor::default();
-    reopened.refresh(&path, "main", 1024 * 1024).unwrap();
-    let events = EventStore::replay(&path).unwrap();
-    let (handoff, history) =
-        super::super::replay::rebuild_history(&events, &ConversationAddress::MAIN);
-
-    assert!(reopened.segment.is_none());
-    assert!(reopened.handoff.is_none());
-    let handoff = handoff.or_else(|| {
-        reopened
-            .handoff
-            .as_ref()
-            .and_then(|event| match &event.payload {
-                EventPayload::Handoff { summary, .. } => Some(summary.clone()),
-                _ => None,
-            })
-    });
-    let body = serde_json::to_string(&rendered_provider_body(
-        history,
-        reopened
-            .segment
-            .as_ref()
-            .map(|segment| segment.prelude.clone())
-            .unwrap_or_default(),
-        handoff,
-    ))
-    .unwrap();
-    assert!(!body.contains("removed handoff"));
-}
-
-#[test]
-fn reopened_cursor_preserves_handoff_summary_before_rewind_target() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("events.jsonl");
-    let mut writer = EventStore::open(&path).unwrap();
-    writer
-        .append(EventPayload::TurnStarted {
-            turn: 1,
-            ts: "t".into(),
-            conversation: "main".into(),
-        })
-        .unwrap();
-    let catalog = crate::prompt::builtin_prompt_catalog();
-    let frozen_summary = CanonicalMessage::assistant(vec![MessageBlock::Text(
-        "surviving turn-one summary".into(),
-    )]);
-    let segment = writer
-        .append(EventPayload::Unknown(json!({
-            "kind":"runtime.context_segment", "agent":"main", "signature":"old",
-            "configuration":1, "handoff":4, "system_prompt":"system", "prelude":[frozen_summary],
-            "tools":[], "catalog":catalog, "connection":"", "protocol":"", "model":"",
-            "endpoint":"", "behavior":"", "identity_slot":1, "workspace":"",
-            "capabilities":ProviderCapabilities::default(), "route_selectors":{},
-            "project_instruction_sources":[], "memory":[], "memory_unavailable":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false
-        })))
-        .unwrap()
-        .id;
-    writer
-        .append(EventPayload::Unknown(json!({
-            "kind":"runtime.step_prepared", "agent":"main", "segment":segment,
-            "context_head":0, "source_head":0
-        })))
-        .unwrap();
-    let handoff = writer
-        .append(EventPayload::Handoff {
-            turn: 1,
-            ts: "t".into(),
-            request_id: "handoff".into(),
-            summary: "surviving handoff summary".into(),
-            keep_turns: 1,
-        })
-        .unwrap();
-    assert_eq!(4, handoff.id);
-    writer
-        .append(EventPayload::TurnStarted {
-            turn: 2,
-            ts: "t".into(),
-            conversation: "main".into(),
-        })
-        .unwrap();
-    let target = writer
-        .append(EventPayload::MessageUser {
-            conversation: "main".into(),
-            turn: 2,
-            ts: "t".into(),
-            text: "rewound second-turn input".into(),
+            text: text.into(),
             source: crate::InputSource::User,
-            delivery: None,
+            delivery: delivery(format!("input-{turn}"), false),
             images: Vec::new(),
-        })
-        .unwrap()
-        .id;
-    writer
-        .append(EventPayload::ModelResponse {
-            conversation: "main".into(),
-            turn: 2,
-            ts: "t".into(),
-            request_id: "later".into(),
-            text: "rewound second-turn answer".into(),
-            thinking: None,
-            stop_reason: None,
-            input_tokens_total: None,
-            output_tokens_total: None,
-        })
-        .unwrap();
-    writer
-        .append(EventPayload::Unknown(json!({
-            "kind":"runtime.operation",
-            "record":{"operation":"message_rewind","address":"main","target_event_id":target}
-        })))
-        .unwrap();
-    drop(writer);
+        };
+        let first = writer.append(input(1, "first")).unwrap().id;
+        let response = writer
+            .append(EventPayload::ModelResponse {
+                conversation: "main".into(),
+                turn: 1,
+                ts: "t".into(),
+                request_id: "first".into(),
+                text: "completed work".into(),
+                thinking: None,
+                stop_reason: ModelStopReason::EndTurn,
+                input_tokens_total: None,
+                output_tokens_total: None,
+            })
+            .unwrap()
+            .id;
+        let checkpoint = writer.append(segment("main", "frozen system")).unwrap().id;
+        let summary = CanonicalMessage::user_text("checkpoint for the completed work");
+        writer
+            .append(EventPayload::Unknown(json!({
+                "kind":"runtime.context_admitted", "agent":"main", "segment":checkpoint,
+                "ordinal":0, "turn":1, "origin":"checkpoint", "source_head":response,
+                "admitted_at":response, "message":summary
+            })))
+            .unwrap();
+        writer
+            .append(EventPayload::Unknown(json!({
+                "kind":"runtime.compaction_finished", "agent":"main", "status":"completed",
+                "segment":checkpoint, "context_head":1, "source_head":response
+            })))
+            .unwrap();
+        let second = writer
+            .append(input(2, &"rewound input".repeat(2048)))
+            .unwrap()
+            .id;
+        let target = if rewind_first { first } else { second };
+        writer
+            .append(EventPayload::Unknown(json!({
+                "kind":"runtime.operation",
+                "record":{"operation":"message_rewind","address":"main","target_event_id":target}
+            })))
+            .unwrap();
+        drop(writer);
 
-    let mut reopened = ContextCursor::default();
-    reopened.refresh(&path, "main", 1024 * 1024).unwrap();
-    let handoff_summary = reopened
-        .handoff
-        .as_ref()
-        .and_then(|event| match &event.payload {
-            EventPayload::Handoff { summary, .. } => Some(summary.clone()),
-            _ => None,
-        });
-    let history = reopened.history(&ConversationAddress::MAIN);
-    let body = serde_json::to_string(&rendered_provider_body(
-        history
-            .iter()
-            .map(|admitted| admitted.message.clone())
-            .collect(),
-        reopened
-            .segment
-            .as_ref()
-            .map(|segment| segment.prelude.clone())
-            .unwrap_or_default(),
-        handoff_summary,
-    ))
-    .unwrap();
-
-    assert_eq!(Some(4), reopened.handoff.as_ref().map(|event| event.id));
-    assert_eq!(
-        Some(segment),
-        reopened.segment.as_ref().map(|segment| segment.id)
-    );
-    assert!(body.contains("surviving turn-one summary"));
-    assert!(body.contains("surviving handoff summary"));
-    assert!(!body.contains("rewound second-turn input"));
-    assert!(!body.contains("rewound second-turn answer"));
+        let mut reopened = ContextCursor::default();
+        reopened.refresh(&path, "main", 4096).unwrap();
+        assert_cursor_accounting(&reopened);
+        let history = reopened.history(&ConversationAddress::MAIN);
+        if rewind_first {
+            assert!(reopened.segment.is_none());
+            assert!(history.is_empty());
+        } else {
+            assert_eq!(checkpoint, reopened.segment.as_ref().unwrap().id);
+            assert_eq!(1, history.len());
+            assert_eq!(MessageOrigin::Checkpoint, history[0].origin);
+            assert_eq!(response, history[0].admitted_at);
+            assert_eq!(summary, history[0].message);
+        }
+    }
 }
 
 #[test]
@@ -582,9 +415,10 @@ fn frozen_assets_are_selected_by_agent_across_bounded_pages() {
 
 fn segment(agent: &str, system: &str) -> EventPayload {
     EventPayload::Unknown(
-        json!({"kind":"runtime.context_segment","agent":agent,"signature":"fixture","configuration":0,"handoff":0,
+        json!({"kind":"runtime.context_segment","agent":agent,"signature":"fixture","configuration":0,
         "system_prompt":system,"prelude":[],"tools":[],"catalog":crate::prompt::builtin_prompt_catalog(),
         "connection":"fixture", "protocol":"openai-chat", "model":"fixture", "endpoint":"https://example.test", "behavior":"", "identity_slot":0, "workspace":"",
+        "endpoint_hash":crate::config::request_url_hash("https://example.test/chat/completions"),
         "capabilities":ProviderCapabilities::default(), "route_selectors":{},
             "project_instruction_sources":[], "memory":[], "memory_unavailable":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false}),
     )
@@ -686,6 +520,81 @@ fn prepared_boundary_requires_the_matching_complete_admission_batch() {
 }
 
 #[test]
+fn fragmented_admission_restarts_at_block_zero_and_confirms_only_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut writer = EventStore::open(&path).unwrap();
+    let segment = writer.append(segment("main", "system")).unwrap().id;
+    let prepare = |head| {
+        EventPayload::Unknown(json!({
+            "kind":"runtime.step_prepared", "agent":"main", "segment":segment,
+            "context_head":head, "source_head":segment
+        }))
+    };
+    let part = |offset, text: &str| {
+        EventPayload::Unknown(json!({
+            "kind":"runtime.context_admitted", "agent":"main", "segment":segment,
+            "ordinal":0, "turn":1, "origin":"input", "source_head":segment, "admitted_at":segment,
+            "block_offset":offset, "block_count":3, "message":CanonicalMessage::user_text(text)
+        }))
+    };
+    writer.append(prepare(0)).unwrap();
+    writer.append(part(0, "stale")).unwrap();
+    writer.append(part(1, "stale")).unwrap();
+    drop(writer);
+    let read = || {
+        let mut cursor = ContextCursor::default();
+        cursor.refresh(&path, "main", 4096).unwrap();
+        assert_cursor_accounting(&cursor);
+        cursor
+    };
+    let mut warm = read();
+    assert!(warm.admitted.is_empty());
+    assert_eq!(warm.pending_admissions.len(), 2);
+    assert!(
+        read()
+            .confirm_admissions(&json!({"context_head":1}), segment, None)
+            .is_err()
+    );
+
+    // Retry the same ordinal and source boundary after a partial journal write.
+    let mut writer = EventStore::open(&path).unwrap();
+    let parts = ["first", "middle", "last"]
+        .into_iter()
+        .enumerate()
+        .map(|(offset, text)| writer.append(part(offset, text)).unwrap())
+        .collect::<Vec<_>>();
+    warm.refresh(&path, "main", 4096).unwrap();
+    assert!(warm.admitted.is_empty());
+    assert_eq!(warm.pending_admissions, parts);
+    assert_cursor_accounting(&warm);
+    let mut missing = read();
+    missing.pending_admissions.remove(1);
+    assert!(
+        missing
+            .confirm_admissions(&json!({"context_head":1}), segment, None)
+            .is_err()
+    );
+    let prepared = writer.append(prepare(1)).unwrap();
+    warm.refresh(&path, "main", 4096).unwrap();
+    let expected = CanonicalMessage::user(
+        ["first", "middle", "last"]
+            .map(|text| MessageBlock::Text(text.into()))
+            .into(),
+    );
+    for mut cursor in [warm, read()] {
+        assert_eq!(cursor.admitted.len(), 1);
+        assert_eq!(cursor.admitted[0].message, expected);
+        // An intervening write can force replay of an already committed batch.
+        for event in parts.iter().chain([&prepared]) {
+            cursor.observe(event.clone(), "main", 4096).unwrap();
+        }
+        assert_eq!(cursor.admitted.len(), 1);
+        assert_cursor_accounting(&cursor);
+    }
+}
+
+#[test]
 fn active_cursor_selects_one_prepared_segment_and_incrementally_reads_new_facts() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.jsonl");
@@ -704,7 +613,7 @@ fn active_cursor_selects_one_prepared_segment_and_incrementally_reads_new_facts(
             turn: 1,
             text: "input".into(),
             source: crate::InputSource::User,
-            delivery: None,
+            delivery: delivery("input", false),
             images: Vec::new(),
         })
         .unwrap();
@@ -729,7 +638,7 @@ fn active_cursor_selects_one_prepared_segment_and_incrementally_reads_new_facts(
                 request_id: "noise".into(),
                 text: "x".repeat(64 * 1024),
                 thinking: None,
-                stop_reason: Some(crate::event::ModelStopReason::EndTurn),
+                stop_reason: ModelStopReason::EndTurn,
                 input_tokens_total: None,
                 output_tokens_total: None,
             })
@@ -743,7 +652,7 @@ fn active_cursor_selects_one_prepared_segment_and_incrementally_reads_new_facts(
             request_id: "reply".into(),
             text: "done".into(),
             thinking: None,
-            stop_reason: Some(crate::event::ModelStopReason::EndTurn),
+            stop_reason: ModelStopReason::EndTurn,
             input_tokens_total: Some(100),
             output_tokens_total: Some(1),
         })
@@ -768,26 +677,38 @@ fn active_cursor_selects_one_prepared_segment_and_incrementally_reads_new_facts(
     );
     let read = cursor.events_read;
     writer
-        .append(EventPayload::MessageAssistant {
-            ts: "ts".into(),
-            conversation: "reviewer".into(),
-            turn: 1,
-            message_id: "reply".into(),
-            text: "done".into(),
-        })
+        .append(crate::event::history::successful_settlement(
+            "reviewer", 1, "done",
+        ))
         .unwrap();
     writer
-        .append(EventPayload::MessageAssistant {
+        .append(EventPayload::TurnStarted {
             ts: "ts".into(),
             conversation: "reviewer".into(),
-            turn: 1,
-            message_id: "independent".into(),
-            text: "independent notice".into(),
+            turn: 3,
+        })
+        .unwrap();
+    let followup = writer
+        .append(EventPayload::MessageUser {
+            ts: "ts".into(),
+            conversation: "reviewer".into(),
+            turn: 3,
+            text: "follow up".into(),
+            source: crate::InputSource::User,
+            delivery: delivery("followup", false),
+            images: Vec::new(),
         })
         .unwrap();
     cursor.refresh(&path, "reviewer", 16 * 1024).unwrap();
-    assert_eq!(2, cursor.events_read - read);
-    assert_eq!(3, cursor.history(&conversation).len());
+    assert_eq!(3, cursor.events_read - read);
+    let continuation = cursor.history(&conversation);
+    assert_eq!(3, continuation.len());
+    assert_eq!(history[1].message, continuation[1].message);
+    assert_eq!(followup.id, continuation[2].admitted_at);
+    assert_eq!(
+        CanonicalMessage::user_text("follow up"),
+        continuation[2].message
+    );
     assert_cursor_accounting(&cursor);
     let read = cursor.events_read;
     cursor.refresh(&path, "reviewer", 16 * 1024).unwrap();
@@ -817,7 +738,7 @@ fn an_orphan_segment_does_not_hide_a_later_prepared_head_of_the_active_segment()
             request_id: "reply".into(),
             text: "accepted response".into(),
             thinking: None,
-            stop_reason: Some(crate::event::ModelStopReason::EndTurn),
+            stop_reason: ModelStopReason::EndTurn,
             input_tokens_total: Some(100),
             output_tokens_total: Some(1),
         })
@@ -846,9 +767,63 @@ fn append_read(writer: &mut EventStore, turn: u64, file: u64, cached: bool) {
             turn,
         })
         .unwrap();
-    writer.append(EventPayload::ToolResult { ts: "ts".into(), conversation: Some("main".into()), turn, tool_call_id: format!("read-{turn}"), status: "ok".into(), summary: "read".into(), model_content: "model view".into(), truncated: false,
-        files_read: Vec::new(), files_changed: Vec::new(), commands_run: Vec::new(),
+    writer.append(EventPayload::ToolResult { ts: "ts".into(), conversation: "main".into(), turn, tool_call_id: format!("read-{turn}"), status: "ok".into(), summary: "read".into(), model_content: "model view".into(), truncated: false,
         structured: Some(json!({"kind":"file_content","canonical_path":format!("/fixture/{file}.txt"),"start_line":1,"raw_text":"x".repeat(4096),"cached":cached})) }).unwrap();
+}
+
+#[test]
+fn startup_skips_configuration_and_user_text_but_keeps_the_skill_catalog_reference() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut writer = EventStore::open(&path).unwrap();
+    writer
+        .append(EventPayload::SessionCreated {
+            ts: String::new(),
+            session_id: "fixture".into(),
+            created_at: String::new(),
+            default_model: Some(crate::config::ModelRef::new("openai", "runtime-test")),
+        })
+        .unwrap();
+    for operation in ["agent_created", "agent_configured"] {
+        writer
+            .append(EventPayload::Unknown(json!({
+                "kind":"runtime.operation", "record":{
+                    "operation":operation, "command_id":operation, "fingerprint":operation,
+                    "address":"main", "config":{"instructions":"x".repeat(65_536)}
+                }
+            })))
+            .unwrap();
+    }
+    let started = writer
+        .append(EventPayload::TurnStarted {
+            ts: String::new(),
+            conversation: "main".into(),
+            turn: 1,
+        })
+        .unwrap();
+    writer
+        .append(EventPayload::MessageUser {
+            ts: String::new(),
+            conversation: "main".into(),
+            turn: 1,
+            text: "y".repeat(65_536),
+            source: crate::InputSource::User,
+            delivery: delivery("input", false),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let skills = writer
+        .append(EventPayload::ContextSkills {
+            ts: String::new(),
+            conversation: "main".into(),
+            turn: 1,
+            catalog_id: "catalog".into(),
+        })
+        .unwrap();
+    let mut startup = StartupCache::new(1024);
+    assert_eq!(startup.read(&path, "main").unwrap(), [started, skills]);
+    assert!(startup.read(&path, "other").unwrap().is_empty());
+    assert!(serde_json::to_vec(&startup).unwrap().len() < 4096);
 }
 
 #[test]
@@ -871,7 +846,7 @@ fn startup_keeps_request_counters_and_pending_arguments_without_response_bodies(
             request_id: "req_3".into(),
             text: "x".repeat(65_536),
             thinking: Some("y".repeat(65_536)),
-            stop_reason: Some(crate::event::ModelStopReason::ToolUse),
+            stop_reason: ModelStopReason::ToolUse,
             input_tokens_total: Some(100),
             output_tokens_total: Some(100),
         })
@@ -880,7 +855,7 @@ fn startup_keeps_request_counters_and_pending_arguments_without_response_bodies(
         .append(EventPayload::ToolCall {
             turn: 1,
             ts: String::new(),
-            conversation: None,
+            conversation: "reviewer".into(),
             tool_call_id: "pending".into(),
             request_id: "req_3".into(),
             index: 0,
@@ -888,7 +863,14 @@ fn startup_keeps_request_counters_and_pending_arguments_without_response_bodies(
             args: json!({"program":"echo","args":["exact"],"cwd":".","timeout":5}),
         })
         .unwrap();
-    writer
+    let batch = writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.tool_batch_submitted", "agent":"reviewer", "turn":1,
+            "request_id":"req_3", "origin":"model", "tool_call_ids":["pending"],
+            "definitions":{"run_command":"reviewed"}
+        })))
+        .unwrap();
+    let started = writer
         .append(EventPayload::TurnStarted {
             turn: 2,
             ts: String::new(),
@@ -903,19 +885,35 @@ fn startup_keeps_request_counters_and_pending_arguments_without_response_bodies(
             request_id: "req_9".into(),
             text: "z".repeat(65_536),
             thinking: None,
-            stop_reason: None,
+            stop_reason: ModelStopReason::EndTurn,
             input_tokens_total: None,
             output_tokens_total: None,
         })
         .unwrap();
+    writer
+        .append(crate::event::history::successful_settlement(
+            "main",
+            2,
+            &"z".repeat(65_536),
+        ))
+        .unwrap();
+    let main = read_agent_events(&path, "main", 1024).unwrap();
+    assert_eq!(2, main.len());
+    assert_eq!(started, main[0]);
+    assert!(matches!(&main[1].payload,
+        EventPayload::ModelResponse { request_id, text, thinking, .. }
+        if request_id == "req_9" && text.is_empty() && thinking.is_none()
+    ));
+    assert!(serde_json::to_vec(&main).unwrap().len() < 1024);
     let events = read_agent_events(&path, "reviewer", 1024).unwrap();
-    assert_eq!(3, events.len());
+    assert_eq!(4, events.len());
+    assert_eq!(batch, events[3]);
     assert!(events.iter().any(|event| matches!(&event.payload,
         EventPayload::ModelResponse { conversation: agent, request_id, text, thinking, .. }
         if agent == "reviewer" && request_id == "req_3" && text.is_empty() && thinking.is_none()
     )));
     assert!(events.iter().any(|event| matches!(&event.payload,
-        EventPayload::ToolCall { conversation: Some(agent), args, .. }
+        EventPayload::ToolCall { conversation: agent, args, .. }
         if agent == "reviewer" && args["program"] == "echo" && args["args"] == json!(["exact"])
     )));
 }
@@ -964,9 +962,8 @@ fn startup_keeps_only_write_confirmations_in_the_prepared_context() {
     let mut source_head = 0;
     for file in ["forgotten", "retained", "unconfirmed"] {
         source_head = writer.append(EventPayload::ToolResult {
-            ts: String::new(), conversation: Some("main".into()), turn, tool_call_id: file.into(),
+            ts: String::new(), conversation: "main".into(), turn, tool_call_id: file.into(),
             status: "ok".into(), summary: "written".into(), model_content: "confirmation".into(), truncated: false,
-            files_read: vec![], files_changed: vec![], commands_run: vec![],
             structured: Some(json!({"kind":"file_write","canonical_path":file,"commit_state":"committed",
                 "supplied_full_write":true,"content_hash_after":"written","raw_text_after":"x".repeat(16_384)})),
         }).unwrap().id;
@@ -979,7 +976,7 @@ fn startup_keeps_only_write_confirmations_in_the_prepared_context() {
             .unwrap()
             .id
     };
-    let admit = |writer: &mut EventStore, segment: u64, files: &[&str]| {
+    let admit = |writer: &mut EventStore, segment: u64, files: &[&str], offset: Option<usize>| {
         let blocks = files
             .iter()
             .map(|file| {
@@ -993,24 +990,33 @@ fn startup_keeps_only_write_confirmations_in_the_prepared_context() {
                 })
             })
             .collect();
-        writer
-            .append(EventPayload::Unknown(json!({
-                "kind":"runtime.context_admitted", "agent":"main", "segment":segment,
-                "ordinal":0, "turn":turn, "origin":"tool_results", "source_head":source_head, "admitted_at":source_head,
-                "message": CanonicalMessage::user(blocks),
-            })))
-            .unwrap();
+        let mut value = json!({
+            "kind":"runtime.context_admitted", "agent":"main", "segment":segment,
+            "ordinal":0, "turn":turn, "origin":"tool_results", "source_head":source_head, "admitted_at":source_head,
+            "message": CanonicalMessage::user(blocks),
+        });
+        if let Some(offset) = offset {
+            value["block_offset"] = offset.into();
+            value["block_count"] = 2.into();
+        }
+        writer.append(EventPayload::Unknown(value)).unwrap();
     };
     let prepare = |writer: &mut EventStore, segment: u64| {
         writer
             .append(EventPayload::Unknown(json!({
                 "kind":"runtime.step_prepared", "agent":"main", "segment":segment,
-                "context_head":1, "source_head":source_head,
+                "context_head":1, "source_head":source_head, "turn":turn,
+                "input_skills":["fixture"],
             })))
             .unwrap();
     };
     let paths = || -> Vec<String> {
         let events = read_agent_events(&path, "main", 4096).unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.payload.kind_name() == "runtime.step_prepared")
+        );
         assert!(events.iter().any(|event| matches!(&event.payload,
             EventPayload::ToolResult { structured: Some(value), .. } if value["kind"] == "file_content"
         )));
@@ -1031,13 +1037,15 @@ fn startup_keeps_only_write_confirmations_in_the_prepared_context() {
             .collect()
     };
     let segment = start_segment(&mut writer);
-    admit(&mut writer, segment, &["forgotten", "retained"]);
+    admit(&mut writer, segment, &["unconfirmed"], Some(0));
+    admit(&mut writer, segment, &["forgotten"], Some(0));
+    admit(&mut writer, segment, &["retained"], Some(1));
     assert!(paths().is_empty());
     prepare(&mut writer, segment);
     assert_eq!(["forgotten", "retained"], paths().as_slice());
 
     let successor = start_segment(&mut writer);
-    admit(&mut writer, successor, &["retained"]);
+    admit(&mut writer, successor, &["retained"], None);
     assert_eq!(["forgotten", "retained"], paths().as_slice());
     prepare(&mut writer, successor);
     assert_eq!(["retained"], paths().as_slice());

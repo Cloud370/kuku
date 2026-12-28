@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::context::runtime::{AdmittedMessage, MessageOrigin};
 use crate::context::{CanonicalMessage, MessageBlock};
 use crate::skill::session::{admission_body, has_admission};
 use crate::{Error, Result};
 
-use super::PendingRun;
+use super::TurnState;
 
 pub(super) fn model_history(messages: &[AdmittedMessage], turn: u64) -> Vec<CanonicalMessage> {
     let media_turn = messages
@@ -38,25 +38,21 @@ pub(super) fn model_history(messages: &[AdmittedMessage], turn: u64) -> Vec<Cano
 
 pub(super) fn select_turns(
     messages: &mut Vec<AdmittedMessage>,
-    through: u64,
+    current: u64,
+    accepted: &HashSet<u64>,
     keep: usize,
-    frozen_memory: bool,
 ) {
-    let retained = messages
-        .iter()
-        .filter(|message| message.turn <= through)
-        .map(|message| message.turn)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .rev()
-        .take(keep)
-        .collect::<BTreeSet<_>>();
-    let mut updates = super::memory::DiscardedTools::default();
-    messages.retain_mut(|message| {
-        message.turn > through
-            || retained.contains(&message.turn)
-            || (frozen_memory && updates.retain_correction(message))
-    });
+    // A retry can re-admit several inputs without rewriting their original
+    // messages. Their Turns are active work, outside the history allowance.
+    let active = |turn| turn >= current || accepted.contains(&turn);
+    let mut retained = BTreeSet::new();
+    for message in messages.iter().filter(|message| !active(message.turn)) {
+        retained.insert(message.turn);
+        if retained.len() > keep {
+            retained.pop_first();
+        }
+    }
+    messages.retain(|message| active(message.turn) || retained.contains(&message.turn));
 }
 
 pub(super) fn input_admissions(
@@ -71,20 +67,20 @@ pub(super) fn input_admissions(
 }
 
 pub(super) fn append_input_skills(
-    pending: &PendingRun,
+    pending: &TurnState,
     messages: &mut Vec<AdmittedMessage>,
     prelude: &[CanonicalMessage],
 ) -> Result<Vec<String>> {
-    let mut names = pending.query.input_skills.clone();
+    let mut names = pending.input_skills.clone();
     if names.is_empty() {
         return Ok(names);
     }
-    if pending.query.disable_skills {
+    if pending.selection.no_skills {
         return Err(Error::InvalidArgument(
             "selected input skill cannot load while skills are disabled".into(),
         ));
     }
-    let admitted_at = input_admissions(messages, pending.turn, pending.query.resume_input_turn)
+    let admitted_at = input_admissions(messages, pending.turn, pending.resume_input_turn)
         .next_back()
         .map_or(pending.turn, |message| message.admitted_at);
     let mut seen = BTreeSet::new();

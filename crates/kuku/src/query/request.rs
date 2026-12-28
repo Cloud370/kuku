@@ -1,100 +1,46 @@
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::context::estimate_text_tokens as estimate_text;
-use crate::context::{CanonicalMessage, ContextAssembly, MessageBlock, Role};
-use crate::prompt::{PromptAsset, PromptCatalog};
-use crate::provider::types::{CanonicalPromptInput, ProviderRequest};
+use crate::context::runtime::FrozenSegment;
+use crate::context::{CanonicalMessage, MessageBlock};
+use crate::provider::config::ContextHeadroom;
+use crate::provider::types::{ProviderRequest, ResolvedProvider};
 
 #[derive(Debug, Clone)]
 pub(super) struct OwnedRequestBase {
-    assembly: ContextAssembly,
-    catalog: PromptCatalog,
-    current_input: CanonicalPromptInput,
-    model: String,
-    max_output_tokens: Option<u32>,
-    temperature: Option<f32>,
-    think_level: crate::config::ThinkLevel,
-    thinking: crate::config::ResolvedThinking,
+    segment: Arc<FrozenSegment>,
+    history: Arc<Vec<CanonicalMessage>>,
     current_user_index: usize,
-    recovery: PromptAsset,
-    recovery_notice: String,
+    max_output_tokens: Option<u32>,
+    include_prefix: bool,
 }
 
 impl OwnedRequestBase {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "request construction keeps the resolved assembly, identity, and provider inputs explicit"
-    )]
     pub(super) fn new(
-        assembly: ContextAssembly,
-        catalog: PromptCatalog,
-        current_input: CanonicalPromptInput,
-        model: String,
+        segment: Arc<FrozenSegment>,
+        history: Vec<CanonicalMessage>,
+        current_input: &CanonicalMessage,
         max_output_tokens: Option<u32>,
-        temperature: Option<f32>,
-        think_level: crate::config::ThinkLevel,
-        thinking: crate::config::ResolvedThinking,
         current_user_index: usize,
     ) -> crate::error::Result<Self> {
-        let recovery = catalog.runtime.get("recovery").cloned().ok_or_else(|| {
-            crate::error::Error::PromptRender("missing runtime/recovery template".to_string())
-        })?;
-        let tools: Vec<_> = assembly
-            .tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect();
-        let recovery_notice = catalog.render(
-            "runtime/recovery.md",
-            minijinja::context! {
-                step => minijinja::context! { stop_reason => "length" },
-                tools => minijinja::value::Serde(&tools),
-            },
-        )?;
-        let history_message = assembly.history.get(current_user_index).ok_or_else(|| {
+        let history_message = history.get(current_user_index).ok_or_else(|| {
             crate::error::Error::InvalidEventStream(
                 "frozen request has no current history message".to_string(),
             )
         })?;
-        let input_message = current_input.parts.last().ok_or_else(|| {
-            crate::error::Error::InvalidEventStream(
-                "frozen request has no current input message".to_string(),
-            )
-        })?;
-        if history_message != input_message {
+        if history_message != current_input {
             return Err(crate::error::Error::InvalidEventStream(
                 "frozen request current input does not match history".to_string(),
             ));
         }
         Ok(Self {
-            assembly,
-            catalog,
-            current_input,
-            model,
-            max_output_tokens,
-            temperature,
-            think_level,
-            thinking,
+            segment,
+            history: Arc::new(history),
             current_user_index,
-            recovery,
-            recovery_notice,
-        })
-    }
-
-    pub(super) fn has_skill_admission(&self, body: &str) -> bool {
-        self.assembly
-            .prelude_messages
-            .iter()
-            .chain(&self.assembly.history)
-            .any(|message| crate::skill::session::has_admission(message, body))
-    }
-
-    pub(super) fn has_current_images(&self) -> bool {
-        self.current_input.parts.iter().any(|message| {
-            message
-                .blocks
-                .iter()
-                .any(|block| matches!(block, MessageBlock::InputImage(_)))
+            max_output_tokens,
+            include_prefix: true,
         })
     }
 
@@ -103,58 +49,61 @@ impl OwnedRequestBase {
     }
 
     pub(super) fn request(&self) -> ProviderRequest<'_> {
+        let segment = &self.segment;
         ProviderRequest {
-            assembly: self.assembly.clone(),
-            catalog: &self.catalog,
-            current_input: self.current_input.clone(),
-            model: self.model.clone(),
+            system_prompt: if self.include_prefix {
+                &segment.system_prompt
+            } else {
+                ""
+            },
+            prelude_messages: if self.include_prefix {
+                &segment.prelude
+            } else {
+                &[]
+            },
+            tools: if self.include_prefix {
+                &segment.tools
+            } else {
+                &[]
+            },
+            history: &self.history,
+            catalog: &segment.catalog,
+            model: &segment.model,
             max_output_tokens: self.max_output_tokens,
-            temperature: self.temperature,
-            stream: true,
-            think_level: self.think_level,
-            thinking: self.thinking.clone(),
         }
     }
 
     pub(super) fn replace_checkpoint_history(
         &mut self,
-        history: Vec<crate::context::CanonicalMessage>,
+        history: Vec<CanonicalMessage>,
         current_user_index: usize,
     ) {
-        self.assembly.history = history;
+        self.history = Arc::new(history);
         self.current_user_index = current_user_index;
-        self.current_input.parts = vec![self.assembly.history[current_user_index].clone()];
-    }
-
-    pub(super) fn remove_handoff_prelude(&mut self, index: usize) {
-        self.assembly.prelude_messages.remove(index);
     }
 
     pub(super) fn checkpoint_request(
         &self,
-        mut history: Vec<crate::context::CanonicalMessage>,
+        mut history: Vec<CanonicalMessage>,
         instruction: String,
         reuse_prefix: bool,
     ) -> Self {
-        let mut request = self.clone();
-        if !reuse_prefix {
-            request.assembly.tools.clear();
-            request.assembly.prelude_messages.clear();
-            request.assembly.system_prompt.clear();
+        let current_user_index = history.len();
+        history.push(CanonicalMessage::user_text(instruction));
+        Self {
+            segment: Arc::clone(&self.segment),
+            history: Arc::new(history),
+            current_user_index,
+            max_output_tokens: self.max_output_tokens,
+            include_prefix: reuse_prefix,
         }
-        request.current_user_index = history.len();
-        let instruction = crate::context::CanonicalMessage::user_text(instruction);
-        history.push(instruction.clone());
-        request.assembly.history = history;
-        request.current_input.parts = vec![instruction];
-        request
     }
 
     pub(super) fn estimated_input_tokens(&self) -> u32 {
-        let prelude = estimate_text(&self.assembly.system_prompt).saturating_add(
-            estimated_message_tokens(self.assembly.prelude_messages.iter()),
-        );
-        let tools = self.assembly.tools.iter().fold(0u32, |total, tool| {
+        let request = self.request();
+        let prelude = estimate_text(request.system_prompt)
+            .saturating_add(estimated_message_tokens(request.prelude_messages.iter()));
+        let tools = request.tools.iter().fold(0u32, |total, tool| {
             total
                 .saturating_add(estimate_text(&tool.name))
                 .saturating_add(estimate_text(&tool.description))
@@ -162,7 +111,7 @@ impl OwnedRequestBase {
         });
         prelude
             .saturating_add(tools)
-            .saturating_add(estimated_message_tokens(self.assembly.history.iter()))
+            .saturating_add(estimated_message_tokens(request.history.iter()))
     }
 
     pub(super) fn limit_checkpoint_output(&mut self, available: u32) {
@@ -170,86 +119,23 @@ impl OwnedRequestBase {
     }
 
     pub(super) fn checkpoint_instruction(&self) -> crate::Result<Option<String>> {
-        self.catalog
+        let catalog = &self.segment.catalog;
+        catalog
             .runtime
             .get("compaction-instruction")
-            .map(|_| {
-                self.catalog
-                    .render("runtime/compaction-instruction.md", minijinja::context! {})
-            })
+            .map(|_| catalog.render("runtime/compaction-instruction.md", minijinja::context! {}))
             .transpose()
     }
 
     pub(super) fn render_checkpoint(&self, checkpoint: &str) -> crate::Result<String> {
-        self.catalog.render(
+        self.segment.catalog.render(
             "runtime/compaction-context.md",
             minijinja::context! { checkpoint },
         )
     }
 
-    pub(super) fn recovery_request(&self) -> crate::error::Result<RecoveredRequest> {
-        let mut assembly = self.assembly.clone();
-        let message = assembly
-            .history
-            .get_mut(self.current_user_index)
-            .ok_or_else(|| {
-                crate::error::Error::InvalidEventStream(
-                    "frozen request no longer has its current user message".to_string(),
-                )
-            })?;
-        if message.role != Role::User {
-            return Err(crate::error::Error::InvalidEventStream(
-                "frozen request current message is not user input".to_string(),
-            ));
-        }
-        message
-            .blocks
-            .push(MessageBlock::Text(self.recovery_notice.clone()));
-
-        let mut current_input = self.current_input.clone();
-        let input = current_input.parts.last_mut().ok_or_else(|| {
-            crate::error::Error::InvalidEventStream(
-                "frozen request has no current input message".to_string(),
-            )
-        })?;
-        if input.role != Role::User {
-            return Err(crate::error::Error::InvalidEventStream(
-                "frozen request input is not user input".to_string(),
-            ));
-        }
-        input
-            .blocks
-            .push(MessageBlock::Text(self.recovery_notice.clone()));
-
-        Ok(RecoveredRequest {
-            assembly,
-            catalog: self.catalog.clone(),
-            current_input,
-            model: self.model.clone(),
-            max_output_tokens: self.max_output_tokens,
-            temperature: self.temperature,
-            think_level: self.think_level,
-            thinking: self.thinking.clone(),
-        })
-    }
-
-    pub(super) fn recovery_notice(&self) -> &str {
-        &self.recovery_notice
-    }
-
-    pub(super) fn recovery_asset(&self) -> &PromptAsset {
-        &self.recovery
-    }
-
-    pub(super) fn max_output_tokens(&self) -> Option<u32> {
-        self.max_output_tokens
-    }
-
-    pub(super) fn context_headroom(
-        &self,
-        resolved: &crate::provider::types::ResolvedProvider,
-    ) -> crate::notice::ContextHeadroom {
-        resolved.context_headroom(self.max_output_tokens, self.think_level, None)
+    pub(super) fn context_headroom(&self, resolved: &ResolvedProvider) -> ContextHeadroom {
+        resolved.context_headroom(self.max_output_tokens)
     }
 }
 
@@ -292,103 +178,151 @@ fn estimate_json(value: &Value) -> u32 {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct RecoveredRequest {
-    assembly: ContextAssembly,
-    catalog: PromptCatalog,
-    current_input: CanonicalPromptInput,
-    model: String,
-    max_output_tokens: Option<u32>,
-    temperature: Option<f32>,
-    think_level: crate::config::ThinkLevel,
-    thinking: crate::config::ResolvedThinking,
-}
-
-impl RecoveredRequest {
-    pub(super) fn request(&self) -> ProviderRequest<'_> {
-        ProviderRequest {
-            assembly: self.assembly.clone(),
-            catalog: &self.catalog,
-            current_input: self.current_input.clone(),
-            model: self.model.clone(),
-            max_output_tokens: self.max_output_tokens,
-            temperature: self.temperature,
-            stream: true,
-            think_level: self.think_level,
-            thinking: self.thinking.clone(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::CanonicalMessage;
-    use crate::provider::types::{ProviderKind, ResolvedProvider, SecretString};
-
-    fn assembly(current: CanonicalMessage) -> ContextAssembly {
-        ContextAssembly {
-            system_prompt: "system".to_string(),
-            prelude_messages: Vec::new(),
-            history: vec![current],
-            tools: Vec::new(),
-            prompt_asset_sources: Vec::new(),
-            project_instruction_sources: Vec::new(),
-            memory_sources: Vec::new(),
-            runtime_context: None,
-            handoff_summary: None,
-        }
-    }
-
-    fn request_base(
-        history_message: CanonicalMessage,
-        input_message: CanonicalMessage,
-        think_level: crate::config::ThinkLevel,
-    ) -> crate::error::Result<OwnedRequestBase> {
-        OwnedRequestBase::new(
-            assembly(history_message),
-            crate::prompt::builtin_prompt_catalog(),
-            CanonicalPromptInput {
-                parts: vec![input_message],
-            },
-            "test-model".to_string(),
-            Some(1000),
-            None,
-            think_level,
-            crate::config::ResolvedThinking::default(),
-            0,
-        )
-    }
+    use crate::query::frozen::snapshot_fixture;
 
     #[test]
     fn effective_context_limit_reserves_thinking_overhead() {
         let current = CanonicalMessage::user_text("task");
-        let base =
-            request_base(current.clone(), current, crate::config::ThinkLevel::Medium).unwrap();
-        let resolved = ResolvedProvider {
-            kind: ProviderKind::OpenAiCompatible,
-            model: "test-model".to_string(),
-            base_url: "https://example.test".to_string(),
-            api_key: SecretString::new("test-key"),
-            max_context_tokens: 10_000,
-            route_context_window: Some(10_000),
-            max_output_tokens: Some(1000),
-            think_level: crate::config::ThinkLevel::Medium,
-            thinking: crate::config::ResolvedThinking::default(),
-            ..Default::default()
-        };
+        let (segment, mut resolved, _) = snapshot_fixture();
+        resolved.max_context_tokens = 10_000;
+        resolved.route_context_window = Some(10_000);
+        resolved.max_output_tokens = Some(1_000);
+        resolved.think_level = crate::config::ThinkLevel::Medium;
+        let base = OwnedRequestBase::new(
+            Arc::new(segment),
+            vec![current.clone()],
+            &current,
+            resolved.max_output_tokens,
+            0,
+        )
+        .unwrap();
+        assert_eq!(3_428, base.context_headroom(&resolved).input_budget());
+    }
 
-        assert_eq!(3428, base.context_headroom(&resolved).input_budget());
+    #[test]
+    fn checkpoint_shares_the_frozen_prefix_and_keeps_the_task_for_retry() {
+        let current = CanonicalMessage::user_text("active task");
+        let (mut segment, _, _) = snapshot_fixture();
+        segment.system_prompt = "system".into();
+        segment.prelude.push(CanonicalMessage::user_text("policy"));
+        segment.tools.push(crate::context::ToolSchema {
+            name: "fixture".into(),
+            description: "Fixture".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        });
+        let segment = Arc::new(segment);
+        let task = OwnedRequestBase::new(
+            Arc::clone(&segment),
+            vec![current.clone()],
+            &current,
+            Some(1_024),
+            0,
+        )
+        .unwrap();
+        let original = task.request();
+        assert!(std::ptr::eq(original.catalog, &segment.catalog));
+        assert!(std::ptr::eq(original.history, task.request().history));
+        let mut summary =
+            task.checkpoint_request(original.history.to_vec(), "summarize".into(), true);
+        summary.limit_checkpoint_output(256);
+        assert_eq!(summary.current_user_index(), 1);
+        let warm = summary.request();
+        assert!(std::ptr::eq(warm.catalog, original.catalog));
+        assert!(std::ptr::eq(warm.system_prompt, original.system_prompt));
+        assert!(std::ptr::eq(
+            warm.prelude_messages,
+            original.prelude_messages
+        ));
+        assert!(std::ptr::eq(warm.tools, original.tools));
+        assert_eq!(warm.history[0], current);
+        assert_eq!(warm.history[1], CanonicalMessage::user_text("summarize"));
+        assert_eq!(warm.max_output_tokens, Some(256));
+
+        let isolated = task.checkpoint_request(Vec::new(), "summarize".into(), false);
+        let cold = isolated.request();
+        assert!(std::ptr::eq(cold.catalog, original.catalog));
+        assert!(cold.system_prompt.is_empty());
+        assert!(cold.prelude_messages.is_empty());
+        assert!(cold.tools.is_empty());
+        assert_eq!(cold.history, [CanonicalMessage::user_text("summarize")]);
+        assert!(isolated.estimated_input_tokens() < summary.estimated_input_tokens());
+
+        let mut replacement = task.clone();
+        assert!(std::ptr::eq(
+            replacement.request().history,
+            original.history
+        ));
+        replacement.replace_checkpoint_history(
+            vec![CanonicalMessage::user_text("checkpoint"), current.clone()],
+            1,
+        );
+        assert_eq!(replacement.current_user_index(), 1);
+        assert_eq!(
+            replacement.request().history[replacement.current_user_index()],
+            current
+        );
+        assert_eq!(
+            replacement.request().prelude_messages,
+            original.prelude_messages
+        );
+        assert_eq!(task.request().history, [current]);
+        assert_eq!(task.request().max_output_tokens, Some(1_024));
+    }
+
+    #[test]
+    fn current_images_follow_the_input_index_across_compaction() {
+        let (segment, _, _) = snapshot_fixture();
+        let input = CanonicalMessage::user(vec![MessageBlock::InputImage(
+            crate::execution::InputImage {
+                mime: crate::execution::ImageMime::Png,
+                digest: "image".into(),
+                bytes: 1,
+                marker: None,
+                transparency: Some(false),
+            },
+        )]);
+        let skill = CanonicalMessage::user_text("skill instructions");
+        let mut task = OwnedRequestBase::new(
+            Arc::new(segment),
+            vec![input.clone(), skill.clone()],
+            &input,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(task.request().history[task.current_user_index()], input);
+        let summary =
+            task.checkpoint_request(task.request().history.to_vec(), "summarize".into(), true);
+        assert_eq!(
+            summary.request().history[summary.current_user_index()],
+            CanonicalMessage::user_text("summarize")
+        );
+        task.replace_checkpoint_history(
+            vec![
+                CanonicalMessage::user_text("checkpoint"),
+                input.clone(),
+                skill.clone(),
+            ],
+            1,
+        );
+        assert_eq!(task.request().history[task.current_user_index()], input);
+        task.replace_checkpoint_history(vec![input, skill.clone()], 1);
+        assert_eq!(task.request().history[task.current_user_index()], skill);
     }
 
     #[test]
     fn frozen_request_rejects_divergent_current_input() {
-        let result = request_base(
-            CanonicalMessage::user_text("task with hook context"),
-            CanonicalMessage::user_text("task"),
-            crate::config::ThinkLevel::Off,
+        let (segment, _, _) = snapshot_fixture();
+        let result = OwnedRequestBase::new(
+            Arc::new(segment),
+            vec![CanonicalMessage::user_text("different task")],
+            &CanonicalMessage::user_text("task"),
+            None,
+            0,
         );
-
         assert!(matches!(
             result,
             Err(crate::error::Error::InvalidEventStream(message))

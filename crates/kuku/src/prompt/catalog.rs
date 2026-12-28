@@ -12,17 +12,15 @@ pub struct PromptAsset {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PromptCatalog {
     pub system: PromptAsset,
-    /// block templates: "project-policy", "tool-guidance", "memory",
-    /// "system-notice", "hook-context",
-    /// "notice-loaded-skills", "notice-skill-changes", "notice-context-drift"
+    /// Templates for the stable prelude and runtime system notices.
     pub blocks: BTreeMap<String, PromptAsset>,
     /// agent identity files: "main", "review", "explore", + user-defined
     pub agents: BTreeMap<String, PromptAsset>,
     /// Memory data wrappers for global and project notes.
     pub memory: BTreeMap<String, PromptAsset>,
-    /// runtime templates: "context", "current-date", "handoff-context", "handoff-instruction", "notice-context-drift"
+    /// Runtime templates for notices, permissions, and Session compaction.
     pub runtime: BTreeMap<String, PromptAsset>,
-    /// Tool descriptions, including "ask-user", "fetch-web" and "run-js".
+    /// Tool descriptions, including "ask-user" and "run-js".
     pub tools: BTreeMap<String, PromptAsset>,
 }
 
@@ -47,12 +45,12 @@ impl PromptCatalog {
     pub fn load_from_dir(dir: &Path) -> crate::error::Result<PromptCatalog> {
         let builtin = builtin_prompt_catalog();
         Ok(PromptCatalog {
-            system: load_or_fallback(dir, "system.md", builtin.system.clone())?,
-            blocks: load_subdir_map(dir, "blocks", &builtin.blocks)?,
-            agents: load_subdir_map(dir, "agents", &builtin.agents)?,
-            memory: load_subdir_map(dir, "memory", &builtin.memory)?,
-            runtime: load_subdir_map(dir, "runtime", &builtin.runtime)?,
-            tools: load_subdir_map(dir, "tools", &builtin.tools)?,
+            system: load_or_fallback(dir, "system.md", builtin.system)?,
+            blocks: load_subdir_map(dir, "blocks", builtin.blocks)?,
+            agents: load_subdir_map(dir, "agents", builtin.agents)?,
+            memory: load_subdir_map(dir, "memory", builtin.memory)?,
+            runtime: load_subdir_map(dir, "runtime", builtin.runtime)?,
+            tools: load_subdir_map(dir, "tools", builtin.tools)?,
         })
     }
 }
@@ -65,13 +63,6 @@ pub fn load_prompt_template(dir: &Path, name: &str) -> crate::error::Result<Stri
             path.display()
         ))
     })
-}
-
-pub fn builtin_handoff_instruction() -> &'static str {
-    include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/prompts/runtime/handoff-instruction.md"
-    ))
 }
 
 pub fn builtin_prompt_catalog() -> PromptCatalog {
@@ -103,21 +94,6 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
             m.insert("tool-guidance".into(), p!("blocks", "tool-guidance"));
             m.insert("memory".into(), p!("blocks", "memory"));
             m.insert("system-notice".into(), p!("blocks", "system-notice"));
-            m.insert("hook-context".into(), p!("blocks", "hook-context"));
-            m.insert(
-                "notice-loaded-skills".into(),
-                p!("blocks", "notice-loaded-skills"),
-            );
-            m.insert(
-                "notice-skill-changes".into(),
-                p!("blocks", "notice-skill-changes"),
-            );
-            m.insert(
-                "notice-context-drift".into(),
-                p!("blocks", "notice-context-drift"),
-            );
-            m.insert("runtime-notices".into(), p!("blocks", "runtime-notices"));
-            m.insert("skill-input".into(), p!("blocks", "skill-input"));
             m
         },
         agents: {
@@ -144,7 +120,6 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
                 "chat-tool-image-continuation".into(),
                 p!("runtime", "chat-tool-image-continuation"),
             );
-            m.insert("handoff-context".into(), p!("runtime", "handoff-context"));
             m.insert(
                 "compaction-context".into(),
                 p!("runtime", "compaction-context"),
@@ -153,21 +128,11 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
                 "compaction-instruction".into(),
                 p!("runtime", "compaction-instruction"),
             );
-            m.insert(
-                "handoff-instruction".into(),
-                p!("runtime", "handoff-instruction"),
-            );
-            m.insert(
-                "notice-context-drift".into(),
-                p!("runtime", "notice-context-drift"),
-            );
-            m.insert("recovery".into(), p!("runtime", "recovery"));
             m
         },
         tools: {
             let mut m = BTreeMap::new();
             m.insert("ask-user".into(), p!("tools", "ask-user"));
-            m.insert("fetch-web".into(), p!("tools", "fetch-web"));
             m.insert("run-js".into(), p!("tools", "run-js"));
             m.insert("update-memory".into(), p!("tools", "update-memory"));
             m
@@ -206,10 +171,9 @@ fn load_or_fallback(
 fn load_subdir_map(
     base: &Path,
     subdir: &str,
-    builtins: &BTreeMap<String, PromptAsset>,
+    mut map: BTreeMap<String, PromptAsset>,
 ) -> crate::error::Result<BTreeMap<String, PromptAsset>> {
     let dir = base.join(subdir);
-    let mut map = builtins.clone();
     if dir.is_dir() {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -266,23 +230,23 @@ mod tests {
         assert!(!catalog.blocks["tool-guidance"].text.trim().is_empty());
         assert!(!catalog.memory["global"].text.trim().is_empty());
         assert!(!catalog.memory["project"].text.trim().is_empty());
-        assert!(catalog.tools["fetch-web"].path.ends_with("fetch-web.md"));
-        assert!(!catalog.tools["fetch-web"].text.trim().is_empty());
+        assert!(catalog.tools["run-js"].path.ends_with("run-js.md"));
+        assert!(!catalog.tools["run-js"].text.trim().is_empty());
         assert!(
-            catalog.runtime["handoff-context"]
+            catalog.runtime["compaction-context"]
+                .text
+                .contains("{{ checkpoint }}")
+        );
+        assert!(
+            catalog.runtime["compaction-instruction"]
                 .path
-                .ends_with("handoff-context.md")
-        );
-        assert!(!catalog.runtime["handoff-context"].text.trim().is_empty());
-        assert!(
-            catalog.runtime["handoff-context"]
-                .text
-                .contains("{{ handoff_summary }}")
+                .ends_with("compaction-instruction.md")
         );
         assert!(
-            catalog.runtime["recovery"]
+            !catalog.runtime["compaction-instruction"]
                 .text
-                .contains("<kuku_recovery_notice>")
+                .trim()
+                .is_empty()
         );
         assert!(catalog.system.hash.starts_with("sha256:"));
         assert!(catalog.memory["global"].hash.starts_with("sha256:"));
@@ -294,9 +258,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let custom_system = "<kuku_identity>Custom identity</kuku_identity>";
         std::fs::write(dir.path().join("system.md"), custom_system).unwrap();
+        let runtime = dir.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::write(
+            runtime.join("compaction-context.md"),
+            "Summary {{ checkpoint }}",
+        )
+        .unwrap();
 
         let catalog = PromptCatalog::load_from_dir(dir.path()).unwrap();
         assert_eq!(catalog.system.text, custom_system);
+        assert_eq!(
+            catalog
+                .render(
+                    "runtime/compaction-context.md",
+                    minijinja::context! { checkpoint => "kept" }
+                )
+                .unwrap(),
+            "Summary kept"
+        );
+        assert_eq!(
+            catalog.runtime["compaction-instruction"],
+            builtin_prompt_catalog().runtime["compaction-instruction"]
+        );
         assert!(
             catalog.blocks["project-policy"]
                 .text

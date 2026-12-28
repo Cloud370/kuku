@@ -2,7 +2,7 @@ use httpmock::prelude::{HttpMockRequest, MockServer, POST};
 use serde_json::{Value, json};
 
 use kuku::event::EventPayload;
-use kuku::{AgentStatus, JobStatus, OutputRead, Session, WorkspaceScriptFacts};
+use kuku::{AgentStatus, InputOutcome, JobStatus, OutputRead, Session, WorkspaceScriptFacts};
 
 use super::{
     ACKNOWLEDGED, AGENT, CALL, Fixture, command_args, committed, common, first_request,
@@ -116,10 +116,14 @@ return (await command.stdout.text()).repeat(2000);"#,
             panic!("expected a durable Job result");
         };
         let proof = terminal["record"]["delivery"]["text"].as_str().unwrap();
+        let delivery_id = terminal["record"]["delivery"]["command_id"]
+            .as_str()
+            .unwrap();
         let result = committed(&mut observer, |event| {
             matches!(event, EventPayload::ToolResult { tool_call_id, .. } if tool_call_id == CONTROL)
         }).await;
         let EventPayload::ToolResult {
+            turn,
             model_content,
             structured: Some(receipt),
             ..
@@ -188,11 +192,18 @@ return (await command.stdout.text()).repeat(2000);"#,
                 .is_some_and(|text| text.starts_with("<kuku_job_result id="))
         }));
         assert_eq!(0, session.agent(AGENT).unwrap().pending_inputs);
+        let delivery = session.receipt(delivery_id).unwrap().unwrap();
+        let outcome = InputOutcome::Completed {
+            turn,
+            output: Some(ACKNOWLEDGED.into()),
+        };
+        assert_eq!(outcome, session.input_outcome(&delivery).unwrap());
         session.close().await.unwrap();
         let mut options = fixture.options.clone();
         options.session_id = Some(session.id().into());
         let reopened = Session::open(options).await.unwrap();
         assert_eq!(0, reopened.agent(AGENT).unwrap().pending_inputs);
+        assert_eq!(outcome, reopened.input_outcome(&delivery).unwrap());
         assert_eq!(status, reopened.job(AGENT, "job-1").unwrap().status);
         if let Some(output) = saved_return {
             let last_byte = reopened
@@ -229,6 +240,60 @@ fn tool_response(id: &str, tool: &str, args: Value) -> String {
             "id":id,"type":"function","function":{"name":tool,"arguments":args.to_string()}
         }]},"finish_reason":"tool_calls"}]
     }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn job_notification_belongs_to_the_turn_that_consumed_it() {
+    let server = MockServer::start_async().await;
+    let route = "/later-job-control";
+    let fixture = Fixture::new(&server, route, 20_000);
+    let (_, answer) = super::model_fixture(&server, route, "run_command", command_args(true)).await;
+    let session = fixture.open().await;
+    submit(&session);
+    let launched = session.wait_for_agent(AGENT).await.unwrap();
+    assert_eq!(launched.status, AgentStatus::Idle);
+    assert_eq!(
+        session.job(AGENT, "job-1").unwrap().status,
+        JobStatus::Running
+    );
+    answer.delete_async().await;
+
+    let path = format!("{route}/chat/completions");
+    let matchers: [fn(&HttpMockRequest) -> bool; 2] =
+        [|r| !last_tool_is(r, CONTROL), |r| last_tool_is(r, CONTROL)];
+    let responses = [
+        tool_response(CONTROL, "cancel_job", json!({"job_id": "job-1"})),
+        common::openai_sse_response(json!({
+            "choices": [{"message": {"content": "Cancelled."}, "finish_reason": "stop"}]
+        })),
+    ];
+    for (matcher, response) in matchers.into_iter().zip(responses) {
+        server
+            .mock_async(|when, then| {
+                when.method(POST).path(&path).matches(matcher);
+                then.status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(response);
+            })
+            .await;
+    }
+    let task = session
+        .send(kuku::Input::new("cancel", AGENT, "Cancel the job."))
+        .unwrap();
+    let outcome = tokio::time::timeout(super::TEST_WAIT, session.wait_for_input(&task))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(&outcome, InputOutcome::Completed { turn, output }
+        if Some(*turn) != launched.turn && output.as_deref() == Some("Cancelled.")));
+    let notification = session.receipt("job-completion:job-1").unwrap().unwrap();
+    assert_eq!(outcome, session.input_outcome(&notification).unwrap());
+    session.close().await.unwrap();
+    let mut options = fixture.options.clone();
+    options.session_id = Some(session.id().into());
+    let reopened = Session::open(options).await.unwrap();
+    assert_eq!(outcome, reopened.input_outcome(&notification).unwrap());
+    reopened.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

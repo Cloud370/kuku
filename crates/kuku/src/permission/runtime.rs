@@ -66,6 +66,27 @@ impl ToolAuthorizer for TrustedLocal {
     }
 }
 
+/// Access actually authorized for one dispatch. An automatic allow cannot
+/// substitute for a host approval if the permission mode changes mid-call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchAccess {
+    Read,
+    Write,
+    ApprovedWrite,
+}
+
+impl DispatchAccess {
+    pub(crate) const REVOKED: &str = "the active permission mode no longer permits this action";
+
+    pub(crate) fn allowed(self, mode: PermissionMode) -> bool {
+        match mode {
+            PermissionMode::Full => true,
+            PermissionMode::Ask => self != Self::Write,
+            PermissionMode::ReadOnly => self == Self::Read,
+        }
+    }
+}
+
 pub(crate) enum ActionAuthorization {
     Allow,
     Deny {

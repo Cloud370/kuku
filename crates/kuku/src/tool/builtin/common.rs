@@ -37,6 +37,7 @@ pub(super) struct ResolvedPath {
 
 #[derive(Clone, Copy)]
 pub(crate) enum FileScope<'a> {
+    #[cfg(test)]
     Unprepared(&'a Path),
     Prepared(&'a Path),
 }
@@ -48,6 +49,7 @@ impl FileScope<'_> {
         resolver: fn(&Path, &str) -> Result<ResolvedPath, ToolResultEnvelope>,
     ) -> Result<ResolvedPath, ToolResultEnvelope> {
         match self {
+            #[cfg(test)]
             Self::Unprepared(workspace) => resolver(workspace, path),
             Self::Prepared(workspace) => {
                 let resolved = resolver(workspace, path)?;
@@ -487,7 +489,7 @@ mod tests {
         }
     }
 
-    fn snapshot_event(id: u64, turn: u64, conversation: Option<&str>, path: &Path) -> StoredEvent {
+    fn snapshot_event(id: u64, turn: u64, conversation: &str, path: &Path) -> StoredEvent {
         let mut event = stored_read_event(
             id,
             "1\talpha",
@@ -511,7 +513,7 @@ mod tests {
         } = &mut event.payload
         {
             *event_turn = turn;
-            *event_conversation = conversation.map(str::to_string);
+            *event_conversation = conversation.to_owned();
         }
         event
     }
@@ -621,8 +623,8 @@ mod tests {
         let path = dir.path().join("visible.txt");
         std::fs::write(&path, "alpha\n").unwrap();
         let path = path.canonicalize().unwrap();
-        let fresh = snapshot_event(17, 1, None, &path);
-        let mut stale = snapshot_event(18, 2, None, &path);
+        let fresh = snapshot_event(17, 1, "main", &path);
+        let mut stale = snapshot_event(18, 2, "main", &path);
         if let EventPayload::ToolResult {
             structured: Some(structured),
             ..
@@ -685,30 +687,27 @@ mod tests {
         let path = dir.path().join("visible.txt");
         std::fs::write(&path, "alpha\n").unwrap();
         let path = path.canonicalize().unwrap();
-        let snapshot = snapshot_event(1, 1, Some("review"), &path);
+        let snapshot = snapshot_event(1, 1, "review", &path);
 
         assert!(find_write_snapshot(&[snapshot], &path, false, Some("alpha")).is_none());
     }
 
     #[test]
-    fn compacted_snapshot_cannot_authorize_main_edit() {
+    fn rewound_snapshot_cannot_authorize_main_edit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("visible.txt");
         std::fs::write(&path, "alpha\n").unwrap();
         let path = path.canonicalize().unwrap();
-        let snapshot = snapshot_event(1, 1, None, &path);
-        let handoff = StoredEvent {
-            id: 2,
-            payload: EventPayload::Handoff {
-                turn: 1,
-                ts: "ts".to_string(),
-                request_id: "request_2".to_string(),
-                summary: "continue".to_string(),
-                keep_turns: 0,
-            },
+        let snapshot = snapshot_event(2, 1, "main", &path);
+        let rewind = StoredEvent {
+            id: 3,
+            payload: EventPayload::Unknown(serde_json::json!({
+                "kind": "runtime.operation",
+                "record": {"operation":"message_rewind", "address":"main", "target_event_id":1}
+            })),
         };
 
-        assert!(find_write_snapshot(&[snapshot, handoff], &path, false, Some("alpha")).is_none());
+        assert!(find_write_snapshot(&[snapshot, rewind], &path, false, Some("alpha")).is_none());
     }
 
     #[test]
@@ -717,12 +716,11 @@ mod tests {
         let path = dir.path().join("visible.txt");
         std::fs::write(&path, "alpha\n").unwrap();
         let path = path.canonicalize().unwrap();
-        let implicit_main = snapshot_event(1, 1, None, &path);
-        let explicit_main = snapshot_event(2, 1, Some("main"), &path);
+        let first_read = snapshot_event(1, 1, "main", &path);
+        let second_read = snapshot_event(2, 1, "main", &path);
 
         let snapshot =
-            find_write_snapshot(&[implicit_main, explicit_main], &path, false, Some("alpha"))
-                .unwrap();
+            find_write_snapshot(&[first_read, second_read], &path, false, Some("alpha")).unwrap();
 
         assert_eq!(snapshot.event_id, 2);
     }
@@ -733,7 +731,7 @@ mod tests {
         let path = dir.path().join("observed.txt");
         std::fs::write(&path, "alpha\n").unwrap();
         let path = path.canonicalize().unwrap();
-        let mut read = snapshot_event(1, 1, None, &path);
+        let mut read = snapshot_event(1, 1, "main", &path);
         if let EventPayload::ToolResult {
             structured: Some(structured),
             ..

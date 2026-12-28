@@ -15,22 +15,22 @@ use crate::provider::cost::RequestPricing;
 use crate::provider::types::{
     PreparedProviderRequest, ProviderCorrelation, ProviderReport, ProviderUsage, ResolvedProvider,
 };
-use crate::query::frozen::ContextCommit;
+use crate::query::frozen::{ContextCommit, PreparedContext};
 use crate::query::helpers::now_timestamp;
 use crate::query::request::OwnedRequestBase;
-use crate::query::types::{PendingRun, StreamGeneration};
+use crate::query::types::{StreamGeneration, TurnState};
 
 use super::dispatch::prepare_request;
 
 const COMPACTION_RELIEF_TOKENS: u32 = 512;
 const MIN_RETRY_MATERIAL_TOKENS: u32 = 512;
+const EXCERPT_BYTES: [usize; 3] = [4096, 1024, 256];
 
 pub(super) enum Outcome {
     Keep,
     Failed,
     Replace(Box<PreparedProviderRequest>),
     Cancelled,
-    NewInput,
 }
 
 #[derive(Clone, Copy)]
@@ -42,20 +42,14 @@ pub(super) enum Trigger<'a> {
 }
 
 pub(super) fn needed(
-    pending: &PendingRun,
-    context: &ContextCommit,
+    pending: &TurnState,
+    context: &PreparedContext,
     resolved: &ResolvedProvider,
 ) -> bool {
-    let handoff = pending.config.handoff();
-    let budget = pending
-        .request_base
-        .as_ref()
-        .expect("prepared task request")
-        .context_headroom(resolved)
-        .input_budget();
-    handoff.enabled
-        && budget > 0
-        && context.estimated_input_tokens >= pressure_threshold(budget, handoff.threshold)
+    let budget = context.request.context_headroom(resolved).input_budget();
+    budget > 0
+        && context.commit.estimated_input_tokens
+            >= pressure_threshold(budget, pending.config.handoff().threshold)
 }
 
 fn pressure_threshold(budget: u32, threshold: f64) -> u32 {
@@ -63,8 +57,8 @@ fn pressure_threshold(budget: u32, threshold: f64) -> u32 {
 }
 
 pub(super) async fn compact(
-    pending: &mut PendingRun,
-    context: &mut ContextCommit,
+    pending: &mut TurnState,
+    selection: &mut PreparedContext,
     resolved: &ResolvedProvider,
     correlation: &ProviderCorrelation,
     before_bytes: Option<usize>,
@@ -76,19 +70,15 @@ pub(super) async fn compact(
         Trigger::ProviderOverflow { rejected_request } => Some(rejected_request),
         _ => None,
     };
-    let wire_limit = pending.query.runtime_limits.max_request_bytes;
-    let task = pending
-        .request_base
-        .as_ref()
-        .expect("prepared task request");
+    let wire_limit = pending.session.inner.options.limits.max_request_bytes;
+    let PreparedContext {
+        request: task,
+        commit: context,
+    } = selection;
     if !context.can_checkpoint() {
         return Ok(Outcome::Keep);
     }
-    let execution = pending
-        .query
-        .runtime_execution
-        .expect("compaction belongs to an execution");
-    let session = super::runtime_session(pending, execution)?;
+    let (session, execution) = (pending.session.clone(), pending.execution);
     let agent = pending.conversation.as_str().to_owned();
     let input_turns = if closed_turn {
         None
@@ -97,8 +87,8 @@ pub(super) async fn compact(
         turns.insert(pending.turn);
         Some(turns)
     };
-    let retained = context.retained_at_checkpoint(input_turns.as_ref());
-    let can_admit_input = manual || !task.has_current_images();
+    let (retained, source_end) =
+        context.retained_at_checkpoint(pending, input_turns.as_ref(), manual)?;
     let headroom = task.context_headroom(resolved);
     let context_limit = headroom.total_budget();
     let budget = headroom.input_budget();
@@ -151,16 +141,42 @@ pub(super) async fn compact(
     let instruction = format!("{instruction}{running_jobs}");
     let mut candidate = context.clone();
     let mut next = task.clone();
-    candidate.record_checkpoint_files(pending, &retained)?;
+    candidate.record_checkpoint_files(pending, source_end)?;
     let empty_checkpoint = task.render_checkpoint(&candidate.summary_with_files(&running_jobs))?;
-    candidate.apply_checkpoint(&mut next, pending.turn, empty_checkpoint, &retained);
-    let minimum_input = next.estimated_input_tokens();
-    if minimum_input > budget || before_tokens.saturating_sub(minimum_input) < minimum_savings {
-        return Ok(Outcome::Keep);
+    candidate.apply_checkpoint(
+        &mut next,
+        pending.turn,
+        empty_checkpoint,
+        &retained,
+        source_end,
+    );
+    candidate.restore_selected_skills(pending, &mut next)?;
+    let fits_tokens =
+        |tokens| tokens <= budget && before_tokens.saturating_sub(tokens) >= minimum_savings;
+    let fits_bytes = |bytes| {
+        wire_limit.is_none_or(|limit| bytes <= limit)
+            && (rejected_request.is_none() || before_bytes.is_none_or(|before| bytes < before))
+    };
+    // Prefer an unchanged pending batch. Soft pressure can wait for the task
+    // model to consume it. A hard limit may require a bounded result preview.
+    let turn = pending.turn;
+    let mut limits = EXCERPT_BYTES.into_iter();
+    let mut reduce = |candidate: &mut ContextCommit, next: &mut OwnedRequestBase| {
+        !manual
+            && !pressure
+            && limits.any(|limit| candidate.limit_pending_results(next, turn, limit))
+    };
+    while !fits_tokens(next.estimated_input_tokens())
+        || (matches!(trigger, Trigger::RequestBytes)
+            && !prepare_request(pending, resolved, correlation, &next)
+                .is_ok_and(|request| fits_bytes(request.body.as_bytes().len())))
+    {
+        if !reduce(&mut candidate, &mut next) {
+            return Ok(Outcome::Keep);
+        }
     }
 
     let prepared = {
-        let source = context.checkpoint_source(pending.turn);
         let max_summary_input = if rejected_request.is_some() {
             context_limit.min(before_tokens.saturating_sub((before_tokens / 32).max(1)))
         } else {
@@ -177,13 +193,21 @@ pub(super) async fn compact(
                 .is_none_or(|limit| prepared.body.as_bytes().len() <= limit)
                 .then_some(prepared)
         };
-        let warm = task.checkpoint_request(source, instruction.clone(), true);
-        match prepare_summary(warm) {
+        // Adding an instruction cannot make a provider-rejected request smaller.
+        let warm = rejected_request.is_none().then(|| {
+            task.checkpoint_request(
+                task.request().history[..source_end].to_vec(),
+                instruction.clone(),
+                true,
+            )
+        });
+        match warm.and_then(&prepare_summary) {
             Some(prepared) => prepared,
             None => {
                 let Some(prepared) = prepare_isolated_summary(
                     task,
                     context,
+                    source_end,
                     &retained,
                     &instruction,
                     prepare_summary,
@@ -206,7 +230,12 @@ pub(super) async fn compact(
         )
     };
     super::require_runtime_execution(pending)?;
-    if !crate::query::budget::try_reserve_compaction(&pending.query, manual) {
+    if !pending
+        .session
+        .inner
+        .model_budget
+        .try_reserve_compaction(manual)
+    {
         return Ok(Outcome::Keep);
     }
     let started = Instant::now();
@@ -227,10 +256,10 @@ pub(super) async fn compact(
         "request_hash":format!("{:x}", Sha256::digest(prepared.body.as_bytes())),
     }))])?;
     let mut summary = Summary::default();
-    let cancellation = pending.cancel_token.clone();
+    let mut cancellation = pending.stop.clone();
     let completed = tokio::select! {
         biased;
-        _ = cancellation.notified() => false,
+        _ = cancellation.wait_for(Option::is_some) => false,
         _ = async {
             let stream = crate::query::adapters::model_stream(pending, &request_id, resolved, &prepared, None).await;
             match stream {
@@ -239,15 +268,6 @@ pub(super) async fn compact(
             }
         } => true,
     };
-    let waiting_for_input = completed
-        && can_admit_input
-        && session.has_admissible_step_input(
-            &agent,
-            pending
-                .skill_registry
-                .as_ref()
-                .map_or(&[], |registry| registry.names()),
-        )?;
     pending.model_request_count += 1;
     let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     let generation_us = if completed && summary.end {
@@ -277,25 +297,30 @@ pub(super) async fn compact(
         "stop_reason":summary.stop.as_ref(),
     });
     let mut record_too_large = false;
-    if completed && !waiting_for_input && summary.usable() {
+    // A queued delivery cannot invalidate this frozen Step. The next admission
+    // boundary will see it unless the sender withdraws it in the meantime.
+    if completed && summary.usable() {
         let text = format!("{}{running_jobs}", summary.text.trim());
         let summary_with_files = candidate.summary_with_files(&text);
         let text = next.render_checkpoint(&summary_with_files)?;
         candidate.fill_checkpoint(&mut next, pending.turn, text);
-        candidate.restore_selected_skills(pending, &mut next)?;
-        if let Ok(body) = prepare_request(pending, resolved, correlation, &next) {
-            let bytes = body.body.as_bytes().len();
+        loop {
             let after_tokens = next.estimated_input_tokens();
-            if wire_limit.is_none_or(|limit| bytes <= limit)
-                && after_tokens <= budget
-                && before_tokens.saturating_sub(after_tokens) >= minimum_savings
+            if fits_tokens(after_tokens)
+                && let Ok(body) = prepare_request(pending, resolved, correlation, &next)
+                && fits_bytes(body.body.as_bytes().len())
             {
+                let bytes = body.body.as_bytes().len();
                 let mut confirmation = finish.clone();
                 confirmation["elapsed_ms"] = u64::try_from(started.elapsed().as_millis())
                     .unwrap_or(u64::MAX)
                     .into();
                 confirmation["status"] = "completed".into();
-                confirmation["url"] = json!(prepared.url);
+                confirmation["url"] = crate::config::journal_url(
+                    &prepared.url,
+                    resolved.options.endpoint_url.is_some(),
+                )
+                .into();
                 confirmation["after_bytes"] = bytes.into();
                 confirmation["estimated_input_tokens_after"] = after_tokens.into();
                 if let Some(tokens) = summary.usage.as_ref().and_then(|usage| usage.output_tokens) {
@@ -308,10 +333,13 @@ pub(super) async fn compact(
                         candidate.estimated_input_tokens = after_tokens;
                         *context = candidate;
                         pending.failed_compaction = None;
-                        pending.request_base = Some(next);
+                        *task = next;
                         return Ok(Outcome::Replace(Box::new(body)));
                     }
-                    Ok(false) => record_too_large = true,
+                    Ok(false) => {
+                        record_too_large = true;
+                        break;
+                    }
                     Err(crate::Error::ExecutionNotActive(current)) if current == execution => {
                         finish["status"] = "cancelled".into();
                         session.commit_compaction_accounting(
@@ -324,16 +352,13 @@ pub(super) async fn compact(
                     Err(error) => return Err(error),
                 }
             }
+            if !reduce(&mut candidate, &mut next) {
+                break;
+            }
         }
     }
     let (outcome, status, reason) = if !completed {
         (Outcome::Cancelled, "cancelled", None)
-    } else if waiting_for_input {
-        (
-            Outcome::NewInput,
-            "interrupted",
-            Some("New input arrived".into()),
-        )
     } else {
         let reason = if record_too_large {
             "The checkpoint exceeds the Session journal record limit".into()
@@ -363,11 +388,12 @@ pub(super) async fn compact(
 fn prepare_isolated_summary(
     task: &OwnedRequestBase,
     context: &ContextCommit,
+    source_end: usize,
     retained: &HashSet<usize>,
     instruction: &str,
     prepare: impl Fn(OwnedRequestBase) -> Option<PreparedProviderRequest>,
 ) -> Result<Option<PreparedProviderRequest>> {
-    let mut active_goal = context.checkpoint_active_goal(retained);
+    let mut active_goal = context.checkpoint_active_goal(source_end, retained);
     if !active_goal.is_empty() {
         active_goal = format!("<active_input_excerpt>\n{active_goal}\n</active_input_excerpt>\n\n");
     }
@@ -379,12 +405,12 @@ fn prepare_isolated_summary(
             false,
         ))
     };
-    let mut evidence = context.checkpoint_evidence(retained, None);
-    for limit in [4096, 1024, 256] {
+    let mut evidence = context.checkpoint_evidence(source_end, retained, None);
+    for limit in EXCERPT_BYTES {
         if let Some(prepared) = attempt(serde_json::to_string(&evidence)?) {
             return Ok(Some(prepared));
         }
-        evidence = context.checkpoint_evidence(retained, Some(limit));
+        evidence = context.checkpoint_evidence(source_end, retained, Some(limit));
     }
     if let Some(prepared) = attempt(serde_json::to_string(&evidence)?) {
         return Ok(Some(prepared));

@@ -19,30 +19,24 @@ use super::types::{PreparedProviderRequest, ProviderFailure, ProviderRequest, Re
 const TRUNCATED_STREAM_MESSAGE: &str = "provider stream ended before [DONE]";
 
 #[cfg(test)]
-pub(crate) fn render_body(request: &ProviderRequest<'_>) -> crate::error::Result<Value> {
+pub(crate) fn render_body(request: &ProviderRequest<'_>) -> Value {
     render_body_with_images(request, None)
 }
 
 pub(super) fn render_body_with_images(
     request: &ProviderRequest<'_>,
     mut images: Option<&mut ImageTargets>,
-) -> crate::error::Result<Value> {
-    let has_tools = !request.assembly.tools.is_empty();
+) -> Value {
+    let has_tools = !request.tools.is_empty();
     let mut messages = vec![json!({
         "role": "system",
-        "content": request.assembly.system_prompt,
+        "content": request.system_prompt,
     })];
-    for message in &request.assembly.prelude_messages {
+    for message in request.prelude_messages {
         let offset = messages.len();
         messages.extend(convert_user_message(message, offset, images.as_deref_mut()));
     }
-    if let Some(content) = request.render_handoff()? {
-        messages.push(json!({
-            "role": "user",
-            "content": content,
-        }));
-    }
-    for (index, message) in request.assembly.history.iter().enumerate() {
+    for (index, message) in request.history.iter().enumerate() {
         let offset = messages.len();
         if let Some(images) = images.as_deref_mut()
             && images.current_user_index == Some(index)
@@ -60,43 +54,14 @@ pub(super) fn render_body_with_images(
     let mut body = json!({
         "model": request.model,
         "messages": messages,
-        "stream": false,
     });
 
     if let Some(max_tokens) = request.max_output_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
-    if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
-    }
-    if request.think_level != crate::config::ThinkLevel::Off {
-        let effort = match request.think_level.as_str() {
-            "low" => request
-                .thinking
-                .low
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or("low"),
-            "medium" => request
-                .thinking
-                .medium
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or("medium"),
-            "high" => request
-                .thinking
-                .high
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or("xhigh"),
-            _ => "medium",
-        };
-        body["reasoning_effort"] = json!(effort);
-    }
     if has_tools {
         body["tools"] = json!(
             request
-                .assembly
                 .tools
                 .iter()
                 .map(|schema| {
@@ -113,7 +78,7 @@ pub(super) fn render_body_with_images(
         );
     }
 
-    Ok(body)
+    body
 }
 
 fn convert_user_message(

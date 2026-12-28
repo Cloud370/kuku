@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::memory::{MemoryMode, MemoryRequest, MemoryScope, MemoryStatus, MemoryUpdate};
-use crate::query::types::{PendingRun, QueuedToolCall};
+use crate::query::types::{QueuedToolCall, TurnState};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Error, Result, Session};
 
@@ -54,13 +54,14 @@ fn summary(request: &MemoryRequest) -> String {
     format!("{verb} {scope} memory · {action}")
 }
 
-pub(super) async fn prepare(pending: &mut PendingRun, queued: &mut QueuedToolCall) -> Result<()> {
+pub(super) async fn prepare(pending: &mut TurnState, queued: &mut QueuedToolCall) -> Result<()> {
     let args = &mut queued.tool_call.args;
     let mut request = request(args)?;
-    let mode = super::runtime_session(pending)?
+    let mode = pending
+        .session
         .check_memory_write(
             pending.conversation.as_str(),
-            pending.query.runtime_execution.expect("session execution"),
+            pending.execution,
             pending.turn,
             &request,
         )
@@ -75,14 +76,14 @@ pub(super) async fn prepare(pending: &mut PendingRun, queued: &mut QueuedToolCal
 
 pub(super) async fn execute(
     session: &Session,
-    pending: &mut PendingRun,
+    pending: &mut TurnState,
     tool_call_id: &str,
     args: &Value,
 ) -> Result<ToolResultEnvelope> {
     let update = session
         .update_memory(
             pending.conversation.as_str(),
-            pending.query.runtime_execution.expect("session execution"),
+            pending.execution,
             pending.turn,
             tool_call_id,
             request(args)?,

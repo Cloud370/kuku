@@ -6,6 +6,7 @@ mod controls;
 mod creation;
 mod delegation;
 mod driver;
+mod harness;
 mod history;
 mod jobs;
 mod media;
@@ -27,7 +28,7 @@ mod workspace_host;
 pub(crate) use workspace_host::WorkspaceWorkerPermit;
 pub use workspace_host::{WorkspaceExecutionHost, WorkspaceExecutionMetrics};
 
-pub(crate) use boundary::StepWait;
+pub(crate) use boundary::{Admission, StepWait};
 pub(crate) use jobs::{JobControl, JobRequest};
 pub(crate) use observe::ToolIoObserver;
 pub(crate) use questions::{AskUser, TextBoundary};
@@ -38,11 +39,12 @@ pub(crate) use values::OutputSelector;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 
+use crate::context::runtime::ContextCursor;
 use crate::event::store::JournalSummary;
 use crate::event::{EventStore, StoredEvent};
 use crate::execution::OutputReference;
@@ -52,10 +54,15 @@ use crate::{Error, Result};
 pub use crate::tool::builtin::run_command::output::{
     OutputChunk, OutputRead, OutputSegment, OutputStream,
 };
+pub use harness::{
+    Action, BatchDecision, CompletedCall, DefaultHarness, Delegation, DelegationReply, Harness,
+    ProposedCall, Turn,
+};
 pub use history::{
     FileRewindChange, FileRewindPreview, MessageRewind, SessionHistory, UserMessagePreview,
 };
 pub use observe::{Observation, ReplyPreview, ReplyPreviews, SessionObserver};
+pub use receipts::InputOutcome;
 pub use turns::{HistoryPoint, TurnIndex};
 pub use types::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning,
@@ -83,14 +90,13 @@ enum CloseFailure {
 
 pub(crate) struct SessionInner {
     id: String,
-    options: SessionOptions,
-    permission_mode: RwLock<PermissionMode>,
+    pub(crate) options: SessionOptions,
     script_permission_replies: Mutex<HashMap<String, script_permissions::ScriptWaiter>>,
     events_path: PathBuf,
     writer: Mutex<Option<EventStore>>,
     state: Mutex<State>,
     startup: Mutex<crate::context::runtime::StartupCache>,
-    last_durable_skill_catalog: Mutex<Option<String>>,
+    recent_context: Mutex<Option<(u64, Box<ContextCursor>)>>,
     memory: Mutex<()>,
     value_writes: tokio::sync::Mutex<()>,
     workers: Mutex<HashMap<u64, Worker>>,
@@ -99,11 +105,37 @@ pub(crate) struct SessionInner {
     foreground_output_failures: Mutex<BTreeMap<String, String>>,
     journal_failure: OnceLock<String>,
     live: broadcast::Sender<observe::LiveObservation>,
-    model_capacity: Arc<Semaphore>,
-    tool_adapters: Arc<std::collections::BTreeMap<String, crate::adapter::RegisteredTool>>,
-    model_request_budget: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) model_capacity: Arc<Semaphore>,
+    pub(crate) tool_adapters: std::collections::BTreeMap<String, crate::adapter::RegisteredTool>,
+    pub(crate) model_budget: crate::query::ModelBudget,
     lease: Mutex<Option<SessionLease>>,
     close_result: Mutex<Option<watch::Receiver<CloseOutcome>>>,
+}
+
+impl SessionInner {
+    pub(crate) fn remember_context(&self, turn: u64, cursor: Box<ContextCursor>) {
+        if let Some(cursor) = cursor.into_recent(turn) {
+            let displaced = self.recent_context.lock().unwrap().replace((turn, cursor));
+            drop(displaced);
+        }
+    }
+
+    pub(crate) fn take_recent_context(
+        &self,
+        address: &str,
+        turn: u64,
+    ) -> Option<Box<ContextCursor>> {
+        let (previous, cursor) = self.recent_context.lock().unwrap().take()?;
+        // Delivery hands the cursor back before the driver settles. Only a
+        // successful, immediately preceding Turn of this Agent can supply it.
+        let reusable = {
+            let state = self.state.lock().unwrap();
+            let end = state.turns.end_event_id(address, previous)?;
+            state.turns.previous(address, turn) == Some(previous)
+                && state.turns.can_continue_after(address, end) == Some(previous)
+        };
+        reusable.then_some(cursor)
+    }
 }
 
 struct SessionLease(PathBuf);
@@ -125,6 +157,10 @@ impl Drop for SessionLease {
     fn drop(&mut self) {
         session_leases().lock().unwrap().remove(&self.0);
     }
+}
+
+pub(super) fn is_open(events_path: &Path) -> bool {
+    session_leases().lock().unwrap().contains(events_path)
 }
 
 fn session_leases() -> &'static Mutex<HashSet<PathBuf>> {
@@ -186,7 +222,7 @@ impl Session {
         creation: Option<(Command, AgentConfig, bool)>,
     ) -> Result<Self> {
         options.limits.validate()?;
-        let tool_adapters = Arc::new(selection::register_tools(&options)?);
+        let tool_adapters = selection::register_tools(&options)?;
         options.workspace = std::fs::canonicalize(&options.workspace)
             .map_err(|_| Error::InvalidWorkspacePath(options.workspace.display().to_string()))?;
         crate::util::fs_sync::create_dir_all(&options.data_dir)?;
@@ -204,7 +240,7 @@ impl Session {
         }
         let lease = SessionLease::acquire(events_path.clone())?;
         let output_dir = retention::output_dir(&events_path)?;
-        let (mut writer, checkpoint) = recovery::open(
+        let (mut writer, checkpoint, pending) = recovery::open(
             &events_path,
             &output_dir,
             &id,
@@ -224,6 +260,7 @@ impl Session {
             options.prompts_dir.as_deref(),
             &options.config.default_model,
         )?;
+        pending.recover(&events_path, &mut writer, &mut state)?;
         if let Some(default_model) = &state.default_model {
             options.config.default_model.clone_from(default_model);
         }
@@ -233,6 +270,7 @@ impl Session {
         usage::recover_compaction(&mut writer, &mut state)?;
         state.mark_interrupted();
         state.read_memory_modes(&options);
+        state.permission_mode = options.permission_mode;
         state.outputs.collect(
             &output_dir,
             options.limits.output_retention_secs,
@@ -240,21 +278,17 @@ impl Session {
         )?;
         let (live, _) = broadcast::channel(options.limits.observation_capacity);
         let model_capacity = Arc::new(Semaphore::new(options.limits.max_model_requests));
-        let model_request_budget = options
-            .limits
-            .max_requests_per_open
-            .map(|limit| Arc::new(std::sync::atomic::AtomicU64::new(limit)));
+        let model_budget = crate::query::ModelBudget::new(options.limits.max_requests_per_open);
         let session = Self {
             inner: Arc::new(SessionInner {
                 id,
-                permission_mode: RwLock::new(options.permission_mode),
                 script_permission_replies: Mutex::new(HashMap::new()),
                 options,
                 events_path,
                 writer: Mutex::new(Some(writer)),
                 state: Mutex::new(state),
                 startup: Mutex::new(startup),
-                last_durable_skill_catalog: Mutex::new(None),
+                recent_context: Mutex::new(None),
                 memory: Mutex::new(()),
                 value_writes: tokio::sync::Mutex::new(()),
                 workers: Mutex::new(HashMap::new()),
@@ -265,7 +299,7 @@ impl Session {
                 live,
                 model_capacity,
                 tool_adapters,
-                model_request_budget,
+                model_budget,
                 lease: Mutex::new(Some(lease)),
                 close_result: Mutex::new(None),
             }),
@@ -287,6 +321,7 @@ impl Session {
                 )?;
             }
         }
+        session.recover_terminal_turns()?;
         Ok(session)
     }
 
@@ -300,13 +335,38 @@ impl Session {
 
     pub(crate) fn persist_skill_catalog(
         &self,
+        address: &str,
+        execution: u64,
+        turn: u64,
+        ts: String,
         registry: &crate::skill::registry::SkillRegistry,
     ) -> Result<String> {
-        crate::skill::session::persist_catalog(
-            &self.inner.options.data_dir,
-            registry,
-            Some(&self.inner.last_durable_skill_catalog),
-        )
+        let data = serde_json::to_string(registry)?;
+        let catalog_id = crate::skill::session::catalog_id(&data);
+        // Serialize the lookup and publication with every Agent's other commits.
+        let mut state = self.inner.state.lock().unwrap();
+        self.executing_agent(&state, address, execution)?;
+        let known = self
+            .inner
+            .writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|writer| writer.has_skill_catalog(&catalog_id));
+        let mut facts = if known {
+            Vec::new()
+        } else {
+            crate::skill::session::catalog_chunks(&data)
+        };
+        drop(data);
+        facts.push(crate::event::EventPayload::ContextSkills {
+            conversation: address.into(),
+            turn,
+            ts,
+            catalog_id: catalog_id.clone(),
+        });
+        self.append_execution_facts(&mut state, |_| Ok(facts))?;
+        Ok(catalog_id)
     }
 
     pub(crate) fn workspace_execution_host(&self) -> WorkspaceExecutionHost {
@@ -315,12 +375,12 @@ impl Session {
 
     /// Return the permission mode used for the next tool action.
     pub fn permission_mode(&self) -> PermissionMode {
-        *self.inner.permission_mode.read().unwrap()
+        self.inner.state.lock().unwrap().permission_mode
     }
 
     /// Apply a mode to future tool actions in the open Session.
     pub fn set_permission_mode(&self, mode: PermissionMode) {
-        *self.inner.permission_mode.write().unwrap() = mode;
+        self.inner.state.lock().unwrap().permission_mode = mode;
     }
 
     /// Return the stable identity used when reopening this session.
@@ -357,6 +417,7 @@ impl Session {
         self.commit(
             &mut state,
             Record::AgentCreated {
+                external_harness: self.inner.options.harnesses.contains_key(address),
                 task: None,
                 command_id: command_id.into(),
                 fingerprint: digest,
@@ -547,6 +608,7 @@ impl Session {
                 self.commit(
                     &mut state,
                     Record::AgentCreated {
+                        external_harness: self.inner.options.harnesses.contains_key(&target),
                         command_id: command_id.clone(),
                         fingerprint: digest,
                         address: target.clone(),
@@ -597,13 +659,8 @@ impl Session {
         self.validate_steering_skill(state.agent(&target)?, &input)?;
         let key = input.command_id.clone();
         let record = if let Some(target_event_id) = original_message {
-            let store = EventStore::open(self.events_path())?;
-            let (after, controls) = store.rewind_facts(&target, target_event_id)?;
-            let visible = crate::context::revert::RewindVisibility::new(&controls);
-            let target_turn =
-                controls::rewind_target(&store, &target, target_event_id, None, &visible)?;
-            let (removed_input_ids, abandoned_turn) =
-                self.validate_message_rewind(&state, &target, after, target_event_id, &visible)?;
+            let (target_turn, removed_input_ids, abandoned_turn) =
+                self.validate_message_rewind(&state, &target, target_event_id, None)?;
             Record::MessageRewind {
                 command: record::Command {
                     command_id: key.clone(),
@@ -1075,6 +1132,7 @@ impl Session {
             reviews.sort_unstable();
             (writer, reviews)
         };
+        self.inner.recent_context.lock().unwrap().take();
         if failure.is_none() {
             let output_failures = self.inner.foreground_output_failures.lock().unwrap();
             if let Some(error) = output_failures.values().next() {
@@ -1143,6 +1201,26 @@ impl Session {
     }
 
     fn commit(&self, state: &mut State, record: Record) -> Result<u64> {
+        let (id, wake) = self.append_record(state, record)?;
+        let options = &self.inner.options;
+        if !state.closing && !state.closed && options.delegation_activation == Activation::Wake {
+            for recipient in wake {
+                let agent = state.agent(&recipient)?;
+                // A settlement may only activate a reply it just delivered.
+                if agent.wake_on_result
+                    && agent
+                        .pending_wake(Some(options))
+                        .is_some_and(|receipt| receipt.event_id == id)
+                {
+                    self.schedule_locked(state, &recipient)?;
+                }
+            }
+        }
+        Ok(id)
+    }
+
+    // Opening a journal uses the same reducer without scheduling the recipients.
+    fn append_record(&self, state: &mut State, record: Record) -> Result<(u64, Vec<String>)> {
         self.ensure_journal_healthy()?;
         let mut guard = self.inner.writer.lock().unwrap();
         let writer = guard
@@ -1163,13 +1241,7 @@ impl Session {
                 writer.changed().notify_waiters();
                 failure
             })?;
-        drop(guard);
-        if !state.closing && !state.closed {
-            for recipient in wake {
-                self.schedule_locked(state, &recipient)?;
-            }
-        }
-        Ok(event.id)
+        Ok((event.id, wake))
     }
 }
 
@@ -1203,8 +1275,6 @@ fn reduce_event(
     if let Some(record) = record {
         state.reduce_stored(&event, record)?;
     }
-    state.observe_inline(&event.payload);
-    state.observe_script_dispatch(&event.payload);
-    job_replay.observe(state, &event)?;
-    usage::reduce_model_fact(state, &event)
+    usage::reduce_execution_fact(state, &event)?;
+    job_replay.observe(state, &event)
 }

@@ -231,7 +231,7 @@ async fn save_links_the_user_event_and_undo_blocks_repeat_calls_and_replay() {
     fs::create_dir(&presets).unwrap();
     fs::write(
         presets.join("reporter.md"),
-        "---\ntool_profile: read_write\n---\nPrepare reports.",
+        "---\ntools: [update_memory]\n---\nPrepare reports.",
     )
     .unwrap();
     f.options

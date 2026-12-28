@@ -905,7 +905,11 @@ mod tests {
                 turn: id,
                 text: text.into(),
                 source: kuku::InputSource::User,
-                delivery: None,
+                delivery: kuku::event::types::MessageDelivery {
+                    command_id: "input".into(),
+                    steering: false,
+                    values: Vec::new(),
+                },
                 images: Vec::new(),
             },
         }

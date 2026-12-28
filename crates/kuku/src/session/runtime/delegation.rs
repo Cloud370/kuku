@@ -22,6 +22,63 @@ pub(super) struct DelegatedPreview {
 }
 
 impl Session {
+    /// Return the Agent addresses in each live delegation tree with at least
+    /// one active worker. Hosts can share one execution slot within a group.
+    /// An assignment counts only while both ends identify the same request.
+    /// A queued task behind other work never joins the current group.
+    pub fn active_execution_groups(&self) -> Vec<Vec<String>> {
+        let state = self.inner.state.lock().unwrap();
+        let mut children = std::collections::HashMap::<&str, Vec<&str>>::new();
+        let mut roots = Vec::new();
+        for (address, agent) in &state.agents {
+            let parent = agent
+                .snapshot
+                .assignment
+                .as_ref()
+                .map(|task| (&task.sender, &task.request))
+                .or_else(|| {
+                    // The worker owns the head delivery from scheduling up to
+                    // first admission. Nothing later in the inbox is assigned.
+                    if agent.active_epoch.is_none() || agent.continuing_turn() {
+                        return None;
+                    }
+                    match &agent.inbox.front()?.input.source {
+                        InputSource::Delegation { agent, request } => Some((agent, request)),
+                        _ => None,
+                    }
+                });
+            if let Some((sender, request)) = parent
+                && state
+                    .agents
+                    .get(sender)
+                    .and_then(|a| a.snapshot.pending_delegations.get(request))
+                    == Some(address)
+            {
+                children.entry(sender).or_default().push(address);
+            } else {
+                roots.push(address.as_str());
+            }
+        }
+        let mut groups = Vec::new();
+        for root in roots {
+            let mut group = vec![root];
+            let mut running = false;
+            let mut index = 0;
+            while index < group.len() {
+                let address = group[index];
+                running |= state.agents[address].active_epoch.is_some();
+                if let Some(children) = children.remove(address) {
+                    group.extend(children);
+                }
+                index += 1;
+            }
+            if running {
+                groups.push(group.into_iter().map(str::to_owned).collect());
+            }
+        }
+        groups
+    }
+
     pub(crate) fn delegate_from_tool(
         &self,
         input: Input,
@@ -163,6 +220,13 @@ impl DelegatedPreview {
 }
 
 impl State {
+    fn awaits_result(&self, assignment: &AgentAssignment, recipient: &str) -> bool {
+        self.agents
+            .get(&assignment.sender)
+            .and_then(|sender| sender.snapshot.pending_delegations.get(&assignment.request))
+            .is_some_and(|target| target == recipient)
+    }
+
     pub(super) fn settle_delegations(
         &mut self,
         event: u64,
@@ -243,6 +307,9 @@ impl State {
                         sender: agent.clone(),
                         request: request.clone(),
                     };
+                    if !self.awaits_result(&assignment, address) {
+                        return Ok(wake);
+                    }
                     let input = assignment.result(
                         address,
                         DelegationStatus::Withdrawn,
@@ -256,8 +323,34 @@ impl State {
             _ => return Ok(wake),
         };
         let owner = self.agent_mut(address)?;
-        if status != DelegationStatus::Completed {
+        // Closing the originating Turn releases optional dependencies. A child
+        // keeps its own durable result even when its sender has already moved on.
+        owner.waiting_for = None;
+        // An interrupt or history switch retires requests here. A later
+        // cancellation or settlement cannot recreate a cleared dependency.
+        let keep_stopped = matches!(
+            record,
+            Record::AgentStopped {
+                mode: StopMode::Cancel,
+                ..
+            } | Record::TurnSettled {
+                status: AgentStatus::Stopped,
+                ..
+            }
+        );
+        if !keep_stopped {
             owner.snapshot.pending_delegations.clear();
+        }
+        let mut released = Vec::new();
+        owner.inbox.retain(|entry| {
+            if !keep_stopped && matches!(entry.input.source, InputSource::Result { .. }) {
+                released.push(entry.input.command_id.clone());
+                return false;
+            }
+            true
+        });
+        if !released.is_empty() {
+            owner.update_inbox();
         }
         let assignment = owner.snapshot.assignment.take();
         let mut cancelled = Vec::new();
@@ -285,7 +378,12 @@ impl State {
             }
             _ => text.to_string(),
         };
-        if let Some(assignment) = assignment {
+        for id in released {
+            self.deliveries.insert(id, InputStatus::Withdrawn);
+        }
+        if let Some(assignment) =
+            assignment.filter(|assignment| self.awaits_result(assignment, address))
+        {
             let input = assignment.result(address, status, stopped(text));
             wake.push(input.target.clone());
             self.deliver(
@@ -299,6 +397,9 @@ impl State {
         for queued in cancelled {
             self.deliveries
                 .insert(queued.request.clone(), InputStatus::Withdrawn);
+            if !self.awaits_result(&queued, address) {
+                continue;
+            }
             let input = queued.result(
                 address,
                 DelegationStatus::Cancelled,

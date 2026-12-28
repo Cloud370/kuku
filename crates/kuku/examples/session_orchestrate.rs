@@ -425,7 +425,7 @@ fn facts(session: &Session) -> Result<(u64, BTreeMap<String, Facts>), AnyError> 
                         .ok_or("command result has no output identity")?;
                     let output = session.read_output(output_id, &OutputRead::default())?;
                     agents
-                        .entry(conversation.as_deref().unwrap_or("main").into())
+                        .entry(conversation.as_str().into())
                         .or_default()
                         .command_outputs
                         .push(output);
@@ -433,16 +433,13 @@ fn facts(session: &Session) -> Result<(u64, BTreeMap<String, Facts>), AnyError> 
             }
             let (address, key) = match &event.payload {
                 EventPayload::ToolCall { conversation, .. } => {
-                    (conversation.as_deref().unwrap_or("main"), "tool_calls")
+                    (conversation.as_str(), "tool_calls")
                 }
                 EventPayload::ToolResult { conversation, .. } => {
-                    (conversation.as_deref().unwrap_or("main"), "tool_results")
+                    (conversation.as_str(), "tool_results")
                 }
                 EventPayload::ModelResponse { conversation, .. } => {
                     (conversation.as_str(), "model_responses")
-                }
-                EventPayload::TurnCompleted { conversation, .. } => {
-                    (conversation.as_str(), "turns_completed")
                 }
                 EventPayload::Unknown(value) if value["kind"] == "runtime.step_prepared" => {
                     let facts = agents
@@ -460,7 +457,12 @@ fn facts(session: &Session) -> Result<(u64, BTreeMap<String, Facts>), AnyError> 
                         .push(value.clone());
                     continue;
                 }
-                _ => continue,
+                payload => {
+                    let Some((address, _)) = payload.completed_turn() else {
+                        continue;
+                    };
+                    (address, "turns_completed")
+                }
             };
             *agents
                 .entry(address.into())

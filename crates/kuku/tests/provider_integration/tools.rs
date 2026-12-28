@@ -43,17 +43,22 @@ async fn executes_find_files_and_continues_to_final_response() {
             })));
     });
 
-    let output = anthro("find files", &server).run().await.unwrap();
+    let session = open_main(anthropic_options(&env, &server)).await;
+    let snapshot = send_and_wait(&session, "input", "find files", AgentStatus::Idle).await;
+    session.close().await.unwrap();
 
     tool_mock.assert();
     catch_all.assert();
-    assert_eq!(output.text, "I found README.md and the src directory.");
+    assert_eq!(
+        snapshot.last_output.as_deref(),
+        Some("I found README.md and the src directory.")
+    );
 
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
+    let events = EventStore::replay(session.events_path()).unwrap();
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e.payload, EventPayload::ContextSources { .. }))
+            .filter(|e| e.payload.kind_name() == "runtime.step_prepared")
             .count(),
         2
     );
@@ -95,9 +100,8 @@ async fn executes_list_skills_and_continues_to_final_response() {
         return;
     };
     let server = MockServer::start();
-    let mut config = test_config();
-    config.discovery.auto_discover = false;
-    config.discovery.extra_project_paths = vec![env.workspace.as_path().join(".claude")];
+    let mut options = anthropic_options(&env, &server);
+    options.config.discovery.extra_project_paths = vec![env.workspace.join(".claude")];
     let skill_dir = env
         .workspace
         .as_path()
@@ -143,21 +147,15 @@ async fn executes_list_skills_and_continues_to_final_response() {
             })));
     });
 
-    let output = query("browse skills")
-        .connection("anthropic")
-        .model("claude-sonnet-4-6")
-        .base_url(server.base_url())
-        .api_key("test-key")
-        .config(config)
-        .run()
-        .await
-        .unwrap();
+    let session = open_main(options).await;
+    let snapshot = send_and_wait(&session, "input", "browse skills", AgentStatus::Idle).await;
+    session.close().await.unwrap();
 
     tool_mock.assert();
     final_mock.assert();
-    assert_eq!(output.text, "Listed skills.");
+    assert_eq!(snapshot.last_output.as_deref(), Some("Listed skills."));
 
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
+    let events = EventStore::replay(session.events_path()).unwrap();
     assert!(events.iter().any(|event| matches!(
         event.payload,
         EventPayload::ToolCall { ref tool, ref tool_call_id, .. }
@@ -230,13 +228,18 @@ async fn executes_read_file_and_search_text() {
             })));
     });
 
-    let output = anthro("read and search", &server).run().await.unwrap();
+    let session = open_main(anthropic_options(&env, &server)).await;
+    let snapshot = send_and_wait(&session, "input", "read and search", AgentStatus::Idle).await;
+    session.close().await.unwrap();
 
     tool_mock.assert();
     catch_all.assert();
-    assert_eq!(output.text, "Read and search complete.");
+    assert_eq!(
+        snapshot.last_output.as_deref(),
+        Some("Read and search complete.")
+    );
 
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
+    let events = EventStore::replay(session.events_path()).unwrap();
     assert!(events.iter().any(|event| matches!(
         event.payload,
         EventPayload::ToolCall { ref tool, ref tool_call_id, .. }
@@ -319,13 +322,15 @@ async fn each_slot_read_file_persists_its_own_read_event_id() {
             })));
     });
 
-    let output = anthro("read two files", &server).run().await.unwrap();
+    let session = open_main(anthropic_options(&env, &server)).await;
+    let snapshot = send_and_wait(&session, "input", "read two files", AgentStatus::Idle).await;
+    session.close().await.unwrap();
 
     tool_mock.assert();
     final_mock.assert();
-    assert_eq!(output.text, "Reads complete.");
+    assert_eq!(snapshot.last_output.as_deref(), Some("Reads complete."));
 
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
+    let events = EventStore::replay(session.events_path()).unwrap();
     let read_events = events
         .iter()
         .filter_map(|event| match &event.payload {
@@ -413,14 +418,16 @@ async fn read_file_range_disambiguates_a_following_edit() {
             })));
     });
 
-    let output = anthro("read then edit", &server).run().await.unwrap();
+    let session = open_main(anthropic_options(&env, &server)).await;
+    let snapshot = send_and_wait(&session, "input", "read then edit", AgentStatus::Idle).await;
+    session.close().await.unwrap();
 
     read_mock.assert();
     edit_mock.assert();
     final_mock.assert();
-    assert_eq!(output.text, "Edit complete.");
+    assert_eq!(snapshot.last_output.as_deref(), Some("Edit complete."));
 
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
+    let events = EventStore::replay(session.events_path()).unwrap();
     let read_event = events
         .iter()
         .find_map(|event| match &event.payload {
@@ -499,20 +506,28 @@ async fn same_batch_read_file_range_disambiguates_edit() {
             })));
     });
 
-    let output = anthro("read then edit same batch", &server)
-        .run()
-        .await
-        .unwrap();
+    let session = open_main(anthropic_options(&env, &server)).await;
+    let snapshot = send_and_wait(
+        &session,
+        "input",
+        "read then edit same batch",
+        AgentStatus::Idle,
+    )
+    .await;
+    session.close().await.unwrap();
 
     tool_mock.assert();
     final_mock.assert();
-    assert_eq!(output.text, "Same-batch edit complete.");
+    assert_eq!(
+        snapshot.last_output.as_deref(),
+        Some("Same-batch edit complete.")
+    );
     assert_eq!(
         "alpha\nbeta\ngamma\n",
         std::fs::read_to_string(env.workspace.as_path().join("README.md")).unwrap()
     );
 
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
+    let events = EventStore::replay(session.events_path()).unwrap();
     assert!(events.iter().any(|event| matches!(
         &event.payload,
         EventPayload::ToolResult { status, structured: Some(structured), .. }
@@ -521,155 +536,143 @@ async fn same_batch_read_file_range_disambiguates_edit() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn can_allow_run_command_once_via_run_decide() {
+async fn session_approval_controls_command_dispatch_and_returns_the_result_to_anthropic() {
     let Some(env) = TestEnv::enter(
         module_path!(),
-        stringify!(can_allow_run_command_once_via_run_decide),
+        stringify!(session_approval_controls_command_dispatch_and_returns_the_result_to_anthropic),
     ) else {
         return;
     };
-    let server = MockServer::start();
+    for (allow, answer) in [
+        (true, "Command completed."),
+        (false, "Command was blocked."),
+    ] {
+        let server = MockServer::start();
+        let tool_mock = server.mock(|when, then| {
+            context_conditions(when, "run tests")
+                .method(POST)
+                .path("/v1/messages");
+            then.status(200)
+                .header("request-id", "req_tool")
+                .body(anthropic_sse_response(serde_json::json!({
+                    "id": "msg_tool",
+                    "content": [
+                        {"type":"text", "text":"I will run a command."},
+                        {"type":"tool_use", "id":"toolu_cmd", "name":"run_command",
+                         "input":common::shell_args("echo approved")}
+                    ],
+                    "stop_reason": "tool_use",
+                    "usage": {"input_tokens": 5, "output_tokens": 6}
+                })));
+        });
+        let final_mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/messages")
+                .body_contains(r#""tool_use_id":"toolu_cmd""#)
+                .body_contains(if allow {
+                    r#""is_error":false"#
+                } else {
+                    r#""is_error":true"#
+                });
+            then.status(200)
+                .header("request-id", "req_final")
+                .body(anthropic_sse_response(serde_json::json!({
+                    "id": "msg_final",
+                    "content": [{"type":"text", "text":answer}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 10, "output_tokens": 8}
+                })));
+        });
 
-    let tool_mock = server.mock(|when, then| {
-        context_conditions(when, "run tests")
-            .method(POST)
-            .path("/v1/messages");
-        then.status(200)
-            .header("request-id", "req_tool")
-            .body(anthropic_sse_response(serde_json::json!({
-                "id": "msg_tool",
-                "type": "message",
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": "I will run a command."},
-                    {"type": "tool_use", "id": "toolu_cmd", "name": "run_command", "input": {"program": "cargo", "args": ["test", "--version"], "cwd": ".", "timeout": 60, "brief": "check test version"}}
-                ],
-                "stop_reason": "tool_use",
-                "usage": {"input_tokens": 5, "output_tokens": 6}
-            })));
-    });
-    let catch_all = server.mock(|when, then| {
-        when.method(POST).path("/v1/messages");
-        then.status(200)
-            .header("request-id", "req_final")
-            .body(anthropic_sse_response(serde_json::json!({
-                "id": "msg_final",
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "text", "text": "Command completed."}],
-                "stop_reason": "end_turn",
-                "usage": {"input_tokens": 10, "output_tokens": 8}
-            })));
-    });
-
-    let mut run = anthro("run tests", &server)
-        .permission_mode(kuku::permission::PermissionMode::Ask)
-        .start()
+        let mut options = anthropic_options(&env, &server);
+        options.permission_mode = kuku::permission::PermissionMode::Ask;
+        let session = open_main(options).await;
+        let receipt = session
+            .send(Input::new("input", "main", "run tests"))
+            .unwrap();
+        let waiting = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(
+            waiting.status,
+            AgentStatus::Waiting,
+            "{:?}",
+            waiting.last_error
+        );
+        let turn = waiting.turn.unwrap();
+        assert_eq!(
+            session.input_outcome(&receipt).unwrap(),
+            kuku::InputOutcome::Waiting { turn }
+        );
+        let request = waiting.permission.unwrap();
+        assert_eq!(request.tool_call_id, "toolu_cmd");
+        final_mock.assert_hits(0);
+        session
+            .reply_permission("reply", "main", &request.id, allow)
+            .unwrap();
+        let outcome = tokio::time::timeout(
+            common::SESSION_EVENT_TIMEOUT,
+            session.wait_for_input(&receipt),
+        )
         .await
+        .unwrap()
         .unwrap();
+        assert_eq!(
+            outcome,
+            kuku::InputOutcome::Completed {
+                turn,
+                output: Some(answer.into())
+            }
+        );
+        session.close().await.unwrap();
+        tool_mock.assert();
+        final_mock.assert();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let event = next_matching(&mut run, deadline, |e| {
-        matches!(e, UiEvent::PermissionRequested { .. })
-    })
-    .await;
-    let request = match event {
-        UiEvent::PermissionRequested { request } => request,
-        _ => unreachable!(),
-    };
-
-    run.decide(&request.id, kuku::query::PermissionChoice::Once)
-        .await
-        .unwrap();
-
-    let event = next_matching(&mut run, deadline, |e| matches!(e, UiEvent::Done { .. })).await;
-    match event {
-        UiEvent::Done { output, .. } => assert_eq!(output.text, "Command completed."),
-        _ => unreachable!(),
+        let events = EventStore::replay(session.events_path()).unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::ToolCall { tool, tool_call_id, .. }
+                if tool == "run_command" && tool_call_id == "toolu_cmd"
+        )));
+        let decisions = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::PermissionAllow {
+                    tool_call_id, tool, ..
+                } if tool_call_id == "toolu_cmd" && tool == "run_command" => Some(true),
+                EventPayload::PermissionDeny {
+                    tool_call_id, tool, ..
+                } if tool_call_id == "toolu_cmd" && tool == "run_command" => Some(false),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(decisions, [allow]);
+        assert_eq!(usize::from(allow), events.iter().filter(|event| matches!(
+            &event.payload,
+            EventPayload::Unknown(value)
+                if value["kind"] == "runtime.tool_dispatched" && value["tool_call_id"] == "toolu_cmd"
+        )).count());
+        let results = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::ToolResult {
+                    tool_call_id,
+                    status,
+                    model_content,
+                    structured,
+                    ..
+                } if tool_call_id == "toolu_cmd" => Some((status, model_content, structured)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(1, results.len());
+        let (status, content, structured) = results[0];
+        if allow {
+            assert_eq!(status, "ok");
+            let facts = structured.as_ref().unwrap();
+            assert_eq!(facts["exit_code"], 0);
+            assert_eq!(facts["output_preview"].as_str().unwrap().trim(), "approved");
+        } else {
+            assert_eq!(status, "blocked");
+            assert!(content.contains("host denied tool action"));
+        }
     }
-
-    tool_mock.assert();
-    catch_all.assert();
-
-    let events = EventStore::replay(env.events_path(run.session_id())).unwrap();
-    assert!(events.iter().any(|event| matches!(
-        event.payload,
-        EventPayload::PermissionAllow { ref scope, .. }
-            if scope == "once"
-    )));
-    assert!(events.iter().any(|event| matches!(
-        event.payload,
-        EventPayload::ToolResult { ref status, .. } if status == "ok"
-    )));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn records_denied_run_command_and_continues() {
-    let Some(env) = TestEnv::enter(
-        module_path!(),
-        stringify!(records_denied_run_command_and_continues),
-    ) else {
-        return;
-    };
-    let server = MockServer::start();
-
-    let tool_mock = server.mock(|when, then| {
-        context_conditions(when, "run tests")
-            .method(POST)
-            .path("/v1/messages");
-        then.status(200)
-            .header("request-id", "req_tool")
-            .body(anthropic_sse_response(serde_json::json!({
-                "id": "msg_tool",
-                "type": "message",
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": "I will run a command."},
-                    {"type": "tool_use", "id": "toolu_cmd", "name": "run_command", "input": {"program": "cargo", "args": ["test"], "cwd": ".", "timeout": 60, "brief": "run tests"}}
-                ],
-                "stop_reason": "tool_use",
-                "usage": {"input_tokens": 5, "output_tokens": 6}
-            })));
-    });
-    let catch_all = server.mock(|when, then| {
-        when.method(POST).path("/v1/messages");
-        then.status(200)
-            .header("request-id", "req_final")
-            .body(anthropic_sse_response(serde_json::json!({
-                "id": "msg_final",
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "text", "text": "Command was blocked."}],
-                "stop_reason": "end_turn",
-                "usage": {"input_tokens": 10, "output_tokens": 8}
-            })));
-    });
-
-    let output = anthro("run tests", &server)
-        .permission_mode(kuku::permission::PermissionMode::Ask)
-        .run()
-        .await
-        .unwrap();
-
-    tool_mock.assert();
-    catch_all.assert();
-    assert_eq!(output.text, "Command was blocked.");
-
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
-    assert!(events.iter().any(|event| matches!(
-        event.payload,
-        EventPayload::ToolCall { ref tool, ref tool_call_id, .. }
-            if tool == "run_command" && tool_call_id == "toolu_cmd"
-    )));
-    assert!(events.iter().any(|event| matches!(
-        event.payload,
-        EventPayload::PermissionDeny { ref tool_call_id, ref tool, .. }
-            if tool_call_id == "toolu_cmd" && tool == "run_command"
-    )));
-    assert!(events.iter().any(|event| matches!(
-        event.payload,
-        EventPayload::ToolResult { ref status, ref model_content, .. }
-            if status == "blocked"
-                && model_content.contains("host denied tool action")
-    )));
 }

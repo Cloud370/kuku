@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use tokio::sync::watch;
 
 use crate::{Error, Result};
@@ -75,8 +73,7 @@ impl Session {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             Error::InvalidArgument("compacting a session requires a Tokio runtime".into())
         })?;
-        let mut query =
-            self.query_for_config(address, agent.snapshot.config.clone(), String::new())?;
+        let setup = self.turn_setup(address, agent.snapshot.config.clone())?;
         let epoch = self.commit(
             state,
             Record::CompactionRequested {
@@ -85,14 +82,12 @@ impl Session {
                 turn,
             },
         )?;
-        query.runtime_execution = Some(epoch);
-        query.turn_override = Some(turn);
         self.spawn_worker(
             state,
             address,
             epoch,
             runtime,
-            Work::Compaction(Box::new(query), status),
+            Work::Compaction(Box::new(setup), status, turn),
         )
     }
 
@@ -100,21 +95,17 @@ impl Session {
         &self,
         address: &str,
         epoch: u64,
-        query: crate::Query,
+        setup: crate::query::TurnSetup,
         status: AgentStatus,
-        mut cancel: watch::Receiver<Option<crate::StopSource>>,
+        turn: u64,
+        cancel: watch::Receiver<Option<crate::StopSource>>,
     ) -> Result<()> {
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let compact = query.compact_context(status == AgentStatus::Idle, notify.clone());
-        tokio::pin!(compact);
         let outcome = if cancel.borrow().is_some() {
             Ok(())
         } else {
-            tokio::select! {
-                biased;
-                _ = cancel.changed() => { notify.notify_one(); compact.await }
-                result = &mut compact => result,
-            }
+            setup
+                .compact_context(epoch, turn, status == AgentStatus::Idle, &cancel)
+                .await
         };
         let mut state = self.inner.state.lock().unwrap();
         let agent = state.agent(address)?;

@@ -4,10 +4,9 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::WorkspaceIoLimits;
-use crate::context::revert::RewindVisibility;
+use crate::context::revert::{RewindVisibility, event_owner_with};
 use crate::conversation::address::ConversationAddress;
-use crate::event::history::{event_conversation, event_turn};
-use crate::event::store::HistoryMarks;
+use crate::event::store::{HistoryMarks, SKILL_CATALOG_CHUNK};
 use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::tool::ToolResultEnvelope;
 
@@ -74,6 +73,7 @@ fn run_query(
         HistoryMarks::default()
     };
     let visibility = RewindVisibility::new(&history.controls);
+    let check_visibility = filters.skip_rolled_back && !history.controls.is_empty();
     let mut result = Matches::default();
     let mut position = None;
     let mut turn = 0usize;
@@ -100,23 +100,28 @@ fn run_query(
                 result.scan_limit = Some(error.to_string());
                 break 'history;
             }
-            if filters.skip_rolled_back && !visible_event(event, &history, &visibility) {
+            let owner = if check_visibility || filters.conversation.is_some() {
+                event_owner_with(event, |turn| {
+                    history.turn_owners.get(&turn).map(String::as_str)
+                })
+            } else {
+                None
+            };
+            if check_visibility && !visibility.includes(event, owner) {
                 continue;
             }
-            let age = turn;
-            if matches!(
-                event.payload,
-                EventPayload::TurnCompleted { .. }
-                    | EventPayload::TurnCancelled { .. }
-                    | EventPayload::TurnInterrupted { .. }
-            ) {
+            if let Some((agent, _)) = event.payload.terminal_turn()
+                && filters
+                    .conversation
+                    .is_none_or(|selected| selected == agent)
+            {
                 turn += usize::from(seen_turn_end);
                 seen_turn_end = true;
             }
-            if filters.to_turn.is_some_and(|maximum| age > maximum) {
+            if filters.to_turn.is_some_and(|maximum| turn > maximum) {
                 break 'history;
             }
-            if age >= filters.from_turn && filters.matches(&event.payload, &history) {
+            if turn >= filters.from_turn && filters.matches(&event.payload, owner) {
                 result.push(event);
             }
         }
@@ -149,23 +154,23 @@ impl<'a> QueryFilters<'a> {
         }
     }
 
-    fn matches(&self, payload: &EventPayload, history: &HistoryMarks) -> bool {
+    fn matches(&self, payload: &EventPayload, owner: Option<&str>) -> bool {
+        if payload.kind_name() == SKILL_CATALOG_CHUNK {
+            return false;
+        }
         self.kind.map_or_else(
             || !matches!(payload, EventPayload::ContextSkills { .. }),
             |kind| payload.kind_name() == kind,
-        ) && self.conversation.is_none_or(|conversation| {
-            let owner = event_conversation(payload).or_else(|| {
-                event_turn(payload)
-                    .and_then(|turn| history.turn_owners.get(&turn))
-                    .map(|owners| owners.first.as_str())
-            });
-            owner.map_or_else(
-                || {
-                    conversation == ConversationAddress::MAIN.as_str()
-                        && unscoped_main_event(payload)
-                },
-                |owner| owner == conversation,
-            )
+        ) && self.conversation.is_none_or(|conversation| match payload {
+            EventPayload::SessionCreated { .. } => {
+                conversation == ConversationAddress::MAIN.as_str()
+            }
+            // Internal runtime operations affect visibility, but only settlements
+            // belong to the conversation returned by a scoped query.
+            EventPayload::Unknown(_) => payload
+                .completed_turn()
+                .is_some_and(|(agent, _)| agent == conversation),
+            _ => owner == Some(conversation),
         }) && self.search.as_ref().is_none_or(|query| {
             let mut encoded = serde_json::to_string(payload).unwrap_or_default();
             if encoded.is_ascii() {
@@ -222,46 +227,6 @@ impl Matches {
     }
 }
 
-fn visible_event(
-    event: &StoredEvent,
-    history: &HistoryMarks,
-    visibility: &RewindVisibility,
-) -> bool {
-    let owner = event_conversation(&event.payload)
-        .or_else(|| match &event.payload {
-            EventPayload::Unknown(value) => value["record"]["address"]
-                .as_str()
-                .or_else(|| value["agent"].as_str()),
-            _ => None,
-        })
-        .or_else(|| {
-            event_turn(&event.payload)
-                .and_then(|turn| history.turn_owners.get(&turn))
-                .map(|owners| owners.last.as_str())
-        });
-    visibility.includes(event, owner)
-}
-
-fn unscoped_main_event(payload: &EventPayload) -> bool {
-    matches!(
-        payload,
-        EventPayload::SessionCreated { .. }
-            | EventPayload::ToolCall {
-                conversation: None,
-                ..
-            }
-            | EventPayload::ToolResult {
-                conversation: None,
-                ..
-            }
-            | EventPayload::PermissionRequested { .. }
-            | EventPayload::PermissionAllow { .. }
-            | EventPayload::PermissionDeny { .. }
-            | EventPayload::ContextSources { .. }
-            | EventPayload::Handoff { .. }
-    )
-}
-
 fn format_event(event: &StoredEvent) -> (Value, usize) {
     let kind = event.payload.kind_name();
     let mut body = match serde_json::to_value(&event.payload) {
@@ -281,6 +246,20 @@ fn format_event(event: &StoredEvent) -> (Value, usize) {
         &kind[..kind.floor_char_boundary(80)]
     };
     let mut preview = json!({"id": event.id, "kind": kind, "abbreviated": true});
+    if let Some((address, turn)) = event.payload.completed_turn()
+        && address.len() <= 256
+    {
+        let record = &body["record"];
+        let mut settlement = preview.clone();
+        settlement["record"] = json!({
+            "operation": record["operation"], "address": address, "turn": turn,
+            "status": record["status"]
+        });
+        let bytes = settlement.to_string().len();
+        if bytes <= MAX_EVENT_BYTES {
+            return (settlement, bytes);
+        }
+    }
     for field in ["turn", "tool_call_id"] {
         if let Some(value) = body
             .get(field)

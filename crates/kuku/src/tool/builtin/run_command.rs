@@ -3,8 +3,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -25,7 +24,8 @@ pub(crate) use request::{
     changed_command_directory, command_permission_candidate, job_invocation, prepare_command_args,
     prepared_command_guard,
 };
-pub(crate) use shell::available_shells;
+#[cfg(test)]
+use shell::available_shells;
 
 #[cfg(unix)]
 mod directory;
@@ -49,7 +49,6 @@ mod windows_tests;
 const RUN_COMMAND_MAX_CHARS: usize = 80_000;
 const READ_BUFFER_BYTES: usize = 8192;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
-static OUTPUT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub(crate) enum CommandEvent {
@@ -155,7 +154,8 @@ impl<'a> CommandCapture<'a> {
     }
 }
 
-pub(crate) async fn run_command(
+#[cfg(test)]
+async fn run_command(
     args: &Value,
     workspace: &Path,
     event_tx: Option<mpsc::Sender<CommandEvent>>,
@@ -166,23 +166,9 @@ pub(crate) async fn run_command(
     if let Err(result) = prepare_command_args(&mut args, workspace, &definition) {
         return result;
     }
-    run_prepared_command(&args, workspace, event_tx, cancel).await
-}
-
-pub(crate) async fn run_prepared_command(
-    args: &Value,
-    workspace: &Path,
-    event_tx: Option<mpsc::Sender<CommandEvent>>,
-    cancel: Option<Arc<Notify>>,
-) -> ToolResultEnvelope {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let output_id = format!("command-{}-{timestamp}-{sequence}", std::process::id());
+    let output_id = uuid::Uuid::new_v4().to_string();
     run_command_to(
-        args,
+        &args,
         CommandCwd::prepared(workspace),
         event_tx,
         cancel,

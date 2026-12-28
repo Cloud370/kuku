@@ -287,12 +287,10 @@ pub(crate) fn history_entry_for_agent(
                 return None;
             }
             let mut entry = json!({"ts":ts,"type":"user","turn":turn,"text":text,"source":source});
-            if let Some(delivery) = delivery
-                && !delivery.values.is_empty()
-            {
+            if !delivery.values.is_empty() {
                 entry["values"] = json!(delivery.values);
             }
-            if delivery.as_ref().is_some_and(|delivery| delivery.steering) && source.is_user() {
+            if delivery.steering && source.is_user() {
                 entry["steering"] = json!(true);
             }
             if !images.is_empty() {
@@ -325,11 +323,6 @@ pub(crate) fn history_entry_for_agent(
         } => {
             json!({"ts":ts,"type":"error","turn":turn,"code":kind,"text":message,"request_id":request_id})
         }
-        EventPayload::ModelRecovery { turn, ts, .. } => json!({
-            "ts":ts,"type":"retry",
-            "turn":turn,
-            "retry":retry_metadata(&event.payload)?,
-        }),
         EventPayload::ToolCall {
             turn,
             ts,
@@ -441,7 +434,7 @@ pub(crate) fn history_entry_for_agent(
         EventPayload::Unknown(value) if value["kind"] == "runtime.model_retry" => json!({
             "type":"retry",
             "turn":value["turn"],
-            "retry":retry_metadata(&event.payload)?,
+            "retry":retry_metadata(value)?,
         }),
         EventPayload::Unknown(value)
             if matches!(
@@ -492,46 +485,22 @@ pub(crate) fn history_entry_for_agent(
     Some(entry)
 }
 
-pub(crate) fn retry_metadata(payload: &EventPayload) -> Option<Value> {
-    match payload {
-        EventPayload::Unknown(record) if record["kind"] == "runtime.model_retry" => Some(json!({
-            "source":"runtime.model_retry",
-            "phase":record["phase"].as_str()?,
-            "attempt":record["attempt"],
-            "failed_attempt":record["failed_attempt"],
-            "max_attempts":record["max_attempts"],
-            "failed_kind":record["failed_kind"],
-            "reason":record["reason"],
-            "request_id":record["request_id"],
-            "from_request_id":record["from_request_id"],
-            "to_request_id":record["to_request_id"],
-            "delay_ms":record["delay_ms"],
-            "ts":record["ts"],
-            "will_retry":record["will_retry"],
-            "message":record["message"],
-            "status":record["status"],
-            "stop_reason":record["stop_reason"],
-        })),
-        EventPayload::ModelRecovery {
-            ts,
-            from_request_id,
-            to_request_id,
-            reason,
-            attempt,
-            max_attempts,
-            ..
-        } => Some(json!({
-            "source":"model.recovery",
-            "phase":"started",
-            "attempt":attempt,
-            "max_attempts":max_attempts,
-            "reason":reason,
-            "from_request_id":from_request_id,
-            "to_request_id":to_request_id,
-            "ts":ts,
-        })),
-        _ => None,
-    }
+pub(crate) fn retry_metadata(record: &Value) -> Option<Value> {
+    Some(json!({
+        "source":"runtime.model_retry",
+        "phase":record["phase"].as_str()?,
+        "attempt":record["attempt"],
+        "failed_attempt":record["failed_attempt"],
+        "max_attempts":record["max_attempts"],
+        "failed_kind":record["failed_kind"],
+        "request_id":record["request_id"],
+        "delay_ms":record["delay_ms"],
+        "ts":record["ts"],
+        "will_retry":record["will_retry"],
+        "message":record["message"],
+        "status":record["status"],
+        "stop_reason":record["stop_reason"],
+    }))
 }
 
 pub(crate) fn committed_frame(
@@ -655,18 +624,22 @@ pub(crate) fn committed_frame(
                 value["cleanup_pending"] = record["cleanup_pending"].clone();
             }
             if record["operation"] == "turn_settled" {
-                value["settlement"] = if !matches && include_agent_activity {
-                    json!({
+                if let Some((_, turn)) = event.payload.completed_turn() {
+                    value["kind"] = json!("turn.completed");
+                    value["turn"] = json!(turn);
+                }
+                if matches {
+                    value["settlement"] = json!({
+                        "status":record["status"],"turn":record["turn"],"output":record["output"],
+                        "error":record["error"],"usage":record["usage"],
+                    });
+                } else if include_agent_activity {
+                    value["settlement"] = json!({
                         "status":record["status"],"turn":record["turn"],
                         "output":record["output"].as_str().map(agent_preview),
                         "error":record["error"].as_str().map(agent_preview),
-                    })
-                } else {
-                    json!({
-                        "status":record["status"],"turn":record["turn"],"output":record["output"],
-                        "error":record["error"],"usage":record["usage"],
-                    })
-                };
+                    });
+                }
             }
         }
     }
@@ -712,8 +685,7 @@ pub(crate) fn agent_activity_frame(
         }
         UiEvent::ThinkingDelta { .. }
         | UiEvent::ModelProgress { .. }
-        | UiEvent::ModelRequest { .. }
-        | UiEvent::ModelRecovery { .. } => peer_event_value(event)?,
+        | UiEvent::ModelRequest { .. } => peer_event_value(event)?,
         _ => return None,
     };
     Some(live_payload(event, agent, execution_id, turn, cursor))
@@ -866,6 +838,61 @@ mod retry_tests {
     }
 
     #[test]
+    fn non_successful_settlements_keep_the_operation_frame() {
+        let turns = TurnLookup::Closed(Arc::default());
+        for (status, turn) in [
+            ("idle", None),
+            ("stopped", Some(7)),
+            ("interrupted", Some(7)),
+        ] {
+            let event = StoredEvent {
+                id: 19,
+                payload: EventPayload::Unknown(json!({
+                    "kind":"runtime.operation",
+                    "record":{"operation":"turn_settled","address":"main",
+                        "turn":turn,"status":status,"output":null}
+                })),
+            };
+            let frame = super::committed_frame(&event, Some("main"), false, &turns);
+            assert_eq!("runtime.operation", frame["kind"]);
+            assert_eq!("turn_settled", frame["operation"]);
+            assert_eq!(true, frame["state_changed"]);
+            assert_eq!(status, frame["settlement"]["status"]);
+            assert_eq!(json!(turn), frame["settlement"]["turn"]);
+        }
+    }
+
+    #[test]
+    fn peer_settlement_requires_activity_and_only_includes_a_preview() {
+        let turns = TurnLookup::Closed(Arc::default());
+        let text = format!("{}private suffix", "x".repeat(512));
+        for (status, field) in [("idle", "output"), ("interrupted", "error")] {
+            let event = StoredEvent {
+                id: 19,
+                payload: EventPayload::Unknown(json!({
+                    "kind":"runtime.operation",
+                    "record":{"operation":"turn_settled","address":"worker","turn":7,
+                        "status":status,(field):text,"usage":{"model_requests":3}}
+                })),
+            };
+            let peer = super::committed_frame(&event, Some("main"), false, &turns);
+            assert_eq!(19, peer["id"]);
+            assert_eq!(true, peer["state_changed"]);
+            assert_eq!("turn_settled", peer["operation"]);
+            assert!(peer.get("entry").is_none());
+            assert!(peer.get("settlement").is_none());
+            let preview = super::committed_frame(&event, Some("main"), true, &turns);
+            assert_eq!(&text[..512], preview["settlement"][field]);
+            assert!(preview["settlement"].get("usage").is_none());
+            for target in [Some("worker"), None] {
+                let full = super::committed_frame(&event, target, false, &turns);
+                assert_eq!(text, full["settlement"][field]);
+                assert_eq!(3, full["settlement"]["usage"]["model_requests"]);
+            }
+        }
+    }
+
+    #[test]
     fn a_job_invalidates_peer_host_lists_without_publishing_tool_content() {
         let turns = TurnLookup::Closed(Arc::default());
         let event = StoredEvent {
@@ -873,15 +900,12 @@ mod retry_tests {
             payload: EventPayload::ToolResult {
                 turn: 7,
                 ts: String::new(),
-                conversation: Some("review".into()),
+                conversation: "review".into(),
                 tool_call_id: "build".into(),
                 status: "ok".into(),
                 summary: "private summary".into(),
                 model_content: "private content".into(),
                 truncated: false,
-                files_read: vec![],
-                files_changed: vec![],
-                commands_run: vec![],
                 structured: Some(json!({"kind":"job","job_id":"job-3","title":"private command"})),
             },
         };
@@ -925,7 +949,11 @@ mod retry_tests {
                 turn: 7,
                 text: "Input to the model".into(),
                 source,
-                delivery: None,
+                delivery: kuku::event::types::MessageDelivery {
+                    command_id: "input".into(),
+                    steering: false,
+                    values: Vec::new(),
+                },
                 images: Vec::new(),
             },
         };
@@ -943,7 +971,7 @@ mod retry_tests {
         let EventPayload::MessageUser { delivery, .. } = &mut result.payload else {
             unreachable!()
         };
-        *delivery = Some(kuku::event::types::MessageDelivery {
+        *delivery = kuku::event::types::MessageDelivery {
             command_id: "result".into(),
             steering: true,
             values: vec![kuku::OutputReference {
@@ -951,7 +979,7 @@ mod retry_tests {
                 offset: 3,
                 bytes: 42,
             }],
-        });
+        };
         let entry = history_entry(&result, &turns).unwrap();
         assert_eq!(
             entry["values"],
@@ -1033,64 +1061,46 @@ mod retry_tests {
     }
 
     #[test]
-    fn started_retry_projection_preserves_metadata() {
-        let payload = EventPayload::Unknown(json!({
-            "kind":"runtime.model_retry","agent":"main","turn":7,"phase":"started",
-            "request_id":"request-2","failed_kind":"transport","attempt":2,
-            "delay_ms":5000,"ts":"2025-01-01T00:00:00Z"
-        }));
-        let retry = retry_metadata(&payload).unwrap();
-        assert_eq!("runtime.model_retry", retry["source"]);
-        assert_eq!("started", retry["phase"]);
-        assert_eq!(2, retry["attempt"]);
-        assert_eq!("transport", retry["failed_kind"]);
-        assert_eq!("request-2", retry["request_id"]);
-        assert_eq!(5000, retry["delay_ms"]);
-        assert_eq!("2025-01-01T00:00:00Z", retry["ts"]);
+    fn started_retry_history_preserves_provider_metadata() {
+        let event = StoredEvent {
+            id: 8,
+            payload: EventPayload::Unknown(json!({
+                "kind":"runtime.model_retry","agent":"main","turn":7,"phase":"started",
+                "request_id":"request-2","failed_kind":"transport","attempt":2,
+                "delay_ms":5000,"ts":"2025-01-01T00:00:00Z"
+            })),
+        };
+        let entry = history_entry(&event, &TurnLookup::Closed(Arc::default())).unwrap();
+        let entry: kuku_client::HistoryEntry = serde_json::from_value(entry).unwrap();
+        assert_eq!(entry.kind, kuku_client::HistoryKind::Retry);
+        assert_eq!(entry.turn, Some(7));
+        let retry: kuku_client::RetryMetadata =
+            serde_json::from_value(entry.details["retry"].clone()).unwrap();
+        assert_eq!(retry.source, kuku_client::RetrySource::Provider);
+        assert_eq!(retry.phase, kuku_client::RetryPhase::Started);
+        assert_eq!(retry.attempt, Some(2));
+        assert_eq!(
+            retry.failed_kind,
+            Some(kuku_client::RetryFailureKind::Transport)
+        );
+        assert_eq!(retry.request_id.as_deref(), Some("request-2"));
+        assert_eq!(retry.delay_ms, Some(5000));
+        assert_eq!(retry.ts.as_deref(), Some("2025-01-01T00:00:00Z"));
     }
 
     #[test]
     fn retry_projection_retains_future_phase_and_authoritative_stop_decision() {
-        let payload = EventPayload::Unknown(json!({
+        let payload = json!({
             "kind":"runtime.model_retry","agent":"main","turn":7,
             "phase":"future_phase","attempt":2,"failed_attempt":1,
             "max_attempts":4,"failed_kind":"future_kind","will_retry":false,
             "stop_reason":"future_policy","message":"Service unavailable","status":503
-        }));
+        });
         let retry = retry_metadata(&payload).unwrap();
         assert_eq!("future_phase", retry["phase"]);
         assert_eq!("future_kind", retry["failed_kind"]);
         assert_eq!(false, retry["will_retry"]);
         assert_eq!("future_policy", retry["stop_reason"]);
         assert_eq!(503, retry["status"]);
-    }
-
-    #[test]
-    fn recovery_projection_preserves_its_own_attempt_and_request_ids() {
-        let payload = EventPayload::ModelRecovery {
-            conversation: "main".into(),
-            turn: 7,
-            ts: "2025-01-01T00:00:00Z".into(),
-            from_request_id: "failed-request".into(),
-            to_request_id: "recovery-request".into(),
-            reason: kuku::event::ModelStopReason::Length,
-            attempt: 2,
-            max_attempts: 4,
-            failed_max_output_tokens: Some(4096),
-            retry_max_output_tokens: Some(2048),
-            output_tokens_total: Some(4096),
-            discarded_tool_calls: 0,
-            notice: "recovered".into(),
-            prompt_path: "prompt.md".into(),
-            prompt_hash: "hash".into(),
-        };
-        let retry = retry_metadata(&payload).unwrap();
-        assert_eq!("model.recovery", retry["source"]);
-        assert_eq!("started", retry["phase"]);
-        assert_eq!(2, retry["attempt"]);
-        assert_eq!(4, retry["max_attempts"]);
-        assert_eq!("length", retry["reason"]);
-        assert_eq!("failed-request", retry["from_request_id"]);
-        assert_eq!("recovery-request", retry["to_request_id"]);
     }
 }

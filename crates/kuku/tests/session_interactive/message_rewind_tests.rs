@@ -7,6 +7,134 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 #[tokio::test]
+async fn rewind_after_resume_removes_the_retry_and_its_selected_skill() {
+    use kuku::{Action, Activation, DefaultHarness, Harness, Turn};
+
+    #[derive(Debug, Default)]
+    struct CaptureInputs(std::sync::Mutex<Vec<Input>>);
+
+    impl Harness for CaptureInputs {
+        fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+            if turn.candidate.is_none() {
+                *self.0.lock().unwrap() = turn.inputs()?;
+            }
+            DefaultHarness.next(turn)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join(".fixture");
+    let skill = project.join("skills/rewind-probe");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: rewind-probe\ndescription: A selected skill.\n---\nREWOUND_SKILL_BODY\n",
+    )
+    .unwrap();
+    let (model, mut calls) = mpsc::unbounded_channel();
+    let mut options = SessionOptions::new(
+        root.path(),
+        root.path().join("data"),
+        super::common::test_config(),
+    );
+    options.config.discovery.auto_discover = false;
+    options.config.discovery.extra_project_paths = vec![project];
+    options.model_adapter = Some(Arc::new(Model(model)));
+    let session = Session::open(options.clone()).await.unwrap();
+    options.session_id = Some(session.id().into());
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    let first = Input {
+        activation: Activation::Enqueue,
+        ..Input::new("u1", "main", "keep this request")
+    };
+    let second = Input {
+        activation: Activation::Enqueue,
+        bootstrap_skill: Some("rewind-probe".into()),
+        ..Input::new("u2", "main", "remove this request")
+    };
+    session.send(first.clone()).unwrap();
+    let receipt = session.send(second.clone()).unwrap();
+    session.advance("main").unwrap();
+    let attempt = next_call(&mut calls).await;
+    let body = attempt.request.body.to_string();
+    assert!(
+        body.contains(&first.text) && body.contains(&second.text),
+        "{body}"
+    );
+    assert!(body.contains("REWOUND_SKILL_BODY"), "{body}");
+    attempt
+        .response
+        .send(Reply::TemporaryFailure(ProviderFailureKind::InvalidRequest))
+        .unwrap();
+    ready(&session, AgentStatus::Interrupted).await;
+    let failure = session.input_outcome(&receipt).unwrap();
+
+    // Keep the durable resume, losing the worker's subsequent re-admission.
+    let resume = session.advance_command("retry", "main").unwrap();
+    let retry = next_call(&mut calls).await;
+    let path = session.events_path().to_owned();
+    let events = EventStore::replay(&path).unwrap();
+    let target = events.iter().find(|event| matches!(&event.payload,
+        EventPayload::MessageUser { delivery, .. } if delivery.command_id == second.command_id
+    )).unwrap();
+    let cut = events
+        .iter()
+        .position(|event| event.id == resume.event_id)
+        .unwrap();
+    assert!(matches!(&events[cut].payload, EventPayload::Unknown(value)
+        if value["record"]["operation"] == "agent_resumed" && value["record"]["restore"] == true));
+    assert!(
+        events[cut + 1..]
+            .iter()
+            .any(|event| matches!(&event.payload,
+        EventPayload::Unknown(value) if value["record"]["operation"] == "inputs_accepted"))
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    let end: usize = bytes
+        .split_inclusive(|&byte| byte == b'\n')
+        .take(cut + 1)
+        .map(<[u8]>::len)
+        .sum();
+    session.close().await.unwrap();
+    assert!(retry.response.is_closed());
+    std::fs::write(&path, &bytes[..end]).unwrap();
+    assert_eq!(EventStore::read_head(&path).unwrap(), resume.event_id);
+
+    let session = Session::open(options.clone()).await.unwrap();
+    assert_eq!(session.agent("main").unwrap().pending_inputs, 2);
+    session
+        .rewind_message("rewind", "main", target.id, &second.text, false)
+        .unwrap();
+    assert_eq!(session.agent("main").unwrap().pending_inputs, 1);
+    session.close().await.unwrap();
+
+    let capture = Arc::new(CaptureInputs::default());
+    let session = Session::open(options.with_harness("main", capture.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.input_status("main", "u2").unwrap(),
+        InputStatus::Withdrawn
+    );
+    assert_eq!(session.input_outcome(&receipt).unwrap(), failure);
+    session.advance("main").unwrap();
+    let next = next_call(&mut calls).await;
+    assert_eq!(
+        capture.0.lock().unwrap().as_slice(),
+        std::slice::from_ref(&first)
+    );
+    let body = next.request.body.to_string();
+    assert_eq!(body.matches(first.text.as_str()).count(), 1, "{body}");
+    assert!(!body.contains(&second.text), "{body}");
+    assert!(!body.contains("REWOUND_SKILL_BODY"), "{body}");
+    next.response.send(Reply::Text("recovered")).unwrap();
+    ready(&session, AgentStatus::Idle).await;
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn rewinding_an_interrupted_turn_allows_sending_without_advance() {
     let root = tempfile::tempdir().unwrap();
     let (model, mut calls) = mpsc::unbounded_channel();

@@ -8,9 +8,8 @@ use crate::{Error, Result};
 
 use super::message_rewind::{file_snapshot, is_created_file_write};
 use super::{
-    FileRestore, RevertPlan, RewindVisibility, event_owner, event_turn_owners,
-    message_rewind_comparison_path, message_rewind_path, reject_symlink_components,
-    revertable_path,
+    FileRestore, RevertPlan, RewindVisibility, message_rewind_comparison_path, message_rewind_path,
+    reject_symlink_components, revertable_path,
 };
 
 /// Determine workspace changes needed to rewind a message to its visible history boundary.
@@ -25,15 +24,14 @@ pub fn compute_message_rewind_plan(
         .position(|event| event.id == target_event_id)
         .ok_or_else(|| Error::InvalidArgument("rewind target is no longer available".into()))?;
     let visibility = RewindVisibility::new(events);
-    let owners = event_turn_owners(events);
     let mut plan = FilePlan::new(workspace)?;
     for event in &events[position..] {
-        plan.observe_change(event, conversation, &visibility, &owners)?;
+        plan.observe_change(event, conversation, &visibility)?;
     }
     plan.check_conflicts()?;
     let snapshot_end = plan.snapshot_end();
     for event in events.iter().take_while(|event| event.id < snapshot_end) {
-        plan.observe_snapshot(event, &visibility, &owners);
+        plan.observe_snapshot(event, &visibility);
     }
     plan.finish()
 }
@@ -98,7 +96,6 @@ pub(crate) fn plan_file_rewind(
                 "Files can be restored only when going back within the current history".into(),
             ));
         }
-        let owners = history.take_owners();
         let mut plan = FilePlan::new(workspace)?;
         let mut versions = HashMap::<PathBuf, FileVersions>::new();
         history.visit(target, u64::MAX, |event| {
@@ -112,7 +109,7 @@ pub(crate) fn plan_file_rewind(
             if !matches!(facts["kind"].as_str(), Some("file_write" | "file_edit")) {
                 return Ok(());
             }
-            if let Some(path) = plan.observe_change(&event, address, &visibility, &owners)? {
+            if let Some(path) = plan.observe_change(&event, address, &visibility)? {
                 let before = facts["content_hash_before"].as_str().map(str::to_owned);
                 let after = facts["content_hash_after"].as_str().map(str::to_owned);
                 let verified = facts["commit_state"] == "committed" && after.is_some();
@@ -130,7 +127,7 @@ pub(crate) fn plan_file_rewind(
         })?;
         plan.check_conflicts()?;
         history.visit(0, plan.snapshot_end(), |event| {
-            plan.observe_snapshot(&event, &visibility, &owners);
+            plan.observe_snapshot(&event, &visibility);
             Ok(())
         })?;
         Ok((plan, versions))
@@ -241,12 +238,11 @@ impl FilePlan {
         event: &StoredEvent,
         conversation: &str,
         visibility: &RewindVisibility,
-        owners: &HashMap<u64, String>,
     ) -> Result<Option<PathBuf>> {
         let Some(path) = revertable_path(event) else {
             return Ok(None);
         };
-        let owner = event_owner(event, owners);
+        let owner = event.payload.agent_address();
         if owner != Some(conversation) {
             self.other_changes.insert(path);
         } else if visibility.includes(event, owner) {
@@ -286,17 +282,12 @@ impl FilePlan {
             .unwrap_or_default()
     }
 
-    fn observe_snapshot(
-        &mut self,
-        event: &StoredEvent,
-        visibility: &RewindVisibility,
-        owners: &HashMap<u64, String>,
-    ) {
+    fn observe_snapshot(&mut self, event: &StoredEvent, visibility: &RewindVisibility) {
         if let Some((path, content)) = file_snapshot(event, &self.workspace) {
             if let Some(change) = self.modified.get_mut(&path).filter(|change| {
                 !change.created
                     && event.id < change.id
-                    && visibility.includes(event, event_owner(event, owners))
+                    && visibility.includes(event, event.payload.agent_address())
             }) {
                 change.before = Some(content.to_owned());
             }

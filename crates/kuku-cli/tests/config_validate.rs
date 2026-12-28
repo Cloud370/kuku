@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use httpmock::{Method, MockServer};
+use kuku::config::{SubscriptionAccount, SubscriptionChannel};
 use serde_json::{Value, json};
 
 const FIXTURE_CONFIG: &str = r#"
@@ -411,6 +412,53 @@ fn draft_text_probe_checks_build_pair_and_final_trial_settings_without_writing()
     assert_eq!(text, fs::read_to_string(&draft).unwrap());
     assert_eq!(FIXTURE_CONFIG, fs::read_to_string(&default_path).unwrap());
     assert!(!dir.join("service").exists());
+}
+
+#[test]
+fn subscription_text_probe_omits_the_trial_cap_but_checks_an_explicit_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().canonicalize().unwrap();
+    let path = dir.join("config.toml");
+    let account = SubscriptionAccount::new(&dir, SubscriptionChannel::ChatGpt, "fixture").unwrap();
+    // A forbidden temperature stops the mock trial before credential lookup or HTTP.
+    let raw = format!(
+        r#"
+default_model = {{ connection = "work", model = "fixture" }}
+[provider.work]
+format = "openai-responses"
+base_url = "https://api.openai.com/v1"
+subscription = {{ channel = "chatgpt", credential_file = {} }}
+[model.work.fixture]
+request.body.temperature = 0
+"#,
+        json!(account.credential_file())
+    );
+    let args = ["test", "--connection", "work", "--model", "fixture"];
+    let probe = || report(&config(&dir, &args), 1, &path);
+    fs::write(&path, &raw).unwrap();
+    let uncapped = probe();
+    let error = &uncapped["diagnostics"][0];
+    assert_eq!("model_test_failed", error["code"], "{uncapped}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("'temperature' is unavailable on ChatGPT sign-in"),
+        "{uncapped}"
+    );
+
+    fs::write(&path, format!("{raw}max_output_tokens = 128\n")).unwrap();
+    let capped = probe();
+    let error = &capped["diagnostics"][0];
+    assert_eq!("invalid_model_settings", error["code"], "{capped}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot enforce max_output_tokens"),
+        "{capped}"
+    );
+    assert!(!account.credential_file().exists());
 }
 
 #[test]

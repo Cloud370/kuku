@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 mod budgets;
+mod retry;
 use super::{HttpMockRequest, MockServer, POST, agent, common, facts, idle, options, response};
 use kuku::event::{EventPayload, EventStore};
 use kuku::{Activation, AgentStatus, Input, Session};
@@ -46,6 +47,15 @@ async fn cancelling_overflow_compaction_settles_its_card_before_the_agent_stops(
 
 #[tokio::test]
 async fn resumed_compaction_preserves_every_accepted_input_after_reopen() {
+    resumed_compaction(false).await;
+}
+
+#[tokio::test]
+async fn manual_compaction_after_reopen_summarizes_only_completed_turns() {
+    resumed_compaction(true).await;
+}
+
+async fn resumed_compaction(manual: bool) {
     const EARLY: &str = "earlier completed work";
     const INPUTS: [&str; 3] = [
         "Keep the original goal.",
@@ -123,6 +133,7 @@ async fn resumed_compaction_preserves_every_accepted_input_after_reopen() {
             when.method(POST).path(&path).matches(|request| {
                 last_user(&request_body(request))
                     .is_some_and(|text| text.starts_with("Write a checkpoint"))
+                    && common::capture_http_request(request)
             });
             then.status(200)
                 .body(response(json!({"content":CHECKPOINT}), "stop"));
@@ -142,17 +153,31 @@ async fn resumed_compaction_preserves_every_accepted_input_after_reopen() {
         })
         .await;
     let reopened = Session::open(config).await.unwrap();
+    if manual {
+        reopened.compact_command("compact", "main").unwrap();
+        assert_eq!(
+            AgentStatus::Interrupted,
+            reopened.wait_for_agent("main").await.unwrap().status
+        );
+    }
     let mut input = Input::new("clarify", "main", INPUTS[2]);
     input.activation = Activation::Enqueue;
     reopened.send(input).unwrap();
     reopened.advance("main").unwrap();
     idle(&reopened, "main").await;
-    overflow.assert_hits_async(1).await;
+    overflow.assert_hits_async(usize::from(!manual)).await;
     summary.assert_hits_async(1).await;
     replacement.assert_hits_async(1).await;
     let bodies = common::take_http_requests(&path);
-    assert_eq!(1, bodies.len());
-    let user = bodies[0]["messages"]
+    let [summary, replacement] = bodies.as_slice() else {
+        panic!("expected one checkpoint and one resumed request");
+    };
+    if manual {
+        let source = summary.to_string();
+        assert!(source.contains(EARLY) && source.contains(EARLIER_REPLY));
+        assert!(INPUTS.iter().all(|input| !source.contains(*input)));
+    }
+    let user = replacement["messages"]
         .as_array()
         .unwrap()
         .iter()
@@ -217,7 +242,7 @@ async fn selected_skill_survives_compaction(after_dispatch: bool) {
                     wire.contains(OLD)
                         && wire.contains(INPUT)
                         && wire.matches(SKILL).count() == 1
-                        && !contains_tool_reply(&body, "selected-list")
+                        && !contains_tool_pair(&body, "selected-list")
                         && !last_user(&body)
                             .is_some_and(|text| text.starts_with("Write a checkpoint"))
                 });
@@ -236,7 +261,7 @@ async fn selected_skill_survives_compaction(after_dispatch: bool) {
                     wire.contains(OLD)
                         && wire.contains(INPUT)
                         && wire.matches(SKILL).count() == 1
-                        && contains_tool_reply(&body, "selected-list")
+                        && contains_tool_pair(&body, "selected-list")
                         && !last_user(&body)
                             .is_some_and(|text| text.starts_with("Write a checkpoint"))
                 });
@@ -308,9 +333,9 @@ async fn selected_skill_survives_compaction(after_dispatch: bool) {
                 let wire = body.to_string();
                 !wire.contains(OLD)
                     && wire.contains(INPUT)
-                    && !contains_tool_reply(&body, "selected-list")
                     && wire.matches(SKILL).count() == 1
                     && wire.matches(CATALOG_CHANGE).count() == 1
+                    && common::capture_http_request(request)
             });
             then.status(200).body(response(
                 json!({"content":"Kept the selected skill."}),
@@ -333,6 +358,14 @@ async fn selected_skill_survives_compaction(after_dispatch: bool) {
     }
     checkpoint.assert_hits_async(1).await;
     replacement.assert_hits_async(1).await;
+    let replacements = common::take_http_requests(&path);
+    let [replacement] = replacements.as_slice() else {
+        panic!("expected the selected Skill in one replacement request");
+    };
+    assert_eq!(
+        after_dispatch,
+        contains_tool_pair(replacement, "selected-list")
+    );
     assert_eq!(
         Some("Kept the selected skill."),
         session.agent("main").unwrap().last_output.as_deref()
@@ -371,12 +404,12 @@ async fn selected_skill_survives_compaction(after_dispatch: bool) {
     reopened.close().await.unwrap();
 }
 
-fn contains_tool_reply(body: &Value, id: &str) -> bool {
-    body["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|entry| entry["role"] == "tool" && entry["tool_call_id"] == id)
+fn contains_tool_pair(body: &Value, id: &str) -> bool {
+    body["messages"].as_array().unwrap().windows(2).any(|pair| {
+        pair[0]["tool_calls"][0]["id"] == id
+            && pair[1]["role"] == "tool"
+            && pair[1]["tool_call_id"] == id
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -391,13 +424,6 @@ async fn context_rejection(case: OverflowCase) {
     const PRIOR: &str = "OLD-UNCOMPRESSED-DETAIL";
     const CURRENT: &str = "Continue the current task.";
     const DONE: &str = "The current task resumed successfully.";
-    fn has_write_result(body: &Value) -> bool {
-        body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message["role"] == "tool" && message["tool_call_id"] == "overflow-write")
-    }
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -408,7 +434,7 @@ async fn context_rejection(case: OverflowCase) {
     if matches!(case, OverflowCase::NoBudget) {
         config.limits.max_requests_per_open = Some(4);
     }
-    let session = Session::open(config).await.unwrap();
+    let session = Session::open(config.clone()).await.unwrap();
     let mut agent = agent();
     agent.tools = Some(vec!["write_file".into()]);
     session.create_agent("create", "main", agent).unwrap();
@@ -428,7 +454,8 @@ async fn context_rejection(case: OverflowCase) {
                 .body_contains(PRIOR)
                 .matches(|req| {
                     let body = request_body(req);
-                    last_user(&body) == Some(CURRENT) && !has_write_result(&body)
+                    last_user(&body) == Some(CURRENT)
+                        && !contains_tool_pair(&body, "overflow-write")
                 });
             let arguments =
                 json!({"path":"result.txt","content":"written once","brief":"Write result"});
@@ -449,7 +476,7 @@ async fn context_rejection(case: OverflowCase) {
                 .matches(|req| {
                     let body = request_body(req);
                     last_user(&body) == Some(CURRENT)
-                        && has_write_result(&body)
+                        && contains_tool_pair(&body, "overflow-write")
                         && req.body.as_deref().unwrap().len() < 48 * 1024
                 });
             then.status(400).json_body(context_error.clone());
@@ -479,7 +506,7 @@ async fn context_rejection(case: OverflowCase) {
                 .matches(|req| {
                     let body = request_body(req);
                     last_user(&body) == Some(CURRENT)
-                        && !has_write_result(&body)
+                        && contains_tool_pair(&body, "overflow-write")
                         && !body.to_string().contains(PRIOR)
                         && body.to_string().contains("result.txt")
                 });
@@ -597,22 +624,48 @@ async fn context_rejection(case: OverflowCase) {
             rejection[0]["request_id"],
             compactions[0]["rejected_request_id"]
         );
-        assert_eq!(
-            "completed",
-            facts(&events, "runtime.compaction_finished", "main")[0]["status"]
+        let finished = &facts(&events, "runtime.compaction_finished", "main")[0];
+        assert_eq!("completed", finished["status"]);
+        assert!(
+            finished["summary"]
+                .as_str()
+                .unwrap()
+                .ends_with("## Confirmed changed files\n\n- \"result.txt\"")
         );
+        let files = facts(&events, "runtime.checkpoint_file_changes", "main");
+        assert_eq!(1, files.len());
+        assert_eq!(finished["segment"], files[0]["segment"]);
+        assert_eq!("result.txt", files[0]["files"][0][0]);
+        assert_eq!(1, files[0]["files"][0][1]["writes"]);
     }
     initial.assert_hits_async(1).await;
     first_step.assert_hits_async(1).await;
     rejected.assert_hits_async(1).await;
     summary.assert_hits_async(summaries).await;
     resumed.assert_hits_async(expected_replacement).await;
+    config.session_id = Some(session.id().into());
     session.close().await.unwrap();
+    if matches!(case, OverflowCase::Continue) {
+        // The next checkpoint consumes the native tool pair. Its file change
+        // already belongs to the first checkpoint, even after a journal reopen.
+        let reopened = Session::open(config).await.unwrap();
+        reopened.compact_command("after-write", "main").unwrap();
+        idle(&reopened, "main").await;
+        let events = EventStore::replay(reopened.events_path()).unwrap();
+        let finished = facts(&events, "runtime.compaction_finished", "main");
+        assert_eq!(2, finished.len());
+        assert_eq!("completed", finished[1]["status"]);
+        assert_eq!(finished[0]["summary"], finished[1]["summary"]);
+        assert_eq!(
+            1,
+            facts(&events, "runtime.checkpoint_file_changes", "main").len()
+        );
+        reopened.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
 async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() {
-    const PRIOR_HANDOFF: &str = "PRIOR_HANDOFF_EVIDENCE";
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -647,19 +700,6 @@ async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() 
     ] {
         session.send(Input::new(command, target, text)).unwrap();
         idle(&session, target).await;
-        if command == "main-first" {
-            let turn = session.agent("main").unwrap().turn.unwrap();
-            EventStore::open(session.events_path())
-                .unwrap()
-                .append(EventPayload::Handoff {
-                    turn,
-                    ts: "2026-12-01T00:00:00Z".into(),
-                    request_id: "prior-handoff".into(),
-                    summary: PRIOR_HANDOFF.into(),
-                    keep_turns: 2,
-                })
-                .unwrap();
-        }
     }
 
     let previous = session.agent("main").unwrap();
@@ -689,7 +729,9 @@ async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() 
     rejected.delete_async().await;
     let summary = server.mock_async(|when, then| {
         when.method(POST).path(&path).body_contains("Write a checkpoint for the same agent")
-            .body_contains(PRIOR_HANDOFF);
+            .body_contains("MAIN_OLD")
+            .body_contains("MAIN_RECENT")
+            .matches(|request| !request_body(request).to_string().contains("REVIEW_OLD"));
         then.status(200).delay(Duration::from_millis(150)).body(response(
             json!({"content":"## Delivered and verified\nMAIN_SUMMARY, prior answer delivered.\n## Course corrections\nRecheck src/parser.rs at parse_range before editing."}),
             "stop",
@@ -749,12 +791,12 @@ async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() 
     let main_body = bodies[4].to_string();
     assert!(!main_body.contains("MAIN_OLD"));
     assert!(main_body.contains("MAIN_SUMMARY") && !main_body.contains("MAIN_RECENT"));
-    assert!(!main_body.contains(PRIOR_HANDOFF));
+    assert!(!main_body.contains("REVIEW_OLD"));
     assert!(main_body.contains("src/parser.rs at parse_range"));
     assert_eq!(1, main_body.matches("<kuku_runtime_date>").count());
     let restored = bodies[5].to_string();
     assert!(restored.contains("MAIN_OLD") && restored.contains("MAIN_NEXT"));
-    assert!(restored.contains(PRIOR_HANDOFF));
+    assert!(restored.contains("MAIN_RECENT") && !restored.contains("REVIEW_OLD"));
     assert!(!restored.contains("MAIN_SUMMARY"));
     let compactions = facts(&events, "runtime.compaction_finished", "main");
     assert_eq!(compactions[0]["status"], "failed");
@@ -769,7 +811,10 @@ async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() 
         1,
         facts(&events, "runtime.context_segment", "reviewer").len()
     );
-    assert_eq!(3, facts(&events, "runtime.context_segment", "main").len());
+    let segments = facts(&events, "runtime.context_segment", "main");
+    assert_eq!(2, segments.len());
+    assert_eq!("compaction", segments[1]["reason"]);
+    assert_eq!(segments[0]["id"], segments[1]["predecessor"]);
     assert_eq!(
         6,
         events

@@ -11,7 +11,7 @@ import re
 
 from benchmark_resources import CASE_RESOURCE_LIMITS
 from benchmark_runtime import verifier_passed
-from evidence import session_events, session_journal, tool_batch_summary
+from evidence import is_completed_turn, session_events, session_journal, tool_batch_summary
 from frontier_report import (FAILURE_KINDS, TASK_COMMIT, TEST_FIELDS, EvidenceError, allowed, boolean,
                              count, cpu_throttling_summary, hex_digest, middle, money, number, object_value, read_object,
                              session_summary)
@@ -106,7 +106,7 @@ def artifact_observation(live, attempt, original_verifier_passed):
             kind = event.get('kind')
             if kind == 'runtime.step_prepared' and first is None:
                 first = journal_time(event)
-            elif kind == 'turn.completed':
+            elif kind == 'runtime.operation' and is_completed_turn(object_value(event.get('record'))):
                 last = journal_time(event)
             elif first is not None and kind == 'tool.result' and event.get('status') == 'ok':
                 for facts in artifact_mutations(event):

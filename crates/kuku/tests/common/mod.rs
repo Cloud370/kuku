@@ -6,6 +6,21 @@ use serde_json::Value;
 
 use kuku::session::session_events_path;
 
+#[allow(dead_code, reason = "shared by Session listing and deletion tests")]
+pub fn session_events(session_id: &str, created_at: &str, prompt: &str, output: &str) -> String {
+    use serde_json::json;
+    let events = [
+        json!({"id":1,"ts":created_at,"kind":"session.created","session_id":session_id,"created_at":created_at}),
+        json!({"id":2,"ts":created_at,"kind":"turn.started","conversation":"main","turn":1}),
+        json!({"id":3,"ts":created_at,"kind":"message.user","source":{"kind":"user"},"delivery":{"command_id":"first","steering":false},"conversation":"main","turn":1,"text":prompt}),
+        json!({"id":4,"ts":created_at,"kind":"runtime.operation","record":{
+            "operation":"turn_settled","address":"main","turn":1,"status":"idle",
+            "output":output,"usage":kuku::UsageTotals::default()
+        }}),
+    ];
+    events.map(|event| event.to_string()).join("\n") + "\n"
+}
+
 /// Outer bound for fixture readiness and durable Session events.
 #[allow(dead_code, reason = "shared only by asynchronous Session fixtures")]
 pub const SESSION_EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);

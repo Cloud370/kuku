@@ -803,7 +803,7 @@ async fn completed_turns(session: &Session, count: usize) {
             .events(0, 256)
             .unwrap()
             .iter()
-            .filter(|event| matches!(event.payload, EventPayload::TurnCompleted { .. }))
+            .filter(|event| event.payload.completed_turn().is_some())
             .count()
             == count)
             .then_some(())

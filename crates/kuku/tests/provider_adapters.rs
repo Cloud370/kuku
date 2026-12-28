@@ -14,8 +14,8 @@ mod config {
     pub use kuku::config::{
         ApiKey, CustomServiceTier, LogsConfig, MediaAdapterSupport, ModelPricing,
         ModelThinkingTest, PromptCacheScope, ProviderAuth, ProviderFormat, ProviderOptions,
-        ProviderProfile, ProviderProxy, RequestFields, RequestedOutput, ResolvedThinking,
-        SubscriptionAccount, SubscriptionChannel, ThinkLevel, resolve_request_url,
+        ProviderProfile, ProviderProxy, RequestFields, RequestedOutput, SubscriptionAccount,
+        SubscriptionChannel, ThinkLevel, resolve_request_url,
     };
 }
 
@@ -27,8 +27,7 @@ mod error {
 
 mod context {
     pub use kuku::context::{
-        CanonicalMessage, ContextAssembly, FileSource, InstructionSource, MemorySource,
-        MessageBlock, Role, ToolResult, ToolSchema, ToolUse,
+        CanonicalMessage, ContextAssembly, MessageBlock, Role, ToolResult, ToolSchema, ToolUse,
     };
 }
 
@@ -273,17 +272,16 @@ mod provider {
     }
 }
 
-use config::{ProviderFormat, ResolvedThinking, resolve_request_url};
+use config::{ProviderFormat, resolve_request_url};
 use context::{
-    CanonicalMessage, ContextAssembly, FileSource, InstructionSource, MemorySource, MessageBlock,
-    Role, ToolResult, ToolSchema, ToolUse,
+    CanonicalMessage, ContextAssembly, MessageBlock, Role, ToolResult, ToolSchema, ToolUse,
 };
 use prompt::PromptCatalog;
 use provider::anthropic::render_body as render_anthropic_body;
 use provider::chunk::ProviderChunk;
 use provider::openai_compat::render_body as render_openai_body;
 use provider::openai_responses::{parse_responses_sse, render_body as render_responses_body};
-use provider::types::{CanonicalPromptInput, ProviderRequest};
+use provider::types::{ProviderCorrelation, ProviderRequest, ResolvedProvider};
 use serde_json::json;
 
 fn test_catalog() -> PromptCatalog {
@@ -314,39 +312,36 @@ fn sample_assembly() -> ContextAssembly {
             },
         ],
         tools: Vec::new(),
-        prompt_asset_sources: vec![
-            FileSource {
-                path: "crates/kuku/prompts/system.md".to_string(),
-                hash: "sha256:system".to_string(),
-            },
-            FileSource {
-                path: "crates/kuku/prompts/project-context.md".to_string(),
-                hash: "sha256:synthetic".to_string(),
-            },
-            FileSource {
-                path: "crates/kuku/prompts/tool-guidance.md".to_string(),
-                hash: "sha256:tool-guidance".to_string(),
-            },
-        ],
-        project_instruction_sources: vec![InstructionSource {
-            path: "/workspace/AGENTS.md".to_string(),
-            kind: "agents".to_string(),
-            hash: "sha256:agents".to_string(),
-            content: "follow project instructions".to_string(),
-        }],
-        memory_sources: vec![MemorySource {
-            path: "/home/user/.kuku/memory.md".to_string(),
-            hash: "sha256:global".to_string(),
-            content: "remember the user prefers concise answers".to_string(),
-        }],
+        prompt_asset_sources: Vec::new(),
+        project_instruction_sources: Vec::new(),
+        memory_sources: Vec::new(),
         runtime_context: None,
-        handoff_summary: None,
     }
 }
 
-fn current_input() -> CanonicalPromptInput {
-    CanonicalPromptInput {
-        parts: vec![CanonicalMessage::user_text("input")],
+fn test_request<'a>(
+    assembly: &'a ContextAssembly,
+    catalog: &'a PromptCatalog,
+    model: &'a str,
+    max_output_tokens: Option<u32>,
+) -> ProviderRequest<'a> {
+    ProviderRequest {
+        system_prompt: &assembly.system_prompt,
+        prelude_messages: &assembly.prelude_messages,
+        history: &assembly.history,
+        tools: &assembly.tools,
+        catalog,
+        model,
+        max_output_tokens,
+    }
+}
+
+fn test_correlation(config: &ResolvedProvider) -> ProviderCorrelation {
+    ProviderCorrelation {
+        session_id: "fixed-session".into(),
+        agent_address: "main".into(),
+        connection_name: config.connection_name.clone(),
+        workspace: std::path::PathBuf::from("."),
     }
 }
 
@@ -364,56 +359,21 @@ fn assembly_with_tool_schema() -> ContextAssembly {
     assembly
 }
 
-fn assembly_with_drift_notice() -> ContextAssembly {
-    let mut assembly = sample_assembly();
-    assembly.prelude_messages.insert(
-        1,
-        CanonicalMessage::user_text(
-            "<kuku_system_notice>\n- Context drift: /workspace/AGENTS.md changed (sha256:old -> sha256:new)\n</kuku_system_notice>",
-        ),
-    );
-    assembly
-}
-
 fn assembly_with_multiblock_current_user() -> ContextAssembly {
     let mut assembly = sample_assembly();
     assembly.history.push(CanonicalMessage {
         role: Role::User,
         blocks: vec![
-            MessageBlock::Text("<kuku_runtime_notices>notice</kuku_runtime_notices>".to_string()),
-            MessageBlock::Text("<kuku_skill_input>inbox</kuku_skill_input>".to_string()),
+            MessageBlock::Text("<kuku_system_notice>notice</kuku_system_notice>".to_string()),
+            MessageBlock::Text("Skill instructions".to_string()),
             MessageBlock::Text("raw user input".to_string()),
         ],
     });
     assembly
 }
 
-fn assembly_with_recovery_notice() -> ContextAssembly {
-    let mut assembly = assembly_with_multiblock_current_user();
-    assembly
-        .history
-        .last_mut()
-        .unwrap()
-        .blocks
-        .push(MessageBlock::Text(
-            "<kuku_recovery_notice>recover</kuku_recovery_notice>".to_string(),
-        ));
-    assembly
-}
-
 fn assembly_with_tool_history() -> ContextAssembly {
     ContextAssembly {
-        system_prompt:
-            "You are the agent running inside kuku, a file-native software engineering runtime."
-                .to_string(),
-        prelude_messages: vec![
-            CanonicalMessage::user_text(
-                "## Environment\n- Workspace: /workspace\n- Platform: linux\n\n## Project Instructions\nNo project instructions found.\n\n## Memory\n- Global memory: No global memory.\n- Project memory: No project memory.",
-            ),
-            CanonicalMessage::user_text(
-                "Use specialized tools when they match the task.\n\nGuidelines:\n\n- Use file discovery tools to find files instead of guessing paths.",
-            ),
-        ],
         history: vec![
             CanonicalMessage {
                 role: Role::Assistant,
@@ -438,25 +398,7 @@ fn assembly_with_tool_history() -> ContextAssembly {
                 })],
             },
         ],
-        tools: Vec::new(),
-        prompt_asset_sources: vec![
-            FileSource {
-                path: "crates/kuku/prompts/system.md".to_string(),
-                hash: "sha256:system".to_string(),
-            },
-            FileSource {
-                path: "crates/kuku/prompts/project-context.md".to_string(),
-                hash: "sha256:synthetic".to_string(),
-            },
-            FileSource {
-                path: "crates/kuku/prompts/tool-guidance.md".to_string(),
-                hash: "sha256:tool-guidance".to_string(),
-            },
-        ],
-        project_instruction_sources: Vec::new(),
-        memory_sources: Vec::new(),
-        runtime_context: None,
-        handoff_summary: None,
+        ..sample_assembly()
     }
 }
 
@@ -478,62 +420,17 @@ fn anthropic_messages_url_normalizes_v1_suffix() {
 }
 
 #[test]
-fn anthropic_render_body_keeps_drift_notice_between_context_and_tool_guidance() {
-    let catalog = test_catalog();
-    let body = render_anthropic_body(&ProviderRequest {
-        stream: false,
-        assembly: assembly_with_drift_notice(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "claude-sonnet-4-6".to_string(),
-        max_output_tokens: Some(1024),
-        temperature: Some(0.2),
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    })
-    .unwrap();
-
-    assert_eq!(body["messages"][0]["role"], "user");
-    assert_eq!(body["messages"][1]["role"], "user");
-    assert_eq!(body["messages"][2]["role"], "user");
-    assert!(
-        body["messages"][0]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("<kuku_execution_context>")
-    );
-    assert!(
-        body["messages"][1]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("<kuku_system_notice>")
-    );
-    assert!(
-        body["messages"][2]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("<kuku_tool_guidance>")
-    );
-}
-
-#[test]
 fn anthropic_render_body_preserves_layer_order() {
     let catalog = test_catalog();
-    let body = render_anthropic_body(&ProviderRequest {
-        stream: false,
-        assembly: sample_assembly(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "claude-sonnet-4-6".to_string(),
-        max_output_tokens: Some(1024),
-        temperature: Some(0.2),
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    })
-    .unwrap();
+    let body = render_anthropic_body(&test_request(
+        &sample_assembly(),
+        &catalog,
+        "claude-sonnet-4-6",
+        Some(1024),
+    ));
 
     assert_eq!(body["model"], "claude-sonnet-4-6");
-    assert_eq!(body["stream"], false);
+    assert!(body.get("stream").is_none());
     assert_eq!(body["max_tokens"], 1024);
     assert_eq!(body["messages"][0]["role"], "user");
     assert_eq!(body["messages"][1]["role"], "user");
@@ -561,35 +458,23 @@ fn anthropic_render_body_preserves_layer_order() {
 #[test]
 fn anthropic_render_body_includes_tools_and_native_tool_results() {
     let catalog = test_catalog();
-    let tool_body = render_anthropic_body(&ProviderRequest {
-        stream: false,
-        assembly: assembly_with_tool_schema(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "claude-sonnet-4-6".to_string(),
-        max_output_tokens: None,
-        temperature: None,
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    })
-    .unwrap();
+    let tool_body = render_anthropic_body(&test_request(
+        &assembly_with_tool_schema(),
+        &catalog,
+        "claude-sonnet-4-6",
+        None,
+    ));
 
     assert_eq!(tool_body["tools"][0]["name"], "find_files");
     assert_eq!(tool_body["tools"][0]["input_schema"]["type"], "object");
     assert!(tool_body["tools"][0].get("cache_control").is_none());
 
-    let history_body = render_anthropic_body(&ProviderRequest {
-        stream: false,
-        assembly: assembly_with_tool_history(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "claude-sonnet-4-6".to_string(),
-        max_output_tokens: None,
-        temperature: None,
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    })
-    .unwrap();
+    let history_body = render_anthropic_body(&test_request(
+        &assembly_with_tool_history(),
+        &catalog,
+        "claude-sonnet-4-6",
+        None,
+    ));
 
     assert_eq!(
         history_body["messages"][2]["content"][1]["type"],
@@ -608,18 +493,12 @@ fn anthropic_render_body_includes_tools_and_native_tool_results() {
 #[test]
 fn anthropic_render_body_keeps_current_user_as_multiple_text_blocks() {
     let catalog = test_catalog();
-    let body = render_anthropic_body(&ProviderRequest {
-        stream: false,
-        assembly: assembly_with_multiblock_current_user(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "claude-sonnet-4-6".to_string(),
-        max_output_tokens: None,
-        temperature: None,
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    })
-    .unwrap();
+    let body = render_anthropic_body(&test_request(
+        &assembly_with_multiblock_current_user(),
+        &catalog,
+        "claude-sonnet-4-6",
+        None,
+    ));
 
     let messages = body["messages"].as_array().unwrap();
     let current = messages.last().unwrap()["content"].as_array().unwrap();
@@ -627,85 +506,85 @@ fn anthropic_render_body_keeps_current_user_as_multiple_text_blocks() {
     assert_eq!(current.len(), 3);
     assert_eq!(
         current[0]["text"],
-        "<kuku_runtime_notices>notice</kuku_runtime_notices>"
+        "<kuku_system_notice>notice</kuku_system_notice>"
     );
-    assert_eq!(
-        current[1]["text"],
-        "<kuku_skill_input>inbox</kuku_skill_input>"
-    );
+    assert_eq!(current[1]["text"], "Skill instructions");
     assert_eq!(current[2]["text"], "raw user input");
     assert!(current[2].get("cache_control").is_none());
     assert!(current[0].get("cache_control").is_none());
     assert!(current[1].get("cache_control").is_none());
-    assert!(
-        !serde_json::to_string(&body)
-            .unwrap()
-            .contains("<kuku_turn_frame>")
-    );
 }
 
 #[test]
-fn anthropic_recovery_keeps_original_request_as_exact_prefix() {
+fn all_protocols_append_runtime_notices_and_new_input_after_the_admitted_prefix() {
     let catalog = test_catalog();
-    let render = |assembly| {
-        render_anthropic_body(&ProviderRequest {
-            stream: false,
-            assembly,
-            catalog: &catalog,
-            current_input: current_input(),
-            model: "claude-sonnet-4-6".to_string(),
-            max_output_tokens: Some(37),
-            temperature: None,
-            think_level: kuku::config::ThinkLevel::Off,
-            thinking: ResolvedThinking::default(),
-        })
-        .unwrap()
-    };
-    let original = render(assembly_with_multiblock_current_user());
-    let recovered = render(assembly_with_recovery_notice());
-    let original_messages = original["messages"].as_array().unwrap();
-    let recovered_messages = recovered["messages"].as_array().unwrap();
-    let original_current = original_messages.last().unwrap()["content"]
-        .as_array()
-        .unwrap();
-    let recovered_current = recovered_messages.last().unwrap()["content"]
-        .as_array()
-        .unwrap();
-
-    assert_eq!(original["system"], recovered["system"]);
-    assert_eq!(
-        &original_messages[..original_messages.len() - 1],
-        &recovered_messages[..recovered_messages.len() - 1]
-    );
-    assert_eq!(
-        original_current,
-        &recovered_current[..original_current.len()]
-    );
-    assert_eq!(recovered["max_tokens"], 37);
+    for (format, model) in [
+        (ProviderFormat::Anthropic, "claude-sonnet-4-6"),
+        (ProviderFormat::OpenAiChat, "gpt-5.4-mini"),
+        (ProviderFormat::OpenAiResponses, "gpt-5.4"),
+    ] {
+        let render = |assembly: &ContextAssembly| {
+            let request = test_request(assembly, &catalog, model, Some(37));
+            match format {
+                ProviderFormat::Anthropic => render_anthropic_body(&request),
+                ProviderFormat::OpenAiChat => render_openai_body(&request),
+                ProviderFormat::OpenAiResponses => render_responses_body(&request),
+            }
+        };
+        let mut assembly = assembly_with_multiblock_current_user();
+        let original = render(&assembly);
+        let notice = "<kuku_system_notice>New runtime information.</kuku_system_notice>";
+        assembly.history.extend([
+            CanonicalMessage::assistant(vec![MessageBlock::Text("first answer".into())]),
+            CanonicalMessage::user_text(notice),
+            CanonicalMessage::user_text("next turn"),
+        ]);
+        let next = render(&assembly);
+        let (messages, limit) = match format {
+            ProviderFormat::OpenAiResponses => ("input", "max_output_tokens"),
+            _ => ("messages", "max_tokens"),
+        };
+        let prefix = original[messages].as_array().unwrap();
+        let continued = next[messages].as_array().unwrap();
+        assert!(continued.starts_with(prefix), "{format:?}");
+        let suffix = &continued[prefix.len()..];
+        assert_eq!(suffix.len(), 3);
+        for (message, (role, text)) in suffix.iter().zip([
+            ("assistant", "first answer"),
+            ("user", notice),
+            ("user", "next turn"),
+        ]) {
+            assert_eq!(message["role"], role);
+            let content = match (format, role) {
+                (ProviderFormat::Anthropic, _) => json!([{"type": "text", "text": text}]),
+                (ProviderFormat::OpenAiResponses, "user") => {
+                    json!([{"type": "input_text", "text": text}])
+                }
+                _ => json!(text),
+            };
+            assert_eq!(message["content"], content);
+        }
+        if format == ProviderFormat::Anthropic {
+            assert_eq!(next["system"], original["system"]);
+        }
+        assert_eq!(next[limit], 37);
+    }
 }
 
 #[test]
 fn anthropic_request_preset_uses_top_level_automatic_cache_control() {
     let catalog = test_catalog();
-    let request = ProviderRequest {
-        stream: true,
-        assembly: sample_assembly(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "claude-sonnet-4-6".to_string(),
-        max_output_tokens: None,
-        temperature: None,
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    };
-    let mut config = provider::types::ResolvedProvider {
+    let assembly = sample_assembly();
+    let request = test_request(&assembly, &catalog, "claude-sonnet-4-6", None);
+    let mut config = ResolvedProvider {
         kind: provider::types::ProviderKind::Anthropic,
-        model: request.model.clone(),
+        model: request.model.into(),
         base_url: "https://api.anthropic.com".into(),
         ..Default::default()
     };
     config.capabilities.profile = kuku::config::ProviderProfile::Anthropic;
-    let prepared = provider::prepare::prepare_provider_request(&config, &request, None).unwrap();
+    let prepared =
+        provider::prepare_provider_request(&config, &request, &test_correlation(&config)).unwrap();
     let body = prepared.body.as_json();
 
     assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
@@ -765,63 +644,17 @@ fn responses_url_appends_path() {
 }
 
 #[test]
-fn openai_render_body_keeps_drift_notice_between_context_and_tool_guidance() {
-    let catalog = test_catalog();
-    let body = render_openai_body(&ProviderRequest {
-        stream: false,
-        assembly: assembly_with_drift_notice(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "gpt-5.4-mini".to_string(),
-        max_output_tokens: Some(2048),
-        temperature: Some(0.7),
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    })
-    .unwrap();
-
-    assert_eq!(body["messages"][0]["role"], "system");
-    assert_eq!(body["messages"][1]["role"], "user");
-    assert_eq!(body["messages"][2]["role"], "user");
-    assert_eq!(body["messages"][3]["role"], "user");
-    assert!(
-        body["messages"][1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("<kuku_execution_context>")
-    );
-    assert!(
-        body["messages"][2]["content"]
-            .as_str()
-            .unwrap()
-            .contains("<kuku_system_notice>")
-    );
-    assert!(
-        body["messages"][3]["content"]
-            .as_str()
-            .unwrap()
-            .contains("<kuku_tool_guidance>")
-    );
-}
-
-#[test]
 fn openai_render_body_preserves_layer_order() {
     let catalog = test_catalog();
-    let body = render_openai_body(&ProviderRequest {
-        stream: false,
-        assembly: sample_assembly(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "gpt-5.4-mini".to_string(),
-        max_output_tokens: Some(2048),
-        temperature: Some(0.7),
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    })
-    .unwrap();
+    let body = render_openai_body(&test_request(
+        &sample_assembly(),
+        &catalog,
+        "gpt-5.4-mini",
+        Some(2048),
+    ));
 
     assert_eq!(body["model"], "gpt-5.4-mini");
-    assert_eq!(body["stream"], false);
+    assert!(body.get("stream").is_none());
     assert_eq!(body["max_tokens"], 2048);
     assert_eq!(body["messages"][0]["role"], "system");
     assert_eq!(body["messages"][1]["role"], "user");
@@ -838,18 +671,12 @@ fn openai_render_body_preserves_layer_order() {
 #[test]
 fn openai_render_body_includes_tools_and_role_tool_messages() {
     let catalog = test_catalog();
-    let tool_body = render_openai_body(&ProviderRequest {
-        stream: false,
-        assembly: assembly_with_tool_schema(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "gpt-5.4-mini".to_string(),
-        max_output_tokens: None,
-        temperature: None,
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    })
-    .unwrap();
+    let tool_body = render_openai_body(&test_request(
+        &assembly_with_tool_schema(),
+        &catalog,
+        "gpt-5.4-mini",
+        None,
+    ));
 
     assert_eq!(tool_body["tools"][0]["type"], "function");
     assert_eq!(tool_body["tools"][0]["function"]["name"], "find_files");
@@ -858,18 +685,12 @@ fn openai_render_body_includes_tools_and_role_tool_messages() {
         "object"
     );
 
-    let history_body = render_openai_body(&ProviderRequest {
-        stream: false,
-        assembly: assembly_with_tool_history(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "gpt-5.4-mini".to_string(),
-        max_output_tokens: None,
-        temperature: None,
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    })
-    .unwrap();
+    let history_body = render_openai_body(&test_request(
+        &assembly_with_tool_history(),
+        &catalog,
+        "gpt-5.4-mini",
+        None,
+    ));
 
     assert_eq!(
         history_body["messages"][3]["tool_calls"][0]["id"],
@@ -883,18 +704,12 @@ fn openai_render_body_includes_tools_and_role_tool_messages() {
 #[test]
 fn openai_chat_render_body_joins_current_user_blocks_in_order() {
     let catalog = test_catalog();
-    let body = render_openai_body(&ProviderRequest {
-        stream: false,
-        assembly: assembly_with_multiblock_current_user(),
-        catalog: &catalog,
-        current_input: current_input(),
-        model: "gpt-5.4-mini".to_string(),
-        max_output_tokens: None,
-        temperature: None,
-        think_level: kuku::config::ThinkLevel::Off,
-        thinking: ResolvedThinking::default(),
-    })
-    .unwrap();
+    let body = render_openai_body(&test_request(
+        &assembly_with_multiblock_current_user(),
+        &catalog,
+        "gpt-5.4-mini",
+        None,
+    ));
 
     let messages = body["messages"].as_array().unwrap();
     let current = messages.last().unwrap();
@@ -902,44 +717,8 @@ fn openai_chat_render_body_joins_current_user_blocks_in_order() {
     assert_eq!(current["role"], "user");
     assert_eq!(
         current["content"],
-        "<kuku_runtime_notices>notice</kuku_runtime_notices>\n\n<kuku_skill_input>inbox</kuku_skill_input>\n\nraw user input"
+        "<kuku_system_notice>notice</kuku_system_notice>\n\nSkill instructions\n\nraw user input"
     );
-}
-
-#[test]
-fn openai_chat_recovery_keeps_original_request_as_exact_prefix() {
-    let catalog = test_catalog();
-    let render = |assembly| {
-        render_openai_body(&ProviderRequest {
-            stream: false,
-            assembly,
-            catalog: &catalog,
-            current_input: current_input(),
-            model: "gpt-5.4-mini".to_string(),
-            max_output_tokens: Some(37),
-            temperature: None,
-            think_level: kuku::config::ThinkLevel::Off,
-            thinking: ResolvedThinking::default(),
-        })
-        .unwrap()
-    };
-    let original = render(assembly_with_multiblock_current_user());
-    let recovered = render(assembly_with_recovery_notice());
-    let original_messages = original["messages"].as_array().unwrap();
-    let recovered_messages = recovered["messages"].as_array().unwrap();
-    let original_current = original_messages.last().unwrap()["content"]
-        .as_str()
-        .unwrap();
-    let recovered_current = recovered_messages.last().unwrap()["content"]
-        .as_str()
-        .unwrap();
-
-    assert_eq!(
-        &original_messages[..original_messages.len() - 1],
-        &recovered_messages[..recovered_messages.len() - 1]
-    );
-    assert!(recovered_current.starts_with(original_current));
-    assert_eq!(recovered["max_tokens"], 37);
 }
 
 #[test]

@@ -101,6 +101,18 @@ pub(super) struct JobIndex {
 struct AgentJobs {
     running: BTreeSet<u64>,
     jobs: BTreeMap<u64, JobSnapshot>,
+    // An automatic promotion can outlive the Turn worker that requested it.
+    // Reopening settles live Jobs, so the wait belongs only to this Session.
+    #[serde(skip)]
+    foreground: Option<u64>,
+}
+
+impl AgentJobs {
+    fn release_foreground(&mut self, sequence: u64) {
+        if self.foreground == Some(sequence) {
+            self.foreground = None;
+        }
+    }
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -136,7 +148,7 @@ impl JobReplay {
         match &event.payload {
             EventPayload::ToolCall {
                 turn,
-                conversation: Some(agent),
+                conversation: agent,
                 tool_call_id,
                 tool,
                 ..
@@ -170,7 +182,7 @@ impl JobReplay {
             }
             EventPayload::ToolResult {
                 turn,
-                conversation: Some(agent),
+                conversation: agent,
                 tool_call_id,
                 status,
                 structured,
@@ -181,29 +193,22 @@ impl JobReplay {
                     .remove(&(agent.clone(), *turn, tool_call_id.clone()));
                 if let (Some(data), Some(call)) = (structured, call) {
                     if status == "ok" {
-                        self.observe_result(state, event, agent, data, call)?;
+                        self.observe_result(state, event, agent, *turn, data, call)?;
                     }
                 }
             }
-            EventPayload::TurnCompleted {
-                turn, conversation, ..
+            payload => {
+                if let Some((owner, turn)) = payload.terminal_turn() {
+                    self.calls
+                        .retain(|(agent, call_turn, _), _| agent != owner || *call_turn != turn);
+                }
             }
-            | EventPayload::TurnCancelled {
-                turn, conversation, ..
-            }
-            | EventPayload::TurnInterrupted {
-                turn, conversation, ..
-            } => {
-                self.calls
-                    .retain(|(agent, call_turn, _), _| agent != conversation || call_turn != turn);
-            }
-            _ => {}
         }
         Ok(())
     }
 
     pub(super) fn settle_unanswered_controls(self, session: &Session) -> Result<()> {
-        let state = session.inner.state.lock().unwrap();
+        let mut state = session.inner.state.lock().unwrap();
         let mut calls = self.calls.into_iter().collect::<Vec<_>>();
         calls.sort_unstable_by(|(key, _), (other, _)| key.cmp(other));
         for ((agent, turn, id), call) in calls {
@@ -229,7 +234,8 @@ impl JobReplay {
                 }
                 JobControl::Cancel => continue,
             };
-            EventStore::open(session.events_path())?.append(
+            session.append_execution_fact(
+                &mut state,
                 super::controls::cancelled_tool_result(
                     &agent,
                     turn,
@@ -269,6 +275,7 @@ impl JobReplay {
         state: &mut State,
         event: &StoredEvent,
         agent: &str,
+        turn: u64,
         data: &serde_json::Value,
         call: JobCall,
     ) -> Result<()> {
@@ -285,7 +292,7 @@ impl JobReplay {
             } => {
                 if let Some(id) = job_id {
                     if dispatched && data["kind"] == control.result_kind() && data["id"] == id {
-                        state.acknowledge_job_result(agent, &id)?;
+                        state.acknowledge_job_result(agent, &id, turn)?;
                     }
                 }
             }
@@ -556,36 +563,9 @@ impl Session {
         self.inner.state.lock().unwrap().jobs.running_count(agent)
     }
 
-    pub(crate) fn append_job_control_result(&self, payload: EventPayload) -> Result<StoredEvent> {
-        let EventPayload::ToolResult {
-            conversation: Some(agent),
-            status,
-            structured: Some(data),
-            ..
-        } = &payload
-        else {
-            return Err(Error::InvalidEventStream(
-                "invalid Job control result".into(),
-            ));
-        };
-        let id = data["id"]
-            .as_str()
-            .filter(|_| status == "ok" && JobControl::is_result(data))
-            .ok_or_else(|| Error::InvalidEventStream("invalid Job control identity".into()))?;
-        let mut state = self.inner.state.lock().unwrap();
-        if state.jobs.get(agent, id)?.status == JobStatus::Running {
-            return Err(Error::InvalidEventStream(format!(
-                "Job '{id}' returned before completion"
-            )));
-        }
-        let (agent, id) = (agent.clone(), id.to_owned());
-        let mut writer = self.inner.writer.lock().unwrap();
-        let writer = writer
-            .as_mut()
-            .ok_or_else(|| Error::InvalidArgument("session resources are closed".into()))?;
-        let event = writer.append(payload)?;
-        state.acknowledge_job_result(&agent, &id)?;
-        Ok(event)
+    pub(crate) fn foreground_job_id(&self, agent: &str, turn: u64) -> Option<String> {
+        let state = self.inner.state.lock().unwrap();
+        state.jobs.foreground(agent, turn).map(|job| job.id.clone())
     }
 
     pub(crate) async fn wait_for_job_input(
@@ -605,7 +585,17 @@ impl Session {
                 }
                 Ok(())
             },
-            input = self.wait_for_step_input(agent, skill_names, super::StepWait::Job(job_id)) => input.map(|_| ()),
+            input = self.wait_for_step_input(agent, skill_names, super::StepWait::ForegroundJob(job_id)) => {
+                input?;
+                // Steering releases this wait even if the Job keeps running.
+                let mut state = self.inner.state.lock().unwrap();
+                if let Some(jobs) = state.jobs.agents.get_mut(agent)
+                    && let Some(sequence) = job_sequence(job_id)
+                {
+                    jobs.release_foreground(sequence);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -620,10 +610,8 @@ impl Session {
         F: Future<Output = ToolResultEnvelope> + Send + 'static,
     {
         let mut state = self.inner.state.lock().unwrap();
-        let agent = self.executing_agent(&state, &request.agent, request.execution_id)?;
-        if agent.snapshot.turn != Some(request.turn) {
-            return Err(Error::ExecutionNotActive(request.execution_id));
-        }
+        let agent =
+            self.executing_turn(&state, &request.agent, request.execution_id, request.turn)?;
         let steered = request.blocks_next_step
             && agent
                 .admissible_step_input(skills, super::StepWait::Foreground)
@@ -780,24 +768,20 @@ impl Session {
             facts["blocks_next_step"] = json!(true);
         }
         let envelope = ToolResultEnvelope::ok(&summary, serde_json::to_string(&model_view)?, facts);
-        let mut writer = self.inner.writer.lock().unwrap();
-        let writer = writer
-            .as_mut()
-            .ok_or(Error::ExecutionNotActive(request.execution_id))?;
-        let event = writer.append(EventPayload::ToolResult {
-            turn: request.turn,
-            ts: timestamp()?,
-            conversation: Some(request.agent.clone()),
-            tool_call_id: request.tool_call_id.clone(),
-            status: envelope.status.clone(),
-            summary,
-            model_content: envelope.model_content.clone(),
-            truncated: false,
-            files_read: Vec::new(),
-            files_changed: Vec::new(),
-            commands_run: Vec::new(),
-            structured: envelope.structured.clone(),
-        })?;
+        let event = self.append_execution_fact(
+            state,
+            EventPayload::ToolResult {
+                turn: request.turn,
+                ts: timestamp()?,
+                conversation: request.agent.clone(),
+                tool_call_id: request.tool_call_id.clone(),
+                status: envelope.status.clone(),
+                summary,
+                model_content: envelope.model_content.clone(),
+                truncated: false,
+                structured: envelope.structured.clone(),
+            },
+        )?;
         state.jobs.register(&event)?;
         state
             .jobs
@@ -958,6 +942,33 @@ impl State {
         }
         Ok(self.jobs.summaries(agent, before))
     }
+
+    pub(super) fn validate_job_control_result(
+        &self,
+        payload: &EventPayload,
+    ) -> Result<(String, String)> {
+        let EventPayload::ToolResult {
+            conversation: agent,
+            status,
+            structured: Some(data),
+            ..
+        } = payload
+        else {
+            return Err(Error::InvalidEventStream(
+                "invalid Job control result".into(),
+            ));
+        };
+        let id = data["id"]
+            .as_str()
+            .filter(|_| status == "ok" && JobControl::is_result(data))
+            .ok_or_else(|| Error::InvalidEventStream("invalid Job control identity".into()))?;
+        if self.jobs.get(agent, id)?.status == JobStatus::Running {
+            return Err(Error::InvalidEventStream(format!(
+                "Job '{id}' returned before completion"
+            )));
+        }
+        Ok((agent.clone(), id.to_owned()))
+    }
 }
 
 impl JobIndex {
@@ -978,10 +989,17 @@ impl JobIndex {
         self.agents.get(agent).map_or(0, |jobs| jobs.running.len())
     }
 
+    pub(super) fn foreground(&self, agent: &str, turn: u64) -> Option<&JobSnapshot> {
+        let jobs = self.agents.get(agent)?;
+        jobs.jobs
+            .get(&jobs.foreground?)
+            .filter(|job| job.turn == turn)
+    }
+
     fn register(&mut self, event: &StoredEvent) -> Result<()> {
         let EventPayload::ToolResult {
             turn,
-            conversation: Some(agent),
+            conversation: agent,
             tool_call_id,
             summary,
             structured: Some(data),
@@ -1004,6 +1022,9 @@ impl JobIndex {
         self.sequence = sequence;
         let agent_jobs = self.agents.entry(agent.clone()).or_default();
         agent_jobs.running.insert(sequence);
+        if data["blocks_next_step"] == true {
+            agent_jobs.foreground = Some(sequence);
+        }
         agent_jobs.jobs.insert(
             sequence,
             JobSnapshot {
@@ -1055,6 +1076,7 @@ impl JobIndex {
         snapshot.output_id = completion.result.output_id().map(str::to_owned);
         snapshot.finished_at = Some(completion.event_id);
         jobs.running.remove(&sequence);
+        jobs.release_foreground(sequence);
         self.active_since.remove(&sequence);
         Ok(())
     }

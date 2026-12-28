@@ -168,7 +168,13 @@ impl ToolAdapter for HoldTool {
                         self.cleanup_started.notify_one();
                         self.cleanup_finished.notified().await;
                     }
-                    Ok(ToolOutput::success("held tool cleaned up"))
+                    Ok(ToolOutput {
+                        status: kuku::ToolStatus::Cancelled,
+                        summary: "held tool cancelled".into(),
+                        content: "held tool cleaned up".into(),
+                        data: None,
+                        cleanup_incomplete: false,
+                    })
                 },
             }
         })
@@ -1146,7 +1152,11 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
                 turn,
                 text: "old interrupted input".into(),
                 source: kuku::InputSource::User,
-                delivery: None,
+                delivery: kuku::event::types::MessageDelivery {
+                    command_id: "input".into(),
+                    steering: false,
+                    values: Vec::new(),
+                },
                 images: vec![],
             })
             .unwrap();
@@ -1154,7 +1164,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
             .append(EventPayload::ToolCall {
                 turn,
                 ts: ts.into(),
-                conversation: Some("main".into()),
+                conversation: "main".into(),
                 tool_call_id: "old-tool".into(),
                 request_id: "old-request".into(),
                 index: 0,
@@ -1489,7 +1499,7 @@ async fn nested_delegation_keeps_question_and_long_result_with_the_requester() {
                 conversation,
                 text,
                 source: InputSource::Result { agent, .. },
-                delivery: Some(delivery),
+                delivery,
                 ..
             } if conversation == "worker" && agent == "reviewer" => Some((text, delivery)),
             _ => None,

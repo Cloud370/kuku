@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn only_a_successful_settlement_completes_a_turn() {
+    use super::history::{event_conversation, event_turn, successful_settlement};
+    use serde_json::json;
+
+    let payload = successful_settlement("review", 7, "");
+    assert_eq!(payload.kind_name(), "runtime.operation");
+    assert_eq!(payload.completed_turn(), Some(("review", 7)));
+    assert_eq!(payload.agent_address(), Some("review"));
+    assert_eq!(event_conversation(&payload), Some("review"));
+    assert_eq!(event_turn(&payload), Some(7));
+
+    let EventPayload::Unknown(value) = payload else {
+        unreachable!()
+    };
+    for (field, invalid) in [
+        ("operation", json!("inputs_accepted")),
+        ("address", json!(null)),
+        ("turn", json!(null)),
+        ("output", json!(null)),
+        ("output", json!(false)),
+        ("status", json!("stopped")),
+        ("status", json!("interrupted")),
+    ] {
+        let mut changed = value.clone();
+        changed["record"][field] = invalid;
+        let payload = EventPayload::Unknown(changed);
+        assert_eq!(payload.completed_turn(), None);
+        assert_eq!(payload.terminal_turn(), None);
+    }
+    let mut changed = value;
+    changed["kind"] = json!("another.operation");
+    assert_eq!(EventPayload::Unknown(changed).completed_turn(), None);
+}
+
+#[test]
 fn model_response_round_trips_scoped_terminal_state_and_u64_usage() {
     let event = StoredEvent {
         id: 1,
@@ -11,7 +46,7 @@ fn model_response_round_trips_scoped_terminal_state_and_u64_usage() {
             request_id: "req_1".to_string(),
             text: "partial".to_string(),
             thinking: None,
-            stop_reason: Some(ModelStopReason::Length),
+            stop_reason: ModelStopReason::Length,
             input_tokens_total: Some(u64::from(u32::MAX) + 1),
             output_tokens_total: Some(0),
         },
@@ -25,37 +60,6 @@ fn model_response_round_trips_scoped_terminal_state_and_u64_usage() {
         json["input_tokens_total"].as_u64()
     );
     assert_eq!(Some(0), json["output_tokens_total"].as_u64());
-    assert_eq!(event, serde_json::from_value(json).unwrap());
-}
-
-#[test]
-fn model_recovery_round_trips_prompt_provenance_and_zero_usage() {
-    let event = StoredEvent {
-        id: 8,
-        payload: EventPayload::ModelRecovery {
-            conversation: "review".to_string(),
-            turn: 4,
-            ts: "t".to_string(),
-            from_request_id: "req_1".to_string(),
-            to_request_id: "req_2".to_string(),
-            reason: ModelStopReason::Length,
-            attempt: 1,
-            max_attempts: 1,
-            failed_max_output_tokens: Some(32_768),
-            retry_max_output_tokens: Some(32_768),
-            output_tokens_total: Some(0),
-            discarded_tool_calls: 2,
-            notice: "notice".to_string(),
-            prompt_path: "runtime/recovery.md".to_string(),
-            prompt_hash: "sha256:abc".to_string(),
-        },
-    };
-
-    let json = serde_json::to_value(&event).unwrap();
-    assert_eq!(json["kind"], "model.recovery");
-    assert_eq!(json["output_tokens_total"], 0);
-    assert_eq!(32_768, json["failed_max_output_tokens"]);
-    assert_eq!(32_768, json["retry_max_output_tokens"]);
     assert_eq!(event, serde_json::from_value(json).unwrap());
 }
 
@@ -77,64 +81,31 @@ fn model_response_preserves_unknown_upstream_stop_reason() {
         event.payload,
         EventPayload::ModelResponse {
             conversation,
-            stop_reason: Some(ModelStopReason::Unknown(ref reason)),
+            stop_reason: ModelStopReason::Unknown(ref reason),
             ..
         } if conversation == "main" && reason == "provider_limit"
     ));
 }
 
 #[test]
-fn empty_stop_reason_is_treated_as_missing() {
-    let event: StoredEvent = serde_json::from_value(serde_json::json!({
-        "id": 1,
-        "kind": "model.response",
-        "conversation": "main",
-        "turn": 7,
-        "ts": "t",
-        "request_id": "req_1",
-        "text": "partial",
-        "stop_reason": "",
-    }))
-    .unwrap();
-
-    assert!(matches!(
-        event.payload,
-        EventPayload::ModelResponse {
-            stop_reason: None,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn handoff_round_trip() {
-    let event = StoredEvent {
-        id: 43,
-        payload: EventPayload::Handoff {
-            turn: 3,
-            ts: "2026-05-27T00:00:01Z".to_string(),
-            request_id: "req_3".to_string(),
-            summary: "## Goal\nBuild feature X".to_string(),
-            keep_turns: 2,
-        },
-    };
-    let json = serde_json::to_string(&event).unwrap();
-    let back: StoredEvent = serde_json::from_str(&json).unwrap();
-    assert_eq!(event, back);
-}
-
-#[test]
-fn handoff_event_type_tag_is_handoff() {
-    let event = StoredEvent {
-        id: 1,
-        payload: EventPayload::Handoff {
-            turn: 1,
-            ts: "t".to_string(),
-            request_id: "req_1".to_string(),
-            summary: "s".to_string(),
-            keep_turns: 0,
-        },
-    };
-    let json = serde_json::to_value(&event).unwrap();
-    assert_eq!(json["kind"], "handoff");
+fn malformed_known_facts_cannot_hide_as_unknown_events() {
+    let response = serde_json::json!({
+        "id": 1, "kind": "model.response", "conversation": "main",
+        "turn": 7, "ts": "t", "request_id": "req_1", "text": "partial"
+    });
+    let mut empty = response.clone();
+    empty["stop_reason"] = "".into();
+    for invalid in [
+        response,
+        empty,
+        serde_json::json!({"id":2, "kind":"tool.call", "turn":7, "ts":"t",
+            "tool_call_id":"read", "request_id":"req_1", "index":0, "tool":"read_file", "args":{}}),
+        serde_json::json!({"id":3, "kind":"message.user", "turn":7, "ts":"t", "conversation":"main",
+            "text":"hello", "source":crate::InputSource::User}),
+    ] {
+        assert!(serde_json::from_value::<StoredEvent>(invalid).is_err());
+    }
+    let future = serde_json::json!({"id":4, "kind":"another.event", "key":"value"});
+    let decoded: StoredEvent = serde_json::from_value(future.clone()).unwrap();
+    assert_eq!(decoded.payload, EventPayload::Unknown(future));
 }

@@ -760,7 +760,11 @@ mod tests {
                 conversation: "main".into(),
                 text: "Read the start of the file".into(),
                 source: crate::InputSource::User,
-                delivery: None,
+                delivery: crate::event::types::MessageDelivery {
+                    command_id: "input".into(),
+                    steering: false,
+                    values: Vec::new(),
+                },
                 images: Vec::new(),
             },
         };
@@ -846,7 +850,7 @@ mod tests {
         if let crate::event::EventPayload::ToolResult { conversation, .. } =
             &mut review_read.payload
         {
-            *conversation = Some("review".to_string());
+            *conversation = "review".to_string();
         }
 
         let main_result = super::read_file(

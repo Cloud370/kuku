@@ -1,7 +1,6 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::Instant;
 
-use kuku::ModelRecoveryInfo;
 use kuku_client::{Acknowledgement, HistoryEntry, HistoryKind, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,15 +29,6 @@ enum Preview {
         id: String,
         status: String,
         summary: String,
-    },
-    ModelRecovery {
-        #[serde(flatten)]
-        info: ModelRecoveryInfo,
-    },
-    ToolOutput,
-    Error {
-        code: String,
-        message: String,
     },
     Permission,
     Done,
@@ -133,13 +123,6 @@ impl RunRenderer {
                     println!("{}", self.display.tool_result(&status, &summary, &id));
                 }
             }
-            Preview::ModelRecovery { info } => self.recovery(info)?,
-            Preview::ToolOutput => {
-                if self.stream_json {
-                    write_json(&event)?;
-                }
-            }
-            Preview::Error { code, message } => eprintln!("{code}: {message}"),
             Preview::Permission
             | Preview::Done
             | Preview::Cancelled
@@ -311,17 +294,6 @@ impl RunRenderer {
                 println!("{}", self.display.thinking_end(elapsed));
             }
         }
-    }
-
-    fn recovery(&mut self, info: kuku::query::ModelRecoveryInfo) -> CliResult {
-        self.close_thinking();
-        self.rendered_text.clear();
-        if self.stream_json {
-            write_json(&OutputLine::model_recovery(info))?;
-        } else {
-            println!("{}", self.display.model_recovery(&info));
-        }
-        Ok(())
     }
 }
 

@@ -34,47 +34,8 @@ pub fn render_event_brief(event: &StoredEvent, verbose: bool) -> String {
 fn event_details(payload: &EventPayload, verbose: bool) -> String {
     match payload {
         EventPayload::MessageUser { text, .. } => text.chars().take(60).collect(),
-        EventPayload::ContextSources {
-            request_id,
-            project_instruction_sources,
-            memory_sources,
-            ..
-        } => {
-            if verbose {
-                format!(
-                    "req={request_id}  project={}  memory={}",
-                    project_instruction_sources.len(),
-                    memory_sources.len()
-                )
-            } else {
-                format!(
-                    "project={}  memory={}",
-                    project_instruction_sources.len(),
-                    memory_sources.len()
-                )
-            }
-        }
-        EventPayload::ModelResponse { text, .. } => {
-            let preview: String = text.chars().take(60).collect();
-            preview
-        }
-        EventPayload::ModelRecovery {
-            from_request_id,
-            to_request_id,
-            attempt,
-            max_attempts,
-            ..
-        } => format!(
-            "from={from_request_id}  retry={to_request_id}  attempt={attempt}/{max_attempts}"
-        ),
-        EventPayload::ContextSkills {
-            catalog_id,
-            bootstrap_loaded,
-            ..
-        } => format!(
-            "snapshot={catalog_id}  bootstrap_loaded={}",
-            bootstrap_loaded.len()
-        ),
+        EventPayload::ModelResponse { text, .. } => text.chars().take(60).collect(),
+        EventPayload::ContextSkills { catalog_id, .. } => format!("snapshot={catalog_id}"),
         EventPayload::ToolCall {
             tool,
             args,
@@ -118,13 +79,12 @@ fn event_details(payload: &EventPayload, verbose: bool) -> String {
                 format!("request  {tool}  {risk}  {candidate}")
             }
         }
-        EventPayload::PermissionAllow {
-            tool,
-            scope,
-            matcher,
-            ..
-        } => {
-            format!("allow  {tool}  {scope}  {matcher}")
+        EventPayload::PermissionAllow { tool, source, .. } => {
+            if verbose {
+                format!("allow  {tool}  {source}")
+            } else {
+                format!("allow  {tool}")
+            }
         }
         EventPayload::PermissionDeny {
             tool,
@@ -136,18 +96,6 @@ fn event_details(payload: &EventPayload, verbose: bool) -> String {
                 format!("deny  {tool}  {source}  {reason}")
             } else {
                 format!("deny  {tool}  {reason}")
-            }
-        }
-        EventPayload::Handoff {
-            summary,
-            keep_turns,
-            ..
-        } => {
-            let preview: String = summary.chars().take(60).collect();
-            if verbose {
-                format!("handoff  keep_turns={keep_turns}  {preview}")
-            } else {
-                format!("handoff  {preview}")
             }
         }
         EventPayload::TurnCancelled {
@@ -175,7 +123,10 @@ fn event_details(payload: &EventPayload, verbose: bool) -> String {
                 format!("turn={turn}  {reason}")
             }
         }
-        EventPayload::Unknown(value) => render_unknown_event_details(value, verbose),
+        EventPayload::Unknown(value) => match payload.completed_turn() {
+            Some((agent, turn)) => format!("{agent}  turn={turn}  completed"),
+            None => render_unknown_event_details(value, verbose),
+        },
         _ => String::new(),
     }
 }
@@ -243,34 +194,18 @@ pub fn derive_final_output_for_conversation(
     events: &[StoredEvent],
     conversation: &str,
 ) -> Option<String> {
-    let filtered = kuku::context::revert::filter_rolled_back_events(events);
-    let final_turn = filtered
-        .iter()
+    kuku::context::revert::filter_rolled_back_events(events)
+        .into_iter()
         .rev()
         .find_map(|event| match &event.payload {
-            EventPayload::TurnCompleted {
-                conversation: event_conversation,
-                turn,
-                ..
-            } if event_conversation == conversation => Some(*turn),
-            _ => None,
-        })?;
-
-    filtered
-        .iter()
-        .rev()
-        .find_map(|event| match &event.payload {
-            EventPayload::ModelResponse { turn, text, .. }
-                if conversation == "main" && *turn == final_turn =>
+            EventPayload::Unknown(value)
+                if event
+                    .payload
+                    .completed_turn()
+                    .is_some_and(|(agent, _)| agent == conversation) =>
             {
-                Some(text.clone())
+                value["record"]["output"].as_str().map(str::to_owned)
             }
-            EventPayload::MessageAssistant {
-                conversation: event_conversation,
-                turn,
-                text,
-                ..
-            } if event_conversation == conversation && *turn == final_turn => Some(text.clone()),
             _ => None,
         })
 }
@@ -312,7 +247,6 @@ mod tests {
                 turn: 1,
                 ts: "t".into(),
                 catalog_id: "1234abcd".into(),
-                bootstrap_loaded: Vec::new(),
             },
         };
         for verbose in [false, true] {
@@ -323,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn derive_final_output_uses_last_model_response_before_turn_end() {
+    fn derive_final_output_uses_only_the_committed_answer() {
         let events = vec![
             StoredEvent {
                 id: 1,
@@ -344,7 +278,7 @@ mod tests {
                     thinking: None,
                     input_tokens_total: Some(5),
                     output_tokens_total: None,
-                    stop_reason: None,
+                    stop_reason: kuku::event::ModelStopReason::EndTurn,
                 },
             },
             StoredEvent {
@@ -352,7 +286,7 @@ mod tests {
                 payload: EventPayload::ToolCall {
                     turn: 1,
                     ts: "t2".to_string(),
-                    conversation: None,
+                    conversation: "main".into(),
                     tool_call_id: "tool_1".to_string(),
                     request_id: "req_1".to_string(),
                     index: 0,
@@ -367,23 +301,24 @@ mod tests {
                     turn: 1,
                     ts: "t3".to_string(),
                     request_id: "req_2".to_string(),
-                    text: "final answer".to_string(),
+                    text: "candidate answer".to_string(),
                     thinking: None,
                     input_tokens_total: Some(7),
                     output_tokens_total: None,
-                    stop_reason: None,
+                    stop_reason: kuku::event::ModelStopReason::EndTurn,
                 },
             },
             StoredEvent {
                 id: 4,
-                payload: EventPayload::TurnCompleted {
-                    conversation: "main".to_string(),
-                    turn: 1,
-                    ts: "t4".to_string(),
-                },
+                payload: EventPayload::Unknown(serde_json::json!({
+                    "id":4, "ts":"t4", "kind":"runtime.operation",
+                    "record":{"operation":"turn_settled","address":"main","turn":1,
+                        "status":"idle","output":"final answer"}
+                })),
             },
         ];
 
+        assert_eq!(derive_final_output(&events[..events.len() - 1]), None);
         assert_eq!(
             derive_final_output(&events).as_deref(),
             Some("final answer")
@@ -391,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn render_event_brief_supports_fact_only_permission_and_handoff_events() {
+    fn render_permission_decisions_with_source_and_denial_reason() {
         let allow = StoredEvent {
             id: 1,
             payload: EventPayload::PermissionAllow {
@@ -399,23 +334,24 @@ mod tests {
                 ts: "t".to_string(),
                 tool_call_id: "tool_1".to_string(),
                 tool: "run_command".to_string(),
-                scope: "session".to_string(),
-                matcher: "run_command(cargo test *)".to_string(),
                 source: "host".to_string(),
             },
         };
-        let handoff = StoredEvent {
+        let deny = StoredEvent {
             id: 2,
-            payload: EventPayload::Handoff {
-                turn: 2,
-                ts: "t".to_string(),
-                request_id: "req_2".to_string(),
-                summary: "carry forward".to_string(),
-                keep_turns: 2,
+            payload: EventPayload::PermissionDeny {
+                turn: 1,
+                ts: "t".into(),
+                tool_call_id: "tool_2".into(),
+                tool: "run_command".into(),
+                reason: "read only".into(),
+                source: "host".into(),
             },
         };
 
-        assert!(render_event_brief(&allow, true).contains("allow  run_command  session"));
-        assert!(render_event_brief(&handoff, true).contains("keep_turns=2"));
+        assert!(render_event_brief(&allow, false).ends_with("allow  run_command"));
+        assert!(render_event_brief(&allow, true).ends_with("allow  run_command  host"));
+        assert!(render_event_brief(&deny, false).ends_with("deny  run_command  read only"));
+        assert!(render_event_brief(&deny, true).ends_with("deny  run_command  host  read only"));
     }
 }

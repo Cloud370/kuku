@@ -1,6 +1,11 @@
 use std::io::{self, Write};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+pub(crate) fn fingerprint(value: &impl Serialize) -> crate::Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+}
 
 pub(crate) fn write_bounded_json<W: Write>(
     value: &impl Serialize,

@@ -35,15 +35,12 @@ pub(crate) fn stored_read_event(
         payload: EventPayload::ToolResult {
             turn: 1,
             ts: "2026-05-14T00:00:00Z".to_string(),
-            conversation: None,
+            conversation: "main".into(),
             tool_call_id: format!("tool_{id}"),
             status: "ok".to_string(),
             summary: "read".to_string(),
             model_content: model_content.to_string(),
             truncated: false,
-            files_read: Vec::new(),
-            files_changed: Vec::new(),
-            commands_run: Vec::new(),
             structured: Some(structured),
         },
     }
@@ -59,33 +56,21 @@ pub(crate) fn read_snapshot_event(
     model_content: &str,
 ) -> StoredEvent {
     let canonical = dir.join(path).canonicalize().unwrap();
-    StoredEvent {
+    stored_read_event(
         id,
-        payload: EventPayload::ToolResult {
-            turn: 1,
-            ts: "2026-05-14T00:00:00Z".to_string(),
-            conversation: None,
-            tool_call_id: format!("tool_{id}"),
-            status: "ok".to_string(),
-            summary: "read".to_string(),
-            model_content: model_content.to_string(),
-            truncated: false,
-            files_read: Vec::new(),
-            files_changed: Vec::new(),
-            commands_run: Vec::new(),
-            structured: Some(serde_json::json!({
-                "kind": "file_content",
-                "path": path,
-                "canonical_path": canonical.to_string_lossy(),
-                "content_hash": content_hash(content),
-                "raw_text": raw_text,
-                "read_event_id": id,
-                "start_line": 1,
-                "line_count": raw_text.lines().count(),
-                "total_lines": String::from_utf8_lossy(content).lines().count(),
-                "is_full_file_snapshot": full,
-                "cached": false,
-            })),
-        },
-    }
+        model_content,
+        serde_json::json!({
+            "kind": "file_content",
+            "path": path,
+            "canonical_path": canonical.to_string_lossy(),
+            "content_hash": content_hash(content),
+            "raw_text": raw_text,
+            "read_event_id": id,
+            "start_line": 1,
+            "line_count": raw_text.lines().count(),
+            "total_lines": String::from_utf8_lossy(content).lines().count(),
+            "is_full_file_snapshot": full,
+            "cached": false,
+        }),
+    )
 }

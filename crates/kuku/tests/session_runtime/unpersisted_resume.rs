@@ -189,11 +189,11 @@ async fn recovery_records_only_the_missing_message_from_a_partially_written_batc
                 turn,
                 text: INPUTS[0].1.into(),
                 source: kuku::InputSource::User,
-                delivery: Some(MessageDelivery {
+                delivery: MessageDelivery {
                     command_id: INPUTS[0].0.into(),
                     steering: false,
                     values: Vec::new(),
-                }),
+                },
                 images: Vec::new(),
             })
             .unwrap();

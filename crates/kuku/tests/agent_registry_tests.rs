@@ -1,38 +1,127 @@
-use kuku::agent::definition::{AgentDefinition, DefinitionSource, ToolProfile};
+use kuku::agent::definition::{AgentDefinition, DefinitionSource};
 use kuku::agent::registry::AgentRegistry;
 use kuku::prompt::builtin_prompt_catalog;
 
-#[test]
-fn builtin_registry_is_loadable_and_queryable() {
-    let registry = AgentRegistry::builder()
+fn builtins() -> AgentRegistry {
+    AgentRegistry::builder()
         .builtins(&builtin_prompt_catalog())
+        .unwrap()
+        .build()
+}
+
+#[test]
+fn builtins_only_offer_delegable_presets_with_exact_tools() {
+    let registry = builtins();
+    assert_eq!(registry.names(), ["explore", "review"]);
+    for name in registry.names() {
+        let preset = registry.get(name).unwrap();
+        assert_eq!(
+            (preset.connection.as_deref(), preset.model.as_deref()),
+            (None, None)
+        );
+        assert_eq!(
+            preset.tools,
+            [
+                "find_files",
+                "read_file",
+                "search_text",
+                "fetch_url",
+                "read_output"
+            ]
+        );
+    }
+}
+
+#[test]
+fn presets_use_exact_lists_including_empty_and_preserve_descriptive_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, fields) in [
+        (
+            "writer",
+            "tools: [write_file]\nmax_turns: 2\nauthor: someone",
+        ),
+        ("disabled", "tools: []"),
+        ("custom", "tools: [host.lookup]"),
+        ("unspecified", "description: No tool list"),
+    ] {
+        std::fs::write(
+            dir.path().join(format!("{name}.md")),
+            format!("---\n{fields}\n---\nInstructions."),
+        )
+        .unwrap();
+    }
+    std::fs::write(dir.path().join("plain.md"), "Just instructions.").unwrap();
+    let registry = AgentRegistry::builder()
+        .load_from_dir(dir.path(), DefinitionSource::Project)
+        .unwrap()
         .build();
-    assert_eq!(registry.len(), 2);
+    let writer = registry.get("writer").unwrap();
+    assert_eq!(writer.tools, ["write_file"]);
+    assert_eq!(writer.metadata["max_turns"], 2);
+    assert_eq!(writer.metadata["author"], "someone");
+    assert_eq!(registry.get("custom").unwrap().tools, ["host.lookup"]);
+    assert!(registry.get("disabled").unwrap().tools.is_empty());
+    for name in ["unspecified", "plain"] {
+        assert_eq!(
+            registry.get(name).unwrap().tools,
+            [
+                "run_js",
+                "list_jobs",
+                "list_models",
+                "wait_job",
+                "cancel_job",
+                "stat_file",
+                "find_files",
+                "read_file",
+                "read_output",
+                "list_values",
+                "search_text",
+                "fetch_url",
+            ]
+        );
+    }
+}
 
-    let review = registry.get("review").expect("review should exist");
-    assert_eq!(
-        (review.connection.as_deref(), review.model.as_deref()),
-        (None, None)
-    );
-    assert_eq!(review.max_turns, 10);
-    assert_eq!(review.tool_profile.as_str(), "read");
+#[test]
+fn invalid_or_removed_tool_restrictions_never_fall_back_to_default_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    for (fields, expected) in [
+        ("tool_profile: none", "tool_profile"),
+        ("allowedTools: []", "allowedTools"),
+        ("tools: read_file", "tools"),
+        ("tools: null", "tools"),
+        ("tools: [read_file, 7]", "tools"),
+        ("tools: [", "frontmatter"),
+    ] {
+        std::fs::write(
+            dir.path().join("limited.md"),
+            format!("---\n{fields}\n---\nTask"),
+        )
+        .unwrap();
+        let error = AgentRegistry::builder()
+            .load_from_dir(dir.path(), DefinitionSource::User)
+            .map(|builder| builder.build())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("limited.md") && error.contains(expected),
+            "{error}"
+        );
+    }
 
-    let explore = registry.get("explore").expect("explore should exist");
-    assert_eq!(
-        (explore.connection.as_deref(), explore.model.as_deref()),
-        (None, None)
-    );
-    assert_eq!(explore.max_turns, 10);
+    let mut catalog = builtin_prompt_catalog();
+    catalog.agents.get_mut("review").unwrap().text = "---\ntool_profile: none\n---\nTask".into();
+    let error = AgentRegistry::builder()
+        .builtins(&catalog)
+        .map(|builder| builder.build())
+        .unwrap_err();
+    assert!(error.to_string().contains("tool_profile"));
 }
 
 #[test]
 fn registry_hash_is_stable() {
-    let r1 = AgentRegistry::builder()
-        .builtins(&builtin_prompt_catalog())
-        .build();
-    let r2 = AgentRegistry::builder()
-        .builtins(&builtin_prompt_catalog())
-        .build();
+    let r1 = builtins();
+    let r2 = builtins();
     assert_eq!(r1.hash(), r2.hash());
     assert_eq!(r1.names(), r2.names());
 }
@@ -57,7 +146,7 @@ fn definition_hash_changes_when_model_identity_changes() {
 fn definition_hash_changes_when_tools_change() {
     let base = sample_definition();
     let mut changed = base.clone();
-    changed.tools = Some(vec!["find_files".into(), "read_file".into()]);
+    changed.tools.push("read_file".into());
     assert_ne!(base.compute_hash(), changed.compute_hash());
 }
 
@@ -68,9 +157,7 @@ fn sample_definition() -> AgentDefinition {
         instructions: "Review carefully.".into(),
         connection: Some("primary".into()),
         model: Some("fixture-model".into()),
-        tool_profile: ToolProfile::Read,
-        tools: Some(vec!["find_files".into()]),
-        max_turns: 4,
+        tools: vec!["find_files".into()],
         source: DefinitionSource::Builtin,
         hash: String::new(),
         source_path: None,

@@ -1,0 +1,742 @@
+use super::*;
+use kuku::InputTiming;
+
+#[derive(Debug)]
+struct FailingReview;
+
+impl Harness for FailingReview {
+    fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+        DefaultHarness.next(turn)
+    }
+
+    fn review(&self, _: &Turn<'_>, calls: &[ProposedCall<'_>]) -> kuku::Result<BatchDecision> {
+        assert_eq!(
+            calls.iter().map(|call| call.name).collect::<Vec<_>>(),
+            [READ, WRITE]
+        );
+        Err(kuku::Error::InvalidArgument("review unavailable".into()))
+    }
+}
+
+#[tokio::test]
+async fn review_error_pairs_the_entire_proposal_before_interruption_and_allows_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    let host = Arc::new(Host::default());
+    options.authorizer = host.clone();
+    options.tools = vec![
+        Arc::new(FileTool(READ, ToolAccess::Read, host.clone())),
+        Arc::new(FileTool(WRITE, ToolAccess::Write, host.clone())),
+    ];
+    let options = options.with_harness("main", Arc::new(FailingReview));
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                tools: Some(vec![READ.into(), WRITE.into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let receipt = session
+        .send(Input::new("plan", "main", "Review two files."))
+        .unwrap();
+    let (request, propose) = next(&mut calls, "main").await;
+    propose
+        .send(Reply::Batch(vec![
+            ("first", READ, json!({"path": "first"})),
+            ("second", WRITE, json!({"path": "second"})),
+        ]))
+        .unwrap();
+    let outcome = wait(&session, &receipt).await;
+    assert!(
+        matches!(&outcome, InputOutcome::Interrupted { turn, error: Some(error) }
+        if *turn == request.turn && error.contains("review unavailable")),
+        "{outcome:?}"
+    );
+    let events = session.events(0, 128).unwrap();
+    let mut proposals = Vec::new();
+    let mut results = Vec::new();
+    for event in &events {
+        assert!(!matches!(
+            event.payload.kind_name(),
+            "runtime.tool_batch_submitted" | "runtime.tool_prepared" | "runtime.tool_dispatched"
+        ));
+        match &event.payload {
+            EventPayload::ToolCall {
+                tool_call_id, tool, ..
+            } => {
+                proposals.push((tool_call_id.as_str(), tool.as_str()));
+            }
+            EventPayload::ToolResult {
+                turn,
+                tool_call_id,
+                status,
+                structured,
+                ..
+            } => {
+                assert_eq!(*turn, request.turn);
+                assert_eq!(status, "blocked");
+                assert_eq!(structured.as_ref().unwrap()["kind"], "not_dispatched");
+                results.push(tool_call_id.as_str());
+            }
+            EventPayload::TurnInterrupted { .. } => assert_eq!(results.len(), 2),
+            _ => {}
+        }
+    }
+    assert_eq!(proposals, [("first", READ), ("second", WRITE)]);
+    results.sort_unstable();
+    assert_eq!(results, ["first", "second"]);
+    assert!(calls.try_recv().is_err());
+    session.close().await.unwrap();
+    drop(session);
+
+    let reopened = Session::open(options).await.unwrap();
+    assert_eq!(reopened.input_outcome(&receipt).unwrap(), outcome);
+    assert!(!reopened.agent("main").unwrap().resume_blocked);
+    reopened.advance("main").unwrap();
+    let (_, finish) = next(&mut calls, "main").await;
+    finish.send(Reply::Text("Retry complete.")).unwrap();
+    let main = reopened.wait_for_agent("main").await.unwrap();
+    assert_eq!(main.status, AgentStatus::Idle, "{:?}", main.last_error);
+    assert_eq!(main.last_output.as_deref(), Some("Retry complete."));
+    reopened.close().await.unwrap();
+    assert!(host.checked.lock().unwrap().is_empty());
+    assert!(host.executed.lock().unwrap().is_empty());
+    assert!(calls.try_recv().is_err());
+}
+
+#[derive(Debug, Default)]
+struct DraftBeforeWait(Coordinator);
+
+impl Harness for DraftBeforeWait {
+    fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+        if turn.delegations()?.iter().all(|task| task.reply.is_some()) {
+            return self.0.next(turn);
+        }
+        // Finish a model Step after delegating so the submitted tool batch
+        // cannot keep the Turn alive on behalf of the delegation wait.
+        DefaultHarness.next(turn)
+    }
+}
+
+async fn concurrent_calls(
+    calls: &mut mpsc::UnboundedReceiver<Call>,
+    a: &str,
+    b: &str,
+) -> (Call, Call) {
+    let first = timeout(WAIT, calls.recv()).await.unwrap().unwrap();
+    if first.0.agent == a {
+        (first, next(calls, b).await)
+    } else {
+        assert_eq!(first.0.agent, b);
+        (next(calls, a).await, first)
+    }
+}
+
+async fn queue_review(
+    session: &Session,
+    calls: &mut mpsc::UnboundedReceiver<Call>,
+) -> (Receipt, u64) {
+    let task = session.send(Input::new("review", "main", TASK)).unwrap();
+    let (_, reply) = next(calls, "reviewer").await;
+    let InputOutcome::Waiting { turn } = wait(session, &task).await else {
+        panic!("main must wait for review");
+    };
+    reply.send(Reply::Text(FINDING)).unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    (task, turn)
+}
+
+#[tokio::test]
+async fn stopping_the_waiting_agent_invalidates_an_enqueued_review_wake() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.delegation_activation = Activation::Enqueue;
+    let session = create_pair(options).await;
+    queue_review(&session, &mut calls).await;
+    let receipt = session.pending_wakes().pop().unwrap();
+    session.cancel("main").await.unwrap();
+    assert!(session.pending_wakes().is_empty());
+    assert!(!session.wake_input(&receipt).unwrap());
+    assert_eq!(session.agent("main").unwrap().status, AgentStatus::Stopped);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_enqueued_review_requires_its_harness_and_wakes_once_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    assert_eq!(options.delegation_activation, Activation::Wake);
+    options.delegation_activation = Activation::Enqueue;
+    let session = create_pair(options.clone()).await;
+    let (task, turn) = queue_review(&session, &mut calls).await;
+    let view = session.agent_view("main").unwrap();
+    assert_eq!(view.snapshot.status, AgentStatus::Waiting);
+    assert!(session.active_executions().is_empty());
+    let [result] = view.pending_inputs.as_slice() else {
+        panic!("expected one queued review");
+    };
+    let InputSource::Result { request, .. } = &result.input.source else {
+        panic!("expected a delegation result");
+    };
+    assert_eq!(result.input.activation, Activation::Wake);
+    let receipt = &result.receipt;
+    assert_eq!(view.pending_wakes, std::slice::from_ref(receipt));
+    assert_eq!(session.pending_wakes(), view.pending_wakes);
+    session.close().await.unwrap();
+
+    let offline = Session::read_view(session.events_path(), "main").unwrap();
+    assert!(offline.pending_wakes.is_empty());
+    let missing = Session::open(options.clone()).await.unwrap();
+    assert!(missing.needs_harness("main").unwrap());
+    assert!(missing.pending_wakes().is_empty());
+    assert!(!missing.wake_input(receipt).unwrap());
+    assert_eq!(missing.pending_inputs("main").unwrap(), view.pending_inputs);
+    missing.close().await.unwrap();
+
+    let reopened = Session::open(options.with_harness("main", Arc::new(Coordinator::default())))
+        .await
+        .unwrap();
+    assert!(reopened.active_executions().is_empty());
+    let (peer, _) = reopened.agent_view_with_replies("reviewer").unwrap();
+    assert_eq!(peer.pending_wakes, view.pending_wakes);
+    let mut stale = receipt.clone();
+    stale.event_id += 1;
+    assert!(!reopened.wake_input(&stale).unwrap());
+    assert_eq!(reopened.pending_wakes(), view.pending_wakes);
+    assert!(reopened.wake_input(receipt).unwrap());
+    assert!(!reopened.wake_input(receipt).unwrap());
+    assert!(reopened.pending_wakes().is_empty());
+    assert_eq!(wait(&reopened, &task).await, completed(turn, FINDING));
+    assert_eq!(
+        reopened.input_outcome(receipt).unwrap(),
+        completed(turn, FINDING)
+    );
+    assert!(!reopened.wake_input(receipt).unwrap());
+    assert_one_review(&reopened, turn, request);
+    reopened.close().await.unwrap();
+    assert!(calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn only_the_requested_review_can_wake_a_waiting_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.delegation_activation = Activation::Enqueue;
+    let session = Session::open(options.with_harness("main", Arc::new(TwoReviews("other"))))
+        .await
+        .unwrap();
+    create_agents(&session);
+    session
+        .create_agent("create-other", "other", AgentConfig::default())
+        .unwrap();
+    let task = session.send(Input::new("review", "main", TASK)).unwrap();
+    let InputOutcome::Waiting { turn } = wait(&session, &task).await else {
+        panic!("main must wait for the first review");
+    };
+    let ((_, first), (_, second)) = concurrent_calls(&mut calls, "reviewer", "other").await;
+    let external = session
+        .send(Input {
+            source: InputSource::External("timer".into()),
+            activation: Activation::Enqueue,
+            ..Input::new("timer", "main", "Separate reminder.")
+        })
+        .unwrap();
+    let steering = session
+        .send(Input {
+            activation: Activation::Enqueue,
+            ..Input::new("steer", "main", "Include both findings.")
+        })
+        .unwrap();
+    second.send(Reply::Text(FINDING)).unwrap();
+    session.wait_for_agent("other").await.unwrap();
+    let other = session.pending_inputs("main").unwrap().pop().unwrap();
+    assert!(matches!(&other.input.source, InputSource::Result { agent, .. } if agent == "other"));
+    assert!(session.pending_wakes().is_empty());
+    assert!(!session.wake_input(&external).unwrap());
+    assert!(!session.wake_input(&steering).unwrap());
+    assert!(!session.wake_input(&other.receipt).unwrap());
+    assert_eq!(
+        session.input_outcome(&steering).unwrap(),
+        InputOutcome::Queued
+    );
+
+    first.send(Reply::Text(&LONG_REPLY)).unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    let review = session.pending_inputs("main").unwrap().pop().unwrap();
+    assert_eq!(
+        session.pending_wakes(),
+        std::slice::from_ref(&review.receipt)
+    );
+    assert!(!session.wake_input(&other.receipt).unwrap());
+    assert!(session.wake_input(&review.receipt).unwrap());
+    let answer = completed(turn, "Both reviewed.");
+    assert_eq!(wait(&session, &task).await, answer);
+    for receipt in [&steering, &other.receipt, &review.receipt] {
+        assert_eq!(session.input_outcome(receipt).unwrap(), answer);
+        assert!(!session.wake_input(receipt).unwrap());
+    }
+    assert!(session.pending_wakes().is_empty());
+    assert_eq!(
+        session.input_outcome(&external).unwrap(),
+        InputOutcome::Queued
+    );
+    session.close().await.unwrap();
+    assert!(calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_review_during_a_required_question_is_admitted_once_without_resolving_it() {
+    for activation in [Activation::Wake, Activation::Enqueue] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut options, mut calls) = options(&root);
+        options.delegation_activation = activation;
+        let session =
+            Session::open(options.with_harness("main", Arc::new(ConfirmAnswer::default())))
+                .await
+                .unwrap();
+        create_agents(&session);
+        let task = session.send(Input::new("review", "main", TASK)).unwrap();
+        let (request, propose) = next(&mut calls, "main").await;
+        propose
+            .send(Reply::Batch(vec![
+                (
+                    "format",
+                    "ask_user",
+                    json!({
+                        "question": "Which format?",
+                        "options": ["csv", "txt"],
+                        "if_unanswered": "wait"
+                    }),
+                ),
+                ("review", "delegate", json!({"to":"reviewer","task":TASK})),
+            ]))
+            .unwrap();
+        let ((_, finish), (_, reply)) = concurrent_calls(&mut calls, "main", "reviewer").await;
+        let turn = request.turn;
+        finish.send(Reply::Text("Draft.")).unwrap();
+        assert_eq!(wait(&session, &task).await, InputOutcome::Waiting { turn });
+        let question = session.agent("main").unwrap().questions.pop().unwrap();
+
+        reply.send(Reply::Text(FINDING)).unwrap();
+        session.wait_for_agent("reviewer").await.unwrap();
+        if activation == Activation::Enqueue {
+            let review = session.pending_inputs("main").unwrap().pop().unwrap();
+            assert_eq!(
+                session.pending_wakes(),
+                std::slice::from_ref(&review.receipt)
+            );
+            assert!(session.wake_input(&review.receipt).unwrap());
+        }
+        let waiting = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(waiting.status, AgentStatus::Waiting);
+        assert_eq!(waiting.questions, std::slice::from_ref(&question));
+        assert!(waiting.pending_delegations.is_empty());
+        assert!(session.pending_inputs("main").unwrap().is_empty());
+        assert!(session.pending_wakes().is_empty());
+        session
+            .reply_question("answer", "main", &question.id, "txt")
+            .unwrap();
+        assert_eq!(wait(&session, &task).await, completed(turn, "txt"));
+        session.close().await.unwrap();
+        assert!(calls.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn reopening_between_review_wake_and_admission_preserves_the_original_next_turn() {
+    recover_review(false).await;
+}
+
+#[tokio::test]
+async fn reopening_after_review_admission_keeps_the_reply_with_its_turn() {
+    recover_review(true).await;
+}
+
+async fn recover_review(after_admission: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (options, mut calls) = options(&root);
+    let open = || {
+        Session::open(
+            options
+                .clone()
+                .with_harness("main", Arc::new(DraftBeforeWait::default())),
+        )
+    };
+    let session = open().await.unwrap();
+    create_agents(&session);
+    let task = session
+        .send(Input {
+            timing: InputTiming::NextTurn,
+            ..Input::new("review", "main", TASK)
+        })
+        .unwrap();
+
+    // The draft and the review can start in either order. Hold the review
+    // until main has committed its wait.
+    let ((draft, finish), (review, reply)) = concurrent_calls(&mut calls, "main", "reviewer").await;
+    let turn = draft.turn;
+    let request = session
+        .agent("reviewer")
+        .unwrap()
+        .assignment
+        .unwrap()
+        .request;
+    finish.send(Reply::Text("Draft pending review.")).unwrap();
+    assert_eq!(wait(&session, &task).await, InputOutcome::Waiting { turn });
+    reply.send(Reply::Text(FINDING)).unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    assert_eq!(wait(&session, &task).await, completed(turn, FINDING));
+
+    let path = session.events_path().to_owned();
+    let events = session.events(0, 128).unwrap();
+    let delivered = events
+        .iter()
+        .position(|event| event.payload.completed_turn() == Some(("reviewer", review.turn)))
+        .unwrap();
+    let mut operations =
+        events
+            .iter()
+            .enumerate()
+            .skip(delivered + 1)
+            .filter_map(|(index, event)| {
+                let EventPayload::Unknown(value) = &event.payload else {
+                    return None;
+                };
+                let record = &value["record"];
+                (record["address"] == "main").then_some((index, &record["operation"]))
+            });
+    let (wake, operation) = operations.next().unwrap();
+    assert_eq!(operation, "execution_started");
+    assert_eq!(operations.next().unwrap().1, "inputs_accepted");
+    let (admission, result_id) = events
+        .iter()
+        .enumerate()
+        .find_map(|(index, event)| match &event.payload {
+            EventPayload::MessageUser {
+                source: InputSource::Result { request: id, .. },
+                delivery,
+                ..
+            } if id == &request => Some((index, &delivery.command_id)),
+            _ => None,
+        })
+        .unwrap();
+    let result = session.receipt(result_id).unwrap().unwrap();
+    let cut = if after_admission { admission } else { wake };
+    let journal = fs::read(&path).unwrap();
+    let length: usize = journal
+        .split_inclusive(|&byte| byte == b'\n')
+        .take(cut + 1)
+        .map(<[u8]>::len)
+        .sum();
+    session.close().await.unwrap();
+    drop(session);
+    fs::write(&path, &journal[..length]).unwrap();
+    assert_eq!(EventStore::read_head(&path).unwrap(), events[cut].id);
+
+    let reopened = open().await.unwrap();
+    assert!(reopened.active_executions().is_empty());
+    assert!(reopened.pending_wakes().is_empty());
+    assert!(!reopened.wake_input(&result).unwrap());
+    let pending = reopened.pending_inputs("main").unwrap();
+    if after_admission {
+        assert!(pending.is_empty());
+        assert_eq!(
+            reopened.input_status("main", &result.command_id).unwrap(),
+            InputStatus::Accepted
+        );
+    } else {
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].receipt, result);
+        assert!(
+            matches!(&pending[0].input.source, InputSource::Result { request: id, .. } if id == &request)
+        );
+    }
+    reopened.advance("main").unwrap();
+    assert_eq!(wait(&reopened, &task).await, completed(turn, FINDING));
+    let main = reopened.wait_for_agent("main").await.unwrap();
+    assert_eq!(main.status, AgentStatus::Idle, "{:?}", main.last_error);
+    assert!(main.pending_delegations.is_empty());
+    assert_eq!(
+        reopened.input_outcome(&result).unwrap(),
+        completed(turn, FINDING)
+    );
+    assert!(reopened.pending_inputs("main").unwrap().is_empty());
+    let events = reopened.events(0, 128).unwrap();
+    // Re-admitting an existing delivery can suppress its second MessageUser.
+    // Count the actual admission records, including the original task.
+    let admissions: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::Unknown(value) if value["record"]["operation"] == "inputs_accepted" => {
+                let record = &value["record"];
+                Some((
+                    record["turn"].as_u64().unwrap_or(event.id),
+                    record["input_ids"].clone(),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        admissions,
+        [
+            (turn, json!([task.command_id])),
+            (review.turn, json!([request])),
+            (turn, json!([result.command_id])),
+        ]
+    );
+    let settlements: Vec<_> = events
+        .iter()
+        .filter_map(|event| event.payload.completed_turn())
+        .collect();
+    assert_eq!(settlements, [("reviewer", review.turn), ("main", turn)]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                &event.payload,
+                EventPayload::MessageUser {
+                    source: InputSource::Result { .. },
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(&event.payload,
+                EventPayload::ToolCall { tool, .. } if tool == "delegate"
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(main.usage.model_requests, 1);
+    assert_eq!(reopened.agent("reviewer").unwrap().usage.model_requests, 1);
+    reopened.close().await.unwrap();
+    assert!(calls.try_recv().is_err());
+}
+
+#[derive(Debug)]
+struct DeliverAfterBatch;
+
+impl Harness for DeliverAfterBatch {
+    fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+        if let [call] = turn.last_batch()?.as_slice() {
+            assert_eq!(call.name, READ);
+            assert_eq!(call.status, "ok");
+            assert!(call.result()?.model_content.starts_with("inspected"));
+            return Ok(Action::Deliver("Inspection complete.".into()));
+        }
+        DefaultHarness.next(turn)
+    }
+}
+
+#[tokio::test]
+async fn delivering_after_a_batch_preserves_the_call_and_result_on_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    let host = Arc::new(Host::default());
+    options
+        .tools
+        .push(Arc::new(FileTool(READ, ToolAccess::Read, host.clone())));
+    options.authorizer = host.clone();
+    let options = options.with_harness("main", Arc::new(DeliverAfterBatch));
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                tools: Some(vec![READ.into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let task = session
+        .send(Input::new("inspect", "main", "Inspect the file."))
+        .unwrap();
+    let (first, propose) = next(&mut calls, "main").await;
+    propose
+        .send(Reply::Batch(vec![("read", READ, json!({"path": "notes"}))]))
+        .unwrap();
+    assert_eq!(
+        wait(&session, &task).await,
+        completed(first.turn, "Inspection complete.")
+    );
+    assert!(calls.try_recv().is_err());
+    session.close().await.unwrap();
+
+    let reopened = Session::open(options).await.unwrap();
+    let later = reopened
+        .send(Input::new("later", "main", "What did you inspect?"))
+        .unwrap();
+    let (second, finish) = next(&mut calls, "main").await;
+    let messages = second.body["messages"].as_array().unwrap();
+    assert!(messages.starts_with(first.body["messages"].as_array().unwrap()));
+    let pair: Vec<_> = messages
+        .iter()
+        .filter(|m| m["tool_calls"].is_array() || m["role"] == "tool")
+        .collect();
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0]["role"], "assistant");
+    assert_eq!(pair[0]["tool_calls"][0]["id"], "read");
+    assert_eq!(pair[1]["tool_call_id"], "read");
+    assert_eq!(answers(&second), ["Inspection complete."]);
+    assert_eq!(*host.executed.lock().unwrap(), ["read"]);
+    finish.send(Reply::Text("The notes file.")).unwrap();
+    assert_eq!(
+        wait(&reopened, &later).await,
+        completed(second.turn, "The notes file.")
+    );
+    reopened.close().await.unwrap();
+}
+
+#[derive(Debug)]
+struct InspectBatches;
+
+impl Harness for InspectBatches {
+    fn review(&self, turn: &Turn<'_>, calls: &[ProposedCall<'_>]) -> kuku::Result<BatchDecision> {
+        let previous = turn.last_batch()?;
+        if calls[0].id == "declined" {
+            assert!(previous.is_empty());
+            return Ok(BatchDecision::Decline(REASON.into()));
+        }
+        // The second proposal is already committed, but has no results yet.
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous[0].id, "declined");
+        assert_eq!(previous[0].status, "blocked");
+        assert!(previous[0].result()?.model_content.contains(REASON));
+        Ok(BatchDecision::Submit)
+    }
+
+    fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+        let mut batch: Vec<kuku::CompletedCall<'_>> = turn.last_batch()?;
+        if batch.is_empty() || batch[0].id == "declined" {
+            return Ok(Action::Model);
+        }
+        assert_eq!(
+            batch
+                .iter()
+                .map(|call| (call.id.as_str(), call.name.as_str(), call.status.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("z", READ, "ok"),
+                ("a", READ, "blocked"),
+                ("write", WRITE, "ok"),
+            ]
+        );
+        let read = batch[0].result()?;
+        assert_eq!(read.tool_call_id, "z");
+        assert_eq!(read.summary, "completed");
+        assert!(read.model_content.starts_with("inspected"));
+        assert_eq!(read.structured.unwrap()["tool"], READ);
+        assert!(!read.truncated);
+        assert_eq!(batch[1].result()?.status, "blocked");
+        assert_eq!(batch[2].result()?.structured.unwrap()["tool"], WRITE);
+        // Changing a public summary cannot redirect its private result cursor.
+        batch[0].id = "write".into();
+        assert!(matches!(
+            batch[0].result(),
+            Err(kuku::Error::InvalidEventStream(_))
+        ));
+        Ok(Action::Deliver("Reviewed.".into()))
+    }
+}
+
+#[tokio::test]
+async fn latest_batch_preserves_proposal_order_across_review_and_reopened_approval() {
+    let root = tempfile::tempdir().unwrap();
+    let (options, mut calls) = options(&root);
+    let mut options = options
+        .with_harness("main", Arc::new(InspectBatches))
+        .with_harness("peer", Arc::new(DeliverAfterBatch));
+    let host = Arc::new(Host::default());
+    options.tools = vec![
+        Arc::new(FileTool(READ, ToolAccess::Read, host.clone())),
+        Arc::new(FileTool(WRITE, ToolAccess::Write, host.clone())),
+    ];
+    options.authorizer = host.clone();
+    options.permission_mode = kuku::permission::PermissionMode::Ask;
+    let session = Session::open(options.clone()).await.unwrap();
+    for agent in ["main", "peer"] {
+        session
+            .create_agent(
+                &format!("create-{agent}"),
+                agent,
+                AgentConfig {
+                    tools: Some(vec![READ.into(), WRITE.into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let receipt = session
+        .send(Input::new("inspect", "main", "Check and edit."))
+        .unwrap();
+    let (first, propose) = next(&mut calls, "main").await;
+    propose
+        .send(Reply::Batch(vec![(
+            "declined",
+            WRITE,
+            json!({"path": "early"}),
+        )]))
+        .unwrap();
+    let (_, propose) = next(&mut calls, "main").await;
+    propose
+        .send(Reply::Batch(vec![
+            ("z", READ, json!({"path": "first"})),
+            ("a", READ, json!({"path": "second"})),
+            ("write", WRITE, json!({"path": "third"})),
+        ]))
+        .unwrap();
+    assert_eq!(
+        wait(&session, &receipt).await,
+        InputOutcome::Waiting { turn: first.turn }
+    );
+    let approval = session.agent("main").unwrap().permission.unwrap();
+    assert_eq!(approval.tool_call_id, "write");
+    // The inline denial commits before the previously dispatched read completes.
+    let order: Vec<_> = session
+        .events(0, 128)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.payload {
+            EventPayload::ToolResult { tool_call_id, .. } => Some(tool_call_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["declined", "a", "z"]);
+
+    // Another Agent can complete the same call ID with a different status.
+    let peer = session
+        .send(Input::new("other", "peer", "Inspect."))
+        .unwrap();
+    let (peer_request, propose) = next(&mut calls, "peer").await;
+    propose
+        .send(Reply::Batch(vec![("a", READ, json!({"path": "other"}))]))
+        .unwrap();
+    assert_eq!(
+        wait(&session, &peer).await,
+        completed(peer_request.turn, "Inspection complete.")
+    );
+    session.close().await.unwrap();
+    drop(session);
+
+    let reopened = Session::open(options).await.unwrap();
+    reopened
+        .reply_permission("approve", "main", &approval.id, true)
+        .unwrap();
+    assert_eq!(
+        wait(&reopened, &receipt).await,
+        completed(first.turn, "Reviewed.")
+    );
+    assert_eq!(*host.executed.lock().unwrap(), ["z", "a", "write"]);
+    assert!(calls.try_recv().is_err());
+    reopened.close().await.unwrap();
+}

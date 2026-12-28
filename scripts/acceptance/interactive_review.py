@@ -112,6 +112,12 @@ def replay_release_review(client, *, markers=(), settlements=()):
                 # any of them can race PageUp without moving the transcript.
                 return [row[:width // 3] for row in screen.splitlines()[2:-8]]
 
+            def visible(marker, screen):
+                if marker == "Assistant":
+                    # Plain replies identify the role on the first line of the message.
+                    return any(row.partition("│")[0].strip().startswith("✦ ") for row in body(screen))
+                return marker in screen
+
             def observe(previous=None):
                 frame = terminal.request("screen", styled=True)
                 if previous is not None:
@@ -124,7 +130,7 @@ def replay_release_review(client, *, markers=(), settlements=()):
                 screen = frame["screen"]
                 lines = screen.splitlines()
                 frames.append({key: frame[key] for key in ("screen", "styled")})
-                seen.update(marker for marker in markers if marker in screen)
+                seen.update(marker for marker in markers if visible(marker, screen))
                 for later, metrics in settlements:
                     card = next((i for i, row in enumerate(lines) if later in row), None)
                     starts = (metrics, "│ " + metrics)
@@ -313,23 +319,24 @@ return {checked: checks.length, checks};
 
         call = run(client, terminal, CLOSE)
         fence = chr(96) * 3
+        closing_line = "发布前请核对财务审批。"
         with call.streaming_text(
             "## 结算导出修复\n\n部分退款现在会冲减净额，待结算记录继续排除。\n\n",
             "| 检查 | 结果 |\n| --- | --- |\n| 回归测试 | 3/3 通过 |\n| 逐日样本 | 24 天通过 |\n| 独立复核 | 通过 |\n| 财务审批 | 等待补齐 |\n\n",
-            f'计算单位保持为分。\n\n{fence}text\npaid  +1000\nrefund -300\nnet     700\n{fence}\n\n发布前请核对财务审批。',
+            f'计算单位保持为分。\n\n{fence}text\npaid  +1000\nrefund -300\nnet     700\n{fence}\n\n{closing_line}',
             chunk_size=20,
         ) as pauses:
             for pause in pauses:
                 assert pause.arrived.wait(timeout=4)
                 time.sleep(.14)
                 pause.release.set()
-        terminal.expect("发布前请核对财务审批")
+        terminal.expect(closing_line)
         terminal.exit_cleanly()
     checks = verify_workspace(workspace)
     assert all(checks.values()), checks
     frames = replay_release_review(
         client,
-        markers=("Assistant", "Edited", "Agent reviewer", "Compaction failed", "messages summarized"),
+        markers=("Assistant", closing_line, "Edited", "Agent reviewer", "Compaction failed", "messages summarized"),
         settlements=(("Answered · Turn 5", "Turn 5   "), ("Context compacted", "Turn 5   ")),
     )
     client.provider.assert_idle()

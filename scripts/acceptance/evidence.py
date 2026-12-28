@@ -227,6 +227,14 @@ def journal_lines(journal):
         yield from iter(lambda: source.readline(EVENT_LINE_BYTES + 1), b"")
 
 
+def is_completed_turn(record):
+    """Recognize a successful Turn in a runtime.operation record."""
+    turn = record.get("turn")
+    return (record.get("operation") == "turn_settled" and record.get("status") == "idle"
+            and isinstance(record.get("address"), str) and type(turn) is int and 0 <= turn < 2**64
+            and isinstance(record.get("output"), str))
+
+
 def session_events(journal, expected_sha256=None):
     digest = hashlib.sha256() if expected_sha256 is not None else None
     for index, line in enumerate(journal_lines(journal), 1):
@@ -370,6 +378,45 @@ def streaming_summary(report, requests, records, text_bytes, thinking_bytes):
             and counters["model_text_bytes"] + counters["model_thinking_bytes"] > 0, **counters}
 
 
+class ContextCandidate:
+    """Unconfirmed logical messages for one Agent, segment and source watermark."""
+
+    def __init__(self, head, source):
+        self.head, self.source = head, source
+        self.offset = 0
+        self.provenance = None
+        self.tools = []
+
+    def append(self, event):
+        require(event["ordinal"] == self.head, "admitted context has a nonsequential candidate ordinal")
+        message = event.get("message", {})
+        blocks = message.get("blocks")
+        require(isinstance(blocks, list), "admitted context has no message blocks")
+        offset = event.get("block_offset", 0)
+        require(type(offset) is int and offset == self.offset, "nonsequential context admission fragment")
+        if "block_offset" in event or "block_count" in event:
+            count = event.get("block_count")
+            turn, origin, admitted_at = event.get("turn"), event.get("origin"), event.get("admitted_at")
+            role = message.get("role")
+            require("block_offset" in event and type(count) is int and blocks
+                    and offset + len(blocks) <= count < 2**64, "invalid context admission fragment bounds")
+            require(type(turn) is int and 0 <= turn < 2**64 and type(admitted_at) is int
+                    and self.source is not None and 0 <= admitted_at <= self.source
+                    and origin in ("input", "response", "tool_results", "memory", "runtime", "permission_mode", "checkpoint")
+                    and role in ("User", "Assistant"),
+                    "invalid context admission fragment provenance")
+            provenance = (count, turn, origin, admitted_at, role)
+            if offset == 0:
+                self.provenance = provenance
+            else:
+                require(provenance == self.provenance, "context admission fragments describe different messages")
+            end = offset + len(blocks)
+            self.offset = end if end < count else 0
+        if self.offset == 0:
+            self.head += 1
+        return blocks
+
+
 class SessionFacts:
     def __init__(self, agent, events_path, connection):
         self.agent, self.events_path, self.connection = agent, events_path, connection
@@ -379,11 +426,12 @@ class SessionFacts:
         self.compactions = {}
         self.rejected_requests, self.overflow_recoveries = set(), set()
         self.regenerations = {}
-        self.tool_calls_per_response = Counter()
+        self.proposals = {}
+        self.submitted = set()
         self.calls, self.results, self.result_events, self.tool_prepared, self.dispatched = {}, {}, {}, {}, set()
         self.segments, self.admitted_results = {}, set()
         self.context_candidates, self.context_sources, self.staged_tool_blocks = {}, {}, 0
-        self.context_used, self.context_pending = {}, {}
+        self.context_used = {}
         self.settings, self.reports, self.outputs = [], [], []
         self.report_hashes = []
         self.settled, self.pending, self.created = None, set(), set()
@@ -450,7 +498,7 @@ class SessionFacts:
         key = (event.get("turn"), event.get("tool_call_id"))
         if kind == "runtime.context_segment":
             self.segments[identity] = 0
-            self.context_used[identity], self.context_pending[identity] = set(), {}
+            self.context_used[identity] = set()
         elif kind == "runtime.context_admitted":
             self.stage_context(event)
         elif kind == "runtime.compaction_started":
@@ -478,7 +526,8 @@ class SessionFacts:
             self.settings.append(fingerprint(event))
             self.counts["prepared_steps"] += 1
         elif kind == "runtime.model_rejected":
-            require(request in self.steps and request not in self.responses and request not in self.rejected_requests,
+            require(request in self.steps and request not in self.responses and request not in self.proposals
+                    and request not in self.rejected_requests,
                     "rejected model request has no unique unanswered preparation")
             require(event.get("reason") == "context_too_large"
                     and event.get("attempt") == 1 + self.steps[request].get("retry_count", 0),
@@ -493,6 +542,11 @@ class SessionFacts:
                     "model response, usage or report has no matching prepared request")
             if kind == "model.response":
                 require(request not in self.responses, "request has duplicate model responses")
+                # A declined proposal still has tool_use. Invalid arguments
+                # produce invalid_response without any durable proposal.
+                reason = event.get("stop_reason")
+                require(isinstance(reason, str) and reason and (reason == "tool_use") == (request in self.proposals),
+                        "model response tool_use disagrees with its proposal")
                 self.responses[request] = event["id"]
                 self.counts["model_responses"] += 1
                 self.text_bytes += len((event.get("text") or "").encode())
@@ -508,23 +562,42 @@ class SessionFacts:
             require(isinstance(key[1], str) and len(key[1]) <= 128 and len(self.calls) < 8192,
                     "tool calls exceed the diagnostic identity/count limit")
             require(isinstance(event.get("tool"), str) and len(event["tool"]) <= 128, "tool name is invalid or oversized")
-            require(request in self.responses and key not in self.calls, "tool call has no model response or is duplicated")
-            require(event.get("turn") == self.steps[request].get("turn"), "tool call belongs to another request turn")
-            self.calls[key] = {"tool_call_id": event.get("tool_call_id"), "tool": event.get("tool"),
-                               "args_hash": fingerprint(event.get("args")), "event_id": identity,
-                               "id_hash": fingerprint(event.get("tool_call_id")), "tool_hash": fingerprint(event.get("tool"))}
+            # A complete proposal is journaled before the model response. Only
+            # the later submission barrier permits preparation of its members.
+            require(request in self.steps and request not in self.responses and request not in self.rejected_requests
+                    and key not in self.calls, "tool call has no open model request or is duplicated")
+            self.proposals.setdefault(request, []).append(key[1])
+            self.calls[key] = {"tool": event["tool"], "event_id": identity,
+                               "view": fingerprint((event["tool"], event.get("args")))}
             self.counts["tool_calls"] += 1
-            self.tool_calls_per_response[request] += 1
+        elif kind == "runtime.tool_batch_submitted":
+            ids = self.proposals.get(request)
+            require(ids and ids == event.get("tool_call_ids") and event.get("origin") == "model"
+                    and request in self.responses and self.steps[request].get("stop_reason") == "tool_use",
+                    "submission differs from the complete model proposal")
+            members = [(request[0], call_id) for call_id in ids]
+            definitions = event.get("definitions")
+            require(isinstance(definitions, dict) and set(definitions) == {self.calls[k]["tool"] for k in members}
+                    and all(value is None or isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value)
+                            for value in definitions.values()), "submitted definitions differ from model calls")
+            require(self.submitted.isdisjoint(members), "duplicate tool submission")
+            self.submitted.update(members)
+            for member in members:
+                self.calls[member]["known"] = definitions[self.calls[member]["tool"]] is not None
         elif kind == "runtime.tool_prepared":
-            require(key in self.calls and key not in self.tool_prepared, "tool preparation has no unique model call")
-            require(event.get("definition", {}).get("schema", {}).get("name") == self.calls[key].get("tool"),
-                    "prepared tool definition differs from the model call")
+            require(key in self.submitted and self.calls[key]["known"] and key not in self.tool_prepared
+                    and key not in self.results, "tool preparation has no unique submitted call")
+            require(isinstance(event.get("args"), dict) and isinstance(event.get("source"), dict)
+                    and isinstance(event.get("workspace"), str), "prepared action is missing its review context")
             self.tool_prepared[key] = True
         elif kind == "runtime.tool_dispatched":
-            require(key in self.tool_prepared and key not in self.dispatched, "tool dispatch has no unique preparation")
+            require(key in self.tool_prepared and key not in self.dispatched and key not in self.results
+                    and event.get("tool") == self.calls[key]["tool"], "tool dispatch has no unique matching preparation")
             self.dispatched.add(key)
         elif kind == "tool.result":
             require(key in self.calls and key not in self.results, "tool result has no unique matching call")
+            require(key in self.submitted or event.get("status") == "blocked",
+                    "unsubmitted proposal produced a non-blocked result")
             self.results[key] = fingerprint({field: event.get(field) for field in RESULT_VIEW_FIELDS})
             self.result_events[key] = identity
             self.counts["tool_results"] += 1
@@ -533,8 +606,6 @@ class SessionFacts:
                 require(structured.get("cleanup_incomplete") is not True, "tool result reports incomplete cleanup")
                 if structured.get("kind") == "command_result":
                     self.outputs.append(output_reference(self.events_path, structured))
-        elif kind == "turn.completed":
-            self.counts["turns_completed"] += 1
 
     def retry(self, event, agent_turn, session_request):
         step = self.session_steps.get(session_request)
@@ -584,14 +655,18 @@ class SessionFacts:
             if operation == "inputs_accepted":
                 self.pending.difference_update(record.get("input_ids", []))
             elif operation == "turn_settled":
+                if record.get("status") == "idle" and record.get("turn") is None:
+                    return
                 self.settled = (event["id"], record)
+                if is_completed_turn(record):
+                    self.counts["turns_completed"] += 1
         if operation == "input_delivered" and record.get("input", {}).get("target") == self.agent:
             self.pending.add(record["input"]["command_id"])
 
     def discard_context(self, segment):
         candidate = self.context_candidates.pop(segment, None)
         if candidate:
-            self.staged_tool_blocks -= candidate["tool_blocks"]
+            self.staged_tool_blocks -= len(candidate.tools)
 
     def context_source(self, event):
         source = event.get("source_head")
@@ -601,75 +676,81 @@ class SessionFacts:
 
     def stage_context(self, event):
         segment, ordinal = event.get("segment"), event.get("ordinal")
-        require(segment in self.segments and type(ordinal) is int and ordinal >= self.segments[segment],
+        require(type(segment) is int and segment in self.segments
+                and type(ordinal) is int and ordinal >= self.segments[segment],
                 "admitted context rewrites a confirmed prefix or has a missing segment")
         source = self.context_source(event)
         previous = self.context_sources.get(segment)
         require(source is None or previous is None or source >= previous, "context source watermark moved backwards")
         candidate = self.context_candidates.get(segment)
-        if candidate and (ordinal == self.segments[segment] or source != candidate["source"]):
+        # A retry can reuse the same source and ordinal. Only its first
+        # block starts over; later fragments belong to the in-flight message.
+        restart = ordinal == self.segments[segment] and event.get("block_offset", 0) == 0
+        if candidate and (source != candidate.source or restart):
             self.discard_context(segment)
             candidate = None
         if candidate is None:
-            candidate = {"source": source, "messages": [], "tool_blocks": 0}
+            candidate = ContextCandidate(self.segments[segment], source)
             self.context_candidates[segment] = candidate
-        require(ordinal == self.segments[segment] + len(candidate["messages"]),
-                "admitted context has a nonsequential candidate ordinal")
-        blocks = []
-        for block in event.get("message", {}).get("blocks", []):
+        # Retain only bounded tool identities and fingerprints. Never join
+        # large text, argument or output blocks across journal records.
+        through = source if source is not None else event["id"] - 1
+        turn = event.get("turn")
+        for block in candidate.append(event):
+            require(isinstance(block, dict) and len(block) == 1, "invalid admitted message block")
             if "ToolUse" in block:
                 use = block["ToolUse"]
-                blocks.append(("use", fingerprint(use.get("id")), fingerprint(use.get("name")), fingerprint(use.get("args"))))
-            if "ToolResult" in block:
+                kind, call_id = "use", use.get("id")
+                view = (use.get("name"), use.get("args"))
+            elif "ToolResult" in block:
                 result = block["ToolResult"]
-                blocks.append(("result", fingerprint(result.get("tool_call_id")),
-                               fingerprint({field: result.get(field) for field in RESULT_VIEW_FIELDS})))
-        self.staged_tool_blocks += len(blocks)
-        require(self.staged_tool_blocks <= MAX_STAGED_TOOL_BLOCKS, "unconfirmed context tool blocks exceed the diagnostic limit")
-        candidate["messages"].append((event["id"], blocks))
-        candidate["tool_blocks"] += len(blocks)
+                kind, call_id = "result", result.get("tool_call_id")
+                view = {field: result.get(field) for field in RESULT_VIEW_FIELDS}
+            else:
+                continue
+            require(self.staged_tool_blocks < MAX_STAGED_TOOL_BLOCKS,
+                    "unconfirmed context tool blocks exceed the diagnostic limit")
+            require(type(turn) is int and 0 <= turn < 2**64 and isinstance(call_id, str) and len(call_id) <= 128,
+                    "invalid admitted tool identity")
+            candidate.tools.append((kind, (turn, call_id), fingerprint(view), through))
+            self.staged_tool_blocks += 1
         if source is not None:
             self.context_sources[segment] = source
 
     def confirm_context(self, event):
         segment, head = event.get("segment"), event.get("context_head")
-        require(segment in self.segments and type(head) is int and head >= self.segments[segment],
+        require(type(segment) is int and segment in self.segments and type(head) is int and head >= self.segments[segment],
                 "prepared request rewrites a confirmed context head or has a missing segment")
         source = self.context_source(event)
         previous = self.context_sources.get(segment)
         require(source is None or previous is None or source >= previous, "context source watermark moved backwards")
         candidate = self.context_candidates.get(segment)
         if head > self.segments[segment]:
-            require(candidate and head == self.segments[segment] + len(candidate["messages"]),
+            require(candidate and head == candidate.head and candidate.offset == 0,
                     "prepared request does not reference its exact candidate context head")
-            require(source is None or candidate["source"] is None or source == candidate["source"],
+            require(source == candidate.source,
                     "prepared request confirms a different context source watermark")
-            for identity, blocks in candidate["messages"]:
-                self.admit(blocks, segment, identity)
-        require(not self.context_pending[segment], "prepared context has an unpaired admitted tool use")
+            self.admit(candidate.tools, segment)
         self.segments[segment] = head
         self.discard_context(segment)
         if source is not None:
             self.context_sources[segment] = source
 
-    def admit(self, blocks, segment, identity):
-        used, pending = self.context_used[segment], self.context_pending[segment]
-        for block in blocks:
-            if block[0] == "use":
-                _, call_id, name, args_hash = block
-                candidates = [key for key, call in self.calls.items() if key not in used
-                              and call["event_id"] < identity and call["id_hash"] == call_id
-                              and call["tool_hash"] == name and call["args_hash"] == args_hash]
-                require(candidates and call_id not in pending, "admitted tool use differs from its durable model call")
-                pending[call_id] = candidates
-            if block[0] == "result":
-                _, call_id, digest = block
-                matches = [key for key in pending.get(call_id, []) if self.results.get(key) == digest
-                           and self.result_events[key] < identity]
-                require(matches, "admitted tool result differs from its exact durable first view")
-                used.add(matches[0])
-                self.admitted_results.add(matches[0])
-                pending.pop(call_id)
+    def admit(self, blocks, segment):
+        used, pending = self.context_used[segment], set()
+        for kind, key, digest, through in blocks:
+            if kind == "use":
+                call = self.calls.get(key)
+                require(call and key not in used and key not in pending and call["event_id"] <= through
+                        and call["view"] == digest, "admitted tool use differs from its durable model call")
+                pending.add(key)
+            else:
+                require(key in pending and self.results.get(key) == digest and self.result_events[key] <= through,
+                        "admitted tool result differs from its exact durable first view")
+                used.add(key)
+                self.admitted_results.add(key)
+                pending.remove(key)
+        require(not pending, "prepared context has an unpaired admitted tool use")
 
     def durable_cleanup_closed(self, report):
         snapshot = report.get("agent") or {}
@@ -693,7 +774,8 @@ class SessionFacts:
         require(self.settled and self.closed_at > self.settled[0], "Session close has no durable completion barrier")
         require(snapshot.get("status") == "idle" and snapshot.get("pending_inputs") == len(self.pending) == 0,
                 "SDK snapshot still has active or pending work")
-        require(self.settled[1].get("status") == "idle" and self.settled[1].get("error") is None
+        require(is_completed_turn(self.settled[1]) and self.settled[1].get("error") is None
+                and self.settled[1]["turn"] == snapshot.get("turn")
                 and self.settled[1].get("output") == snapshot.get("last_output"),
                 "SDK snapshot differs from the durable turn settlement")
         require(all(self.counts[field] > 0 for field in
@@ -744,7 +826,7 @@ class SessionFacts:
                 "SDK token totals differ from durable normalized usage")
         return {"passed": True, "agent": self.agent, "session_id": self.session_id,
                 "facts": dict(self.counts), "last_event_id": self.last_id, "cleanup_closed": True,
-                "tool_batches": tool_batch_summary(Counter(self.tool_calls_per_response[key] for key in self.responses)),
+                "tool_batches": tool_batch_summary(Counter(len(self.proposals.get(key, ())) for key in self.responses)),
                 "output_references": self.outputs, "usage": usage, "usage_scope": "selected_agent",
                 "session_usage": usage_summary(self.session_steps, self.session_usages, self.session_reports, True),
                 "compactions": list(self.compactions.values()),

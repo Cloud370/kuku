@@ -2,6 +2,18 @@ use std::ops::Range;
 
 use super::{EventPayload, StoredEvent};
 
+#[cfg(test)]
+pub(crate) fn successful_settlement(address: &str, turn: u64, output: &str) -> EventPayload {
+    EventPayload::Unknown(serde_json::json!({
+        "kind": "runtime.operation", "ts": "2026-05-13T00:00:04Z",
+        "record": {
+            "operation": "turn_settled", "address": address, "turn": turn,
+            "status": "idle", "output": output, "error": null,
+            "usage": {"model_requests": 0, "unreported_requests": 0}
+        }
+    }))
+}
+
 pub(crate) fn history_cut(event: &StoredEvent) -> Option<(&str, u64)> {
     let EventPayload::Unknown(value) = &event.payload else {
         return None;
@@ -48,48 +60,71 @@ pub(crate) fn hidden_range(ranges: &[Range<u64>], id: u64) -> Option<&Range<u64>
 
 pub(crate) fn event_turn(payload: &EventPayload) -> Option<u64> {
     match payload {
-        EventPayload::ContextSources { turn, .. }
-        | EventPayload::ContextSkills { turn, .. }
+        EventPayload::ContextSkills { turn, .. }
         | EventPayload::ModelResponse { turn, .. }
         | EventPayload::ModelError { turn, .. }
-        | EventPayload::ModelRecovery { turn, .. }
         | EventPayload::ToolCall { turn, .. }
         | EventPayload::PermissionRequested { turn, .. }
         | EventPayload::PermissionAllow { turn, .. }
         | EventPayload::PermissionDeny { turn, .. }
         | EventPayload::ToolResult { turn, .. }
-        | EventPayload::Handoff { turn, .. }
-        | EventPayload::PromptSnapshot { turn, .. }
         | EventPayload::MessageUser { turn, .. }
-        | EventPayload::MessageAssistant { turn, .. }
         | EventPayload::TurnStarted { turn, .. }
-        | EventPayload::TurnCompleted { turn, .. }
         | EventPayload::TurnCancelled { turn, .. }
         | EventPayload::TurnInterrupted { turn, .. } => Some(*turn),
-        EventPayload::SessionCreated { .. } | EventPayload::Unknown(_) => None,
+        EventPayload::Unknown(_) => payload.completed_turn().map(|(_, turn)| turn),
+        EventPayload::SessionCreated { .. } => None,
     }
 }
 
 pub(crate) fn event_conversation(payload: &EventPayload) -> Option<&str> {
     match payload {
         EventPayload::ToolCall { conversation, .. }
-        | EventPayload::ToolResult { conversation, .. } => conversation.as_deref(),
-        EventPayload::ModelResponse { conversation, .. }
+        | EventPayload::ToolResult { conversation, .. }
+        | EventPayload::ModelResponse { conversation, .. }
         | EventPayload::ModelError { conversation, .. }
-        | EventPayload::PromptSnapshot { conversation, .. }
         | EventPayload::MessageUser { conversation, .. }
-        | EventPayload::MessageAssistant { conversation, .. }
         | EventPayload::TurnStarted { conversation, .. }
-        | EventPayload::TurnCompleted { conversation, .. }
         | EventPayload::TurnCancelled { conversation, .. }
         | EventPayload::TurnInterrupted { conversation, .. }
         | EventPayload::ContextSkills { conversation, .. } => Some(conversation.as_str()),
-        EventPayload::ModelRecovery { conversation, .. } => Some(conversation.as_str()),
+        EventPayload::Unknown(_) => payload.completed_turn().map(|(agent, _)| agent),
         _ => None,
     }
 }
 
 impl EventPayload {
+    /// Agent address and Turn ID of a committed successful settlement.
+    /// Returning to idle without admitting a Turn does not complete one.
+    pub fn completed_turn(&self) -> Option<(&str, u64)> {
+        let Self::Unknown(value) = self else {
+            return None;
+        };
+        if value["kind"] != "runtime.operation" {
+            return None;
+        }
+        let record = &value["record"];
+        if record["operation"] != "turn_settled"
+            || record["status"] != "idle"
+            || !record["output"].is_string()
+        {
+            return None;
+        }
+        Some((record["address"].as_str()?, record["turn"].as_u64()?))
+    }
+
+    pub(crate) fn terminal_turn(&self) -> Option<(&str, u64)> {
+        match self {
+            Self::TurnCancelled {
+                conversation, turn, ..
+            }
+            | Self::TurnInterrupted {
+                conversation, turn, ..
+            } => Some((conversation, *turn)),
+            _ => self.completed_turn(),
+        }
+    }
+
     /// Agent address carried explicitly by this event, when available.
     pub fn agent_address(&self) -> Option<&str> {
         match self {

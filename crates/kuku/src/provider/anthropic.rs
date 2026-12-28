@@ -22,29 +22,23 @@ const TRUNCATED_STREAM_MESSAGE: &str = "provider stream ended before message_sto
 mod thinking_tests;
 
 #[cfg(test)]
-pub(crate) fn render_body(request: &ProviderRequest<'_>) -> crate::error::Result<Value> {
+pub(crate) fn render_body(request: &ProviderRequest<'_>) -> Value {
     render_body_with_images(request, None)
 }
 
 pub(super) fn render_body_with_images(
     request: &ProviderRequest<'_>,
     mut images: Option<&mut ImageTargets>,
-) -> crate::error::Result<Value> {
+) -> Value {
     let mut messages = Vec::new();
-    for message in &request.assembly.prelude_messages {
+    for message in request.prelude_messages {
         messages.push(convert_canonical_message(
             message,
             messages.len(),
             images.as_deref_mut(),
         ));
     }
-    if let Some(content) = request.render_handoff()? {
-        messages.push(json!({
-            "role": "user",
-            "content": content,
-        }));
-    }
-    for (index, message) in request.assembly.history.iter().enumerate() {
+    for (index, message) in request.history.iter().enumerate() {
         let offset = messages.len();
         if let Some(images) = images.as_deref_mut()
             && images.current_user_index == Some(index)
@@ -61,36 +55,18 @@ pub(super) fn render_body_with_images(
     let mut body = json!({
         "model": request.model,
         "messages": messages,
-        "stream": false,
         "system": [{
             "type": "text",
-            "text": request.assembly.system_prompt,
+            "text": request.system_prompt,
         }],
     });
 
     if let Some(max_tokens) = request.max_output_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
-    if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
-    }
-    if request.think_level != crate::config::ThinkLevel::Off {
-        body["thinking"] = json!({
-            "type": "adaptive",
-            "display": "summarized",
-        });
-        let effort = match request.think_level.as_str() {
-            "low" => "low",
-            "medium" => "medium",
-            "high" => "max",
-            _ => "medium",
-        };
-        body["output_config"] = json!({ "effort": effort });
-    }
-    if !request.assembly.tools.is_empty() {
+    if !request.tools.is_empty() {
         body["tools"] = json!(
             request
-                .assembly
                 .tools
                 .iter()
                 .map(|schema| {
@@ -103,7 +79,7 @@ pub(super) fn render_body_with_images(
                 .collect::<Vec<_>>()
         );
     }
-    Ok(body)
+    body
 }
 
 fn convert_canonical_message(
@@ -628,82 +604,6 @@ impl AnthropicSseParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{CanonicalMessage, ContextAssembly};
-    use crate::prompt::PromptCatalog;
-    use crate::provider::types::ProviderRequest;
-
-    fn minimal_request<'a>(
-        think_level: crate::config::ThinkLevel,
-        catalog: &'a PromptCatalog,
-    ) -> ProviderRequest<'a> {
-        ProviderRequest {
-            assembly: ContextAssembly {
-                system_prompt: "test".into(),
-                prelude_messages: vec![],
-                history: vec![],
-                tools: vec![],
-                prompt_asset_sources: vec![],
-                project_instruction_sources: vec![],
-                memory_sources: vec![],
-                runtime_context: None,
-                handoff_summary: None,
-            },
-            catalog,
-            current_input: crate::provider::types::CanonicalPromptInput {
-                parts: vec![CanonicalMessage::user_text("input")],
-            },
-            model: "test-model".into(),
-            max_output_tokens: Some(1024),
-            temperature: None,
-            stream: false,
-            think_level,
-            thinking: crate::config::ResolvedThinking {
-                low: None,
-                medium: None,
-                high: None,
-            },
-        }
-    }
-
-    #[test]
-    fn render_body_adaptive_thinking_high() {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let body =
-            render_body(&minimal_request(crate::config::ThinkLevel::High, &catalog)).unwrap();
-        assert_eq!(body["thinking"]["type"], "adaptive");
-        assert_eq!(body["thinking"]["display"], "summarized");
-        assert_eq!(body["output_config"]["effort"], "max");
-        assert!(body.get("budget_tokens").is_none());
-    }
-
-    #[test]
-    fn render_body_adaptive_thinking_medium() {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let body = render_body(&minimal_request(
-            crate::config::ThinkLevel::Medium,
-            &catalog,
-        ))
-        .unwrap();
-        assert_eq!(body["thinking"]["type"], "adaptive");
-        assert_eq!(body["output_config"]["effort"], "medium");
-    }
-
-    #[test]
-    fn render_body_adaptive_thinking_low() {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let body = render_body(&minimal_request(crate::config::ThinkLevel::Low, &catalog)).unwrap();
-        assert_eq!(body["thinking"]["type"], "adaptive");
-        assert_eq!(body["output_config"]["effort"], "low");
-    }
-
-    #[test]
-    fn render_body_no_thinking_when_off() {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let body = render_body(&minimal_request(crate::config::ThinkLevel::Off, &catalog)).unwrap();
-        assert!(body.get("thinking").is_none());
-        assert!(body.get("output_config").is_none());
-    }
-
     #[test]
     fn messages_initial_output_is_not_normalized_as_final_usage() {
         let mut parser = AnthropicSseParser::new(true, false);

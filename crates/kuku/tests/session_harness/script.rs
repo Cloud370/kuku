@@ -1,0 +1,348 @@
+use super::*;
+use kuku::execution::{WorkspaceActionReceipt, WorkspaceActionState};
+use kuku::permission::PermissionMode;
+
+async fn propose_script(
+    session: &Session,
+    calls: &mut mpsc::UnboundedReceiver<Call>,
+    code: &str,
+) -> (Receipt, u64) {
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    let receipt = session
+        .send(Input::new("input", "main", "Run the script."))
+        .unwrap();
+    let (request, propose) = next(calls, "main").await;
+    propose
+        .send(Reply::Batch(vec![(
+            "script",
+            "run_js",
+            json!({"code":code}),
+        )]))
+        .unwrap();
+    (receipt, request.turn)
+}
+
+const WRITE_SCRIPT: &str =
+    "return (await tools.write_file({path:'result.txt',content:'saved'})).status;";
+
+#[tokio::test]
+async fn script_recovery_never_settles_another_call_in_the_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.permission_mode = PermissionMode::Ask;
+    options.limits.job_foreground_wait_ms = 60_000;
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                tools: Some(vec!["run_js".into(), "write_file".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let receipt = session
+        .send(Input::new("input", "main", "Run the batch."))
+        .unwrap();
+    let (request, propose) = next(&mut calls, "main").await;
+    let turn = request.turn;
+    propose
+        .send(Reply::Batch(vec![
+            ("script", "run_js", json!({"code":"return 'done';"})),
+            (
+                "write",
+                "write_file",
+                json!({"path":"first.txt","content":"first"}),
+            ),
+            (
+                "later",
+                "write_file",
+                json!({"path":"later.txt","content":"later"}),
+            ),
+        ]))
+        .unwrap();
+    assert_eq!(
+        wait(&session, &receipt).await,
+        InputOutcome::Waiting { turn }
+    );
+    let approval = session.agent("main").unwrap().permission.unwrap();
+    assert_eq!(approval.tool_call_id, "write");
+    session
+        .reply_permission("allow", "main", &approval.id, true)
+        .unwrap();
+    assert_eq!(
+        wait(&session, &receipt).await,
+        InputOutcome::Waiting { turn }
+    );
+    assert_eq!(
+        session
+            .agent("main")
+            .unwrap()
+            .permission
+            .unwrap()
+            .tool_call_id,
+        "later"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("first.txt")).unwrap(),
+        "first"
+    );
+    let session_id = session.id().to_owned();
+    let events = session.events(0, 128).unwrap();
+    let journal = fs::read(session.events_path()).unwrap();
+    session.close().await.unwrap();
+    drop(session);
+
+    // Crash at each dispatch barrier. Only the script VM can be settled by
+    // script recovery. A dispatched write without a result must block advance.
+    for (boundary, script_status) in [("script", "cancelled"), ("write", "ok")] {
+        let end = events
+            .iter()
+            .position(|event| {
+                matches!(&event.payload,
+                    EventPayload::Unknown(data) if data["kind"] == "runtime.tool_dispatched"
+                        && data["tool_call_id"] == boundary
+                )
+            })
+            .unwrap();
+        let length: usize = journal
+            .split_inclusive(|&byte| byte == b'\n')
+            .take(end + 1)
+            .map(<[u8]>::len)
+            .sum();
+        let destination = tempfile::tempdir().unwrap();
+        options.data_dir = destination.path().to_owned();
+        let path = kuku::session::session_events_path(&options.data_dir, root.path(), &session_id)
+            .unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &journal[..length]).unwrap();
+        assert_eq!(EventStore::read_head(&path).unwrap(), events[end].id);
+        let blocked = boundary == "write";
+        for attempt in 0..2 {
+            assert_eq!(
+                Session::read_view(&path, "main")
+                    .unwrap()
+                    .snapshot
+                    .resume_blocked,
+                blocked
+            );
+            let restored = Session::open(options.clone()).await.unwrap();
+            let snapshot = restored.agent("main").unwrap();
+            assert_eq!(snapshot.status, AgentStatus::Interrupted);
+            assert_eq!(snapshot.resume_blocked, blocked);
+            if blocked {
+                assert!(matches!(restored.advance_command("retry", "main"),
+                    Err(kuku::Error::InterruptedOpenTool(reason)) if reason.contains("write_file (write)")));
+                assert!(restored.receipt("retry").unwrap().is_none());
+            } else if attempt == 1 {
+                restored.advance("main").unwrap();
+                assert_eq!(
+                    wait(&restored, &receipt).await,
+                    InputOutcome::Waiting { turn }
+                );
+                assert_eq!(
+                    restored
+                        .agent("main")
+                        .unwrap()
+                        .permission
+                        .unwrap()
+                        .tool_call_id,
+                    "write"
+                );
+            }
+            let history = restored.events(0, 128).unwrap();
+            let results: Vec<_> = history
+                .iter()
+                .filter_map(|event| match &event.payload {
+                    EventPayload::ToolResult {
+                        tool_call_id,
+                        status,
+                        ..
+                    } => Some((tool_call_id.as_str(), status.as_str())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(results, [("script", script_status)]);
+            assert!(
+                !history[end + 1..]
+                    .iter()
+                    .any(|event| event.payload.kind_name() == "runtime.tool_dispatched")
+            );
+            assert!(calls.try_recv().is_err());
+            assert!(!root.path().join("later.txt").try_exists().unwrap());
+            restored.close().await.unwrap();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SwitchMode {
+    on_check: usize,
+    checks: AtomicUsize,
+    session: Mutex<Option<Session>>,
+    mode: PermissionMode,
+}
+
+impl ToolAuthorizer for SwitchMode {
+    fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+        if action.tool.name == "write_file"
+            && self.checks.fetch_add(1, Ordering::SeqCst) == self.on_check
+        {
+            // Change the mode inside the host callback, after the initial policy read.
+            self.session
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .set_permission_mode(self.mode);
+        }
+        Ok(AuthorizationDecision::Allow)
+    }
+}
+
+#[tokio::test]
+async fn script_dispatch_checks_current_mode_and_requires_an_actual_approval() {
+    use PermissionMode::{Ask, Full, ReadOnly};
+    for (initial, changed, allowed) in
+        [(Full, Ask, false), (Ask, ReadOnly, false), (Ask, Ask, true)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let (mut options, mut calls) = options(&root);
+        let gate = Arc::new(SwitchMode {
+            on_check: usize::from(initial == Ask),
+            checks: AtomicUsize::new(0),
+            session: Mutex::new(None),
+            mode: changed,
+        });
+        options.authorizer = gate.clone();
+        options.permission_mode = initial;
+        options.limits.job_foreground_wait_ms = 60_000;
+        let session = Session::open(options).await.unwrap();
+        *gate.session.lock().unwrap() = Some(session.clone());
+        let (receipt, turn) = propose_script(&session, &mut calls, WRITE_SCRIPT).await;
+        if initial == Ask {
+            assert_eq!(
+                wait(&session, &receipt).await,
+                InputOutcome::Waiting { turn }
+            );
+            let request = session.pending_permissions().pop().unwrap();
+            session
+                .reply_permission("approve", "main", &request.id, true)
+                .unwrap();
+        }
+        let (_, finish) = next(&mut calls, "main").await;
+        finish.send(Reply::Text("Done.")).unwrap();
+        assert_eq!(wait(&session, &receipt).await, completed(turn, "Done."));
+        assert_eq!(gate.checks.load(Ordering::SeqCst), gate.on_check + 1);
+        assert_eq!(
+            root.path().join("result.txt").try_exists().unwrap(),
+            allowed
+        );
+        let states: Vec<_> = session
+            .events(0, 128)
+            .unwrap()
+            .iter()
+            .filter_map(|event| WorkspaceActionReceipt::from_event(event).unwrap())
+            .map(|receipt| receipt.status)
+            .collect();
+        if allowed {
+            assert_eq!(
+                states,
+                [WorkspaceActionState::Dispatched, WorkspaceActionState::Ok]
+            );
+        } else {
+            assert_eq!(states, [WorkspaceActionState::Blocked]);
+        }
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn steering_expires_a_foreground_script_approval_without_waiting_for_a_reply() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.permission_mode = PermissionMode::Ask;
+    options.limits.job_foreground_wait_ms = 60_000;
+    let session = Session::open(options).await.unwrap();
+    let (receipt, turn) = propose_script(&session, &mut calls, WRITE_SCRIPT).await;
+    assert_eq!(
+        wait(&session, &receipt).await,
+        InputOutcome::Waiting { turn }
+    );
+    let request = session.pending_permissions().pop().unwrap();
+    session
+        .send(Input::new("steer", "main", "Stop writing."))
+        .unwrap();
+    assert!(matches!(
+        session.reply_permission("late", "main", &request.id, true),
+        Err(kuku::Error::PermissionRequestNotPending(_))
+    ));
+    let (_, finish) = next(&mut calls, "main").await;
+    for (agent, job) in session.running_jobs() {
+        timeout(WAIT, session.wait_job(&agent, &job))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(session.pending_permissions().is_empty());
+    assert!(session.receipt("late").unwrap().is_none());
+    assert!(!root.path().join("result.txt").try_exists().unwrap());
+    finish.send(Reply::Text("Stopped.")).unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_output_id_cannot_break_recovery_of_a_waiting_script() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.permission_mode = PermissionMode::Ask;
+    options.limits.job_foreground_wait_ms = 60_000;
+    let session = Session::open(options.clone()).await.unwrap();
+    let code = format!("await tools.append_output({{id:42,text:'bad'}}); {WRITE_SCRIPT}");
+    let (receipt, turn) = propose_script(&session, &mut calls, &code).await;
+    assert_eq!(
+        wait(&session, &receipt).await,
+        InputOutcome::Waiting { turn }
+    );
+    let request = session.pending_permissions().pop().unwrap();
+    assert_eq!(request.tool, "write_file");
+    let destination = tempfile::tempdir().unwrap();
+    options.data_dir = destination.path().to_owned();
+    let journal =
+        kuku::session::session_events_path(&options.data_dir, root.path(), session.id()).unwrap();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::copy(session.events_path(), &journal).unwrap();
+    session.close().await.unwrap();
+    drop(session);
+
+    for _ in 0..2 {
+        let restored = Session::open(options.clone()).await.unwrap();
+        assert!(restored.pending_permissions().is_empty());
+        assert!(matches!(
+            restored.reply_permission("late", "main", &request.id, true),
+            Err(kuku::Error::PermissionRequestNotPending(_))
+        ));
+        let events = restored.events(0, 128).unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|event| WorkspaceActionReceipt::from_event(event).unwrap().is_none())
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&event.payload,
+                    EventPayload::ToolResult { tool_call_id, status, .. }
+                        if tool_call_id == "script" && status == "cancelled"
+                ))
+                .count(),
+            1
+        );
+        assert!(calls.try_recv().is_err());
+        assert!(!root.path().join("result.txt").try_exists().unwrap());
+        restored.close().await.unwrap();
+    }
+}

@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::config::{Config, ProviderFormat};
 use crate::execution::{CommandExecutionFacts, CommandTermination};
@@ -234,9 +233,27 @@ pub struct SessionOptions {
     pub provider_trace: crate::ProviderTraceMode,
     /// Additional finite tool definitions captured when this runtime opens.
     pub tools: Vec<Arc<dyn crate::ToolAdapter>>,
+    /// Host-supplied behavior for specific Agent addresses on this open.
+    pub harnesses: std::collections::BTreeMap<String, Arc<dyn crate::Harness>>,
+    /// Whether a matching result wakes an Agent that began waiting on this open.
+    /// Defaults to [`Activation::Wake`]. Use [`Activation::Enqueue`] to reserve
+    /// capacity before activating the waiting Agent through `Session::wake_input`.
+    pub delegation_activation: Activation,
 }
 
 impl SessionOptions {
+    /// Bind an external Harness when creating an Agent or reopening its Session.
+    /// Work requiring this Harness remains inactive when the binding is absent.
+    #[must_use]
+    pub fn with_harness(
+        mut self,
+        address: impl Into<String>,
+        harness: Arc<dyn crate::Harness>,
+    ) -> Self {
+        self.harnesses.insert(address.into(), harness);
+        self
+    }
+
     pub(crate) fn model_config(&self) -> std::borrow::Cow<'_, Config> {
         let Some(updates) = &self.model_config_updates else {
             return std::borrow::Cow::Borrowed(&self.config);
@@ -268,6 +285,8 @@ impl SessionOptions {
             model_adapter: None,
             provider_trace: crate::ProviderTraceMode::Auto,
             tools: Vec::new(),
+            harnesses: Default::default(),
+            delegation_activation: Activation::Wake,
         }
     }
 }
@@ -993,11 +1012,14 @@ where
 impl ModelRequestRoute {
     /// Return the request route of an effective model selection when its endpoint is known.
     pub fn from_selection(selection: &crate::AgentSelection) -> Option<Self> {
-        Self::new(
+        if selection.request_url.is_empty() {
+            return None;
+        }
+        Self::from_endpoint_hash(
             &selection.connection,
             &selection.model,
             selection.protocol,
-            &selection.request_url,
+            crate::config::request_url_hash(&selection.request_url),
             Some(selection.settings.service_tier.as_deref()),
         )
     }
@@ -1015,18 +1037,18 @@ impl ModelRequestRoute {
         self.service_tier.as_ref().map(|tier| tier.as_deref())
     }
 
-    pub(super) fn new(
+    pub(super) fn from_endpoint_hash(
         connection: &str,
         model: &str,
         protocol: ProviderFormat,
-        endpoint: &str,
+        endpoint_hash: String,
         service_tier: Option<Option<&str>>,
     ) -> Option<Self> {
-        (!connection.is_empty() && !model.is_empty() && !endpoint.is_empty()).then(|| Self {
+        (!connection.is_empty() && !model.is_empty() && !endpoint_hash.is_empty()).then(|| Self {
             connection: connection.into(),
             model: model.into(),
             protocol,
-            endpoint_hash: format!("{:x}", Sha256::digest(endpoint.as_bytes())),
+            endpoint_hash,
             service_tier: service_tier.map(|tier| tier.map(str::to_owned)),
         })
     }
@@ -1137,8 +1159,9 @@ pub struct AgentView {
     pub cursor: u64,
     /// Selected agent's retractable deliveries in receipt order.
     pub pending_inputs: Vec<PendingInput>,
-    /// Queued question resolutions eligible for host activation across this Session.
-    pub pending_question_wakes: Vec<Receipt>,
+    /// Queued question resolutions and matching delegation results ready to run.
+    /// Includes at most one receipt per Agent across this Session.
+    pub pending_wakes: Vec<Receipt>,
 }
 
 /// Monetary usage across all retained Agents at one Session snapshot cursor.

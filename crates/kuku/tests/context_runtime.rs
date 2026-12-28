@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use kuku::context::{CanonicalMessage, MessageBlock, Role};
+use kuku::event::types::MessageDelivery;
 use kuku::event::{EventPayload, EventStore, StoredEvent};
 use kuku::{AgentConfig, AgentStatus, Input, Session, SessionOptions};
 
@@ -35,6 +36,18 @@ fn options(server: &MockServer, workspace: &Path, data: &Path) -> (SessionOption
     )
 }
 
+// Keep midnight from introducing an unrelated notice in tests of suffix order.
+fn fixed_date_prompts() -> tempfile::TempDir {
+    let prompts = tempfile::tempdir().unwrap();
+    std::fs::create_dir(prompts.path().join("runtime")).unwrap();
+    std::fs::write(
+        prompts.path().join("runtime/current-date.md"),
+        "FIXED_RUNTIME_DATE",
+    )
+    .unwrap();
+    prompts
+}
+
 fn agent() -> AgentConfig {
     AgentConfig {
         no_skills: true,
@@ -49,8 +62,8 @@ fn response(message: Value, reason: &str) -> String {
     )
 }
 
-async fn idle(session: &Session, address: &str) {
-    let state = tokio::time::timeout(Duration::from_secs(10), async {
+async fn settled(session: &Session, address: &str) -> kuku::AgentSnapshot {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let state = session.agent(address).unwrap();
             if state.status != AgentStatus::Running {
@@ -60,7 +73,11 @@ async fn idle(session: &Session, address: &str) {
         }
     })
     .await
-    .expect("agent did not settle");
+    .expect("agent did not settle")
+}
+
+async fn idle(session: &Session, address: &str) {
+    let state = settled(session, address).await;
     assert_eq!(AgentStatus::Idle, state.status, "{:?}", state.last_error);
 }
 
@@ -100,6 +117,213 @@ fn request_tool_names(body: &Value) -> Vec<String> {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
         .collect()
+}
+
+fn assert_prepared_body(step: &Value, body: &Value) {
+    // The mock captures JSON. Check its encoding against the actual prepared bytes
+    // before comparing serialized slices of two requests.
+    let bytes = serde_json::to_vec(body).unwrap();
+    assert_eq!(bytes.len(), step["request_bytes"]);
+    assert_eq!(format!("{:x}", Sha256::digest(bytes)), step["body_hash"]);
+}
+
+fn assert_wire_prefix<'a>(before: &Value, after: &'a Value) -> &'a [Value] {
+    assert_eq!(before["model"], after["model"]);
+    assert!(
+        serde_json::to_vec(&before["tools"]).unwrap()
+            == serde_json::to_vec(&after["tools"]).unwrap(),
+        "ordered tool definitions changed"
+    );
+    let prefix = before["messages"].as_array().unwrap();
+    assert_eq!("system", prefix[0]["role"]);
+    let (retained, added) = after["messages"].as_array().unwrap().split_at(prefix.len());
+    assert!(
+        serde_json::to_vec(prefix).unwrap() == serde_json::to_vec(retained).unwrap(),
+        "previously submitted message bytes changed"
+    );
+    assert!(!added.is_empty());
+    added
+}
+
+fn assert_incremental_read(previous: &Value, next: &Value) {
+    let since_commit = next["source_head"].as_u64().unwrap() - previous["id"].as_u64().unwrap();
+    assert!(since_commit > 0);
+    assert_eq!(next["context_events_read"], since_commit);
+}
+
+#[tokio::test]
+async fn consecutive_turns_read_only_the_suffix_and_match_indexed_replay_after_a_jump() {
+    const BASE_TURNS: usize = 12;
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let prompts = fixed_date_prompts();
+    let (mut original, path) = options(&server, workspace.path(), data.path());
+    original.prompts_dir = Some(prompts.path().into());
+    let model = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"answer"}), "stop"));
+        })
+        .await;
+    let session = Session::open(original.clone()).await.unwrap();
+    original.session_id = Some(session.id().into());
+    session.create_agent("create", "main", agent()).unwrap();
+    for index in 0..BASE_TURNS {
+        session
+            .send(Input::new(
+                format!("input-{index}"),
+                "main",
+                format!("fact {index}"),
+            ))
+            .unwrap();
+        idle(&session, "main").await;
+    }
+    let branch = session.history_points("main", u64::MAX, 1).pop().unwrap();
+    session
+        .send(Input::new("warm", "main", "same question"))
+        .unwrap();
+    idle(&session, "main").await;
+    // The selected segment is unchanged, but the most recent Turn is now hidden.
+    session
+        .jump_history("jump", "main", branch.event_id)
+        .unwrap();
+    session
+        .send(Input::new("after-jump", "main", "same question"))
+        .unwrap();
+    idle(&session, "main").await;
+    session.close().await.unwrap();
+
+    let reopened = Session::open(original).await.unwrap();
+    reopened
+        .jump_history("jump-again", "main", branch.event_id)
+        .unwrap();
+    reopened
+        .send(Input::new("cold", "main", "same question"))
+        .unwrap();
+    idle(&reopened, "main").await;
+    let steps = facts(
+        &reopened.events(0, 256).unwrap(),
+        "runtime.step_prepared",
+        "main",
+    );
+    reopened.close().await.unwrap();
+    model.assert_hits_async(BASE_TURNS + 3).await;
+    let bodies = common::take_http_requests(&path);
+    assert_eq!(steps.len(), BASE_TURNS + 3);
+    // The HTTP fixture keeps one copy of each distinct body. The last
+    // question should have the same bytes in all three executions.
+    assert_eq!(bodies.len(), BASE_TURNS + 1);
+    for (step, body) in steps.iter().zip(&bodies) {
+        assert_prepared_body(step, body);
+    }
+    for index in 1..=BASE_TURNS {
+        assert_incremental_read(&steps[index - 1], &steps[index]);
+        assert_wire_prefix(&bodies[index - 1], &bodies[index]);
+    }
+    let warm = &steps[BASE_TURNS];
+    for replay in &steps[BASE_TURNS + 1..] {
+        assert_prepared_body(replay, &bodies[BASE_TURNS]);
+        assert_eq!(replay["history_prefix_hash"], warm["history_prefix_hash"]);
+        assert!(
+            replay["context_events_read"].as_u64().unwrap()
+                > warm["context_events_read"].as_u64().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_deep_message_rewind_only_charges_visible_history_after_reopen() {
+    const LIMIT: usize = 48 * 1024;
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut original, path) = options(&server, workspace.path(), data.path());
+    let prompts = fixed_date_prompts();
+    original.prompts_dir = Some(prompts.path().into());
+    original
+        .config
+        .models
+        .get_mut(&original.config.default_model)
+        .unwrap()
+        .context_window = Some(1_048_576);
+    original.limits.max_input_bytes = 256 * 1024;
+    let model = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"ANSWER"}), "stop"));
+        })
+        .await;
+    let session = Session::open(original.clone()).await.unwrap();
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                tools: Some(Vec::new()),
+                ..agent()
+            },
+        )
+        .unwrap();
+    // Both the source and its admission exceed the smaller replay budget.
+    let hidden = format!("HIDDEN_START {}", "x".repeat(4 * LIMIT));
+    for (id, text) in [
+        ("keep", "KEEP"),
+        ("cut", hidden.as_str()),
+        ("later", "HIDDEN_END"),
+    ] {
+        session.send(Input::new(id, "main", text)).unwrap();
+        idle(&session, "main").await;
+    }
+    let target = session.events(0, 256).unwrap().into_iter().find(|event| {
+        matches!(&event.payload, EventPayload::MessageUser { delivery, .. } if delivery.command_id == "cut")
+    }).unwrap();
+    session
+        .rewind_message("rewind", "main", target.id, &hidden, false)
+        .unwrap();
+    original.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    original.limits.max_request_bytes = Some(LIMIT);
+    let reopened = Session::open(original.clone()).await.unwrap();
+    reopened.send(Input::new("short", "main", "SHORT")).unwrap();
+    idle(&reopened, "main").await;
+    reopened.close().await.unwrap();
+    // The surviving answer was admitted in the batch that also contained
+    // the withdrawn input. Its ordinal must survive a second cold replay.
+    let reopened = Session::open(original).await.unwrap();
+    reopened.send(Input::new("next", "main", "NEXT")).unwrap();
+    idle(&reopened, "main").await;
+    let steps = facts(
+        &EventStore::replay(reopened.events_path()).unwrap(),
+        "runtime.step_prepared",
+        "main",
+    );
+    reopened.close().await.unwrap();
+    model.assert_hits_async(5).await;
+    let bodies = common::take_http_requests(&path);
+    let suffix = assert_wire_prefix(&bodies[0], &bodies[3]);
+    assert_eq!(
+        suffix,
+        [
+            json!({"role":"assistant", "content":"ANSWER"}),
+            json!({"role":"user", "content":"SHORT"}),
+        ]
+    );
+    assert_wire_prefix(&bodies[3], &bodies[4]);
+    assert_eq!(steps[0]["segment"], steps[3]["segment"]);
+    assert_eq!(
+        steps[0]["context_head"].as_u64().unwrap() + 1,
+        steps[3]["prefix_context_head"]
+    );
+    assert_eq!(steps[3]["context_head"], steps[4]["prefix_context_head"]);
+    assert!(!bodies[4].to_string().contains("HIDDEN_"));
 }
 
 #[tokio::test]
@@ -178,12 +402,7 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
         assert!(!encoded.contains("CHANGED_POLICY"));
         assert!(!encoded.contains("CHANGED_MEMORY"));
         if index > 0 {
-            assert!(
-                body["messages"]
-                    .as_array()
-                    .unwrap()
-                    .starts_with(bodies[index - 1]["messages"].as_array().unwrap())
-            );
+            assert_wire_prefix(&bodies[index - 1], body);
         }
     }
     let segments = facts(&events, "runtime.context_segment", "main");
@@ -240,10 +459,7 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
         assert!(step.get("body").is_none());
         assert!(step["context_prepare_us"].is_u64());
         assert!(step["request_prepare_us"].is_u64());
-        assert_eq!(
-            format!("{:x}", Sha256::digest(serde_json::to_vec(body).unwrap())),
-            step["body_hash"]
-        );
+        assert_prepared_body(step, body);
         let prefix = admitted
             .iter()
             .take(step["prefix_context_head"].as_u64().unwrap() as usize)
@@ -783,16 +999,9 @@ async fn provider_context_reflects_each_agents_tools_and_keeps_main_frozen() {
             .to_string()
             .contains("<kuku_tool_guidance>")
     );
-    assert_eq!(
-        serde_json::to_vec(&bodies[0]["tools"]).unwrap(),
-        serde_json::to_vec(&bodies[4]["tools"]).unwrap()
-    );
-    let before = bodies[0]["messages"].as_array().unwrap();
-    let after = bodies[4]["messages"].as_array().unwrap();
-    assert_eq!(
-        serde_json::to_vec(before).unwrap(),
-        serde_json::to_vec(&after[..before.len()]).unwrap()
-    );
+    assert_prepared_body(&prepared[0], &bodies[0]);
+    assert_prepared_body(&prepared[1], &bodies[4]);
+    assert_wire_prefix(&bodies[0], &bodies[4]);
     assert_eq!(prepared[0]["prefix_hash"], prepared[1]["prefix_hash"]);
 }
 
@@ -1226,16 +1435,11 @@ async fn rendered_policy_boundary_survives_behavior_reconfiguration() {
 async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation() {
     const CATALOG_SKILL: &str = "retry-catalog-entry";
     const SKILL_BODY: &str = "Instructions explicitly selected by the retried input.";
+    const INTERRUPTED: &str = "Turn interrupted. Stop source: unknown.";
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let prompts = tempfile::tempdir().unwrap();
-    std::fs::create_dir(prompts.path().join("runtime")).unwrap();
-    std::fs::write(
-        prompts.path().join("runtime/current-date.md"),
-        "FIXED_RUNTIME_DATE",
-    )
-    .unwrap();
+    let prompts = fixed_date_prompts();
     let (mut original, path) = options(&server, workspace.path(), data.path());
     original.prompts_dir = Some(prompts.path().into());
     let skills_root = workspace.path().join(".fixture");
@@ -1271,14 +1475,18 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
     session.send(pending).unwrap();
     original.session_id = Some(session.id().into());
     let events_path = session.events_path().to_path_buf();
-    let prepared = facts(
-        &session.events(0, 256).unwrap(),
-        "runtime.step_prepared",
-        "main",
-    );
+    let initial_events = session.events(0, 256).unwrap();
+    let prepared = facts(&initial_events, "runtime.step_prepared", "main");
     let head = prepared[0]["context_head"].as_u64().unwrap();
     let segment = prepared[0]["segment"].as_u64().unwrap();
     let initial_turn = prepared[0]["turn"].as_u64().unwrap();
+    let reply_id = initial_events
+        .iter()
+        .find(|event| {
+            matches!(&event.payload, EventPayload::ModelResponse { turn, .. } if *turn == initial_turn)
+        })
+        .unwrap()
+        .id;
     session.close().await.unwrap();
     let skill = skills_root.join("skills").join(CATALOG_SKILL);
     std::fs::create_dir_all(&skill).unwrap();
@@ -1289,10 +1497,19 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
     .unwrap();
     let unconfirmed_source_head = {
         let mut writer = EventStore::open(&events_path).unwrap();
+        // Crash after the Session has accepted and written the delivery, but
+        // before step_prepared confirms this batch of context admissions.
+        writer
+            .append(EventPayload::Unknown(json!({
+                "kind":"runtime.operation", "ts":"fixture",
+                "record":{"operation":"execution_started", "address":"main"}
+            })))
+            .unwrap();
         let turn = writer
             .append(EventPayload::Unknown(
-                json!({"kind":"runtime.operation", "record":{
-                    "operation":"inputs_accepted", "address":"main", "input_ids":["candidate"]
+                json!({"kind":"runtime.operation", "ts":"fixture", "record":{
+                    "operation":"inputs_accepted", "address":"main", "input_ids":["candidate"],
+                    "message_input_ids":["candidate"]
                 }}),
             ))
             .unwrap()
@@ -1311,33 +1528,45 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
                 turn,
                 text: "retry-input".into(),
                 source: kuku::InputSource::User,
-                delivery: None,
+                delivery: MessageDelivery {
+                    command_id: "candidate".into(),
+                    steering: false,
+                    values: Vec::new(),
+                },
                 images: Vec::new(),
             })
             .unwrap()
             .id;
-        for (ordinal, origin, turn, message) in [
+        for (ordinal, origin, turn, admitted_at, message) in [
             (
                 head,
                 "response",
                 initial_turn,
+                reply_id,
                 CanonicalMessage::assistant(vec![MessageBlock::Text("done".into())]),
             ),
             (
                 head + 1,
                 "input",
                 turn,
+                source_head,
                 CanonicalMessage::user_text("retry-input"),
             ),
             (
                 head + 2,
                 "runtime",
                 turn,
+                source_head,
                 CanonicalMessage::user_text("UNCONFIRMED_DYNAMIC_NOTICE"),
             ),
         ] {
-            writer.append(EventPayload::Unknown(json!({"kind":"runtime.context_admitted", "agent":"main", "segment":segment,
-                "ordinal":ordinal, "origin":origin, "turn":turn, "source_head":source_head, "admitted_at":source_head, "message":message}))).unwrap();
+            writer
+                .append(EventPayload::Unknown(json!({
+                    "kind":"runtime.context_admitted", "ts":"fixture", "agent":"main",
+                    "segment":segment, "ordinal":ordinal, "origin":origin, "turn":turn,
+                    "source_head":source_head, "admitted_at":admitted_at, "message":message
+                })))
+                .unwrap();
         }
         source_head
     };
@@ -1361,9 +1590,7 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
         admissions
             .iter()
             .filter(|entry| entry["origin"] == "runtime"
-                && entry["message"]
-                    .to_string()
-                    .contains("Turn interrupted. Stop source: unknown."))
+                && entry["message"].to_string().contains(INTERRUPTED))
             .count()
     );
     assert_eq!(head + 1, retried["current_input"]);
@@ -1376,6 +1603,7 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
             .collect::<Vec<_>>();
         assert_eq!(2, versions.len(), "ordinal {ordinal}");
         assert_eq!(versions[0]["message"], versions[1]["message"]);
+        assert_eq!(versions[0]["admitted_at"], versions[1]["admitted_at"]);
         assert_eq!(unconfirmed_source_head, versions[0]["source_head"]);
         assert_eq!(retried_source_head, versions[1]["source_head"]);
     }
@@ -1397,6 +1625,16 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
         .unwrap();
     idle(&session, "main").await;
     let reopened_events = session.events(0, 256).unwrap();
+    let input_events: Vec<_> = reopened_events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::MessageUser { text, delivery, .. } if text == "retry-input" => {
+                Some((event.id, delivery.command_id.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(input_events, [(unconfirmed_source_head, "candidate")]);
     let reopened_preparations = facts(&reopened_events, "runtime.step_prepared", "main");
     assert_eq!(3, reopened_preparations.len());
     let reopened = &reopened_preparations[2];
@@ -1437,40 +1675,41 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
     session.close().await.unwrap();
     model.assert_hits_async(4).await;
     let bodies = common::take_http_requests(&path);
+    assert_eq!(4, bodies.len());
+    assert_eq!(request_tool_names(&bodies[0]), ["list_skills"]);
+    for (step, body) in reopened_preparations.iter().zip(&bodies) {
+        assert_prepared_body(step, body);
+    }
+    let [response, input, interruption, catalog, skill] =
+        assert_wire_prefix(&bodies[0], &bodies[1])
+    else {
+        panic!("retry should replace the unconfirmed suffix with five messages");
+    };
+    assert_eq!(json!({"role":"assistant","content":"done"}), *response);
+    assert_eq!(json!({"role":"user","content":"retry-input"}), *input);
+    let added = format!("Added: {CATALOG_SKILL}");
+    for (message, marker) in [
+        (interruption, INTERRUPTED),
+        (catalog, added.as_str()),
+        (skill, SKILL_BODY),
+    ] {
+        assert_eq!("user", message["role"]);
+        assert!(message["content"].as_str().unwrap().contains(marker));
+    }
+    let next = assert_wire_prefix(&bodies[1], &bodies[2]);
     assert_eq!(
-        bodies[0]["messages"].as_array().unwrap().len() + 5,
-        bodies[1]["messages"].as_array().unwrap().len()
+        next,
+        [
+            response.clone(),
+            json!({"role":"user","content":"after-retry"})
+        ]
     );
     for body in &bodies[1..3] {
-        assert_eq!(
-            body.to_string()
-                .matches("Turn interrupted. Stop source: unknown.")
-                .count(),
-            1
-        );
-        assert_eq!(
-            1,
-            body["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|message| message["role"] == "user" && message["content"] == "retry-input")
-                .count()
-        );
-        assert_eq!(
-            body.to_string()
-                .matches(&format!("Added: {CATALOG_SKILL}"))
-                .count(),
-            1
-        );
-        assert_eq!(body.to_string().matches(SKILL_BODY).count(), 1);
+        let wire = body.to_string();
+        for marker in ["retry-input", INTERRUPTED, added.as_str(), SKILL_BODY] {
+            assert_eq!(1, wire.matches(marker).count(), "{marker}");
+        }
     }
-    assert!(
-        bodies[2]["messages"]
-            .as_array()
-            .unwrap()
-            .starts_with(bodies[1]["messages"].as_array().unwrap())
-    );
     assert!(
         !bodies
             .iter()
@@ -1588,7 +1827,8 @@ async fn tool_result_first_view_is_frozen_and_continued_steps_read_only_new_fact
         );
     }
     let steps = facts(&events, "runtime.step_prepared", "main");
-    assert!(steps[1]["context_events_read"].as_u64().unwrap() < events.len() as u64);
+    assert_incremental_read(&steps[0], &steps[1]);
+    assert_incremental_read(&steps[1], &steps[2]);
 }
 
 #[tokio::test]
@@ -1691,12 +1931,7 @@ async fn non_main_text_and_tool_response_is_one_assistant_message() {
     assert_eq!("review-read", assistant[0]["tool_calls"][0]["id"]);
 }
 
-#[tokio::test]
-async fn a_named_connection_change_commits_a_successor_without_native_state_transfer() {
-    let server = MockServer::start_async().await;
-    let workspace = tempfile::tempdir().unwrap();
-    let data = tempfile::tempdir().unwrap();
-    let (mut original, path) = options(&server, workspace.path(), data.path());
+fn add_alternate_connection(original: &mut SessionOptions) {
     original
         .config
         .providers
@@ -1705,6 +1940,318 @@ async fn a_named_connection_change_commits_a_successor_without_native_state_tran
         kuku::ModelRef::new("other", "context-fixture"),
         original.config.models[&original.config.default_model].clone(),
     );
+}
+
+#[tokio::test]
+async fn switching_routes_after_two_interruptions_keeps_all_unfinished_inputs_once() {
+    const INPUTS: [&str; 3] = ["ORIGINAL_GOAL", "INITIAL_CONSTRAINT", "LATER_CLARIFICATION"];
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut original, path) = options(&server, workspace.path(), data.path());
+    original.config.handoff.keep_turns = 1;
+    add_alternate_connection(&mut original);
+    let failed = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path);
+            then.status(400).body("request failed");
+        })
+        .await;
+    let session = Session::open(original.clone()).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    for (id, text) in ["goal", "constraint", "clarify"].into_iter().zip(INPUTS) {
+        let mut input = Input::new(id, "main", text);
+        input.activation = kuku::Activation::Enqueue;
+        session.send(input).unwrap();
+        if id != "goal" {
+            session.advance("main").unwrap();
+            assert_eq!(
+                AgentStatus::Interrupted,
+                settled(&session, "main").await.status
+            );
+        }
+    }
+    failed.assert_hits_async(2).await;
+    failed.delete_async().await;
+    original.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    let resumed = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"done"}), "stop"));
+        })
+        .await;
+    let reopened = Session::open(original).await.unwrap();
+    let mut config = agent();
+    config.connection = Some("other".into());
+    config.model = Some("context-fixture".into());
+    reopened.configure_agent("switch", "main", config).unwrap();
+    reopened.advance("main").unwrap();
+    idle(&reopened, "main").await;
+    let events = reopened.events(0, 256).unwrap();
+    reopened.close().await.unwrap();
+    resumed.assert_hits_async(1).await;
+    let bodies = common::take_http_requests(&path);
+    let inputs = bodies[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .filter(|text| INPUTS.contains(text))
+        .collect::<Vec<_>>();
+    assert_eq!(INPUTS, inputs.as_slice());
+    let turns = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::MessageUser { turn, .. } => Some(*turn),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(3, turns.len());
+    assert_eq!(turns[0], turns[1]);
+    assert_ne!(turns[1], turns[2]);
+    let segments = facts(&events, "runtime.context_segment", "main");
+    assert_eq!(2, segments.len());
+    assert_eq!("other", segments[1]["connection"]);
+}
+
+#[tokio::test]
+async fn explicit_endpoint_reopen_keeps_the_prefix_and_blocks_passive_query_drift() {
+    use kuku::session::runtime::ModelRequestRoute;
+
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut original, path) = options(&server, workspace.path(), data.path());
+    let private_path = format!("{path}/PRIVATE_GATEWAY_PATH");
+    let first_url = server.url(format!("{private_path}?token=FIRST_URL_SECRET"));
+    let next_url = server.url(format!("{private_path}?token=NEXT_URL_SECRET"));
+    let first = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&private_path)
+                .query_param("token", "FIRST_URL_SECRET")
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"answered"}), "stop"));
+        })
+        .await;
+    let next = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&private_path)
+                .query_param("token", "NEXT_URL_SECRET");
+            then.status(200)
+                .body(response(json!({"content":"switched"}), "stop"));
+        })
+        .await;
+    original
+        .config
+        .providers
+        .get_mut("openai")
+        .unwrap()
+        .options
+        .endpoint_url = Some(first_url.clone());
+    let session = Session::open(original.clone()).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    session.send(Input::new("seed", "main", "seed")).unwrap();
+    idle(&session, "main").await;
+    original.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    // Only the resolved request URL matters when an explicit override is present.
+    original
+        .config
+        .providers
+        .get_mut("openai")
+        .unwrap()
+        .base_url = server.url("/unused");
+    let reopened = Session::open(original.clone()).await.unwrap();
+    let previous = reopened.agent("main").unwrap().last_model_route.unwrap();
+    let selected =
+        ModelRequestRoute::from_selection(&reopened.agent_selection("main").unwrap()).unwrap();
+    assert!(previous.same_route(&selected));
+    reopened
+        .send(Input::new("same", "main", "same endpoint"))
+        .unwrap();
+    idle(&reopened, "main").await;
+    reopened.close().await.unwrap();
+    first.assert_hits_async(2).await;
+    let bodies = common::take_http_requests(&private_path);
+    assert_wire_prefix(&bodies[0], &bodies[1]);
+
+    // Same base, path, model, selectors and capabilities. Only the query changed.
+    original
+        .config
+        .providers
+        .get_mut("openai")
+        .unwrap()
+        .options
+        .endpoint_url = Some(next_url.clone());
+    add_alternate_connection(&mut original);
+    let changed = Session::open(original).await.unwrap();
+    let selected =
+        ModelRequestRoute::from_selection(&changed.agent_selection("main").unwrap()).unwrap();
+    assert!(!previous.same_route(&selected));
+    changed
+        .send(Input::new("blocked", "main", "authorize a route change"))
+        .unwrap();
+    let blocked = settled(&changed, "main").await;
+    assert_eq!(AgentStatus::Interrupted, blocked.status);
+    assert!(
+        blocked
+            .last_error
+            .unwrap()
+            .contains("frozen provider route")
+    );
+    next.assert_hits_async(0).await;
+
+    let mut config = agent();
+    config.connection = Some("other".into());
+    config.model = Some("context-fixture".into());
+    changed.configure_agent("switch", "main", config).unwrap();
+    changed.advance("main").unwrap();
+    idle(&changed, "main").await;
+    next.assert_hits_async(1).await;
+    let events = changed.events(0, 256).unwrap();
+    changed.close().await.unwrap();
+    let segments = facts(&events, "runtime.context_segment", "main");
+    let steps = facts(&events, "runtime.step_prepared", "main");
+    assert_eq!(2, segments.len());
+    assert_eq!(3, steps.len());
+    assert_eq!(steps[0]["segment"], steps[1]["segment"]);
+    assert_eq!(steps[0]["prefix_hash"], steps[1]["prefix_hash"]);
+    for (segment, url) in segments.iter().zip([first_url, next_url]) {
+        assert_eq!(
+            segment["endpoint_hash"],
+            format!("{:x}", Sha256::digest(url.as_bytes()))
+        );
+    }
+    for (step, segment) in steps.iter().zip([&segments[0], &segments[0], &segments[1]]) {
+        assert_eq!(step["segment"], segment["id"]);
+        assert_eq!(step["endpoint_hash"], segment["endpoint_hash"]);
+    }
+    let journal = serde_json::to_string(&events).unwrap();
+    for private in [
+        "PRIVATE_GATEWAY_PATH",
+        "FIRST_URL_SECRET",
+        "NEXT_URL_SECRET",
+    ] {
+        assert!(!journal.contains(private));
+    }
+}
+
+#[tokio::test]
+async fn undoing_compaction_does_not_reauthorize_a_changed_endpoint() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut original, path) = options(&server, workspace.path(), data.path());
+    add_alternate_connection(&mut original);
+    let other = format!("{path}/other");
+    original
+        .config
+        .providers
+        .get_mut("other")
+        .unwrap()
+        .options
+        .endpoint_url = Some(server.url(format!("{other}?version=1")));
+    let initial = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path);
+            then.status(200)
+                .body(response(json!({"content":"A_COMPLETE"}), "stop"));
+        })
+        .await;
+    let approved = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&other)
+                .query_param("version", "1")
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"B_COMPLETE"}), "stop"));
+        })
+        .await;
+    let drifted = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&other).query_param("version", "2");
+            then.status(200)
+                .body(response(json!({"content":"unexpected"}), "stop"));
+        })
+        .await;
+    let session = Session::open(original.clone()).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    session
+        .send(Input::new("seed", "main", "A_HISTORY ".repeat(420)))
+        .unwrap();
+    idle(&session, "main").await;
+    session.compact_command("compact", "main").unwrap();
+    idle(&session, "main").await;
+    initial.assert_hits_async(2).await;
+
+    let mut config = agent();
+    config.connection = Some("other".into());
+    config.model = Some("context-fixture".into());
+    session.configure_agent("switch", "main", config).unwrap();
+    session
+        .send(Input::new("other", "main", "B_HISTORY"))
+        .unwrap();
+    idle(&session, "main").await;
+    approved.assert_hits_async(1).await;
+    session.restore_context_command("undo", "main").unwrap();
+    original.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    let mut changed = original.clone();
+    changed
+        .config
+        .providers
+        .get_mut("other")
+        .unwrap()
+        .options
+        .endpoint_url = Some(server.url(format!("{other}?version=2")));
+    let reopened = Session::open(changed).await.unwrap();
+    reopened
+        .send(Input::new("continue", "main", "AFTER_UNDO"))
+        .unwrap();
+    let blocked = settled(&reopened, "main").await;
+    assert_eq!(AgentStatus::Interrupted, blocked.status);
+    assert!(
+        blocked
+            .last_error
+            .unwrap()
+            .contains("frozen provider route")
+    );
+    reopened.close().await.unwrap();
+    drifted.assert_hits_async(0).await;
+
+    // B1 is still authorized. The restored history includes B's later answer.
+    let restored = Session::open(original).await.unwrap();
+    restored.advance("main").unwrap();
+    idle(&restored, "main").await;
+    restored.close().await.unwrap();
+    approved.assert_hits_async(2).await;
+    let requests = common::take_http_requests(&other);
+    let history = requests.last().unwrap()["messages"].to_string();
+    assert!(history.contains("A_HISTORY"));
+    for marker in ["B_HISTORY", "B_COMPLETE", "AFTER_UNDO"] {
+        assert_eq!(1, history.matches(marker).count(), "{marker}");
+    }
+}
+
+#[tokio::test]
+async fn a_named_connection_change_commits_a_successor_without_native_state_transfer() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut original, path) = options(&server, workspace.path(), data.path());
+    add_alternate_connection(&mut original);
     let first = server.mock_async(|when, then| {
         when.method(POST).path(&path).matches(common::capture_http_request).matches(|request| !request.body.as_ref().unwrap().windows(b"SECOND_CONNECTION".len()).any(|window| window == b"SECOND_CONNECTION"));
         then.status(200).body(format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", json!({"id":"native","choices":[{"delta":{"content":"PORTABLE_ANSWER","reasoning":"PRIVATE_THINKING","reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"PRIVATE_NATIVE_STATE"}]},"finish_reason":null}]}), json!({"id":"native","choices":[{"delta":{},"finish_reason":"stop"}]})));

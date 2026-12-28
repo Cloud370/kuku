@@ -26,7 +26,14 @@ fn midnight_date_change_does_not_reorder_admitted_tool_turn_input() {
         .collect();
     let next_date = CanonicalMessage::user_text("Current date: 2026-05-19");
 
-    insert_runtime_notice(&mut messages, 3, &next_date, frozen_prefix.len(), 2);
+    insert_runtime_notice(
+        &mut messages,
+        3,
+        &next_date,
+        MessageOrigin::Runtime,
+        frozen_prefix.len(),
+        2,
+    );
 
     assert_eq!(
         frozen_prefix,
@@ -65,13 +72,12 @@ fn custom_policy_date_ignores_incidental_memory_dates_in_both_prelude_orders() {
         ),
         (vec![guidance, behavior, policy, memory, incidental], 1),
     ] {
-        let segment = FrozenSegment {
+        let mut segment = FrozenSegment {
             memory: Default::default(),
             memory_unavailable: Vec::new(),
             id: 1,
             signature: String::new(),
             configuration: 0,
-            handoff: 0,
             system_prompt: String::new(),
             prelude,
             tools: Vec::new(),
@@ -80,21 +86,27 @@ fn custom_policy_date_ignores_incidental_memory_dates_in_both_prelude_orders() {
             protocol: String::new(),
             model: String::new(),
             endpoint: String::new(),
-            last_request_url: None,
+            endpoint_hash: String::new(),
             capabilities: Default::default(),
             route_selectors: super::RouteSelectors {
-                query_connection: None,
-                query_model: None,
+                connection: None,
+                model: None,
             },
             behavior: "shared behavior".into(),
             project_instruction_sources: Vec::new(),
             identity_slot: slot,
-            handoff_prelude: None,
             checkpoint_files: Default::default(),
             checkpoint_files_omitted: false,
             workspace: String::new(),
         };
         assert!(!custom_project_policy_has_date(&segment, "2026-05-19"));
         assert!(custom_project_policy_has_date(&segment, "2026-05-18"));
+        segment
+            .catalog
+            .blocks
+            .get_mut("project-policy")
+            .unwrap()
+            .text = "Policy\n- Date: 2026-05-18\n{{project_instructions_rendered}}".into();
+        assert!(!custom_project_policy_has_date(&segment, "2026-05-18"));
     }
 }

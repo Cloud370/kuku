@@ -44,8 +44,8 @@ pub use trial::{
     ModelTrial, TRIAL_OUTPUT_TOKENS, TrialResult, trial_model, trial_model_with_route_request,
 };
 pub use types::{
-    CapabilitySource, DeclaredCapability, Provider, ProviderCapabilities, ProviderReport,
-    ProviderSettings, ProviderUsage,
+    CapabilitySource, DeclaredCapability, ProviderCapabilities, ProviderReport, ProviderSettings,
+    ProviderUsage,
 };
 
 use std::pin::Pin;
@@ -54,26 +54,10 @@ use futures_core::Stream;
 
 pub(crate) use error::classify_stream_error;
 use trace::ProviderTraceMetadata;
-use types::{
-    PreparedProviderRequest, ProviderCorrelation, ProviderFailure, ProviderKind, ProviderRequest,
-    ResolvedProvider,
-};
+use types::{PreparedProviderRequest, ProviderFailure, ProviderKind, ResolvedProvider};
 
 pub(crate) type ProviderChunkStream =
     Pin<Box<dyn Stream<Item = Result<chunk::ReceivedChunk, ProviderFailure>> + Send>>;
-
-pub(crate) async fn stream_provider(
-    config: &ResolvedProvider,
-    request: &ProviderRequest<'_>,
-    correlation: Option<&ProviderCorrelation>,
-    trace: Option<ProviderTraceMetadata>,
-) -> Result<ProviderChunkStream, ProviderFailure> {
-    let prepared = match correlation {
-        Some(correlation) => prepare::prepare_provider_request(config, request, Some(correlation)),
-        None => prepare::prepare_single_request(config, request),
-    }?;
-    stream_prepared_provider(config, &prepared, trace).await
-}
 
 pub(crate) async fn stream_prepared_provider(
     config: &ResolvedProvider,

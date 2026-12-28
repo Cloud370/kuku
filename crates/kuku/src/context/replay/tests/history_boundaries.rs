@@ -2,181 +2,175 @@ use serde_json::json;
 
 use crate::context::{CanonicalMessage, MessageBlock};
 use crate::conversation::address::ConversationAddress;
-use crate::event::{EventPayload, StoredEvent};
+use crate::event::{EventPayload, ModelStopReason};
 
-use super::{event, model_response, rebuild_history, turn_end, user_input};
+use super::{event, model_response, model_response_for, rebuild_history, turn_end, user_input};
 
 #[test]
-fn rebuild_history_does_not_replay_prompt_snapshot_as_conversation_history() {
-    let events = vec![
+fn only_an_unchanged_answer_keeps_the_native_response_and_its_provenance() {
+    let mut events = vec![
+        user_input(1, 1, "choose a format"),
         event(
-            1,
-            EventPayload::PromptSnapshot {
-                ts: "2026-05-13T00:00:00Z".to_string(),
-                conversation: "main".to_string(),
-                snapshot_id: "snapshot_1".to_string(),
+            2,
+            EventPayload::Unknown(json!({
+                "kind": "runtime.provider_replay", "agent": "main", "turn": 1,
+                "request_id": "req_1", "protocol": "anthropic",
+                "value": {"role": "assistant", "content": [{"type": "text", "text": "csv"}]}
+            })),
+        ),
+        event(
+            3,
+            EventPayload::ModelResponse {
+                conversation: "main".into(),
                 turn: 1,
-                messages: vec![crate::event::types::ContextMessage {
-                    role: "user".to_string(),
-                    content: "<kuku_tool_guidance>stable prelude</kuku_tool_guidance>".to_string(),
-                }],
-                project_instruction_sources: Vec::new(),
-                memory_sources: Vec::new(),
-                prompt_asset_sources: Vec::new(),
-                skills: json!(null),
-                bootstrap_loaded: Vec::new(),
-                provider: "anthropic".to_string(),
-                model: "model".to_string(),
-                renderer: crate::context::PromptRendererIdentity {
-                    provider: "anthropic".to_string(),
-                    renderer: "anthropic".to_string(),
-                },
-                tool_registry: Box::new(crate::context::ToolRegistryProvenance {
-                    hash: "count:0".to_string(),
-                    names: Vec::new(),
-                    tool_count: 0,
-                }),
-                agent_registry: None,
-                skill_registry: Box::new(None),
-                plugin_registry: Box::new(None),
-                capabilities: crate::context::PromptCapabilityMetadata {
-                    max_context_tokens: Some(200000),
-                    remaining_input_tokens: None,
-                    context_budget_tier: "normal".to_string(),
-                },
+                ts: "t".into(),
+                request_id: "req_1".into(),
+                text: "csv".into(),
+                thinking: Some("draft reasoning".into()),
+                stop_reason: ModelStopReason::EndTurn,
+                input_tokens_total: None,
+                output_tokens_total: None,
             },
         ),
-        user_input(2, 1, "hello"),
-        model_response(3, 1, "req_1", "hi"),
-        turn_end(4, 1),
+        turn_end(4, 1, "csv"),
     ];
+    let replay = |events: &[crate::event::StoredEvent]| {
+        super::super::rebuild_history_with_provenance(events, &ConversationAddress::MAIN)
+    };
+    let unchanged = replay(&events);
+    assert_eq!(unchanged.len(), 2);
+    assert_eq!(unchanged[1].1, 3);
+    assert!(matches!(&unchanged[1].0.blocks[..],
+        [MessageBlock::ProviderReplay { .. }, MessageBlock::Thinking(_), MessageBlock::Text(text)]
+            if text == "csv"
+    ));
 
-    let (summary, history) = rebuild_history(&events, &ConversationAddress::MAIN);
-
-    assert!(summary.is_none());
+    // A required reply can arrive after the candidate, before delivery.
+    events.pop();
+    events.push(user_input(4, 1, "use plain text"));
+    events.push(turn_end(5, 1, "txt"));
     assert_eq!(
-        history,
-        vec![
-            CanonicalMessage::user_text("hello"),
-            CanonicalMessage::assistant(vec![MessageBlock::Text("hi".to_string())]),
-        ]
-    );
-}
-
-fn handoff_event_with_keep_turns(
-    id: u64,
-    turn: u64,
-    summary: &str,
-    keep_turns: usize,
-) -> StoredEvent {
-    event(
-        id,
-        EventPayload::Handoff {
-            turn,
-            ts: "2026-05-27T00:00:01Z".to_string(),
-            request_id: "req_handoff".to_string(),
-            summary: summary.to_string(),
-            keep_turns,
-        },
-    )
-}
-
-#[test]
-fn rebuild_history_returns_none_summary_when_no_handoff() {
-    let events = vec![
-        user_input(1, 1, "hello"),
-        model_response(2, 1, "req_1", "hi"),
-        turn_end(3, 1),
-    ];
-    let (summary, history) = rebuild_history(&events, &ConversationAddress::MAIN);
-    assert!(summary.is_none());
-    assert_eq!(history.len(), 2);
-}
-
-#[test]
-fn rebuild_history_returns_summary_and_skips_pre_handoff() {
-    let events = vec![
-        user_input(1, 1, "old question"),
-        model_response(2, 1, "req_1", "old answer"),
-        turn_end(3, 1),
-        handoff_event_with_keep_turns(4, 1, "## Goal\nDo stuff", 2),
-        user_input(5, 2, "new question"),
-        model_response(6, 2, "req_2", "new answer"),
-        turn_end(7, 2),
-    ];
-    let (summary, history) = rebuild_history(&events, &ConversationAddress::MAIN);
-    assert_eq!(summary.as_deref(), Some("## Goal\nDo stuff"));
-    assert_eq!(
-        history,
-        vec![
-            CanonicalMessage::user_text("old question"),
-            CanonicalMessage::assistant(vec![MessageBlock::Text("old answer".to_string())]),
-            CanonicalMessage::user_text("new question"),
-            CanonicalMessage::assistant(vec![MessageBlock::Text("new answer".to_string())]),
+        replay(&events),
+        [
+            (CanonicalMessage::user_text("choose a format"), 1),
+            (CanonicalMessage::user_text("use plain text"), 4),
+            (
+                CanonicalMessage::assistant(vec![MessageBlock::Text("txt".into())]),
+                5
+            ),
         ]
     );
 }
 
 #[test]
-fn rebuild_history_uses_last_handoff_when_multiple() {
+fn interrupted_turn_keeps_the_input_and_stop_notice_but_excludes_partial_responses() {
+    for reason in [ModelStopReason::Length, ModelStopReason::InvalidResponse] {
+        let events = vec![
+            user_input(1, 1, "continue"),
+            event(
+                2,
+                EventPayload::Unknown(json!({
+                    "kind":"runtime.provider_replay", "agent":"main", "turn":1,
+                    "request_id":"incomplete", "protocol":"openai-responses",
+                    "value":{"type":"reasoning", "id":"discard-this"}
+                })),
+            ),
+            event(
+                3,
+                EventPayload::ModelResponse {
+                    conversation: "main".into(),
+                    turn: 1,
+                    ts: "t".into(),
+                    request_id: "incomplete".into(),
+                    text: "partial output".into(),
+                    thinking: Some("partial reasoning".into()),
+                    stop_reason: reason,
+                    input_tokens_total: Some(10),
+                    output_tokens_total: Some(5),
+                },
+            ),
+            event(
+                4,
+                EventPayload::TurnInterrupted {
+                    turn: 1,
+                    ts: "t".into(),
+                    conversation: "main".into(),
+                    partial_reply: None,
+                    reason: "interrupted".into(),
+                },
+            ),
+        ];
+
+        let messages =
+            super::super::rebuild_history_with_provenance(&events, &ConversationAddress::MAIN);
+        assert_eq!(2, messages.len());
+        assert_eq!((CanonicalMessage::user_text("continue"), 1), messages[0]);
+        assert_eq!(4, messages[1].1);
+        assert!(
+            matches!(&messages[1].0.blocks[..], [MessageBlock::Text(text)]
+            if text.contains("Turn interrupted.") && !text.contains("partial"))
+        );
+    }
+}
+
+#[test]
+fn cancellation_preserves_completed_work_and_attributes_the_notice_to_its_owner() {
+    let events = vec![
+        user_input(1, 1, "inspect"),
+        model_response(2, 1, "first", "checked"),
+        event(
+            3,
+            EventPayload::TurnCancelled {
+                turn: 1,
+                ts: "t".into(),
+                conversation: "main".into(),
+                stop_source: crate::StopSource::User,
+                stop_event_id: None,
+            },
+        ),
+    ];
+    let history = rebuild_history(&events, &ConversationAddress::MAIN);
+    assert_eq!(3, history.len());
+    assert_eq!(CanonicalMessage::user_text("inspect"), history[0]);
+    assert_eq!(
+        CanonicalMessage::assistant(vec![MessageBlock::Text("checked".into())]),
+        history[1]
+    );
+    assert!(matches!(&history[2].blocks[..], [MessageBlock::Text(text)]
+        if text.contains("Turn cancelled. Stop source: user.")));
+    assert!(rebuild_history(&events, &ConversationAddress::parse("review").unwrap()).is_empty());
+}
+
+#[test]
+fn rewind_excludes_only_the_target_agents_hidden_history() {
     let events = vec![
         user_input(1, 1, "first"),
-        model_response(2, 1, "req_1", "answer1"),
-        turn_end(3, 1),
-        handoff_event_with_keep_turns(4, 1, "first summary", 2),
-        user_input(5, 2, "second"),
-        model_response(6, 2, "req_2", "answer2"),
-        turn_end(7, 2),
-        handoff_event_with_keep_turns(8, 2, "second summary", 2),
-        user_input(9, 3, "third"),
-        model_response(10, 3, "req_3", "answer3"),
-        turn_end(11, 3),
+        model_response(2, 1, "req_1", "answer"),
+        turn_end(3, 1, "answer"),
+        user_input(4, 2, "discard"),
+        model_response_for(5, "review", 3, "req_2", "reviewed"),
+        model_response(6, 2, "req_2", "discarded answer"),
+        event(
+            7,
+            EventPayload::Unknown(json!({
+                "kind":"runtime.operation",
+                "record":{"operation":"message_rewind","address":"main","target_event_id":4}
+            })),
+        ),
+        user_input(8, 4, "replacement"),
     ];
-    let (summary, history) = rebuild_history(&events, &ConversationAddress::MAIN);
-    assert_eq!(summary.as_deref(), Some("second summary"));
     assert_eq!(
-        history,
+        rebuild_history(&events, &ConversationAddress::MAIN),
         vec![
             CanonicalMessage::user_text("first"),
-            CanonicalMessage::assistant(vec![MessageBlock::Text("answer1".to_string())]),
-            CanonicalMessage::user_text("second"),
-            CanonicalMessage::assistant(vec![MessageBlock::Text("answer2".to_string())]),
-            CanonicalMessage::user_text("third"),
-            CanonicalMessage::assistant(vec![MessageBlock::Text("answer3".to_string())]),
+            CanonicalMessage::assistant(vec![MessageBlock::Text("answer".into())]),
+            CanonicalMessage::user_text("replacement"),
         ]
     );
-}
-
-#[test]
-fn rebuild_history_keeps_recent_pre_handoff_turns() {
-    let events = vec![
-        user_input(1, 1, "first"),
-        model_response(2, 1, "req_1", "answer1"),
-        turn_end(3, 1),
-        user_input(4, 2, "second"),
-        model_response(5, 2, "req_2", "answer2"),
-        turn_end(6, 2),
-        user_input(7, 3, "third"),
-        model_response(8, 3, "req_3", "answer3"),
-        handoff_event_with_keep_turns(9, 3, "summary", 2),
-        turn_end(10, 3),
-        user_input(11, 4, "fourth"),
-        model_response(12, 4, "req_4", "answer4"),
-        turn_end(13, 4),
-    ];
-
-    let (summary, history) = rebuild_history(&events, &ConversationAddress::MAIN);
-
-    assert_eq!(summary.as_deref(), Some("summary"));
     assert_eq!(
-        history,
-        vec![
-            CanonicalMessage::user_text("second"),
-            CanonicalMessage::assistant(vec![MessageBlock::Text("answer2".to_string())]),
-            CanonicalMessage::user_text("third"),
-            CanonicalMessage::assistant(vec![MessageBlock::Text("answer3".to_string())]),
-            CanonicalMessage::user_text("fourth"),
-            CanonicalMessage::assistant(vec![MessageBlock::Text("answer4".to_string())]),
-        ]
+        rebuild_history(&events, &ConversationAddress::parse("review").unwrap()),
+        vec![CanonicalMessage::assistant(vec![MessageBlock::Text(
+            "reviewed".into()
+        )])]
     );
 }

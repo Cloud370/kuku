@@ -19,7 +19,9 @@ use crate::tool::{ToolFaults, ToolResultEnvelope};
 use crate::{ModelRequest, Result};
 
 use super::slots::RetainedOutputSpec;
-use super::types::{ExecSlot, PendingRun, SlotEvent, ToolKind, WorkspaceAccess};
+use super::types::{ExecSlot, SlotEvent, ToolKind, TurnState, WorkspaceAccess};
+
+const CANCELLED_BEFORE_EXECUTION: &str = "host tool cancelled before execution";
 
 pub(super) fn workspace_access(access: crate::ToolAccess) -> WorkspaceAccess {
     match access {
@@ -29,13 +31,13 @@ pub(super) fn workspace_access(access: crate::ToolAccess) -> WorkspaceAccess {
 }
 
 pub(super) async fn model_stream(
-    pending: &mut PendingRun,
+    pending: &mut TurnState,
     request_id: &str,
     resolved: &ResolvedProvider,
     prepared: &PreparedProviderRequest,
     trace: Option<crate::provider::trace::ProviderTraceMetadata>,
 ) -> std::result::Result<crate::provider::ProviderChunkStream, ProviderFailure> {
-    let Some(adapter) = &pending.query.model_adapter else {
+    let Some(adapter) = &pending.session.inner.options.model_adapter else {
         return crate::provider::stream_prepared_provider(resolved, prepared, trace).await;
     };
     let request = ModelRequest {
@@ -106,13 +108,13 @@ pub(super) fn spawn_tool(
                     ToolResultEnvelope::error("host tool failed", error.to_string())
                 })
         } else {
-            ToolResultEnvelope::cancelled("host tool cancelled before execution")
+            ToolResultEnvelope::cancelled(CANCELLED_BEFORE_EXECUTION)
         };
         let _ = event_tx.send((tool_call_id, SlotEvent::Done(result))).await;
     });
     ExecSlot {
         tool_call_id: slot_tool_call_id,
-        conversation: Some(conversation),
+        conversation,
         kind: ToolKind::Simple,
         workspace_access,
         label,
@@ -136,23 +138,42 @@ async fn execute_tool(
     limits.max_preview_bytes = output.limits.max_preview_bytes;
     limits.max_output_bytes = output.limits.max_output_bytes;
     let writer = OutputWriter::create(&output.dir, &output.id, output.limits).await?;
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let adapter = registered.adapter.clone();
-    let mut execute = tokio::spawn(async move {
-        adapter
-            .execute_with_limits(action, ToolCancellation(cancel_rx), limits)
-            .await
-    });
-    let (result, cancelled) = tokio::select! {
-        biased;
-        _ = cancel.notified() => {
-            let _ = cancel_tx.send(true);
-            (execute.await, true)
+    let stopped = cancel.notified();
+    tokio::pin!(stopped);
+    let result = if stopped.as_mut().enable() {
+        // Output creation can suspend after the capacity permit was acquired.
+        Ok(None)
+    } else {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let adapter = registered.adapter.clone();
+        let mut execute = tokio::spawn(async move {
+            let cancellation = ToolCancellation(cancel_rx);
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            Some(
+                adapter
+                    .execute_with_limits(action, cancellation, limits)
+                    .await,
+            )
+        });
+        // Once started, the adapter owns its outcome. The slot records the
+        // original stop source separately when it commits the result.
+        tokio::select! {
+            biased;
+            _ = &mut stopped => {
+                let _ = cancel_tx.send(true);
+                execute.await
+            }
+            result = &mut execute => result,
         }
-        result = &mut execute => (result, false),
     };
-    let mut result = match result {
-        Ok(result) => result.unwrap_or_else(|error| ToolOutput {
+    let result = match result {
+        Ok(None) => {
+            writer.close().await;
+            return Ok(ToolResultEnvelope::cancelled(CANCELLED_BEFORE_EXECUTION));
+        }
+        Ok(Some(result)) => result.unwrap_or_else(|error| ToolOutput {
             status: ToolStatus::Error,
             summary: "host tool failed".into(),
             content: error.to_string(),
@@ -167,9 +188,6 @@ async fn execute_tool(
             cleanup_incomplete: true,
         },
     };
-    if cancelled {
-        result.status = ToolStatus::Cancelled;
-    }
     let cleanup_incomplete = result.cleanup_incomplete;
     Ok(capture_tool_result(registered, result, writer, output)
         .await
@@ -216,7 +234,8 @@ async fn capture_tool_result(
         metadata.stored_bytes,
         metadata.quota_truncated || metadata.cleanup_incomplete
     );
-    let limit = if result.status == ToolStatus::Cancelled || metadata.cleanup_incomplete {
+    // A stop can still race capture. Only non-success results get a text note.
+    let limit = if result.status != ToolStatus::Ok {
         output
             .limits
             .max_preview_bytes

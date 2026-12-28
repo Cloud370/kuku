@@ -23,15 +23,12 @@ fn tool_result_event(
         payload: EventPayload::ToolResult {
             turn,
             ts: "t".into(),
-            conversation: Some(conversation.as_str().into()),
+            conversation: conversation.as_str().into(),
             tool_call_id: tool_call_id.into(),
             status: result.status,
             summary: result.summary,
             model_content: result.model_content,
             truncated: result.truncated,
-            files_read: Vec::new(),
-            files_changed: Vec::new(),
-            commands_run: Vec::new(),
             structured: result.structured,
         },
     }
@@ -382,7 +379,7 @@ fn message_rewind_preserves_other_agents_answers_and_runtime_facts() {
             request_id: request_id.into(),
             text: text.into(),
             thinking: None,
-            stop_reason: None,
+            stop_reason: crate::event::ModelStopReason::EndTurn,
             input_tokens_total: None,
             output_tokens_total: None,
         },
@@ -415,8 +412,15 @@ fn message_rewind_preserves_other_agents_answers_and_runtime_facts() {
         runtime_fact(11, "main", "question_replied"),
         runtime_fact(12, "review", "permission_replied"),
         runtime_fact(13, "main", "permission_replied"),
-        runtime_fact(14, "review", "turn_settled"),
-        runtime_fact(15, "main", "turn_settled"),
+        StoredEvent {
+            id: 14,
+            payload: crate::event::history::successful_settlement(
+                "review",
+                2,
+                "review answer after",
+            ),
+        },
+        te(15, 1),
         StoredEvent {
             id: 16,
             payload: EventPayload::Unknown(json!({

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,6 +22,9 @@ use startup::read_agent_events;
 
 const MAX_SELECTION_BYTES_FACTOR: usize = 4;
 const MAX_CACHED_FILE_SNAPSHOTS: usize = 128;
+// One frozen segment already fits in one journal record. Allow at most one
+// more MiB of admitted messages and metadata to stay warm between Turns.
+const MAX_RECENT_HISTORY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct FrozenSegment {
@@ -29,7 +32,6 @@ pub(crate) struct FrozenSegment {
     pub(crate) id: u64,
     pub(crate) signature: String,
     pub(crate) configuration: u64,
-    pub(crate) handoff: u64,
     pub(crate) system_prompt: String,
     pub(crate) prelude: Vec<CanonicalMessage>,
     pub(crate) tools: Vec<ToolSchema>,
@@ -38,14 +40,12 @@ pub(crate) struct FrozenSegment {
     pub(crate) protocol: String,
     pub(crate) model: String,
     pub(crate) endpoint: String,
-    /// Exact URL from the latest confirmed request in this segment, when recorded.
-    #[serde(skip)]
-    pub(crate) last_request_url: Option<String>,
+    /// SHA-256 of the resolved request URL. The display endpoint is not a route identity.
+    pub(crate) endpoint_hash: String,
     pub(crate) capabilities: ProviderCapabilities,
     pub(crate) route_selectors: RouteSelectors,
     pub(crate) behavior: String,
     pub(crate) identity_slot: usize,
-    pub(crate) handoff_prelude: Option<usize>,
     pub(crate) workspace: String,
     pub(crate) project_instruction_sources: Vec<crate::context::FileSource>,
     pub(crate) memory: Arc<Vec<crate::memory::MemoryDocument>>,
@@ -54,9 +54,15 @@ pub(crate) struct FrozenSegment {
     pub(crate) checkpoint_files_omitted: bool,
 }
 
-fn route_selectors_changed(segment: Option<&FrozenSegment>, config: &serde_json::Value) -> bool {
-    segment
-        .is_some_and(|segment| segment.route_selectors != RouteSelectors::from_agent_config(config))
+fn read_segment(path: &Path, id: u64) -> Result<FrozenSegment> {
+    let EventPayload::Unknown(value) = read_indexed_event(path, id)?.payload else {
+        return Err(Error::InvalidEventStream(format!(
+            "missing context segment {id}"
+        )));
+    };
+    let mut segment = FrozenSegment::deserialize(value)?;
+    segment.id = id;
+    Ok(segment)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -67,6 +73,7 @@ pub(crate) enum MessageOrigin {
     ToolResults,
     Memory,
     Runtime,
+    PermissionMode,
     Checkpoint,
 }
 
@@ -95,7 +102,7 @@ pub(crate) struct AdmittedMessage {
 }
 
 #[derive(Debug, Clone)]
-struct PrefixEncoding {
+pub(crate) struct PrefixEncoding {
     hasher: Sha256,
     bytes: usize,
 }
@@ -109,14 +116,14 @@ impl Default for PrefixEncoding {
 }
 
 impl PrefixEncoding {
-    fn append(&mut self, message: &CanonicalMessage) -> Result<()> {
+    pub(crate) fn append(&mut self, message: &CanonicalMessage) -> Result<usize> {
         let encoded = serde_json::to_vec(message)?;
         if self.bytes != 0 {
             self.hasher.update(b",");
         }
         self.hasher.update(&encoded);
         self.bytes = self.bytes.saturating_add(encoded.len());
-        Ok(())
+        Ok(encoded.len())
     }
 
     fn fingerprint(&self) -> String {
@@ -130,11 +137,8 @@ impl PrefixEncoding {
 pub(crate) struct ContextCursor {
     pub(crate) after: u64,
     pub(crate) segment: Option<Arc<FrozenSegment>>,
-    pub(crate) admitted: Vec<AdmittedMessage>,
-    pub(crate) configuration: u64,
-    pub(crate) configured: u64,
-    configurations: BTreeMap<u64, RouteSelectors>,
-    pub(crate) handoff: Option<StoredEvent>,
+    pub(crate) admitted: Arc<Vec<AdmittedMessage>>,
+    configurations: HashMap<RouteSelectors, u64>,
     pub(crate) measured_input: Option<(usize, u32)>,
     pub(crate) events_read: u64,
     latest_turn: Option<u64>,
@@ -144,33 +148,47 @@ pub(crate) struct ContextCursor {
     admitted_encoding: PrefixEncoding,
     tail_bytes: usize,
     pending_bytes: usize,
-    approved_segment: u64,
+    latest_segment: Option<u64>,
 }
 
 impl ContextCursor {
-    fn observe_configuration(&mut self, event_id: u64, config: &serde_json::Value) {
-        self.configuration = event_id;
-        self.configurations
-            .insert(event_id, RouteSelectors::from_agent_config(config));
+    pub(crate) fn into_recent(mut self: Box<Self>, turn: u64) -> Option<Box<Self>> {
+        let segment = self.segment.as_ref()?;
+        let bytes = self
+            .retained_bytes()
+            .saturating_add(self.admitted.capacity() * size_of::<AdmittedMessage>())
+            .saturating_add(segment.endpoint_hash.len());
+        if self.latest_turn != Some(turn)
+            || self.latest_segment != Some(segment.id)
+            || !self.tail.is_empty()
+            || !self.pending_admissions.is_empty()
+            || bytes > MAX_RECENT_HISTORY_BYTES
+        {
+            return None;
+        }
+        // Release scratch capacity and recover route selectors from the index.
+        self.tail = Vec::new();
+        self.pending_admissions = Vec::new();
+        self.configurations.clear();
+        Some(self)
     }
 
-    pub(crate) fn select_configuration(&mut self, selectors: &RouteSelectors) {
-        let matching = self
-            .configurations
-            .iter()
-            .rev()
-            .find(|(_, recorded)| *recorded == selectors)
-            .map(|(event_id, _)| *event_id);
-        if let Some(event_id) = matching {
-            self.configuration = event_id;
-            if self
-                .segment
-                .as_ref()
-                .is_some_and(|segment| &segment.route_selectors != selectors)
-            {
-                self.configured = self.configured.max(event_id);
-            }
+    pub(crate) fn configuration_for(&self, selectors: &RouteSelectors) -> u64 {
+        self.configurations
+            .get(selectors)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// A restored prefix can predate the route already used with this configuration.
+    pub(crate) fn route_after_cut(&mut self, path: &Path) -> Result<Option<FrozenSegment>> {
+        if let Some(id) = self.latest_segment
+            && self.segment.as_ref().is_none_or(|segment| segment.id != id)
+        {
+            self.events_read += 1;
+            return read_segment(path, id).map(Some);
         }
+        Ok(None)
     }
 
     pub(crate) fn refresh(&mut self, path: &Path, agent: &str, max_bytes: usize) -> Result<()> {
@@ -178,18 +196,14 @@ impl ContextCursor {
         let mut hidden_corrections = Vec::new();
         if self.after == 0 {
             let marks = EventStore::context_marks(path, agent)?;
-            self.configuration = marks
-                .configurations
-                .last_key_value()
-                .map_or(0, |(id, _)| *id);
+            self.latest_segment = marks.latest_segment;
             self.configurations = marks.configurations;
             hidden = marks.hidden;
             hidden_corrections = marks.hidden_corrections;
             if let Some(segment) = marks.segment {
                 self.after = segment.id;
-                self.approved_segment = segment.id;
                 self.latest_turn = segment.turn;
-                self.observe(read_indexed_event(path, segment.id)?, agent, max_bytes)?;
+                self.segment = Some(Arc::new(read_segment(path, segment.id)?));
                 self.events_read += 1;
                 // Human edits may commit while a checkpoint request is in
                 // flight. Its successor only admitted facts through source_head.
@@ -209,27 +223,55 @@ impl ContextCursor {
             }
         }
         let mut after = self.after;
-        let mut seen = 0;
-        let mut observe = |event| {
-            seen += 1;
-            self.observe(event, agent, max_bytes)
-        };
-        for range in hidden {
+        for cut in hidden {
+            let range = cut.range;
             if after >= range.end.saturating_sub(1) {
                 continue;
             }
-            if after < range.start.saturating_sub(1) {
-                EventStore::visit_committed(path, after, |event| {
-                    if event.id >= range.start {
-                        return Ok(false);
-                    }
-                    observe(event).map(|()| true)
-                })?;
+            let mut skipped = BTreeSet::new();
+            EventStore::visit_committed(path, after, |event| {
+                self.events_read += 1;
+                if event.id < range.start {
+                    self.observe(event, agent, max_bytes)?;
+                    return Ok(true);
+                }
+                // The first confirmed request across a message cut consumes
+                // the preceding tail. Recover only its pre-cut admissions,
+                // then seek over the rest of the hidden branch.
+                if !cut.message_rewind || self.segment.is_none() || event.id >= range.end {
+                    return Ok(false);
+                }
+                let EventPayload::Unknown(value) = &event.payload else {
+                    return Ok(true);
+                };
+                if value["agent"] != agent {
+                    return Ok(true);
+                }
+                let covers_cut = context_confirmation(value)
+                    && value["source_head"]
+                        .as_u64()
+                        .is_some_and(|head| head >= range.start);
+                if self
+                    .segment
+                    .as_ref()
+                    .is_some_and(|segment| value["segment"] == segment.id)
+                {
+                    self.observe_batch(event, max_bytes, Some((range.start, &mut skipped)))?;
+                }
+                Ok(!covers_cut)
+            })?;
+            if cut.message_rewind {
+                self.measured_input = None;
+                self.pending_admissions.clear();
+                self.pending_source_head = None;
+                self.pending_bytes = 0;
             }
-            after = range.end - 1;
+            after = range.end;
         }
-        self.after = EventStore::visit_after_path(path, after, observe)?;
-        self.events_read += seen;
+        self.after = EventStore::visit_after_path(path, after, |event| {
+            self.events_read += 1;
+            self.observe(event, agent, max_bytes)
+        })?;
         if !hidden_corrections.is_empty() {
             let retained: BTreeSet<_> = self
                 .admitted
@@ -266,20 +308,13 @@ impl ContextCursor {
                 && record["address"] == agent
             {
                 let target_event_id = rewind_target(record)?;
-                self.admitted.retain(|message| {
+                Arc::make_mut(&mut self.admitted).retain(|message| {
                     message.admitted_at < target_event_id || message.admitted_at >= event.id
                 });
                 self.pending_admissions
                     .retain(|admission| admission.id < target_event_id || admission.id >= event.id);
                 self.tail
                     .retain(|source| source.id < target_event_id || source.id >= event.id);
-                if self
-                    .handoff
-                    .as_ref()
-                    .is_some_and(|handoff| handoff.id >= target_event_id)
-                {
-                    self.handoff = None;
-                }
                 if self
                     .segment
                     .as_ref()
@@ -306,116 +341,28 @@ impl ContextCursor {
         if let EventPayload::Unknown(value) = &event.payload {
             if value["kind"] == "runtime.operation" {
                 let record = &value["record"];
-                match record["operation"].as_str() {
-                    Some("agent_created") if record["address"] == agent => {
-                        self.observe_configuration(event.id, &record["config"]);
+                let configured = match record["operation"].as_str() {
+                    Some("agent_created" | "agent_configured") => record["address"] == agent,
+                    Some("input_delivered") => {
+                        record["input"]["target"] == agent && record["config"].is_object()
                     }
-                    Some("agent_configured") if record["address"] == agent => {
-                        self.observe_configuration(event.id, &record["config"]);
-                        if route_selectors_changed(self.segment.as_deref(), &record["config"]) {
-                            self.configured = event.id;
-                        }
-                    }
-                    Some("input_delivered")
-                        if record["input"]["target"] == agent && record["config"].is_object() =>
-                    {
-                        self.observe_configuration(event.id, &record["config"]);
-                        if route_selectors_changed(self.segment.as_deref(), &record["config"]) {
-                            self.configured = event.id;
-                        }
-                    }
-                    _ => {}
+                    _ => false,
+                };
+                if configured {
+                    let selectors = RouteSelectors::from_agent_config(&record["config"]);
+                    let latest = self.configurations.entry(selectors).or_default();
+                    *latest = (*latest).max(event.id);
                 }
             }
-            if value["agent"] == agent {
-                match value["kind"].as_str() {
-                    Some("runtime.context_segment") => {
-                        if event.id != self.approved_segment {
-                            return Ok(());
-                        }
-                        if self
-                            .segment
-                            .as_ref()
-                            .is_none_or(|segment| segment.id != event.id)
-                        {
-                            let mut segment = FrozenSegment::deserialize(value)?;
-                            segment.id = event.id;
-                            self.segment = Some(Arc::new(segment));
-                            self.admitted.clear();
-                            self.measured_input = None;
-                            self.tail.clear();
-                            self.pending_admissions.clear();
-                            self.pending_source_head = None;
-                            self.admitted_encoding = PrefixEncoding::default();
-                            self.tail_bytes = 0;
-                            self.pending_bytes = 0;
-                        }
-                        return Ok(());
-                    }
-                    Some("runtime.context_admitted")
-                        if self
-                            .segment
-                            .as_ref()
-                            .is_some_and(|segment| value["segment"] == segment.id) =>
-                    {
-                        let ordinal = value["ordinal"].as_u64().ok_or_else(|| {
-                            Error::InvalidEventStream("context admission has no ordinal".into())
-                        })? as usize;
-                        if ordinal < self.admitted.len() {
-                            let message: CanonicalMessage =
-                                serde_json::from_value(value["message"].clone())?;
-                            if self.admitted[ordinal].message != message {
-                                return Err(Error::InvalidEventStream(
-                                    "committed context admission changed".into(),
-                                ));
-                            }
-                            return Ok(());
-                        }
-                        let source_head = value["source_head"].as_u64().ok_or_else(|| {
-                            Error::InvalidEventStream(
-                                "context admission has no source boundary".into(),
-                            )
-                        })?;
-                        if Some(source_head) != self.pending_source_head
-                            || self.pending_admissions.first().is_some_and(|event| {
-                                matches!(&event.payload, EventPayload::Unknown(value)
-                                    if value["ordinal"].as_u64().is_some_and(|first| ordinal as u64 <= first))
-                            })
-                        {
-                            self.pending_admissions.clear();
-                            self.pending_bytes = 0;
-                            self.pending_source_head = Some(source_head);
-                        }
-                        self.pending_bytes += self.charge_event(&event, max_bytes)?;
-                        self.pending_admissions.push(event);
-                        return Ok(());
-                    }
-                    _ if context_confirmation(value)
-                        && value["segment"] == self.approved_segment =>
-                    {
-                        let source_head = value["source_head"].as_u64().ok_or_else(|| {
-                            Error::InvalidEventStream(
-                                "prepared context has no source boundary".into(),
-                            )
-                        })?;
-                        self.confirm_admissions(value, source_head)?;
-                        if let (Some(segment), Some(url)) =
-                            (&mut self.segment, value["url"].as_str())
-                            && segment.last_request_url.as_deref() != Some(url)
-                        {
-                            Arc::make_mut(segment).last_request_url = Some(url.to_owned());
-                        }
-                        self.drop_consumed_tail(source_head)?;
-                        return Ok(());
-                    }
-                    Some(_) | None => {}
-                }
+            if value["agent"] == agent
+                && self
+                    .segment
+                    .as_ref()
+                    .is_some_and(|segment| value["segment"] == segment.id)
+                && (value["kind"] == "runtime.context_admitted" || context_confirmation(value))
+            {
+                return self.observe_batch(event, max_bytes, None);
             }
-        }
-        if matches!(&event.payload, EventPayload::Handoff { turn, .. } if Some(*turn) == self.latest_turn)
-        {
-            self.handoff = Some(event);
-            return Ok(());
         }
         if let EventPayload::ModelResponse {
             conversation,
@@ -428,10 +375,94 @@ impl ContextCursor {
                     .map(|tokens| (self.admitted.len(), tokens.min(u64::from(u32::MAX)) as u32));
             }
         }
-        if let Some(event) = project_source(event, agent, self.latest_turn) {
+        let source =
+            if let Some((turn, output)) = super::replay::delivered_answer(&event.payload, agent) {
+                // The usual delivery already has its complete response in the
+                // unadmitted tail. Avoid retaining and charging its text twice.
+                if matches!(self.tail.last().map(|event| &event.payload),
+                Some(EventPayload::ModelResponse {
+                    turn: previous, text, stop_reason: crate::event::ModelStopReason::EndTurn, ..
+                }) if *previous == turn && text == output)
+                {
+                    return Ok(());
+                }
+                Some(event)
+            } else {
+                project_source(event, agent)
+            };
+        if let Some(event) = source {
             self.tail_bytes += self.charge_event(&event, max_bytes)?;
             self.tail.push(event);
         }
+        Ok(())
+    }
+
+    fn observe_batch(
+        &mut self,
+        event: StoredEvent,
+        max_bytes: usize,
+        mut rewind: Option<(u64, &mut BTreeSet<usize>)>,
+    ) -> Result<()> {
+        let EventPayload::Unknown(value) = &event.payload else {
+            unreachable!("context batch records are runtime events")
+        };
+        if context_confirmation(value) {
+            let source_head = value["source_head"].as_u64().ok_or_else(|| {
+                Error::InvalidEventStream("prepared context has no source boundary".into())
+            })?;
+            self.confirm_admissions(value, source_head, rewind.map(|(_, skipped)| &*skipped))?;
+            return self.drop_consumed_tail(source_head);
+        }
+        if value["kind"] != "runtime.context_admitted" {
+            return Ok(());
+        }
+        let ordinal = value["ordinal"]
+            .as_u64()
+            .ok_or_else(|| Error::InvalidEventStream("context admission has no ordinal".into()))?
+            as usize;
+        let offset = value["block_offset"].as_u64().unwrap_or(0) as usize;
+        if ordinal < self.admitted.len() {
+            let message = CanonicalMessage::deserialize(&value["message"])?;
+            let frozen = &self.admitted[ordinal].message;
+            let total = value["block_count"]
+                .as_u64()
+                .unwrap_or(message.blocks.len() as u64);
+            if frozen.role != message.role
+                || frozen.blocks.len() as u64 != total
+                || frozen
+                    .blocks
+                    .get(offset..offset.saturating_add(message.blocks.len()))
+                    != Some(message.blocks.as_slice())
+            {
+                return Err(Error::InvalidEventStream(
+                    "committed context admission changed".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let source_head = value["source_head"].as_u64().ok_or_else(|| {
+            Error::InvalidEventStream("context admission has no source boundary".into())
+        })?;
+        // A retry may reuse both the logical ordinal and the source head
+        // of a batch cut short before confirmation.
+        if Some(source_head) != self.pending_source_head
+            || (ordinal == self.admitted.len() && offset == 0)
+        {
+            self.pending_admissions.clear();
+            self.pending_bytes = 0;
+            self.pending_source_head = Some(source_head);
+            if let Some((_, skipped)) = &mut rewind {
+                skipped.clear();
+            }
+        }
+        if let Some((target, skipped)) = rewind
+            && value["admitted_at"].as_u64().is_some_and(|id| id >= target)
+        {
+            skipped.insert(ordinal);
+            return Ok(());
+        }
+        self.pending_bytes += self.charge_event(&event, max_bytes)?;
+        self.pending_admissions.push(event);
         Ok(())
     }
 
@@ -453,29 +484,14 @@ impl ContextCursor {
     }
 
     pub(crate) fn history(&self, conversation: &ConversationAddress) -> Vec<AdmittedMessage> {
-        let mut result = self.admitted.clone();
-        let mut turns = BTreeMap::<u64, Vec<StoredEvent>>::new();
+        let mut result = self.admitted.as_ref().clone();
+        let mut turns = BTreeMap::<u64, Vec<&StoredEvent>>::new();
         for event in &self.tail {
             if let Some(turn) = source_turn(&event.payload) {
-                turns.entry(turn).or_default().push(event.clone());
+                turns.entry(turn).or_default().push(event);
             }
         }
-        for (turn, mut events) in turns {
-            events.insert(
-                0,
-                StoredEvent {
-                    id: 0,
-                    payload: EventPayload::TurnStarted {
-                        turn,
-                        ts: String::new(),
-                        conversation: conversation.as_str().into(),
-                    },
-                },
-            );
-            // This is a Session tail. The agent creation marker can be far
-            // behind the frozen prefix and is deliberately absent here.
-            let (_, messages) =
-                super::replay::rebuild_history_with_provenance(&events, conversation, true);
+        for (turn, events) in turns {
             let stop = events.iter().find_map(|event| {
                 matches!(
                     event.payload,
@@ -484,7 +500,7 @@ impl ContextCursor {
                 .then_some(event.id)
             });
             result.extend(
-                messages
+                super::replay::rebuild_history_with_provenance(events, conversation)
                     .into_iter()
                     .map(|(message, admitted_at)| AdmittedMessage {
                         turn,
@@ -501,7 +517,12 @@ impl ContextCursor {
         result
     }
 
-    fn confirm_admissions(&mut self, prepared: &serde_json::Value, source_head: u64) -> Result<()> {
+    fn confirm_admissions(
+        &mut self,
+        prepared: &serde_json::Value,
+        source_head: u64,
+        skipped: Option<&BTreeSet<usize>>,
+    ) -> Result<()> {
         let head = prepared["context_head"].as_u64().ok_or_else(|| {
             Error::InvalidEventStream("prepared context has no admission boundary".into())
         })? as usize;
@@ -511,33 +532,33 @@ impl ContextCursor {
             ));
         }
         let count = head - self.admitted.len();
-        if count > 0 {
-            if self.pending_source_head != Some(source_head) {
-                return Err(Error::InvalidEventStream(
-                    "prepared context does not reference its pending admission batch".into(),
-                ));
-            }
-            if self.pending_admissions.len() != count {
-                return Err(Error::InvalidEventStream(
-                    "prepared context does not match its admission batch length".into(),
-                ));
-            }
+        if count > 0 && self.pending_source_head != Some(source_head) {
+            return Err(Error::InvalidEventStream(
+                "prepared context does not reference its pending admission batch".into(),
+            ));
         }
         self.pending_bytes = 0;
-        for event in std::mem::take(&mut self.pending_admissions)
-            .into_iter()
-            .take(count)
-        {
-            let EventPayload::Unknown(value) = event.payload else {
-                unreachable!("pending context admissions are runtime facts")
+        let mut pending = std::mem::take(&mut self.pending_admissions).into_iter();
+        for ordinal in self.admitted.len()..head {
+            if skipped.is_some_and(|skipped| skipped.contains(&ordinal)) {
+                continue;
+            }
+            let Some(StoredEvent {
+                payload: EventPayload::Unknown(mut value),
+                ..
+            }) = pending.next()
+            else {
+                return Err(Error::InvalidEventStream(
+                    "missing context admission".into(),
+                ));
             };
-            if value["ordinal"].as_u64() != Some(self.admitted.len() as u64) {
+            if value["ordinal"].as_u64() != Some(ordinal as u64) {
                 return Err(Error::InvalidEventStream(
                     "context admissions are not contiguous".into(),
                 ));
             }
-            let message: CanonicalMessage = serde_json::from_value(value["message"].clone())?;
-            let origin = serde_json::from_value(value["origin"].clone())?;
+            let message = admission_message(&mut value, &mut pending)?;
+            let origin = serde_json::from_value(value["origin"].take())?;
             let turn = value["turn"]
                 .as_u64()
                 .ok_or_else(|| Error::InvalidEventStream("context admission has no Turn".into()))?;
@@ -545,7 +566,7 @@ impl ContextCursor {
                 Error::InvalidEventStream("context admission has no provenance boundary".into())
             })?;
             self.admitted_encoding.append(&message)?;
-            self.admitted.push(AdmittedMessage {
+            Arc::make_mut(&mut self.admitted).push(AdmittedMessage {
                 turn,
                 origin,
                 message,
@@ -553,36 +574,38 @@ impl ContextCursor {
             });
         }
         self.pending_source_head = None;
-        if self.admitted.len() != head {
+        if count > 0 && pending.next().is_some() {
             return Err(Error::InvalidEventStream(
-                "prepared context admission batch is incomplete".into(),
+                "prepared context has extra admission records".into(),
             ));
         }
         Ok(())
     }
 
+    pub(crate) fn staged_encoding(&self, new_segment: bool) -> PrefixEncoding {
+        if new_segment {
+            PrefixEncoding::default()
+        } else {
+            self.admitted_encoding.clone()
+        }
+    }
+
     pub(crate) fn commit(
         &mut self,
         segment: Arc<FrozenSegment>,
-        admitted: Vec<AdmittedMessage>,
+        admitted: Arc<Vec<AdmittedMessage>>,
         source_head: u64,
+        encoding: PrefixEncoding,
     ) -> Result<()> {
-        let reused = self
+        if self
             .segment
             .as_ref()
-            .is_some_and(|active| active.id == segment.id);
-        let prefix_len = if reused { self.admitted.len() } else { 0 };
-        let suffix = admitted.get(prefix_len..).ok_or_else(|| {
-            Error::InvalidEventStream("new context is shorter than the committed prefix".into())
-        })?;
-        if !reused {
+            .is_none_or(|active| active.id != segment.id)
+        {
             self.measured_input = None;
-            self.admitted_encoding = PrefixEncoding::default();
         }
-        for message in suffix {
-            self.admitted_encoding.append(&message.message)?;
-        }
-        self.approved_segment = segment.id;
+        self.admitted_encoding = encoding;
+        self.latest_segment = Some(segment.id);
         self.segment = Some(segment);
         self.admitted = admitted;
         self.pending_admissions.clear();
@@ -626,13 +649,56 @@ impl ContextCursor {
 
     fn recount_after_rewind(&mut self) -> Result<()> {
         self.admitted_encoding = PrefixEncoding::default();
-        for admitted in &self.admitted {
+        for admitted in self.admitted.iter() {
             self.admitted_encoding.append(&admitted.message)?;
         }
         self.tail_bytes = encoded_events_size(&self.tail)?;
         self.pending_bytes = encoded_events_size(&self.pending_admissions)?;
         Ok(())
     }
+}
+
+// A single logical ordinal can span multiple journal records. Consume only
+// the blocks already charged to this Agent, segment and source boundary.
+fn admission_message(
+    value: &mut serde_json::Value,
+    pending: &mut impl Iterator<Item = StoredEvent>,
+) -> Result<CanonicalMessage> {
+    let mut message: CanonicalMessage = serde_json::from_value(value["message"].take())?;
+    let Some(total) = value["block_count"].as_u64() else {
+        return Ok(message);
+    };
+    let invalid = || Error::InvalidEventStream("invalid context admission fragments".into());
+    if value["block_offset"] != 0 || message.blocks.is_empty() {
+        return Err(invalid());
+    }
+    while (message.blocks.len() as u64) < total {
+        let Some(StoredEvent {
+            payload: EventPayload::Unknown(mut part),
+            ..
+        }) = pending.next()
+        else {
+            return Err(invalid());
+        };
+        if part["block_offset"] != message.blocks.len() as u64
+            || part["block_count"] != total
+            || part["ordinal"] != value["ordinal"]
+            || part["turn"] != value["turn"]
+            || part["origin"] != value["origin"]
+            || part["admitted_at"] != value["admitted_at"]
+        {
+            return Err(invalid());
+        }
+        let next: CanonicalMessage = serde_json::from_value(part["message"].take())?;
+        if next.role != message.role || next.blocks.is_empty() {
+            return Err(invalid());
+        }
+        message.blocks.extend(next.blocks);
+    }
+    if message.blocks.len() as u64 != total {
+        return Err(invalid());
+    }
+    Ok(message)
 }
 
 fn encoded_events_size(events: &[StoredEvent]) -> Result<usize> {
@@ -663,16 +729,9 @@ fn rewind_target(record: &serde_json::Value) -> Result<u64> {
         .ok_or_else(|| Error::InvalidEventStream("message rewind has no target event".into()))
 }
 
-fn belongs(conversation: Option<&str>, turn: u64, agent: &str, latest_turn: Option<u64>) -> bool {
-    conversation.map_or(Some(turn) == latest_turn, |conversation| {
-        conversation == agent
-    })
-}
-
 fn source_turn(payload: &EventPayload) -> Option<u64> {
     match payload {
         EventPayload::MessageUser { turn, .. }
-        | EventPayload::MessageAssistant { turn, .. }
         | EventPayload::ModelResponse { turn, .. }
         | EventPayload::ToolCall { turn, .. }
         | EventPayload::TurnCancelled { turn, .. }
@@ -681,27 +740,18 @@ fn source_turn(payload: &EventPayload) -> Option<u64> {
         EventPayload::Unknown(value) if value["kind"] == "runtime.provider_replay" => {
             value["turn"].as_u64()
         }
-        _ => None,
+        _ => payload.completed_turn().map(|(_, turn)| turn),
     }
 }
 
-fn project_source(
-    mut event: StoredEvent,
-    agent: &str,
-    latest_turn: Option<u64>,
-) -> Option<StoredEvent> {
+fn project_source(mut event: StoredEvent, agent: &str) -> Option<StoredEvent> {
     let selected = match &event.payload {
         EventPayload::MessageUser { conversation, .. }
-        | EventPayload::MessageAssistant { conversation, .. }
         | EventPayload::TurnCancelled { conversation, .. }
         | EventPayload::TurnInterrupted { conversation, .. }
-        | EventPayload::ModelResponse { conversation, .. } => conversation == agent,
-        EventPayload::ToolCall {
-            conversation, turn, ..
-        }
-        | EventPayload::ToolResult {
-            conversation, turn, ..
-        } => belongs(conversation.as_deref(), *turn, agent, latest_turn),
+        | EventPayload::ModelResponse { conversation, .. }
+        | EventPayload::ToolCall { conversation, .. }
+        | EventPayload::ToolResult { conversation, .. } => conversation == agent,
         EventPayload::Unknown(value) => {
             let record = &value["record"];
             (value["kind"] == "runtime.provider_replay" && value["agent"] == agent)
@@ -715,44 +765,52 @@ fn project_source(
     if !selected {
         return None;
     }
-    match &mut event.payload {
-        EventPayload::TurnInterrupted {
-            reason,
-            partial_reply,
-            ..
-        } => {
-            *reason = String::new();
-            *partial_reply = None;
-        }
-        EventPayload::ToolCall { conversation, .. }
-        | EventPayload::ToolResult { conversation, .. }
-            if conversation.is_none() =>
-        {
-            *conversation = Some(agent.into())
-        }
-        _ => {}
-    }
-    if let EventPayload::ToolResult {
-        structured,
-        files_read,
-        files_changed,
-        commands_run,
+    if let EventPayload::TurnInterrupted {
+        reason,
+        partial_reply,
         ..
     } = &mut event.payload
     {
+        *reason = String::new();
+        *partial_reply = None;
+    }
+    if let EventPayload::ToolResult { structured, .. } = &mut event.payload {
         *structured = structured
             .as_ref()
             .and_then(crate::execution::ModelImage::from_tool_result)
             .map(|image| image.model_facts());
-        files_read.clear();
-        files_changed.clear();
-        commands_run.clear();
     }
     Some(event)
 }
 
 pub(crate) fn read_frozen_catalog(path: &Path, agent: &str) -> Result<Option<PromptCatalog>> {
-    let Some(segment) = EventStore::context_marks(path, agent)?.segment else {
+    read_turn_catalog(path, agent, &mut None)
+}
+
+pub(crate) fn read_turn_catalog(
+    path: &Path,
+    agent: &str,
+    recent: &mut Option<Box<ContextCursor>>,
+) -> Result<Option<PromptCatalog>> {
+    let marks = EventStore::context_marks(path, agent)?;
+    // History cuts, hidden memory corrections and replacement segments need
+    // indexed replay before selecting the next request.
+    if let Some(cursor) = recent.as_mut()
+        && let Some(segment) = cursor.segment.as_ref()
+        && marks.segment.is_some_and(|active| active.id == segment.id)
+        && marks.latest_segment == cursor.latest_segment
+        && marks
+            .hidden
+            .last()
+            .is_none_or(|cut| cut.range.end <= cursor.after)
+        && marks.hidden_corrections.is_empty()
+        && marks.configurations.values().all(|id| *id <= cursor.after)
+    {
+        cursor.configurations = marks.configurations;
+        return Ok(Some(segment.catalog.clone()));
+    }
+    *recent = None;
+    let Some(segment) = marks.segment else {
         return Ok(None);
     };
     let EventPayload::Unknown(value) = read_indexed_event(path, segment.id)?.payload else {
@@ -792,6 +850,7 @@ struct WriteAdmissions {
     segment: u64,
     source_head: u64,
     next_ordinal: u64,
+    next_block: u64,
     receipts: BTreeSet<u64>,
 }
 
@@ -812,6 +871,7 @@ impl SnapshotCache {
                 if let Some(batch) = self.pending.take().filter(|batch| {
                     batch.segment == segment
                         && batch.source_head == source_head
+                        && batch.next_block == 0
                         && Some(batch.next_ordinal) == value["context_head"].as_u64()
                 }) {
                     self.visible_writes.extend(batch.receipts);
@@ -834,20 +894,36 @@ impl SnapshotCache {
         ) else {
             return;
         };
+        let offset = value["block_offset"].as_u64().unwrap_or(0);
         if self.pending.as_ref().is_none_or(|batch| {
             batch.segment != segment
                 || batch.source_head != source_head
                 || batch.next_ordinal != ordinal
+                || batch.next_block != offset
         }) {
+            if offset != 0 {
+                self.pending = None;
+                return;
+            }
             self.pending = Some(WriteAdmissions {
                 segment,
                 source_head,
                 next_ordinal: ordinal,
+                next_block: 0,
                 receipts: BTreeSet::new(),
             });
         }
         let batch = self.pending.as_mut().expect("matching admission batch");
-        batch.next_ordinal = ordinal.saturating_add(1);
+        let end = offset.saturating_add(blocks.len() as u64);
+        if value["block_count"]
+            .as_u64()
+            .is_some_and(|total| total > end)
+        {
+            batch.next_block = end;
+        } else {
+            batch.next_ordinal = ordinal.saturating_add(1);
+            batch.next_block = 0;
+        }
         for block in blocks {
             let result = &block["ToolResult"];
             let Some(call) = result["tool_call_id"]
@@ -866,12 +942,7 @@ impl SnapshotCache {
         }
     }
 
-    fn observe_result(
-        &mut self,
-        event: &mut StoredEvent,
-        agent: &str,
-        latest_turn: Option<u64>,
-    ) -> Result<bool> {
+    fn observe_result(&mut self, event: &mut StoredEvent, agent: &str) -> Result<bool> {
         let EventPayload::ToolResult {
             conversation,
             turn,
@@ -885,7 +956,7 @@ impl SnapshotCache {
         else {
             return Ok(false);
         };
-        if status != "ok" || !belongs(conversation.as_deref(), *turn, agent, latest_turn) {
+        if status != "ok" || conversation != agent {
             return Ok(false);
         }
         let key = if value["kind"] == "file_content" {
@@ -911,7 +982,6 @@ impl SnapshotCache {
         } else {
             return Ok(false);
         };
-        *conversation = Some(agent.into());
         self.entries.insert(
             key,
             FileSnapshot {

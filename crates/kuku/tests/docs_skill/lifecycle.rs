@@ -8,7 +8,7 @@ use kuku::{
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use super::{Gate, INDEX, Model, NAME, Reply, SKILL_BODY, common, options, settled, tool_result};
+use super::{Gate, INDEX, Model, NAME, Reply, SKILL_BODY, options, settled, tool_result};
 
 #[tokio::test]
 async fn bundled_skill_uses_real_paths_and_normal_batched_file_tools() {
@@ -465,46 +465,78 @@ async fn an_ineligible_queued_skill_does_not_interrupt_a_workspace_script() {
 }
 
 #[tokio::test]
-async fn standalone_bootstrap_retains_the_exact_programmatic_body_across_turns() {
+async fn admitted_skill_body_survives_source_removal_and_a_new_turn_after_reopen() {
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let server = httpmock::MockServer::start_async().await;
-    let body = "Programmatic Skill body not present in any registry.";
-    let reply = server
-        .mock_async(|when, then| {
-            when.method(httpmock::Method::POST)
-                .path("/chat/completions")
-                .body_contains(body);
-            then.status(200).body(common::openai_sse_response(json!({
-                "choices": [{"finish_reason": "stop", "message": {"content": "done"}}]
-            })));
-        })
-        .await;
-    let mut config = common::test_config();
-    let model = common::set_test_model(&mut config, "openai", "standalone-bootstrap");
-    model.think = kuku::config::ThinkLevel::Off;
-    model.max_output_tokens = Some(256);
-    config.providers.get_mut("openai").unwrap().base_url = server.base_url();
-    let query = |prompt| {
-        kuku::query(prompt)
-            .session("programmatic-bootstrap")
-            .config(config.clone())
-            .kuku_home(data.path())
-            .workspace(workspace.path())
-    };
-    query("First turn.")
-        .bootstrap_skill("programmatic", body.into())
-        .run()
-        .await
+    let root = workspace.path().join(".fixture");
+    let skill = root.join("skills/selected/SKILL.md");
+    let body = "Use the exact instructions selected on the first turn.";
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        format!("---\nname: selected\ndescription: A local fixture.\n---\n{body}\n"),
+    )
+    .unwrap();
+    let model = Model::new(data.path(), [Reply::Text, Reply::Text]);
+    let mut settings = options(
+        workspace.path(),
+        data.path(),
+        model.clone(),
+        Arc::new(Gate::default()),
+    );
+    settings.config.discovery.extra_project_paths = vec![root];
+    let session = Session::open(settings.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
         .unwrap();
-    query("Follow-up turn.").run().await.unwrap();
-    reply.assert_hits_async(2).await;
+    let mut input = Input::new("first", "main", "Use the selected skill.");
+    input.bootstrap_skill = Some("selected".into());
+    session.send(input).unwrap();
+    settled(&session, AgentStatus::Idle).await;
+    settings.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    std::fs::remove_file(skill).unwrap();
+    let reopened = Session::open(settings).await.unwrap();
+    reopened
+        .send(Input::new("follow-up", "main", "Continue the work."))
+        .unwrap();
+    settled(&reopened, AgentStatus::Idle).await;
+    reopened.close().await.unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let before = requests[0].0["messages"].as_array().unwrap();
+    let after = requests[1].0["messages"].as_array().unwrap();
+    assert!(after.starts_with(before));
+    for (request, _) in requests.iter() {
+        assert_eq!(request["messages"].to_string().matches(body).count(), 1);
+    }
 }
 
 #[tokio::test]
 async fn a_remaining_call_reuses_skill_visible_to_the_step_before_permission_wait() {
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let project = workspace.path().join(".fixture");
+    let package = workspace.path().join(".kuku/packages/example");
+    let local = project.join("skills/local/SKILL.md");
+    let packaged = package.join("skills/packaged/SKILL.md");
+    for (file, name) in [(&local, "local"), (&packaged, "packaged")] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            file,
+            format!(
+                "---\nname: {name}\ndescription: Fixture.\n---\nOriginal {name} instructions.\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        package.join("kuku.toml"),
+        "[package]\nname = 'example'\nversion = '1.0.0'\n",
+    )
+    .unwrap();
     let model = Model::new(
         data.path(),
         [
@@ -516,6 +548,10 @@ async fn a_remaining_call_reuses_skill_visible_to_the_step_before_permission_wai
                 ),
                 ("reload", "use_skill", json!({"skill_name":NAME})),
             ]),
+            Reply::Batch(vec![
+                ("local", "use_skill", json!({"skill_name":"local"})),
+                ("packaged", "use_skill", json!({"skill_name":"packaged"})),
+            ]),
             Reply::Text,
         ],
     );
@@ -526,6 +562,8 @@ async fn a_remaining_call_reuses_skill_visible_to_the_step_before_permission_wai
         Arc::new(Gate::default()),
     );
     settings.session_id = Some("skill-admitted-then-deferred".into());
+    settings.config.discovery.extra_project_paths = vec![project];
+    settings.config.plugin.enabled = true;
     let session = Session::open(settings.clone()).await.unwrap();
     session
         .create_agent("create", "main", AgentConfig::default())
@@ -539,17 +577,52 @@ async fn a_remaining_call_reuses_skill_visible_to_the_step_before_permission_wai
         .unwrap();
     session.close().await.unwrap();
 
+    settings.data_dir = destination.path().to_owned();
+    let journal =
+        kuku::session::session_events_path(&settings.data_dir, workspace.path(), session.id())
+            .unwrap();
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::copy(session.events_path(), &journal).unwrap();
+    drop(session);
+    data.close().unwrap();
+    std::fs::remove_file(packaged).unwrap();
+    std::fs::write(
+        local,
+        "---\nname: local\ndescription: Changed.\n---\nChanged local instructions.\n",
+    )
+    .unwrap();
+
     let reopened = Session::open(settings).await.unwrap();
+    let before = EventStore::replay(&journal).unwrap();
+    let visible = serde_json::to_string(&before).unwrap();
+    assert!(!visible.contains("Original local instructions."));
+    assert!(!visible.contains("Original packaged instructions."));
     reopened
         .reply_permission("deny", "main", &pending.id, false)
         .unwrap();
     settled(&reopened, AgentStatus::Idle).await;
     assert_eq!(tool_result(&reopened, "reload").2["reused"], true);
+    for name in ["local", "packaged"] {
+        let (status, body, _) = tool_result(&reopened, name);
+        assert_eq!(status, "ok");
+        assert!(body.contains(&format!("Original {name} instructions.")));
+    }
+    let events = EventStore::replay(&journal).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.payload, EventPayload::ContextSkills { .. }))
+            .count(),
+        1
+    );
     {
         let requests = model.requests.lock().unwrap();
-        assert_eq!(2, requests.len());
+        assert_eq!(3, requests.len());
+        let first = requests[0].0["messages"].as_array().unwrap();
         for (body, _) in requests.iter() {
+            assert!(body["messages"].as_array().unwrap().starts_with(first));
             assert_eq!(1, body.to_string().matches(SKILL_BODY).count());
+            assert!(!body.to_string().contains("Changed local instructions."));
         }
     }
     reopened.close().await.unwrap();

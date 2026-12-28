@@ -626,9 +626,7 @@ fn tool_result(session: &Session, receipt: &Receipt, id: &str) -> Result<Measure
                     model_content,
                     structured,
                     ..
-                } if tool_call_id == id
-                    && conversation.as_deref() == Some(receipt.agent.as_str()) =>
-                {
+                } if tool_call_id == id && conversation == receipt.agent => {
                     if status != "ok" {
                         let detail: String = model_content.chars().take(240).collect();
                         return Err(format!(

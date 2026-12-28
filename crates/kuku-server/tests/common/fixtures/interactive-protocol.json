@@ -27,7 +27,9 @@
   "observation": [
     {"type": "live", "agent": "main", "execution_id": 5, "turn": 1, "cursor": 20, "event": {"type": "text", "content": "I found"}},
     {"type": "committed", "id": 22, "agent": "main", "kind": "model.response", "turn": 1, "request_id": "req_2", "entry": {"id": 22, "agent": "main", "turn": 1, "type": "assistant", "text": "I found the workspace.", "thinking": null, "request_id": "req_2"}},
-    {"type": "committed", "id": 24, "agent": "main", "kind": "runtime.operation", "operation": "turn_settled", "state_changed": true},
+    {"type": "committed", "id": 24, "agent": "main", "turn": 1, "kind": "turn.completed", "operation": "turn_settled", "state_changed": true,
+      "entry": {"id": 24, "agent": "main", "turn": 1, "type": "turn_summary", "turn_summary": {"tool_calls": 1}},
+      "settlement": {"turn": 1, "status": "idle", "output": "I found the workspace.", "error": null, "usage": {"model_requests": 2, "unreported_requests": 2}}},
     {"type": "lagged", "skipped": 25},
     {"type": "heartbeat"}
   ],

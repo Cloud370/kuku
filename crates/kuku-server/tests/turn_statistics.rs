@@ -179,8 +179,19 @@ async fn permission_resume_keeps_the_turn_and_replays_one_summary_after_restart(
             let frame =
                 common::stream::next_json_line(&mut stream, &mut buffer, "terminal summary").await;
             if frame["entry"]["type"] == "turn_summary" {
+                assert_eq!("committed", frame["type"]);
+                assert_eq!("turn.completed", frame["kind"]);
+                assert_eq!("turn_settled", frame["operation"]);
+                assert_eq!(true, frame["state_changed"]);
+                assert_eq!(frame["id"], frame["entry"]["id"]);
+                assert_eq!(turn, frame["turn"]);
+                assert_eq!(turn, frame["settlement"]["turn"]);
+                assert_eq!("idle", frame["settlement"]["status"]);
+                assert_eq!("Fixture answered", frame["settlement"]["output"]);
+                assert_eq!(2, frame["settlement"]["usage"]["model_requests"]);
                 break frame["entry"].clone();
             }
+            assert_ne!("turn.completed", frame["kind"]);
         }
     })
     .await

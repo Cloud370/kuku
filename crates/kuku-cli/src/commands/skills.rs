@@ -50,17 +50,8 @@ pub fn run(args: SkillsArgs, target: &ConnectionArgs) -> Result<(), Box<dyn std:
             if let Some(ref compat) = def.compatibility {
                 println!("compatibility:   {compat}");
             }
-            if let Some(ref tools) = def.allowed_tools {
-                println!("allowed-tools:   {}", tools.join(", "));
-            }
-            if let Some(ref tools) = def.disallowed_tools {
-                println!("disallowed-tools: {}", tools.join(", "));
-            }
-            if let Some(mt) = def.max_turns {
-                println!("max-turns:       {mt}");
-            }
-            if let Some(ref model) = def.model {
-                println!("model:           {model}");
+            if !def.metadata.is_null() {
+                println!("metadata:        {}", def.metadata);
             }
             println!();
             println!("instructions:");

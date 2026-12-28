@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{AdmittedMessage, CanonicalMessage, MessageBlock, MessageOrigin, PendingRun};
+use super::{AdmittedMessage, CanonicalMessage, MessageBlock, MessageOrigin, TurnState};
 use crate::Result;
 use crate::context::runtime::ContextCursor;
 use crate::memory::{MemoryScope, MemoryStatus, MemoryUpdate, store::MemoryStore};
@@ -19,7 +19,7 @@ fn notice(scope: MemoryScope, before: Option<&str>, after: Option<&str>) -> Mess
 }
 
 pub(super) async fn append_updates(
-    pending: &mut PendingRun,
+    pending: &mut TurnState,
     cursor: &ContextCursor,
     messages: &mut Vec<AdmittedMessage>,
     frozen_head: usize,
@@ -62,7 +62,13 @@ pub(super) async fn append_updates(
             if verified.is_none() {
                 let home = pending.kuku_home.clone();
                 let workspace = pending.workspace.clone();
-                let limit = pending.query.runtime_limits.workspace_io.context_file_bytes;
+                let limit = pending
+                    .session
+                    .inner
+                    .options
+                    .limits
+                    .workspace_io
+                    .context_file_bytes;
                 verified = Some(
                     tokio::task::spawn_blocking(move || {
                         MemoryStore::new(&home, &workspace, limit)
@@ -112,7 +118,7 @@ pub(super) async fn append_updates(
     Ok(())
 }
 
-/// A checkpoint or handoff may omit the tool result that superseded an
+/// A checkpoint may omit the tool result that superseded an
 /// instruction still present in the prelude. Carry only that local change.
 #[derive(Default)]
 pub(super) struct DiscardedTools {

@@ -40,8 +40,6 @@ flate2 = "1"
 regex = "1"
 regex-syntax = "0.8"
 memchr = "2"
-readability = { version = "0.3", default-features = false }
-htmd = "0.5"
 lru = "0.18"
 rpds = { version = "1.2", features = ["serde"] }
 url = "2"
@@ -81,7 +79,7 @@ name = "provider_integration"
 required-features = ["test_support"]
 
 [[test]]
-name = "query_runtime"
+name = "session_execution"
 required-features = ["test_support"]
 
 [dev-dependencies]

@@ -204,7 +204,7 @@ pub struct Config {
     pub update: UpdateConfig,
 }
 
-/// Configuration for session handoff behaviour (threshold, history retention).
+/// Automatic context compaction and history retained across route or workspace changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HandoffConfig {
     pub enabled: bool,
@@ -271,6 +271,7 @@ impl From<RawLogsConfig> for LogsConfig {
     }
 }
 
+/// Discovery of Skills in user and project packages.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PluginConfig {
     #[serde(default)]
@@ -422,14 +423,6 @@ impl FromStr for ThinkLevel {
     }
 }
 
-/// Per-level thinking budget overrides (retained for provider adapter override support).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ResolvedThinking {
-    pub low: Option<toml::Value>,
-    pub medium: Option<toml::Value>,
-    pub high: Option<toml::Value>,
-}
-
 /// Lightweight model registration and settings information.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ModelInfo {
@@ -473,7 +466,7 @@ impl Config {
         self.providers.get(name)
     }
 
-    /// Return the handoff configuration.
+    /// Return the context compaction and history retention settings.
     pub fn handoff(&self) -> HandoffConfig {
         self.handoff.clone()
     }

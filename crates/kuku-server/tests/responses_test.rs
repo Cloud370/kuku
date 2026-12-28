@@ -352,12 +352,13 @@ async fn extended_question_deadline_survives_restart_and_commits_one_assumption(
     // Rebuild this fixture as if the host had been offline for both windows.
     // Keep the extension interval and all event identities intact.
     let path = server.events_path(id);
-    let events = kuku::event::EventStore::replay(&path).unwrap();
+    // A public replay omits private catalog bytes. Edit only the two
+    // deadlines in the real journal so the recovered Session remains intact.
+    let events = std::fs::read_to_string(&path).unwrap();
     let mut journal = Vec::new();
-    for mut event in events {
-        if let kuku::event::EventPayload::Unknown(payload) = &mut event.payload
-            && let Some(record) = payload.get_mut("record")
-        {
+    for line in events.lines() {
+        let mut event: Value = serde_json::from_str(line).unwrap();
+        if let Some(record) = event.get_mut("record") {
             match record["operation"].as_str() {
                 Some("question_requested") => record["request"]["deadline_ms"] = json!(1_000),
                 Some("question_extended") => record["deadline_ms"] = json!(31_000),
@@ -492,24 +493,251 @@ async fn optional_question_remains_answerable_after_delivery_and_reopening() {
 
 #[tokio::test]
 async fn delegated_question_shares_its_senders_single_execution_permit() {
-    delegated_question_with_one_permit("wait").await;
+    let mut case = delegated_question_with_one_permit("wait").await;
+    // Both Agents are waiting. An independent submission can use the only permit.
+    case.start_unrelated()
+        .await
+        .reply(text_response("Other work done."));
+    case.server
+        .wait_for_snapshot("unrelated", "main", |snapshot| {
+            snapshot["agent"]["last_output"] == "Other work done."
+        })
+        .await;
+
+    // Force the same reopen even if the idle monitor hasn't closed the writer yet.
+    let manager = case.server.state.run_manager.lock().await.clone();
+    manager.close_all().await.unwrap();
+    case.server
+        .submit(
+            DELEGATED_SESSION,
+            json!({"type":"reply_question","agent":"worker","command_id":"reply",
+                "request_id":case.worker["questions"][0]["id"],"text":"run the full suite"}),
+        )
+        .await;
+    let resumed = case.provider.next().await;
+    let messages = resumed.request["messages"].to_string();
+    assert_eq!(1, messages.matches("</kuku_question_reply>").count());
+    assert_eq!(1, messages.matches("run the full suite").count());
+    assert_independent_work_blocked(&case.server).await;
+    resumed.reply(text_response("Worker proof."));
+    case.finish_parent("Worker proof.").await;
+    case.provider.assert_idle();
+}
+
+#[tokio::test]
+async fn delegated_question_cancellation_queues_the_result_until_capacity_returns() {
+    let mut case = delegated_question_with_one_permit("wait").await;
+    let unrelated = case.start_unrelated().await;
+    // There is no matching result yet, so advance has no work to start.
+    case.server
+        .submit(
+            DELEGATED_SESSION,
+            json!({"type":"advance","command_id":"before-result"}),
+        )
+        .await;
+    case.server
+        .submit(
+            DELEGATED_SESSION,
+            json!({"type":"cancel","agent":"worker","command_id":"stop",
+                "execution_id":case.worker["execution_id"]}),
+        )
+        .await;
+    let queued = case.server.snapshot(DELEGATED_SESSION, "main").await;
+    assert_eq!("waiting", queued["agent"]["status"]);
+    assert_eq!(case.main_turn, queued["agent"]["turn"]);
+    assert_eq!(1, queued["pending"].as_array().unwrap().len());
+    assert_eq!(
+        json!({"kind":"result","identity":{"agent":"worker","status":"cancelled",
+            "request":case.worker["assignment"]["request"]}}),
+        queued["pending"][0]["input"]["source"]
+    );
+    // Explicit advancement of the ready result needs capacity too.
+    let (status, error) = case
+        .server
+        .command(
+            DELEGATED_SESSION,
+            json!({"type":"advance","command_id":"advance"}),
+        )
+        .await;
+    assert_eq!(429, status, "{error}");
+    assert_eq!("execution_limit", error["code"]);
+    case.provider.assert_idle();
+    unrelated.reply(text_response("Other work done."));
+    case.finish_parent("Execution cancelled.").await;
+    case.provider.assert_idle();
 }
 
 #[tokio::test]
 #[ignore = "uses the real 30-second response window"]
 async fn delegated_question_timeout_shares_its_senders_single_execution_permit() {
-    delegated_question_with_one_permit("use_first").await;
+    let mut case = delegated_question_with_one_permit("use_first").await;
+    let id = DELEGATED_SESSION;
+    case.server
+        .submit(
+            id,
+            json!({"type":"send","agent":"worker","command_id":"steer","text":"report build too"}),
+        )
+        .await;
+    let other_work = case.provider.next().await;
+    assert!(
+        other_work.request["messages"]
+            .to_string()
+            .contains("report build too")
+    );
+    other_work.reply(text_response("Build 23. Waiting for a choice."));
+    let waiting = case
+        .server
+        .wait_for_snapshot(id, "worker", |snapshot| {
+            snapshot["agent"]["status"] == "waiting"
+        })
+        .await;
+    let question = &case.worker["questions"][0];
+    assert_eq!(question, &waiting["agent"]["questions"][0]);
+
+    // Hold the parent's request across both deadlines. The earlier, independent
+    // timer needs a fresh permit, but the worker can share the parent's permit.
+    case.server
+        .submit(
+            id,
+            json!({"type":"send","command_id":"parent-steer","text":"check the plan too"}),
+        )
+        .await;
+    let parent = case.provider.next().await;
+    assert!(
+        parent.request["messages"]
+            .to_string()
+            .contains("check the plan too")
+    );
+    let after = waiting["cursor"].to_string();
+    tokio::time::timeout(std::time::Duration::from_secs(35), async {
+        let mut stream = case
+            .server
+            .session_request(id, "observe", &[("agent", "worker"), ("after", &after)])
+            .send()
+            .await
+            .unwrap()
+            .bytes_stream();
+        let mut buffer = Vec::new();
+        loop {
+            let frame =
+                common::stream::next_json_line(&mut stream, &mut buffer, "worker deadline").await;
+            if frame["operation"] == "question_defaulted" && frame["request_id"] == question["id"] {
+                assert_eq!("quick", frame["entry"]["text"]);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the earlier timer must not block the delegated question");
+    case.server.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let resumed = case.provider.next().await;
+    let messages = resumed.request["messages"].to_string();
+    assert_eq!(1, messages.matches("</kuku_question_default>").count());
+    assert!(messages.contains("Which check?"));
+    resumed.reply(text_response("Worker proof."));
+    case.server
+        .wait_for_snapshot(id, "main", |snapshot| {
+            snapshot["pending"][0]["input"]["source"]["identity"]["request"]
+                == case.worker["assignment"]["request"]
+        })
+        .await;
+    case.provider.assert_idle();
+    parent.reply(text_response("Plan checked."));
+    case.finish_parent("Worker proof.").await;
+
+    let earlier = case.provider.next().await;
+    let messages = earlier.request["messages"].to_string();
+    assert!(messages.contains("Language?"));
+    assert_eq!(1, messages.matches("</kuku_question_default>").count());
+    earlier.reply(text_response("English."));
+    case.server
+        .wait_for_snapshot(id, "earlier", |snapshot| {
+            snapshot["agent"]["last_output"] == "English."
+        })
+        .await;
+    case.provider.assert_idle();
 }
 
-async fn delegated_question_with_one_permit(policy: &str) {
+const DELEGATED_SESSION: &str = "delegated-question";
+
+struct DelegatedQuestion {
+    server: TestServer,
+    provider: ControlledProvider,
+    main_turn: u64,
+    worker: Value,
+}
+
+async fn start_delegation(
+    provider: &mut ControlledProvider,
+) -> (mock_provider::ProviderCall, mock_provider::ProviderCall) {
+    provider.next().await.reply(tool_response(
+        "delegate",
+        "delegate-worker",
+        json!({"name":"worker","task":"verify the change"}),
+    ));
+    let first = provider.next().await;
+    let second = provider.next().await;
+    if first.request["messages"]
+        .to_string()
+        .contains("parent-only instruction")
+    {
+        (first, second)
+    } else {
+        (second, first)
+    }
+}
+
+#[tokio::test]
+async fn a_worker_keeps_capacity_after_its_sender_fails() {
     let mut provider = ControlledProvider::start().await;
-    let mut server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
     *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
-    let id = "delegated-question";
+    let id = DELEGATED_SESSION;
+    server.submit(id, json!({"type":"send","command_id":"start","text":"parent-only instruction","create":{}})).await;
+    let (parent, worker) = start_delegation(&mut provider).await;
+    parent.reject_invalid_request();
+    server
+        .wait_for_snapshot(id, "main", |snapshot| {
+            snapshot["agent"]["status"] == "interrupted"
+        })
+        .await;
+    // The sender has retired its request. The worker still owns real work,
+    // even if the host never observed the two Agents running together.
+    server
+        .submit(
+            id,
+            json!({"type":"create_agent","command_id":"new","agent":"independent","config":{}}),
+        )
+        .await;
+    assert_independent_work_blocked(&server).await;
+    worker.reply(text_response("Verified independently."));
+    server
+        .wait_for_snapshot(id, "worker", |snapshot| {
+            snapshot["agent"]["last_output"] == "Verified independently."
+        })
+        .await;
+    server
+        .submit(
+            "outside",
+            json!({"type":"send","command_id":"other","text":"other","create":{}}),
+        )
+        .await;
+    provider.next().await.reply(text_response("Finished."));
+    server
+        .wait_for_snapshot("outside", "main", |snapshot| {
+            snapshot["agent"]["last_output"] == "Finished."
+        })
+        .await;
+    provider.assert_idle();
+}
+
+async fn delegated_question_with_one_permit(policy: &str) -> DelegatedQuestion {
+    let mut provider = ControlledProvider::start().await;
+    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
+    let id = DELEGATED_SESSION;
     let mut start = json!({"type":"send","command_id":"start","text":"parent-only instruction"});
     if policy == "use_first" {
-        // An earlier timer needs fresh capacity. It must not block the worker
-        // whose result will release the only permit.
         server.submit(id, json!({"type":"send","agent":"earlier","command_id":"earlier","text":"independent task","create":{}})).await;
         provider.next().await.reply(tool_response(
             "ask_user",
@@ -530,22 +758,39 @@ async fn delegated_question_with_one_permit(policy: &str) {
         start["create"] = json!({});
     }
     server.submit(id, start).await;
-    provider.next().await.reply(tool_response(
-        "delegate",
-        "delegate-worker",
-        json!({"name":"worker","task":"verify the change"}),
-    ));
-    let first = provider.next().await;
-    let second = provider.next().await;
-    let (parent, worker) = if first.request["messages"]
-        .to_string()
-        .contains("parent-only instruction")
-    {
-        (first, second)
-    } else {
-        (second, first)
-    };
+    let (parent, worker) = start_delegation(&mut provider).await;
     parent.reply(text_response("Waiting for the worker."));
+    let original = server
+        .wait_for_snapshot(id, "main", |snapshot| {
+            snapshot["agent"]["status"] == "waiting"
+        })
+        .await;
+    let main_turn = original["agent"]["turn"].as_u64().unwrap();
+    server
+        .submit(
+            id,
+            json!({"type":"create_agent","command_id":"new","agent":"independent","config":{}}),
+        )
+        .await;
+    // The worker is still in flight even though the sender has released its execution.
+    assert_independent_work_blocked(&server).await;
+    server
+        .submit(
+            id,
+            json!({"type":"send","command_id":"steer-main","text":"also note any risks"}),
+        )
+        .await;
+    let steer = provider.next().await;
+    let messages = steer.request["messages"].to_string();
+    assert!(messages.contains("parent-only instruction"));
+    assert_eq!(1, messages.matches("also note any risks").count());
+    steer.reply(text_response("I'll include risks after the check."));
+    let main = server
+        .wait_for_snapshot(id, "main", |snapshot| {
+            snapshot["agent"]["status"] == "waiting"
+        })
+        .await;
+    assert_eq!(main_turn, main["agent"]["turn"]);
     worker.reply(tool_response(
         "ask_user",
         "verify",
@@ -560,95 +805,73 @@ async fn delegated_question_with_one_permit(policy: &str) {
             snapshot["agent"]["status"] == "waiting"
         })
         .await;
-    let question = &waiting["agent"]["questions"][0];
-    let request = &question["id"];
-    assert_eq!(policy, question["if_unanswered"]);
-    let main = server.snapshot(id, "main").await;
-    assert_eq!("running", main["agent"]["status"]);
+    let worker = &waiting["agent"];
+    assert_eq!(policy, worker["questions"][0]["if_unanswered"]);
+    assert_eq!("main", worker["assignment"]["sender"]);
     assert_eq!(
         "worker",
-        main["agent"]["pending_delegations"]
-            [waiting["agent"]["assignment"]["request"].as_str().unwrap()]
+        main["agent"]["pending_delegations"][worker["assignment"]["request"].as_str().unwrap()]
     );
+    DelegatedQuestion {
+        server,
+        provider,
+        main_turn,
+        worker: worker.clone(),
+    }
+}
+
+async fn assert_independent_work_blocked(server: &TestServer) {
     let other = server
         .command(
-            "unrelated",
+            "outside",
             json!({"type":"send","command_id":"other","text":"other","create":{}}),
         )
         .await;
     assert_eq!(429, other.0);
     assert_eq!("execution_limit", other.1["code"]);
-    server
-        .submit(
-            id,
-            json!({"type":"create_agent","command_id":"new","agent":"independent","config":{}}),
+    let independent = server
+        .command(
+            DELEGATED_SESSION,
+            json!({"type":"send","command_id":"independent","agent":"independent","text":"unrelated work"}),
         )
         .await;
-    let independent = server.command(id, json!({"type":"send","command_id":"independent","agent":"independent","text":"unrelated work"})).await;
     assert_eq!(429, independent.0);
+    assert_eq!("execution_limit", independent.1["code"]);
+}
 
-    let expected = if policy == "wait" {
-        server.submit(id, json!({"type":"reply_question","agent":"worker","command_id":"reply","request_id":request,"text":"full"})).await;
-        "kuku_question_reply"
-    } else {
-        server.submit(id, json!({"type":"send","agent":"worker","command_id":"steer","text":"report build too"})).await;
-        let other_work = provider.next().await;
-        assert!(
-            other_work.request["messages"]
-                .to_string()
-                .contains("report build too")
-        );
-        other_work.reply(text_response("Build 23. Waiting for a choice."));
-        server
-            .wait_for_snapshot(id, "worker", |snapshot| {
-                snapshot["agent"]["status"] == "waiting"
-            })
+impl DelegatedQuestion {
+    async fn start_unrelated(&mut self) -> mock_provider::ProviderCall {
+        self.server
+            .submit(
+                "unrelated",
+                json!({"type":"send","command_id":"other","text":"unrelated work","create":{}}),
+            )
             .await;
-        let deadline = std::time::UNIX_EPOCH
-            + std::time::Duration::from_millis(question["deadline_ms"].as_u64().unwrap());
-        tokio::time::sleep(
-            deadline
-                .duration_since(std::time::SystemTime::now())
-                .unwrap_or_default(),
-        )
-        .await;
-        server.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        "kuku_question_default"
-    };
-    let resumed = tokio::time::timeout(std::time::Duration::from_secs(5), provider.next())
-        .await
-        .expect("worker must resume using the delegator's permit");
-    assert!(resumed.request["messages"].to_string().contains(expected));
-    resumed.reply(text_response("Worker proof."));
-    let continuation = provider.next().await;
-    assert!(
-        continuation.request["messages"]
-            .to_string()
-            .contains("Worker proof.")
-    );
-    continuation.reply(text_response("Verified."));
-    let done = server
-        .wait_for_snapshot(id, "main", |snapshot| {
-            snapshot["agent"]["last_output"] == "Verified."
-        })
-        .await;
-    assert_eq!(main["agent"]["turn"], done["agent"]["turn"]);
-    assert!(done["agent"]["pending_delegations"].is_null());
-    if policy == "use_first" {
-        let earlier = tokio::time::timeout(std::time::Duration::from_secs(5), provider.next())
-            .await
-            .expect("independent deadline resumes when the permit is released");
+        let call = self.provider.next().await;
         assert!(
-            earlier.request["messages"]
+            call.request["messages"]
                 .to_string()
-                .contains("Language?")
+                .contains("unrelated work")
         );
-        earlier.reply(text_response("English."));
-        server
-            .wait_for_snapshot(id, "earlier", |snapshot| {
-                snapshot["agent"]["last_output"] == "English."
-            })
-            .await;
+        call
     }
-    provider.assert_idle();
+
+    async fn finish_parent(&mut self, expected: &str) {
+        // The host may still be queuing the wake when the worker replies.
+        let continuation = self.provider.next().await;
+        let messages = continuation.request["messages"].to_string();
+        assert!(messages.contains("parent-only instruction"));
+        assert_eq!(1, messages.matches(expected).count(), "{messages}");
+        assert_independent_work_blocked(&self.server).await;
+        continuation.reply(text_response("Verified."));
+        let done = self
+            .server
+            .wait_for_snapshot(DELEGATED_SESSION, "main", |snapshot| {
+                snapshot["agent"]["last_output"] == "Verified."
+            })
+            .await;
+        assert_eq!(self.main_turn, done["agent"]["turn"]);
+        assert!(done["agent"]["pending_delegations"].is_null());
+        assert_eq!(0, done["agent"]["pending_inputs"]);
+    }
 }

@@ -1,23 +1,20 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub(super) use crate::context::replay::input_model_text;
 use crate::event::types::MessageDelivery;
 use crate::event::{EventPayload, EventStore};
+use crate::log::{BufferedLogWriter, LogLevel, LogRecord, LogScope, session_log_path};
+use crate::permission::DispatchAccess;
 use crate::skill::registry::SkillRegistry;
 use crate::{Error, Result};
 
-use super::record::{AgentState, QueuedDelivery, Record, State, timestamp};
+use super::record::{AgentState, InputWait, QueuedDelivery, Record, State, timestamp};
 use super::{
     AgentConfig, AgentStatus, Input, InputSource, InputStatus, InputTiming, Session, UsageTotals,
 };
 
 pub(super) struct TurnWork {
     pub(super) config: AgentConfig,
-    pub(super) text: String,
-    pub(super) images: Vec<crate::execution::InputImage>,
-    pub(super) delivery: Option<MessageDelivery>,
-    pub(super) skip_user_message: bool,
     pub(super) resume_turn: bool,
     pub(super) resume_input_turn: Option<u64>,
     pub(super) source: InputSource,
@@ -27,20 +24,54 @@ pub(super) struct TurnWork {
     pub(super) skills: Vec<String>,
 }
 
-pub(crate) struct StepBoundary {
-    pub(crate) source: Option<InputSource>,
-    pub(crate) user_or_host_steered: bool,
-    pub(crate) config: Option<AgentConfig>,
+/// Input admitted while the current Turn is running, before another decision.
+pub(crate) struct Admission {
+    pub(crate) source: InputSource,
     pub(crate) skills: Vec<String>,
+}
+
+pub(crate) struct StepBoundary {
+    pub(crate) admission: Option<Admission>,
+    pub(crate) config: Option<AgentConfig>,
     pub(crate) context_limit: Option<u32>,
     pub(crate) route_config: Option<std::sync::Arc<crate::config::Config>>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum StepWait<'a> {
-    Boundary,
     Foreground,
-    Job(&'a str),
+    ForegroundJob(&'a str),
+    ExplicitJob(&'a str),
+}
+
+impl StepWait<'_> {
+    fn admits(self, source: &InputSource) -> bool {
+        // Resolving a choice can end wait_job. It never interrupts foreground
+        // work, including a command or script already handed off to a Job.
+        if source.is_question_resolution() {
+            return matches!(self, Self::ExplicitJob(_));
+        }
+        match self {
+            Self::Foreground => true,
+            Self::ForegroundJob(target) | Self::ExplicitJob(target) => {
+                !matches!(source, InputSource::Job(id) if id == target)
+            }
+        }
+    }
+}
+
+impl InputWait {
+    pub(super) fn admits(&self, source: &InputSource) -> bool {
+        match self {
+            // Required questions leave room for independent work on the same Turn.
+            Self::Question => true,
+            Self::Delegation(request) => match source {
+                InputSource::Result { request: reply, .. } => reply == request,
+                InputSource::User | InputSource::Host(_) | InputSource::Agent(_) => true,
+                source => source.is_question_resolution(),
+            },
+        }
+    }
 }
 
 impl AgentState {
@@ -53,15 +84,7 @@ impl AgentState {
             input.timing == InputTiming::NextStep
                 && self.can_admit(input)
                 && skill_is_eligible(input, skill_names)
-                && match wait {
-                    StepWait::Boundary => true,
-                    // A choice is for the next model Step. It does not interrupt
-                    // independent work or promote a command into a second delivery.
-                    StepWait::Foreground => !input.source.is_question_resolution(),
-                    StepWait::Job(except) => {
-                        !matches!(&input.source, InputSource::Job(id) if id == except)
-                    }
-                }
+                && wait.admits(&input.source)
         })
     }
 }
@@ -96,7 +119,7 @@ impl Session {
         };
         let events = self.read_agent_events(&input.target)?;
         let snapshot = crate::skill::session::restore_turn_snapshot(
-            &self.inner.options.data_dir,
+            self.events_path(),
             &events,
             &input.target,
             turn,
@@ -131,10 +154,7 @@ impl Session {
             .model_config_updates
             .as_ref()
             .map(|updates| updates.load_full());
-        let agent = self.executing_agent(&state, address, execution)?;
-        if agent.snapshot.turn != Some(turn) {
-            return Err(Error::ExecutionNotActive(execution));
-        }
+        let agent = self.executing_turn(&state, address, execution, turn)?;
         // Give the Turn's first image delivery its own request before admitting steering.
         if first_step
             && agent
@@ -143,22 +163,14 @@ impl Session {
                 .any(|entry| !entry.input.images.is_empty())
         {
             return Ok(StepBoundary {
-                source: None,
-                user_or_host_steered: false,
+                admission: None,
                 config: None,
-                skills: Vec::new(),
                 context_limit,
                 route_config,
             });
         }
         let skill_names = catalog.map(SkillRegistry::names).unwrap_or_default();
-        let inputs = self.select_inputs(agent, Some(InputTiming::NextStep), |input| {
-            skill_is_eligible(input, skill_names)
-        });
         let config = update_model_selection(&agent.snapshot);
-        if inputs.iter().any(|entry| !entry.input.images.is_empty()) {
-            self.validate_image_route(config.as_ref().unwrap_or(&agent.snapshot.config))?;
-        }
         let config = config
             .map(|config| -> Result<_> {
                 self.resolve_model(&config)?;
@@ -172,77 +184,30 @@ impl Session {
                 Ok(config)
             })
             .transpose()?;
-        let source = self.accept_steering(&mut state, address, turn, &inputs)?;
+        let admission =
+            self.admit_step_input(&mut state, address, turn, Some(skill_names), None)?;
         Ok(StepBoundary {
-            source,
-            user_or_host_steered: inputs.iter().any(|entry| {
-                matches!(entry.input.source, InputSource::User | InputSource::Host(_))
-            }),
+            admission,
             config,
-            skills: input_skills(&inputs),
             context_limit,
             route_config,
         })
     }
 
-    fn accept_steering(
-        &self,
-        state: &mut State,
-        address: &str,
-        turn: u64,
-        inputs: &[QueuedDelivery],
-    ) -> Result<Option<InputSource>> {
-        let Some(last) = inputs.last() else {
-            return Ok(None);
-        };
-        // The last admission is the current input for this model step.
-        let source = last.input.source.clone();
-        // Interrupted work can replay the assignment and its steering through
-        // separate boundaries. Reuse every message already admitted to history.
-        let persisted = persisted_user_messages(self.events_path(), address, inputs)?;
-        let fresh = inputs.iter().filter(|entry| !persisted.contains(entry));
-        let message_input_ids = fresh
-            .clone()
-            .map(|entry| entry.input.command_id.clone())
-            .collect::<Vec<_>>();
-        self.accept(state, address, inputs, Some(turn), &message_input_ids)?;
-        if !message_input_ids.is_empty() {
-            self.append_admitted_messages(address, turn, fresh, true)?;
-        }
-        Ok(Some(source))
-    }
-
-    fn append_admitted_messages<'a>(
-        &self,
-        address: &str,
-        turn: u64,
-        inputs: impl Iterator<Item = &'a QueuedDelivery>,
-        steering: bool,
-    ) -> Result<()> {
-        let ts = timestamp()?;
-        EventStore::open(self.events_path())?.append_batch(|_| {
-            Ok(inputs
-                .map(|entry| EventPayload::MessageUser {
-                    turn,
-                    ts: ts.clone(),
-                    conversation: address.into(),
-                    text: input_text(std::slice::from_ref(entry)),
-                    source: entry.input.source.clone(),
-                    delivery: Some(MessageDelivery {
-                        command_id: entry.input.command_id.clone(),
-                        steering,
-                        values: entry.values.clone(),
-                    }),
-                    images: entry.input.images.clone(),
-                })
-                .collect())
-        })?;
-        Ok(())
-    }
-
     pub(crate) fn require_execution(&self, address: &str, execution: u64) -> Result<()> {
         let state = self.inner.state.lock().unwrap();
         self.executing_agent(&state, address, execution).map(|_| ())
+    }
+
+    pub(crate) fn require_turn(&self, address: &str, execution: u64, turn: u64) -> Result<()> {
+        let state = self.inner.state.lock().unwrap();
+        self.executing_turn(&state, address, execution, turn)
+            .map(|_| ())
+    }
+
+    pub(crate) fn can_run_during_job_review(&self, tool: &str, read_only: bool) -> bool {
+        matches!(tool, "wait_job" | "cancel_job" | "run_js")
+            || read_only && !self.inner.tool_adapters.contains_key(tool)
     }
 
     pub(crate) fn mark_tool_dispatch(
@@ -252,30 +217,112 @@ impl Session {
         turn: u64,
         tool_call_id: &str,
         tool: &str,
-        can_run_during_review: bool,
-    ) -> Result<()> {
+        access: DispatchAccess,
+    ) -> Result<bool> {
         let mut state = self.inner.state.lock().unwrap();
-        if self
-            .executing_agent(&state, address, execution)?
-            .snapshot
-            .turn
-            != Some(turn)
-        {
-            return Err(Error::ExecutionNotActive(execution));
+        let agent = self.executing_turn(&state, address, execution, turn)?;
+        // The host callback ran without the lock. Policy changes take effect
+        // up to the point where the Session commits this dispatch.
+        if !access.allowed(state.permission_mode) {
+            return Ok(false);
         }
-        if !can_run_during_review
-            && let Some(job_id) = state.agent(address)?.snapshot.job_needing_review()
-        {
+        let can_run_during_review =
+            self.can_run_during_job_review(tool, access == DispatchAccess::Read);
+        if !can_run_during_review && let Some(job_id) = agent.snapshot.job_needing_review() {
             return Err(Error::JobCleanupReviewRequired(job_id.to_owned()));
         }
-        let event = EventStore::open(self.events_path())?.append(EventPayload::Unknown(
-            serde_json::json!({
+        self.append_execution_fact(
+            &mut state,
+            EventPayload::Unknown(serde_json::json!({
                 "kind": "runtime.tool_dispatched", "ts": timestamp()?, "agent": address,
                 "turn": turn, "tool_call_id": tool_call_id, "tool": tool,
-            }),
-        ))?;
-        state.observe_script_dispatch(&event.payload);
-        Ok(())
+            })),
+        )?;
+        Ok(true)
+    }
+
+    /// Commit or satisfy a dependency under the same lock as result delivery.
+    pub(crate) fn wait_for_delegation(
+        &self,
+        address: &str,
+        execution: u64,
+        turn: u64,
+        request: String,
+        skills: &[String],
+    ) -> Result<Option<Admission>> {
+        let mut state = self.inner.state.lock().unwrap();
+        let agent = self.executing_turn(&state, address, execution, turn)?;
+        if !agent.snapshot.pending_delegations.contains_key(&request) {
+            return Err(Error::InvalidArgument(format!(
+                "no outstanding delegation '{request}' for this Turn"
+            )));
+        }
+        self.admit_or_pause(
+            &mut state,
+            address,
+            turn,
+            Some(skills),
+            InputWait::Delegation(request),
+        )
+    }
+
+    pub(super) fn admit_or_pause(
+        &self,
+        state: &mut State,
+        address: &str,
+        turn: u64,
+        skills: Option<&[String]>,
+        wait: InputWait,
+    ) -> Result<Option<Admission>> {
+        let admitted = self.admit_step_input(state, address, turn, skills, Some(&wait))?;
+        if admitted.is_some() {
+            return Ok(admitted);
+        }
+        let record = match wait {
+            InputWait::Question => Record::QuestionWaiting {
+                address: address.into(),
+                turn,
+            },
+            InputWait::Delegation(request) => Record::DelegationWaiting {
+                address: address.into(),
+                turn,
+                request,
+            },
+        };
+        self.commit(state, record)?;
+        let agent = state.agent_mut(address)?;
+        agent.active_epoch = None;
+        agent.wake_on_result = true;
+        Ok(None)
+    }
+
+    /// Every path back to a Harness sees a durable delivery with the same
+    /// source, Skill and image checks as the next model request.
+    fn admit_step_input(
+        &self,
+        state: &mut State,
+        address: &str,
+        turn: u64,
+        skills: Option<&[String]>,
+        wait: Option<&InputWait>,
+    ) -> Result<Option<Admission>> {
+        let agent = state.agent(address)?;
+        let inputs = self.select_inputs(agent, Some(InputTiming::NextStep), |input| {
+            skills.is_none_or(|names| skill_is_eligible(input, names))
+                && wait.is_none_or(|wait| wait.admits(&input.source))
+        });
+        let Some(latest) = inputs.last() else {
+            return Ok(None);
+        };
+        if inputs.iter().any(|entry| !entry.input.images.is_empty()) {
+            self.validate_image_route(&agent.snapshot.config)?;
+        }
+        let fresh = unwritten_messages(self.events_path(), address, &inputs)?;
+        self.accept(state, address, &inputs, Some(turn), &fresh)?;
+        Ok(Some(Admission {
+            source: latest.input.source.clone(),
+            skills: input_skills(&inputs),
+        }))
     }
 
     pub(super) fn accept_turn(&self, address: &str, epoch: u64) -> Result<Option<TurnWork>> {
@@ -301,24 +348,34 @@ impl Session {
             .snapshot
             .execution_id
             .expect("running agent has a durable execution ID");
+        if let Some(wait) = agent.waiting_for.clone() {
+            let turn = agent
+                .snapshot
+                .turn
+                .ok_or_else(|| Error::InvalidEventStream("wait has no Turn".into()))?;
+            // Scheduling and admission are separate. If the triggering input
+            // was withdrawn, restore the original wait before releasing the lock.
+            if self
+                .admit_or_pause(&mut state, address, turn, None, wait)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+        }
+        let agent = state.agent(address)?;
         let config = agent
             .snapshot
             .active_config
             .as_ref()
             .unwrap_or(&agent.snapshot.config)
             .clone();
-        // Both approval and question pauses retain the admitted Turn. Its
-        // messages are already durable. Only the next Step may admit new input.
+        // A resumed execution retains the admitted Turn, even after an owner change.
         if let Some(latest) = agent.accepted.last() {
             let turn = agent.snapshot.turn.ok_or_else(|| {
                 Error::InvalidEventStream(format!("agent '{address}' continuation has no turn"))
             })?;
             return Ok(Some(TurnWork {
                 config,
-                text: latest.input.text.clone(),
-                images: Vec::new(),
-                delivery: None,
-                skip_user_message: true,
                 resume_turn: true,
                 resume_input_turn: latest.accepted_turn.or(Some(turn)),
                 source: latest.input.source.clone(),
@@ -346,104 +403,54 @@ impl Session {
             state.agent_mut(address)?.active_epoch = None;
             return Ok(None);
         };
-        let source = latest.input.source.clone();
-        let persisted_messages = persisted_user_messages(self.events_path(), address, &inputs)?;
-        let (text, skip_user_message, resume_input_turn, message_input_ids) = {
-            let mut prompt_inputs = Vec::new();
-            let mut message_input_ids = Vec::new();
-            for entry in &inputs {
-                match state.input_status(address, &entry.input.command_id)? {
-                    InputStatus::Queued => {
-                        prompt_inputs.push(entry.clone());
-                        message_input_ids.push(entry.input.command_id.clone());
-                    }
-                    InputStatus::Accepted => {
-                        if !persisted_messages.contains(entry) {
-                            prompt_inputs.push(entry.clone());
-                            message_input_ids.push(entry.input.command_id.clone());
-                        }
-                    }
-                    InputStatus::Withdrawn => {
-                        return Err(Error::InvalidEventStream(format!(
-                            "agent '{address}': withdrawn input '{}' remains in its inbox",
-                            entry.input.command_id
-                        )));
-                    }
-                }
+        for entry in &inputs {
+            if state.input_status(address, &entry.input.command_id)? == InputStatus::Withdrawn {
+                return Err(Error::InvalidEventStream(format!(
+                    "agent '{address}': withdrawn input '{}' remains in its inbox",
+                    entry.input.command_id
+                )));
             }
-            if prompt_inputs.is_empty() {
-                let resume_input_turn = inputs.last().and_then(|entry| entry.accepted_turn);
-                if let Some(source_turn) = resume_input_turn {
-                    if let Some(text) = persisted_messages.texts.get(&source_turn) {
-                        (text.clone(), true, Some(source_turn), Vec::new())
-                    } else {
-                        let message_input_ids = inputs
-                            .iter()
-                            .map(|entry| entry.input.command_id.clone())
-                            .collect();
-                        (input_text(&inputs), false, None, message_input_ids)
-                    }
-                } else {
-                    let message_input_ids = inputs
-                        .iter()
-                        .map(|entry| entry.input.command_id.clone())
-                        .collect();
-                    (input_text(&inputs), false, None, message_input_ids)
-                }
-            } else {
-                (input_text(&prompt_inputs), false, None, message_input_ids)
-            }
-        };
-        let images = if skip_user_message {
-            Vec::new()
-        } else {
-            let selected: Vec<_> = inputs
-                .iter()
-                .filter(|entry| message_input_ids.contains(&entry.input.command_id))
-                .collect();
-            if selected.iter().any(|entry| !entry.input.images.is_empty()) {
-                self.validate_image_route(&config)?;
-            }
-            images_for_inputs(selected)
-        };
-        let turn = self.accept(&mut state, address, &inputs, None, &message_input_ids)?;
-        let saved_batch = !skip_user_message && message_input_ids.len() > 1;
-        if saved_batch {
-            let inputs = inputs
-                .iter()
-                .filter(|entry| message_input_ids.contains(&entry.input.command_id));
-            self.append_admitted_messages(address, turn, inputs, false)?;
         }
-        let delivery = if skip_user_message || saved_batch {
-            None
-        } else {
-            inputs
-                .iter()
-                .find(|entry| message_input_ids.contains(&entry.input.command_id))
-                .map(|entry| MessageDelivery {
-                    command_id: entry.input.command_id.clone(),
-                    steering: false,
-                    values: entry.values.clone(),
-                })
-        };
+        let fresh = unwritten_messages(self.events_path(), address, &inputs)?;
+        if fresh.iter().any(|entry| !entry.input.images.is_empty()) {
+            self.validate_image_route(&config)?;
+        }
+        let turn = self.accept(&mut state, address, &inputs, None, &fresh)?;
+        self.publish_locked(
+            &mut state,
+            address,
+            execution,
+            turn,
+            crate::UiEvent::TurnStart { turn },
+        );
+        drop(state);
+        self.log_turn_start(&config, turn);
         Ok(Some(TurnWork {
             config,
-            text,
-            images,
-            delivery,
-            skip_user_message: skip_user_message || saved_batch,
             resume_turn: false,
-            resume_input_turn: if saved_batch {
-                Some(turn)
-            } else {
-                resume_input_turn
-            },
-            source,
+            resume_input_turn: latest.accepted_turn.filter(|_| fresh.is_empty()),
+            source: latest.input.source.clone(),
             skills: input_skills(&inputs),
             reply: None,
             execution,
             turn,
         }))
+    }
+
+    fn log_turn_start(&self, config: &AgentConfig, turn: u64) {
+        if let (Ok(path), Ok(ts)) = (
+            session_log_path(&self.inner.options.data_dir, self.id()),
+            timestamp(),
+        ) {
+            let mut record = LogRecord::new(ts, LogLevel::Info, LogScope::Session);
+            record.kind = "session.turn_start".into();
+            record.message = format!("starting turn {turn}");
+            record.session_id = Some(self.id().into());
+            record.run_id = Some(self.id().into());
+            record.workspace = Some(self.workspace_for(config).display().to_string());
+            record.turn = Some(turn);
+            let _ = BufferedLogWriter::with_flush_every(path, 1).push(record);
+        }
     }
 
     /// Observe eligible input without consuming it. Admission remains at the model boundary.
@@ -480,18 +487,6 @@ impl Session {
             }
             notified.await;
         }
-    }
-
-    pub(crate) fn has_admissible_step_input(
-        &self,
-        address: &str,
-        skill_names: &[String],
-    ) -> Result<bool> {
-        let state = self.inner.state.lock().unwrap();
-        let agent = state.agent(address)?;
-        Ok(agent
-            .admissible_step_input(skill_names, StepWait::Boundary)
-            .is_some())
     }
 
     pub(crate) fn accepted_input_turns(
@@ -552,20 +547,78 @@ impl Session {
         address: &str,
         entries: &[QueuedDelivery],
         turn: Option<u64>,
-        message_input_ids: &[String],
+        fresh: &[&QueuedDelivery],
     ) -> Result<u64> {
-        self.commit(
-            state,
-            Record::InputsAccepted {
-                address: address.into(),
-                input_ids: entries
-                    .iter()
-                    .map(|entry| entry.input.command_id.clone())
-                    .collect(),
-                message_input_ids: message_input_ids.to_vec(),
-                turn,
-            },
-        )
+        let record = Record::InputsAccepted {
+            address: address.into(),
+            input_ids: entries
+                .iter()
+                .map(|entry| entry.input.command_id.clone())
+                .collect(),
+            message_input_ids: fresh
+                .iter()
+                .map(|entry| entry.input.command_id.clone())
+                .collect(),
+            turn,
+        };
+        self.ensure_journal_healthy()?;
+        let mut writer = self.inner.writer.lock().unwrap();
+        let writer = writer
+            .as_mut()
+            .ok_or_else(|| Error::InvalidArgument("session resources are closed".into()))?;
+        let mut payloads = vec![record.payload()?];
+        let ts = timestamp()?;
+        if turn.is_none() {
+            let previous = EventStore::latest_agent_turn(self.events_path(), address)?;
+            payloads.extend(previous_interruption(writer, address, previous, &ts)?);
+        }
+
+        // The acceptance ID names a new Turn. Keep its start and individual
+        // messages behind the same durability barrier, even without a model.
+        let events =
+            writer.append_batch(|id| {
+                let admitted_turn = turn.unwrap_or(id);
+                if turn.is_none() {
+                    payloads.push(EventPayload::TurnStarted {
+                        turn: admitted_turn,
+                        ts: ts.clone(),
+                        conversation: address.into(),
+                    });
+                }
+                payloads.extend(fresh.iter().map(|entry| {
+                    admitted_message(address, admitted_turn, turn.is_some(), entry, &ts)
+                }));
+                Ok(payloads)
+            })?;
+        let (accepted, messages) = events.split_first().expect("batch starts with acceptance");
+        state.turns.observe(accepted, Some(&record));
+        let wake = state.reduce_stored(accepted, record).map_err(|error| {
+            let failure = self.remember_journal_failure(error);
+            writer.changed().notify_waiters();
+            failure
+        })?;
+        debug_assert!(
+            wake.is_empty(),
+            "input admission does not settle delegations"
+        );
+        for event in messages {
+            state.turns.observe(event, None);
+        }
+        Ok(turn.unwrap_or(accepted.id))
+    }
+
+    pub(super) fn executing_turn<'a>(
+        &self,
+        state: &'a State,
+        address: &str,
+        execution: u64,
+        turn: u64,
+    ) -> Result<&'a AgentState> {
+        let agent = self.executing_agent(state, address, execution)?;
+        if agent.active_epoch.is_none() || agent.snapshot.turn != Some(turn) {
+            return Err(Error::ExecutionNotActive(execution));
+        }
+        Ok(agent)
     }
 
     pub(super) fn executing_agent<'a>(
@@ -601,107 +654,184 @@ fn update_model_selection(snapshot: &super::AgentSnapshot) -> Option<AgentConfig
     (config != *active).then_some(config)
 }
 
-fn images_for_inputs<'a>(
-    entries: impl IntoIterator<Item = &'a QueuedDelivery>,
-) -> Vec<crate::execution::InputImage> {
-    let mut images: Vec<_> = entries
-        .into_iter()
-        .flat_map(|entry| entry.input.images.iter().cloned())
-        .collect();
-    images.sort_by_key(|image| image.marker().map_or(usize::MAX, |marker| marker.offset));
-    images
-}
-
-fn input_text(entries: &[QueuedDelivery]) -> String {
-    entries
-        .iter()
-        .map(|entry| {
-            if entry.input.text.trim().is_empty() && !entry.input.images.is_empty() {
-                let markers = (1..=entry.input.images.len())
-                    .map(|index| format!("[Image #{index}]"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                Cow::Owned(markers)
-            } else {
-                Cow::Borrowed(entry.input.text.as_str())
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-#[derive(Default)]
-struct PersistedUserMessages {
-    texts: HashMap<u64, String>,
-    unwritten: HashMap<u64, HashSet<String>>,
-}
-
-impl PersistedUserMessages {
-    fn contains(&self, entry: &QueuedDelivery) -> bool {
-        entry.accepted_turn.is_some_and(|turn| {
-            self.texts.contains_key(&turn)
-                && !self
-                    .unwritten
-                    .get(&turn)
-                    .is_some_and(|commands| commands.contains(&entry.input.command_id))
-        })
-    }
-}
-
-fn persisted_user_messages(
-    events_path: &std::path::Path,
+fn previous_interruption(
+    writer: &EventStore,
     address: &str,
-    inputs: &[QueuedDelivery],
-) -> Result<PersistedUserMessages> {
-    let turns = inputs
-        .iter()
-        .filter_map(|entry| entry.accepted_turn)
-        .collect::<HashSet<_>>();
-    let mut messages = PersistedUserMessages::default();
-    if turns.is_empty() {
-        return Ok(messages);
+    previous: Option<u64>,
+    ts: &str,
+) -> Result<Option<EventPayload>> {
+    let Some(turn) = previous else {
+        return Ok(None);
+    };
+    if writer.turn_terminal(address, turn)?.0 {
+        return Ok(None);
     }
-    EventStore::visit_after_path(events_path, 0, |event| {
-        match event.payload {
-            EventPayload::Unknown(ref value)
-                if value["record"]["operation"] == "inputs_accepted"
-                    && value["record"]["address"] == address =>
+    Ok(Some(EventPayload::TurnInterrupted {
+        turn,
+        ts: ts.into(),
+        conversation: address.into(),
+        partial_reply: None,
+        reason: "resume_before_new_turn".into(),
+    }))
+}
+
+fn admitted_message(
+    address: &str,
+    turn: u64,
+    steering: bool,
+    entry: &QueuedDelivery,
+    ts: &str,
+) -> EventPayload {
+    let mut images = entry.input.images.clone();
+    images.sort_by_key(|image| image.marker().map_or(usize::MAX, |marker| marker.offset));
+    EventPayload::MessageUser {
+        turn,
+        ts: ts.into(),
+        conversation: address.into(),
+        text: input_text(&entry.input),
+        source: entry.input.source.clone(),
+        delivery: MessageDelivery {
+            command_id: entry.input.command_id.clone(),
+            steering,
+            values: entry.values.clone(),
+        },
+        images,
+    }
+}
+
+/// Only unpaired message identities survive the writable open's replay.
+/// Command IDs and admission Turn IDs are both Session-wide.
+#[derive(Default)]
+pub(super) struct PendingAdmissions {
+    messages: HashMap<String, (u64, bool)>,
+}
+
+impl PendingAdmissions {
+    pub(super) fn observe(&mut self, event: &crate::event::StoredEvent) {
+        match &event.payload {
+            EventPayload::Unknown(value)
+                if value["kind"] == "runtime.operation"
+                    && value["record"]["operation"] == "inputs_accepted" =>
             {
-                if let Some(Record::InputsAccepted {
-                    turn,
-                    message_input_ids,
-                    ..
-                }) = Record::from_event(&event)?
-                {
-                    let turn = turn.unwrap_or(event.id);
-                    if turns.contains(&turn) {
-                        messages
-                            .unwritten
-                            .entry(turn)
-                            .or_default()
-                            .extend(message_input_ids);
+                let record = &value["record"];
+                let turn = record["turn"].as_u64();
+                if let Some(ids) = record["message_input_ids"].as_array() {
+                    for id in ids.iter().filter_map(|id| id.as_str()) {
+                        self.messages
+                            .insert(id.into(), (turn.unwrap_or(event.id), turn.is_some()));
                     }
                 }
             }
-            EventPayload::MessageUser {
-                conversation,
-                turn,
-                text,
-                delivery,
-                ..
-            } if conversation == address && turns.contains(&turn) => {
-                messages.texts.insert(turn, text);
-                if let Some(delivery) = delivery
-                    && let Some(commands) = messages.unwritten.get_mut(&turn)
-                {
-                    commands.remove(&delivery.command_id);
-                }
+            EventPayload::MessageUser { turn, delivery, .. }
+                if self
+                    .messages
+                    .get(&delivery.command_id)
+                    .is_some_and(|(id, _)| id == turn) =>
+            {
+                self.messages.remove(&delivery.command_id);
             }
             _ => {}
         }
+    }
+
+    pub(super) fn recover(
+        self,
+        path: &std::path::Path,
+        writer: &mut EventStore,
+        state: &mut State,
+    ) -> Result<()> {
+        if self.messages.is_empty() {
+            return Ok(());
+        }
+        for (address, agent) in &state.agents {
+            // Ordinary retries re-admit their inputs. A continuing Turn bypasses
+            // that boundary and needs its missing messages before any new work.
+            if agent.waiting_for.is_none() && !agent.has_resumable_work(&state.turns) {
+                continue;
+            }
+            let Some(turn) = agent.snapshot.turn else {
+                continue;
+            };
+            let mut missing = agent
+                .accepted
+                .iter()
+                .filter_map(|entry| {
+                    let &(admitted, steering) = self.messages.get(&entry.input.command_id)?;
+                    (admitted == turn && entry.accepted_turn == Some(turn))
+                        .then_some((entry, steering))
+                })
+                .peekable();
+            if missing.peek().is_none() {
+                continue;
+            }
+            let ts = timestamp()?;
+            let mut payloads = Vec::new();
+            let previous = EventStore::latest_agent_turn(path, address)?;
+            if previous != Some(turn) {
+                payloads.extend(previous_interruption(writer, address, previous, &ts)?);
+                payloads.push(EventPayload::TurnStarted {
+                    turn,
+                    ts: ts.clone(),
+                    conversation: address.clone(),
+                });
+            }
+            payloads
+                .extend(missing.map(|(entry, steering)| {
+                    admitted_message(address, turn, steering, entry, &ts)
+                }));
+            for event in writer.append_batch(|_| Ok(payloads))? {
+                state.turns.observe(&event, None);
+            }
+        }
         Ok(())
-    })?;
-    Ok(messages)
+    }
+}
+
+fn input_text(input: &Input) -> String {
+    if input.text.trim().is_empty() && !input.images.is_empty() {
+        (1..=input.images.len())
+            .map(|index| format!("[Image #{index}]"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        input.text.clone()
+    }
+}
+
+// An interrupted write may have committed only a prefix of a batch. A retry
+// can also split an assignment and its steering across separate boundaries.
+// Match each delivery to its original Turn, even when the text is identical.
+fn unwritten_messages<'a>(
+    events_path: &std::path::Path,
+    address: &str,
+    inputs: &'a [QueuedDelivery],
+) -> Result<Vec<&'a QueuedDelivery>> {
+    let mut missing = inputs
+        .iter()
+        .filter_map(|entry| Some((entry.input.command_id.as_str(), entry.accepted_turn?)))
+        .collect::<HashMap<_, _>>();
+    if let Some(first) = missing.values().min().copied() {
+        EventStore::visit_committed(events_path, first, |event| {
+            if let EventPayload::MessageUser {
+                conversation,
+                turn,
+                delivery,
+                ..
+            } = event.payload
+                && conversation == address
+                && missing.get(delivery.command_id.as_str()) == Some(&turn)
+            {
+                missing.remove(delivery.command_id.as_str());
+            }
+            Ok(!missing.is_empty())
+        })?;
+    }
+    Ok(inputs
+        .iter()
+        .filter(|entry| {
+            entry.accepted_turn.is_none() || missing.contains_key(entry.input.command_id.as_str())
+        })
+        .collect())
 }
 
 fn input_skills(entries: &[QueuedDelivery]) -> Vec<String> {
@@ -709,4 +839,353 @@ fn input_skills(entries: &[QueuedDelivery]) -> Vec<String> {
         .iter()
         .filter_map(|entry| entry.input.bootstrap_skill.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Activation, SessionOptions};
+
+    async fn open_session(root: &std::path::Path) -> (Session, SessionOptions) {
+        let mut options =
+            SessionOptions::new(root, root.join("data"), crate::config::test_config());
+        let session = Session::open(options.clone()).await.unwrap();
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        options.session_id = Some(session.id().into());
+        (session, options)
+    }
+
+    fn enqueue(session: &Session, id: &str, source: InputSource) {
+        session
+            .send(Input {
+                activation: Activation::Enqueue,
+                source,
+                ..Input::new(id, "main", "same text")
+            })
+            .unwrap();
+    }
+
+    // Take only the admission boundary, without starting a model worker.
+    fn begin_execution(session: &Session) -> u64 {
+        let mut state = session.inner.state.lock().unwrap();
+        session.resume(&mut state, "main", None).unwrap();
+        let epoch = session
+            .commit(
+                &mut state,
+                Record::ExecutionStarted {
+                    external_harness: false,
+                    address: "main".into(),
+                },
+            )
+            .unwrap();
+        state.agent_mut("main").unwrap().active_epoch = Some(epoch);
+        epoch
+    }
+
+    #[tokio::test]
+    async fn admission_and_steering_are_durable_before_any_model_step() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, options) = open_session(root.path()).await;
+        enqueue(&session, "original", InputSource::User);
+        let epoch = begin_execution(&session);
+        let work = session.accept_turn("main", epoch).unwrap().unwrap();
+        let host = InputSource::Host("fixture".into());
+        enqueue(&session, "second", host.clone());
+        enqueue(&session, "third", host.clone());
+        let boundary = session
+            .prepare_step_boundary("main", epoch, work.turn, true, None)
+            .unwrap();
+        assert_eq!(boundary.admission.unwrap().source, host);
+        let continued = session.accept_turn("main", epoch).unwrap().unwrap();
+        assert!(continued.resume_turn);
+        assert_eq!(continued.turn, work.turn);
+        drop(session);
+
+        // The original input and the steering are re-admitted at different
+        // boundaries. Neither should acquire a second message in history.
+        let session = Session::open(options).await.unwrap();
+        assert_eq!(
+            session.agent("main").unwrap().status,
+            AgentStatus::Interrupted
+        );
+        let epoch = begin_execution(&session);
+        let retried = session.accept_turn("main", epoch).unwrap().unwrap();
+        assert_ne!(retried.turn, work.turn);
+        assert_eq!(retried.resume_input_turn, Some(work.turn));
+        let boundary = session
+            .prepare_step_boundary("main", epoch, retried.turn, true, None)
+            .unwrap();
+        assert_eq!(boundary.admission.unwrap().source, host);
+        let events = session.events(0, 128).unwrap();
+        let mut started = Vec::new();
+        let mut interrupted = Vec::new();
+        let mut messages = Vec::new();
+        for event in &events {
+            match &event.payload {
+                EventPayload::TurnStarted { turn, .. } => started.push(*turn),
+                EventPayload::TurnInterrupted { turn, .. } => interrupted.push(*turn),
+                EventPayload::MessageUser {
+                    turn,
+                    text,
+                    source,
+                    delivery,
+                    ..
+                } => {
+                    assert_eq!(started.last(), Some(turn));
+                    assert_eq!(text, "same text");
+                    messages.push((delivery.command_id.as_str(), delivery.steering, source));
+                }
+                EventPayload::ModelResponse { .. } => panic!("unexpected model response"),
+                _ => {}
+            }
+        }
+        assert_eq!(started, [work.turn, retried.turn]);
+        assert_eq!(interrupted, [work.turn]);
+        assert_eq!(
+            messages,
+            [
+                ("original", false, &InputSource::User),
+                ("second", true, &host),
+                ("third", true, &host),
+            ]
+        );
+        session.close().await.unwrap();
+    }
+
+    fn tear_last_message(path: &std::path::Path) {
+        let journal = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        // Leave the admission intact but tear the last message before its newline.
+        journal
+            .set_len(journal.metadata().unwrap().len() - 1)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopening_repairs_only_the_missing_reply_on_a_continuing_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, options) = open_session(root.path()).await;
+        session
+            .create_agent("peer-create", "peer", AgentConfig::default())
+            .unwrap();
+        session
+            .send(Input {
+                activation: Activation::Enqueue,
+                ..Input::new("peer-task", "peer", "same text")
+            })
+            .unwrap();
+        enqueue(&session, "original", InputSource::User);
+        let epoch = begin_execution(&session);
+        let turn = session.accept_turn("main", epoch).unwrap().unwrap().turn;
+        for id in ["reply-a", "reply-b"] {
+            let question = serde_json::from_value(serde_json::json!({
+                "question":"Which option?", "options":["same text"], "if_unanswered":"wait"
+            }))
+            .unwrap();
+            session
+                .request_question("main", epoch, turn, id, question, "")
+                .unwrap();
+            let request = session.agent("main").unwrap().questions[0].id.clone();
+            session
+                .reply_question(id, "main", &request, "same text")
+                .unwrap();
+        }
+        session
+            .prepare_step_boundary("main", epoch, turn, false, None)
+            .unwrap();
+        let path = session.events_path().to_owned();
+        drop(session);
+        tear_last_message(&path);
+
+        // A later Agent's admission must not replace the missing main reply.
+        let mut writer = EventStore::open(&path).unwrap();
+        for record in [
+            Record::ExecutionStarted {
+                external_harness: false,
+                address: "peer".into(),
+            },
+            Record::InputsAccepted {
+                address: "peer".into(),
+                input_ids: vec!["peer-task".into()],
+                message_input_ids: vec!["peer-task".into()],
+                turn: None,
+            },
+        ] {
+            writer.append(record.payload().unwrap()).unwrap();
+        }
+        drop(writer);
+
+        let session = Session::open(options.clone()).await.unwrap();
+        let repaired = session.events(turn, 64).unwrap();
+        assert!(matches!(&repaired.last().unwrap().payload,
+            EventPayload::MessageUser { conversation, turn: owner, delivery, .. }
+                if conversation == "main" && *owner == turn
+                    && delivery.command_id == "reply-b" && delivery.steering
+        ));
+        drop(session);
+        let session = Session::open(options).await.unwrap();
+        assert_eq!(session.events(turn, 64).unwrap(), repaired);
+        let epoch = begin_execution(&session);
+        let work = session.accept_turn("main", epoch).unwrap().unwrap();
+        assert!(work.resume_turn);
+        assert_eq!(work.turn, turn);
+        let events = session.events(0, 128).unwrap();
+        let mut admissions = 0;
+        let mut starts = 0;
+        let mut messages = Vec::new();
+        for event in &events {
+            if matches!(Record::from_event(event).unwrap(),
+                Some(Record::InputsAccepted { address, .. }) if address == "main")
+            {
+                admissions += 1;
+            }
+            match &event.payload {
+                EventPayload::TurnStarted { turn: id, .. } if *id == turn => starts += 1,
+                EventPayload::MessageUser {
+                    turn: id, delivery, ..
+                } => {
+                    assert_eq!(*id, turn);
+                    messages.push((delivery.command_id.as_str(), delivery.steering));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((admissions, starts), (2, 1));
+        assert_eq!(
+            messages,
+            [("original", false), ("reply-a", true), ("reply-b", true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_only_withdraws_committed_deliveries_after_a_torn_readmission() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, options) = open_session(root.path()).await;
+        let admit = |session: &Session| {
+            let epoch = begin_execution(session);
+            session.accept_turn("main", epoch).unwrap().unwrap().turn
+        };
+        enqueue(&session, "earlier", InputSource::User);
+        let earlier = admit(&session);
+        drop(session);
+
+        let session = Session::open(options.clone()).await.unwrap();
+        for id in ["before", "target", "after", "torn"] {
+            enqueue(&session, id, InputSource::User);
+        }
+        let turn = admit(&session);
+        assert_ne!(earlier, turn);
+        let messages_after = |session: &Session, turn| {
+            session
+                .events(turn, 16)
+                .unwrap()
+                .into_iter()
+                .filter_map(|event| match event.payload {
+                    EventPayload::MessageUser { delivery, .. } => {
+                        Some((event.id, delivery.command_id))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let messages = messages_after(&session, turn);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["before", "target", "after", "torn"]
+        );
+        let target = messages[1].0;
+        let path = session.events_path().to_owned();
+        drop(session);
+
+        tear_last_message(&path);
+        let session = Session::open(options.clone()).await.unwrap();
+        enqueue(&session, "queued", InputSource::User);
+        assert!(
+            session
+                .rewind_message("files", "main", target, "same text", true)
+                .is_err()
+        );
+        session
+            .rewind_message("rewind", "main", target, "same text", false)
+            .unwrap();
+        drop(session);
+
+        let session = Session::open(options).await.unwrap();
+        for id in ["earlier", "before", "torn"] {
+            assert_eq!(
+                InputStatus::Accepted,
+                session.input_status("main", id).unwrap()
+            );
+        }
+        for id in ["target", "after"] {
+            assert_eq!(
+                InputStatus::Withdrawn,
+                session.input_status("main", id).unwrap()
+            );
+        }
+        assert_eq!(
+            InputStatus::Queued,
+            session.input_status("main", "queued").unwrap()
+        );
+        assert!(
+            session
+                .rewind_message("again", "main", target, "same text", false)
+                .is_err()
+        );
+
+        let resumed = admit(&session);
+        assert_ne!(resumed, turn);
+        let messages = messages_after(&session, resumed);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["torn", "queued"]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_admission_leaves_the_entire_batch_queued() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, options) = open_session(root.path()).await;
+        enqueue(&session, "first", InputSource::User);
+        enqueue(&session, "second", InputSource::User);
+        let epoch = begin_execution(&session);
+        session
+            .inner
+            .writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .fail_next_write_for_test();
+        assert!(session.accept_turn("main", epoch).is_err());
+        assert_eq!(session.pending_inputs("main").unwrap().len(), 2);
+        assert!(session.close().await.is_err());
+
+        let session = Session::open(options).await.unwrap();
+        assert_eq!(session.pending_inputs("main").unwrap().len(), 2);
+        assert_eq!(session.agent("main").unwrap().turn, None);
+        let epoch = begin_execution(&session);
+        let work = session.accept_turn("main", epoch).unwrap().unwrap();
+        let events = session.events(work.turn, 8).unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            &events[0].payload,
+            EventPayload::TurnStarted { turn, .. } if *turn == work.turn
+        ));
+        for (event, id) in events[1..].iter().zip(["first", "second"]) {
+            assert!(matches!(
+                &event.payload,
+                EventPayload::MessageUser { turn, delivery, .. }
+                    if *turn == work.turn && delivery.command_id == id && !delivery.steering
+            ));
+        }
+        session.close().await.unwrap();
+    }
 }

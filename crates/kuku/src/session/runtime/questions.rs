@@ -1,9 +1,10 @@
-//! Only a text boundary with an unresolved required choice can pause a Turn.
+//! Question resolution and queued replies that can activate an Agent.
 //! The host owns timers. Resolution, extension and cancellation share the Session writer.
 
-use super::record::{AgentState, Record, State};
+use super::record::{AgentState, InputWait, Record, State};
 use super::{
-    AgentStatus, IfUnanswered, Input, InputSource, QuestionRequest, Receipt, Session, ensure_open,
+    Activation, AgentStatus, IfUnanswered, Input, InputSource, InputTiming, QuestionRequest,
+    Receipt, Session, SessionOptions, ensure_open,
 };
 use crate::tool::ToolResultEnvelope;
 use crate::{Error, Result};
@@ -21,9 +22,7 @@ pub(crate) struct AskUser {
 
 pub(crate) enum TextBoundary {
     Finish,
-    Continue,
-    WaitForDelegation,
-    Paused,
+    Wait(Option<super::Admission>),
 }
 
 impl AgentState {
@@ -34,33 +33,54 @@ impl AgentState {
             .find(|question| question.id == id)
     }
 
-    // Resolution and its wake intent are one durable delivery. Nothing here
-    // authorizes resuming a stopped or interrupted execution, or bypassing a
-    // permission request. A worker accepts all eligible replies at its boundary.
-    fn pending_question_wake(&self) -> Option<&Receipt> {
-        if !matches!(
-            self.snapshot.status,
-            AgentStatus::Idle | AgentStatus::Waiting
-        ) || self.active_epoch.is_some()
-            || self.snapshot.permission.is_some()
-            || self.snapshot.job_needing_review().is_some()
+    // The delivery that requests activation must itself satisfy the current wait.
+    // An offline view has no bindings for Agents that require an external Harness.
+    pub(super) fn pending_wake(&self, options: Option<&SessionOptions>) -> Option<&Receipt> {
+        let snapshot = &self.snapshot;
+        let wait = match snapshot.status {
+            AgentStatus::Idle => None,
+            AgentStatus::Waiting => Some(self.waiting_for.as_ref()?),
+            AgentStatus::Running | AgentStatus::Stopped | AgentStatus::Interrupted => return None,
+        };
+        if self.active_epoch.is_some()
+            || snapshot.permission.is_some()
+            || snapshot.resume_blocked
+            || snapshot.job_needing_review().is_some()
+            || self.external_harness
+                && options.is_none_or(|options| !options.harnesses.contains_key(&snapshot.address))
         {
             return None;
         }
         self.inbox.iter().find_map(|entry| {
-            (entry.accepted_turn.is_none()
-                && entry.input.activation == super::Activation::Wake
-                && entry.input.source.is_question_resolution())
-            .then_some(&entry.receipt)
+            let input = &entry.input;
+            if entry.accepted_turn.is_some()
+                || input.activation != Activation::Wake
+                || input.timing != InputTiming::NextStep
+                || wait.is_some_and(|wait| !wait.admits(&input.source))
+            {
+                return None;
+            }
+            let ready = match &input.source {
+                InputSource::Result { agent, request, .. } => {
+                    // Question waits allow independent work. The reply must
+                    // still belong to an outstanding request of this Turn.
+                    wait.is_some() && snapshot.pending_delegations.get(request) == Some(agent)
+                }
+                source => source.is_question_resolution(),
+            };
+            ready.then_some(&entry.receipt)
         })
     }
 }
 
 impl State {
-    pub(super) fn pending_question_wakes(&self) -> Vec<Receipt> {
+    pub(super) fn pending_wakes(&self, options: Option<&SessionOptions>) -> Vec<Receipt> {
+        if self.closing || self.closed {
+            return Vec::new();
+        }
         self.agents
             .values()
-            .filter_map(AgentState::pending_question_wake)
+            .filter_map(|agent| agent.pending_wake(options))
             .cloned()
             .collect()
     }
@@ -110,10 +130,7 @@ impl Session {
             ));
         }
         let mut state = self.inner.state.lock().unwrap();
-        let agent = self.executing_agent(&state, address, execution)?;
-        if agent.snapshot.turn != Some(turn) {
-            return Err(Error::ExecutionNotActive(execution));
-        }
+        let agent = self.executing_turn(&state, address, execution, turn)?;
         // Optional questions from previous assignments must never exhaust the
         // slots for choices that block the current task.
         let optional = if_unanswered == IfUnanswered::Skip;
@@ -171,10 +188,7 @@ impl Session {
         skills: &[String],
     ) -> Result<TextBoundary> {
         let mut state = self.inner.state.lock().unwrap();
-        let agent = self.executing_agent(&state, address, execution)?;
-        if agent.snapshot.turn != Some(turn) {
-            return Err(Error::ExecutionNotActive(execution));
-        }
+        let agent = self.executing_turn(&state, address, execution, turn)?;
         // Only a required decision can make this text provisional. An optional
         // reply that arrived in flight wakes its own Turn after delivery, so
         // its acknowledgement cannot replace the result owed to a delegator.
@@ -193,44 +207,37 @@ impl Session {
             .iter()
             .any(|q| q.if_unanswered != IfUnanswered::Skip)
         {
-            if agent
-                .admissible_step_input(skills, super::StepWait::Boundary)
-                .is_some()
-            {
-                return Ok(TextBoundary::Continue);
-            }
-            self.commit(
-                &mut state,
-                Record::QuestionWaiting {
-                    address: address.into(),
-                    turn,
-                },
-            )?;
-            state.agent_mut(address)?.active_epoch = None;
-            return Ok(TextBoundary::Paused);
-        }
-        if !agent.snapshot.pending_delegations.is_empty() {
-            return Ok(TextBoundary::WaitForDelegation);
+            let input =
+                self.admit_or_pause(&mut state, address, turn, Some(skills), InputWait::Question)?;
+            return Ok(TextBoundary::Wait(input));
         }
         Ok(TextBoundary::Finish)
     }
 
-    /// After reopening, find replies or deadline assumptions delivered just
-    /// before a crash but still awaiting activation. At most one per Agent.
-    pub fn pending_question_wakes(&self) -> Vec<Receipt> {
-        self.inner.state.lock().unwrap().pending_question_wakes()
+    /// Find queued question resolutions and matching delegation results ready
+    /// for activation, including after reopen. Returns at most one per Agent.
+    pub fn pending_wakes(&self) -> Vec<Receipt> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .pending_wakes(Some(&self.inner.options))
     }
 
-    /// Activate one queued resolution after the host obtains execution capacity.
-    /// A stale receipt cannot activate a different delivery or override a stop.
-    pub fn wake_question_reply(&self, receipt: &Receipt) -> Result<bool> {
+    /// Recheck a queued reply after the host obtains execution capacity.
+    /// Returns false if the receipt is stale or the Agent cannot run.
+    pub fn wake_input(&self, receipt: &Receipt) -> Result<bool> {
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
-        if state.agent(&receipt.agent)?.pending_question_wake() != Some(receipt) {
+        let pending = state
+            .agents
+            .get(&receipt.agent)
+            .and_then(|agent| agent.pending_wake(Some(&self.inner.options)));
+        if pending != Some(receipt) {
             return Ok(false);
         }
         self.schedule_locked(&mut state, &receipt.agent)?;
-        Ok(true)
+        Ok(state.agent(&receipt.agent)?.active_epoch.is_some())
     }
 
     /// Return (agent, request ID, Unix deadline in milliseconds) for host timers.

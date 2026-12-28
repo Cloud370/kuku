@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::event::{EventPayload, ModelStopReason};
 use crate::provider::types::ProviderToolCall;
 
-use super::types::{PendingRun, PendingStep};
+use super::types::TurnState;
 
 const MAX_TOOL_ARGUMENT_RETRIES: u8 = 5;
 
@@ -152,18 +152,19 @@ pub(super) fn stop_reason(
     }
 }
 
-pub(super) fn can_regenerate(pending: &PendingRun) -> bool {
-    pending.query.runtime_execution.is_some()
-        && pending.query.runtime_limits.retry_transient_provider_errors
+pub(super) fn can_regenerate(pending: &TurnState) -> bool {
+    pending
+        .session
+        .inner
+        .options
+        .limits
+        .retry_transient_provider_errors
         && pending.tool_argument_retries < MAX_TOOL_ARGUMENT_RETRIES
-        && !super::budget::exhausted(&pending.query)
+        && !pending.session.inner.model_budget.exhausted()
 }
 
-pub(super) fn regenerate(mut pending: PendingRun, request_id: &str) -> crate::Result<PendingStep> {
-    let execution = pending
-        .query
-        .runtime_execution
-        .expect("Session owns regeneration");
+pub(super) fn record_regeneration(pending: &mut TurnState, request_id: &str) -> crate::Result<()> {
+    let execution = pending.execution;
     let failed_attempt = pending.tool_argument_retries + 1;
     let operation = EventPayload::Unknown(serde_json::json!({
         "kind":"runtime.model_retry", "ts": super::helpers::now_timestamp()?,
@@ -174,17 +175,11 @@ pub(super) fn regenerate(mut pending: PendingRun, request_id: &str) -> crate::Re
         "recovery":"regenerate_tool_arguments", "provider_stop_reason":"tool_use",
         "message":"Regenerating the model response after invalid tool arguments. The batch was discarded before execution.",
     }));
-    super::provider::runtime_session(&pending, execution)?.commit_model_facts(
-        pending.conversation.as_str(),
-        execution,
-        [operation],
-    )?;
+    pending
+        .session
+        .commit_model_facts(pending.conversation.as_str(), execution, [operation])?;
     pending.tool_argument_retries = failed_attempt;
-    Ok(PendingStep::Pending {
-        pending: Box::new(pending),
-        slot: None,
-        event: None,
-    })
+    Ok(())
 }
 
 pub(super) fn resumed_tool_argument_retries(
@@ -199,11 +194,7 @@ pub(super) fn resumed_tool_argument_retries(
                 turn: recorded_turn,
                 conversation,
                 ..
-            } if *recorded_turn == turn
-                && conversation
-                    .as_deref()
-                    .map_or(agent == "main", |owner| owner == agent) =>
-            {
+            } if *recorded_turn == turn && conversation == agent => {
                 break;
             }
             EventPayload::Unknown(value)
@@ -239,7 +230,7 @@ mod tests {
             payload: EventPayload::ToolCall {
                 turn: 7,
                 ts: String::new(),
-                conversation: Some("main".into()),
+                conversation: "main".into(),
                 tool_call_id: "read".into(),
                 request_id: "req_2".into(),
                 index: 0,

@@ -6,7 +6,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::Result;
 use crate::event::store::Replay;
-use crate::event::{EventPayload, EventStore, StoredEvent};
+use crate::event::{EventPayload, EventStore, ModelStopReason, StoredEvent};
 
 use super::record::Record;
 use super::{
@@ -22,6 +22,16 @@ pub struct TurnIndex {
     by_agent: HashMap<String, Vec<IndexedTurn>>,
     summaries: HashMap<u64, (u64, TurnSummary)>,
     cache: HashMap<String, CacheHistory>,
+    // At most one started but unsettled Turn per Agent. The transcript's
+    // terminal event can survive a crash before the runtime settlement.
+    unsettled: HashMap<String, (u64, TurnProgress)>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) enum TurnProgress {
+    Started { model_interruption: Option<String> },
+    Cancelled,
+    Interrupted(String),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -61,6 +71,20 @@ pub struct HistoryPoint {
 }
 
 impl TurnIndex {
+    pub(super) fn progress(&self, address: &str, turn: u64) -> Option<&TurnProgress> {
+        let (id, progress) = self.unsettled.get(address)?;
+        (*id == turn).then_some(progress)
+    }
+
+    fn progress_mut(&mut self, address: &str, turn: u64) -> Option<&mut TurnProgress> {
+        let (id, progress) = self.unsettled.get_mut(address)?;
+        (*id == turn).then_some(progress)
+    }
+
+    pub(super) fn end_event_id(&self, address: &str, turn: u64) -> Option<u64> {
+        Some(self.indexed(address, turn)?.1.end.as_ref()?.event_id)
+    }
+
     /// Rebuild the Turn index and its source cursor without acquiring a runtime writer.
     pub fn read(events_path: &Path) -> Result<(Self, u64)> {
         let mut index = Self::default();
@@ -191,6 +215,7 @@ impl TurnIndex {
                 turn: None,
                 ..
             }) => {
+                self.unsettled.remove(address);
                 self.by_agent
                     .entry(address.clone())
                     .or_default()
@@ -212,14 +237,21 @@ impl TurnIndex {
                 status,
                 ..
             }) => {
+                if self.progress(address, *turn).is_some() {
+                    self.unsettled.remove(address);
+                }
                 self.finish(address, *turn, event, usage, Some(*status));
             }
             Some(Record::AgentStopped {
                 address,
                 interruption: Some(stopped),
+                cleanup_pending,
                 ..
             }) => {
                 if let Some(turn) = stopped.turn {
+                    if !cleanup_pending && self.progress(address, turn).is_some() {
+                        self.unsettled.remove(address);
+                    }
                     self.finish(address, turn, event, &stopped.usage, None);
                 }
             }
@@ -235,6 +267,38 @@ impl TurnIndex {
                     self.preview(conversation, *turn, text);
                 }
                 match &event.payload {
+                    EventPayload::TurnStarted {
+                        conversation, turn, ..
+                    } => {
+                        self.unsettled.insert(
+                            conversation.clone(),
+                            (
+                                *turn,
+                                TurnProgress::Started {
+                                    model_interruption: None,
+                                },
+                            ),
+                        );
+                    }
+                    EventPayload::TurnCancelled {
+                        conversation, turn, ..
+                    }
+                    | EventPayload::TurnInterrupted {
+                        conversation, turn, ..
+                    } => {
+                        // A retry can close the preceding transcript after a new
+                        // admission. Never settle the new Turn on its behalf.
+                        if let Some(progress @ TurnProgress::Started { .. }) =
+                            self.progress_mut(conversation, *turn)
+                        {
+                            *progress = match &event.payload {
+                                EventPayload::TurnInterrupted { reason, .. } => {
+                                    TurnProgress::Interrupted(reason.clone())
+                                }
+                                _ => TurnProgress::Cancelled,
+                            };
+                        }
+                    }
                     EventPayload::Unknown(value) => match value["kind"].as_str() {
                         Some("runtime.step_prepared") => self.observe_prepared(value),
                         Some("runtime.model_dispatched") => {
@@ -247,9 +311,20 @@ impl TurnIndex {
                         _ => {}
                     },
                     EventPayload::ModelResponse {
-                        conversation, turn, ..
+                        conversation,
+                        turn,
+                        stop_reason,
+                        ..
                     } => {
                         self.promote_route(conversation, *turn);
+                        if !matches!(
+                            stop_reason,
+                            ModelStopReason::EndTurn | ModelStopReason::ToolUse
+                        ) && let Some(TurnProgress::Started { model_interruption }) =
+                            self.progress_mut(conversation, *turn)
+                        {
+                            *model_interruption = Some(stop_reason.wire_value().to_owned());
+                        }
                     }
                     _ => {}
                 }
@@ -257,9 +332,7 @@ impl TurnIndex {
                     conversation, turn, ..
                 } = &event.payload
                 {
-                    let pending = self
-                        .by_agent
-                        .get_mut(conversation.as_deref().unwrap_or("main"));
+                    let pending = self.by_agent.get_mut(conversation.as_str());
                     if let Some(index) = pending
                         .and_then(|turns| turns.last_mut())
                         .filter(|index| index.id == *turn && index.end.is_none())
@@ -290,11 +363,11 @@ impl TurnIndex {
                 Some(serde_json::Value::Null) => Some(None),
                 _ => None,
             };
-            ModelRequestRoute::new(
+            ModelRequestRoute::from_endpoint_hash(
                 value["connection"].as_str()?,
                 value["model"].as_str()?,
                 value["protocol"].as_str()?.parse().ok()?,
-                value["url"].as_str()?,
+                value["endpoint_hash"].as_str()?.to_owned(),
                 service_tier,
             )
         })();
@@ -416,7 +489,8 @@ mod tests {
                 .append(EventPayload::Unknown(json!({
                     "kind": "runtime.step_prepared", "agent": agent, "turn": turn,
                     "connection": "gateway", "model": model, "protocol": "openai-responses",
-                    "url": "http://fixture/v1/responses", "settings": {"service_tier": tier}
+                    "url": "http://fixture/v1/responses", "settings": {"service_tier": tier},
+                    "endpoint_hash": crate::config::request_url_hash("http://fixture/v1/responses")
                 })))
                 .unwrap();
             store
@@ -427,7 +501,7 @@ mod tests {
                     request_id: "req_1".into(),
                     text: "Hello".into(),
                     thinking: None,
-                    stop_reason: None,
+                    stop_reason: crate::event::ModelStopReason::EndTurn,
                     input_tokens_total: None,
                     output_tokens_total: None,
                 })
@@ -441,7 +515,8 @@ mod tests {
             .append(EventPayload::Unknown(json!({
                 "kind": "runtime.step_prepared", "agent": "main", "turn": next,
                 "connection": "gateway", "model": "never returned", "protocol": "openai-responses",
-                "url": "http://fixture/v1/responses"
+                "url": "http://fixture/v1/responses",
+                "endpoint_hash": crate::config::request_url_hash("http://fixture/v1/responses")
             })))
             .unwrap();
         finish(&mut store, 6, "main", next, UsageTotals::default());

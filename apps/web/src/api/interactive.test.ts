@@ -85,7 +85,7 @@ describe("shared interactive protocol", () => {
     });
   });
 
-  it("reads fragmented observations and replaces the transient text with one durable entry", async () => {
+  it("reads fragmented observations and keeps one durable reply and its Turn summary", async () => {
     const ndjson = fixture.observation.map((frame) => JSON.stringify(frame)).join("\n");
     const encoded = new TextEncoder().encode(ndjson);
     const stream = new ReadableStream<Uint8Array>({
@@ -108,7 +108,8 @@ describe("shared interactive protocol", () => {
     expect(mockFetch.mock.calls[0]?.[0]).toBe(
       "/sessions/fixture/observe?workspace=%2Fwork%2Fkuku&agent=main&after=18",
     );
-    expect(view.entries.map(({ id }) => id)).toEqual([8, 15, 18, 22]);
+    expect(view.entries.map(({ id }) => id)).toEqual([8, 15, 18, 22, 24]);
+    expect(view.turnBarrier).toBe(24);
     expect(view.preview).toBeNull();
 
     const latePreview = fixture.observation[0];

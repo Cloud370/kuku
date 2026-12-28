@@ -16,7 +16,10 @@ pub fn conversation_events<'a>(
     events
         .iter()
         .filter(|event| {
-            event_conversation(event).is_none_or(|conversation| conversation == address.as_str())
+            event
+                .payload
+                .agent_address()
+                .is_none_or(|conversation| conversation == address.as_str())
         })
         .collect()
 }
@@ -26,14 +29,10 @@ pub fn active_turn(events: &[StoredEvent], address: &ConversationAddress) -> Opt
     let mut started_turns = Vec::new();
 
     for event in conversation_events(events, address) {
-        match &event.payload {
-            EventPayload::TurnStarted { turn, .. } => started_turns.push(*turn),
-            EventPayload::TurnCompleted { turn, .. }
-            | EventPayload::TurnCancelled { turn, .. }
-            | EventPayload::TurnInterrupted { turn, .. } => {
-                terminal_turns.insert(*turn);
-            }
-            _ => {}
+        if let EventPayload::TurnStarted { turn, .. } = &event.payload {
+            started_turns.push(*turn);
+        } else if let Some((_, turn)) = event.payload.terminal_turn() {
+            terminal_turns.insert(turn);
         }
     }
 
@@ -42,31 +41,6 @@ pub fn active_turn(events: &[StoredEvent], address: &ConversationAddress) -> Opt
         .rev()
         .find(|turn| !terminal_turns.contains(turn))
         .map(|turn| TurnState { turn })
-}
-
-fn event_conversation(event: &StoredEvent) -> Option<&str> {
-    match &event.payload {
-        EventPayload::ToolCall { conversation, .. }
-        | EventPayload::ToolResult { conversation, .. } => conversation.as_deref(),
-        EventPayload::PromptSnapshot { conversation, .. }
-        | EventPayload::MessageUser { conversation, .. }
-        | EventPayload::MessageAssistant { conversation, .. }
-        | EventPayload::TurnStarted { conversation, .. }
-        | EventPayload::TurnCompleted { conversation, .. }
-        | EventPayload::TurnCancelled { conversation, .. }
-        | EventPayload::TurnInterrupted { conversation, .. }
-        | EventPayload::ModelRecovery { conversation, .. } => Some(conversation.as_str()),
-        EventPayload::SessionCreated { .. }
-        | EventPayload::ContextSources { .. }
-        | EventPayload::ContextSkills { .. }
-        | EventPayload::ModelResponse { .. }
-        | EventPayload::ModelError { .. }
-        | EventPayload::PermissionAllow { .. }
-        | EventPayload::PermissionRequested { .. }
-        | EventPayload::PermissionDeny { .. }
-        | EventPayload::Handoff { .. }
-        | EventPayload::Unknown(_) => None,
-    }
 }
 
 #[cfg(test)]
@@ -93,34 +67,7 @@ mod tests {
     fn completed(id: u64, conversation: &str, turn: u64) -> StoredEvent {
         event(
             id,
-            EventPayload::TurnCompleted {
-                ts: "t".into(),
-                conversation: conversation.into(),
-                turn,
-            },
-        )
-    }
-
-    fn recovery(id: u64, conversation: &str) -> StoredEvent {
-        event(
-            id,
-            EventPayload::ModelRecovery {
-                conversation: conversation.into(),
-                turn: 1,
-                ts: "t".into(),
-                from_request_id: "req_1".into(),
-                to_request_id: "req_2".into(),
-                reason: crate::event::ModelStopReason::Length,
-                attempt: 1,
-                max_attempts: 1,
-                failed_max_output_tokens: Some(32),
-                retry_max_output_tokens: Some(32),
-                output_tokens_total: None,
-                discarded_tool_calls: 0,
-                notice: "notice".into(),
-                prompt_path: "runtime/recovery.md".into(),
-                prompt_hash: "sha256:test".into(),
-            },
+            crate::event::history::successful_settlement(conversation, turn, "done"),
         )
     }
 
@@ -136,13 +83,30 @@ mod tests {
         ];
 
         assert_eq!(active_turn(&events, &review), Some(TurnState { turn: 1 }));
+        assert_eq!(active_turn(&events[..3], &explore), None);
         assert_eq!(active_turn(&events, &explore), Some(TurnState { turn: 2 }));
     }
 
     #[test]
-    fn conversation_events_scope_model_recovery_to_its_conversation() {
+    fn conversation_events_scope_model_responses_to_their_agent() {
         let review = ConversationAddress::parse("review").unwrap();
-        let events = vec![recovery(1, "review"), recovery(2, "explore")];
+        let response = |id, conversation: &str| {
+            event(
+                id,
+                EventPayload::ModelResponse {
+                    conversation: conversation.into(),
+                    turn: 1,
+                    ts: "t".into(),
+                    request_id: "req_1".into(),
+                    text: "answer".into(),
+                    thinking: None,
+                    stop_reason: crate::event::ModelStopReason::EndTurn,
+                    input_tokens_total: None,
+                    output_tokens_total: None,
+                },
+            )
+        };
+        let events = vec![response(1, "review"), response(2, "explore")];
 
         let ids = conversation_events(&events, &review)
             .into_iter()

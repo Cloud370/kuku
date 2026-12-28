@@ -107,23 +107,6 @@ async fn workspace_override_is_recorded_and_keeps_the_frozen_prefix_on_reopen() 
                 .body(response(json!({"content":"done"}), "stop"));
         })
         .await;
-    kuku::query("standalone")
-        .session("standalone-override")
-        .workspace(&root)
-        .kuku_home(data.path())
-        .config(options.config.clone())
-        .run()
-        .await
-        .unwrap();
-    let journal_path =
-        kuku::session::session_events_path(data.path(), &root, "standalone-override").unwrap();
-    let journal = kuku::event::EventStore::replay(&journal_path).unwrap();
-    assert!(journal.iter().any(|event| matches!(
-        &event.payload,
-        kuku::event::EventPayload::ContextSources { project_instruction_sources, .. }
-            if json!(project_instruction_sources) == expected
-    )));
-
     let session = Session::open(options.clone()).await.unwrap();
     session.create_agent("create", "main", agent()).unwrap();
     session.send(Input::new("first", "main", "first")).unwrap();
@@ -150,19 +133,114 @@ async fn workspace_override_is_recorded_and_keeps_the_frozen_prefix_on_reopen() 
     idle(&fresh, "main").await;
     fresh.close().await.unwrap();
 
-    model.assert_hits_async(4).await;
+    model.assert_hits_async(3).await;
     let bodies = common::take_http_requests(&path);
-    for (body, source) in bodies.iter().zip([
-        "FIRST_OVERRIDE",
-        "FIRST_OVERRIDE",
-        "FIRST_OVERRIDE",
-        "UPDATED_OVERRIDE",
-    ]) {
+    assert_eq!(bodies.len(), 3);
+    for (index, body) in bodies.iter().enumerate() {
         let encoded = body.to_string();
-        assert!(encoded.contains(source), "{encoded}");
+        assert_eq!(encoded.contains("FIRST_OVERRIDE"), index < 2);
+        assert_eq!(encoded.contains("UPDATED_OVERRIDE"), index == 2);
         assert!(!encoded.contains("BASE_AGENTS") && !encoded.contains("BASE_CLAUDE"));
     }
-    let before = bodies[1]["messages"].as_array().unwrap();
-    let after = bodies[2]["messages"].as_array().unwrap();
+    let before = bodies[0]["messages"].as_array().unwrap();
+    let after = bodies[1]["messages"].as_array().unwrap();
     assert_eq!(before, &after[..before.len()]);
+}
+
+#[tokio::test]
+async fn reopened_context_keeps_the_admitted_policy_and_memory_versions_after_deletion() {
+    use kuku::memory::MemoryScope;
+    use kuku::session::{global_memory_path, project_memory_path};
+
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let policy = root.join("AGENTS.md");
+    let global = global_memory_path(data.path());
+    let project = project_memory_path(data.path(), &root).unwrap();
+    fs::create_dir_all(project.parent().unwrap()).unwrap();
+    fs::write(&policy, "ORIGINAL_POLICY").unwrap();
+    fs::write(&global, "GLOBAL_NOTE").unwrap();
+    fs::write(&project, "PROJECT_NOTE").unwrap();
+
+    let (mut options, path) = options(&server, &root, data.path());
+    let model = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"done"}), "stop"));
+        })
+        .await;
+    let session = Session::open(options.clone()).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    session.send(Input::new("first", "main", "first")).unwrap();
+    idle(&session, "main").await;
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    for file in [&policy, &global, &project] {
+        fs::remove_file(file).unwrap();
+    }
+    let reopened = Session::open(options).await.unwrap();
+    reopened
+        .send(Input::new("second", "main", "second"))
+        .unwrap();
+    idle(&reopened, "main").await;
+    let memory = reopened.agent("main").unwrap().memory;
+    let events = reopened.events(0, 256).unwrap();
+    reopened.close().await.unwrap();
+
+    let hash = |text: &str| format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
+    assert_eq!(memory.supplied.len(), 2);
+    for (scope, text) in [
+        (MemoryScope::Global, "GLOBAL_NOTE"),
+        (MemoryScope::Project, "PROJECT_NOTE"),
+    ] {
+        let note = memory
+            .supplied
+            .iter()
+            .find(|doc| doc.scope == scope)
+            .unwrap();
+        assert_eq!(note.content, text);
+        assert_eq!(note.version, hash(text));
+    }
+    let segments = facts(&events, "runtime.context_segment", "main");
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0]["project_instruction_sources"],
+        json!([{"path": policy, "hash": hash("ORIGINAL_POLICY")}])
+    );
+    assert_eq!(segments[0]["memory"], json!(memory.supplied));
+    assert_eq!(
+        segments[0]["catalog"]["system"]["hash"],
+        kuku::builtin_prompt_catalog().system.hash
+    );
+    let admitted = facts(&events, "runtime.context_admitted", "main");
+    let steps = facts(&events, "runtime.step_prepared", "main");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["prefix_hash"], steps[1]["prefix_hash"]);
+    assert_eq!(steps[0]["context_head"], steps[1]["prefix_context_head"]);
+    assert_eq!(steps[1]["context_head"], admitted.len());
+    let inputs: Vec<_> = admitted
+        .iter()
+        .filter(|entry| entry["origin"] == "input")
+        .collect();
+    assert_eq!(inputs.len(), 2);
+    for (step, input) in steps.iter().zip(inputs) {
+        assert_eq!(step["segment"], input["segment"]);
+        assert_eq!(step["turn"], input["turn"]);
+    }
+
+    model.assert_hits_async(2).await;
+    let bodies = common::take_http_requests(&path);
+    assert_eq!(bodies.len(), 2);
+    let before = bodies[0]["messages"].as_array().unwrap();
+    let after = bodies[1]["messages"].as_array().unwrap();
+    assert!(after.starts_with(before));
+    for text in ["ORIGINAL_POLICY", "GLOBAL_NOTE", "PROJECT_NOTE"] {
+        assert_eq!(bodies[1]["messages"].to_string().matches(text).count(), 1);
+    }
 }

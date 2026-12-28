@@ -19,6 +19,7 @@ use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWind
 
 use crate::execution::CommandShell;
 
+#[cfg(test)]
 const SHELLS: [CommandShell; 6] = [
     CommandShell::Sh,
     CommandShell::Bash,
@@ -28,7 +29,8 @@ const SHELLS: [CommandShell; 6] = [
     CommandShell::Pwsh,
 ];
 
-pub(crate) fn available_shells() -> Vec<CommandShell> {
+#[cfg(test)]
+pub(super) fn available_shells() -> Vec<CommandShell> {
     let search = ShellSearch::new();
     SHELLS
         .into_iter()

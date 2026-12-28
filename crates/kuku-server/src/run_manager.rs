@@ -7,7 +7,7 @@ mod values;
 pub(crate) use commands::{INTERNAL_CREATE_PREFIX, input_status};
 pub(crate) use values::SaveValue;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -116,7 +116,13 @@ struct Slot {
 struct OpenSession {
     session: Session,
     reschedule: watch::Sender<()>,
-    permits: HashMap<String, Arc<OwnedSemaphorePermit>>,
+    capacity: ExecutionCapacity,
+}
+
+#[derive(Default)]
+struct ExecutionCapacity {
+    permits: Vec<OwnedSemaphorePermit>,
+    agents: HashSet<String>,
 }
 
 struct SessionOperation<'a>(&'a AtomicBool);
@@ -421,9 +427,7 @@ impl RunManager {
             };
             let mut entry = self.track(path, slot, session);
             if let Some(permit) = permit {
-                entry
-                    .permits
-                    .insert(request.address.into(), Arc::new(permit));
+                entry.capacity.reserve(request.address, permit);
             }
             *open = Some(entry);
         }
@@ -475,7 +479,7 @@ impl RunManager {
         OpenSession {
             session,
             reschedule,
-            permits: HashMap::new(),
+            capacity: ExecutionCapacity::default(),
         }
     }
 
@@ -485,7 +489,6 @@ impl RunManager {
             let mut delay = RELEASE_INTERVAL;
             let mut reserved = None;
             let mut timer_failed = false;
-            let mut recovering = true;
             'monitor: loop {
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
@@ -504,24 +507,20 @@ impl RunManager {
                 let mut permit = reserved.take();
                 let mut needs_permit = false;
                 if !timer_failed {
-                    // Only on opening: a crash can leave a reply committed just
-                    // before the worker starts. Use the same permit queue as timers.
-                    if recovering {
-                        recovering = false;
-                        for receipt in entry.session.pending_question_wakes() {
-                            recovering = true;
-                            if !entry.reserve_question_permit(&receipt.agent, &mut permit) {
-                                needs_permit = true;
-                                continue;
-                            }
-                            let _operation = SessionOperation::begin(&slot.active_operation);
-                            if let Err(error) = entry.session.wake_question_reply(&receipt) {
-                                tracing::warn!(%error, session = %slot.session_id, agent = %receipt.agent, "Cannot activate queued reply");
-                                timer_failed = true;
-                            }
-                            delay = Duration::ZERO;
-                            continue 'monitor;
+                    // A reply can become ready without an HTTP command, both
+                    // during a worker's settlement and after recovering a Session.
+                    for receipt in entry.session.pending_wakes() {
+                        if !entry.capacity.reserve_wake(&receipt.agent, &mut permit) {
+                            needs_permit = true;
+                            continue;
                         }
+                        let _operation = SessionOperation::begin(&slot.active_operation);
+                        if let Err(error) = entry.session.wake_input(&receipt) {
+                            tracing::warn!(%error, session = %slot.session_id, agent = %receipt.agent, "Cannot activate queued reply");
+                            timer_failed = true;
+                        }
+                        delay = Duration::ZERO;
+                        continue 'monitor;
                     }
                     let mut deadlines = entry.session.question_deadlines();
                     deadlines.sort_by_key(|(_, _, deadline)| *deadline);
@@ -538,7 +537,7 @@ impl RunManager {
                                 snapshot.status,
                                 kuku::AgentStatus::Waiting | kuku::AgentStatus::Idle
                             ) && snapshot.permission.is_none()
-                        }) && !entry.reserve_question_permit(&agent, &mut permit)
+                        }) && !entry.capacity.reserve_wake(&agent, &mut permit)
                         {
                             // A later delegation may already own the only permit.
                             // Let it finish before queuing for the earlier deadline.
@@ -654,71 +653,41 @@ impl RunManager {
 }
 
 impl OpenSession {
-    fn reserve_question_permit(
-        &mut self,
-        address: &str,
-        reserved: &mut Option<OwnedSemaphorePermit>,
-    ) -> bool {
-        if self.reuse_execution_permit(address) {
+    fn release_idle_permits(&mut self) -> bool {
+        self.capacity
+            .reconcile(self.session.active_execution_groups())
+    }
+}
+
+impl ExecutionCapacity {
+    fn reserve(&mut self, address: &str, permit: OwnedSemaphorePermit) {
+        self.agents.insert(address.to_owned());
+        self.permits.push(permit);
+    }
+
+    fn covers(&self, address: &str) -> bool {
+        self.agents.contains(address)
+    }
+
+    fn reserve_wake(&mut self, address: &str, reserved: &mut Option<OwnedSemaphorePermit>) -> bool {
+        if self.covers(address) {
             return true;
         }
         let Some(permit) = reserved.take() else {
             return false;
         };
-        self.permits.insert(address.to_owned(), Arc::new(permit));
+        self.reserve(address, permit);
         true
     }
 
-    // A delegated worker starts inside the sender's execution allowance. Its
-    // continuation must not compete with that same sender waiting for the result.
-    // Check both ends of every admitted request in one snapshot. Queued tasks,
-    // former assignments and unrelated Agents never qualify.
-    fn reuse_execution_permit(&mut self, address: &str) -> bool {
-        if self.permits.contains_key(address) {
-            return true;
-        }
-        if self.permits.is_empty() {
-            return false;
-        }
-        let agents = self.session.agents();
-        let mut current = address;
-        for _ in 0..agents.len() {
-            let Some(assignment) = agents
-                .iter()
-                .find(|agent| agent.address == current)
-                .and_then(|agent| agent.assignment.as_ref())
-            else {
-                break;
-            };
-            let Some(sender) = agents
-                .iter()
-                .find(|agent| agent.address == assignment.sender)
-            else {
-                break;
-            };
-            if sender
-                .pending_delegations
-                .get(&assignment.request)
-                .map(String::as_str)
-                != Some(current)
-            {
-                break;
-            }
-            if let Some(permit) = self.permits.get(&sender.address).cloned() {
-                // Retain a share until this worker also pauses or settles.
-                self.permits.insert(address.to_owned(), permit);
-                return true;
-            }
-            current = &sender.address;
-        }
-        false
-    }
-
-    fn release_idle_permits(&mut self) -> bool {
-        let active = self.session.active_executions();
-        self.permits
-            .retain(|agent, _| active.iter().any(|(address, _)| address == agent));
-        !active.is_empty()
+    // Slots count independent submissions. A sender can fail between host
+    // snapshots, leaving only its worker running. Count live groups before
+    // releasing capacity, even if none of the old addresses survived.
+    fn reconcile(&mut self, groups: Vec<Vec<String>>) -> bool {
+        self.permits.truncate(groups.len());
+        self.agents.clear();
+        self.agents.extend(groups.into_iter().flatten());
+        !self.agents.is_empty()
     }
 }
 
@@ -738,7 +707,21 @@ mod tests {
     use std::pin::pin;
     use std::task::Poll;
 
-    use super::{RunManager, SessionOperation};
+    use super::{Arc, ExecutionCapacity, RunManager, Semaphore, SessionOperation};
+
+    #[test]
+    fn foreground_work_survives_a_change_of_address_between_host_snapshots() {
+        let limit = Arc::new(Semaphore::new(1));
+        let mut capacity = ExecutionCapacity::default();
+        capacity.reserve("sender", limit.clone().try_acquire_owned().unwrap());
+        // Both the dispatch and the sender's failure preceded the next snapshot.
+        assert!(capacity.reconcile(vec![vec!["worker".into()]]));
+        assert_eq!(0, limit.available_permits());
+        assert!(capacity.covers("worker"));
+        assert!(!capacity.covers("sender"));
+        assert!(!capacity.reconcile(Vec::new()));
+        assert_eq!(1, limit.available_permits());
+    }
 
     #[tokio::test]
     async fn an_idle_slot_release_blocks_close_but_is_not_active_work() {

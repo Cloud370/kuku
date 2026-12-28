@@ -80,13 +80,8 @@ class Fixture:
         self.segment = self.add("runtime.context_segment", agent="main")["id"]
         self.admit(0, {"role": "User", "blocks": [{"Text": "private workload must stay in original facts"}]})
         first = self.step("request-1", 1)
-        self.model("request-1", "tool_use", "")
         self.args = {"program": "printf", "args": ["done"], "cwd": ".", "timeout": 3}
-        self.add("tool.call", conversation="main", turn=self.turn, request_id="request-1",
-                 tool_call_id="call-1", tool="run_command", args=self.args, index=0)
-        self.add("runtime.tool_prepared", agent="main", turn=self.turn, tool_call_id="call-1", args=self.args,
-                 definition={"schema": {"name": "run_command"}})
-        self.add("runtime.tool_dispatched", agent="main", turn=self.turn, tool_call_id="call-1")
+        self.tool_batch()
         self.output_id = hashlib.sha256(f"main:{self.turn}:call-1".encode()).hexdigest()
         self.output = self.events.parent / "outputs" / f"{self.output_id}.output"
         self.output.parent.mkdir(parents=True)
@@ -105,7 +100,6 @@ class Fixture:
         self.admit(2, {"role": "User", "blocks": [{"ToolResult": copy.deepcopy(self.result)}]})
         second = self.step("request-2", 3)
         self.model("request-2", "end_turn", "done")
-        self.add("turn.completed", conversation="main", turn=self.turn)
         self.totals = {"input_tokens": 200, "output_tokens": 40, "cache_read_input_tokens": 20,
                        "cache_creation_input_tokens": 0, "model_requests": 2, "unreported_requests": 0}
         self.operation("turn_settled", address="main", status="idle", output="done", error=None,
@@ -129,12 +123,23 @@ class Fixture:
         return self.add("runtime.operation", record={"operation": operation, **fields})
 
     def admit(self, ordinal, message):
-        return self.add("runtime.context_admitted", agent="main", segment=self.segment, ordinal=ordinal, message=message)
+        return self.add("runtime.context_admitted", agent="main", segment=self.segment, turn=self.turn,
+                        ordinal=ordinal, message=message)
 
     def step(self, request, head):
         return self.add("runtime.step_prepared", agent="main", turn=self.turn, request_id=request, segment=self.segment,
                         context_head=head, connection="fixture", model="fixture-model", url="http://127.0.0.1/chat/completions",
                         body_hash="a" * 64, settings={"reasoning_effort": "low"})
+
+    def tool_batch(self):
+        self.add("tool.call", conversation="main", turn=self.turn, request_id="request-1",
+                 tool_call_id="call-1", tool="run_command", args=self.args, index=0)
+        self.model("request-1", "tool_use", "")
+        self.add("runtime.tool_batch_submitted", agent="main", turn=self.turn, request_id="request-1",
+                 origin="model", tool_call_ids=["call-1"], definitions={"run_command": "b" * 64})
+        self.add("runtime.tool_prepared", agent="main", turn=self.turn, tool_call_id="call-1",
+                 args=self.args, source={"kind": "user"}, workspace="/project")
+        self.add("runtime.tool_dispatched", agent="main", turn=self.turn, tool_call_id="call-1", tool="run_command")
 
     def model(self, request, stop_reason, text):
         self.add("runtime.model_usage", agent="main", turn=self.turn, request_id=request,
@@ -150,6 +155,45 @@ class Fixture:
         for identity, event in enumerate(self.records, 1):
             event["id"] = identity
         self.report["last_event_id"] = len(self.records)
+
+    def fragmented_batch(self, result_size=16):
+        """Two proposed calls and two results, each logical message in two records."""
+        def find(kind):
+            return next(event for event in self.records if event["kind"] == kind)
+
+        find("runtime.tool_batch_submitted")["tool_call_ids"].append("call-2")
+        for kind in ("tool.call", "runtime.tool_prepared", "runtime.tool_dispatched", "tool.result"):
+            first = find(kind)
+            second = dict(first, tool_call_id="call-2")
+            if kind == "tool.call":
+                second["index"] = 1
+            if kind == "tool.result":
+                first["model_content"] = "a" * result_size
+                second.update(model_content="b" * result_size, structured=None)
+            self.records.insert(self.records.index(first) + 1, second)
+        self.renumber()
+        results = [event for event in self.records if event["kind"] == "tool.result"]
+        source = results[-1]["id"]
+        self.report["provider_settings"][-1]["source_head"] = source
+        self.report["facts"].update(tool_calls=2, tool_results=2)
+        use, result = [event for event in self.records if event["kind"] == "runtime.context_admitted"
+                       and event["ordinal"] > 0]
+        use.update(source_head=source, admitted_at=find("model.response")["id"], origin="response",
+                   block_offset=0, block_count=3)
+        use2 = copy.deepcopy(use)
+        use["message"]["blocks"].insert(0, {"Thinking": "two calls"})
+        use2["block_offset"] = 2
+        use2["message"]["blocks"][0]["ToolUse"]["id"] = "call-2"
+        self.records.insert(self.records.index(use) + 1, use2)
+        result.update(source_head=source, admitted_at=source, origin="tool_results", block_offset=0, block_count=2)
+        result2 = copy.deepcopy(result)
+        result2["block_offset"] = 1
+        for fragment, durable in zip((result, result2), results):
+            view = fragment["message"]["blocks"][0]["ToolResult"]
+            view.update(tool_call_id=durable["tool_call_id"], model_content=durable["model_content"], structured=None)
+        self.records.insert(self.records.index(result) + 1, result2)
+        self.renumber()
+        return use, use2, result, result2
 
     def unprepared_retry(self, source_heads=True, partial=False):
         admitted = [event for event in self.records if event["kind"] == "runtime.context_admitted" and event["ordinal"] > 0]
@@ -178,19 +222,13 @@ class Fixture:
         self.admit(3, {"role": "Assistant", "blocks": [{"Text": "done"}]})
         self.admit(4, {"role": "User", "blocks": [{"Text": "second turn"}]})
         first = self.step("request-1", 5)
-        self.model("request-1", "tool_use", "")
-        self.add("tool.call", conversation="main", turn=self.turn, request_id="request-1",
-                 tool_call_id="call-1", tool="run_command", args=self.args, index=0)
-        self.add("runtime.tool_prepared", agent="main", turn=self.turn, tool_call_id="call-1",
-                 definition={"schema": {"name": "run_command"}})
-        self.add("runtime.tool_dispatched", agent="main", turn=self.turn, tool_call_id="call-1")
+        self.tool_batch()
         result = dict(self.result, model_content="second durable view")
         self.add("tool.result", conversation="main", turn=self.turn, **result)
         self.admit(5, {"role": "Assistant", "blocks": [{"ToolUse": {"id": "call-1", "name": "run_command", "args": self.args}}]})
         self.admit(6, {"role": "User", "blocks": [{"ToolResult": copy.deepcopy(result)}]})
         second = self.step("request-2", 7)
         self.model("request-2", "end_turn", "done")
-        self.add("turn.completed", conversation="main", turn=self.turn)
         self.totals.update(input_tokens=400, output_tokens=80, cache_read_input_tokens=40, model_requests=4)
         self.operation("turn_settled", address="main", status="idle", output="done", error=None,
                        turn=self.turn, usage=self.totals)
@@ -211,6 +249,24 @@ class Fixture:
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_completion_requires_the_selected_agents_settled_turn_and_output(self):
+        fixture = self.fixture
+        fixture.records.pop()
+        settlement = fixture.records[-1]["record"]
+        fixture.operation("turn_settled", address="review", status="idle", turn=fixture.turn, output="peer")
+        fixture.operation("turn_settled", address="main", status="idle", turn=None, output=None)
+        fixture.operation("session_closed")
+        fixture.renumber()
+        result = fixture.inspect()
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(1, result["facts"]["turns_completed"])
+        for field, invalid in (("turn", fixture.turn + 1), ("output", None), ("status", "stopped")):
+            with self.subTest(field=field):
+                original = settlement[field]
+                settlement[field] = invalid
+                self.assertFalse(fixture.inspect()["passed"])
+                settlement[field] = original
+
     def test_request_byte_limit_must_match_the_selected_sdk_setting(self):
         limits = self.fixture.report["limits"]
         limits["max_request_bytes"] = None
@@ -274,12 +330,58 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(within(r"\\?\UNC\host\other\data\events.jsonl", r"\\host\share\data"))
         self.assertFalse(within(r"\\?\UNC\other\share\data\events.jsonl", r"\\host\share\data"))
 
+    def test_only_complete_submitted_proposals_may_dispatch(self):
+        for kind, field, bad_value, error in (
+            ("runtime.tool_batch_submitted", "tool_call_ids", [], "complete model proposal"),
+            ("runtime.tool_batch_submitted", "definitions", {"unknown": "a" * 64}, "submitted definitions"),
+            ("runtime.tool_batch_submitted", "definitions", {"run_command": None}, "submitted call"),
+            ("runtime.tool_prepared", "source", None, "review context"),
+            ("runtime.tool_dispatched", "tool", "write_file", "matching preparation"),
+        ):
+            with self.subTest(field=field):
+                event = next(item for item in self.fixture.records if item["kind"] == kind)
+                previous, event[field] = event[field], bad_value
+                self.assertIn(error, self.fixture.inspect()["error"])
+                event[field] = previous
+
+    def test_tool_use_requires_a_proposal_even_when_another_request_dispatched_tools(self):
+        response = next(event for event in self.fixture.records
+                        if event["kind"] == "model.response" and event["request_id"] == "request-2")
+        response["stop_reason"] = "tool_use"
+        self.assertIn("proposal", self.fixture.inspect()["error"])
+
+    def test_declined_proposal_still_requires_tool_use_but_no_submission(self):
+        fixture = self.fixture
+        fixture.repeat_turn()
+        response = next(event for event in fixture.records
+                        if event["kind"] == "model.response" and event["turn"] == fixture.turn)
+        fixture.records = [event for event in fixture.records if event.get("turn") != fixture.turn
+                           or event["kind"] not in ("runtime.tool_batch_submitted", "runtime.tool_prepared",
+                                                    "runtime.tool_dispatched")]
+        blocked = dict(status="blocked", summary="declined", model_content="Not executed.",
+                       structured={"kind": "not_dispatched", "source": "harness"})
+        next(event for event in fixture.records if event["kind"] == "tool.result" and event["turn"] == fixture.turn).update(blocked)
+        admission = next(event for event in fixture.records
+                         if event["kind"] == "runtime.context_admitted" and event["ordinal"] == 6)
+        admission["message"]["blocks"][0]["ToolResult"].update(blocked)
+        fixture.renumber()
+        evidence = fixture.inspect()
+        self.assertTrue(evidence["passed"], evidence)
+        for reason in ("end_turn", "invalid_response"):
+            with self.subTest(reason=reason):
+                response["stop_reason"] = reason
+                self.assertIn("proposal", fixture.inspect()["error"])
+
     def test_agent_overview_can_be_a_valid_tool_result(self):
         for event in self.fixture.records:
             if event["kind"] == "tool.call":
                 event.update(tool="list_agents", args={})
+            elif event["kind"] == "runtime.tool_batch_submitted":
+                event["definitions"] = {"list_agents": "e" * 64}
             elif event["kind"] == "runtime.tool_prepared":
-                event["definition"]["schema"]["name"] = "list_agents"
+                event["args"] = {}
+            elif event["kind"] == "runtime.tool_dispatched":
+                event["tool"] = "list_agents"
             elif event["kind"] == "tool.result":
                 event["structured"] = [{"address": "reviewer", "status": "idle"}]
             elif event["kind"] == "runtime.context_admitted":
@@ -319,6 +421,93 @@ class EvidenceTests(unittest.TestCase):
         self.fixture.unprepared_retry(partial=True)
         evidence = self.fixture.inspect()
         self.assertTrue(evidence["passed"], evidence)
+
+    def test_fragmented_tool_views_larger_than_a_record_confirm_once_per_message(self):
+        self.fixture.fragmented_batch(result_size=540_000)
+        evidence = self.fixture.inspect()
+        self.assertTrue(evidence["passed"], evidence)
+        self.assertEqual(evidence["tool_batches"]["multiple_calls"], 1)
+        self.assertEqual(evidence["facts"]["tool_results"], 2)
+
+    def test_fragmented_retry_discards_a_torn_suffix_and_reclaims_its_fingerprints(self):
+        for cut in (1, 3):
+            with self.subTest(cut=cut):
+                fixture = Fixture(Path(self.temporary.name) / str(cut))
+                parts = fixture.fragmented_batch()
+                abandoned = copy.deepcopy(parts[:cut])
+                abandoned[0]["message"]["blocks"][-1]["ToolUse"]["args"] = {"stale": True}
+                index = fixture.records.index(parts[0])
+                fixture.records[index:index] = abandoned
+                fixture.renumber()
+                with patch("evidence.MAX_STAGED_TOOL_BLOCKS", 4):
+                    result = fixture.inspect()
+                self.assertTrue(result["passed"], result)
+                with patch("evidence.MAX_STAGED_TOOL_BLOCKS", 3):
+                    self.assertIn("diagnostic limit", fixture.inspect()["error"])
+
+    def test_fragmented_admission_rejects_missing_reordered_or_unrelated_parts(self):
+        for change in ("truncated", "swapped", "empty", "offset", "count", "missing_offset", "missing_count",
+                       "turn", "origin", "admitted_at", "role", "source_head", "segment", "ordinal", "agent"):
+            with self.subTest(change=change):
+                fixture = Fixture(Path(self.temporary.name) / change)
+                first, second, _, last = fixture.fragmented_batch()
+                if change == "truncated":
+                    fixture.records.remove(last)
+                elif change == "swapped":
+                    index = fixture.records.index(first)
+                    fixture.records[index:index + 2] = [second, first]
+                elif change == "empty":
+                    second["message"]["blocks"].clear()
+                elif change == "offset":
+                    second["block_offset"] = 1
+                elif change == "count":
+                    second["block_count"] += 1
+                elif change.startswith("missing_"):
+                    del first["block_" + change.removeprefix("missing_")]
+                elif change == "origin":
+                    second["origin"] = "runtime"
+                elif change == "role":
+                    second["message"]["role"] = "User"
+                elif change == "agent":
+                    second["agent"] = "reviewer"
+                else:
+                    second[change] += 1
+                fixture.renumber()
+                self.assertFalse(fixture.inspect()["passed"])
+
+    def test_preparation_cannot_confirm_a_complete_message_plus_a_partial_one(self):
+        fixture = self.fixture
+        *_, last = fixture.fragmented_batch()
+        fixture.records.remove(last)
+        fixture.renumber()
+        fixture.report["provider_settings"][-1]["context_head"] = 2
+        self.assertIn("exact candidate", fixture.inspect()["error"])
+
+    def test_fragmented_views_cannot_borrow_another_turn_or_a_later_result(self):
+        parts = self.fixture.fragmented_batch()
+        for part in parts:
+            part["turn"] += 1
+        self.assertIn("durable model call", self.fixture.inspect()["error"])
+        for part in parts:
+            part["turn"] -= 1
+            part["source_head"] -= 1
+            part["admitted_at"] = min(part["admitted_at"], part["source_head"])
+        self.fixture.report["provider_settings"][-1]["source_head"] -= 1
+        self.assertIn("first view", self.fixture.inspect()["error"])
+
+    def test_each_fragment_preserves_the_durable_tool_view(self):
+        for index in range(4):
+            with self.subTest(index=index):
+                fixture = Fixture(Path(self.temporary.name) / str(index))
+                part = fixture.fragmented_batch()[index]
+                block = part["message"]["blocks"][-1]
+                if "ToolUse" in block:
+                    block["ToolUse"]["args"] = {"rewritten": True}
+                    error = "durable model call"
+                else:
+                    block["ToolResult"]["model_content"] = "rewritten"
+                    error = "first view"
+                self.assertIn(error, fixture.inspect()["error"])
 
     def test_unconfirmed_tool_fingerprints_are_bounded_and_reclaimed_on_retry(self):
         for limit, passes in ((1, False), (2, True)):
@@ -590,7 +779,11 @@ class EvidenceTests(unittest.TestCase):
             rejected_records = []
             for failed_attempt in range(1, retries + 1):
                 rejected = f"{request}-rejected-{failed_attempt}"
-                prepared, usage, response = [{**event, "request_id": rejected} for event in fixture.records[index:index + 3]]
+                prepared, usage, response = [
+                    {**next(event for event in fixture.records[index:]
+                            if event["kind"] == kind and event["request_id"] == request), "request_id": rejected}
+                    for kind in ("runtime.step_prepared", "runtime.model_usage", "model.response")
+                ]
                 response["stop_reason"] = "invalid_response"
                 retry = {"kind": "runtime.model_retry", "agent": "main", "turn": fixture.turn, "request_id": rejected,
                          "recovery": "regenerate_tool_arguments", "will_retry": True, "failed_kind": "invalid_response",

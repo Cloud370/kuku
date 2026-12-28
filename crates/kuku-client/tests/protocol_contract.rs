@@ -40,7 +40,7 @@ async fn ledger_events_decode_known_and_unknown_payloads_from_the_server_envelop
             {"id":9,"payload":EventPayload::MessageUser {
                 ts:"2026-11-20T00:00:00Z".into(),conversation:"main".into(),turn:7,
                 text:"retained input".into(),source: kuku::InputSource::User,
-                delivery: None,
+                delivery: kuku::event::types::MessageDelivery { command_id: "input".into(), steering: false, values: Vec::new() },
                 images: Vec::new(),
             }},
             {"id":10,"payload":EventPayload::Unknown(json!({
@@ -219,12 +219,21 @@ fn shared_protocol_fixture_decodes_history_receipts_observation_and_errors() {
         matches!(&frames[1], Observation::Committed { id: 22, entry: Some(entry), .. } if entry.text.as_deref() == Some("I found the workspace."))
     );
     assert!(matches!(
-        frames[2],
+        &frames[2],
         Observation::Committed {
             id: 24,
+            kind,
+            operation: Some(operation),
+            turn: Some(1),
+            entry: Some(summary),
+            settlement: Some(settlement),
             state_changed: true,
             ..
-        }
+        } if kind == "turn.completed" && operation == "turn_settled"
+            && summary.id == 24 && summary.kind == HistoryKind::TurnSummary
+            && summary.turn_summary.as_ref().unwrap().tool_calls == 1
+            && settlement.turn == Some(1)
+            && settlement.output.as_deref() == Some("I found the workspace.")
     ));
     assert!(matches!(frames[3], Observation::Lagged { skipped: 25 }));
     assert!(matches!(frames[4], Observation::Heartbeat));
@@ -628,7 +637,11 @@ async fn observe(
         format!("{duplicate}{{\"type\":\"live\"")
     } else {
         assert_eq!(24, query.after);
-        format!("{duplicate}{{\"type\":\"committed\",\"id\":30,\"kind\":\"turn.completed\"}}\n")
+        let fixture: Value = serde_json::from_str(PROTOCOL).unwrap();
+        let mut completed = fixture["observation"][2].clone();
+        completed["id"] = json!(30);
+        completed["entry"]["id"] = json!(30);
+        format!("{duplicate}{completed}\n")
     };
     (
         StatusCode::OK,

@@ -35,7 +35,7 @@ pub(crate) use index::{
 };
 pub(crate) use message_index::MessagePreviews;
 pub use message_index::UserMessagePreview;
-use reader::EventReader;
+use reader::{EventReader, EventRecord};
 pub(crate) use recovery::Replay;
 use recovery::{Checkpoint, ReplayVisitor};
 use snapshot::{
@@ -43,6 +43,7 @@ use snapshot::{
 };
 
 pub(crate) const MAX_RECORD_BYTES: usize = 1024 * 1024;
+pub(crate) const SKILL_CATALOG_CHUNK: &str = "runtime.skill_catalog";
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_RECORDS: usize = 256;
 const INDEX_STRIDE: usize = 128;
@@ -172,7 +173,7 @@ impl Writer {
                 EventPayload::TurnStarted { .. }
             ));
             last_id = record.event.id;
-            facts.observe_location(&record.event, record.offset, record.bytes);
+            facts.observe_location(&record);
             if let Some(visit) = visit.as_mut() {
                 visit(Replay::Event(record.event))?;
             }
@@ -249,19 +250,21 @@ impl Writer {
         Ok(())
     }
 
-    fn advance(&mut self, event: &StoredEvent, bytes: usize) {
+    fn advance(&mut self, event: StoredEvent, bytes: usize) -> StoredEvent {
         if self.event_count.is_multiple_of(INDEX_STRIDE) {
             self.index.push(EventOffset {
                 id: event.id,
                 offset: self.committed_len,
             });
         }
-        self.facts
-            .observe_location(event, self.committed_len, bytes);
+        let record = EventRecord::new(event, self.committed_len, bytes);
+        self.facts.observe_location(&record);
+        let event = record.event;
         self.event_count += 1;
         self.turn_count += u64::from(matches!(event.payload, EventPayload::TurnStarted { .. }));
         self.committed_len += bytes as u64;
         self.last_id = event.id;
+        event
     }
 
     #[cfg(feature = "test_support")]
@@ -287,6 +290,13 @@ impl Writer {
     }
 
     fn offset_at(&self, after: u64) -> u64 {
+        let recent = &self.facts.recent_ends;
+        if let Some(index) = recent
+            .partition_point(|entry| entry.id <= after)
+            .checked_sub(1)
+        {
+            return recent[index].offset;
+        }
         let checkpoint = self
             .index
             .partition_point(|entry| entry.id <= after)
@@ -422,7 +432,7 @@ impl EventStore {
             self.changed().notify_waiters();
             return Err(error);
         }
-        writer.advance(&event, record.len());
+        let event = writer.advance(event, record.len());
         drop(writer);
         self.changed().notify_waiters();
         Ok(event)
@@ -458,10 +468,7 @@ impl EventStore {
         }
         let events = events
             .into_iter()
-            .map(|(event, bytes)| {
-                writer.advance(&event, bytes);
-                event
-            })
+            .map(|(event, bytes)| writer.advance(event, bytes))
             .collect();
         drop(writer);
         self.changed().notify_waiters();
@@ -658,6 +665,49 @@ impl EventStore {
         Self::with_index(path, |facts, _| facts.context_marks(address))
     }
 
+    pub(crate) fn has_skill_catalog(&self, digest: &str) -> bool {
+        self.inner
+            .writer
+            .lock()
+            .unwrap()
+            .facts
+            .skill_catalogs
+            .contains_key(digest)
+    }
+
+    pub(crate) fn read_skill_catalog(path: &Path, digest: &str) -> Result<String> {
+        let missing = || Error::InvalidEventStream("missing or incomplete Skill catalog".into());
+        let path = existing_path(path)?.ok_or_else(missing)?;
+        let (journal, range) = match read_source(&path)? {
+            ReadSource::Active(store) => {
+                let writer = store.writer.lock().unwrap();
+                let range = writer
+                    .facts
+                    .skill_catalogs
+                    .get(digest)
+                    .ok_or_else(missing)?;
+                (writer.snapshot(&path)?, range.clone())
+            }
+            ReadSource::Closed(journal) => {
+                let (mut facts, _) = read_index(&path, &journal)?;
+                (
+                    journal,
+                    facts.skill_catalogs.remove(digest).ok_or_else(missing)?,
+                )
+            }
+        };
+        let mut reader = EventReader::new(
+            BufReader::new(journal.layout.reader(&journal.file, range.end, range.start)),
+            &path,
+            range.start,
+        );
+        let mut data = String::new();
+        while let Some(record) = reader.next()? {
+            data.push_str(&record.skill_chunk.ok_or_else(missing)?);
+        }
+        Ok(data)
+    }
+
     pub(crate) fn agent_rewind_ranges(
         path: &Path,
         address: &str,
@@ -701,19 +751,6 @@ impl EventStore {
         };
         let (facts, cursor) = read_index(&path, &journal)?;
         select(&facts, cursor)
-    }
-
-    pub(crate) fn rewind_facts(
-        &self,
-        address: &str,
-        target: u64,
-    ) -> Result<(u64, Vec<StoredEvent>)> {
-        let writer = self.inner.writer.lock().unwrap();
-        writer.ensure_healthy(&self.inner.path)?;
-        Ok((
-            writer.facts.rewind_start(address, target),
-            writer.facts.rewind_controls(),
-        ))
     }
 
     pub(crate) fn turn_terminal(&self, address: &str, turn: u64) -> Result<(bool, Option<u64>)> {
@@ -777,7 +814,7 @@ fn existing_path(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn acquire_file_lock(path: &Path) -> Result<fslock::LockFile> {
+pub(crate) fn acquire_file_lock(path: &Path) -> Result<fslock::LockFile> {
     let mut lock_name = path.as_os_str().to_os_string();
     lock_name.push(".lock");
     let mut lock = fslock::LockFile::open(&PathBuf::from(lock_name))?;
@@ -833,7 +870,7 @@ fn read_index(path: &Path, journal: &JournalSnapshot) -> Result<(JournalIndex, u
     while let Some(record) = reader.next()? {
         if record.event.id > after {
             cursor = record.event.id;
-            facts.observe_location(&record.event, record.offset, record.bytes);
+            facts.observe_location(&record);
         }
     }
     Ok((facts, cursor))

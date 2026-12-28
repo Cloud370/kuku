@@ -25,27 +25,52 @@ async fn anthropic_success_returns_text_and_writes_events() {
             })));
     });
 
-    let output = anthro("say hello", &server).run().await.unwrap();
+    let session = open_main(anthropic_options(&env, &server)).await;
+    let snapshot = send_and_wait(&session, "input", "say hello", AgentStatus::Idle).await;
+    session.close().await.unwrap();
 
     mock.assert();
-    assert_eq!(output.text, "Hello from Claude!");
+    assert_eq!(snapshot.last_output.as_deref(), Some("Hello from Claude!"));
+    assert_eq!(snapshot.usage.input_tokens, Some(5));
+    assert_eq!(snapshot.usage.output_tokens, Some(10));
 
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
-    assert_eq!(10, events.len());
-    assert!(events
+    let events = EventStore::replay(session.events_path()).unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::Unknown(value)
+            if value["kind"] == "runtime.context_admitted"
+                && value["message"].to_string().contains("say hello")
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::ContextSkills { .. }))
+    );
+    let steps = events
         .iter()
-        .any(|event| matches!(event.payload, EventPayload::ContextSources { .. })));
-    assert!(events
+        .filter_map(|event| match &event.payload {
+            EventPayload::Unknown(value) if value["kind"] == "runtime.step_prepared" => Some(value),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(1, steps.len());
+    let turn = snapshot.turn.unwrap();
+    assert_eq!(steps[0]["turn"], turn);
+    let response = events
         .iter()
-        .any(|event| matches!(event.payload, EventPayload::ContextSkills { .. })));
-    assert!(matches!(
-        events[events.len() - 2].payload,
-        EventPayload::ModelResponse { .. }
-    ));
-    assert!(matches!(
-        events[events.len() - 1].payload,
-        EventPayload::TurnCompleted { .. }
-    ));
+        .find(|event| {
+            matches!(
+                &event.payload, EventPayload::ModelResponse { request_id, text, .. }
+                    if steps[0]["request_id"] == request_id.as_str() && text == "Hello from Claude!"
+            )
+        })
+        .unwrap();
+    let completed = events
+        .iter()
+        .filter(|event| event.payload.completed_turn() == Some(("main", turn)))
+        .collect::<Vec<_>>();
+    assert_eq!(1, completed.len());
+    assert!(response.id < completed[0].id);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -57,37 +82,36 @@ async fn unsigned_thinking_is_durable_across_three_turns_and_profile_flip() {
         return;
     };
     let server = MockServer::start();
-    let session_id = "s_unsigned_prefix";
-
-    for (turn, base_path, prompt, thought, answer) in [
-        (
-            1,
-            "/unsigned-history-1",
-            "prefix turn one",
-            "thought one",
-            "answer one",
-        ),
-        (
-            2,
-            "/unsigned-history-2",
-            "prefix turn two",
-            "thought two",
-            "answer two",
-        ),
-        (
-            3,
-            "/unsigned-history-3",
-            "prefix turn three",
-            "thought three",
-            "answer three",
-        ),
+    let mut options = anthropic_options(&env, &server);
+    let native = options.config.providers.get_mut("anthropic").unwrap();
+    native.base_url = server.url("/unsigned-history");
+    native.options.profile = ProviderProfile::Anthropic;
+    let mut compatible = native.clone();
+    compatible.base_url = server.url("/unsigned-history-flip");
+    compatible.options.profile = ProviderProfile::Compatible;
+    options
+        .config
+        .providers
+        .insert("compatible".into(), compatible);
+    let model = options.config.models[&options.config.default_model].clone();
+    options
+        .config
+        .models
+        .insert(kuku::ModelRef::new("compatible", ANTHROPIC_MODEL), model);
+    options.session_id = Some("s_unsigned_prefix".into());
+    let session = open_main(options.clone()).await;
+    let endpoint = "/unsigned-history/v1/messages";
+    let mut turns = Vec::new();
+    for (turn, prompt, thought, answer) in [
+        (1, "prefix turn one", "thought one", "answer one"),
+        (2, "prefix turn two", "thought two", "answer two"),
+        (3, "prefix turn three", "thought three", "answer three"),
     ] {
         let thinking = if turn == 2 {
             serde_json::json!({"type":"thinking","thinking":thought,"signature":""})
         } else {
             serde_json::json!({"type":"thinking","thinking":thought})
         };
-        let endpoint = format!("{base_path}/v1/messages");
         let response = anthropic_sse_response(serde_json::json!({
             "id": format!("msg_{turn}"),
             "type": "message",
@@ -95,30 +119,29 @@ async fn unsigned_thinking_is_durable_across_three_turns_and_profile_flip() {
             "content": [thinking, {"type":"text","text":answer}],
             "stop_reason": "end_turn"
         }));
-        server.mock(|when, then| {
+        let request = server.mock(|when, then| {
             when.method(POST)
-                .path(endpoint.as_str())
+                .path(endpoint)
+                .body_contains(prompt)
                 .matches(common::capture_http_request);
             then.status(200).body(response);
         });
-
-        let output = anthro_profile(prompt, &server, base_path, ProviderProfile::Anthropic)
-            .session(session_id)
-            .run()
-            .await
-            .unwrap();
-        assert_eq!(answer, output.text);
+        let snapshot = send_and_wait(
+            &session,
+            &format!("input-{turn}"),
+            prompt,
+            AgentStatus::Idle,
+        )
+        .await;
+        assert_eq!(Some(answer), snapshot.last_output.as_deref());
+        turns.push((snapshot.turn.unwrap(), thought, answer));
+        request.assert();
+        request.delete_async().await;
     }
+    session.close().await.unwrap();
 
-    let paths = [
-        "/unsigned-history-1/v1/messages",
-        "/unsigned-history-2/v1/messages",
-        "/unsigned-history-3/v1/messages",
-    ];
-    let bodies = paths
-        .iter()
-        .map(|path| common::take_http_requests(path).remove(0))
-        .collect::<Vec<_>>();
+    let bodies = common::take_http_requests(endpoint);
+    assert_eq!(3, bodies.len());
     let stable_prefix = |body: &serde_json::Value| {
         serde_json::json!({
             "model": body["model"],
@@ -132,22 +155,28 @@ async fn unsigned_thinking_is_durable_across_three_turns_and_profile_flip() {
     assert_eq!(stable_prefix(&bodies[0]), stable_prefix(&bodies[1]));
     assert_eq!(stable_prefix(&bodies[1]), stable_prefix(&bodies[2]));
 
-    let second_messages = bodies[1]["messages"].as_array().unwrap();
-    let third_messages = bodies[2]["messages"].as_array().unwrap();
-    assert!(second_messages.len() >= 2);
-    assert!(third_messages.len() >= 2);
-    assert_eq!(&second_messages[..2], &third_messages[..2]);
+    for (pair, &(_, _, answer)) in bodies.windows(2).zip(&turns) {
+        let previous = pair[0]["messages"].as_array().unwrap();
+        let next = pair[1]["messages"].as_array().unwrap();
+        assert!(next.starts_with(previous));
+        assert_eq!(
+            next[previous.len()],
+            serde_json::json!({
+                "role":"assistant", "content":[{"type":"text", "text":answer}]
+            })
+        );
+    }
 
-    let admitted_history_path = env.events_path(session_id);
-    let admitted_history_bytes = std::fs::read(&admitted_history_path).unwrap();
-    let events_before_flip = EventStore::replay(env.events_path(session_id)).unwrap();
+    let admitted_history_path = session.events_path();
+    let admitted_history_bytes = std::fs::read(admitted_history_path).unwrap();
+    let events_before_flip = EventStore::replay(admitted_history_path).unwrap();
     let replay_events = |events: &[kuku::event::StoredEvent]| {
         events
             .iter()
             .filter_map(|event| match &event.payload {
                 EventPayload::Unknown(value)
                     if value["kind"] == "runtime.provider_replay"
-                        && value["turn"].as_u64().is_some_and(|turn| turn <= 3) =>
+                        && turns.iter().any(|(turn, _, _)| value["turn"] == *turn) =>
                 {
                     Some((value["turn"].as_u64().unwrap(), event.payload.clone()))
                 }
@@ -157,17 +186,13 @@ async fn unsigned_thinking_is_durable_across_three_turns_and_profile_flip() {
     };
     let admitted_before_flip = replay_events(&events_before_flip);
     assert_eq!(3, admitted_before_flip.len());
-    for (turn, thought, answer) in [
-        (1, "thought one", "answer one"),
-        (2, "thought two", "answer two"),
-        (3, "thought three", "answer three"),
-    ] {
+    for &(turn, thought, answer) in &turns {
         assert!(events_before_flip.iter().any(|event| matches!(
             &event.payload,
             EventPayload::ModelResponse {
                 turn: event_turn,
                 thinking: Some(thinking),
-                stop_reason: Some(ModelStopReason::EndTurn),
+                stop_reason: ModelStopReason::EndTurn,
                 ..
             } if *event_turn == turn && thinking == thought
         )));
@@ -184,12 +209,10 @@ async fn unsigned_thinking_is_durable_across_three_turns_and_profile_flip() {
         );
     }
 
-    let flip_path = "/unsigned-history-flip";
-    let flip_endpoint = format!("{flip_path}/v1/messages");
-    server.mock(|when, then| {
+    let flipped_request = server.mock(|when, then| {
         when.method(POST)
-            .path(flip_endpoint.as_str())
-            .matches(common::capture_http_request);
+            .path("/unsigned-history-flip/v1/messages")
+            .body_contains("flip provider profile");
         then.status(200)
             .body(anthropic_sse_response(serde_json::json!({
                 "id": "msg_flip",
@@ -202,27 +225,39 @@ async fn unsigned_thinking_is_durable_across_three_turns_and_profile_flip() {
                 "stop_reason": "end_turn"
             })));
     });
-    let output = anthro_profile(
+    let reopened = Session::open(options).await.unwrap();
+    reopened
+        .configure_agent(
+            "select-compatible",
+            "main",
+            AgentConfig {
+                connection: Some("compatible".into()),
+                model: Some(ANTHROPIC_MODEL.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let snapshot = send_and_wait(
+        &reopened,
+        "flip",
         "flip provider profile",
-        &server,
-        flip_path,
-        ProviderProfile::Compatible,
+        AgentStatus::Idle,
     )
-    .session(session_id)
-    .run()
-    .await
-    .unwrap();
-    assert_eq!("answer after flip", output.text);
+    .await;
+    assert_eq!(Some("answer after flip"), snapshot.last_output.as_deref());
+    let flip_turn = snapshot.turn.unwrap();
+    flipped_request.assert();
+    reopened.close().await.unwrap();
 
-    let flipped_history_bytes = std::fs::read(&admitted_history_path).unwrap();
+    let flipped_history_bytes = std::fs::read(admitted_history_path).unwrap();
     assert!(flipped_history_bytes.starts_with(&admitted_history_bytes));
-    let events_after_flip = EventStore::replay(env.events_path(session_id)).unwrap();
+    let events_after_flip = EventStore::replay(admitted_history_path).unwrap();
     assert_eq!(admitted_before_flip, replay_events(&events_after_flip));
     let flip_replay = events_after_flip
         .iter()
         .find_map(|event| match &event.payload {
             EventPayload::Unknown(value)
-                if value["kind"] == "runtime.provider_replay" && value["turn"] == 4 =>
+                if value["kind"] == "runtime.provider_replay" && value["turn"] == flip_turn =>
             {
                 Some(&value["value"]["content"])
             }
@@ -279,25 +314,23 @@ async fn unsigned_thinking_does_not_block_tool_dispatch_through_sdk() {
             })));
     });
 
-    let output = anthro_profile(
-        "find files",
-        &server,
-        "/unsigned-thinking-tool",
-        ProviderProfile::Anthropic,
-    )
-    .run()
-    .await
-    .unwrap();
+    let mut options = anthropic_options(&env, &server);
+    let provider = options.config.providers.get_mut("anthropic").unwrap();
+    provider.base_url = server.url("/unsigned-thinking-tool");
+    provider.options.profile = ProviderProfile::Anthropic;
+    let session = open_main(options).await;
+    let snapshot = send_and_wait(&session, "input", "find files", AgentStatus::Idle).await;
+    session.close().await.unwrap();
     tool_mock.assert();
     final_mock.assert();
-    assert_eq!("README.md found.", output.text);
+    assert_eq!(Some("README.md found."), snapshot.last_output.as_deref());
 
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
+    let events = EventStore::replay(session.events_path()).unwrap();
     assert!(events.iter().any(|event| matches!(
         &event.payload,
         EventPayload::ModelResponse {
             thinking: Some(thinking),
-            stop_reason: Some(ModelStopReason::ToolUse),
+            stop_reason: ModelStopReason::ToolUse,
             ..
         } if thinking == "I should inspect the workspace."
     )));
@@ -318,7 +351,7 @@ async fn unsigned_thinking_does_not_block_tool_dispatch_through_sdk() {
         &event.payload,
         EventPayload::Unknown(value)
             if value["kind"] == "runtime.provider_replay"
-                && value["turn"] == 1
+                && value["turn"] == snapshot.turn.unwrap()
                 && value["value"]["content"]
                     == serde_json::json!([
                         {"type":"text","text":"Inspecting files."},
@@ -327,203 +360,95 @@ async fn unsigned_thinking_does_not_block_tool_dispatch_through_sdk() {
     )));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn anthropic_length_response_is_retried_once_with_frozen_notice() {
-    let Some(env) = TestEnv::enter(
-        module_path!(),
-        stringify!(anthropic_length_response_is_retried_once_with_frozen_notice),
-    ) else {
-        return;
-    };
-    let server = MockServer::start();
-    let prompts_dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(prompts_dir.path().join("runtime")).unwrap();
-    let recovery_path = prompts_dir.path().join("runtime/recovery.md");
-    let frozen_notice = "FROZEN_RECOVERY_NOTICE_V1";
-    std::fs::write(&recovery_path, frozen_notice).unwrap();
-    let frozen_asset = kuku::prompt::PromptCatalog::load_from_dir(prompts_dir.path())
-        .unwrap()
-        .runtime["recovery"]
-        .clone();
-    let path = "/recovery-affinity/v1/messages";
-    let first = server.mock(|when, then| {
-        when.method(POST)
-            .path(path)
-            .matches(common::capture_http_request)
-            .matches(is_original_frozen_notice_request)
-            .body_contains(r#""max_tokens":37"#);
-        then.status(200)
-            .body(anthropic_sse_response(serde_json::json!({
-                "id": "msg_length",
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "text", "text": "partial"}],
-                "stop_reason": "max_tokens",
-                "usage": {"input_tokens": 7, "output_tokens": 32}
-            })));
-    });
-    let second = server.mock(|when, then| {
-        when.method(POST)
-            .path(path)
-            .matches(common::capture_http_request)
-            .body_contains("finish the task")
-            .body_contains(frozen_notice)
-            .body_contains(r#""max_tokens":37"#);
-        then.status(200)
-            .body(anthropic_sse_response(serde_json::json!({
-                "id": "msg_recovered",
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "text", "text": "completed"}],
-                "stop_reason": "end_turn",
-                "usage": {"input_tokens": 7, "output_tokens": 9}
-            })));
-    });
+async fn assert_length_interruption(options: SessionOptions, prompt: &str) {
+    let marker = options.workspace.join("must-not-exist.txt");
+    let session = open_main(options).await;
+    let snapshot = send_and_wait(&session, "input", prompt, AgentStatus::Interrupted).await;
+    session.close().await.unwrap();
+    assert!(snapshot.last_error.is_some());
+    assert_eq!(snapshot.usage.model_requests, 1);
+    assert_eq!(snapshot.usage.output_tokens, Some(37));
+    assert!(!marker.exists());
 
-    let mut config = test_config();
-    config
-        .providers
-        .get_mut("anthropic")
-        .unwrap()
-        .options
-        .request = Some(toml::from_str("[body.metadata]\nuser_id = \"{{session_id}}\"").unwrap());
-    let mut run = anthro("finish the task", &server)
-        .base_url(server.url("/recovery-affinity"))
-        .config(config)
-        .max_output_tokens(37)
-        .prompts_dir(prompts_dir.path())
-        .start()
-        .await
-        .unwrap();
-    let mut live_order = Vec::new();
-    let output = loop {
-        match run.next().await.unwrap().unwrap() {
-            UiEvent::ModelRequest { request_id, .. } if request_id == "req_1" => {
-                live_order.push("request_1");
-                std::fs::write(&recovery_path, "MUTATED_RECOVERY_NOTICE_V2").unwrap();
-            }
-            UiEvent::ModelRecovery { .. } => live_order.push("recovery"),
-            UiEvent::ModelRequest { request_id, .. } if request_id == "req_2" => {
-                live_order.push("request_2");
-            }
-            UiEvent::Done { output, .. } => break output,
-            _ => {}
-        }
-    };
-    assert_eq!("completed", output.text);
-    assert_eq!(2, output.model_request_count);
-    assert_eq!(vec!["request_1", "recovery", "request_2"], live_order);
-    first.assert();
-    second.assert();
-    let bodies = common::take_http_requests(path);
-    assert_eq!(2, bodies.len());
-    assert!(bodies[0]["metadata"]["user_id"].is_string());
-    assert_eq!(bodies[0]["metadata"], bodies[1]["metadata"]);
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
-    let response_ids = events
+    let events = EventStore::replay(session.events_path()).unwrap();
+    let turn = snapshot.turn.unwrap();
+    let responses = events
         .iter()
         .filter_map(|event| match &event.payload {
-            EventPayload::ModelResponse { request_id, .. } => Some(request_id.as_str()),
+            EventPayload::ModelResponse {
+                turn,
+                text,
+                stop_reason,
+                ..
+            } => Some((*turn, text.as_str(), stop_reason)),
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(vec!["req_1", "req_2"], response_ids);
-    assert!(events.iter().any(|event| matches!(
-        &event.payload,
-        EventPayload::ModelRecovery {
-            from_request_id,
-            to_request_id,
-            reason: kuku::event::ModelStopReason::Length,
-            notice,
-            prompt_path,
-            prompt_hash,
-            ..
-        } if from_request_id == "req_1"
-            && to_request_id == "req_2"
-            && notice == frozen_notice
-            && prompt_path == &frozen_asset.path
-            && prompt_hash == &frozen_asset.hash
-    )));
-    assert!(events
+    assert_eq!(responses, [(turn, "partial", &ModelStopReason::Length)]);
+    let interruptions = events
         .iter()
-        .any(|event| matches!(event.payload, EventPayload::TurnCompleted { .. })));
+        .filter_map(|event| match event.payload {
+            EventPayload::TurnInterrupted { turn, .. } => Some(turn),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(interruptions, [turn]);
+    for event in events {
+        assert!(!matches!(
+            &event.payload,
+            EventPayload::Unknown(value) if value["kind"] == "runtime.model_retry"
+                && value["will_retry"] == true
+        ));
+        assert!(event.payload.completed_turn().is_none());
+        assert!(
+            !matches!(
+                event.payload.kind_name(),
+                "tool.call"
+                    | "permission.requested"
+                    | "permission.allow"
+                    | "permission.deny"
+                    | "runtime.tool_arguments_rejected"
+                    | "runtime.tool_batch_submitted"
+                    | "runtime.tool_prepared"
+                    | "runtime.tool_dispatched"
+                    | "tool.result"
+            ),
+            "unexpected event after truncated response: {:?}",
+            event.payload
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn recovery_transport_failure_emits_invalidation_before_error() {
+async fn anthropic_length_interrupts_even_with_a_complete_tool_call() {
     let Some(env) = TestEnv::enter(
         module_path!(),
-        stringify!(recovery_transport_failure_emits_invalidation_before_error),
+        stringify!(anthropic_length_interrupts_even_with_a_complete_tool_call),
     ) else {
         return;
     };
     let server = MockServer::start();
-    let first = server.mock(|when, then| {
+    let request = server.mock(|when, then| {
         when.method(POST)
             .path("/v1/messages")
-            .matches(is_original_request);
+            .body_contains("finish the task")
+            .body_contains(r#""max_tokens":37"#);
         then.status(200)
             .body(anthropic_sse_response(serde_json::json!({
                 "id": "msg_length",
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "text", "text": "discarded partial"}],
+                "content": [
+                    {"type":"text", "text":"partial"},
+                    {"type":"tool_use", "id":"toolu_write", "name":"write_file",
+                     "input":{"path":"must-not-exist.txt","content":"unexpected"}}
+                ],
                 "stop_reason": "max_tokens",
                 "usage": {"input_tokens": 7, "output_tokens": 37}
             })));
     });
-    let retry = server.mock(|when, then| {
-        when.method(POST)
-            .path("/v1/messages")
-            .body_contains("previous model attempt reached its output limit");
-        then.status(503).body("retry unavailable");
-    });
-    let session_id = "s_recovery_transport_failure";
-    let mut run = anthro("finish despite a short first response", &server)
-        .session(session_id)
-        .max_output_tokens(37)
-        .start()
-        .await
-        .unwrap();
-    let mut live_order = Vec::new();
-    let error = loop {
-        match run.next().await {
-            Ok(Some(UiEvent::ModelRecovery { .. })) => live_order.push("recovery"),
-            Ok(Some(UiEvent::ModelRequest { request_id, .. })) if request_id == "req_2" => {
-                live_order.push("request_2");
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => panic!("run ended without reporting the recovery failure"),
-            Err(error) => break error,
-        }
-    };
-
-    assert!(matches!(error, Error::Provider { .. }));
-    assert_eq!(vec!["recovery", "request_2"], live_order);
-    first.assert();
-    retry.assert();
-    let events = EventStore::replay(env.events_path(session_id)).unwrap();
-    assert_eq!(
-        1,
-        events
-            .iter()
-            .filter(|event| matches!(event.payload, EventPayload::ModelRecovery { .. }))
-            .count()
-    );
-    assert_eq!(
-        1,
-        events
-            .iter()
-            .filter(|event| matches!(event.payload, EventPayload::ModelError { .. }))
-            .count()
-    );
-    assert_eq!(
-        1,
-        events
-            .iter()
-            .filter(|event| matches!(event.payload, EventPayload::TurnInterrupted { .. }))
-            .count()
-    );
+    let mut options = anthropic_options(&env, &server);
+    options.limits.max_output_tokens_per_request = Some(37);
+    assert_length_interruption(options, "finish the task").await;
+    request.assert();
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -547,23 +472,31 @@ async fn openai_success_returns_text_and_writes_events() {
             })));
     });
 
-    let output = query("hi")
-        .provider(Provider::OpenAiCompatible)
-        .model("gpt-5.4-mini")
-        .base_url(server.base_url())
-        .api_key("openai-key")
-        .config(test_config())
-        .run()
-        .await
-        .unwrap();
+    let config = provider_config(
+        ProviderFormat::OpenAiChat,
+        "gpt-5.4-mini",
+        server.base_url(),
+        ApiKey::Plaintext("openai-key".into()),
+    );
+    let session = open_main(SessionOptions::new(&env.workspace, &env.home, config)).await;
+    let snapshot = send_and_wait(&session, "input", "hi", AgentStatus::Idle).await;
+    session.close().await.unwrap();
 
     mock.assert();
-    assert_eq!(output.text, "Hi from GPT!");
-    let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
-    assert_eq!(10, events.len());
-    assert!(events
-        .iter()
-        .any(|event| matches!(event.payload, EventPayload::ContextSkills { .. })));
+    assert_eq!(snapshot.last_output.as_deref(), Some("Hi from GPT!"));
+    assert_eq!(snapshot.usage.input_tokens, Some(3));
+    assert_eq!(snapshot.usage.output_tokens, Some(4));
+    let events = EventStore::replay(session.events_path()).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.payload.completed_turn() == Some(("main", snapshot.turn.unwrap())))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::ContextSkills { .. }))
+    );
     assert!(events.iter().any(|event| matches!(
         event.payload,
         EventPayload::ModelResponse { ref text, .. } if text == "Hi from GPT!"
@@ -571,101 +504,58 @@ async fn openai_success_returns_text_and_writes_events() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn openai_chat_second_length_interrupts_after_one_recovery() {
+async fn openai_chat_length_interrupts_without_dispatching_truncated_tool_arguments() {
     let Some(env) = TestEnv::enter(
         module_path!(),
-        stringify!(openai_chat_second_length_interrupts_after_one_recovery),
+        stringify!(openai_chat_length_interrupts_without_dispatching_truncated_tool_arguments),
     ) else {
         return;
     };
     let server = MockServer::start();
-    let first = server.mock(|when, then| {
-        when.method(POST)
-            .path("/chat/completions")
-            .matches(is_original_request)
-            .body_contains(r#""max_tokens":37"#);
-        then.status(200)
-            .body(openai_sse_response(serde_json::json!({
-                "choices": [{"message": {"content": "partial one"}, "finish_reason": "length"}],
-                "usage": {"prompt_tokens": 3, "completion_tokens": 37}
-            })));
-    });
-    let second = server.mock(|when, then| {
+    let request = server.mock(|when, then| {
         when.method(POST)
             .path("/chat/completions")
             .body_contains("finish the chat task")
-            .body_contains("previous model attempt reached its output limit")
             .body_contains(r#""max_tokens":37"#);
         then.status(200)
             .body(openai_sse_response(serde_json::json!({
-                "choices": [{"message": {"content": "partial two"}, "finish_reason": "length"}],
-                "usage": {"prompt_tokens": 4, "completion_tokens": 37}
+                "choices": [{
+                    "message": {"content": "partial", "tool_calls": [
+                        {"id":"call_write", "function":{"name":"write_file",
+                            "arguments":r#"{"path":"must-not-exist.txt","content":"#}}
+                    ]},
+                    "finish_reason":"length"
+                }],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 37}
             })));
     });
-
-    let session_id = "s_chat_length_twice";
-    let error = query("finish the chat task")
-        .session(session_id)
-        .provider(Provider::OpenAiCompatible)
-        .model("test-chat")
-        .base_url(server.base_url())
-        .api_key("openai-key")
-        .max_output_tokens(37)
-        .config(test_config())
-        .run()
-        .await
-        .unwrap_err();
-
-    assert!(matches!(
-        error,
-        Error::Provider { ref message, .. }
-            if message.contains("max_output_tokens=37")
-                && message.contains("recovery attempt 1/1")
-    ));
-    first.assert();
-    second.assert();
-    let events = EventStore::replay(env.events_path(session_id)).unwrap();
-    assert_eq!(
-        2,
-        events
-            .iter()
-            .filter(|event| matches!(event.payload, EventPayload::ModelResponse { .. }))
-            .count()
+    let config = provider_config(
+        ProviderFormat::OpenAiChat,
+        "test-chat",
+        server.base_url(),
+        ApiKey::Plaintext("openai-key".into()),
     );
-    assert_eq!(
-        1,
-        events
-            .iter()
-            .filter(|event| matches!(event.payload, EventPayload::ModelRecovery { .. }))
-            .count()
-    );
-    assert_eq!(
-        1,
-        events
-            .iter()
-            .filter(|event| matches!(event.payload, EventPayload::TurnInterrupted { .. }))
-            .count()
-    );
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event.payload, EventPayload::TurnCompleted { .. })));
+    let mut options = SessionOptions::new(&env.workspace, &env.home, config);
+    options.limits.max_output_tokens_per_request = Some(37);
+    assert_length_interruption(options, "finish the chat task").await;
+    request.assert();
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn openai_responses_length_recovery_keeps_original_input_and_optional_limit() {
+async fn openai_responses_length_interrupts_with_or_without_an_explicit_limit() {
     let Some(env) = TestEnv::enter(
         module_path!(),
-        stringify!(openai_responses_length_recovery_keeps_original_input_and_optional_limit),
+        stringify!(openai_responses_length_interrupts_with_or_without_an_explicit_limit),
     ) else {
         return;
     };
-    for (prefix, limit) in [("/recovery-limited", Some(37)), ("/recovery-default", None)] {
+    for (prefix, limit) in [("/limited", Some(37)), ("/default", None)] {
         let server = MockServer::start();
         let path = format!("{prefix}/responses");
-        let first = server.mock(|when, then| {
+        let request = server.mock(|when, then| {
             when.method(POST)
                 .path(&path)
-                .matches(is_original_request)
+                .body_contains("finish the responses task")
                 .matches(common::capture_http_request);
             then.status(200).body(responses_sse(
                 "resp_length",
@@ -676,60 +566,20 @@ async fn openai_responses_length_recovery_keeps_original_input_and_optional_limi
                 ),
             ));
         });
-        let second = server.mock(|when, then| {
-            when.method(POST)
-                .path(&path)
-                .body_contains("finish the responses task")
-                .body_contains("previous model attempt reached its output limit")
-                .matches(common::capture_http_request);
-            then.status(200).body(responses_sse(
-                "resp_recovered",
-                "completed",
-                concat!(
-                    "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_recovered\",\"status\":\"completed\",\"usage\":{\"input_tokens\":9,\"output_tokens\":6}}}\n\n",
-                ),
-            ));
-        });
-
-        let mut config = test_config();
-        let provider = config.providers.get_mut("openai").unwrap();
-        provider.format = kuku::config::ProviderFormat::OpenAiResponses;
-        provider.base_url = server.url(prefix);
-        provider.api_key = ApiKey::Plaintext("responses-key".into());
-        let settings = common::set_test_model(&mut config, "openai", "test-responses");
-        settings.max_output_tokens = None;
-        if limit.is_some() {
-            settings.context_window = Some(16_000);
-        }
-        let mut request = query("finish the responses task")
-            .connection("openai")
-            .model("test-responses")
-            .config(config);
-        if let Some(limit) = limit {
-            request = request.max_output_tokens(limit);
-        }
-        let output = request.run().await.unwrap();
-
-        first.assert();
-        second.assert();
+        let config = provider_config(
+            ProviderFormat::OpenAiResponses,
+            "test-responses",
+            server.url(prefix),
+            ApiKey::Plaintext("responses-key".into()),
+        );
+        let mut options = SessionOptions::new(&env.workspace, &env.home, config);
+        options.limits.max_output_tokens_per_request = limit;
+        assert_length_interruption(options, "finish the responses task").await;
+        request.assert();
         let requests = common::take_http_requests(&path);
-        assert_eq!(2, requests.len());
+        assert_eq!(1, requests.len());
         let expected = limit.map(|value| serde_json::json!(value));
-        for body in requests {
-            assert_eq!(expected.as_ref(), body.get("max_output_tokens"));
-        }
-        assert_eq!("completed", output.text);
-        assert_eq!(2, output.model_request_count);
-        assert_eq!(Some(43), output.usage.and_then(|usage| usage.output_tokens));
-        let events = EventStore::replay(env.events_path(&output.session_id)).unwrap();
-        assert!(events.iter().any(
-            |event| matches!(event.payload, EventPayload::ModelRecovery {
-            failed_max_output_tokens,
-            retry_max_output_tokens,
-            ..
-        } if failed_max_output_tokens == limit && retry_max_output_tokens == limit)
-        ));
+        assert_eq!(expected.as_ref(), requests[0].get("max_output_tokens"));
     }
 }
 
@@ -742,60 +592,54 @@ async fn http_error_writes_model_error_and_turn_end() {
         return;
     };
     let server = MockServer::start();
-    let sid = "s_http_err";
-
-    server.mock(|when, then| {
+    let request = server.mock(|when, then| {
         when.method(POST).path("/v1/messages");
         then.status(401)
             .header("request-id", "req_http_error")
             .body("unauthorized");
     });
 
-    let err = query("test")
-        .connection("anthropic")
-        .model("claude-sonnet-4-6")
-        .base_url(server.base_url())
-        .api_key("bad")
-        .session(sid)
-        .config(test_config())
-        .run()
-        .await
-        .unwrap_err();
-
-    assert!(matches!(err, Error::Provider { .. }));
-
-    let events = EventStore::replay(env.events_path(sid)).unwrap();
-    assert!(events
-        .iter()
-        .any(|event| matches!(event.payload, EventPayload::ModelError { .. })));
-    assert!(events
-        .iter()
-        .any(|event| matches!(event.payload, EventPayload::TurnInterrupted { .. })));
+    let session = open_main(anthropic_options(&env, &server)).await;
+    let snapshot = send_and_wait(&session, "input", "test", AgentStatus::Interrupted).await;
+    session.close().await.unwrap();
+    request.assert();
+    assert!(snapshot.last_error.is_some());
+    let events = EventStore::replay(session.events_path()).unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.payload, EventPayload::ModelError { kind, .. } if kind == "authentication"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event.payload, EventPayload::TurnInterrupted { turn, .. } if Some(turn) == snapshot.turn
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.payload.completed_turn().is_some())
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn missing_config_fails_before_writing_session_events() {
+async fn missing_connection_fails_before_writing_session_events() {
     let Some(env) = TestEnv::enter(
         module_path!(),
-        stringify!(missing_config_fails_before_writing_session_events),
+        stringify!(missing_connection_fails_before_writing_session_events),
     ) else {
         return;
     };
     let sid = "s_no_cfg";
-
-    let err = query("test").session(sid).run().await.unwrap_err();
+    let mut config = common::test_config();
+    config.providers.clear();
+    let mut options = SessionOptions::new(&env.workspace, &env.home, config);
+    options.session_id = Some(sid.into());
+    let err = Session::open_for_creation(
+        options,
+        &Input::new("input", "main", "test"),
+        &AgentConfig::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, Error::MissingProviderConfig(_)));
-
-    let events_path = env.events_path(sid);
-    if events_path.exists() {
-        let events = EventStore::replay(&events_path).unwrap();
-        assert!(events
-            .iter()
-            .any(|event| matches!(event.payload, EventPayload::ModelError { .. })));
-        assert!(events
-            .iter()
-            .any(|event| matches!(event.payload, EventPayload::TurnInterrupted { .. })));
-    }
+    assert!(!env.events_path(sid).exists());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -805,10 +649,10 @@ async fn api_key_is_not_written_to_events() {
         return;
     };
     let server = MockServer::start();
-    let sid = "s_no_leak";
-
-    server.mock(|when, then| {
-        when.method(POST).path("/v1/messages");
+    let request = server.mock(|when, then| {
+        when.method(POST)
+            .path("/v1/messages")
+            .header("x-api-key", "secret-123");
         then.status(200)
             .body(anthropic_sse_response(serde_json::json!({
                 "id": "msg_2",
@@ -820,19 +664,17 @@ async fn api_key_is_not_written_to_events() {
             })));
     });
 
-    query("test")
-        .provider(Provider::Anthropic)
-        .model("m")
-        .max_output_tokens(48_000)
-        .api_key("secret-123")
-        .base_url(server.base_url())
-        .session(sid)
-        .config(test_config())
-        .run()
-        .await
-        .unwrap();
-
-    let events = EventStore::replay(env.events_path(sid)).unwrap();
-    let raw = format!("{events:?}");
+    let mut options = anthropic_options(&env, &server);
+    options
+        .config
+        .providers
+        .get_mut("anthropic")
+        .unwrap()
+        .api_key = ApiKey::Plaintext("secret-123".into());
+    let session = open_main(options).await;
+    send_and_wait(&session, "input", "test", AgentStatus::Idle).await;
+    session.close().await.unwrap();
+    request.assert();
+    let raw = std::fs::read_to_string(session.events_path()).unwrap();
     assert!(!raw.contains("secret-123"));
 }

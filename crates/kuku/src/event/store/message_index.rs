@@ -59,11 +59,6 @@ impl MessageIndex {
             .binary_search_by_key(&id, |message| message.id)
             .is_ok()
     }
-
-    pub(super) fn latest_before(&self, id: u64) -> u64 {
-        let end = self.ordered.partition_point(|message| message.id < id);
-        self.ordered[..end].last().map_or(0, |message| message.id)
-    }
 }
 
 impl Serialize for MessageIndex {

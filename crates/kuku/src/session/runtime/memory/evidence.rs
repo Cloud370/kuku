@@ -157,7 +157,7 @@ impl Source {
                     if let EventPayload::MessageUser {
                         turn: admitted,
                         conversation,
-                        delivery: Some(delivery),
+                        delivery,
                         source: InputSource::User | InputSource::QuestionReply { .. },
                         ..
                     } = event.payload
@@ -219,17 +219,15 @@ fn file_evidence(
         if event.id <= earliest || count > MAX_EVIDENCE_EVENTS || bytes > MAX_EVIDENCE_BYTES {
             return Ok(false);
         }
+        if let Some(agent) = completions.get(&event.id)
+            && let Some((owner, child_turn)) = event.payload.completed_turn()
+            && owner == agent
+        {
+            earliest = earliest.min(child_turn);
+            sources.insert(child_turn, agent.clone());
+        }
         match event.payload {
             EventPayload::Unknown(value) => {
-                if let Some(agent) = completions.get(&event.id)
-                    && value["kind"] == "runtime.operation"
-                    && value["record"]["operation"] == "turn_settled"
-                    && value["record"]["address"] == *agent
-                    && let Some(child_turn) = value["record"]["turn"].as_u64()
-                {
-                    earliest = earliest.min(child_turn);
-                    sources.insert(child_turn, agent.clone());
-                }
                 // An adapter can return arbitrary structured fields. Bind
                 // the result to its actual, SDK-reserved native dispatch.
                 if let Some((id, evidence)) = &candidate
@@ -247,7 +245,7 @@ fn file_evidence(
             }
             EventPayload::ToolResult {
                 turn: observed,
-                conversation: Some(agent),
+                conversation: agent,
                 tool_call_id,
                 status,
                 structured: Some(fact),
@@ -319,7 +317,7 @@ impl Session {
         execution: u64,
         turn: u64,
     ) -> Result<&'a AgentState> {
-        if self.permission_mode() == PermissionMode::ReadOnly {
+        if state.permission_mode == PermissionMode::ReadOnly {
             return Err(invalid("memory writes are unavailable in read-only mode"));
         }
         self.memory_agent(state, address, execution, turn)
@@ -540,24 +538,23 @@ mod tests {
                 .append(EventPayload::ToolResult {
                     turn: 1,
                     ts: "test".into(),
-                    conversation: Some("child".into()),
+                    conversation: "child".into(),
                     tool_call_id: "call".into(),
                     status: "ok".into(),
                     summary: "file".into(),
                     model_content: "OK".into(),
                     truncated: false,
-                    files_read: vec![],
-                    files_changed: vec![],
-                    commands_run: vec![],
                     structured: Some(json!({
                         "kind":"file_content","canonical_path":workspace.join("BUILD.md"),
                         "content_hash":"123", "path":"BUILD.md", "raw_text":"test"
                     })),
                 })
                 .unwrap();
-            let completed = writer.append(EventPayload::Unknown(json!({
-                "kind":"runtime.operation","record":{"operation":"turn_settled","address":"child","turn":1}
-            }))).unwrap();
+            let completed = writer
+                .append(crate::event::history::successful_settlement(
+                    "child", 1, "done",
+                ))
+                .unwrap();
             let delivered = HashMap::from([(completed.id, "child".into())]);
             let read = |root: &Path, completions: &HashMap<u64, String>| {
                 file_evidence(&events, completed.id + 1, root, "BUILD.md", completions)

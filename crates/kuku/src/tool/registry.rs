@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[cfg(test)]
-use sha2::{Digest, Sha256};
 
 use crate::context::ToolSchema;
 use crate::execution::CommandShell;
@@ -18,20 +16,7 @@ pub(crate) struct ToolDefinition {
     pub risk: String,
 }
 
-pub(crate) fn builtin_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
-    registry(skills_enabled, false)
-}
-
 pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
-    registry(skills_enabled, true)
-}
-
-fn registry(skills_enabled: bool, session: bool) -> Vec<ToolDefinition> {
-    let shells = if session {
-        Vec::new()
-    } else {
-        builtin::run_command::available_shells()
-    };
     let mut tools = vec![
         tool(
             "find_files",
@@ -152,7 +137,7 @@ fn registry(skills_enabled: bool, session: bool) -> Vec<ToolDefinition> {
             1_000,
             "edit",
         ),
-        run_command_definition(&shells, session),
+        run_command_definition(&[], true),
         tool(
             "fetch_url",
             "Download a URL. Use read_output with the returned output ID when available.",
@@ -167,44 +152,15 @@ fn registry(skills_enabled: bool, session: bool) -> Vec<ToolDefinition> {
             80_000,
             "read",
         ),
-        tool(
-            "fetch_web",
-            "Read a web page as Markdown. A large page may return a summary.",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "The URL to fetch."},
-                    "prompt": {"type": "string", "description": "How to process the content."},
-                    "connection": {"type": "string", "description": "Named connection for summarization. Use list_models if uncertain."},
-                    "model": {"type": "string", "description": "Exact configured model ID on that connection."}
-                },
-                "required": ["url", "prompt", "connection", "model"]
-            }),
-            true,
-            80_000,
-            "read",
-        ),
+        builtin::list_models::definition(),
+        builtin::query_session::query_session_definition(),
     ];
-    tools.push(builtin::list_models::definition());
-    tools.push(builtin::query_session::query_session_definition());
     if skills_enabled {
         tools.push(builtin::list_skills_definition());
         tools.push(builtin::search_skills_definition());
         tools.push(builtin::use_skill_definition());
     }
     tools
-}
-
-#[cfg(test)]
-pub(crate) fn registry_hash(registry: &[ToolDefinition]) -> String {
-    let canonical = serde_json::to_vec(registry).expect("tool registry serializes");
-    let digest = Sha256::digest(canonical);
-    format!("sha256:{digest:x}")
-}
-
-#[cfg(test)]
-pub(crate) fn tool_names(registry: &[ToolDefinition]) -> Vec<String> {
-    registry.iter().map(|tool| tool.name.clone()).collect()
 }
 
 pub(crate) fn to_tool_schemas(registry: &[ToolDefinition]) -> Vec<ToolSchema> {
@@ -219,7 +175,6 @@ pub(crate) fn to_tool_schemas(registry: &[ToolDefinition]) -> Vec<ToolSchema> {
 }
 
 pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> ToolDefinition {
-    let mut description = "Run a command in the Agent workspace.".to_string();
     let mut schema = serde_json::json!({
         "type": "object",
         "additionalProperties": false,
@@ -246,6 +201,7 @@ pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> 
             "command",
         );
     }
+    let mut description = "Run a command in the Agent workspace.".to_string();
     schema["properties"]["timeout"] = serde_json::json!({
         "type":"integer","minimum":1,"maximum":u32::MAX,
         "description":"Optional process deadline in seconds."
@@ -325,34 +281,46 @@ fn tool(
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_registry, registry_hash, run_command_definition, tool_names};
-    use crate::execution::CommandShell;
-    use crate::tool::builtin::run_command::{command_permission_candidate, prepare_command_args};
     use serde_json::json;
 
+    use super::{ToolDefinition, run_command_definition, session_registry};
+    use crate::execution::CommandShell;
+    use crate::tool::builtin::run_command::{command_permission_candidate, prepare_command_args};
+    use crate::tool::run_js::{ScriptOperation, method_definitions};
+
     #[test]
-    fn literal_command_defaults_authorize_the_same_invocation_and_only_sessions_accept_background()
-    {
+    fn session_command_defaults_are_applied_before_authorization() {
         let workspace = tempfile::tempdir().unwrap();
+        let session = session_registry(false)
+            .into_iter()
+            .find(|tool| tool.name == "run_command")
+            .unwrap();
         let minimal = json!({"program":"git"});
         let mut resolved = minimal.clone();
-        let standalone = run_command_definition(&[], false);
-        prepare_command_args(&mut resolved, workspace.path(), &standalone).unwrap();
+        prepare_command_args(&mut resolved, workspace.path(), &session).unwrap();
         assert_eq!(resolved["args"], json!([]));
         assert!(resolved.get("timeout").is_none());
         assert_eq!(
-            command_permission_candidate(&minimal),
-            command_permission_candidate(&json!({"program":"git","args":[],"cwd":"."}))
+            command_permission_candidate(&resolved),
+            json!({
+                "cwd": workspace.path().canonicalize().unwrap(),
+                "invocation": {"mode":"program", "program":"git", "args":[]}
+            })
+            .to_string()
         );
+        let methods =
+            method_definitions(|op| (op == ScriptOperation::RunCommand).then(|| session.clone()));
+        let nested = methods
+            .iter()
+            .find(|tool| tool.name == "run_command")
+            .unwrap();
         let mut background = json!({"program":"git","background":true});
-        let error =
-            prepare_command_args(&mut background, workspace.path(), &standalone).unwrap_err();
+        let error = prepare_command_args(&mut background, workspace.path(), nested).unwrap_err();
         assert!(
             error
                 .model_content
                 .contains("background on the outer run_js call")
         );
-        let session = run_command_definition(&[], true);
         assert!(prepare_command_args(&mut background, workspace.path(), &session).is_ok());
         let mut bounded = json!({"program":"git","timeout":1});
         assert!(prepare_command_args(&mut bounded, workspace.path(), &session).is_ok());
@@ -408,9 +376,13 @@ mod tests {
         }
     }
 
+    fn tool_names(registry: &[ToolDefinition]) -> Vec<&str> {
+        registry.iter().map(|tool| tool.name.as_str()).collect()
+    }
+
     #[test]
-    fn builtin_registry_matches_documented_public_tool_surface() {
-        let registry = builtin_registry(false);
+    fn session_registry_matches_documented_public_tool_surface() {
+        let registry = session_registry(false);
 
         assert_eq!(
             tool_names(&registry),
@@ -424,7 +396,6 @@ mod tests {
                 "remove_file",
                 "run_command",
                 "fetch_url",
-                "fetch_web",
                 "list_models",
                 "query_session",
             ]
@@ -432,17 +403,16 @@ mod tests {
         assert_eq!(registry[0].risk, "read");
         assert!(registry[0].read_only);
         assert_eq!(registry[0].max_result_chars, 8_000);
-        assert_eq!(
-            registry_hash(&registry),
-            registry_hash(&builtin_registry(false))
-        );
+        assert_eq!(registry, session_registry(false));
     }
 
     #[test]
-    fn builtin_registry_includes_skill_tools_when_enabled() {
-        let registry = builtin_registry(true);
+    fn session_registry_appends_skill_tools_when_enabled() {
+        let registry = session_registry(true);
         let names = tool_names(&registry);
-        let base_count = builtin_registry(false).len();
+        let base = session_registry(false);
+        let base_count = base.len();
+        assert_eq!(registry[..base_count], base[..]);
         assert_eq!(
             names[base_count..],
             ["list_skills", "search_skills", "use_skill"]
@@ -450,14 +420,5 @@ mod tests {
         let resources = &registry[base_count + 2];
         assert!(resources.read_only);
         assert_eq!(resources.risk, "read");
-    }
-
-    #[test]
-    fn builtin_registry_excludes_skill_tools_when_disabled() {
-        let registry = builtin_registry(false);
-        let names = tool_names(&registry);
-        assert!(!names.contains(&"use_skill".to_string()));
-        assert!(!names.contains(&"list_skills".to_string()));
-        assert!(!names.contains(&"search_skills".to_string()));
     }
 }

@@ -4,14 +4,13 @@ use httpmock::prelude::{MockServer, POST};
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 
-use super::config::{ProviderFormat, ProviderProfile, ThinkLevel};
+use super::config::{ProviderFormat, ProviderProfile};
 use super::context::{CanonicalMessage, MessageBlock, ToolResult, ToolSchema, ToolUse};
 use super::provider::chunk::ProviderChunk;
 use super::provider::types::{
-    PreparedProviderRequest, ProviderCorrelation, ProviderKind, ProviderRequest, ProviderSettings,
-    ResolvedProvider, SecretString,
+    PreparedProviderRequest, ProviderKind, ProviderSettings, ResolvedProvider, SecretString,
 };
-use super::{current_input, sample_assembly, test_catalog};
+use super::{sample_assembly, test_catalog, test_correlation, test_request};
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -81,34 +80,22 @@ async fn three_protocols_preserve_tool_batches_native_replay_and_multiturn_prefi
         };
         config.capabilities.profile = profile;
         let catalog = test_catalog();
-        let mut request = ProviderRequest {
-            assembly: sample_assembly(),
-            catalog: &catalog,
-            current_input: current_input(),
-            model: model.into(),
-            max_output_tokens: Some(256),
-            temperature: None,
-            stream: true,
-            think_level: ThinkLevel::Low,
-            thinking: Default::default(),
-        };
-        request.assembly.history.push(CanonicalMessage::user_text(
+        let mut assembly = sample_assembly();
+        assembly.history.push(CanonicalMessage::user_text(
             "Read left.txt and right.txt, then report their sum.",
         ));
-        request.assembly.tools = vec![ToolSchema {
+        assembly.tools = vec![ToolSchema {
             name: "read_file".into(),
             description: "Read one file".into(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
         }];
-        let correlation = ProviderCorrelation {
-            session_id: "fixed-session".into(),
-            agent_address: "main".into(),
-            connection_name: "fixture".into(),
-            workspace: std::path::PathBuf::from("."),
+        let correlation = test_correlation(&config);
+        let prepare = |assembly: &super::context::ContextAssembly| {
+            let request = test_request(assembly, &catalog, model, Some(256));
+            super::provider::prepare_provider_request(&config, &request, &correlation).unwrap()
         };
-        let first =
-            super::provider::prepare_provider_request(&config, &request, Some(&correlation))
-                .unwrap();
+        let first = prepare(&assembly);
+        assert_eq!(first.body.as_json()["stream"], true);
         let first_mock = mock_request(&server, &first, &fixture(protocol, profile, 1, model));
         let (assistant, calls, reports) = collect_response(&config, &first).await;
         assert_eq!(2, calls.len());
@@ -150,7 +137,7 @@ async fn three_protocols_preserve_tool_batches_native_replay_and_multiturn_prefi
                     value
                 })
         );
-        request.assembly.history.push(assistant);
+        assembly.history.push(assistant);
         let results = calls
             .iter()
             .map(|call| {
@@ -168,13 +155,8 @@ async fn three_protocols_preserve_tool_batches_native_replay_and_multiturn_prefi
                 })
             })
             .collect();
-        request
-            .assembly
-            .history
-            .push(CanonicalMessage::user(results));
-        let second =
-            super::provider::prepare_provider_request(&config, &request, Some(&correlation))
-                .unwrap();
+        assembly.history.push(CanonicalMessage::user(results));
+        let second = prepare(&assembly);
         assert_eq!(first.correlation_id, second.correlation_id);
         assert!(
             wire_messages(second.body.as_json()).starts_with(wire_messages(first.body.as_json()))
@@ -189,14 +171,11 @@ async fn three_protocols_preserve_tool_batches_native_replay_and_multiturn_prefi
                 .iter()
                 .any(|block| matches!(block, MessageBlock::Text(text) if text == "sum=7"))
         );
-        request.assembly.history.push(assistant);
-        request
-            .assembly
+        assembly.history.push(assistant);
+        assembly
             .history
             .push(CanonicalMessage::user_text("Confirm the same result."));
-        let third =
-            super::provider::prepare_provider_request(&config, &request, Some(&correlation))
-                .unwrap();
+        let third = prepare(&assembly);
         assert_eq!(first.correlation_id, third.correlation_id);
         assert!(
             wire_messages(third.body.as_json()).starts_with(wire_messages(second.body.as_json()))
@@ -207,11 +186,8 @@ async fn three_protocols_preserve_tool_batches_native_replay_and_multiturn_prefi
                     && message["content"] == "sum=7"
                     && message["reasoning_content"] == "fixture reasoning for the second response"
             }));
-            let mut no_tools = request.clone();
-            no_tools.assembly.tools.clear();
-            let plain =
-                super::provider::prepare_provider_request(&config, &no_tools, Some(&correlation))
-                    .unwrap();
+            assembly.tools.clear();
+            let plain = prepare(&assembly);
             assert!(
                 wire_messages(plain.body.as_json())
                     .iter()

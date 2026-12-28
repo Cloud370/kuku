@@ -8,33 +8,14 @@ use crate::config::{
     ApiKey, MediaAdapterSupport, ProviderOptions, ProviderProfile, RequestedOutput,
     SubscriptionChannel,
 };
-use crate::context::CanonicalMessage;
-use crate::context::ContextAssembly;
+use crate::context::{CanonicalMessage, ToolSchema};
 use crate::prompt::PromptCatalog;
-
-/// Public provider selector for the query builder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Provider {
-    Anthropic,
-    OpenAiCompatible,
-    OpenAiResponses,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ProviderKind {
     Anthropic,
     OpenAiCompatible,
     OpenAiResponses,
-}
-
-impl From<Provider> for ProviderKind {
-    fn from(provider: Provider) -> Self {
-        match provider {
-            Provider::Anthropic => ProviderKind::Anthropic,
-            Provider::OpenAiCompatible => ProviderKind::OpenAiCompatible,
-            Provider::OpenAiResponses => ProviderKind::OpenAiResponses,
-        }
-    }
 }
 
 impl From<crate::config::ProviderFormat> for ProviderKind {
@@ -120,7 +101,6 @@ pub(crate) struct ResolvedProvider {
     pub(crate) max_output_tokens: Option<u32>,
     pub(crate) output: RequestedOutput,
     pub(crate) think_level: crate::config::ThinkLevel,
-    pub(crate) thinking: crate::config::ResolvedThinking,
     pub(crate) options: ProviderOptions,
     pub(crate) route_request: Option<crate::config::RequestFields>,
     pub(crate) settings: ProviderSettings,
@@ -158,7 +138,6 @@ impl Default for ResolvedProvider {
             max_output_tokens: None,
             output: RequestedOutput::Text,
             think_level: crate::config::ThinkLevel::Off,
-            thinking: Default::default(),
             options: Default::default(),
             route_request: None,
             settings: Default::default(),
@@ -338,32 +317,16 @@ pub struct ProviderReport {
     pub raw_usage: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Borrow the frozen prefix and selected history for one provider request.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ProviderRequest<'a> {
-    pub(crate) assembly: ContextAssembly,
+    pub(crate) system_prompt: &'a str,
+    pub(crate) prelude_messages: &'a [CanonicalMessage],
+    pub(crate) history: &'a [CanonicalMessage],
+    pub(crate) tools: &'a [ToolSchema],
     pub(crate) catalog: &'a PromptCatalog,
-    pub(crate) current_input: CanonicalPromptInput,
-    pub(crate) model: String,
+    pub(crate) model: &'a str,
     pub(crate) max_output_tokens: Option<u32>,
-    pub(crate) temperature: Option<f32>,
-    pub(crate) stream: bool,
-    pub(crate) think_level: crate::config::ThinkLevel,
-    pub(crate) thinking: crate::config::ResolvedThinking,
-}
-
-impl ProviderRequest<'_> {
-    pub(crate) fn render_handoff(&self) -> crate::error::Result<Option<String>> {
-        self.assembly
-            .handoff_summary
-            .as_deref()
-            .map(|summary| self.catalog.render_handoff(summary, &self.assembly.tools))
-            .transpose()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CanonicalPromptInput {
-    pub(crate) parts: Vec<CanonicalMessage>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -1,15 +1,14 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use super::{ContextCommit, MessageOrigin, OwnedRequestBase, model_history};
-use crate::Result;
-use crate::context::runtime::AdmittedMessage;
+use crate::context::runtime::{AdmittedMessage, read_indexed_event};
 use crate::context::{CanonicalMessage, MessageBlock};
 use crate::event::{EventPayload, EventStore};
 use crate::query::request::estimated_message_tokens;
-use crate::query::types::{FailedCompaction, PendingRun};
-
-const CHECKPOINT_TOOL_PREVIEW_BYTES: usize = 2048;
+use crate::query::types::{FailedCompaction, TurnState};
+use crate::{InputSource, Result};
 
 impl ContextCommit {
     pub(in crate::query) fn failed_compaction(&self, material_tokens: u32) -> FailedCompaction {
@@ -34,13 +33,13 @@ impl ContextCommit {
 
     pub(in crate::query) fn record_checkpoint(
         &mut self,
-        pending: &mut PendingRun,
+        pending: &mut TurnState,
         completion: serde_json::Value,
     ) -> Result<bool> {
-        let Some(segment) = super::commit_context(pending, self.clone(), completion, true)? else {
+        let Some(segment) = super::commit_context(pending, self, completion, true)? else {
             return Ok(false);
         };
-        Arc::make_mut(&mut self.segment).id = segment;
+        debug_assert_eq!(self.segment.id, segment);
         self.checkpoint_file_delta = Default::default();
         self.new_segment = false;
         self.prefix_context_head = self.messages.len();
@@ -50,7 +49,7 @@ impl ContextCommit {
     pub(in crate::query) fn can_checkpoint(&self) -> bool {
         let mut open_calls = HashSet::new();
         let mut has_response = false;
-        for entry in &self.messages {
+        for entry in self.messages.iter() {
             for block in &entry.message.blocks {
                 match block {
                     MessageBlock::ToolUse(call) => {
@@ -71,37 +70,31 @@ impl ContextCommit {
         has_response && open_calls.is_empty()
     }
 
-    pub(in crate::query) fn checkpoint_source(&self, turn: u64) -> Vec<CanonicalMessage> {
-        model_history(&self.messages, turn)
-    }
-
     pub(in crate::query) fn checkpoint_evidence(
         &self,
+        source_end: usize,
         retained: &HashSet<usize>,
         preview_bytes: Option<usize>,
     ) -> Vec<CanonicalMessage> {
-        let handoff = self
-            .segment
-            .handoff_prelude
-            .and_then(|index| self.segment.prelude.get(index));
-        let history = self
-            .messages
+        self.messages[..source_end]
             .iter()
             .enumerate()
-            .filter(|(index, _)| !retained.contains(index))
-            .map(|(_, entry)| &entry.message);
-        handoff
-            .into_iter()
-            .chain(history)
+            .filter(|(index, entry)| {
+                !retained.contains(index)
+                    || matches!(
+                        entry.origin,
+                        MessageOrigin::Response | MessageOrigin::ToolResults
+                    )
+            })
+            .map(|(_, entry)| &entry.message)
             .filter_map(|message| {
                 let mut message = message.clone();
                 message.blocks.retain_mut(|block| match block {
                     MessageBlock::Thinking(_) | MessageBlock::ProviderReplay { .. } => false,
                     MessageBlock::ToolResult(result) => {
                         result.structured = None;
-                        let limit = preview_bytes.unwrap_or(CHECKPOINT_TOOL_PREVIEW_BYTES);
-                        result.truncated |= excerpt(&mut result.model_content, limit);
                         if let Some(limit) = preview_bytes {
+                            result.truncated |= excerpt(&mut result.model_content, limit);
                             excerpt(&mut result.summary, limit);
                         }
                         true
@@ -128,9 +121,12 @@ impl ContextCommit {
             .collect()
     }
 
-    pub(in crate::query) fn checkpoint_active_goal(&self, retained: &HashSet<usize>) -> String {
-        let mut goal = self
-            .messages
+    pub(in crate::query) fn checkpoint_active_goal(
+        &self,
+        source_end: usize,
+        retained: &HashSet<usize>,
+    ) -> String {
+        let mut goal = self.messages[..source_end]
             .iter()
             .enumerate()
             .filter(|(index, entry)| {
@@ -164,52 +160,57 @@ impl ContextCommit {
 
     pub(in crate::query) fn retained_at_checkpoint(
         &self,
+        pending: &TurnState,
         input_turns: Option<&HashSet<u64>>,
-    ) -> HashSet<usize> {
+        manual: bool,
+    ) -> Result<(HashSet<usize>, usize)> {
         let mut retained: HashSet<usize> = [self.runtime_date_index, self.permission_mode_index]
             .into_iter()
             .flatten()
             .collect();
-        if let Some(input_turns) = input_turns {
-            retained.insert(self.current_input);
-            let after_response = self
-                .messages
-                .iter()
-                .rposition(|entry| entry.origin == MessageOrigin::Response)
-                .map_or(0, |position| position + 1);
-            retained.extend(
-                self.messages
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, entry)| {
-                        // Notices added after the last response still belong to the next task request.
-                        match entry.origin {
-                            MessageOrigin::Input if input_turns.contains(&entry.turn) => {
-                                Some(index)
-                            }
-                            MessageOrigin::Runtime if index >= after_response => Some(index),
-                            _ => None,
-                        }
-                    }),
-            );
+        let Some(input_turns) = input_turns else {
+            return Ok((retained, self.messages.len()));
+        };
+        if manual {
+            // An interrupted Turn is still active. Keep it out of both the
+            // cached summary request and the isolated transcript.
+            let active = active_history(&self.messages, input_turns);
+            let end = active.start;
+            retained.extend(active);
+            return Ok((retained, end));
         }
-        retained
+
+        retain_pending(
+            &self.messages,
+            self.current_input,
+            &pending.events_path,
+            input_turns,
+            &mut retained,
+        )?;
+        Ok((retained, self.messages.len()))
     }
 
     pub(in crate::query) fn record_checkpoint_files(
         &mut self,
-        pending: &PendingRun,
-        retained: &HashSet<usize>,
+        pending: &TurnState,
+        source_end: usize,
     ) -> Result<()> {
+        // A pending native result may remain visible after its confirmed file
+        // changes have already been counted in the preceding checkpoint.
+        let source = &self.messages[..source_end];
+        let covered = source
+            .iter()
+            .find(|entry| entry.origin == MessageOrigin::Checkpoint)
+            .map_or(0, |entry| entry.admitted_at);
         let mut response = 0;
         let mut first = u64::MAX;
         let mut last = 0;
         let mut sources = HashMap::<_, Vec<_>>::new();
-        for (index, entry) in self.messages.iter().enumerate() {
+        for entry in source {
             if entry.origin == MessageOrigin::Response {
                 response = entry.admitted_at;
             }
-            if retained.contains(&index) {
+            if entry.admitted_at <= covered {
                 continue;
             }
             for block in &entry.message.blocks {
@@ -242,7 +243,7 @@ impl ContextCommit {
                 ..
             } = &event.payload
             {
-                if conversation.as_deref().unwrap_or("main") == agent
+                if conversation.as_str() == agent
                     && sources
                         .get(&(*turn, tool_call_id.as_str()))
                         .is_some_and(|ranges| ranges.iter().any(|range| range.contains(&event.id)))
@@ -269,35 +270,41 @@ impl ContextCommit {
         turn: u64,
         checkpoint: String,
         retained: &HashSet<usize>,
+        source_end: usize,
     ) {
-        let segment = Arc::make_mut(&mut self.segment);
-        if let Some(index) = segment.handoff_prelude.take() {
-            segment.prelude.remove(index);
-            request.remove_handoff_prelude(index);
-            if segment.identity_slot > index {
-                segment.identity_slot -= 1;
-            }
-        }
-        let previous_input = self.current_input;
+        // Manual compaction can end before the interrupted Turn. Its source
+        // watermark still covers all admissions, including the untouched tail.
+        let admitted_at = if source_end == self.messages.len() {
+            self.source_head
+        } else {
+            self.messages[..source_end]
+                .iter()
+                .map(|entry| entry.admitted_at)
+                .max()
+                .unwrap_or_default()
+        };
         let mut history = vec![AdmittedMessage {
             turn,
             origin: MessageOrigin::Checkpoint,
             message: CanonicalMessage::user_text(checkpoint),
-            admitted_at: self.source_head,
+            admitted_at,
         }];
         let mut current_input = 0;
         let mut updates = super::memory::DiscardedTools::default();
-        for (index, mut entry) in std::mem::take(&mut self.messages).into_iter().enumerate() {
+        for (index, mut entry) in Arc::unwrap_or_clone(std::mem::take(&mut self.messages))
+            .into_iter()
+            .enumerate()
+        {
             if !retained.contains(&index) && !updates.retain_correction(&mut entry) {
                 self.checkpointed_messages += 1;
                 continue;
             }
-            if index == previous_input {
+            if entry.origin == MessageOrigin::Input {
                 current_input = history.len();
             }
             history.push(entry);
         }
-        self.messages = history;
+        self.messages = Arc::new(history);
         self.current_input = current_input;
         self.new_segment = true;
         self.prefix_context_head = 0;
@@ -307,21 +314,25 @@ impl ContextCommit {
 
     pub(in crate::query) fn restore_selected_skills(
         &mut self,
-        pending: &PendingRun,
+        pending: &TurnState,
         request: &mut OwnedRequestBase,
     ) -> crate::Result<()> {
-        let restored =
-            super::skill_catalog::append_notice(pending, &self.segment, &mut self.messages, 0)?;
+        let restored = super::skill_catalog::append_notice(
+            pending,
+            &self.segment,
+            Arc::make_mut(&mut self.messages),
+            0,
+        )?;
         if restored.is_some_and(|index| index <= self.current_input) {
             self.current_input += 1;
         }
-        if pending.query.input_skills.is_empty() && restored.is_none() {
+        if pending.input_skills.is_empty() && restored.is_none() {
             return Ok(());
         }
         self.input_skills
             .extend(super::admission::append_input_skills(
                 pending,
-                &mut self.messages,
+                Arc::make_mut(&mut self.messages),
                 &self.segment.prelude,
             )?);
         self.input_skills.sort();
@@ -339,21 +350,238 @@ impl ContextCommit {
         turn: u64,
         checkpoint: String,
     ) {
-        self.messages[0].message = CanonicalMessage::user_text(checkpoint);
+        Arc::make_mut(&mut self.messages)[0].message = CanonicalMessage::user_text(checkpoint);
         request.replace_checkpoint_history(model_history(&self.messages, turn), self.current_input);
+    }
+
+    /// Only an automatic checkpoint can shorten an as-yet unsampled result.
+    /// Keep the native assistant, its exact arguments and every matching ID.
+    pub(in crate::query) fn limit_pending_results(
+        &mut self,
+        request: &mut OwnedRequestBase,
+        turn: u64,
+        limit: usize,
+    ) -> bool {
+        let mut changed = false;
+        for entry in Arc::make_mut(&mut self.messages) {
+            if entry.origin != MessageOrigin::ToolResults {
+                continue;
+            }
+            for block in &mut entry.message.blocks {
+                let MessageBlock::ToolResult(result) = block else {
+                    continue;
+                };
+                if result.model_content.len() <= limit {
+                    continue;
+                }
+                let notice = format!(
+                    "\n[Middle omitted. Session journal tool.result in Turn {}, tool_call_id {:?}. \
+                     If available, search query_session for that ID to locate the receipt. \
+                     Use read_output by ID or name for saved output.]\n",
+                    entry.turn, result.tool_call_id
+                );
+                if shorten(&mut result.model_content, limit, &notice) {
+                    result.truncated = true;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            request.replace_checkpoint_history(
+                model_history(&self.messages, turn),
+                self.current_input,
+            );
+        }
+        changed
     }
 }
 
+// Retries reuse the original input messages. An intervening Turn can therefore
+// execute tools without owning any input. Follow the visible history from the
+// first active admission so rewound work stays outside the checkpoint.
+fn active_history(
+    messages: &[AdmittedMessage],
+    input_turns: &HashSet<u64>,
+) -> std::ops::Range<usize> {
+    let start = messages
+        .iter()
+        .position(|entry| {
+            entry.origin != MessageOrigin::Checkpoint && input_turns.contains(&entry.turn)
+        })
+        .unwrap_or(messages.len());
+    start..messages.len()
+}
+
+fn retain_pending(
+    messages: &[AdmittedMessage],
+    current_input: usize,
+    events_path: &Path,
+    input_turns: &HashSet<u64>,
+    retained: &mut HashSet<usize>,
+) -> Result<()> {
+    // A preparation, rejection, or Harness-issued call is not evidence
+    // that the task model saw anything. Admissions retain the original
+    // event IDs even across a successor segment and a journal-only reopen.
+    let mut sampled = false;
+    let mut has_input = false;
+    let active = active_history(messages, input_turns);
+    for (index, entry) in messages.iter().enumerate().rev() {
+        // A stop notice can precede the next input. Preserve unseen notices
+        // there, but never pull an older task's native batch into this one.
+        if index < active.start && (sampled || entry.origin == MessageOrigin::Response) {
+            break;
+        }
+        match entry.origin {
+            MessageOrigin::Response if !sampled => {
+                if entry
+                    .message
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, MessageBlock::ToolUse(_)))
+                {
+                    retained.insert(index);
+                }
+                sampled = matches!(
+                    read_indexed_event(events_path, entry.admitted_at)?.payload,
+                    EventPayload::ModelResponse { .. }
+                );
+            }
+            MessageOrigin::ToolResults if !sampled && index >= active.start => {
+                retained.insert(index);
+            }
+            MessageOrigin::Input if input_turns.contains(&entry.turn) => {
+                if sampled
+                    && matches!(
+                        read_indexed_event(events_path, entry.admitted_at)?.payload,
+                        EventPayload::MessageUser {
+                            source: InputSource::Job(_) | InputSource::Result { .. },
+                            ..
+                        }
+                    )
+                {
+                    continue;
+                }
+                retained.insert(index);
+                has_input = true;
+            }
+            MessageOrigin::Runtime if !sampled => {
+                retained.insert(index);
+            }
+            _ => {}
+        }
+    }
+    // A Job can itself have woken an idle Agent, with no other task input.
+    if !has_input {
+        retained.insert(current_input);
+    }
+    Ok(())
+}
+
 fn excerpt(text: &mut String, limit: usize) -> bool {
-    if text.len() <= limit {
+    shorten(
+        text,
+        limit,
+        "\n[Additional content remains in the Session]\n",
+    )
+}
+
+fn shorten(text: &mut String, limit: usize, notice: &str) -> bool {
+    if text.len() <= limit.saturating_add(notice.len()) {
         return false;
     }
     let half = limit / 2;
     let head = text.floor_char_boundary(half);
     let tail = text.ceil_char_boundary(text.len() - half);
-    text.replace_range(
-        head..tail,
-        "\n[Additional content remains in the Session]\n",
-    );
+    text.replace_range(head..tail, notice);
     true
+}
+
+#[test]
+fn only_a_task_response_consumes_job_and_delegation_results() {
+    use crate::context::runtime::ContextCursor;
+    use crate::conversation::address::ConversationAddress;
+    use crate::event::ModelStopReason;
+    use crate::{DelegationStatus, IfUnanswered};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let mut writer = EventStore::open(&path).unwrap();
+    let input = |source| EventPayload::MessageUser {
+        turn: 1,
+        ts: String::new(),
+        conversation: "main".into(),
+        source,
+        text: "Identical input text".into(),
+        delivery: crate::event::types::MessageDelivery {
+            command_id: "input".into(),
+            steering: false,
+            values: Vec::new(),
+        },
+        images: vec![],
+    };
+    let result = |request: &str| {
+        input(InputSource::Result {
+            agent: "worker".into(),
+            request: request.into(),
+            status: DelegationStatus::Completed,
+        })
+    };
+    let response = |turn, request: &str, reason| EventPayload::ModelResponse {
+        conversation: "main".into(),
+        turn,
+        ts: String::new(),
+        request_id: request.into(),
+        text: "Candidate".into(),
+        thinking: None,
+        stop_reason: reason,
+        input_tokens_total: None,
+        output_tokens_total: None,
+    };
+    for fact in [
+        input(InputSource::User),
+        input(InputSource::QuestionReply {
+            if_unanswered: IfUnanswered::Wait,
+            request: "question".into(),
+            turn: 1,
+            question: "Which scope?".into(),
+        }),
+        input(InputSource::Job("consumed".into())),
+        result("consumed"),
+        response(1, "task", ModelStopReason::EndTurn),
+        input(InputSource::Job("pending".into())),
+        result("pending"),
+        EventPayload::ToolCall {
+            turn: 2,
+            ts: String::new(),
+            conversation: "main".into(),
+            tool_call_id: "direct".into(),
+            request_id: "harness".into(),
+            index: 0,
+            tool: "delegate".into(),
+            args: serde_json::json!({}),
+        },
+        EventPayload::ToolResult {
+            turn: 2,
+            ts: String::new(),
+            conversation: "main".into(),
+            tool_call_id: "direct".into(),
+            status: "ok".into(),
+            summary: String::new(),
+            model_content: "submitted".into(),
+            truncated: false,
+            structured: None,
+        },
+        response(3, "rejected", ModelStopReason::InvalidResponse),
+    ] {
+        writer.append(fact).unwrap();
+    }
+    drop(writer);
+    let mut cursor = ContextCursor::default();
+    cursor.refresh(&path, "main", 1024 * 1024).unwrap();
+    let messages = cursor.history(&ConversationAddress::MAIN);
+    assert_eq!(9, messages.len());
+    let mut retained = HashSet::new();
+    retain_pending(&messages, 6, &path, &HashSet::from([1, 3]), &mut retained).unwrap();
+    // Keep both user constraints, both unsampled outcomes and the Harness batch.
+    assert_eq!(HashSet::from([0, 1, 5, 6, 7, 8]), retained);
 }

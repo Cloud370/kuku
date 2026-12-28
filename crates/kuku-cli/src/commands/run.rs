@@ -560,9 +560,9 @@ fn permission_ask_line(request: &PermissionRequest) -> OutputLine {
 fn permission_decision_line(
     request: &PermissionRequest,
     decision: String,
-    rule: String,
+    source: String,
 ) -> OutputLine {
-    OutputLine::permission_decision(request.id.clone(), request.tool.clone(), decision, rule)
+    OutputLine::permission_decision(request.id.clone(), request.tool.clone(), decision, source)
         .with_conversation(Some(request.conversation.as_str().into()))
 }
 

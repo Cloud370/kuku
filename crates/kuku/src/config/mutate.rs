@@ -58,7 +58,7 @@ pub fn config_patch_defaults(raw: &str) -> Result<(String, bool)> {
 fn inject_handoff_section(doc: &mut toml_edit::DocumentMut) {
     let mut section = toml_edit::Table::new();
     *section.decor_mut() = toml_edit::Decor::new(
-        "\n\n# Context handoff: inject summary when context usage exceeds threshold.\n",
+        "\n\n# Try to compact earlier context when estimated input reaches the threshold.\n",
         "",
     );
     let defaults = HandoffConfig::default();
@@ -71,10 +71,8 @@ fn inject_handoff_section(doc: &mut toml_edit::DocumentMut) {
 
 fn inject_plugin_section(doc: &mut toml_edit::DocumentMut) {
     let mut section = toml_edit::Table::new();
-    *section.decor_mut() = toml_edit::Decor::new(
-        "\n\n# Plugin system: enable/disable hook execution from .kuku/packages/.\n",
-        "",
-    );
+    *section.decor_mut() =
+        toml_edit::Decor::new("\n\n# Discover Skills in user and project packages.\n", "");
     // Default to false for patched configs — existing users opt in explicitly.
     // New installs use assets/default-config.toml which sets enabled = true.
     section["enabled"] = toml_edit::value(false);
@@ -146,7 +144,7 @@ pub fn config_sha256(bytes: &[u8]) -> String {
 /// Use `None` for the original bytes only when creating an absent file. Writers
 /// using this API share a non-blocking lock. A conflicting write returns
 /// `AlreadyExists` after comparing the bytes, or `WouldBlock` if another writer
-/// still holds the lock. The pre-comparison hook runs with the lock held.
+/// still holds the lock. The `before_compare` callback runs with the lock held.
 pub fn publish_config(
     config_path: &Path,
     original_bytes: Option<&[u8]>,

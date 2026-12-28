@@ -1,12 +1,12 @@
-use super::{
-    EventPayload, EventStore, ExecSlot, Run, RunState, SlotEvent, ToolKind, UiEvent,
-    make_waiting_run,
-};
+use std::time::Duration;
+
+use super::*;
+use crate::permission::PermissionMode;
 use crate::tool::builtin::test_helpers::noisy_timeout_command;
 
-#[tokio::test]
-async fn cancelled_tool_result_envelope_has_correct_fields() {
-    let result = crate::tool::ToolResultEnvelope::cancelled("test cancel");
+#[test]
+fn cancelled_tool_result_envelope_has_correct_fields() {
+    let result = ToolResultEnvelope::cancelled("test cancel");
     assert_eq!(result.status, "cancelled");
     assert_eq!(result.summary, "test cancel");
     assert!(result.model_content.is_empty());
@@ -19,266 +19,335 @@ async fn cancelled_tool_result_envelope_has_correct_fields() {
 
 #[tokio::test]
 async fn command_slot_preserves_timeout_truncation() {
-    let dir = tempfile::tempdir().unwrap();
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
-    let _slot = crate::query::slots::spawn_command_slot(
-        "tool_timeout".to_string(),
-        None,
-        serde_json::json!({
-            "shell": if cfg!(windows) { "cmd" } else { "sh" },
-            "cwd": dir.path().canonicalize().unwrap(),
-            "command": noisy_timeout_command(dir.path()),
-            "timeout": 1,
-            "brief": "produce bounded timeout output",
-        }),
-        "produce bounded timeout output".to_string(),
-        dir.path().to_path_buf(),
-        event_tx,
-        None,
-        crate::WorkspaceExecutionHost::default(),
-        None,
-    );
-
-    loop {
-        let (_, event) = event_rx.recv().await.unwrap();
-        if let SlotEvent::Done(result) = event {
-            assert_eq!("error", result.status);
-            assert!(result.truncated);
-            break;
+    let mut fixture = Fixture::with_limits(|limits| limits.job_foreground_wait_ms = 30_000).await;
+    let command = noisy_timeout_command(fixture.directory.path());
+    let (program, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    };
+    fixture
+        .queue(
+            "tool_timeout",
+            "run_command",
+            serde_json::json!({
+                "program": program, "args": [flag, command], "cwd": ".", "timeout": 1,
+            }),
+        )
+        .await;
+    fixture.advance().await;
+    assert!(fixture.run.batch.slots.contains_key("tool_timeout"));
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !fixture.run.batch.slots.is_empty() {
+            fixture.advance().await;
         }
-    }
+    })
+    .await
+    .unwrap();
+    assert!(fixture.events().iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::ToolResult { tool_call_id, status, truncated, structured: Some(value), .. }
+            if tool_call_id == "tool_timeout" && status == "error" && *truncated
+                && value["stop_source"] == "timeout"
+    )));
 }
 
-#[test]
-fn cancel_pending_permission_rejects_mismatched_queued_tool() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut run = make_waiting_run(
-        dir.path().join("events.jsonl"),
-        dir.path(),
-        "req_cancel",
-        "tool_request",
-        "tool_queued",
-    );
-
-    let error = run.cancel_pending_permission("req_cancel").unwrap_err();
-
-    assert!(
-        matches!(error, crate::error::Error::InvalidEventStream(message) if message.contains("tool_request") && message.contains("tool_queued"))
-    );
+async fn waiting_for_permission() -> Fixture {
+    let mut fixture = Fixture::new().await;
+    fixture.session().set_permission_mode(PermissionMode::Ask);
+    fixture.queue_command().await;
     assert!(matches!(
-        &run.state,
-        RunState::WaitingForPermission(waiting)
-            if waiting.request.tool_call_id == "tool_request"
-                && waiting.pending.queued_tool_calls.front().unwrap().tool_call.id == "tool_queued"
+        fixture.drive().await,
+        Ok(WorkerExit::Permission(request)) if request.tool_call_id == "tool_queued"
     ));
-}
-
-#[test]
-fn cancel_pending_permission_restores_state_when_persistence_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events_dir");
-    std::fs::create_dir(&events_path).unwrap();
-    let mut run = make_waiting_run(
-        events_path,
-        dir.path(),
-        "req_cancel",
-        "tool_cancel",
-        "tool_cancel",
-    );
-
-    let error = run.cancel_pending_permission("req_cancel").unwrap_err();
-
-    assert!(matches!(error, crate::error::Error::Io(_)));
-    assert!(matches!(
-        &run.state,
-        RunState::WaitingForPermission(waiting)
-            if waiting.request.id == "req_cancel"
-                && waiting.pending.queued_tool_calls.front().unwrap().tool_call.id == "tool_cancel"
-    ));
+    fixture
 }
 
 #[tokio::test]
-async fn cancel_waiting_permission_writes_cancelled_result_without_deny() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let mut run = make_waiting_run(
-        events_path.clone(),
-        dir.path(),
-        "req_cancel",
-        "tool_cancel",
-        "tool_cancel",
+async fn cleanup_rejects_mismatched_queued_tool() {
+    let mut fixture = waiting_for_permission().await;
+    let waiting = fixture.run.batch.queue[0].approval.as_mut().unwrap();
+    waiting.tool_call_id = "tool_request".into();
+    let error = fixture.run.cleanup(StopSource::Host).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidEventStream(message)
+        if message.contains("tool_request") && message.contains("tool_queued")));
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::ToolResult { .. }))
     );
+}
 
-    run.cancel();
-    let event = run.next().await.unwrap();
+#[tokio::test]
+async fn failed_permission_cleanup_keeps_the_pending_request() {
+    let mut fixture = waiting_for_permission().await;
+    crate::event::EventStore::open(fixture.session().events_path())
+        .unwrap()
+        .fail_next_write_for_test();
+    let error = fixture.run.cleanup(StopSource::Host).await.unwrap_err();
+    assert!(matches!(error, Error::Io(_)));
+    assert!(matches!(
+        fixture.run.batch.queue[0].approval.as_ref(),
+        Some(waiting) if waiting.tool_call_id == "tool_queued"
+    ));
+    assert_eq!(
+        fixture.run.batch.queue.front().unwrap().tool_call.id,
+        "tool_queued"
+    );
+}
 
-    assert!(matches!(event, Some(UiEvent::Cancelled { turn: 1 })));
-    let events = EventStore::replay(&events_path).unwrap();
+#[tokio::test]
+async fn cancellation_before_drive_closes_permission_without_a_decision() {
+    let mut fixture = waiting_for_permission().await;
+    fixture.stop.send(Some(StopSource::Host)).unwrap();
+    assert!(matches!(fixture.drive().await, Ok(WorkerExit::Cancelled)));
+    let events = fixture.events();
     assert!(events.iter().any(|event| matches!(
-        event.payload,
-        EventPayload::ToolResult { ref tool_call_id, ref status, ref structured, .. }
-            if tool_call_id == "tool_cancel"
-                && status == "cancelled"
-                && structured == &Some(serde_json::json!({"kind": "cancelled","stop_source":"host"}))
+        &event.payload,
+        EventPayload::ToolResult { tool_call_id, status, structured: Some(value), .. }
+            if tool_call_id == "tool_queued" && status == "cancelled" && value["stop_source"] == "host"
     )));
     assert!(!events.iter().any(|event| matches!(
         event.payload,
-        EventPayload::PermissionDeny { ref tool_call_id, .. } if tool_call_id == "tool_cancel"
+        EventPayload::PermissionDeny { .. }
+            | EventPayload::PermissionAllow { .. }
+            | EventPayload::TurnCancelled { .. }
     )));
 }
 
 #[tokio::test]
-async fn cancelled_run_persists_tool_result_for_finished_active_slot() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let mut store = EventStore::open(&events_path).unwrap();
-    store
-        .append(EventPayload::TurnStarted {
-            turn: 1,
-            ts: "2026-05-20T00:00:00Z".to_string(),
-            conversation: "main".to_string(),
-        })
-        .unwrap();
-    store
-        .append(EventPayload::ToolCall {
-            turn: 1,
-            ts: "2026-05-20T00:00:01Z".to_string(),
-            conversation: None,
-            tool_call_id: "tool_cancelled".to_string(),
-            request_id: "req_1".to_string(),
-            index: 0,
-            tool: "run_command".to_string(),
-            args: serde_json::json!({"program": "printf", "args": ["hi"], "cwd": ".", "timeout": 60, "brief": "print hi"}),
-        })
-        .unwrap();
+async fn step_cancellation_returns_to_the_session_before_dispatch() {
+    let mut fixture = Fixture::new().await;
+    fixture.queue_command().await;
+    fixture.stop.send(Some(StopSource::Host)).unwrap();
+    assert!(matches!(fixture.drive().await, Ok(WorkerExit::Cancelled)));
+    assert!(fixture.run.batch.slots.is_empty());
+    assert!(!fixture.events().iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched"
+    )));
+    fixture.assert_unsettled();
+}
 
-    let (slot_event_tx, slot_event_rx) = tokio::sync::mpsc::channel(16);
-    let mut slots = std::collections::HashMap::new();
-    slots.insert(
-        "tool_cancelled".to_string(),
-        ExecSlot {
-            tool_call_id: "tool_cancelled".to_string(),
-            conversation: None,
-            kind: ToolKind::Command { pid: None },
-            workspace_access: crate::query::types::WorkspaceAccess::Independent,
-            stop_source: None,
-            job: None,
-            label: "print hi".to_string(),
-            cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
-        },
+#[tokio::test]
+async fn stopping_during_an_inline_write_records_the_actual_result_once() {
+    let mut fixture = Fixture::new().await;
+    fixture
+        .queue(
+            "save",
+            "save_value",
+            serde_json::json!({
+                "name":"report", "value":"written once"
+            }),
+        )
+        .await;
+    let session = fixture.session().clone();
+    let writer = session.hold_value_writer().await;
+    let stop = fixture.stop.clone();
+    let (exit, ()) = tokio::join!(
+        biased;
+        fixture.drive(),
+        async {
+            let events = session.events(0, 256).unwrap();
+            assert!(matches!(&events.last().unwrap().payload,
+                EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched"
+                    && value["tool_call_id"] == "save"
+            ));
+            stop.send(Some(StopSource::Host)).unwrap();
+            drop(writer);
+        }
     );
-    let mut run = Run {
-        agent: crate::conversation::address::ConversationAddress::MAIN,
-        cleanup_context: None,
-        session_id: "test".to_string(),
-        state: RunState::Cancelled {
-            stop_source: crate::StopSource::Host,
-            events_path: events_path.clone(),
-            turn: 1,
-        },
-        slots,
-        slot_event_tx: slot_event_tx.clone(),
-        slot_event_rx,
-        cancel_token: std::sync::Arc::new(tokio::sync::Notify::new()),
-        lock_path: std::path::PathBuf::new(),
-        deferred_runtime_logs: std::collections::VecDeque::new(),
-    };
+    assert!(matches!(exit, Ok(WorkerExit::Cancelled)));
+    assert_eq!(session.named_values("main").unwrap().len(), 1);
+    let events = fixture.events();
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::ToolResult {
+                tool_call_id,
+                status,
+                ..
+            } if tool_call_id == "save" => Some(status.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, ["ok"]);
+    fixture.assert_unsettled();
+}
 
-    assert!(run.cancel_tool("tool_cancelled"));
-    run.cancel_with_source(crate::StopSource::SessionClosed);
-    slot_event_tx
-        .send((
-            "tool_cancelled".to_string(),
-            SlotEvent::Done(crate::tool::ToolResultEnvelope::ok_truncated(
-                "finished after cancellation",
-                "",
-                serde_json::json!({"kind": "command_result"}),
-            )),
+#[tokio::test]
+async fn cancelled_stream_drops_model_capacity_without_finishing_the_response() {
+    let mut fixture = Fixture::new().await;
+    let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+    let stream = fixture.stream(Vec::new());
+    stream.model_permit = Some(capacity.clone().acquire_owned().await.unwrap());
+    stream.stream = Box::pin(tokio_stream::pending());
+    let stop = fixture.stop.clone();
+    let cancel = async {
+        tokio::task::yield_now().await;
+        stop.send(Some(StopSource::User)).unwrap();
+    };
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(fixture.drive(), cancel).0
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Ok(WorkerExit::Cancelled)));
+    assert_eq!(capacity.available_permits(), 1);
+    fixture.assert_unsettled();
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::ModelResponse { .. }))
+    );
+}
+
+#[tokio::test]
+async fn cancel_keeps_output_the_actual_result_and_the_first_stop_source() {
+    let mut fixture = Fixture::new().await;
+    fixture.add_slot("tool_cancelled", WorkspaceAccess::Independent);
+    fixture
+        .run
+        .batch
+        .slots
+        .get_mut("tool_cancelled")
+        .unwrap()
+        .request_stop(StopSource::Host);
+    fixture
+        .run
+        .batch
+        .slot_event_tx
+        .try_send((
+            "tool_cancelled".into(),
+            SlotEvent::Output(crate::ToolEvent::Stdout {
+                text: "last chunk".into(),
+            }),
+        ))
+        .unwrap();
+    fixture.finish_slot(
+        "tool_cancelled",
+        ToolResultEnvelope::ok_truncated(
+            "finished after cancellation",
+            "",
+            serde_json::json!({"kind": "command_result"}),
+        ),
+    );
+    let expected = (fixture.run.work.execution, fixture.run.work.turn);
+    let mut observer = fixture.session().observe(0);
+    fixture.stop.send(Some(StopSource::SessionClosed)).unwrap();
+    assert!(matches!(fixture.drive().await, Ok(WorkerExit::Cancelled)));
+    assert!(fixture.run.batch.slots.is_empty());
+    assert!(fixture.events().iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::ToolResult { tool_call_id, status, summary, truncated, structured: Some(facts), .. }
+            if tool_call_id == "tool_cancelled" && facts["stop_source"] == "host"
+                && status == "ok" && summary == "finished after cancellation" && *truncated
+    )));
+    let mut progress = Vec::new();
+    while let Some(observation) = observer.try_next().unwrap() {
+        if let crate::Observation::Live {
+            event,
+            execution_id,
+            turn,
+            ..
+        } = observation
+        {
+            assert_eq!(expected, (execution_id, turn));
+            progress.push(*event);
+        }
+    }
+    assert!(matches!(
+        progress.as_slice(),
+        [UiEvent::ToolOutput { event: crate::ToolEvent::Stdout { text }, .. }, UiEvent::ToolEnd { status, .. }]
+            if text == "last chunk" && status == "ok"
+    ));
+}
+
+#[tokio::test]
+async fn execution_error_stops_active_tools_and_reports_late_cleanup_faults() {
+    let mut fixture = Fixture::new().await;
+    fixture
+        .queue("invalid", "unknown", serde_json::json!({}))
+        .await;
+    fixture.run.batch.queue[0].origin = crate::query::batch::Origin::Harness;
+    fixture.add_slot("running", WorkspaceAccess::Independent);
+    let cancelled = fixture.run.batch.slots["running"].cancel.clone();
+    let tx = fixture.run.batch.slot_event_tx.clone();
+    let tool = async move {
+        cancelled.notified().await;
+        let mut result = ToolResultEnvelope::cancelled("cleanup failed");
+        result.faults.cleanup_incomplete = true;
+        tx.send(("running".into(), SlotEvent::Done(result)))
+            .await
+            .unwrap();
+    };
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(fixture.drive(), tool).0
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(DriveFailure::Cleanup(error))
+        if error.to_string().contains("tool cleanup did not finish")));
+    assert!(fixture.run.batch.slots.is_empty());
+    assert!(fixture.events().iter().any(|event| matches!(
+        &event.payload, EventPayload::ToolResult { tool_call_id, status, .. }
+            if tool_call_id == "running" && status == "cancelled"
+    )));
+}
+
+#[tokio::test]
+async fn output_failure_stops_dispatch_and_drains_peers_before_returning() {
+    let mut fixture = Fixture::with_limits(|limits| limits.max_tools_per_agent = 2).await;
+    fixture.queue_command().await;
+    fixture.add_slot("capture", WorkspaceAccess::Independent);
+    fixture.add_slot("peer", WorkspaceAccess::Independent);
+    fixture.finish_slot(
+        "capture",
+        ToolResultEnvelope::output_failure("capture failed", "missing output", "error", false),
+    );
+    let stop = fixture.run.batch.slots["peer"].cancel.clone();
+    let tx = fixture.run.batch.slot_event_tx.clone();
+    let peer = async move {
+        stop.notified().await;
+        tx.send((
+            "peer".into(),
+            SlotEvent::Done(ToolResultEnvelope::cancelled("stopped")),
         ))
         .await
         .unwrap();
-
-    let event = run.next().await.unwrap();
-
-    assert!(matches!(
-        event,
-        Some(UiEvent::ToolEnd { ref id, ref status, .. })
-            if id == "tool_cancelled" && status == "ok"
-    ));
-    let events = EventStore::replay(&events_path).unwrap();
-    assert!(events.iter().any(|event| matches!(
-        &event.payload,
-        EventPayload::ToolResult { tool_call_id, status, summary, truncated, structured: Some(facts), .. }
-            if tool_call_id == "tool_cancelled"
-                && facts["stop_source"] == "host"
-                && status == "ok"
-                && summary == "finished after cancellation"
-                && *truncated
+    };
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(fixture.drive(), peer).0
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(DriveFailure::Cleanup(error))
+        if error.to_string().contains("tool output could not be durably captured")));
+    assert!(fixture.run.batch.slots.is_empty());
+    let events = fixture.events();
+    assert!(!events.iter().any(|event| matches!(
+        &event.payload, EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched"
     )));
-}
-
-#[tokio::test]
-async fn resume_after_cancel_includes_turn_end_in_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    {
-        let mut store = EventStore::open(&events_path).unwrap();
-        store
-            .append(EventPayload::SessionCreated {
-                ts: "2026-05-20T00:00:00Z".to_string(),
-                session_id: "test".to_string(),
-                created_at: "2026-05-20T00:00:00Z".to_string(),
-                default_model: None,
-            })
-            .unwrap();
-        store
-            .append(EventPayload::TurnStarted {
-                turn: 1,
-                ts: "2026-05-20T00:00:00Z".to_string(),
-                conversation: "main".to_string(),
-            })
-            .unwrap();
-        store
-            .append(EventPayload::MessageUser {
-                turn: 1,
-                ts: "2026-05-20T00:00:01Z".to_string(),
-                conversation: "main".to_string(),
-                text: "hello".to_string(),
-                source: crate::InputSource::User,
-                delivery: None,
-                images: Vec::new(),
-            })
-            .unwrap();
-        store
-            .append(EventPayload::ModelResponse {
-                conversation: "main".into(),
-                turn: 1,
-                ts: "2026-05-20T00:00:02Z".to_string(),
-                request_id: "req_1".to_string(),
-                text: "partial".to_string(),
-                thinking: None,
-                stop_reason: None,
-                input_tokens_total: None,
-                output_tokens_total: None,
-            })
-            .unwrap();
-        store
-            .append(EventPayload::TurnCompleted {
-                turn: 1,
-                ts: "2026-05-20T00:00:03Z".to_string(),
-                conversation: "main".to_string(),
-            })
-            .unwrap();
-    }
-
-    let events = EventStore::replay(&events_path).unwrap();
-    let (summary, history) = crate::context::rebuild_history(
-        &events,
-        &crate::conversation::address::ConversationAddress::MAIN,
+    assert_eq!(
+        2,
+        events
+            .iter()
+            .filter(|event| matches!(event.payload, EventPayload::ToolResult { .. }))
+            .count()
     );
-    assert!(summary.is_none());
-    assert_eq!(history.len(), 2);
-    let messages: Vec<_> = history.iter().map(|m| format!("{:?}", m.role)).collect();
-    assert!(messages.contains(&"User".to_string()));
-    assert!(messages.contains(&"Assistant".to_string()));
+    assert!(events.iter().any(|event| matches!(
+        &event.payload, EventPayload::ToolResult { tool_call_id, status, structured: Some(value), .. }
+            if tool_call_id == "capture" && status == "error" && value["output_persistence_failed"] == true
+    )));
+    assert!(
+        fixture
+            .session()
+            .close()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("tool output could not be durably captured")
+    );
 }

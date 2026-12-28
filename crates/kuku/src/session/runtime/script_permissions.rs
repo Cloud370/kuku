@@ -1,12 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
 use tokio::sync::oneshot;
 
+use crate::conversation::address::ConversationAddress;
 use crate::event::{EventPayload, EventStore};
 use crate::execution::{WorkspaceActionReceipt, WorkspaceActionState};
+use crate::permission::DispatchAccess;
 use crate::query::PermissionRequest;
 use crate::tool::ToolResultEnvelope;
 use crate::tool::run_js::append_recovery_evidence;
@@ -20,24 +22,27 @@ const MAX_PENDING_SCRIPT_APPROVALS: usize = 64;
 pub(super) const RESTARTED_SCRIPT: &str =
     "The service restarted before the script settled. Restart the remaining script steps.";
 
-#[derive(Clone)]
 pub(crate) struct ScriptOwner {
+    pub(crate) agent: ConversationAddress,
     pub(crate) execution_id: u64,
+    pub(crate) turn: u64,
+    pub(crate) tool_call_id: String,
+    pub(crate) skill_names: Vec<String>,
     pub(crate) detached: Arc<AtomicBool>,
     pub(crate) steered: Arc<AtomicBool>,
     pub(crate) stop: Arc<std::sync::OnceLock<crate::StopSource>>,
 }
 
 pub(super) struct ScriptWaiter {
-    owner: ScriptOwner,
+    owner: Arc<ScriptOwner>,
     reply: oneshot::Sender<bool>,
 }
 
 impl ScriptOwner {
-    fn should_yield(&self, agent: &AgentState, skills: &[String]) -> bool {
+    fn should_yield(&self, agent: &AgentState) -> bool {
         if !self.detached.load(Ordering::Acquire)
             && agent
-                .admissible_step_input(skills, super::StepWait::Foreground)
+                .admissible_step_input(&self.skill_names, super::StepWait::Foreground)
                 .is_some()
         {
             self.steered.store(true, Ordering::Release);
@@ -45,143 +50,117 @@ impl ScriptOwner {
         self.steered.load(Ordering::Acquire)
     }
 
-    fn can_dispatch(&self, state: &State, address: &str) -> Result<bool> {
-        let agent = &state.agent(address)?.snapshot;
+    // Promotion and Job settlement both hold the Session state lock. A stopped
+    // worker can still report an outstanding result until it releases ownership.
+    fn owns_result(&self, state: &State) -> Result<bool> {
+        if state.closed {
+            return Ok(false);
+        }
+        let address = self.agent.as_str();
+        if self.detached.load(Ordering::Acquire) {
+            return Ok(state
+                .jobs
+                .capture_active(address, self.turn, &self.tool_call_id));
+        }
+        let agent = state.agent(address)?;
+        Ok(agent.active_epoch.is_some()
+            && agent.snapshot.execution_id == Some(self.execution_id)
+            && agent.snapshot.turn == Some(self.turn)
+            && matches!(
+                agent.snapshot.status,
+                AgentStatus::Running | AgentStatus::Stopped
+            ))
+    }
+
+    fn can_dispatch(&self, state: &State) -> Result<bool> {
+        let agent = state.agent(self.agent.as_str())?;
         Ok(!state.closing
-            && !state.closed
             && self.stop.get().is_none()
+            && self.owns_result(state)?
             && (self.detached.load(Ordering::Acquire)
-                || agent.status == AgentStatus::Running
-                    && agent.execution_id == Some(self.execution_id)))
+                || agent.snapshot.status == AgentStatus::Running)
+            && !self.should_yield(agent))
     }
 }
 
 impl Session {
-    pub(crate) fn script_has_step_input(
-        &self,
-        agent: &str,
-        owner: &ScriptOwner,
-        skills: &[String],
-    ) -> Result<bool> {
-        let state = self.inner.state.lock().unwrap();
-        Ok(owner.should_yield(state.agent(agent)?, skills))
+    pub(crate) fn script_can_dispatch(&self, owner: &ScriptOwner) -> Result<bool> {
+        owner.can_dispatch(&self.inner.state.lock().unwrap())
     }
 
     pub(crate) fn mark_script_action_dispatched(
         &self,
-        agent: &str,
         owner: &ScriptOwner,
-        skills: &[String],
-        payload: EventPayload,
+        access: DispatchAccess,
+        payload: Option<EventPayload>,
     ) -> Result<bool> {
-        let state = self.inner.state.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         self.ensure_journal_healthy()?;
-        if let Some(job_id) = state.agent(agent)?.snapshot.job_needing_review() {
-            return Err(Error::JobCleanupReviewRequired(job_id.to_owned()));
-        }
-        if !owner.can_dispatch(&state, agent)? || owner.should_yield(state.agent(agent)?, skills) {
+        if !owner.can_dispatch(&state)? {
             return Ok(false);
         }
-        EventStore::open(self.events_path())?.append(payload)?;
+        let read_only = access == DispatchAccess::Read;
+        if !read_only
+            && let Some(job_id) = state
+                .agent(owner.agent.as_str())?
+                .snapshot
+                .job_needing_review()
+        {
+            return Err(Error::JobCleanupReviewRequired(job_id.to_owned()));
+        }
+        if !access.allowed(state.permission_mode) {
+            return Err(Error::InvalidArgument(DispatchAccess::REVOKED.into()));
+        }
+        if !read_only {
+            let payload = payload.ok_or_else(|| {
+                Error::InvalidEventStream("script mutation has no dispatch receipt".into())
+            })?;
+            self.append_execution_fact(&mut state, payload)?;
+        }
         Ok(true)
     }
+
+    pub(crate) fn commit_script_action(
+        &self,
+        owner: &ScriptOwner,
+        payload: EventPayload,
+    ) -> Result<()> {
+        let mut state = self.inner.state.lock().unwrap();
+        if !owner.owns_result(&state)? {
+            return Err(Error::ExecutionNotActive(owner.execution_id));
+        }
+        self.ensure_journal_healthy()?;
+        self.append_execution_fact(&mut state, payload).map(drop)
+    }
+
     pub(super) fn recover_script_permissions(&self) -> Result<()> {
         let scripts = self.inner.state.lock().unwrap().recoverable_scripts.clone();
         for (turn, agent, id) in scripts {
             self.recover_paused_script(turn, &agent, &id)?;
-            self.commit(
-                &mut self.inner.state.lock().unwrap(),
-                Record::ScriptRecoveryCompleted {
-                    address: agent,
-                    turn,
-                    tool_call_id: id,
-                },
-            )?;
         }
         self.expire_script_permissions(RESTARTED_SCRIPT)
     }
 
+    // The VM cannot resume. Other calls in its batch keep their own dispatch
+    // and result evidence for the normal interrupted-Turn check.
     fn recover_paused_script(&self, turn: u64, agent: &str, id: &str) -> Result<()> {
-        let mut settled = BTreeSet::new();
-        let mut dispatched = BTreeSet::new();
-        let mut batches = BTreeMap::new();
         let mut actions = BTreeMap::new();
         EventStore::visit_after_path(self.events_path(), turn.saturating_sub(1), |event| {
-            match &event.payload {
-                EventPayload::ToolCall {
-                    conversation,
-                    turn: event_turn,
-                    tool_call_id,
-                    request_id,
-                    tool,
-                    ..
-                } if *event_turn == turn && conversation.as_deref() == Some(agent) => {
-                    batches.insert(tool_call_id.clone(), (request_id.clone(), tool.clone()));
-                }
-                EventPayload::ToolResult {
-                    conversation,
-                    turn: event_turn,
-                    tool_call_id,
-                    ..
-                } if *event_turn == turn && conversation.as_deref() == Some(agent) => {
-                    settled.insert(tool_call_id.clone());
-                }
-                EventPayload::Unknown(data)
-                    if data["kind"] == "runtime.tool_dispatched"
-                        && data["turn"] == turn
-                        && data["agent"] == agent =>
-                {
-                    if let Some(id) = data["tool_call_id"].as_str() {
-                        dispatched.insert(id.to_owned());
-                    }
-                }
-                _ => {}
-            }
-            if let Some(action) = WorkspaceActionReceipt::from_event(&event)? {
-                if action.agent == agent && action.turn == turn && action.tool_call_id == id {
-                    let ordinal = action
-                        .action_id
-                        .rsplit('/')
-                        .next()
-                        .and_then(|value| value.strip_prefix("action_"))
-                        .and_then(|value| value.parse::<usize>().ok());
-                    actions.insert((ordinal, action.action_id.clone()), action);
-                }
+            if let Some(action) = WorkspaceActionReceipt::from_event(&event)?
+                && action.agent == agent
+                && action.turn == turn
+                && action.tool_call_id == id
+            {
+                let ordinal = action
+                    .action_id
+                    .rsplit('/')
+                    .next()
+                    .and_then(|value| value.strip_prefix("action_"))
+                    .and_then(|value| value.parse::<usize>().ok());
+                actions.insert((ordinal, action.action_id.clone()), action);
             }
             Ok(())
         })?;
-        let mut writer = EventStore::open(self.events_path())?;
-        if let Some((batch, _)) = batches.get(id) {
-            let state = self.inner.state.lock().unwrap();
-            let waiting = state
-                .agent(agent)?
-                .snapshot
-                .permission
-                .as_ref()
-                .map(|request| request.tool_call_id.as_str());
-            for (sibling, (request, tool)) in &batches {
-                if request == batch
-                    && sibling != id
-                    && !settled.contains(sibling)
-                    && !(tool == "run_js" && dispatched.contains(sibling))
-                    && waiting != Some(sibling)
-                {
-                    let reason = if dispatched.contains(sibling) {
-                        "script batch interrupted after dispatch; prior effects are unknown. Inspect before retrying"
-                    } else {
-                        "script batch interrupted before this action was dispatched"
-                    };
-                    let mut outcome = ToolResultEnvelope::cancelled(reason);
-                    outcome.model_content = reason.into();
-                    writer.append(super::controls::cancelled_tool_result(
-                        agent, turn, sibling, outcome, None,
-                    )?)?;
-                }
-            }
-        }
-        if settled.contains(id) {
-            return Ok(());
-        }
         let mut outcome = ToolResultEnvelope::cancelled("run_js interrupted before settlement");
         let actions: Vec<_> = actions
             .into_values()
@@ -198,8 +177,9 @@ impl Session {
         }
         append_recovery_evidence(&mut outcome.model_content, &actions, false);
         let result = super::controls::cancelled_tool_result(agent, turn, id, outcome, None)?;
-        writer.append(result)?;
-        Ok(())
+        let mut state = self.inner.state.lock().unwrap();
+        self.ensure_journal_healthy()?;
+        self.append_execution_fact(&mut state, result).map(drop)
     }
 
     /// Return unresolved tool approvals for all Agents in this Session.
@@ -220,10 +200,53 @@ impl Session {
             .collect()
     }
 
-    pub(crate) fn request_script_permission(
+    pub(crate) async fn request_script_permission(
         &self,
         request: PermissionRequest,
-        owner: ScriptOwner,
+        owner: &Arc<ScriptOwner>,
+    ) -> Result<bool> {
+        let id = request.id.clone();
+        let mut reply = match self.register_script_permission(request, owner.clone()) {
+            Ok(reply) => reply,
+            Err(Error::ExecutionNotActive(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // Check the latched steering flag as well as the inbox. Promotion can
+        // admit the input before this waiter gets scheduled again.
+        loop {
+            let wake = {
+                let state = self.inner.state.lock().unwrap();
+                if !owner.can_dispatch(&state)? {
+                    break;
+                }
+                if owner.detached.load(Ordering::Acquire) {
+                    None
+                } else {
+                    self.inner
+                        .writer
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|writer| writer.changed().notified_owned())
+                }
+            };
+            let Some(wake) = wake else {
+                return Ok(reply.await.unwrap_or(false));
+            };
+            tokio::select! {
+                biased;
+                result = &mut reply => return Ok(result.unwrap_or(false)),
+                _ = wake => {}
+            }
+        }
+        self.end_script_permission(&id, "the script stopped before the operation was approved")?;
+        Ok(false)
+    }
+
+    fn register_script_permission(
+        &self,
+        request: PermissionRequest,
+        owner: Arc<ScriptOwner>,
     ) -> Result<oneshot::Receiver<bool>> {
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
@@ -239,7 +262,11 @@ impl Session {
             ));
         }
         let address = request.conversation.as_str().to_owned();
-        if !owner.can_dispatch(&state, &address)? {
+        if request.conversation != owner.agent
+            || request.turn != owner.turn
+            || request.tool_call_id != owner.tool_call_id
+            || !owner.can_dispatch(&state)?
+        {
             return Err(Error::ExecutionNotActive(owner.execution_id));
         }
         self.commit(
@@ -268,7 +295,7 @@ impl Session {
         let Some(waiter) = replies.get(request_id) else {
             return Err(Error::PermissionRequestNotPending(request_id.into()));
         };
-        if waiter.reply.is_closed() || !waiter.owner.can_dispatch(state, address)? {
+        if waiter.reply.is_closed() || !waiter.owner.can_dispatch(state)? {
             return Err(Error::PermissionRequestNotPending(request_id.into()));
         }
         self.commit(

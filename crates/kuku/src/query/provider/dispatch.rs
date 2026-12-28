@@ -1,22 +1,24 @@
 use std::time::{Duration, Instant};
 
+use tokio::sync::OwnedSemaphorePermit;
+
 use crate::error::Result;
-use crate::event::{EventPayload, EventStore};
+use crate::event::EventPayload;
 use crate::log::LogLevel;
 use crate::provider::types::{
     PreparedProviderRequest, ProviderCorrelation, ProviderFailure, ProviderFailureKind,
     ResolvedProvider,
 };
-use crate::query::helpers::{append_model_error, append_turn_interrupted, now_timestamp};
-use crate::query::tool_exec::record_plugin_hooks;
-use crate::query::types::{PendingRun, PendingStep, RequestTiming, StreamingChunkState, UiEvent};
+use crate::query::frozen::PreparedContext;
+use crate::query::helpers::now_timestamp;
+use crate::query::types::{ModelStreamState, RequestTiming, StepOutcome, TurnState, UiEvent};
 
 use super::compaction::{self, Outcome as CompactionOutcome};
 use super::retry::{
-    PreflightError, RetryEvent, RetryPhase, RetryStopReason, preflight_stream, record_retry_event,
+    RetryEvent, RetryPhase, RetryStopReason, preflight_stream, record_retry_event,
     retry_stop_reason, scheduled_retry_delay,
 };
-use super::{emit_runtime_log, pending_failure_step};
+use super::{commit_model_fact, emit_runtime_log};
 
 struct ProviderAttempt {
     stream: crate::provider::ProviderChunkStream,
@@ -31,29 +33,41 @@ enum DispatchOutcome {
         failure: ProviderFailure,
         attempt: u8,
     },
-    Cancelled,
+}
+
+/// Kept only while the current model response can still require regeneration.
+pub(in crate::query) struct PreparedStep {
+    resolved: ResolvedProvider,
+    context: PreparedContext,
+    request: PreparedProviderRequest,
+    recover_context: bool,
+}
+
+async fn acquire_capacity(pending: &mut TurnState) -> Result<Option<OwnedSemaphorePermit>> {
+    super::require_runtime_execution(pending)?;
+    let capacity = crate::query::budget::acquire_model_permit(
+        &pending.session.inner.model_capacity,
+        &mut pending.stop,
+    )
+    .await?;
+    if capacity.is_some() {
+        super::require_runtime_execution(pending)?;
+    }
+    Ok(capacity)
 }
 
 pub(super) async fn dispatch_provider_step(
-    mut pending: PendingRun,
+    pending: &mut TurnState,
     resolved_config: ResolvedProvider,
-    existing_events: Vec<crate::event::StoredEvent>,
-    mut frozen_context: Option<crate::query::frozen::ContextCommit>,
-) -> Result<PendingStep> {
-    super::require_runtime_execution(&pending)?;
-    run_model_pre_request_hooks(&mut pending, &resolved_config).await?;
-    let handoff_active = pending.handoff_triggered;
-    let correlation = super::request_correlation(&pending, &resolved_config);
-    let capacity = match &pending.query.model_capacity {
-        Some(capacity) => Some(capacity.clone().acquire_owned().await.map_err(|_| {
-            crate::Error::InvalidArgument("session model capacity is closed".into())
-        })?),
-        None => None,
+    mut context: PreparedContext,
+) -> Result<StepOutcome> {
+    let Some(capacity) = acquire_capacity(pending).await? else {
+        return crate::query::step::cancellation_step(pending);
     };
-    super::require_runtime_execution(&pending)?;
+    let correlation = super::request_correlation(pending, &resolved_config);
     let prepare_started = Instant::now();
-    let max_request_bytes = pending.query.runtime_limits.max_request_bytes;
-    let mut prepared = prepare_body(&pending, &resolved_config, &correlation);
+    let max_request_bytes = pending.session.inner.options.limits.max_request_bytes;
+    let mut prepared = prepare_request(pending, &resolved_config, &correlation, &context.request);
     let request_prepare_us = prepare_started
         .elapsed()
         .as_micros()
@@ -62,7 +76,7 @@ pub(super) async fn dispatch_provider_step(
         .as_ref()
         .ok()
         .map(|request| request.body.as_bytes().len());
-    let mut recover_context = frozen_context.is_some() && pending.config.handoff().enabled;
+    let mut recover_context = pending.config.handoff().enabled;
     let wire_pressure = matches!(
         &prepared,
         Err(crate::Error::Provider {
@@ -72,19 +86,18 @@ pub(super) async fn dispatch_provider_step(
     ) || initial_bytes
         .zip(max_request_bytes)
         .is_some_and(|(bytes, limit)| bytes > limit);
-    if let Some(context) = frozen_context.as_mut().filter(|context| {
-        recover_context
-            && (wire_pressure
-                || (prepared.is_ok() && compaction::needed(&pending, context, &resolved_config)))
-    }) {
+    if recover_context
+        && (wire_pressure
+            || (prepared.is_ok() && compaction::needed(pending, &context, &resolved_config)))
+    {
         let trigger = if wire_pressure {
             compaction::Trigger::RequestBytes
         } else {
             compaction::Trigger::Pressure
         };
         match Box::pin(compaction::compact(
-            &mut pending,
-            context,
+            pending,
+            &mut context,
             &resolved_config,
             &correlation,
             initial_bytes,
@@ -99,33 +112,49 @@ pub(super) async fn dispatch_provider_step(
                 prepared = Ok(*body);
             }
             CompactionOutcome::Cancelled => return super::super::step::cancellation_step(pending),
-            CompactionOutcome::NewInput => {
-                return Ok(PendingStep::Pending {
-                    pending: Box::new(pending),
-                    slot: None,
-                    event: None,
-                });
-            }
         }
     }
-    let mut prepared = prepared?;
-    let mut lead_events = Vec::new();
+    let step = PreparedStep {
+        resolved: resolved_config,
+        context,
+        request: prepared?,
+        recover_context,
+    };
+    dispatch(pending, step, capacity, request_prepare_us).await
+}
+
+impl PreparedStep {
+    pub(in crate::query) async fn regenerate(self, pending: &mut TurnState) -> Result<StepOutcome> {
+        let Some(capacity) = acquire_capacity(pending).await? else {
+            return crate::query::step::cancellation_step(pending);
+        };
+        pending.request_num += 1;
+        dispatch(pending, self, capacity, 0).await
+    }
+}
+
+async fn dispatch(
+    pending: &mut TurnState,
+    mut step: PreparedStep,
+    capacity: OwnedSemaphorePermit,
+    request_prepare_us: u64,
+) -> Result<StepOutcome> {
+    let max_request_bytes = pending.session.inner.options.limits.max_request_bytes;
+    let resolved_config = &step.resolved;
     let (request_id, outcome) = loop {
+        let prepared = &step.request;
         let request_bytes = prepared.body.as_bytes().len();
         if let Some(limit) = max_request_bytes.filter(|limit| request_bytes > *limit) {
             return Err(crate::Error::InvalidArgument(format!(
                 "prepared model request exceeds the configured byte limit ({request_bytes} bytes, limit {limit} bytes)"
             )));
         }
-        let request = pending
-            .request_base
-            .as_ref()
-            .expect("prepared task request");
-        let input_limit = request.context_headroom(&resolved_config).input_budget();
-        let estimated_input = frozen_context.as_ref().map_or_else(
-            || request.estimated_input_tokens(),
-            |context| context.estimated_input_tokens,
-        );
+        let input_limit = step
+            .context
+            .request
+            .context_headroom(resolved_config)
+            .input_budget();
+        let estimated_input = step.context.commit.estimated_input_tokens;
         if estimated_input > input_limit {
             return Err(crate::Error::Provider {
                 kind: ProviderFailureKind::ContextTooLarge,
@@ -137,64 +166,55 @@ pub(super) async fn dispatch_provider_step(
             });
         }
         let request_id = format!("req_{}", pending.request_num);
-        crate::query::budget::reserve(&pending.query)?;
-        if let Some(context) = frozen_context.take() {
-            crate::query::frozen::record_prepared(
-                &mut pending,
-                &request_id,
-                &prepared,
-                context,
-                request_prepare_us,
-                input_limit,
-                resolved_config.route_context_window,
-            )?;
-        }
-        announce_request(
-            &mut pending,
-            &resolved_config,
+        pending.session.inner.model_budget.reserve()?;
+        crate::query::frozen::record_prepared(
+            pending,
             &request_id,
-            &mut lead_events,
+            prepared,
+            &mut step.context.commit,
+            request_prepare_us,
+            input_limit,
+            resolved_config.route_context_window,
         )?;
+        announce_request(pending, resolved_config, &request_id)?;
         let provider_trace = Some(crate::provider::trace::ProviderTraceMetadata {
             kuku_home: pending.kuku_home.clone(),
             session_id: pending.session_id.clone(),
             turn: pending.turn,
             request_id: request_id.clone(),
             logs: pending.config.logs(),
-            mode: pending.query.provider_trace,
+            mode: pending.session.inner.options.provider_trace,
         });
 
         let outcome = dispatch_prepared(
-            &mut pending,
-            &resolved_config,
-            &prepared,
+            pending,
+            resolved_config,
+            prepared,
             &request_id,
             provider_trace,
-            recover_context,
+            step.recover_context,
         )
         .await?;
         let DispatchOutcome::ContextRejected { failure, attempt } = outcome else {
             break (request_id, outcome);
         };
 
-        let execution = pending
-            .query
-            .runtime_execution
-            .expect("context rejection belongs to a Session");
-        let session = super::runtime_session(&pending, execution)?;
-        session.commit_model_facts(pending.conversation.as_str(), execution, [EventPayload::Unknown(serde_json::json!({
-            "kind": "runtime.model_rejected", "ts": now_timestamp()?, "agent": pending.conversation.as_str(),
-            "turn": pending.turn, "request_id": request_id, "attempt": attempt, "status": failure.status,
-            "reason": failure.kind.as_event_kind(),
-        }))])?;
+        commit_model_fact(
+            pending,
+            EventPayload::Unknown(serde_json::json!({
+                "kind": "runtime.model_rejected", "ts": now_timestamp()?, "agent": pending.conversation.as_str(),
+                "turn": pending.turn, "request_id": request_id, "attempt": attempt, "status": failure.status,
+                "reason": failure.kind.as_event_kind(),
+            })),
+        )?;
         pending.model_request_count += 1;
-        let selection = crate::query::frozen::prepare(&mut pending, false).await?;
-        pending.request_base = Some(selection.request);
-        let mut context = selection.commit;
+        // Compact the exact request the provider rejected. Re-preparing here
+        // would append fresh Job timing and other dynamic notices to this Step.
+        let correlation = super::request_correlation(pending, resolved_config);
         match Box::pin(compaction::compact(
-            &mut pending,
-            &mut context,
-            &resolved_config,
+            pending,
+            &mut step.context,
+            resolved_config,
             &correlation,
             Some(request_bytes),
             compaction::Trigger::ProviderOverflow {
@@ -204,14 +224,13 @@ pub(super) async fn dispatch_provider_step(
         .await?
         {
             CompactionOutcome::Replace(body) => {
-                recover_context = false;
-                prepared = *body;
-                frozen_context = Some(context);
+                step.recover_context = false;
+                step.request = *body;
                 pending.request_num += 1;
             }
             CompactionOutcome::Keep | CompactionOutcome::Failed => {
                 record_retry_event(
-                    &pending,
+                    pending,
                     RetryEvent {
                         request_id: &request_id,
                         failure: &failure,
@@ -225,14 +244,6 @@ pub(super) async fn dispatch_provider_step(
                 break (request_id, DispatchOutcome::Failure(failure));
             }
             CompactionOutcome::Cancelled => return super::super::step::cancellation_step(pending),
-            CompactionOutcome::NewInput => {
-                pending.pending_events.extend(lead_events);
-                return Ok(PendingStep::Pending {
-                    pending: Box::new(pending),
-                    slot: None,
-                    event: None,
-                });
-            }
         }
     };
 
@@ -242,21 +253,19 @@ pub(super) async fn dispatch_provider_step(
             started,
             provider_attempt,
         }) => {
-            let conversation = pending.conversation.clone();
-            Ok(PendingStep::Streaming(Box::new(StreamingChunkState {
-                pending,
-                conversation,
+            let pricing = crate::provider::cost::RequestPricing::new(
+                &resolved_config.options,
+                &step.request.model,
+                &step.request.url,
+                step.request.settings.service_tier.as_deref(),
+            );
+            Ok(StepOutcome::Streaming(Box::new(ModelStreamState {
+                retry_step: crate::query::tool_response::can_regenerate(pending).then_some(step),
                 request_id,
                 stream,
                 provider_attempt,
-                stream_failure: None,
                 accounting: super::super::types::RequestAccounting {
-                    pricing: crate::provider::cost::RequestPricing::new(
-                        &resolved_config.options,
-                        &prepared.model,
-                        &prepared.url,
-                        prepared.settings.service_tier.as_deref(),
-                    ),
+                    pricing,
                     ..Default::default()
                 },
                 accumulated_text: String::new(),
@@ -277,119 +286,44 @@ pub(super) async fn dispatch_provider_step(
                     elapsed_us: None,
                     generation: Default::default(),
                 }),
-                lead_events,
-                handoff_detector: if handoff_active {
-                    Some(crate::query::handoff::HandoffDetector::new())
-                } else {
-                    None
-                },
                 thinking_start: None,
                 thinking_duration_ms: 0,
-                model_permit: capacity,
+                model_permit: Some(capacity),
             })))
         }
         DispatchOutcome::ContextRejected { .. } => unreachable!(),
-        DispatchOutcome::Cancelled => super::super::step::cancellation_step(pending),
-        DispatchOutcome::Failure(failure)
-            if matches!(failure.kind, ProviderFailureKind::ContextTooLarge)
-                && pending.query.runtime.is_none() =>
-        {
-            let user_input = existing_events
-                .iter()
-                .rev()
-                .find_map(|e| match &e.payload {
-                    EventPayload::MessageUser {
-                        conversation,
-                        text,
-                        source,
-                        delivery,
-                        ..
-                    } if conversation == pending.conversation.as_str() => Some(
-                        crate::context::replay::render_input(text, source, delivery.as_ref()),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_else(|| pending.query.prompt.clone());
-            let mut store = EventStore::open(&pending.events_path)?;
-            store.append(EventPayload::Handoff {
-                turn: pending.turn,
-                ts: now_timestamp()?,
-                request_id: request_id.clone(),
-                summary: user_input,
-                keep_turns: pending.handoff_keep_turns,
-            })?;
-            store.append(EventPayload::ModelError {
-                conversation: pending.conversation.as_str().to_string(),
-                turn: pending.turn,
-                ts: now_timestamp()?,
-                request_id: request_id.clone(),
-                kind: "context_too_large".to_string(),
-                message: failure.message.clone(),
-            })?;
-            drop(store);
-            append_turn_interrupted(
-                &pending.events_path,
-                &pending.conversation,
-                pending.turn,
-                "context_too_large",
-            )?;
-            Ok(pending_failure_step(
-                pending,
-                lead_events,
-                crate::error::Error::Provider {
-                    kind: failure.kind,
-                    message: failure.message,
-                    provider: Some(resolved_config.kind.as_str().to_string()),
-                    model: Some(resolved_config.model.clone()),
-                },
-            ))
-        }
         DispatchOutcome::Failure(failure) => {
-            append_model_error(
-                &pending.events_path,
-                &pending.conversation,
-                pending.turn,
-                request_id,
-                failure.kind.as_event_kind(),
-                &failure.message,
-            )?;
-            append_turn_interrupted(
-                &pending.events_path,
-                &pending.conversation,
-                pending.turn,
-                failure.kind.as_event_kind(),
-            )?;
-            Ok(pending_failure_step(
+            commit_model_fact(
                 pending,
-                lead_events,
-                crate::error::Error::Provider {
-                    kind: failure.kind,
-                    message: failure.message,
-                    provider: Some(resolved_config.kind.as_str().to_string()),
-                    model: Some(resolved_config.model.clone()),
+                EventPayload::ModelError {
+                    conversation: pending.conversation.as_str().into(),
+                    turn: pending.turn,
+                    ts: now_timestamp()?,
+                    request_id,
+                    kind: failure.kind.as_event_kind().into(),
+                    message: failure.message.clone(),
                 },
-            ))
+            )?;
+            Err(crate::error::Error::Provider {
+                kind: failure.kind,
+                message: failure.message,
+                provider: Some(resolved_config.kind.as_str().to_string()),
+                model: Some(resolved_config.model.clone()),
+            })
         }
     }
 }
 
 fn announce_request(
-    pending: &mut PendingRun,
+    pending: &mut TurnState,
     resolved: &ResolvedProvider,
     request_id: &str,
-    lead_events: &mut Vec<UiEvent>,
 ) -> Result<()> {
     let provider = resolved.kind.as_str().to_owned();
     let model = resolved.model.clone();
-    emit_runtime_log(
-        pending,
-        LogLevel::Info,
-        "runtime.model_request",
-        format!("requesting {provider} model {model}"),
-        Some(serde_json::json!({"provider": provider, "model": model, "request_id": request_id})),
-    )?;
-    lead_events.extend(pending.pending_events.drain(..));
-    lead_events.push(UiEvent::ModelRequest {
+    let metadata = serde_json::json!({"provider":provider, "model":model, "request_id":request_id});
+    let description = format!("requesting {provider} model {model}");
+    pending.publish(UiEvent::ModelRequest {
         model,
         provider,
         conversation: pending.conversation.clone(),
@@ -397,50 +331,43 @@ fn announce_request(
         request_id: request_id.into(),
         request_ordinal: pending.model_request_count + 1,
     });
-    if pending.request_num == 1 {
-        lead_events.push(UiEvent::TurnStart { turn: pending.turn });
-    }
-    Ok(())
-}
-
-fn prepare_body(
-    pending: &PendingRun,
-    resolved: &ResolvedProvider,
-    correlation: &ProviderCorrelation,
-) -> Result<PreparedProviderRequest> {
-    let request = pending
-        .request_base
-        .as_ref()
-        .expect("request base captured");
-    prepare_request(pending, resolved, correlation, request)
+    emit_runtime_log(
+        pending,
+        LogLevel::Info,
+        "runtime.model_request",
+        description,
+        Some(metadata),
+    )
 }
 
 pub(super) fn prepare_request(
-    pending: &PendingRun,
+    pending: &TurnState,
     resolved: &ResolvedProvider,
     correlation: &ProviderCorrelation,
     request: &crate::query::request::OwnedRequestBase,
 ) -> Result<PreparedProviderRequest> {
     let current_user_index = request.current_user_index();
     let request = request.request();
-    if pending.query.runtime_execution.is_some() && pending.query.model_adapter.is_none() {
+    if pending.session.inner.options.model_adapter.is_none() {
         crate::provider::prepare::prepare_provider_request_with_media(
             resolved,
             &request,
             correlation,
-            pending.query.runtime_limits.context_replay_bytes(),
+            pending.session.inner.options.limits.context_replay_bytes(),
             current_user_index,
             |image| {
-                super::super::runtime_tools::runtime_session(pending)?
+                pending
+                    .session
                     .read_model_image(pending.conversation.as_str(), image)
             },
             |image| {
-                super::super::runtime_tools::runtime_session(pending)?
+                pending
+                    .session
                     .read_input_image(pending.conversation.as_str(), image)
             },
         )
     } else {
-        crate::provider::prepare::prepare_provider_request(resolved, &request, Some(correlation))
+        crate::provider::prepare::prepare_provider_request(resolved, &request, correlation)
     }
     .map_err(|failure| crate::Error::Provider {
         kind: failure.kind,
@@ -451,26 +378,23 @@ pub(super) fn prepare_request(
 }
 
 async fn dispatch_prepared(
-    pending: &mut PendingRun,
+    pending: &mut TurnState,
     resolved: &ResolvedProvider,
     prepared: &PreparedProviderRequest,
     request_id: &str,
     trace: Option<crate::provider::trace::ProviderTraceMetadata>,
     recover_context: bool,
 ) -> Result<DispatchOutcome> {
-    if let Some(execution) = pending.query.runtime_execution {
-        super::runtime_session(pending, execution)?.commit_model_facts(
-            pending.conversation.as_str(),
-            execution,
-            [EventPayload::Unknown(serde_json::json!({
-                "kind": "runtime.model_dispatched",
-                "ts": now_timestamp()?,
-                "agent": pending.conversation.as_str(),
-                "turn": pending.turn,
-                "request_id": request_id,
-            }))],
-        )?;
-    }
+    commit_model_fact(
+        pending,
+        EventPayload::Unknown(serde_json::json!({
+            "kind": "runtime.model_dispatched",
+            "ts": now_timestamp()?,
+            "agent": pending.conversation.as_str(),
+            "turn": pending.turn,
+            "request_id": request_id,
+        })),
+    )?;
     let mut failed_attempt = 1;
     let mut started = Instant::now();
     let mut result = crate::query::adapters::model_stream(
@@ -483,7 +407,7 @@ async fn dispatch_prepared(
     .await;
     loop {
         let failure = match result {
-            Ok(stream) => match preflight_stream(stream, &pending.cancel_token).await {
+            Ok(stream) => match preflight_stream(stream).await {
                 Ok(stream) => {
                     return Ok(DispatchOutcome::Attempt(ProviderAttempt {
                         stream,
@@ -491,8 +415,7 @@ async fn dispatch_prepared(
                         provider_attempt: failed_attempt,
                     }));
                 }
-                Err(PreflightError::Failure(failure)) => failure,
-                Err(PreflightError::Cancelled) => return Ok(DispatchOutcome::Cancelled),
+                Err(failure) => failure,
             },
             Err(failure) => failure,
         };
@@ -502,14 +425,16 @@ async fn dispatch_prepared(
                 attempt: failed_attempt,
             });
         }
-        if pending.query.runtime.is_none() {
-            return Ok(DispatchOutcome::Failure(failure));
-        }
         let stop_reason = retry_stop_reason(
-            pending.query.runtime_limits.retry_transient_provider_errors,
+            pending
+                .session
+                .inner
+                .options
+                .limits
+                .retry_transient_provider_errors,
             &failure,
             failed_attempt,
-            crate::query::budget::exhausted(&pending.query),
+            pending.session.inner.model_budget.exhausted(),
         );
         if let Some(stop_reason) = stop_reason {
             record_retry_event(
@@ -540,9 +465,10 @@ async fn dispatch_prepared(
                 stop_reason: None,
             },
         )?;
+        // The worker cancels the whole model step, including backoff and preflight.
         tokio::time::sleep(delay).await;
         super::require_runtime_execution(pending)?;
-        if crate::query::budget::reserve(&pending.query).is_err() {
+        if pending.session.inner.model_budget.reserve().is_err() {
             record_retry_event(
                 pending,
                 RetryEvent {
@@ -581,41 +507,4 @@ async fn dispatch_prepared(
         )
         .await;
     }
-}
-
-async fn run_model_pre_request_hooks(
-    pending: &mut PendingRun,
-    resolved: &ResolvedProvider,
-) -> Result<()> {
-    if let Some(ref plugin_reg) = pending.plugin_registry {
-        let hooks = plugin_reg.hooks_for(crate::plugin::HookEvent::ModelPreRequest);
-        if !hooks.is_empty() && crate::query::tool_exec::runtime_hooks_allowed(&pending.query)? {
-            let input = crate::plugin::executor::HookInput {
-                event: "model.pre_request".into(),
-                session_dir: pending
-                    .events_path
-                    .parent()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into(),
-                extra: serde_json::json!({ "connection": resolved.connection_name, "model": resolved.model }),
-            };
-            let sd = pending.events_path.parent().unwrap().to_path_buf();
-            let ws = pending.workspace.clone();
-            let results = crate::plugin::executor::execute_hooks(hooks, &input, &sd, &ws).await?;
-            for r in &results {
-                if let Some(ref ctx) = r.output.additional_context {
-                    pending.hook_context.push(ctx.clone());
-                }
-            }
-            record_plugin_hooks(
-                &pending.events_path,
-                pending.turn,
-                "model.pre_request",
-                &results,
-            )?;
-        }
-    }
-
-    Ok(())
 }

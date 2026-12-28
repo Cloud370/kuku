@@ -187,6 +187,14 @@ def restart_pending_script(client, workspace, *, approved):
         query = urlencode({"workspace": workspace})
         path = f"/sessions/{session}/permissions?{query}"
 
+        def facts():
+            events = client.request("GET", f"/sessions/{session}/events?{query}").as_json()["events"]
+            return [event["payload"] for event in events]
+
+        def committed_writes():
+            return sum(fact.get("kind") == "workspace.action" and fact.get("target") == prefix
+                       and fact.get("status") == "ok" for fact in facts())
+
         def next_request():
             return next((item["request"] for item in client.request("GET", path).as_json()["approvals"]
                          if item["request"]["candidate"] == pending_file), None)
@@ -196,6 +204,7 @@ def restart_pending_script(client, workspace, *, approved):
             assert client.request("GET", path).as_json()["approvals"] == []
         else:
             pending = eventually("the script to wait on the second write", next_request)
+        eventually("the committed first write receipt", committed_writes)
         client.kill(client.connection())
 
     with client.terminal(workspace, confirm_permissions=False) as terminal:
@@ -207,21 +216,33 @@ def restart_pending_script(client, workspace, *, approved):
         client.provider.assert_idle(duration=0.2)
         assert (workspace / prefix).read_text(encoding="utf-8") == "committed"
         assert not (workspace / pending_file).exists() and not (workspace / sibling).exists()
-        events = client.request("GET", f"/sessions/{session}/events?{query}").as_json()["events"]
-        facts = [event["payload"] for event in events]
-        assert sum(fact.get("kind") == "workspace.action" and fact.get("target") == prefix
-                   and fact.get("status") == "ok" for fact in facts) == 1
-        records = [fact["record"] for fact in facts if fact.get("kind") == "runtime.operation"]
+        assert committed_writes() == 1
+        records = [fact["record"] for fact in facts() if fact.get("kind") == "runtime.operation"]
         if pending:
             assert any(record.get("operation") == "script_permission_ended"
                        and record.get("request_id") == pending["id"] for record in records)
         terminal.expect("Enter continue")
         terminal.press("\r")
+        # The submitted sibling never ran. Explicit continuation asks about
+        # that action under the current policy, without reviving the script.
+        terminal.expect("Tool approvals (1) · F2 Review")
+        approvals = client.request("GET", path).as_json()["approvals"]
+        assert len(approvals) == 1
+        request = approvals[0]["request"]
+        assert request["tool_call_id"] == "queued-write"
+        assert request["tool"] == "write_file" and request["candidate"] == sibling
+        client.provider.assert_idle()
+        terminal.press(F2)
+        terminal.expect("Tool approval", also=(sibling, "write_file"))
+        terminal.press("n")
         resumed = client.provider.next("interrupted-script")
         result = resumed.tool_result("interrupted-script", error=True)["content"]
         assert "Restart the remaining script steps" in result and prefix in result, result
-        resumed.tool_result("queued-write", error=True)
-        assert not (workspace / sibling).exists()
+        assert "denied" in resumed.tool_result("queued-write", error=True)["content"]
+        assert committed_writes() == 1
+        assert [fact["tool_call_id"] for fact in facts()
+                if fact.get("kind") == "runtime.tool_dispatched"] == ["interrupted-script"]
+        assert not (workspace / pending_file).exists() and not (workspace / sibling).exists()
         resumed.text("The saved prefix is available for the next step.")
         terminal.expect("The saved prefix is available for the next step.")
         terminal.exit_cleanly()

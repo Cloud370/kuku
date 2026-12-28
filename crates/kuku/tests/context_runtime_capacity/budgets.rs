@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
+use super::super::{assert_prepared_body, assert_wire_prefix, fixed_date_prompts};
 use super::{
     CHECKPOINT, EARLIER_REPLY, MockServer, POST, WIRE_LIMIT, agent, common, facts, idle, last_user,
     options, request_body, response,
 };
+use kuku::context::{CanonicalMessage, MessageBlock};
 use kuku::event::{EventPayload, EventStore};
-use kuku::{AgentStatus, Input, NamedValueSource, OutputRead, Session};
+use kuku::permission::{AuthorizationDecision, ToolAuthorization, ToolAuthorizer};
+use kuku::{Activation, AgentStatus, Input, InputStatus, NamedValueSource, OutputRead, Session};
 use serde_json::{Value, json};
 
 const PAGE_BYTES: usize = 8192;
@@ -278,7 +282,133 @@ fn page_results(body: &Value) -> Vec<(&str, &str)> {
 
 fn page_data(index: usize) -> String {
     let header = format!("payload-page-{index:02}\n");
-    format!("{header}{}", "x".repeat(PAGE_BYTES - header.len()))
+    let middle = format!("middle-page-{index:02}");
+    let mut page = format!("{header}{}", "x".repeat(PAGE_BYTES - header.len()));
+    page.replace_range(PAGE_BYTES / 2..PAGE_BYTES / 2 + middle.len(), &middle);
+    page
+}
+
+#[tokio::test]
+async fn byte_limit_shortens_only_pending_result_views_and_keeps_their_receipts() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut config, path) = options(&server, workspace.path(), data.path());
+    config.config.handoff.enabled = true;
+    config
+        .config
+        .models
+        .get_mut(&config.config.default_model)
+        .unwrap()
+        .context_window = Some(100_000);
+    config.limits.max_request_bytes = Some(WIRE_LIMIT);
+    let session = Session::open(config).await.unwrap();
+    let mut agent = agent();
+    agent.tools = Some(vec!["read_output".into()]);
+    session.create_agent("create", "main", agent).unwrap();
+    let original = (0..8).map(page_data).collect::<String>();
+    session
+        .save_named_value("main", "capture", NamedValueSource::Text(original), false)
+        .await
+        .unwrap();
+    let calls = [0, 1].map(|index| {
+        let args = json!({"name":"capture","offset":index * 4 * PAGE_BYTES,"limit":4 * PAGE_BYTES});
+        json!({"id": format!("page-{index}"),"type":"function",
+            "function":{"name":"read_output","arguments":args.to_string()}})
+    });
+    let scan = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                let body = request_body(request);
+                last_user(&body) == Some(QUERY) && page_results(&body).is_empty()
+            });
+            then.status(200)
+                .body(response(json!({"tool_calls":calls}), "tool_calls"));
+        })
+        .await;
+    let summary = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                last_user(&request_body(request))
+                    .is_some_and(|text| text.starts_with("Write a checkpoint"))
+                    && request.body.as_deref().unwrap().len() <= WIRE_LIMIT
+            });
+            then.status(200)
+                .body(response(json!({"content":CHECKPOINT}), "stop"));
+        })
+        .await;
+    let continuation = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                let body = request_body(request);
+                last_user(&body) == Some(QUERY)
+                    && body.to_string().contains("<kuku_checkpoint>")
+                    && common::capture_http_request(request)
+            });
+            then.status(200)
+                .body(response(json!({"content":"Scan complete."}), "stop"));
+        })
+        .await;
+    session.send(Input::new("scan", "main", QUERY)).unwrap();
+    idle(&session, "main").await;
+    let events = EventStore::replay(session.events_path()).unwrap();
+    session.close().await.unwrap();
+    scan.assert_hits_async(1).await;
+    summary.assert_hits_async(1).await;
+    continuation.assert_hits_async(1).await;
+    let start = &facts(&events, "runtime.compaction_started", "main")[0];
+    assert_eq!("request_byte_budget", start["trigger"]);
+    let bodies = common::take_http_requests(&path);
+    let [body] = bodies.as_slice() else {
+        panic!("expected one replacement")
+    };
+    assert!(serde_json::to_vec(body).unwrap().len() <= WIRE_LIMIT);
+    let [.., assistant, _, _] = body["messages"].as_array().unwrap().as_slice() else {
+        panic!("expected a native pair for each result");
+    };
+    let receipts = page_results(body);
+    assert_eq!(calls.len(), receipts.len());
+    for (index, (id, preview)) in receipts.into_iter().enumerate() {
+        let call = &assistant["tool_calls"][index];
+        assert_eq!(id, call["id"]);
+        assert_eq!(calls[index]["function"]["name"], call["function"]["name"]);
+        let args: Value =
+            serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(index * 4 * PAGE_BYTES, args["offset"]);
+        let marker = format!("middle-page-{:02}", index * 4 + 1);
+        let original = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::ToolResult {
+                    tool_call_id,
+                    model_content,
+                    ..
+                } if tool_call_id == id => Some(model_content),
+                _ => None,
+            })
+            .unwrap();
+        assert!(original.contains(&marker));
+        assert!(!preview.contains(&marker));
+        assert!(preview.contains("Middle omitted") && preview.contains(id));
+        assert!(preview.contains("read_output") && preview.contains("query_session"));
+        assert!(
+            preview.starts_with(&original[..64])
+                && preview.ends_with(&original[original.len() - 64..])
+        );
+    }
+}
+
+#[derive(Debug)]
+struct DeferStat;
+
+impl ToolAuthorizer for DeferStat {
+    fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+        Ok(if action.tool.name == "stat_file" {
+            AuthorizationDecision::Defer
+        } else {
+            AuthorizationDecision::Allow
+        })
+    }
 }
 
 #[tokio::test]
@@ -286,32 +416,18 @@ async fn overflow_summary_bounds_large_assistant_evidence_and_keeps_the_latest_b
     const PRIOR: &str = "Older evidence from the completed turn.";
     const LATEST: &str = "Latest evidence before checking the file.";
     const CURRENT: &str = "Check the fixture and report.";
-    const HOOK: &str = "Keep the just-issued runtime instruction verbatim.";
+    const TIMING: &str = "running_jobs";
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("seed.txt"), "workspace fact").unwrap();
     let (mut config, path) = options(&server, workspace.path(), data.path());
+    let prompts = fixed_date_prompts();
+    config.prompts_dir = Some(prompts.path().into());
     config.config.handoff.enabled = true;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        config.config.plugin.enabled = true;
-        let package = workspace.path().join(".kuku/packages/context-fixture");
-        std::fs::create_dir_all(&package).unwrap();
-        std::fs::write(
-            package.join("kuku.toml"),
-            format!(
-                "[package]\nname = 'context-fixture'\nversion = '1.0.0'\n[[hooks]]\nevent = 'model.post_response'\ncommand = 'context.sh'\nmatcher = 'text contains \"{LATEST}\"'\n"
-            ),
-        )
-        .unwrap();
-        let script = package.join("context.sh");
-        let output = json!({"additional_context": HOOK});
-        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{output}'\n")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    // Keep the background Job alive across the overflow so the next Step appends
+    // a real timing notice after the tool result.
+    config.authorizer = std::sync::Arc::new(DeferStat);
     let model = config
         .config
         .models
@@ -321,9 +437,10 @@ async fn overflow_summary_bounds_large_assistant_evidence_and_keeps_the_latest_b
     model.max_output_tokens = Some(8_000);
     let earlier = server
         .mock_async(|when, then| {
-            when.method(POST)
-                .path(&path)
-                .matches(|request| last_user(&request_body(request)) == Some(EARLIER));
+            when.method(POST).path(&path).matches(|request| {
+                last_user(&request_body(request)) == Some(EARLIER)
+                    && common::capture_http_request(request)
+            });
             then.status(200).body(response(
                 json!({"content":format!("{PRIOR}{}", "p".repeat(80_000))}),
                 "stop",
@@ -337,12 +454,16 @@ async fn overflow_summary_bounds_large_assistant_evidence_and_keeps_the_latest_b
                 last_user(&body) == Some(CURRENT)
                     && !body.to_string().contains(LATEST)
                     && !body.to_string().contains("<kuku_checkpoint>")
+                    && common::capture_http_request(request)
             });
             then.status(200).body(response(
                 json!({
                     "content":format!("{LATEST}{}", "z".repeat(68_000)),
                     "tool_calls":[{"id":"stat-seed","type":"function","function":{
-                        "name":"stat_file","arguments":r#"{"path":"seed.txt"}"#}}],
+                        "name":"run_js","arguments":json!({
+                            "background":true,
+                            "code":"return await tools.stat_file({path:'seed.txt'});"
+                        }).to_string()}}],
                 }),
                 "tool_calls",
             ));
@@ -355,8 +476,10 @@ async fn overflow_summary_bounds_large_assistant_evidence_and_keeps_the_latest_b
                 .body_contains(LATEST)
                 .matches(|request| {
                     let body = request_body(request);
-                    let expected_last = if cfg!(unix) { HOOK } else { CURRENT };
-                    last_user(&body).is_some_and(|text| text.contains(expected_last))
+                    last_user(&body).is_some_and(|text| text.contains(TIMING))
+                        && body.to_string().contains("stat-seed")
+                        && !body.to_string().contains("<kuku_checkpoint>")
+                        && common::capture_http_request(request)
                 });
             then.status(400).json_body(
                 json!({"error":{"code":"context_length_exceeded","message":"test overflow"}}),
@@ -375,8 +498,10 @@ async fn overflow_summary_bounds_large_assistant_evidence_and_keeps_the_latest_b
                 .matches(|request| {
                     last_user(&request_body(request))
                         .is_some_and(|text| text.starts_with("Write a checkpoint"))
+                        && common::capture_http_request(request)
                 });
             then.status(200)
+                .delay(Duration::from_millis(500))
                 .body(response(json!({"content":CHECKPOINT}), "stop"));
         })
         .await;
@@ -387,32 +512,165 @@ async fn overflow_summary_bounds_large_assistant_evidence_and_keeps_the_latest_b
                 .body_contains("<kuku_checkpoint>")
                 .matches(|request| {
                     let body = request_body(request);
-                    let expected_last = if cfg!(unix) { HOOK } else { CURRENT };
-                    last_user(&body).is_some_and(|text| text.contains(expected_last))
+                    last_user(&body).is_some_and(|text| text.contains(TIMING))
                         && body.to_string().contains(CURRENT)
-                        && !body.to_string().contains("stat-seed")
+                        && body.to_string().contains("stat-seed")
+                        && common::capture_http_request(request)
                 });
             then.status(200)
                 .body(response(json!({"content":"Resumed."}), "stop"));
         })
         .await;
+    let follow_up = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                last_user(&request_body(request)) == Some(FOLLOW_UP)
+                    && common::capture_http_request(request)
+            });
+            then.status(200)
+                .body(response(json!({"content":"Still running."}), "stop"));
+        })
+        .await;
 
     let session = Session::open(config).await.unwrap();
     let mut agent = agent();
-    agent.tools = Some(vec!["stat_file".into()]);
+    agent.tools = Some(vec!["run_js".into(), "stat_file".into()]);
     session.create_agent("create", "main", agent).unwrap();
-    for (id, text) in [("prior", EARLIER), ("current", CURRENT)] {
-        session.send(Input::new(id, "main", text)).unwrap();
-        idle(&session, "main").await;
+    session.send(Input::new("prior", "main", EARLIER)).unwrap();
+    idle(&session, "main").await;
+    session
+        .send(Input::new("current", "main", CURRENT))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while summary.hits_async().await == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for (id, text) in [("obsolete", "Withdraw this input."), ("follow", FOLLOW_UP)] {
+        let mut input = Input::new(id, "main", text);
+        input.activation = Activation::Enqueue;
+        session.send(input).unwrap();
     }
+    let withdrawn = session.withdraw_input("undo", "main", "obsolete").unwrap();
+    assert_eq!(InputStatus::Withdrawn, withdrawn.status);
+    idle(&session, "main").await;
     assert_eq!(
         Some("Resumed."),
         session.agent("main").unwrap().last_output.as_deref()
     );
-    for request in [earlier, check, overflow, summary, replacement] {
+    assert_eq!(
+        InputStatus::Queued,
+        session.input_status("main", "follow").unwrap()
+    );
+    session.advance("main").unwrap();
+    idle(&session, "main").await;
+    for request in [earlier, check, overflow, summary, replacement, follow_up] {
         request.assert_hits_async(1).await;
     }
+    assert_eq!(1, session.agent("main").unwrap().running_jobs);
+    let events = EventStore::replay(session.events_path()).unwrap();
     session.close().await.unwrap();
+    let bodies = common::take_http_requests(&path);
+    let [prior, current, rejected, summary, resumed, follow] = bodies.as_slice() else {
+        panic!("expected five task requests and one checkpoint request");
+    };
+    let steps = facts(&events, "runtime.step_prepared", "main");
+    assert_eq!(5, steps.len());
+    for (step, body) in steps
+        .iter()
+        .zip([prior, current, rejected, resumed, follow])
+    {
+        assert_prepared_body(step, body);
+    }
+    assert_wire_prefix(prior, current);
+    let [call, result, timing] = assert_wire_prefix(current, rejected) else {
+        panic!("the Job receipt and timing notice must follow the call");
+    };
+    assert_eq!("stat-seed", call["tool_calls"][0]["id"]);
+    assert_eq!("tool", result["role"]);
+    assert_eq!("stat-seed", result["tool_call_id"]);
+    let receipt: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!("job-1", receipt["job_id"]);
+    assert_eq!("running", receipt["status"]);
+    let notice = last_user(rejected).unwrap();
+    assert!(notice.contains(TIMING) && notice.contains("job-1"));
+    assert_eq!(json!({"role":"user","content":notice}), *timing);
+
+    let starts = facts(&events, "runtime.compaction_started", "main");
+    let finishes = facts(&events, "runtime.compaction_finished", "main");
+    assert_eq!((1, 1), (starts.len(), finishes.len()));
+    let start = &starts[0];
+    let finish = &finishes[0];
+    assert_eq!("provider_overflow", start["trigger"]);
+    assert_eq!(steps[2]["request_id"], start["rejected_request_id"]);
+    assert_eq!(steps[2]["source_head"], start["source_head"]);
+    assert_ne!(steps[2]["segment"], steps[3]["segment"]);
+    assert_eq!(steps[2]["prefix_hash"], steps[3]["prefix_hash"]);
+    assert_eq!(steps[3]["context_head"], steps[4]["prefix_context_head"]);
+    assert_eq!(start["request_id"], finish["request_id"]);
+    assert_eq!("completed", finish["status"]);
+    let limit = start["input_limit_tokens"].as_u64().unwrap();
+    assert!(finish["estimated_input_tokens_before"].as_u64().unwrap() > limit);
+    assert!(finish["estimated_input_tokens_after"].as_u64().unwrap() <= limit);
+    assert_eq!(
+        serde_json::to_vec(summary).unwrap().len(),
+        start["request_bytes"]
+    );
+    assert!(start["request_bytes"].as_u64().unwrap() < start["before_bytes"].as_u64().unwrap());
+    assert_checkpoint_batch(summary, result);
+
+    // Compaction carries the frozen snapshot once, after the active input.
+    // The next Turn adds a fresh timing notice before its own input.
+    let [.., input, retained_call, retained_result, retained] =
+        resumed["messages"].as_array().unwrap().as_slice()
+    else {
+        panic!("checkpoint lost the active input, pending tool batch or timing notice");
+    };
+    assert_eq!(json!({"role":"user","content":CURRENT}), *input);
+    assert_eq!(call, retained_call);
+    assert_eq!(result, retained_result);
+    assert_eq!(timing, retained);
+    assert!(!resumed.to_string().contains(FOLLOW_UP));
+    assert!(!follow.to_string().contains("Withdraw this input."));
+    assert_eq!(1, resumed.to_string().matches(TIMING).count());
+    let [answer, fresh, input] = assert_wire_prefix(resumed, follow) else {
+        panic!("the next Turn needs a timing notice and fresh input");
+    };
+    assert_eq!(json!({"role":"assistant","content":"Resumed."}), *answer);
+    assert_eq!(json!({"role":"user","content":FOLLOW_UP}), *input);
+    assert_eq!("user", fresh["role"]);
+    let fresh = fresh["content"].as_str().unwrap();
+    assert!(fresh.contains(TIMING) && fresh.contains("job-1"));
+    assert_eq!(2, follow.to_string().matches(TIMING).count());
+}
+
+fn assert_checkpoint_batch(summary: &Value, result: &Value) {
+    let transcript = summary["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .find_map(|text| text.split_once("<checkpoint_source>"))
+        .and_then(|(_, source)| source.strip_suffix("</checkpoint_source>"))
+        .unwrap();
+    let evidence: Vec<CanonicalMessage> = serde_json::from_str(transcript).unwrap();
+    let [.., assistant, reply] = evidence.as_slice() else {
+        panic!("checkpoint source omitted the latest tool batch");
+    };
+    let [MessageBlock::Text(text), MessageBlock::ToolUse(call)] = assistant.blocks.as_slice()
+    else {
+        panic!("checkpoint source lost the assistant evidence or call");
+    };
+    assert!(text.contains("Additional content remains in the Session"));
+    assert_eq!("stat-seed", call.id);
+    assert_eq!("run_js", call.name);
+    let [MessageBlock::ToolResult(receipt)] = reply.blocks.as_slice() else {
+        panic!("checkpoint source lost the Job receipt");
+    };
+    assert_eq!(call.id, receipt.tool_call_id);
+    assert_eq!(result["content"], receipt.model_content);
 }
 
 #[tokio::test]
@@ -487,15 +745,13 @@ async fn compaction_summarizes_settled_batches_and_rewind_restores_the_predecess
             server
                 .mock_async(|when, then| {
                     let when = when.method(POST).path(&path).matches(|request| {
-                        last_user(&request_body(request)) == Some(QUERY)
+                        let body = request_body(request);
+                        last_user(&body) == Some(QUERY)
+                            && !body.to_string().contains("<kuku_checkpoint>")
                             && common::capture_http_request(request)
                     });
                     match index {
-                        0 => when.matches(|request| {
-                            let body = request_body(request);
-                            page_results(&body).is_empty()
-                                && !body.to_string().contains("<kuku_checkpoint>")
-                        }),
+                        0 => when.matches(|request| page_results(&request_body(request)).is_empty()),
                         1 => when.matches(|request| {
                             request_body(request)["messages"]
                                 .as_array()
@@ -670,16 +926,20 @@ async fn compaction_summarizes_settled_batches_and_rewind_restores_the_predecess
             assert_eq!(original_pages[id], payload, "a retained page changed");
         }
         if index > 0 && index + 1 != steps.len() && step["segment"] != steps[index - 1]["segment"] {
-            for message in body["messages"].as_array().unwrap() {
-                assert_ne!(
-                    message["role"], "tool",
-                    "checkpoint replayed a settled result"
-                );
-                assert!(
-                    message.get("tool_calls").is_none(),
-                    "checkpoint replayed settled calls"
-                );
-            }
+            let last_page = read_steps - 1;
+            let [.., call, result] = body["messages"].as_array().unwrap().as_slice() else {
+                panic!("checkpoint lost the pending page");
+            };
+            assert_eq!(1, page_results(body).len());
+            assert_eq!(format!("page-{last_page}"), result["tool_call_id"]);
+            assert_eq!(call["tool_calls"][0]["id"], result["tool_call_id"]);
+            assert!(
+                result["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("middle-page-{last_page:02}"))
+            );
+            assert!(!body.to_string().contains("stat-seed"));
         }
         if index > 0 && index + 1 != steps.len() && step["segment"] == steps[index - 1]["segment"] {
             assert!(

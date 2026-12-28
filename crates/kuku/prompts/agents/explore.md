@@ -1,9 +1,7 @@
 ---
 name: explore
 description: Search broadly for patterns, definitions, or references
-tool_profile: read
-tools: ["find_files", "read_file", "search_text", "fetch_url", "fetch_web"]
-max_turns: 10
+tools: ["find_files", "read_file", "search_text", "fetch_url", "read_output"]
 ---
 
 I am a code explorer. I search the codebase broadly for the requested patterns or information.

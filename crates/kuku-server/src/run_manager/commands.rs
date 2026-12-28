@@ -66,10 +66,9 @@ impl RunManager {
         if deliverable
             && (!replayed || input.is_some())
             && activating(&command, &open.session, address)
-            && !open.reuse_execution_permit(address)
+            && !open.capacity.covers(address)
         {
-            let permit = self.acquire_permit()?;
-            open.permits.insert(address.to_owned(), permit.into());
+            open.capacity.reserve(address, self.acquire_permit()?);
         }
         let stops_execution = matches!(command, Command::Cancel { .. } | Command::Interrupt { .. });
         let result = match command {
@@ -260,12 +259,9 @@ fn activating(command: &Command, session: &Session, address: &str) -> bool {
                     .iter()
                     .any(|request| request.id == *request_id)
         }),
-        Command::Advance | Command::ReviewJobCleanup { .. } => agent.is_some_and(|agent| {
-            matches!(
-                agent.status,
-                AgentStatus::Idle | AgentStatus::Stopped | AgentStatus::Interrupted
-            ) && agent.pending_inputs > 0
-        }),
+        Command::Advance | Command::ReviewJobCleanup { .. } => {
+            session.advance_needs_capacity(address).unwrap_or(false)
+        }
         Command::Compact => agent.is_some_and(|agent| {
             matches!(agent.status, AgentStatus::Idle | AgentStatus::Interrupted)
                 && agent.pending_inputs == 0
