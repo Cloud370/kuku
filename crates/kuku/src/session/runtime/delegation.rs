@@ -26,6 +26,7 @@ impl Session {
     /// one active worker. Hosts can share one execution slot within a group.
     /// An assignment counts only while both ends identify the same request.
     /// A queued task behind other work never joins the current group.
+    /// A stopped sender cannot reuse the slot retained by its workers.
     pub fn active_execution_groups(&self) -> Vec<Vec<String>> {
         let state = self.inner.state.lock().unwrap();
         let mut children = std::collections::HashMap::<&str, Vec<&str>>::new();
@@ -73,6 +74,11 @@ impl Session {
                 index += 1;
             }
             if running {
+                // Cancel retains outstanding requests for late replies, but
+                // resuming the sender starts unrelated work and retires them.
+                if group.len() > 1 && state.agents[root].stopped_at.is_some() {
+                    group.remove(0);
+                }
                 groups.push(group.into_iter().map(str::to_owned).collect());
             }
         }

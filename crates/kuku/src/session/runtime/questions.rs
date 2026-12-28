@@ -3,8 +3,8 @@
 
 use super::record::{AgentState, InputWait, Record, State};
 use super::{
-    Activation, AgentStatus, IfUnanswered, Input, InputSource, InputTiming, JobStatus,
-    QuestionRequest, Receipt, RuntimeLimits, Session, SessionOptions, ensure_open,
+    Activation, AgentStatus, IfUnanswered, Input, InputSource, JobStatus, QuestionRequest, Receipt,
+    RuntimeLimits, Session, SessionOptions, ensure_open,
 };
 use crate::tool::ToolResultEnvelope;
 use crate::{Error, Result};
@@ -31,6 +31,15 @@ impl AgentState {
             .questions
             .iter()
             .find(|question| question.id == id)
+    }
+
+    // A retry can admit the same work into a new Turn. The question keeps
+    // its original identity both when pausing and when presenting the wait.
+    pub(super) fn required_question(&self) -> Option<&QuestionRequest> {
+        self.snapshot
+            .questions
+            .iter()
+            .find(|question| question.if_unanswered != IfUnanswered::Skip)
     }
 
     // The delivery that requests activation must itself satisfy the current wait.
@@ -61,12 +70,12 @@ impl AgentState {
             if event.is_some_and(|id| entry.receipt.event_id != id)
                 || entry.accepted_turn.is_some()
                 || input.activation != Activation::Wake
-                || input.timing != InputTiming::NextStep
-                || wait.is_some_and(|wait| !wait.admits(&input.source))
+                || wait.is_some_and(|wait| !wait.accepts(input))
             {
                 return None;
             }
             let ready = match &input.source {
+                InputSource::Agent(_) => true,
                 InputSource::Result { agent, request, .. } => {
                     // Question waits allow independent work. The reply must
                     // still belong to an outstanding request of this Turn.
@@ -220,11 +229,7 @@ impl Session {
                         ..
                     }
             )
-        }) || agent
-            .snapshot
-            .questions
-            .iter()
-            .any(|q| q.if_unanswered != IfUnanswered::Skip)
+        }) || agent.required_question().is_some()
         {
             let input =
                 self.admit_or_pause(&mut state, address, turn, Some(skills), InputWait::Question)?;
@@ -233,8 +238,9 @@ impl Session {
         Ok(TextBoundary::Finish)
     }
 
-    /// Find queued question resolutions, matching delegation results and Job completions ready
-    /// for activation, including after reopen. Returns at most one per Agent.
+    /// Find queued Agent messages, question resolutions, matching delegation results
+    /// and Job completions ready for activation, including after reopen.
+    /// Returns at most one per Agent.
     pub fn pending_wakes(&self) -> Vec<Receipt> {
         self.inner
             .state

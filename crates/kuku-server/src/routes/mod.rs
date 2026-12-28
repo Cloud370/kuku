@@ -166,6 +166,7 @@ fn session_options(state: &AppState, workspace: PathBuf, id: String) -> SessionO
     let mut options =
         SessionOptions::new(workspace, &state.kuku_home, (**state.config.load()).clone());
     options.session_id = Some(id);
+    options.message_activation = kuku::Activation::Enqueue;
     options.background_activation = kuku::Activation::Enqueue;
     options.allow_memory_writes = true;
     options.model_config_updates = Some(state.config.clone());

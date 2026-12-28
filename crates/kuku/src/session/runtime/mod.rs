@@ -498,6 +498,25 @@ impl Session {
         self.validate_config(address, config)
     }
 
+    fn prepare_config_update(
+        &self,
+        state: &State,
+        address: &str,
+        config: AgentConfig,
+    ) -> Result<AgentConfig> {
+        let agent = state.agent(address)?;
+        // A patch can carry all the resolved fields of the previous preset.
+        // Look up a newly selected name even when no defaults are missing.
+        let config = if config.preset != agent.snapshot.config.preset {
+            self.resolve_agent_preset(address, config)?
+        } else {
+            self.resolve_defaults(address, config)?
+        };
+        let config = self.validate_config(address, config)?;
+        self.validate_queued_image_route(agent, &config)?;
+        Ok(config)
+    }
+
     /// Change only the selected agent's defaults at its next safe boundary.
     pub fn configure_agent(
         &self,
@@ -512,10 +531,7 @@ impl Session {
         if let Some(receipt) = state.retry(command_id, &digest)? {
             return Ok(receipt);
         }
-        state.agent_mut(address)?;
-        let config = self.resolve_defaults(address, config)?;
-        let config = self.validate_config(address, config)?;
-        self.validate_queued_image_route(state.agent(address)?, &config)?;
+        let config = self.prepare_config_update(&state, address, config)?;
         self.commit(
             &mut state,
             Record::AgentConfigured {
@@ -642,7 +658,7 @@ impl Session {
         };
         let size_check = self.validate_input_size(&input.text, values);
         let target = input.target.clone();
-        let wake = input.activation == Activation::Wake;
+        let wake = self.wakes_inline(&input);
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(&input.command_id, &digest)? {
@@ -693,12 +709,7 @@ impl Session {
         }
         self.validate_input_values(&state, &input, values)?;
         let config = config
-            .map(|config| {
-                let config = self.resolve_defaults(&target, config)?;
-                let config = self.validate_config(&target, config)?;
-                self.validate_queued_image_route(state.agent(&target)?, &config)?;
-                Ok::<_, Error>(config)
-            })
+            .map(|config| self.prepare_config_update(&state, &target, config))
             .transpose()?;
         if input.bootstrap_skill.is_some()
             && config

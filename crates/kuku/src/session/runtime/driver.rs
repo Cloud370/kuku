@@ -77,6 +77,14 @@ impl AgentState {
 }
 
 impl Session {
+    // A message can steer an active recipient at the next Step. Starting a
+    // worker for it, including after settling an assignment, may need a new slot.
+    pub(super) fn wakes_inline(&self, input: &Input) -> bool {
+        input.activation == Activation::Wake
+            && (self.inner.options.message_activation == Activation::Wake
+                || !matches!(input.source, InputSource::Agent(_)))
+    }
+
     fn execution_started(&self, address: &str) -> Record {
         Record::ExecutionStarted {
             address: address.into(),
@@ -95,7 +103,10 @@ impl Session {
         let agent = state.agent(&receipt.agent)?;
         let ready = state.input_status(&receipt.agent, &receipt.command_id)? == InputStatus::Queued
             && (agent.resumes_on_delivery(receipt, false)
-                || self.ready_to_start(&state, agent, Trigger::Delivery(receipt)));
+                || self.ready_to_start(&state, agent, Trigger::Delivery(receipt)))
+            && agent
+                .queued_wake(receipt)
+                .is_some_and(|input| self.wakes_inline(input));
         // The receipt is already durable. A blocked queue needs no execution slot.
         Ok(ready
             && agent
@@ -335,7 +346,7 @@ impl Session {
                 || !agent
                     .inbox
                     .iter()
-                    .any(|entry| entry.input.activation == Activation::Wake)
+                    .any(|entry| self.wakes_inline(&entry.input))
                 || !self.can_activate(&mut state, address)?
             {
                 state.agent_mut(address)?.active_epoch = None;

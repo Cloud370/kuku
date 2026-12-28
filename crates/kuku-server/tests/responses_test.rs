@@ -675,6 +675,12 @@ async fn start_delegation(
         "delegate-worker",
         json!({"name":"worker","task":"verify the change"}),
     ));
+    next_parent_and_worker(provider).await
+}
+
+async fn next_parent_and_worker(
+    provider: &mut ControlledProvider,
+) -> (mock_provider::ProviderCall, mock_provider::ProviderCall) {
     let first = provider.next().await;
     let second = provider.next().await;
     if first.request["messages"]
@@ -685,6 +691,77 @@ async fn start_delegation(
     } else {
         (second, first)
     }
+}
+
+#[tokio::test]
+async fn a_cancelled_sender_cannot_reuse_its_workers_execution_permit() {
+    let mut provider = ControlledProvider::start().await;
+    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
+    let id = DELEGATED_SESSION;
+    server.submit(id, json!({"type":"send","command_id":"start","text":"parent-only instruction","create":{}})).await;
+    let (parent, worker) = start_delegation(&mut provider).await;
+    parent.reply(text_response("Waiting for the worker."));
+    server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["status"] == "waiting")
+        .await;
+    // The worker can still wake its waiting sender in the same group.
+    worker.reply(tool_response(
+        "send_message",
+        "update",
+        json!({"to":"main","message":"Checking the change."}),
+    ));
+    let (parent, worker) = next_parent_and_worker(&mut provider).await;
+    assert!(
+        parent.request["messages"]
+            .to_string()
+            .contains("Checking the change.")
+    );
+    let execution = server.snapshot(id, "main").await["agent"]["execution_id"].clone();
+    server
+        .submit(
+            id,
+            json!({"type":"cancel","command_id":"stop","execution_id":execution}),
+        )
+        .await;
+    drop(parent);
+    let stopped = server.snapshot(id, "main").await;
+    assert_eq!("stopped", stopped["agent"]["status"]);
+    assert_eq!(
+        1,
+        stopped["agent"]["pending_delegations"]
+            .as_object()
+            .unwrap()
+            .len()
+    );
+
+    let fresh = json!({"type":"send","command_id":"fresh","text":"independent work"});
+    let (status, error) = server.command(id, fresh.clone()).await;
+    assert_eq!(429, status, "{error}");
+    assert_eq!("execution_limit", error["code"]);
+    provider.assert_idle();
+
+    worker.reply(text_response("Late worker result."));
+    server
+        .wait_for_snapshot(id, "worker", |view| {
+            view["agent"]["last_output"] == "Late worker result."
+        })
+        .await;
+    let accepted = server.submit(id, fresh).await;
+    assert_eq!(false, accepted["replayed"]);
+    let call = provider.next().await;
+    assert!(
+        call.request["messages"]
+            .to_string()
+            .contains("independent work")
+    );
+    call.reply(text_response("New task done."));
+    server
+        .wait_for_snapshot(id, "main", |view| {
+            view["agent"]["last_output"] == "New task done."
+        })
+        .await;
+    provider.assert_idle();
 }
 
 #[tokio::test]

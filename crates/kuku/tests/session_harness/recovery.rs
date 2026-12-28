@@ -151,6 +151,56 @@ async fn queue_review(
 }
 
 #[tokio::test]
+async fn agent_message_wakes_inline_by_default_or_once_after_host_admission() {
+    for (background, messages) in [
+        (Activation::Wake, Activation::Wake),
+        (Activation::Wake, Activation::Enqueue),
+        // A foreground-only client can manage results without scheduling peer messages.
+        (Activation::Enqueue, Activation::Wake),
+        (Activation::Enqueue, Activation::Enqueue),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut options, mut calls) = options(&root);
+        assert_eq!(options.message_activation, Activation::Wake);
+        options.background_activation = background;
+        options.message_activation = messages;
+        let session = Session::open(options.clone()).await.unwrap();
+        create_agents(&session);
+        let input = Input {
+            source: InputSource::Agent("main".into()),
+            ..Input::new("message", "reviewer", TASK)
+        };
+        let receipt = session.send(input.clone()).unwrap();
+        let session = if messages == Activation::Enqueue {
+            assert!(!session.input_retry_needs_capacity(&receipt).unwrap());
+            assert_eq!(receipt, session.send(input).unwrap());
+            assert!(session.active_executions().is_empty());
+            assert_eq!(session.pending_wakes(), std::slice::from_ref(&receipt));
+            session.close().await.unwrap();
+            let offline = Session::read_view(session.events_path(), "reviewer").unwrap();
+            assert_eq!(offline.pending_wakes, std::slice::from_ref(&receipt));
+            let reopened = Session::open(options).await.unwrap();
+            assert!(reopened.active_executions().is_empty());
+            assert!(reopened.wake_input(&receipt).unwrap());
+            reopened
+        } else {
+            session
+        };
+        let (request, reply) = next(&mut calls, "reviewer").await;
+        assert!(!session.wake_input(&receipt).unwrap());
+        reply.send(Reply::Text(FINDING)).unwrap();
+        assert_eq!(
+            wait(&session, &receipt).await,
+            completed(request.turn, FINDING)
+        );
+        assert!(session.pending_wakes().is_empty());
+        assert!(!session.wake_input(&receipt).unwrap());
+        assert!(calls.try_recv().is_err());
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn stopping_the_waiting_agent_invalidates_an_enqueued_review_wake() {
     let root = tempfile::tempdir().unwrap();
     let (mut options, mut calls) = options(&root);

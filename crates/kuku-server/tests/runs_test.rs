@@ -445,6 +445,57 @@ async fn first_send_returns_one_durable_receipt_after_response_loss_and_restart(
 }
 
 #[tokio::test]
+async fn a_preset_patch_validates_the_new_name_and_keeps_explicit_overrides() {
+    let mut provider = ControlledProvider::start().await;
+    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    let id = "preset-patch";
+    server
+        .submit(id, json!({
+            "type":"send","command_id":"first","text":"review",
+            "create":{"preset":"review","tools":["read_file"],"instructions":"Only read the file."}
+        }))
+        .await;
+    finish_work(&server, id, provider.next().await).await;
+
+    let mut patch = json!({
+        "type":"send","command_id":"second","text":"explore",
+        "config_patch":{"preset":"missing-preset"}
+    });
+    let (status, error) = server.command(id, patch.clone()).await;
+    assert_eq!(400, status, "{error}");
+    assert_eq!("invalid_request", error["code"]);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing-preset")
+    );
+    assert_eq!(1, operations(&server, id, "input_delivered"));
+    assert_eq!(
+        "review",
+        server.snapshot(id, "main").await["agent"]["config"]["preset"]
+    );
+    provider.assert_idle();
+
+    patch["config_patch"]["preset"] = json!("explore");
+    let sent = server.submit(id, patch).await;
+    assert_eq!(false, sent["replayed"]);
+    let call = provider.next().await;
+    let view = server.snapshot(id, "main").await;
+    let config = &view["agent"]["config"];
+    assert_eq!("explore", config["preset"]);
+    assert_eq!(json!(["read_file"]), config["tools"]);
+    assert_eq!("Only read the file.", config["instructions"]);
+    call.reply(text_response("Explored."));
+    server
+        .wait_for_snapshot(id, "main", |view| {
+            view["agent"]["last_output"] == "Explored."
+        })
+        .await;
+    provider.assert_idle();
+}
+
+#[tokio::test]
 async fn invalid_first_model_leaves_no_journal_and_can_be_corrected_on_the_same_session() {
     let mock = mock_provider::start_mock_provider().await;
     let provider = mock.mock(|when, then| {
@@ -1301,6 +1352,61 @@ async fn a_queued_retry_behind_an_oversized_input_returns_its_original_receipt()
     assert_eq!("queued", queued["status"]);
     assert_replays(&server, id, send, queued, ("text", json!("different"))).await;
     assert_eq!(0, operations(&server, id, "execution_started"));
+    provider.assert_idle();
+}
+
+#[tokio::test]
+async fn send_message_waits_for_independent_capacity_and_respects_wake_false() {
+    let mut provider = ControlledProvider::start().await;
+    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
+    let id = "sender-only-instruction";
+    let sender = start_work(&server, &mut provider, id).await;
+    for target in ["worker", "silent"] {
+        server
+            .submit(
+                id,
+                json!({"type":"create_agent","command_id":target,"agent":target,"config":{}}),
+            )
+            .await;
+    }
+    sender.reply(mock_provider::tool_response(
+        "send_message",
+        "silent-note",
+        json!({"to":"silent","message":"For later.","wake":false}),
+    ));
+    provider.next().await.reply(mock_provider::tool_response(
+        "send_message",
+        "active-note",
+        json!({"to":"worker","message":"Check the change."}),
+    ));
+    let sender = provider.next().await;
+    assert!(sender.request["messages"].to_string().contains(id));
+    let queued = server.snapshot(id, "worker").await;
+    assert_eq!("idle", queued["agent"]["status"]);
+    assert_eq!("Check the change.", queued["pending"][0]["input"]["text"]);
+    assert_eq!(1, operations(&server, id, "execution_started"));
+    provider.assert_idle();
+
+    finish_work(&server, id, sender).await;
+    let worker = provider.next().await;
+    assert_eq!(
+        1,
+        worker.request["messages"]
+            .to_string()
+            .matches("Check the change.")
+            .count()
+    );
+    worker.reply(text_response("Checked."));
+    server
+        .wait_for_snapshot(id, "worker", |view| {
+            view["agent"]["last_output"] == "Checked."
+        })
+        .await;
+    let silent = server.snapshot(id, "silent").await;
+    assert_eq!("idle", silent["agent"]["status"]);
+    assert_eq!("For later.", silent["pending"][0]["input"]["text"]);
+    assert_eq!(2, operations(&server, id, "execution_started"));
     provider.assert_idle();
 }
 

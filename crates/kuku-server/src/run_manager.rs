@@ -18,7 +18,9 @@ use kuku::permission::PermissionMode;
 use kuku::session::{
     HistoryPoint, Input, Session, SessionHistory, SessionOptions, TurnIndex, TurnSummary,
 };
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, RwLockReadGuard, Semaphore, watch,
+};
 
 use crate::error_mapping::{ApiError, Result};
 use crate::wire::{Command, CommandResult};
@@ -43,12 +45,34 @@ pub struct RunManager {
 }
 
 struct Registry {
+    admission: Admission,
     slots: Mutex<HashMap<PathBuf, Arc<Slot>>>,
     workspace_permissions: Mutex<HashMap<PathBuf, Option<PermissionMode>>>,
     closed_history: Mutex<VecDeque<Arc<CachedHistory>>>,
     catalog_reads: Arc<Semaphore>,
     changed: watch::Sender<()>,
     permits: Arc<Semaphore>,
+}
+
+/// Commands, snapshot recovery and background wakes share the shutdown barrier.
+#[derive(Default)]
+pub(crate) struct Admission {
+    pub(crate) gate: RwLock<()>,
+    pub(crate) draining: AtomicBool,
+}
+
+impl Admission {
+    pub(crate) async fn enter(&self) -> Result<RwLockReadGuard<'_, ()>> {
+        let guard = self.gate.read().await;
+        if self.draining.load(Ordering::Acquire) {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_draining",
+                "the server is releasing Sessions before restart",
+            ));
+        }
+        Ok(guard)
+    }
 }
 
 struct CachedHistory {
@@ -145,6 +169,7 @@ impl RunManager {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
             inner: Arc::new(Registry {
+                admission: Admission::default(),
                 slots: Mutex::new(HashMap::new()),
                 workspace_permissions: Mutex::new(HashMap::new()),
                 closed_history: Mutex::new(VecDeque::new()),
@@ -153,6 +178,10 @@ impl RunManager {
                 permits: Arc::new(Semaphore::new(max_concurrent)),
             }),
         }
+    }
+
+    pub(crate) fn admission(&self) -> &Admission {
+        &self.inner.admission
     }
 
     /// Return identities of active Session commands, executions, Jobs and cleanup.
@@ -441,12 +470,15 @@ impl RunManager {
         result
     }
 
-    /// Reopen a Session with timed questions or a queued resolution before its first snapshot.
+    /// Reopen a Session with timed questions or queued wakes before its first snapshot.
     pub(crate) async fn restore_session(
         &self,
         path: &Path,
         mut options: SessionOptions,
     ) -> Result<Session> {
+        // The read-only part of a snapshot can outlast a shutdown. Enter
+        // before registering a writer so close_all cannot miss this slot.
+        let _admission = self.admission().enter().await?;
         let id = options.session_id.as_deref().expect("explicit Session ID");
         let slot = self.slot(path, &options.workspace, id);
         let mut open = slot.open.lock().await;
@@ -494,6 +526,12 @@ impl RunManager {
                     _ = tokio::time::sleep(delay) => {}
                     _ = changed.changed() => { timer_failed = false; }
                 }
+                // Take the same lock order as shutdown. Never hold admission
+                // while waiting for capacity or releasing an idle Session.
+                let Ok(admission) = manager.admission().enter().await else {
+                    manager.release_slot(&path, &slot);
+                    break;
+                };
                 let mut open = slot.open.lock().await;
                 // The sender belongs to this opening of the Session. A close
                 // or deletion retires the timer even if the slot was reused.
@@ -507,8 +545,8 @@ impl RunManager {
                 let mut permit = reserved.take();
                 let mut needs_permit = false;
                 if !timer_failed {
-                    // A reply can become ready without an HTTP command, both
-                    // during a worker's settlement and after recovering a Session.
+                    // A delivery can become ready without an HTTP command,
+                    // including during another Agent's Turn or after recovery.
                     for receipt in entry.session.pending_wakes() {
                         if !entry.capacity.reserve_wake(&receipt.agent, &mut permit) {
                             needs_permit = true;
@@ -516,7 +554,7 @@ impl RunManager {
                         }
                         let _operation = SessionOperation::begin(&slot.active_operation);
                         if let Err(error) = entry.session.wake_input(&receipt) {
-                            tracing::warn!(%error, session = %slot.session_id, agent = %receipt.agent, "Cannot activate queued reply");
+                            tracing::warn!(%error, session = %slot.session_id, agent = %receipt.agent, "Cannot activate queued input");
                             timer_failed = true;
                         }
                         delay = Duration::ZERO;
@@ -553,6 +591,7 @@ impl RunManager {
                         continue 'monitor;
                     }
                 }
+                drop(admission);
                 if needs_permit {
                     // No Session lock while waiting. A command, close or a newly
                     // due question can change which continuation may advance.
