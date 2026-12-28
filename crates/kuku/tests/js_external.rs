@@ -386,13 +386,14 @@ async fn discovery_and_exact_handles_share_the_selected_registry_without_install
         r#"
         const name = 'mcp__tickets__issue.lookup-by-id';
         const direct = await tools[name]({key:'first'});
-        const page = await tools.tool_search({names:[name, 'local_tool']});
+        const page = await tools.tool_search({names:[name, 'local_tool', 'not_scriptable', 'hidden', 'run_js']});
         const found = page.tools.find(tool => tool.name === name);
         const local = page.tools.find(tool => tool.name === 'local_tool');
         const invalid = await tools[found.name]({key:123}).catch(error => error);
         const text = await tools.local_tool({key:'text'});
         return {
             value: direct.data, schema: found.input_schema.required,
+            available: page.tools.map(tool => tool.name),
             local: [local.scriptable, local.deferred, text.data],
             invalid: [invalid instanceof Error, invalid.status, invalid.message.includes('key'),
                       'result' in invalid, 'data' in invalid, 'output_ref' in invalid],
@@ -426,11 +427,31 @@ async fn discovery_and_exact_handles_share_the_selected_registry_without_install
         ],
     )
     .await;
+    let selection = session.agent_selection("main").unwrap();
+    for (name, deferred, scriptable) in [
+        (REMOTE, true, true),
+        ("local_tool", false, true),
+        ("not_scriptable", false, false),
+        ("tool_search", false, true),
+        ("call_tool", false, false),
+    ] {
+        let tool = selection
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap();
+        assert_eq!(
+            (tool.deferred, tool.scriptable),
+            (deferred, scriptable),
+            "{name}"
+        );
+    }
     let (_, facts) = finished(&session, "ok").await;
     assert_eq!(
         facts.value,
         json!({
             "value":{"key":"first"}, "schema":["key"], "local":[true,false,"plain text"],
+            "available":[REMOTE,"local_tool"],
             "invalid":[true,"error",true,false,false,false],
             "installed":["undefined","undefined"], "absent":vec!["undefined";5],
         })
@@ -463,6 +484,143 @@ async fn discovery_and_exact_handles_share_the_selected_registry_without_install
         assert_eq!(executed[0].binding, action.binding);
         assert_eq!(executed[0].tool_call_id, action.tool_call_id);
     }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn script_search_uses_installed_method_schemas_and_pagination() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("notes.txt"), "hello").unwrap();
+    let host = Arc::new(Host::default());
+    let options = options(
+        &root,
+        &host,
+        r#"
+        const names = ['read_file', 'run_command', 'create_output', 'ask_user', 'read_output', 'find_files'];
+        const first = await tools.tool_search({names, limit:1});
+        const next = await tools.tool_search({names, offset:first.next_offset});
+        const rows = [...first.tools, ...next.tools];
+        const file = rows[0].input_schema.properties;
+        const command = rows[1].input_schema.properties;
+        const notes = await tools.read_file({path:'notes.txt'});
+        const {id} = await tools.create_output({});
+        await tools.append_output({id, text:notes.raw_text});
+        await tools.finish_output({id});
+        const out = await tools.read_output({id});
+        const page = await tools.read_output({id, limit:2});
+        return {
+            names: rows.map(row => row.name),
+            total: first.total_count,
+            matches: rows.every(row => row.scriptable && JSON.stringify(row.input_schema) ===
+                JSON.stringify(tools.methods.find(method => method.name === row.name).input_schema)),
+            file: ['stream' in file, 'reread' in file],
+            command: ['background' in command, 'title' in command],
+            readers: [await notes.text(), await out.text(), 'next_offset' in out, page.next_offset, page.has_more],
+            descriptions: rows.map(row => row.description)
+        };
+        "#,
+    );
+    let session = start(
+        options,
+        &[
+            "run_js",
+            "read_file",
+            "run_command",
+            "ask_user",
+            "read_output",
+            "find_files",
+            REMOTE,
+        ],
+    )
+    .await;
+    let selection = session.agent_selection("main").unwrap();
+    let direct = |name: &str| {
+        selection
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap()
+    };
+    assert!(direct("read_file").scriptable && direct("run_command").scriptable);
+    assert!(!direct("ask_user").scriptable);
+    let file = &direct("read_file").input_schema["properties"];
+    assert!(file.get("reread").is_some() && file.get("stream").is_none());
+    let command = &direct("run_command").input_schema["properties"];
+    assert!(command.get("background").is_some() && command.get("title").is_some());
+    let (_, facts) = finished(&session, "ok").await;
+    let result = &facts.value;
+    assert_eq!(
+        result["names"],
+        json!([
+            "read_file",
+            "run_command",
+            "create_output",
+            "read_output",
+            "find_files"
+        ])
+    );
+    assert_eq!(result["total"], 5);
+    assert_eq!(result["matches"], true);
+    assert_eq!(result["file"], json!([true, false]));
+    assert_eq!(result["command"], json!([false, false]));
+    assert_eq!(result["readers"], json!(["hello", "hello", false, 2, true]));
+    let descriptions = &result["descriptions"];
+    let script = &direct("run_js").description;
+    for (index, name) in [(0, "read_file"), (3, "read_output")] {
+        let description = descriptions[index].as_str().unwrap();
+        assert_ne!(description, direct(name).description);
+        assert!(script.contains(description));
+    }
+    assert!(descriptions[1].as_str().unwrap().contains("outer run_js"));
+    assert_eq!(descriptions[4], direct("find_files").description);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn script_search_pages_whole_definitions_and_reports_oversized_singletons() {
+    let root = tempfile::tempdir().unwrap();
+    let host = Arc::new(Host::default());
+    let mut options = options(
+        &root,
+        &host,
+        r#"
+        const names = ['small_a', 'small_b', 'large'];
+        const first = await tools.tool_search({names});
+        const second = await tools.tool_search({names, offset:first.next_offset});
+        const third = await tools.tool_search({names, offset:second.next_offset, limit:1})
+            .catch(error => error.message);
+        const command = await tools.tool_search({names:['run_command'], limit:1})
+            .catch(error => error.message);
+        return {
+            pages: [first, second].map(page => [page.total_count, page.next_offset, page.has_more,
+                page.tools.map(row => [row.name, row.input_schema.properties.key.description.length])]),
+            third, command
+        };
+        "#,
+    );
+    options.limits.workspace_script.host_bytes = 1024;
+    for (name, size) in [("small_a", 300), ("small_b", 300), ("large", 40_000)] {
+        let mut tool = spec(name).deferred(true).scriptable(true);
+        tool.input_schema["properties"]["key"]["description"] = "x".repeat(size).into();
+        options.tools.push(Arc::new(Adapter(tool, host.clone())));
+    }
+    let session = start(
+        options,
+        &["run_js", "run_command", "small_a", "small_b", "large"],
+    )
+    .await;
+    let (_, facts) = finished(&session, "ok").await;
+    assert_eq!(
+        facts.value["pages"],
+        json!([
+            [3, 1, true, [["small_a", 300]]],
+            [3, 2, true, [["small_b", 300]]]
+        ])
+    );
+    let external = facts.value["third"].as_str().unwrap();
+    assert!(external.contains(r#"top-level tool_search({"names":["large"],"limit":1})"#));
+    let builtin = facts.value["command"].as_str().unwrap();
+    assert!(builtin.contains("tools.methods") && builtin.contains("run_command"));
     session.close().await.unwrap();
 }
 

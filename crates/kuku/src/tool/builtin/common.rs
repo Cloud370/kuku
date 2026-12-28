@@ -409,14 +409,19 @@ pub(super) fn plural(count: usize) -> &'static str {
 
 // ---------- Glob ----------
 
-pub(super) struct FileGlob {
+pub(super) struct FileGlob<'a> {
+    root: &'a Path,
     matcher: regex::Regex,
     directory: PathBuf,
     max_depth: usize,
 }
 
-impl FileGlob {
-    pub(super) fn parse(args: &Value, field: &str) -> Result<Option<Self>, ToolResultEnvelope> {
+impl<'a> FileGlob<'a> {
+    pub(super) fn parse(
+        args: &Value,
+        field: &str,
+        root: &'a Path,
+    ) -> Result<Option<Self>, ToolResultEnvelope> {
         let Some(value) = args.get(field) else {
             return Ok(None);
         };
@@ -426,15 +431,10 @@ impl FileGlob {
                 format!("{field} must be a non-empty file glob"),
             ));
         };
-        let normalized = if cfg!(windows) && pattern.contains('\\') {
-            Cow::Owned(normalize_path_sep(pattern))
-        } else {
-            Cow::Borrowed(pattern)
-        };
+        let normalized = glob_path(pattern);
         let pattern = normalized.strip_prefix("./").unwrap_or(&normalized);
-        // Wildcards without a directory match a basename at any depth. Plain
-        // paths stay anchored, and brackets in e.g. "[id].rs" are literal.
-        let basename = !normalized.contains('/') && pattern.contains(['*', '?']);
+        // Bare names match at any depth. An explicit ./ anchors to the search root.
+        let basename = !normalized.contains('/');
         let mut expression = String::from(r"(?s)\A");
         if basename {
             expression.push_str("(?:.*/)?");
@@ -480,19 +480,40 @@ impl FileGlob {
             pattern.matches('/').count()
         };
         Ok(Some(Self {
+            root,
             matcher,
             directory,
             max_depth,
         }))
     }
 
-    pub(super) fn matches(&self, path: &str) -> bool {
-        self.matcher.is_match(path)
+    pub(super) fn matches(&self, path: &Path) -> bool {
+        let Ok(relative) = path.strip_prefix(self.root) else {
+            return false;
+        };
+        // When the requested path is a file, match its own name.
+        let name = if relative.as_os_str().is_empty() {
+            path.file_name().and_then(|name| name.to_str())
+        } else {
+            relative.to_str()
+        };
+        name.is_some_and(|name| self.matcher.is_match(&glob_path(name)))
     }
 
     pub(super) fn may_match_below(&self, directory: &Path) -> bool {
+        let Ok(directory) = directory.strip_prefix(self.root) else {
+            return false;
+        };
         (self.max_depth == usize::MAX || directory.components().count() <= self.max_depth)
             && (directory.starts_with(&self.directory) || self.directory.starts_with(directory))
+    }
+}
+
+fn glob_path(path: &str) -> Cow<'_, str> {
+    if cfg!(windows) && path.contains('\\') {
+        Cow::Owned(normalize_path_sep(path))
+    } else {
+        Cow::Borrowed(path)
     }
 }
 

@@ -182,7 +182,7 @@ impl fmt::Debug for ProviderEntry {
         };
         f.debug_struct("ProviderEntry")
             .field("format", &self.format)
-            .field("base_url", &self.base_url)
+            .field("base_url", &super::journal_url(&self.base_url, false))
             .field("api_key", &api_key)
             .field("options", &self.options)
             .finish()
@@ -345,12 +345,23 @@ impl Default for ModelConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ProviderConfig {
     pub format: ProviderFormat,
     pub base_url: String,
     pub api_key: ApiKey,
     pub options: super::provider::ProviderOptions,
+}
+
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("format", &self.format)
+            .field("base_url", &super::journal_url(&self.base_url, false))
+            .field("api_key", &self.api_key)
+            .field("options", &self.options)
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -543,12 +554,15 @@ impl Config {
             out.push_str(&format!("[provider.{}]\n", toml_edit::Key::new(name)));
             out.push_str(&format!("format = \"{}\"\n", provider.format.as_str()));
             if !provider.base_url.is_empty() {
-                out.push_str(&format!("base_url = {:?}\n", provider.base_url));
+                let base = super::journal_url(&provider.base_url, false);
+                out.push_str(&format!("base_url = {base:?}\n"));
             }
             if let Some(endpoint) = &provider.options.endpoint_url {
+                let endpoint = super::journal_url(endpoint, true);
                 out.push_str(&format!("endpoint_url = {endpoint:?}\n"));
             }
             if let Some(models) = &provider.options.models_url {
+                let models = super::journal_url(models, true);
                 out.push_str(&format!("models_url = {models:?}\n"));
             }
             if let Some(account) = &provider.options.subscription {

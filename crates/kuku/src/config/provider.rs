@@ -53,7 +53,7 @@ pub enum PromptCacheScope {
 }
 
 /// Optional connection behavior and capability declarations.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProviderOptions {
     /// A renewable subscription account used by this connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +97,18 @@ pub struct ProviderOptions {
     /// Additional request headers and JSON fields for this connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<super::RequestFields>,
+}
+
+impl std::fmt::Debug for ProviderOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let endpoint = |url| super::journal_url(url, true);
+        f.debug_struct("ProviderOptions")
+            .field("endpoint_url", &self.endpoint_url.as_deref().map(endpoint))
+            .field("models_url", &self.models_url.as_deref().map(endpoint))
+            .field("profile", &self.profile)
+            .field("prompt_cache_scope", &self.prompt_cache_scope)
+            .finish_non_exhaustive()
+    }
 }
 
 /// How the HTTP transport reaches a provider connection.

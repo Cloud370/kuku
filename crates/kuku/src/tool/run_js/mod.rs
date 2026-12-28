@@ -136,8 +136,14 @@ pub(crate) fn method_definitions(
     let mut methods: Vec<_> = ScriptOperation::ALL
         .iter()
         .filter(|op| !derived.iter().any(|method| method.name == op.name()))
-        .cloned()
-        .filter_map(&mut lookup)
+        .filter_map(|op| {
+            let mut method = lookup(op.clone())?;
+            if matches!(op, ScriptOperation::ReadFile | ScriptOperation::ReadOutput) {
+                // These calls return readers by default, unlike their top-level counterparts.
+                method.description = format!("tools.{}", method_result(op));
+            }
+            Some(method)
+        })
         .collect();
     methods.extend(derived);
     let can_read = methods.iter().any(|method| method.name == "read_output");
@@ -155,7 +161,7 @@ pub(crate) fn method_definitions(
         }
         file.input_schema["properties"]["stream"] = json!({
             "type":"boolean",
-            "description":"Use whole-file readers without raw_text or content_hash. Omit start_line, limit, tail and reread."
+            "description":"Use whole-file readers without raw_text or content_hash. Omit start_line, limit and tail."
         });
     }
     methods

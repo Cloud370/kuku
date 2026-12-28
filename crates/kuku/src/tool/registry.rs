@@ -43,7 +43,7 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
                 "additionalProperties": false,
                 "properties": {
                     "path": {"type": "string", "minLength": 1, "description": "Absolute or workspace-relative search root. Defaults to the workspace root."},
-                    "pattern": {"type": "string", "minLength":1, "description": "File glob pattern, e.g. *.md or docs/**/*.md."},
+                    "pattern": {"type": "string", "minLength":1, "description": "Glob relative to path. README.md or *.md matches at any depth. Use ./README.md for the root only."},
                     "max_depth": {"type": "integer", "minimum": 0, "maximum": u32::MAX, "description": "Levels below the directory. Defaults to 0 for a listing, recursive with a pattern."},
                     "after": {"type": "string", "minLength": 1, "description": "Continue after the last listed path (next_after). Keep the same search and trailing slash."},
                     "limit": {"type": "integer", "minimum": 1, "description": "Maximum entries shown (default 100). Use 1 for a compact overview with counts."}
@@ -79,7 +79,7 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
                 "properties": {
                     "pattern": {"type": "string", "minLength":1, "description": "Regular expression. Use ^ to match every line."},
                     "path": {"type": "string", "minLength":1, "description": "Folder or file to search. Defaults to the workspace root."},
-                    "include": {"type": "string", "minLength":1, "description": "Only search files matching this glob, such as **/*.rs."},
+                    "include": {"type": "string", "minLength":1, "description": "Glob relative to path. Cargo.toml or *.rs matches at any depth. Use ./Cargo.toml for the root only."},
                     "view": {"type": "string", "enum": ["files", "lines", "count"], "description": "lines (default) shows numbered excerpts. files shows paths. count totals matching lines across verified files and shows per-file counts. Check scan_complete for gaps."},
                     "offset": {"type": "integer", "minimum": 0, "description": "Skip N lines for lines view, N matching files for files or count (default 0)."},
                     "limit": {"type": "integer", "minimum": 1, "description": "Maximum matching lines or files for the selected view (default 100). Does not limit the scan."},

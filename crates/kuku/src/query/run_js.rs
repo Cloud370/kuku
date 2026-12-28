@@ -609,9 +609,10 @@ impl WorkspaceHost {
                     },
                 )
                 .await),
-            ScriptOperation::ToolSearch => Ok(super::discovery::search(
+            ScriptOperation::ToolSearch => Ok(super::discovery::search_script(
                 &self.actions.session,
                 &self.registry,
+                &self.methods,
                 &action.args,
             )),
             ScriptOperation::ReadOutput => {

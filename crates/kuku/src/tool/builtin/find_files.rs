@@ -94,10 +94,6 @@ pub(crate) fn find_files(
             "path must be a non-empty string",
         );
     };
-    let pattern = match FileGlob::parse(args, "pattern") {
-        Ok(pattern) => pattern,
-        Err(result) => return result,
-    };
     let limit = match optional_positive_usize(args, "limit") {
         Ok(limit) => limit.unwrap_or(100),
         Err(result) => return result,
@@ -119,6 +115,14 @@ pub(crate) fn find_files(
             );
         }
     };
+    let root = match scope.resolve(path, resolve_path) {
+        Ok(root) => root,
+        Err(result) => return result,
+    };
+    let pattern = match FileGlob::parse(args, "pattern", &root.path) {
+        Ok(pattern) => pattern,
+        Err(result) => return result,
+    };
     let max_depth = match args.get("max_depth") {
         None if pattern.is_none() => 0,
         None => u32::MAX,
@@ -132,11 +136,6 @@ pub(crate) fn find_files(
             }
         },
     };
-    let root = match scope.resolve(path, resolve_path) {
-        Ok(root) => root,
-        Err(result) => return result,
-    };
-
     let mut listing = Listing {
         after,
         limit,
@@ -266,7 +265,7 @@ fn render_listing(
 fn collect_entries(
     root: &Path,
     workspace: &Path,
-    pattern: Option<&FileGlob>,
+    pattern: Option<&FileGlob<'_>>,
     max_depth: u32,
     depth: u32,
     listing: &mut Listing<'_>,
@@ -309,9 +308,7 @@ fn collect_entries(
                 };
                 listing.push(directory, EntryKind::Directory);
             }
-            if depth < max_depth
-                && pattern.is_none_or(|glob| glob.may_match_below(Path::new(&relative)))
-            {
+            if depth < max_depth && pattern.is_none_or(|glob| glob.may_match_below(&path)) {
                 collect_entries(
                     &path,
                     workspace,
@@ -329,8 +326,13 @@ fn collect_entries(
     Ok(())
 }
 
-fn push_file(path: &Path, relative: String, pattern: Option<&FileGlob>, listing: &mut Listing<'_>) {
-    if pattern.is_some_and(|glob| !glob.matches(&relative)) {
+fn push_file(
+    path: &Path,
+    relative: String,
+    pattern: Option<&FileGlob<'_>>,
+    listing: &mut Listing<'_>,
+) {
+    if pattern.is_some_and(|glob| !glob.matches(path)) {
         return;
     }
     let display = if listing.absolute_paths {
@@ -471,16 +473,50 @@ mod tests {
 
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("notes.txt"), "outside").unwrap();
-        let absolute = find_files(&serde_json::json!({"path": outside.path()}), dir.path());
-        assert_eq!(absolute.status, "ok");
         let expected = outside.path().join("notes.txt").canonicalize().unwrap();
-        assert_eq!(absolute.model_content, expected.to_str().unwrap());
+        for args in [
+            serde_json::json!({"path":outside.path()}),
+            serde_json::json!({"path":outside.path(),"pattern":"./notes.txt"}),
+        ] {
+            let absolute = find_files(&args, dir.path());
+            assert_eq!(absolute.status, "ok");
+            assert_eq!(absolute.model_content, expected.to_str().unwrap());
+        }
         let protected = outside.path().join(".ssh").join("nested");
         std::fs::create_dir_all(&protected).unwrap();
         let protected = find_files(&serde_json::json!({"path": protected}), dir.path());
         assert_eq!(protected.status, "blocked");
         let blocked = find_files(&serde_json::json!({"path": ".."}), dir.path());
         assert_eq!(blocked.status, "blocked");
+    }
+
+    #[test]
+    fn file_globs_use_the_search_root_and_page_with_display_paths() {
+        let dir = workspace();
+        fs::create_dir(dir.path().join("src/nested")).unwrap();
+        fs::write(dir.path().join("src/nested/main.rs"), "").unwrap();
+        for pattern in ["main.rs", "*.rs"] {
+            let mut args = serde_json::json!({"path":"src","pattern":pattern,"limit":1});
+            let page = find_files(&args, dir.path()).structured.unwrap();
+            assert_eq!(page["entry_count"], 2);
+            assert_eq!(page["paths"], serde_json::json!(["src/main.rs"]));
+            assert_eq!(page["next_after"], "src/main.rs");
+            args["after"] = page["next_after"].clone();
+            let last = find_files(&args, dir.path()).structured.unwrap();
+            assert_eq!(last["paths"], serde_json::json!(["src/nested/main.rs"]));
+            assert_eq!(last["has_more"], false);
+        }
+        for (path, pattern, expected) in [
+            ("src", "./main.rs", "src/main.rs"),
+            ("src", "./*.rs", "src/main.rs"),
+            ("src", "nested/main.rs", "src/nested/main.rs"),
+            ("src/main.rs", "./main.rs", "src/main.rs"),
+            #[cfg(windows)]
+            ("src", r".\nested\main.rs", "src/nested/main.rs"),
+        ] {
+            let args = serde_json::json!({"path":path,"pattern":pattern});
+            assert_eq!(find_files(&args, dir.path()).model_content, expected);
+        }
     }
 
     #[test]

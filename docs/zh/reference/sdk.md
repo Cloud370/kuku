@@ -248,6 +248,8 @@ async fn respond(
 
 `AgentSnapshot.config` 是请求的配置，`active_config` 记录正在执行或等待中的配置。模型和思考设置可在下一次尚未准备的模型请求生效。工作区、行为和工具设置在下一轮生效。
 
+`session.agent_selection(address)?.tools` 返回 `SelectedTool` 列表。`deferred` 表示顶层是否要通过 `call_tool` 调用，`scriptable` 表示这个 Agent 能否在 `run_js` 中调用。`input_schema` 说明顶层参数。脚本内的实际用法请查 `tools.methods` 或 `tools.tool_search`。
+
 调用 `Session::save_input_image(agent, bytes).await` 为接收 Agent 保存 PNG 或 JPEG，再把返回的引用加入 `Input.images`。内置 Session 传输在选中的路由通过 `AgentSelection.image_input` 报告支持时接收图片。SDK 会校验图片内容。每张最多 1 MiB 和 32 Mi 像素，每条输入最多四张。可依次保存多张图片再提交。新暂存的附件保留一分钟，之后适用普通输出的保留策略。接近请求字节上限时，运行时优先保留本次发送的附件，再按剩余空间带上历史图片。Agent 可在队列中的附件被接纳或撤回后切换到纯文本路线。
 
 通过传输接口提供可重试的创建时，`open_for_creation` 会按持久认领核对初始输入、配置和可选 Prompt 目录。宿主仍须使用稳定的命令标识创建 Agent 和提交输入。该 Session 已打开时，使用 `verify_creation(&input, &config, prompts_dir)`。
@@ -263,6 +265,8 @@ async fn respond(
 用 `SessionOptions.model_adapter` 设置 `Arc<dyn ModelAdapter>`，并向 `SessionOptions.tools` 添加 `Arc<dyn ToolAdapter>`。这些工具进入公开 SDK 的同一执行链；[外部调用测试](../../../crates/kuku/tests/adapter_runtime.rs) 覆盖实际文件动作、宿主拒绝、保留输出，以及取消时等待清理。
 
 `ModelAdapter` 接收冻结的 `ModelRequest`，包含选定连接、协议、端点、模型、原生设置、关联和精确请求正文，不包含认证请求头；返回由 `ModelEvent` 组成的 `ModelStream`。配置选择和 `agent_selection` 不读取环境凭据，内置 HTTP 传输只在发送前解析凭据；自定义传输自行负责认证。SDK 继续负责准备屏障、请求额度、模型并发、响应校验、用量与持久日志。丢弃适配器尚未完成的 future 或返回的流时，适配器必须释放其传输资源。
+
+请妥善保管请求原始地址和序列化后的选择结果。调试输出会隐藏端点的私有路径和查询参数，传输层仍能拿到完整 URL。
 
 文本回答结束时，先发 `StopReason { reason: ModelStopReason::EndTurn }`，再发 `StreamEnd`。请求调用工具时，先结束每个调用，再发 `StopReason { reason: ModelStopReason::ToolUse }`。停止原因之后还可以报告用量。最后发 `StreamEnd` 并关闭流。提前断开连接时，本次回答不完整，提议的工具不会执行。压缩请求需要返回非空摘要，并以 `EndTurn` 结束。
 

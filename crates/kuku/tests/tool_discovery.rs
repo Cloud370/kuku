@@ -242,7 +242,7 @@ fn discovered(body: &Value, id: &str, spec: &ToolSpec) -> String {
     assert_eq!(row["description"], spec.description);
     assert_eq!(row["input_schema"], spec.input_schema);
     assert_eq!(row["deferred"], true);
-    assert_eq!(row["scriptable"], true);
+    assert_eq!(row["scriptable"], false, "run_js was not selected");
     row["name"].as_str().unwrap().to_owned()
 }
 
@@ -338,6 +338,12 @@ async fn chat_can_copy_discovered_names_without_js_and_reuse_the_prefix_after_re
         .await;
     let found = fixture.reply::<3>(&[]).await;
     let session = open(options.clone(), &[GITHUB, GITLAB]).await;
+    let selected = session.agent_selection("main").unwrap();
+    assert_eq!(selected.tools.len(), 4);
+    for tool in &selected.tools {
+        assert_eq!(tool.deferred, matches!(tool.name.as_str(), GITHUB | GITLAB));
+        assert!(!tool.scriptable);
+    }
     send(&session, "discover");
     done(&session).await;
     discover.assert_async().await;
@@ -405,7 +411,7 @@ async fn chat_can_copy_discovered_names_without_js_and_reuse_the_prefix_after_re
 #[tokio::test]
 async fn a_large_directory_can_be_browsed_by_source_and_next_offset_alone() {
     let fixture = Fixture::new().await;
-    let specs = (0..64)
+    let mut specs = (0..64)
         .map(|i| {
             ToolSpec::new(
                 "ticket",
@@ -416,10 +422,21 @@ async fn a_large_directory_can_be_browsed_by_source_and_next_offset_alone() {
             .mcp("repo", format!("ticket_{i:02}"), "account")
         })
         .collect::<Vec<_>>();
-    let names = specs
+    specs.extend([
+        ticket("host", "account", ToolAccess::Read),
+        ticket("builtin", "account", ToolAccess::Read),
+        ToolSpec::new(
+            "local.get",
+            "Local lookup",
+            json!({"type":"object"}),
+            ToolAccess::Read,
+        ),
+    ]);
+    let mut names = specs
         .iter()
         .map(|spec| spec.name.as_str())
         .collect::<Vec<_>>();
+    names.push("read_file");
     let calls = [
         call("first", "tool_search", json!({"source":"repo","limit":3})),
         call(
@@ -427,9 +444,17 @@ async fn a_large_directory_can_be_browsed_by_source_and_next_offset_alone() {
             "tool_search",
             json!({"source":"repo","offset":3,"limit":3}),
         ),
+        call("host", "tool_search", json!({"source":"host"})),
+        call("builtin", "tool_search", json!({"source":"builtin"})),
+        call("remote-host", "tool_search", json!({"source":"mcp:host"})),
+        call(
+            "remote-builtin",
+            "tool_search",
+            json!({"source":"mcp:builtin"}),
+        ),
     ];
     let lookup = fixture.reply::<0>(&calls).await;
-    let finish = fixture.reply::<2>(&[]).await;
+    let finish = fixture.reply::<6>(&[]).await;
     let session = open(fixture.options(&specs), &names).await;
     send(&session, "browse");
     done(&session).await;
@@ -441,13 +466,35 @@ async fn a_large_directory_can_be_browsed_by_source_and_next_offset_alone() {
     assert!(messages(&before).iter().any(|message| {
         message["content"]
             .as_str()
-            .is_some_and(|s| s.contains(r#""deferred_tools_by_source":{"repo":64}"#))
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|value| {
+                value["deferred_tools_by_source"]
+                    == json!({
+                        "repo":64, "host":1, "mcp:host":1, "mcp:builtin":1
+                    })
+            })
     }));
     for (page, id) in ["first", "second"].into_iter().enumerate() {
         let result: Value = serde_json::from_str(result(&after, id)).unwrap();
         assert_eq!(result["total_count"], 64);
         assert_eq!(result["tools"][0]["name"], names[page * 3]);
         assert_eq!(result["next_offset"], (page + 1) * 3);
+    }
+    for (id, source, name) in [
+        ("host", "host", "local.get"),
+        ("builtin", "builtin", "read_file"),
+        ("remote-host", "mcp:host", "mcp__host__ticket.find-by-id"),
+        (
+            "remote-builtin",
+            "mcp:builtin",
+            "mcp__builtin__ticket.find-by-id",
+        ),
+    ] {
+        let page: Value = serde_json::from_str(result(&after, id)).unwrap();
+        assert_eq!(page["total_count"], 1);
+        assert_eq!(page["tools"][0]["name"], name);
+        assert_eq!(page["tools"][0]["source"], source);
+        assert_eq!(page["tools"][0]["scriptable"], false);
     }
     session.close().await.unwrap();
 }

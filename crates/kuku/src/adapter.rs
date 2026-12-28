@@ -1,5 +1,6 @@
 //! Host-provided model transports and tools using the Session execution boundary.
 
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -37,8 +38,9 @@ pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 
 /// close leaves an incomplete response and does not dispatch proposed calls.
 pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ModelEvent>> + Send>>;
 
-/// Frozen, credential-free wire request selected by the SDK before transport dispatch.
-#[derive(Debug, Clone)]
+/// Frozen wire request without authentication headers. Treat the exact URL and
+/// request body as private, including any credentials in a custom endpoint.
+#[derive(Clone)]
 pub struct ModelRequest {
     /// Owning session identity.
     pub session_id: String,
@@ -62,6 +64,17 @@ pub struct ModelRequest {
     pub settings: ProviderSettings,
     /// Stable provider correlation identifier, when supplied.
     pub correlation_id: Option<String>,
+}
+
+impl fmt::Debug for ModelRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelRequest")
+            .field("request_id", &self.request_id)
+            .field("connection", &self.connection)
+            .field("protocol", &self.protocol)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Replace the default HTTP transport while preserving preparation, limits and persistence.
@@ -346,10 +359,26 @@ pub trait ToolAdapter: std::fmt::Debug + Send + Sync {
     }
 }
 
-/// Effective model and tool selection, inspectable without starting a model or tool.
+/// A selected capability, including tools reached through `call_tool`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelectedTool {
+    /// Exact tool name for invocation and discovery.
+    pub name: String,
+    /// Description for the model.
+    pub description: String,
+    /// Arguments for direct invocation or the `arguments` field of `call_tool`.
+    /// Script methods can have different schemas. Inspect them inside the script.
+    pub input_schema: Value,
+    /// Whether the model must invoke this tool through `call_tool`.
+    pub deferred: bool,
+    /// Whether this Agent can call the tool inside `run_js`.
+    pub scriptable: bool,
+}
+
+/// Effective model and tool selection, inspectable without starting a model or tool.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSelection {
-    /// Fully resolved request destination.
+    /// Exact request destination. May contain private paths or query parameters.
     #[serde(default)]
     pub request_url: String,
     /// Selected named connection.
@@ -372,8 +401,19 @@ pub struct AgentSelection {
     /// Media requested by the Agent or inherited from the route.
     #[serde(default)]
     pub output: RequestedOutput,
-    /// Final tool selection after preset and explicit overrides.
-    pub tools: Vec<crate::context::ToolSchema>,
+    /// All selected tools, including deferred targets omitted from provider declarations.
+    pub tools: Vec<SelectedTool>,
+}
+
+impl fmt::Debug for AgentSelection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentSelection")
+            .field("connection", &self.connection)
+            .field("protocol", &self.protocol)
+            .field("model", &self.model)
+            .field("tool_count", &self.tools.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProviderCapabilities {
@@ -396,9 +436,9 @@ impl ProviderCapabilities {
 }
 
 /// Effective model settings available to a host before creating an Agent.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelSelection {
-    /// Fully resolved request destination.
+    /// Exact request destination. May contain private paths or query parameters.
     #[serde(default)]
     pub request_url: String,
     /// Selected named connection.
@@ -418,6 +458,16 @@ pub struct ModelSelection {
     /// Media requested by the Agent or inherited from the route.
     #[serde(default)]
     pub output: RequestedOutput,
+}
+
+impl fmt::Debug for ModelSelection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelSelection")
+            .field("connection", &self.connection)
+            .field("protocol", &self.protocol)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Context capacity and policy for the Agent's next new request.
@@ -533,4 +583,104 @@ pub(crate) struct RegisteredTool {
 
 pub(crate) fn protocol(kind: crate::provider::types::ProviderKind) -> ProviderFormat {
     kind.format()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn private_endpoints_survive_transport_but_not_debug_or_config_display() {
+        const ENDPOINT: &str = "https://gateway.invalid/private-route?token=private-token";
+        const CATALOG: &str = "https://catalog.invalid/private-list?token=private-catalog";
+        let raw = crate::config::parse_config_text(&format!(
+            r#"
+default_model = {{ connection = "gateway", model = "fixture" }}
+[provider.gateway]
+format = "openai-chat"
+api_key = "private-key"
+endpoint_url = "{ENDPOINT}"
+models_url = "{CATALOG}"
+"#
+        ))
+        .unwrap();
+        let config = raw.resolve().unwrap();
+        let model = inspect_model(&config, &crate::AgentConfig::default()).unwrap();
+        let display = config.redacted_display();
+        let gateway = &config.providers["gateway"];
+        let options = &gateway.options;
+        assert!(!format!("{options:?}").contains("private-"));
+        let targets = model_list_targets(gateway, false).unwrap();
+        assert_eq!(targets[0].url, CATALOG);
+        assert!(!format!("{targets:?}").contains("private-"));
+        let mut inferred = gateway.clone();
+        inferred.options.models_url = None;
+        inferred.options.endpoint_url =
+            Some("https://gateway.invalid/private-route/chat/completions".into());
+        let targets = setup_model_list_targets(&inferred, false).unwrap();
+        assert_eq!(
+            targets[0].url,
+            "https://gateway.invalid/private-route/models"
+        );
+        assert!(!format!("{targets:?}").contains("private-"));
+        assert!(!format!("{raw:?} {config:?} {display} {model:?}").contains("private-"));
+        assert!(display.contains("https://gateway.invalid/[redacted]"));
+        assert!(display.contains("https://catalog.invalid/[redacted]"));
+        assert_eq!(model.request_url, ENDPOINT);
+        let root = tempfile::tempdir().unwrap();
+        let mut options = crate::SessionOptions::new(root.path(), root.path().join("data"), config);
+        options.config.discovery.auto_discover = false;
+        options.model_adapter = Some(Arc::new(CheckEndpoint));
+        let session = crate::Session::open(options).await.unwrap();
+        session
+            .create_agent("create", "main", crate::AgentConfig::default())
+            .unwrap();
+        let agent = session.agent_selection("main").unwrap();
+        assert_eq!(agent.request_url, ENDPOINT);
+        assert!(!format!("{agent:?}").contains("private-"));
+        session
+            .send(crate::Input::new("check", "main", "private-message"))
+            .unwrap();
+        let snapshot = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            session.wait_for_agent("main"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            snapshot.status,
+            crate::AgentStatus::Idle,
+            "{:?}",
+            snapshot.last_error
+        );
+        assert_eq!(snapshot.usage.model_requests, 1);
+        session.close().await.unwrap();
+
+        #[derive(Debug)]
+        struct CheckEndpoint;
+
+        impl ModelAdapter for CheckEndpoint {
+            fn stream(&self, request: ModelRequest) -> AdapterFuture<'_, ModelStream> {
+                assert_eq!(request.endpoint, ENDPOINT);
+                assert!(request.body.to_string().contains("private-message"));
+                assert!(!format!("{request:?}").contains("private-"));
+                Box::pin(async move {
+                    let events = [
+                        ModelEvent::StreamStart {
+                            request_id: request.request_id,
+                        },
+                        ModelEvent::TextDelta {
+                            text: "done".into(),
+                        },
+                        ModelEvent::StopReason {
+                            reason: crate::event::ModelStopReason::EndTurn,
+                        },
+                        ModelEvent::StreamEnd,
+                    ];
+                    Ok(Box::pin(tokio_stream::iter(events.into_iter().map(Ok))) as ModelStream)
+                })
+            }
+        }
+    }
 }

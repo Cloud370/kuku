@@ -17,6 +17,7 @@ const SCAN_CREDIT_BYTES: u64 = 1024 * 1024;
 
 pub(super) struct WorkspaceScan<'a, 'w> {
     pub source: &'a WorkspaceFiles<'w>,
+    pub single_file: bool,
     pub deadline: ScanDeadline,
     pub cancelled: &'a FileCancellation<'a>,
 }
@@ -227,7 +228,13 @@ impl WorkspaceScan<'_, '_> {
                     if bytes.exhausted() {
                         break;
                     }
-                } else if error.kind() != io::ErrorKind::InvalidData {
+                } else if error.kind() == io::ErrorKind::InvalidData {
+                    // A directory scan can skip binary data, but a named file is the whole request.
+                    if self.single_file {
+                        stats.unverified += 1;
+                        stats.record_unchecked(&file.relative, "not valid UTF-8");
+                    }
+                } else {
                     stats.unverified += 1;
                     stats.record_unchecked(&file.relative, "could not be read or verified");
                 }
@@ -417,6 +424,7 @@ mod tests {
         let deadline = ScanDeadline::default();
         let scan = WorkspaceScan {
             source: &source,
+            single_file: false,
             deadline,
             cancelled: &|| false,
         };

@@ -55,9 +55,11 @@ An explicit `tools` list replaces the preset's list. With `tools: []` the Agent 
 
 Direct calls, discovery and scripts share the Agent's tool selection. Common tools include full definitions. For **deferred** tools, the model first sees names and short descriptions, or counts by source for a large directory. Looking up a definition leaves the original tool list and messages in place.
 
-`tool_search` appears when the selection includes deferred or scriptable external tools. Use a keyword query such as `tool_search({query: "echo", source: "repo"})` or supply 1–16 exact `names`. The optional `source` is a server key, `host` or `builtin`. To browse one source, pass just `source` and any paging options. Pages default to 6 definitions, at most 16.
+`tool_search` appears when the selection includes deferred or scriptable external tools. Use a keyword query such as `tool_search({query: "echo", source: "repo"})` or supply 1–16 exact `names`. The optional `source` is a server key, `host` or `builtin`. To browse one source, pass just `source` and any paging options. Pages default to 6 definitions, at most 16. If the MCP server itself is named `host` or `builtin`, use `mcp:host` or `mcp:builtin` as its source. Copy the tool name unchanged.
 
 If a result lists names without schemas, ask for one definition in a separate call with `names: [name], limit: 1`. A single definition can exceed the shared preview target. The model request still has to fit. A spelling suggestion never runs a tool on your behalf.
+
+Inside a script, `tools.tool_search` lists only methods you can call there, with their JavaScript arguments and return behavior. If a single external schema exceeds the script reply limit, look up that exact name with top-level `tool_search`.
 
 Copy the returned `name` exactly, including case and punctuation. Follow `input_schema`. Call a declared tool directly. Only deferred tools (`deferred: true`) use `call_tool` at the top level. This example uses the [MCP test server](../../../crates/kuku/tests/mcp_stdio/server.py) registered as `repo`. Its `Second.echo` tool requires a string called `operation`. [Connect a server](sdk.md#connect-an-mcp-stdio-server)
 
@@ -116,6 +118,8 @@ Relative paths start in the Agent's workspace. If you know the file, open it dir
 
 **Search by content.** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` searches by regex. Set `path` to one file or directory. A line with several hits counts once.
 
+Both `find_files.pattern` and `search_text.include` start at `path`. With `path: "src"`, `"*.rs"` matches Rust files anywhere under `src`, `"./*.rs"` matches only its direct children, and `"api/*.rs"` matches files directly under `src/api`. Use returned paths as they are.
+
 | `view` | What you see | `offset` and `limit` count |
 |---|---|---|
 | `"lines"` (default) | Read hits from `matches`. With `context: 2`, `context_lines` also gives up to two lines on either side. Check `context_truncated` for gaps. Only hits count. | Matching lines |
@@ -124,7 +128,7 @@ Relative paths start in the Agent's workspace. If you know the file, open it dir
 
 For example, `search_text({path: "app.log", pattern: "ERROR", view: "count"})` gives a total without paging through every hit. `match_count` and `file_count` describe this page. `total_match_count` and `total_file_count` cover all verified files in the scan.
 
-`find_files` and `search_text` default to 100 results per page. The scan can continue beyond the page `limit`. If `scan_complete: false`, even an empty result is partial. Narrow the path or glob and check `scan_limit` or `unchecked_file` when present. Text search skips invalid UTF-8 files. Check skipped and blocked file counts when reporting coverage.
+`find_files` and `search_text` default to 100 results per page. The scan can continue past the page limit. If `scan_complete: false`, even an empty result is partial. Narrow the scope and check `scan_limit` or `unchecked_file`. A directory search counts files skipped for invalid UTF-8. If you explicitly request such a file, the search is incomplete.
 
 **Read by line.** `read_file({path: "app.log"})` shows a small file in full. For large files the first page previews up to 80 lines within about 4 KiB and may sample the end separately.
 

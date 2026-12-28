@@ -55,9 +55,11 @@
 
 直接调用、工具搜索和脚本都使用当前 Agent 选定的工具。常用工具直接列出参数。**延迟工具**先列名称和简短用途，数量多时按来源列出各有多少个。查询定义不会改写已有工具声明和消息。
 
-选中了延迟工具或可在脚本中使用的外部工具时，就能用 `tool_search`。可以按关键词查找，例如 `tool_search({query: "echo", source: "repo"})`，也可以用 `names` 指定 1 到 16 个精确名称。可选的 `source` 是服务器标识、`host` 或 `builtin`。要浏览某个来源的工具，只传 `source` 和分页参数即可。每页默认返回 6 个定义，最多 16 个。
+选中了延迟工具或可在脚本中使用的外部工具时，就能用 `tool_search`。可以按关键词查找，例如 `tool_search({query: "echo", source: "repo"})`，也可以用 `names` 指定 1 到 16 个精确名称。可选的 `source` 是服务器标识、`host` 或 `builtin`。要浏览某个来源的工具，只传 `source` 和分页参数即可。每页默认返回 6 个定义，最多 16 个。 如果 MCP 服务器本身就叫 `host` 或 `builtin`，请用 `mcp:host` 或 `mcp:builtin` 指定来源。工具名仍照原样复制。
 
 如果结果只列出名称，没给出参数定义，可以单独调用一次，传入 `names: [name], limit: 1`。单个定义允许超过整批预览的目标大小，仍需满足模型请求上限。拼错名称时，kuku 可以给出建议，执行前仍须传入准确名称。
+
+脚本内的 `tools.tool_search` 只列出当前能调用的方法，说明脚本实际接受的参数和返回值。如果单个外部工具的定义已超出脚本回复上限，在脚本外用顶层 `tool_search` 按完整名称查询。
 
 原样复制返回的 `name`，保留大小写和标点，按 `input_schema` 填参数。已声明的工具直接调用。脚本外只有标有 `deferred: true` 的工具才用 `call_tool` 调用。下面用注册为 `repo` 的 [MCP 测试服务器](../../../crates/kuku/tests/mcp_stdio/server.py)举例。它提供的 `Second.echo` 要求传入字符串 `operation`。[接入服务器](sdk.md#接入-mcp-stdio-服务)
 
@@ -116,6 +118,8 @@ return "data" in reply ? reply.data : reply;
 
 **按内容搜索。** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` 用正则表达式搜索。可以用 `path` 指定文件或目录。同一行命中多次也只计一次。
 
+`find_files.pattern` 和 `search_text.include` 都以 `path` 为起点。比如设置 `path: "src"`，`"*.rs"` 查找 `src` 下所有层级的 Rust 文件，`"./*.rs"` 只查第一层，`"api/*.rs"` 只查 `src/api` 这一层。返回的路径可以直接使用。
+
 | `view` | 返回内容 | `offset` 和 `limit` 的单位 |
 |---|---|---|
 | `"lines"`（默认） | 从 `matches` 读取命中行。传入 `context: 2` 后，`context_lines` 还会给出前后各最多两行。看 `context_truncated` 判断是否有遗漏。只统计命中行。 | 命中行 |
@@ -124,7 +128,7 @@ return "data" in reply ? reply.data : reply;
 
 例如，`search_text({path: "app.log", pattern: "ERROR", view: "count"})` 可以直接查看总数，无需逐页累加。`match_count` 和 `file_count` 表示本页的命中行数和文件数，`total_match_count` 和 `total_file_count` 覆盖扫描中已核验的全部文件。
 
-`find_files` 和 `search_text` 默认每页最多 100 条。`limit` 控制页大小，扫描会继续检查后面的条目。如果 `scan_complete: false`，即使结果为空，也只能说明已检查的部分。缩小路径或通配范围，查看返回的 `scan_limit` 或 `unchecked_file`。文本搜索跳过无效 UTF-8 文件。报告覆盖范围时，留意跳过和被阻止的文件数。
+`find_files` 和 `search_text` 默认每页最多 100 条。扫描会继续检查本页之后的条目。`scan_complete: false` 时，即使结果为空，也只能说明已检查的部分。缩小搜索范围，查看 `scan_limit` 或 `unchecked_file`。搜索目录时会统计因 UTF-8 无效而跳过的文件。直接指定这类文件时，工具会标记搜索未完成。
 
 **按行读取。** `read_file({path: "app.log"})` 直接显示小文件全文。大文件默认用约 4 KiB 预览开头最多 80 行，有时还会另附末尾片段。
 

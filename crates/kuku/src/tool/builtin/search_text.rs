@@ -298,10 +298,6 @@ pub(crate) fn search_text(
             "path must be a non-empty string",
         );
     };
-    let include = match FileGlob::parse(args, "include") {
-        Ok(include) => include,
-        Err(result) => return result,
-    };
     let non_negative = |field: &str| match args.get(field) {
         None => Ok(0),
         Some(value) => value
@@ -360,7 +356,12 @@ pub(crate) fn search_text(
         Ok(resolved) => resolved,
         Err(result) => return result,
     };
+    let include = match FileGlob::parse(args, "include", &resolved.path) {
+        Ok(include) => include,
+        Err(result) => return result,
+    };
 
+    let single_file = resolved.path.is_file();
     let mut candidates = SearchFiles {
         workspace: &resolved.workspace,
         absolute_paths: resolved.external,
@@ -374,7 +375,7 @@ pub(crate) fn search_text(
         deadline,
         cancelled,
     };
-    let collection_limit = match candidates.collect(&resolved.path) {
+    let collection_limit = match candidates.collect(&resolved.path, single_file) {
         Ok(()) => None,
         Err(error) if is_io_limit(&error) => Some(error.to_string()),
         Err(error) => return file_read_error(Path::new(path), error),
@@ -408,6 +409,7 @@ pub(crate) fn search_text(
     };
     let scan = WorkspaceScan {
         source: &source,
+        single_file,
         deadline,
         cancelled,
     };
@@ -448,9 +450,16 @@ pub(crate) fn search_text(
         );
     }
 
-    let (summary, model_content, context_truncated, context_lines) = if view_kind
-        == SearchView::Count
+    let (summary, model_content, context_truncated, context_lines) = if single_file
+        && let Some(file) = &stats.unchecked
     {
+        let text = format!(
+            "Search incomplete. Could not search {} ({}).",
+            unchecked_path(file),
+            file.reason
+        );
+        (text.clone(), text, false, Vec::new())
+    } else if view_kind == SearchView::Count {
         let (summary, text) = page.render_counts(
             &stats,
             blocked_file_count,
@@ -485,18 +494,24 @@ pub(crate) fn search_text(
                 "\nSome text was omitted. Use read_file with path and start_line for the original lines.",
             );
         }
-        let summary = if !scan_complete {
-            let notice = incomplete_notice(
+        let mut summary = if !scan_complete {
+            let mut notice = incomplete_notice(
                 total_match_count,
                 stats.limit.as_deref(),
                 stats.unchecked.as_ref(),
             );
+            if stats.skipped != 0 {
+                let _ = write!(notice, " {} skipped.", stats.skipped);
+            }
             text = if text.is_empty() {
                 notice
             } else {
                 format!("{notice}\n{text}")
             };
             format!("Incomplete search with {total_match_count} matches in the part searched")
+        } else if stats.searched == 0 && stats.skipped != 0 {
+            text = "No files searched.".into();
+            "No files searched".into()
         } else {
             if total_match_count == 0 {
                 text = "No matches in the searched files.".into();
@@ -514,6 +529,12 @@ pub(crate) fn search_text(
                 format!("{match_count} matches in {file_count} files, view={view}{suffix}")
             }
         };
+        if stats.skipped != 0 {
+            let _ = write!(summary, ". {} skipped.", stats.skipped);
+            if scan_complete {
+                let _ = write!(text, "\n{} skipped (not valid UTF-8).", stats.skipped);
+            }
+        }
         (summary, text, context_truncated, context_lines)
     };
     let mut structured = serde_json::json!({
@@ -587,7 +608,7 @@ fn incomplete_notice(
 struct SearchFiles<'a> {
     workspace: &'a Path,
     absolute_paths: bool,
-    include: Option<&'a FileGlob>,
+    include: Option<&'a FileGlob<'a>>,
     view: SearchView,
     files: Vec<CollectedFile>,
     blocked: usize,
@@ -599,16 +620,12 @@ struct SearchFiles<'a> {
 }
 
 impl SearchFiles<'_> {
-    fn collect(&mut self, root: &Path) -> io::Result<()> {
+    fn collect(&mut self, root: &Path, single_file: bool) -> io::Result<()> {
         self.deadline.check()?;
         ensure_active(self.cancelled)?;
-        let relative = relative_path(root, self.workspace);
-        if workspace_path_blocked(&relative) {
-            self.blocked += 1;
-            return Ok(());
-        }
-        if root.is_file() {
-            return self.push(root, relative);
+        // FileScope already checked the requested root. The walk checks its children.
+        if single_file {
+            return self.push(root);
         }
         self.walk(root)
     }
@@ -643,9 +660,10 @@ impl SearchFiles<'_> {
             }
             if file_type.is_dir() && !is_default_excluded_dir(name) {
                 let path = entry.path();
-                if self.include.is_some_and(|glob| {
-                    !glob.may_match_below(path.strip_prefix(self.workspace).unwrap_or(&path))
-                }) {
+                if self
+                    .include
+                    .is_some_and(|glob| !glob.may_match_below(&path))
+                {
                     continue;
                 }
                 if let Err(error) = self.walk(&path) {
@@ -655,24 +673,20 @@ impl SearchFiles<'_> {
                     self.unreadable_entries += 1;
                 }
             } else if file_type.is_file() {
-                let path = entry.path();
-                self.push(&path, relative_path(&path, self.workspace))?;
+                self.push(&entry.path())?;
             }
         }
         Ok(())
     }
 
-    fn push(&mut self, path: &Path, relative: String) -> io::Result<()> {
-        if self
-            .include
-            .is_some_and(|pattern| !pattern.matches(&relative))
-        {
+    fn push(&mut self, path: &Path) -> io::Result<()> {
+        if self.include.is_some_and(|pattern| !pattern.matches(path)) {
             return Ok(());
         }
         let relative = if self.absolute_paths {
             path.to_string_lossy().into_owned()
         } else {
-            relative
+            relative_path(path, self.workspace)
         };
         let original = path.strip_prefix(self.workspace).unwrap_or(path);
         let original = (original != Path::new(&relative)).then(|| Box::<Path>::from(original));
@@ -759,16 +773,16 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let path = outside.path().join("notes.txt");
         std::fs::write(&path, "marker").unwrap();
-        let result = search_text(
-            &serde_json::json!({"path": outside.path(), "pattern": "marker"}),
-            workspace.path(),
-        );
-        assert_eq!("ok", result.status);
-        let matches = result.structured.unwrap()["matches"].clone();
-        assert_eq!(
-            matches[0]["path"],
-            path.canonicalize().unwrap().to_str().unwrap()
-        );
+        let expected = path.canonicalize().unwrap();
+        for args in [
+            serde_json::json!({"path":outside.path(),"pattern":"marker"}),
+            serde_json::json!({"path":outside.path(),"pattern":"marker","include":"./notes.txt"}),
+        ] {
+            let result = search_text(&args, workspace.path());
+            assert_eq!("ok", result.status);
+            let facts = result.structured.unwrap();
+            assert_eq!(facts["matches"][0]["path"], expected.to_str().unwrap());
+        }
     }
 
     #[test]
@@ -823,7 +837,41 @@ mod tests {
         assert_eq!(facts["total_match_count"], 1);
         assert_eq!(facts["skipped_file_count"], 1);
         assert_eq!(facts["scan_complete"], true);
-        assert_eq!(result.model_content, "good.txt:1: needle");
+        assert_eq!(
+            result.model_content,
+            "good.txt:1: needle\n1 skipped (not valid UTF-8)."
+        );
+    }
+
+    #[test]
+    fn non_utf8_file_is_skipped_in_a_directory_but_unverified_when_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("app.log"), b"ERROR\r\n\xff").unwrap();
+        for view in ["lines", "files", "count"] {
+            let mut args = serde_json::json!({"pattern":"ERROR","view":view});
+            let directory = search_text(&args, dir.path());
+            assert!(directory.model_content.contains("1 skipped"));
+            assert!(!directory.model_content.contains("No matches"));
+            let facts = directory.structured.unwrap();
+            assert_eq!(facts["scan_complete"], true);
+            assert_eq!(facts["searched_file_count"], 0);
+            assert_eq!(facts["skipped_file_count"], 1);
+            assert_eq!(facts["unverified_file_count"], 0);
+
+            args["path"] = "app.log".into();
+            let file = search_text(&args, dir.path());
+            assert!(file.truncated);
+            assert!(file.model_content.contains("Could not search \"app.log\""));
+            assert!(file.model_content.contains("not valid UTF-8"));
+            assert!(!file.model_content.contains("0 match"));
+            let facts = file.structured.unwrap();
+            assert_eq!(facts["scan_complete"], false);
+            assert_eq!(facts["skipped_file_count"], 1);
+            assert_eq!(facts["unverified_file_count"], 1);
+            assert_eq!(facts["unchecked_file"]["path"], "app.log");
+            assert_eq!(facts["matches"], serde_json::json!([]));
+            assert_eq!(facts["next_offset"], Value::Null);
+        }
     }
 
     #[test]
@@ -1027,14 +1075,20 @@ mod tests {
         let mut invalid = b"hit\n".repeat(30_000);
         invalid.push(0xff);
         fs::write(dir.path().join("0bad.txt"), invalid).unwrap();
-        let args = serde_json::json!({"pattern":"hit","view":"count","limit":1});
-        let complete = search_text(&args, dir.path());
-        assert!(complete.model_content.contains("1 skipped. 1 blocked."));
-        let facts = complete.structured.unwrap();
-        assert_eq!(facts["scan_complete"], true);
-        assert_eq!(facts["skipped_file_count"], 1);
-        assert_eq!(facts["total_match_count"], 3);
-        assert_eq!(facts["next_offset"], 1);
+        for view in ["lines", "files", "count"] {
+            let args = serde_json::json!({"pattern":"hit","view":view,"limit":1});
+            let complete = search_text(&args, dir.path());
+            assert!(complete.model_content.contains("1 skipped"));
+            assert!(complete.model_content.contains("offset=1"));
+            if view == "count" {
+                assert!(complete.model_content.contains("1 blocked."));
+            }
+            let facts = complete.structured.unwrap();
+            assert_eq!(facts["scan_complete"], true);
+            assert_eq!(facts["skipped_file_count"], 1);
+            assert_eq!(facts["total_match_count"], 3);
+            assert_eq!(facts["next_offset"], 1);
+        }
 
         fs::write(
             dir.path().join("0long.txt"),
@@ -1054,6 +1108,7 @@ mod tests {
             );
             assert!(partial.truncated);
             assert!(partial.model_content.starts_with("Search incomplete"));
+            assert!(partial.model_content.contains("2 skipped"));
             if view == "files" {
                 assert!(partial.model_content.ends_with("\na.txt"));
             } else {
@@ -1142,6 +1197,40 @@ mod tests {
         );
         assert_eq!(filtered.status, "ok");
         assert_eq!(filtered.model_content, "docs/tools.md:1: TODO docs");
+    }
+
+    #[test]
+    fn include_uses_the_search_root_without_changing_paths_or_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src/nested")).unwrap();
+        for path in ["src/[id].rs", "src/nested/[id].rs", "[id].rs"] {
+            fs::write(dir.path().join(path), "hit\n").unwrap();
+        }
+        for (path, include, expected) in [
+            ("src", "[id].rs", "src/[id].rs"),
+            ("src", "./[id].rs", "src/[id].rs"),
+            ("src", "nested/*.rs", "src/nested/[id].rs"),
+            ("src/[id].rs", "./[id].rs", "src/[id].rs"),
+            #[cfg(windows)]
+            ("src", r"nested\[id].rs", "src/nested/[id].rs"),
+        ] {
+            let mut args = serde_json::json!({
+                "path":path,"include":include,"pattern":"hit","view":"files","limit":1
+            });
+            let page = search_text(&args, dir.path()).structured.unwrap();
+            assert_eq!(page["matches"][0]["path"], expected);
+            if include == "[id].rs" {
+                assert_eq!(page["total_match_count"], 2);
+                assert_eq!(page["next_offset"], 1);
+                args["offset"] = page["next_offset"].clone();
+                let last = search_text(&args, dir.path()).structured.unwrap();
+                assert_eq!(last["matches"][0]["path"], "src/nested/[id].rs");
+                assert_eq!(last["has_more"], false);
+            } else {
+                assert_eq!(page["total_match_count"], 1);
+                assert_eq!(page["has_more"], false);
+            }
+        }
     }
 
     #[test]

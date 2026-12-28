@@ -121,8 +121,10 @@ impl Session {
     ) -> Result<AgentSelection> {
         let config = self.resolve_defaults(address, config)?;
         let resolved = self.resolve_model(&config)?;
-        let tools =
-            crate::tool::to_tool_schemas(&self.selected_tools(address, &config, &resolved)?);
+        let tools = crate::query::discovery::selection(
+            self,
+            &self.selected_tools(address, &config, &resolved)?,
+        );
         Ok(AgentSelection {
             request_url: crate::provider::prepare::request_url(&resolved)
                 .map_err(|failure| Error::InvalidArgument(failure.message))?,
