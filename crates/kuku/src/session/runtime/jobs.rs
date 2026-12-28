@@ -148,7 +148,9 @@ impl JobCall {
         match control {
             JobControl::Wait => Some("Job observation ended when the service stopped"),
             JobControl::Cancel => {
-                jobs.get(agent, job_id.as_deref()?).ok()?.finished_at?;
+                // Reopen settles every known Job before pairing interrupted
+                // controls. Unconfirmed cleanup remains a separate Job review.
+                jobs.get(agent, job_id.as_deref()?).ok()?;
                 Some("Job cancellation response was interrupted; inspect the Job's durable result")
             }
         }
@@ -831,7 +833,7 @@ impl Session {
             Some(elapsed_ms),
         );
         let turn = job.turn;
-        self.commit(
+        let event = self.commit(
             &mut state,
             Record::JobFinished {
                 job_id: job_id.into(),
@@ -843,10 +845,7 @@ impl Session {
                 delivery: Box::new(delivery),
             },
         )?;
-        if !state.closing && self.inner.journal_failure.get().is_none() {
-            self.schedule_locked(&mut state, agent)?;
-        }
-        Ok(())
+        self.activate_background_result(&mut state, agent, event)
     }
 
     fn job_delivery(

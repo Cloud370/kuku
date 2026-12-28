@@ -139,9 +139,11 @@ async fn output_session(
     data: &Path,
     policy: Arc<ReadPolicy>,
 ) -> Session {
-    let session = Session::open(output_options(server, workspace, data, policy))
-        .await
-        .unwrap();
+    let mut options = output_options(server, workspace, data, policy);
+    // A running command occupies the only general permit. Reading its output
+    // from either route must still make progress.
+    options.workspace_host = kuku::WorkspaceExecutionHost::new(1, 1).unwrap();
+    let session = Session::open(options).await.unwrap();
     session
         .create_agent(
             "create",
@@ -984,8 +986,9 @@ async fn model_reads_a_running_job_through_direct_and_script_tools() {
     let read = json!({"id":id});
     let code = format!(
         r#"
+const page = await tools.read_output({{id:"{id}",limit:12}});
 const found = await tools.search_output({{id:"{id}",text:"ready-prefix"}});
-return {{matchCount:found.matches.length,captureComplete:found.capture_complete}};
+return {{prefix:page.segments[0].text,matchCount:found.matches.length,captureComplete:found.capture_complete}};
 "#
     );
     let requested = fixture(&server, |request| latest_input_contains(request, "sample capture") && results(request).len() == 1,
@@ -1019,7 +1022,7 @@ return {{matchCount:found.matches.length,captureComplete:found.capture_complete}
     let script = stored_result(&session, "script");
     assert_eq!("ok", script.0);
     assert_eq!(
-        json!({"matchCount":1,"captureComplete":false}),
+        json!({"prefix":"ready-prefix","matchCount":1,"captureComplete":false}),
         script.2.unwrap()["value"]
     );
     assert!(

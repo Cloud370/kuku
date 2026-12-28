@@ -139,6 +139,167 @@ async fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
     .expect("public Session did not reach expected state")
 }
 
+#[derive(Debug)]
+struct OccupyWorker {
+    tool: &'static str,
+    held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    entered: tokio::sync::Notify,
+}
+
+impl ToolAuthorizer for OccupyWorker {
+    fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+        if action.tool.name == self.tool {
+            let held = self.held.lock().unwrap().take().unwrap();
+            tokio::task::spawn_blocking(move || {
+                let _ = held.recv_timeout(Duration::from_secs(10));
+            });
+            self.entered.notify_one();
+        }
+        Ok(AuthorizationDecision::Allow)
+    }
+}
+
+fn single_blocking_worker() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn queued_script_write_cannot_start_after_its_workspace_deadline() {
+    single_blocking_worker().block_on(async {
+        let work = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (release, held) = std::sync::mpsc::channel();
+        let mut options = options(
+            &work,
+            &data,
+            r#"await tools.write_file({path:"expired.txt",content:"late"}).catch(() => {});"#,
+        );
+        options.authorizer = Arc::new(OccupyWorker {
+            tool: "write_file",
+            held: Mutex::new(Some(held)),
+            entered: Default::default(),
+        });
+        options.limits.workspace_io.queue_timeout_ms = std::num::NonZeroU64::new(30).unwrap();
+        let session = start(options).await;
+        let facts = until(|| script_facts(&session)).await;
+        let _ = release.send(());
+        assert_eq!("workspace I/O queue timed out", facts.actions[0].summary);
+        session.close().await.unwrap();
+        assert!(!work.path().join("expired.txt").exists());
+    });
+}
+
+#[test]
+fn cancelling_a_job_with_a_queued_output_read_needs_no_cleanup_review() {
+    single_blocking_worker().block_on(async {
+        let work = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (release, held) = std::sync::mpsc::channel();
+        let mut options = options(
+            &work,
+            &data,
+            r#"
+            await tools.save_value({name:"log", value:"hello"});
+            await tools.read_output({name:"log"});
+        "#,
+        );
+        let gate = Arc::new(OccupyWorker {
+            tool: "read_output",
+            held: Mutex::new(Some(held)),
+            entered: Default::default(),
+        });
+        options.authorizer = gate.clone();
+        options.limits.job_foreground_wait_ms = 1;
+        options.background_activation = kuku::Activation::Enqueue;
+        let session = start(options).await;
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("script reached the output reader");
+        let job = until(|| session.jobs(Some("main"), None).unwrap().jobs.pop()).await;
+        assert_eq!(kuku::JobStatus::Running, job.status);
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.cancel_job("main", &job.id, kuku::StopRequester::User),
+        )
+        .await
+        .expect("read cancellation waited for a blocking worker")
+        .unwrap();
+        assert_eq!(kuku::JobStatus::Cancelled, cancelled.status);
+        assert!(!cancelled.result.unwrap().cleanup_incomplete);
+        assert!(
+            session
+                .agent("main")
+                .unwrap()
+                .job_needing_review()
+                .is_none()
+        );
+        release.send(()).unwrap();
+        session.close().await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn script_approval_wait_is_outside_file_and_output_io_deadlines() {
+    const BUDGET_MS: u64 = 200;
+    #[derive(Debug, Default)]
+    struct ReviewReads(AtomicUsize);
+
+    impl ToolAuthorizer for ReviewReads {
+        fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+            if matches!(
+                action.tool.name.as_str(),
+                "read_file" | "read_output" | "search_output"
+            ) {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 1 {
+                    // The post-approval file policy check runs after capacity
+                    // admission but before the blocking worker is queued.
+                    assert_eq!("read_file", action.tool.name);
+                    std::thread::sleep(Duration::from_millis(BUDGET_MS + 30));
+                }
+                return Ok(AuthorizationDecision::Defer);
+            }
+            Ok(AuthorizationDecision::Allow)
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("log.txt"), "needle").unwrap();
+    let mut options = options(
+        &work,
+        &data,
+        r#"
+        const file = await tools.read_file({path:"log.txt"});
+        await tools.save_value({name:"log",value:file.raw_text});
+        const page = await tools.read_output({name:"log",limit:6});
+        const found = await tools.search_output({name:"log",text:"needle"});
+        return [page.segments[0].text, found.matches.length];
+    "#,
+    );
+    let gate = Arc::new(ReviewReads::default());
+    options.authorizer = gate.clone();
+    let budget = std::num::NonZeroU64::new(BUDGET_MS).unwrap();
+    options.limits.workspace_io.queue_timeout_ms = budget;
+    options.limits.workspace_io.output_timeout_ms = budget;
+    let session = start(options).await;
+    for tool in ["read_file", "read_output", "search_output"] {
+        let request = until(|| session.pending_permissions().pop()).await;
+        assert_eq!(tool, request.tool);
+        tokio::time::sleep(Duration::from_millis(budget.get() + 30)).await;
+        session
+            .reply_permission(&format!("approve-{tool}"), "main", &request.id, true)
+            .unwrap();
+    }
+    let facts = until(|| script_facts(&session)).await;
+    assert_eq!(json!(["needle", 1]), facts.value);
+    assert_eq!(6, gate.0.load(Ordering::Relaxed));
+    session.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn script_search_obeys_the_sessions_native_scan_budget() {
     let work = tempfile::tempdir().unwrap();
@@ -1120,6 +1281,89 @@ fn admitted_output<'a>(request: &'a ModelRequest, id: &str) -> &'a str {
         .expect("tool output sent to the model");
     assert_eq!(false, block["is_error"]);
     block["content"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn protected_targets_are_blocked_before_authorization_on_both_routes() {
+    #[derive(Debug)]
+    struct ContainerOnly;
+    impl ToolAuthorizer for ContainerOnly {
+        fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+            assert_eq!("run_js", action.tool.name);
+            Ok(AuthorizationDecision::Allow)
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let args = json!({"path":data.path().join("memory.md"),"content":"forbidden"});
+    let code = format!("return await tools.write_file({args}).catch(error => error.status);");
+    let mut options = file_tool_options(
+        &work,
+        &data,
+        vec![
+            vec![
+                ("direct", "write_file", args),
+                ("script", "run_js", json!({"code":code})),
+            ],
+            vec![],
+        ],
+    );
+    options.authorizer = Arc::new(ContainerOnly);
+    let session = start(options).await;
+    completed_turns(&session, 1).await;
+    assert_eq!("blocked", result_for(&session, "direct").0);
+    assert_eq!("blocked", script_facts(&session).unwrap().value);
+    assert!(!data.path().join("memory.md").exists());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn output_quota_prevents_both_command_dispatches_before_a_receipt() {
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let args = common::shell_args("echo started > unexpected.txt");
+    let code = format!("return await tools.run_command({args}).catch(error => error.status);");
+    let mut options = file_tool_options(
+        &work,
+        &data,
+        vec![
+            vec![(
+                "pin",
+                "save_value",
+                json!({"name":"keep","value":"retained"}),
+            )],
+            vec![
+                ("direct", "run_command", args),
+                ("script", "run_js", json!({"code":code})),
+            ],
+            vec![],
+        ],
+    );
+    // One small named value fits, leaving less than a second capture header.
+    options.limits.max_retained_output_bytes = 6144;
+    let session = start(options).await;
+    completed_turns(&session, 1).await;
+    assert_eq!("ok", result_for(&session, "pin").0);
+    assert_eq!("error", result_for(&session, "direct").0);
+    let facts = script_facts(&session).unwrap();
+    assert_eq!("error", facts.value);
+    assert_eq!(
+        "output reservation failed before dispatch",
+        facts.actions[0].summary
+    );
+    for event in session.events(0, 256).unwrap() {
+        if let EventPayload::Unknown(value) = &event.payload {
+            assert!(
+                !(value["kind"] == "runtime.tool_dispatched" && value["tool_call_id"] == "direct")
+            );
+        }
+        if let Some(receipt) = WorkspaceActionReceipt::from_event(&event).unwrap() {
+            assert_ne!(WorkspaceActionState::Dispatched, receipt.status);
+        }
+    }
+    assert!(!work.path().join("unexpected.txt").exists());
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

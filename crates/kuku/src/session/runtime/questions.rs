@@ -1,10 +1,10 @@
-//! Question resolution and queued replies that can activate an Agent.
+//! Question resolution and queued results that can activate an Agent.
 //! The host owns timers. Resolution, extension and cancellation share the Session writer.
 
 use super::record::{AgentState, InputWait, Record, State};
 use super::{
-    Activation, AgentStatus, IfUnanswered, Input, InputSource, InputTiming, QuestionRequest,
-    Receipt, Session, SessionOptions, ensure_open,
+    Activation, AgentStatus, IfUnanswered, Input, InputSource, InputTiming, JobStatus,
+    QuestionRequest, Receipt, RuntimeLimits, Session, SessionOptions, ensure_open,
 };
 use crate::tool::ToolResultEnvelope;
 use crate::{Error, Result};
@@ -35,7 +35,12 @@ impl AgentState {
 
     // The delivery that requests activation must itself satisfy the current wait.
     // An offline view has no bindings for Agents that require an external Harness.
-    pub(super) fn pending_wake(&self, options: Option<&SessionOptions>) -> Option<&Receipt> {
+    pub(super) fn pending_wake(
+        &self,
+        state: &State,
+        options: Option<&SessionOptions>,
+        event: Option<u64>,
+    ) -> Option<&Receipt> {
         let snapshot = &self.snapshot;
         let wait = match snapshot.status {
             AgentStatus::Idle => None,
@@ -53,7 +58,8 @@ impl AgentState {
         }
         self.inbox.iter().find_map(|entry| {
             let input = &entry.input;
-            if entry.accepted_turn.is_some()
+            if event.is_some_and(|id| entry.receipt.event_id != id)
+                || entry.accepted_turn.is_some()
                 || input.activation != Activation::Wake
                 || input.timing != InputTiming::NextStep
                 || wait.is_some_and(|wait| !wait.admits(&input.source))
@@ -66,6 +72,10 @@ impl AgentState {
                     // still belong to an outstanding request of this Turn.
                     wait.is_some() && snapshot.pending_delegations.get(request) == Some(agent)
                 }
+                InputSource::Job(id) => state.jobs.get(&snapshot.address, id).is_ok_and(|job| {
+                    job.finished_at == Some(entry.receipt.event_id)
+                        && job.status != JobStatus::Interrupted
+                }),
                 source => source.is_question_resolution(),
             };
             ready.then_some(&entry.receipt)
@@ -80,7 +90,16 @@ impl State {
         }
         self.agents
             .values()
-            .filter_map(|agent| agent.pending_wake(options))
+            .filter_map(|agent| {
+                let receipt = agent.pending_wake(self, options, None)?;
+                // A smaller limit can block an earlier eligible delivery. Do not
+                // make the host reserve capacity or retry this Agent on every tick.
+                let blocked = match options {
+                    Some(options) => agent.blocked_input(self, &options.limits),
+                    None => agent.blocked_input(self, &RuntimeLimits::default()),
+                };
+                blocked.is_none().then_some(receipt)
+            })
             .cloned()
             .collect()
     }
@@ -214,7 +233,7 @@ impl Session {
         Ok(TextBoundary::Finish)
     }
 
-    /// Find queued question resolutions and matching delegation results ready
+    /// Find queued question resolutions, matching delegation results and Job completions ready
     /// for activation, including after reopen. Returns at most one per Agent.
     pub fn pending_wakes(&self) -> Vec<Receipt> {
         self.inner
@@ -232,11 +251,11 @@ impl Session {
         let pending = state
             .agents
             .get(&receipt.agent)
-            .and_then(|agent| agent.pending_wake(Some(&self.inner.options)));
+            .and_then(|agent| agent.pending_wake(&state, Some(&self.inner.options), None));
         if pending != Some(receipt) {
             return Ok(false);
         }
-        self.schedule_locked(&mut state, &receipt.agent)?;
+        self.activate_delivery(&mut state, receipt, false)?;
         Ok(state.agent(&receipt.agent)?.active_epoch.is_some())
     }
 
@@ -326,6 +345,7 @@ impl Session {
             turn,
             question: question.text.clone(),
         };
+        let command_id = input.command_id.clone();
         self.commit(
             &mut state,
             Record::QuestionDefaulted {
@@ -334,7 +354,8 @@ impl Session {
                 input,
             },
         )?;
-        self.schedule_locked(&mut state, address)?;
+        let receipt = state.commands[&command_id].1.clone();
+        self.activate_delivery(&mut state, &receipt, true)?;
         Ok(true)
     }
 
@@ -348,17 +369,17 @@ impl Session {
         text: impl Into<String>,
     ) -> Result<Receipt> {
         let text = text.into();
-        if text.trim().is_empty() || text.len() > self.inner.options.limits.max_input_bytes {
-            return Err(Error::InvalidArgument(
-                "question reply must be nonempty and within the input byte limit".into(),
-            ));
-        }
         let digest = super::receipts::question_fingerprint(command_id, address, request_id, &text)?;
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(command_id, &digest)? {
-            self.activate_delivery(&mut state, address, &receipt, false)?;
+            self.activate_delivery(&mut state, &receipt, false)?;
             return Ok(receipt);
+        }
+        if text.trim().is_empty() || text.len() > self.inner.options.limits.max_input_bytes {
+            return Err(Error::InvalidArgument(
+                "question reply must be nonempty and within the input byte limit".into(),
+            ));
         }
         let question = state
             .agent(address)?
@@ -382,7 +403,8 @@ impl Session {
                 input,
             },
         )?;
-        self.schedule_locked(&mut state, address)?;
-        Ok(state.commands[command_id].1.clone())
+        let receipt = state.commands[command_id].1.clone();
+        self.activate_delivery(&mut state, &receipt, true)?;
+        Ok(receipt)
     }
 }

@@ -12,12 +12,12 @@ use crate::event::{EventPayload, EventStore};
 use crate::tool::ToolResultEnvelope;
 
 use super::jobs::JobReplay;
-use super::record::{AgentState, Record, State};
+use super::record::{AgentState, Record, State, fingerprint};
 use super::turns::TurnProgress;
 use super::{InputStatus, Session, reduce_event, retention};
 
 // Packed projections are rebuilt from the journal when their derived fields change.
-const PROJECTION_VERSION: u8 = 1;
+const PROJECTION_VERSION: u8 = 2;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Projection {
@@ -196,6 +196,16 @@ fn recover_state(
     Ok((state, cursor, job_replay, summary))
 }
 
+// Retain proposal order only until the Harness submits or declines it.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Batch {
+    Proposed {
+        request: String,
+        calls: Vec<(String, String)>,
+    },
+    Submitted(u64),
+}
+
 // Keep the dispatch proof for each call, including siblings with the same tool
 // name. After dispatch only inline receipts need this entry. Turn IDs are
 // Session-wide, including on permission events without an Agent address.
@@ -209,15 +219,19 @@ pub(super) struct PendingCall {
 #[derive(Debug, Serialize, Deserialize)]
 enum CallState {
     Proposed,
-    Prepared,
-    Allowed,
+    Prepared {
+        // Bind the published request without retaining a second argument body.
+        action: String,
+        review: Option<String>,
+        allowed: bool,
+    },
     Denied(String),
     Dispatched(Option<u64>),
 }
 
 impl CallState {
     fn awaiting_dispatch(&self) -> bool {
-        matches!(self, Self::Proposed | Self::Prepared | Self::Allowed)
+        matches!(self, Self::Proposed | Self::Prepared { .. })
     }
 }
 
@@ -236,6 +250,52 @@ impl AgentState {
 }
 
 impl State {
+    pub(super) fn validate_permission(
+        &self,
+        agent: &str,
+        request: &crate::query::PermissionRequest,
+    ) -> Result<()> {
+        let invalid = || {
+            crate::Error::InvalidEventStream(format!(
+                "approval does not match the prepared tool call: {}",
+                request.id
+            ))
+        };
+        let call = self
+            .pending_calls
+            .get(&(request.turn, request.tool_call_id.clone()))
+            .filter(|call| call.agent == agent && call.tool == request.tool)
+            .ok_or_else(invalid)?;
+        let CallState::Prepared {
+            action,
+            review: Some(review),
+            allowed: false,
+        } = &call.state
+        else {
+            return Err(invalid());
+        };
+        if !request.matches_tool_request(agent)
+            || !matches!(self.agent(agent)?.batch, Some(Batch::Submitted(turn)) if turn == request.turn)
+            || *action
+                != fingerprint(&(
+                    &request.arguments,
+                    &request.workspace,
+                    serde_json::to_value(&request.binding)?,
+                ))?
+            || *review
+                != fingerprint(&(
+                    &request.risk,
+                    &request.summary,
+                    &request.candidate,
+                    &request.source,
+                    &request.workspace,
+                ))?
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     fn observe_dispatch(&mut self, agent: &str, turn: u64, id: &str, tool: &str) -> Result<()> {
         // A stray marker must not leave the original call available for redispatch.
         let key = (turn, id.to_owned());
@@ -243,7 +303,9 @@ impl State {
             .pending_calls
             .get_mut(&key)
             .filter(|call| {
-                call.agent == agent && call.tool == tool && matches!(call.state, CallState::Allowed)
+                call.agent == agent
+                    && call.tool == tool
+                    && matches!(call.state, CallState::Prepared { allowed: true, .. })
             })
             .ok_or_else(|| {
                 crate::Error::InvalidEventStream(format!(
@@ -272,13 +334,33 @@ impl State {
                 tool_call_id,
                 tool,
                 args,
+                request_id,
                 ..
             } => {
+                let tool = crate::tool::registry::action(tool, args).0;
+                if let Some(owner) = self.agents.get_mut(agent)
+                    && owner.snapshot.turn == Some(*turn)
+                {
+                    // Calls precede the response and direct Harness actions have
+                    // no response. The first call retires the preceding receipt.
+                    let member = (tool_call_id.clone(), tool.to_owned());
+                    match &mut owner.batch {
+                        Some(Batch::Proposed { request, calls }) if request == request_id => {
+                            calls.push(member);
+                        }
+                        _ => {
+                            owner.batch = Some(Batch::Proposed {
+                                request: request_id.clone(),
+                                calls: vec![member],
+                            })
+                        }
+                    }
+                }
                 self.pending_calls
                     .entry((*turn, tool_call_id.clone()))
                     .or_insert_with(|| PendingCall {
                         agent: agent.clone(),
-                        tool: crate::tool::registry::action(tool, args).0.to_owned(),
+                        tool: tool.to_owned(),
                         state: CallState::Proposed,
                     });
             }
@@ -286,25 +368,69 @@ impl State {
                 let ToolFact { agent, turn, phase } = fact;
                 match phase {
                     ToolPhase::Submitted => {
-                        if let Some(owner) = self.agents.get_mut(agent)
-                            && owner.snapshot.turn == Some(turn)
-                            && owner.stopped_at.is_none()
-                        {
-                            // Recovery verifies all members before admitting any of them.
-                            owner.submitted_batch_turn = Some(turn);
-                        }
+                        let owner = self
+                            .agents
+                            .get_mut(agent)
+                            .filter(|owner| {
+                                owner.snapshot.turn == Some(turn) && owner.stopped_at.is_none()
+                            })
+                            .ok_or_else(|| {
+                                crate::Error::InvalidEventStream(
+                                    "submission outside the active turn".into(),
+                                )
+                            })?;
+                        let Some(Batch::Proposed { request, calls }) = &owner.batch else {
+                            return Err(crate::Error::InvalidEventStream(
+                                "submission without a proposal".into(),
+                            ));
+                        };
+                        crate::query::validate_submission(
+                            data,
+                            request,
+                            calls.iter().map(|(id, tool)| (id.as_str(), tool.as_str())),
+                        )?;
+                        owner.batch = Some(Batch::Submitted(turn));
                     }
                     ToolPhase::Prepared { id } => {
                         if let Some(call) = self.pending_calls.get_mut(&(turn, id.to_owned()))
                             && call.agent == agent
                             && matches!(call.state, CallState::Proposed)
                         {
-                            call.state = CallState::Prepared;
+                            call.state = CallState::Prepared {
+                                action: fingerprint(&(
+                                    &data["args"],
+                                    &data["workspace"],
+                                    &data["binding"],
+                                ))?,
+                                review: None,
+                                allowed: false,
+                            };
                         }
                     }
                     ToolPhase::Dispatched { id, tool } => {
                         self.observe_dispatch(agent, turn, id, tool)?;
                     }
+                }
+            }
+            EventPayload::PermissionRequested {
+                turn,
+                tool_call_id,
+                tool,
+                risk,
+                summary,
+                candidate,
+                source,
+                workspace,
+                ..
+            } => {
+                if let Some(call) = self.pending_calls.get_mut(&(*turn, tool_call_id.clone()))
+                    && call.tool == *tool
+                    && let CallState::Prepared {
+                        review, allowed, ..
+                    } = &mut call.state
+                {
+                    *review = Some(fingerprint(&(risk, summary, candidate, source, workspace))?);
+                    *allowed = false;
                 }
             }
             EventPayload::PermissionAllow {
@@ -315,9 +441,9 @@ impl State {
             } => {
                 if let Some(call) = self.pending_calls.get_mut(&(*turn, tool_call_id.clone()))
                     && call.tool == *tool
-                    && matches!(call.state, CallState::Prepared)
+                    && let CallState::Prepared { allowed, .. } = &mut call.state
                 {
-                    call.state = CallState::Allowed;
+                    *allowed = true;
                 }
             }
             EventPayload::PermissionDeny {
@@ -345,6 +471,11 @@ impl State {
             } => {
                 if let Some(agent) = self.agents.get_mut(address) {
                     agent.consume_permission(*turn, tool_call_id);
+                    if agent.snapshot.turn == Some(*turn)
+                        && matches!(agent.batch, Some(Batch::Proposed { .. }))
+                    {
+                        agent.batch = None;
+                    }
                 }
                 if !self.recoverable_scripts.is_empty() {
                     self.recoverable_scripts.remove(&(
@@ -366,9 +497,9 @@ impl State {
                 conversation, turn, ..
             } => {
                 if let Some(agent) = self.agents.get_mut(conversation)
-                    && agent.submitted_batch_turn == Some(*turn)
+                    && matches!(agent.batch, Some(Batch::Submitted(id)) if id == *turn)
                 {
-                    agent.submitted_batch_turn = None;
+                    agent.batch = None;
                 }
             }
             _ => {
@@ -382,9 +513,9 @@ impl State {
 
     fn finish_tool_calls(&mut self, address: &str, turn: u64) {
         if let Some(agent) = self.agents.get_mut(address)
-            && agent.submitted_batch_turn == Some(turn)
+            && agent.snapshot.turn == Some(turn)
         {
-            agent.submitted_batch_turn = None;
+            agent.batch = None;
         }
         self.pending_calls
             .retain(|(owner, _), call| *owner != turn || !call.state.awaiting_dispatch());
@@ -446,7 +577,7 @@ impl Session {
         let calls = std::mem::take(&mut state.pending_calls);
         for ((turn, tool_call_id), call) in calls {
             let result = match call.state {
-                CallState::Proposed | CallState::Prepared | CallState::Allowed => {
+                CallState::Proposed | CallState::Prepared { .. } => {
                     // Replay already retired terminal proposals. Keep the current
                     // batch so a denial after reopening consumes its exact request.
                     if state

@@ -5,7 +5,7 @@ mod memory;
 pub(crate) mod output;
 pub(crate) mod values;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -17,6 +17,7 @@ use crate::tool::builtin::common::{changed_workspace_target, prepare_file_target
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Error, Result};
 
+use super::adapters::View;
 use super::helpers::{
     append_permission_decision, append_permission_request, is_skill_tool, now_timestamp,
     permission_candidate,
@@ -95,17 +96,30 @@ pub(super) async fn advance(
     {
         return finish_inline(pending, queued, job_review_blocked(&job_id));
     }
-    if let Some(prepared) = &queued.preparation {
+    let prepared = if let Some(prepared) = queued.preparation.take() {
         if let Some(reason) = preparation_rejection(
-            prepared,
+            &prepared,
             &queued.tool_call,
             &pending.input_source,
             &pending.workspace,
         ) {
             return deny(pending, queued, "active_policy", reason);
         }
+        prepared
     } else {
-        let prepared = match prepare(pending, &mut queued, &definition).await {
+        let action = ActionContext {
+            session: &pending.session,
+            agent: pending.conversation.as_str(),
+            turn: pending.turn,
+            workspace: &pending.workspace,
+            home: &pending.kuku_home,
+            view: View::Model,
+        };
+        let workspace = match action.prepare(&definition, &mut queued.tool_call.args) {
+            Ok(workspace) => workspace,
+            Err(result) => return finish_inline(pending, queued, result),
+        };
+        let prepared = match prepare_session_call(pending, &mut queued, workspace).await {
             Ok(prepared) => prepared,
             Err(error @ Error::ExecutionNotActive(_)) => return Err(error),
             Err(error) => {
@@ -118,9 +132,14 @@ pub(super) async fn advance(
         };
         // A failed journal barrier must stop the batch before authorization.
         record_preparation(pending, &queued.tool_call, &prepared)?;
-        queued.preparation = Some(prepared);
-    }
-    let action = prepared_authorization(pending, &queued, &definition);
+        prepared
+    };
+    let action = prepared.into_authorization(
+        &pending.session,
+        pending.conversation.as_str(),
+        queued.tool_call.id.clone(),
+        &definition,
+    );
     if grant.is_some_and(|approved| approved.binding != action.binding) {
         return deny(
             pending,
@@ -129,7 +148,7 @@ pub(super) async fn advance(
             "the approved destination has changed",
         );
     }
-    let decision = match authorize_prepared(pending, &definition, &action) {
+    let decision = match authorize_prepared(&pending.session, &definition, &action) {
         Ok(decision) => decision,
         Err(error) => {
             return finish_inline(
@@ -156,6 +175,11 @@ pub(super) async fn advance(
         ActionAuthorization::Defer { source } => {
             // Remember this decision while any peers finish. The Session only
             // exposes the request after we have released every foreground slot.
+            queued.preparation = Some(ToolPreparation {
+                source: action.source,
+                workspace: action.workspace.clone(),
+                args: action.args.clone(),
+            });
             let request = PermissionRequest {
                 id: PermissionRequest::tool_request_id(
                     pending.conversation.as_str(),
@@ -196,14 +220,7 @@ pub(super) async fn advance(
                 );
             }
             append_permission_decision(pending, &queued.tool_call, "host", None)?;
-            let access = if definition.name == "run_js" || definition.read_only {
-                // A script authorizes each operation separately.
-                DispatchAccess::Read
-            } else if grant.is_some() {
-                DispatchAccess::ApprovedWrite
-            } else {
-                DispatchAccess::Write
-            };
+            let access = dispatch_access(&definition, grant.is_some());
             dispatch(pending, queued, batch, action, access).await
         }
     }
@@ -295,6 +312,7 @@ async fn dispatch(
                             .context_cursor
                             .as_deref()
                             .expect("file tools load the active context"),
+                        &call.id,
                     )?
                 } else {
                     Vec::new()
@@ -310,7 +328,7 @@ async fn dispatch(
     };
     let target = match target {
         Ok(target) => target,
-        Err(error) => return output_admission_failed(pending, queued, error),
+        Err(error) => return finish_inline(pending, queued, output_reservation_error(error)),
     };
     if name == "delegate"
         && let Some(result) = agents::changed_delegation_workspace(&call.args)
@@ -467,40 +485,51 @@ fn action_workspace<'a>(workspace: &'a Path, call: &'a ToolCall) -> &'a Path {
     workspace
 }
 
-fn prepared_authorization(
-    pending: &TurnState,
-    queued: &QueuedToolCall,
-    definition: &ToolDefinition,
-) -> ToolAuthorization {
-    ToolAuthorization {
-        session_id: pending.session_id.clone(),
-        agent: pending.conversation.as_str().into(),
-        source: pending.input_source.clone(),
-        tool_call_id: queued.tool_call.id.clone(),
-        tool: schema(definition),
-        binding: pending
-            .session
-            .inner
-            .tool_adapters
-            .get(&definition.name)
-            .and_then(|registered| registered.spec.binding.clone()),
-        args: queued.tool_call.args.clone(),
-        workspace: action_workspace(&pending.workspace, &queued.tool_call).to_owned(),
+impl ToolPreparation {
+    pub(super) fn into_authorization(
+        self,
+        session: &crate::Session,
+        agent: &str,
+        id: String,
+        definition: &ToolDefinition,
+    ) -> ToolAuthorization {
+        ToolAuthorization {
+            session_id: session.id().into(),
+            agent: agent.into(),
+            source: self.source,
+            tool_call_id: id,
+            tool: schema(definition),
+            binding: session
+                .inner
+                .tool_adapters
+                .get(&definition.name)
+                .and_then(|registered| registered.spec.binding.clone()),
+            args: self.args,
+            workspace: self.workspace,
+        }
     }
 }
 
-fn authorize_prepared(
-    pending: &TurnState,
+// The script container delegates write authorization to each inner action.
+pub(super) fn dispatch_access(definition: &ToolDefinition, approved: bool) -> DispatchAccess {
+    if definition.name == "run_js" || definition.read_only {
+        DispatchAccess::Read
+    } else if approved {
+        DispatchAccess::ApprovedWrite
+    } else {
+        DispatchAccess::Write
+    }
+}
+
+pub(super) fn authorize_prepared(
+    session: &crate::Session,
     definition: &ToolDefinition,
     action: &ToolAuthorization,
 ) -> Result<ActionAuthorization> {
-    let mode = pending.session.permission_mode();
-    let authority = pending.session.inner.options.authorizer.as_ref();
-    let delegates_authorization = definition.name == "run_js";
     authorize_action(
-        mode,
-        definition.read_only || delegates_authorization,
-        authority,
+        session.permission_mode(),
+        dispatch_access(definition, false) == DispatchAccess::Read,
+        session.inner.options.authorizer.as_ref(),
         action,
     )
 }
@@ -551,18 +580,10 @@ fn output_spec(pending: &TurnState, id: &str) -> Result<super::slots::RetainedOu
     )
 }
 
-fn output_admission_failed(
-    pending: &mut TurnState,
-    queued: QueuedToolCall,
-    error: Error,
-) -> Result<()> {
-    finish_inline(
-        pending,
-        queued,
-        ToolResultEnvelope::error(
-            "output reservation failed before dispatch",
-            error.to_string(),
-        ),
+pub(super) fn output_reservation_error(error: Error) -> ToolResultEnvelope {
+    ToolResultEnvelope::error(
+        "output reservation failed before dispatch",
+        error.to_string(),
     )
 }
 
@@ -664,22 +685,12 @@ async fn execute_inline(pending: &mut TurnState, call: &ToolCall) -> Result<Tool
             ));
         }
         "read_output" | "search_output" => {
-            let timeout = std::time::Duration::from_millis(
-                pending
-                    .session
-                    .inner
-                    .options
-                    .limits
-                    .workspace_io
-                    .output_timeout_ms
-                    .get(),
-            );
             return output::execute_tool(
                 session,
                 agent,
-                call,
-                Some(tool_io_observer(pending, &call.id)),
-                timeout,
+                &call.name,
+                call.args.clone(),
+                output::Reader::Model(Some(tool_io_observer(pending, &call.id))),
             )
             .await;
         }
@@ -717,41 +728,70 @@ pub(super) fn tool_io_observer(
     )
 }
 
-async fn prepare(
+pub(super) struct ActionContext<'a> {
+    pub(super) session: &'a crate::Session,
+    pub(super) agent: &'a str,
+    pub(super) turn: u64,
+    pub(super) workspace: &'a Path,
+    pub(super) home: &'a Path,
+    pub(super) view: View,
+}
+
+impl ActionContext<'_> {
+    // Preserve the underlying result, including policy blocks, on both routes.
+    pub(super) fn prepare(
+        &self,
+        definition: &ToolDefinition,
+        args: &mut serde_json::Value,
+    ) -> std::result::Result<PathBuf, ToolResultEnvelope> {
+        use crate::tool::run_js::file_stream;
+
+        let invalid =
+            |error: Error| ToolResultEnvelope::error("tool preparation failed", error.to_string());
+        let name = definition.name.as_str();
+        let adapter = self.session.inner.tool_adapters.get(name);
+        let script_file = matches!(self.view, View::Script { .. }) && name == "read_file";
+        if script_file && file_stream::requested(args) {
+            file_stream::validate(args).map_err(invalid)?;
+        } else {
+            super::arguments::check(definition, args, adapter).map_err(invalid)?;
+            if script_file && args["stream"] == false {
+                args.as_object_mut()
+                    .expect("validated arguments")
+                    .remove("stream");
+            }
+        }
+        match name {
+            "run_command" => {
+                return crate::tool::builtin::run_command::prepare_command_args(
+                    args,
+                    self.workspace,
+                    definition,
+                );
+            }
+            "read_output" | "search_output" => {
+                output::prepare(self.session, self.agent, self.turn, name, args, self.view)
+                    .map_err(invalid)?;
+            }
+            "save_value" => {
+                values::prepare_save(self.session, self.agent, self.turn, args).map_err(invalid)?;
+            }
+            _ if adapter.is_none() => prepare_file_target(name, args, self.workspace, self.home)?,
+            _ => {}
+        }
+        Ok(self.workspace.to_owned())
+    }
+}
+
+async fn prepare_session_call(
     pending: &mut TurnState,
     queued: &mut QueuedToolCall,
-    definition: &ToolDefinition,
+    workspace: PathBuf,
 ) -> Result<ToolPreparation> {
-    let adapter = pending.session.inner.tool_adapters.get(&definition.name);
-    super::arguments::check(definition, &queued.tool_call.args, adapter)?;
-    prepare_file_target(
-        &queued.tool_call.name,
-        &mut queued.tool_call.args,
-        &pending.workspace,
-        &pending.kuku_home,
-    )
-    .map_err(|result| Error::InvalidArgument(result.model_content))?;
-    if queued.tool_call.name == "run_command" {
-        crate::tool::builtin::run_command::prepare_command_args(
-            &mut queued.tool_call.args,
-            &pending.workspace,
-            definition,
-        )
-        .map_err(|result| Error::InvalidArgument(result.model_content))?;
-    }
     let agent = pending.conversation.as_str();
     let turn = pending.turn;
     match queued.tool_call.name.as_str() {
         "update_memory" => memory::prepare(pending, queued).await?,
-        "read_output" => {
-            output::prepare(&pending.session, agent, turn, &mut queued.tool_call.args)?
-        }
-        "search_output" => {
-            output::prepare_search(&pending.session, agent, turn, &mut queued.tool_call.args)?
-        }
-        "save_value" => {
-            values::prepare_save(&pending.session, agent, turn, &queued.tool_call.args)?
-        }
         "delegate" => agents::prepare_delegation(
             &pending.session,
             agent,
@@ -766,7 +806,7 @@ async fn prepare(
     }
     Ok(ToolPreparation {
         source: pending.input_source.clone(),
-        workspace: action_workspace(&pending.workspace, &queued.tool_call).to_owned(),
+        workspace,
         args: queued.tool_call.args.clone(),
     })
 }

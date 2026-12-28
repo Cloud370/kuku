@@ -416,11 +416,27 @@ async fn a_durable_reply_rechecks_only_its_own_prepared_action_before_dispatch()
         let receipt = session
             .reply_permission("grant", "main", &first.id, true)
             .unwrap();
+        assert!(session.agent("main").unwrap().permission.is_none());
+        assert!(session.pending_permissions().is_empty());
         // The current-thread worker cannot run until we yield. Capture the real
         // reply and execution start, then inject the last pre-dispatch fact.
         let path = fixture.cut(session, "runtime.operation").await;
+        let view = Session::read_view(&path, "main").unwrap();
+        assert!(view.snapshot.permission.is_none());
+        assert!(Session::read_agents(&path).unwrap()[0].permission.is_none());
         fixture.record_allow_before_dispatch(path);
         let session = fixture.reopen(decision).await;
+        assert!(session.agent("main").unwrap().permission.is_none());
+        assert_eq!(
+            session
+                .reply_permission("grant", "main", &first.id, true)
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(
+            session.agent("main").unwrap().status,
+            AgentStatus::Interrupted
+        );
         assert!(fixture.probe.executions.lock().unwrap().is_empty());
         assert_eq!(session.receipt("grant").unwrap(), Some(receipt));
         assert!(session.pending_permissions().is_empty());
@@ -442,6 +458,68 @@ async fn a_durable_reply_rechecks_only_its_own_prepared_action_before_dispatch()
         assert_eq!(*fixture.probe.checks.lock().unwrap(), ["first", "second"]);
         session.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn recovery_rejects_mismatched_submission_and_displayed_approval_before_reply() {
+    let (fixture, session) = Fixture::waiting().await;
+    let path = fixture.cut(session, "runtime.operation").await;
+    let journal = fs::read_to_string(&path).unwrap();
+    fixture.probe.checks.lock().unwrap().clear();
+    for (kind, field, replacement) in [
+        (
+            "runtime.tool_batch_submitted",
+            "request_id",
+            json!("another"),
+        ),
+        ("runtime.tool_batch_submitted", "origin", json!("another")),
+        ("runtime.tool_batch_submitted", "agent", json!("another")),
+        (
+            "runtime.tool_batch_submitted",
+            "tool_call_ids",
+            json!(["first"]),
+        ),
+        (
+            "runtime.tool_batch_submitted",
+            "tool_call_ids",
+            json!(["second", "first"]),
+        ),
+        ("runtime.tool_prepared", "args", json!({"key":"another"})),
+        (
+            "runtime.tool_prepared",
+            "binding",
+            json!({"server":"s","tool":"t","scope":"another"}),
+        ),
+        ("permission.requested", "source", json!("permission_mode")),
+        ("permission.requested", "candidate", json!("another")),
+    ] {
+        let (line, mut event) = journal
+            .lines()
+            .find_map(|line| {
+                let event = serde_json::from_str::<serde_json::Value>(line).unwrap();
+                (event["kind"] == kind).then_some((line, event))
+            })
+            .unwrap();
+        assert_ne!(event[field], replacement);
+        event[field] = replacement;
+        fs::write(&path, journal.replacen(line, &event.to_string(), 1)).unwrap();
+        assert!(
+            matches!(
+                Session::read_view(&path, "main"),
+                Err(Error::InvalidEventStream(_))
+            ),
+            "{kind} {field}"
+        );
+        assert!(
+            matches!(
+                Session::open(fixture.options.clone()).await,
+                Err(Error::InvalidEventStream(_))
+            ),
+            "{kind} {field}"
+        );
+    }
+    assert!(fixture.probe.checks.lock().unwrap().is_empty());
+    assert!(fixture.probe.executions.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

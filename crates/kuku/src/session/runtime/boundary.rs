@@ -10,7 +10,7 @@ use crate::{Error, Result};
 
 use super::record::{AgentState, InputWait, QueuedDelivery, Record, State, timestamp};
 use super::{
-    AgentConfig, AgentStatus, Input, InputSource, InputStatus, InputTiming, Session, UsageTotals,
+    AgentConfig, AgentStatus, Input, InputSource, InputStatus, InputTiming, RuntimeLimits, Session,
 };
 
 pub(super) struct TurnWork {
@@ -61,6 +61,10 @@ impl StepWait<'_> {
 }
 
 impl InputWait {
+    pub(super) fn accepts(&self, input: &Input) -> bool {
+        input.timing == InputTiming::NextStep && self.admits(&input.source)
+    }
+
     pub(super) fn admits(&self, source: &InputSource) -> bool {
         match self {
             // Required questions leave room for independent work on the same Turn.
@@ -87,6 +91,39 @@ impl AgentState {
                 && wait.admits(&input.source)
         })
     }
+
+    // AgentResumed puts the interrupted Turn ahead of any new deliveries.
+    fn retry_inputs(&self) -> Option<impl Iterator<Item = &QueuedDelivery>> {
+        self.inbox.front()?.accepted_turn?;
+        Some(
+            self.inbox
+                .iter()
+                .take_while(|entry| entry.accepted_turn.is_some()),
+        )
+    }
+
+    // A queued input can outlive the limits in effect at delivery. Check the
+    // whole retry before scheduling so a later reply cannot be left behind.
+    pub(super) fn blocked_input(&self, state: &State, limits: &RuntimeLimits) -> Option<&str> {
+        let blocked = |entry: &&QueuedDelivery| entry.admitted_bytes(0, limits).is_none();
+        let next = if let Some(wait) = &self.waiting_for {
+            self.inbox
+                .iter()
+                .find(|entry| wait.accepts(&entry.input))
+                .filter(blocked)
+        } else if self.continuing_turn() && self.stopped_at.is_none() {
+            if self.has_resumable_work(&state.turns) {
+                return None;
+            }
+            // An interrupted Turn without resumable work requeues its inputs first.
+            self.accepted.iter().find(blocked)
+        } else if let Some(mut retry) = self.retry_inputs() {
+            retry.find(blocked)
+        } else {
+            self.inbox.front().filter(blocked)
+        }?;
+        Some(next.input.command_id.as_str())
+    }
 }
 
 fn skill_is_eligible(input: &Input, skill_names: &[String]) -> bool {
@@ -96,7 +133,26 @@ fn skill_is_eligible(input: &Input, skill_names: &[String]) -> bool {
         .is_none_or(|name| skill_names.binary_search(name).is_ok())
 }
 
+impl QueuedDelivery {
+    // Runtime outcomes are bounded at production and must fit alone even under a tiny limit.
+    fn admitted_bytes(&self, preceding: usize, limits: &RuntimeLimits) -> Option<usize> {
+        let bytes = preceding + input_model_text(&self.input.text, &self.values).len();
+        (bytes <= limits.max_input_bytes || preceding == 0 && self.input.source.is_outcome())
+            .then_some(bytes)
+    }
+}
+
 impl Session {
+    pub(super) fn check_next_input(&self, state: &State, agent: &AgentState) -> Result<()> {
+        if let Some(id) = agent.blocked_input(state, &self.inner.options.limits) {
+            return Err(Error::InvalidArgument(format!(
+                "input '{id}' exceeds the configured byte limit of {} bytes. Replace or withdraw queued input, or reopen with a larger limit.",
+                self.inner.options.limits.max_input_bytes
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_steering_skill(&self, agent: &AgentState, input: &Input) -> Result<()> {
         let Some(name) = input.bootstrap_skill.as_deref().filter(|_| {
             input.timing == InputTiming::NextStep
@@ -385,22 +441,32 @@ impl Session {
                 turn,
             }));
         }
-        let inputs = self.select_inputs(agent, None, |_| true);
+        // Replay the existing admission order before the first Harness decision.
+        // These deliveries already crossed separate size and source boundaries.
+        let inputs = if let Some(retry) = agent.retry_inputs() {
+            if agent
+                .blocked_input(&state, &self.inner.options.limits)
+                .is_none()
+            {
+                retry.cloned().collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.select_inputs(agent, None, |_| true)
+        };
         let Some(latest) = inputs.last() else {
+            // Withdrawal can change the head between scheduling and admission.
+            let blocked = self.check_next_input(&state, agent).err();
             self.commit(
                 &mut state,
-                Record::TurnSettled {
-                    delegated_preview: None,
+                Record::ExecutionDeferred {
                     address: address.into(),
-                    status: AgentStatus::Idle,
-                    output: None,
-                    error: None,
-                    resume_blocked: false,
-                    turn: None,
-                    usage: UsageTotals::default(),
                 },
             )?;
-            state.agent_mut(address)?.active_epoch = None;
+            let agent = state.agent_mut(address)?;
+            agent.active_epoch = None;
+            agent.snapshot.last_error = blocked.map(|error| error.to_string());
             return Ok(None);
         };
         for entry in &inputs {
@@ -503,6 +569,11 @@ impl Session {
             .collect())
     }
 
+    // Include the separator before the next entry.
+    fn input_batch_bytes(&self, preceding: usize, entry: &QueuedDelivery) -> Option<usize> {
+        Some(entry.admitted_bytes(preceding, &self.inner.options.limits)? + 2)
+    }
+
     fn select_inputs(
         &self,
         agent: &AgentState,
@@ -520,22 +591,30 @@ impl Session {
         eligible
             .enumerate()
             .take_while(|(index, entry)| {
-                bytes += input_model_text(&entry.input.text, &entry.values).len() + 2;
-                (*index == 0
+                let Some(next) = self.input_batch_bytes(bytes, entry) else {
+                    return false;
+                };
+                bytes = next;
+                *index == 0
                     || first.is_some_and(|first| {
                         first.input.images.is_empty()
                             && entry.input.images.is_empty()
                             && !matches!(first.input.source, InputSource::Delegation { .. })
                             && (entry.input.source == first.input.source
-                                || timing.is_some() && matches!((&first.input.source, &entry.input.source),
-                                    (InputSource::Result { .. }, InputSource::Result { .. })
-                                    | (InputSource::QuestionReply { .. }, InputSource::QuestionReply { .. })
-                                    | (InputSource::QuestionDefault { .. }, InputSource::QuestionDefault { .. })))
-                    }))
-                    // Runtime outcomes are bounded when produced. A single status or
-                    // output reference must be admissible even under a tiny input limit.
-                    && (bytes <= self.inner.options.limits.max_input_bytes + 2
-                        || *index == 0 && entry.input.source.is_outcome())
+                                || timing.is_some()
+                                    && matches!(
+                                        (&first.input.source, &entry.input.source),
+                                        (InputSource::Result { .. }, InputSource::Result { .. })
+                                            | (
+                                                InputSource::QuestionReply { .. },
+                                                InputSource::QuestionReply { .. }
+                                            )
+                                            | (
+                                                InputSource::QuestionDefault { .. },
+                                                InputSource::QuestionDefault { .. }
+                                            )
+                                    ))
+                    })
             })
             .map(|(_, entry)| entry.clone())
             .collect()
@@ -903,8 +982,8 @@ mod tests {
         assert_eq!(continued.turn, work.turn);
         drop(session);
 
-        // The original input and the steering are re-admitted at different
-        // boundaries. Neither should acquire a second message in history.
+        // Restore all previously admitted sources before the first decision.
+        // None should acquire a second message in history.
         let session = Session::open(options).await.unwrap();
         assert_eq!(
             session.agent("main").unwrap().status,
@@ -914,10 +993,23 @@ mod tests {
         let retried = session.accept_turn("main", epoch).unwrap().unwrap();
         assert_ne!(retried.turn, work.turn);
         assert_eq!(retried.resume_input_turn, Some(work.turn));
+        assert_eq!(retried.source, host);
+        assert_eq!(
+            session
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .agent("main")
+                .unwrap()
+                .accepted
+                .len(),
+            3
+        );
         let boundary = session
             .prepare_step_boundary("main", epoch, retried.turn, true, None)
             .unwrap();
-        assert_eq!(boundary.admission.unwrap().source, host);
+        assert!(boundary.admission.is_none());
         let events = session.events(0, 128).unwrap();
         let mut started = Vec::new();
         let mut interrupted = Vec::new();
@@ -1064,7 +1156,12 @@ mod tests {
         let (session, options) = open_session(root.path()).await;
         let admit = |session: &Session| {
             let epoch = begin_execution(session);
-            session.accept_turn("main", epoch).unwrap().unwrap().turn
+            let turn = session.accept_turn("main", epoch).unwrap().unwrap().turn;
+            // Restore the retry first. Only the next boundary admits new steering.
+            session
+                .prepare_step_boundary("main", epoch, turn, true, None)
+                .unwrap();
+            turn
         };
         enqueue(&session, "earlier", InputSource::User);
         let earlier = admit(&session);

@@ -63,6 +63,7 @@ pub use history::{
 };
 pub use observe::{Observation, ReplyPreview, ReplyPreviews, SessionObserver};
 pub use receipts::InputOutcome;
+pub use record::InputWithValues;
 pub use turns::{HistoryPoint, TurnIndex};
 pub use types::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning,
@@ -366,12 +367,14 @@ impl Session {
         &self,
         agent: &str,
         cursor: &ContextCursor,
+        call_id: &str,
     ) -> Result<Vec<StoredEvent>> {
-        self.inner
-            .startup
-            .lock()
-            .unwrap()
-            .read_for_workspace(self.events_path(), agent, cursor)
+        self.inner.startup.lock().unwrap().read_for_workspace(
+            self.events_path(),
+            agent,
+            cursor,
+            call_id,
+        )
     }
 
     pub(crate) fn persist_skill_catalog(
@@ -629,17 +632,18 @@ impl Session {
         } else {
             digest
         };
-        self.validate_input_size(&input.text, values)?;
+        let size_check = self.validate_input_size(&input.text, values);
         let target = input.target.clone();
         let wake = input.activation == Activation::Wake;
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(&input.command_id, &digest)? {
             if wake {
-                self.activate_delivery(&mut state, &target, &receipt, false)?;
+                self.activate_delivery(&mut state, &receipt, false)?;
             }
             return Ok(receipt);
         }
+        size_check?;
         if let Some(turn) = delegation_turn {
             self.validate_delegation(&state, &input, turn, config.is_some())?;
             if let Some(config) = config {
@@ -669,7 +673,7 @@ impl Session {
                     },
                 )?;
                 let receipt = state.commands[&command_id].1.clone();
-                self.activate_delivery(&mut state, &target, &receipt, true)?;
+                self.activate_delivery(&mut state, &receipt, true)?;
                 return Ok(receipt);
             }
         }
@@ -747,7 +751,7 @@ impl Session {
             )?;
         }
         if wake {
-            self.activate_delivery(&mut state, &target, &receipt, true)?;
+            self.activate_delivery(&mut state, &receipt, true)?;
         }
         Ok(receipt)
     }
@@ -755,10 +759,10 @@ impl Session {
     fn activate_delivery(
         &self,
         state: &mut State,
-        address: &str,
         receipt: &Receipt,
         new_input: bool,
     ) -> Result<()> {
+        let address = &receipt.agent;
         if state.input_status(address, &receipt.command_id)? != InputStatus::Queued {
             return Ok(());
         }
@@ -1253,21 +1257,34 @@ impl Session {
 
     fn commit(&self, state: &mut State, record: Record) -> Result<u64> {
         let (id, wake) = self.append_record(state, record)?;
-        let options = &self.inner.options;
-        if !state.closing && !state.closed && options.delegation_activation == Activation::Wake {
-            for recipient in wake {
-                let agent = state.agent(&recipient)?;
-                // A settlement may only activate a reply it just delivered.
-                if agent.wake_on_result
-                    && agent
-                        .pending_wake(Some(options))
-                        .is_some_and(|receipt| receipt.event_id == id)
-                {
-                    self.schedule_locked(state, &recipient)?;
-                }
+        for recipient in wake {
+            if state.agent(&recipient)?.wake_on_result {
+                self.activate_background_result(state, &recipient, id)?;
             }
         }
         Ok(id)
+    }
+
+    // A settlement may only activate a result it just delivered. A host that
+    // owns execution slots will recheck the queued receipt through wake_input.
+    fn activate_background_result(
+        &self,
+        state: &mut State,
+        address: &str,
+        event: u64,
+    ) -> Result<()> {
+        let options = &self.inner.options;
+        if options.background_activation == Activation::Wake
+            && !state.closing
+            && !state.closed
+            && let Some(receipt) = state
+                .agent(address)?
+                .pending_wake(state, Some(options), Some(event))
+                .cloned()
+        {
+            self.activate_delivery(state, &receipt, true)?;
+        }
+        Ok(())
     }
 
     // Opening a journal uses the same reducer without scheduling the recipients.

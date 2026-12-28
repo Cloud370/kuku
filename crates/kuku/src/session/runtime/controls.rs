@@ -700,82 +700,76 @@ impl Session {
         through: u64,
         preview: Option<ReopenPreview<'_>>,
     ) -> Result<CancelledTurn> {
-        let mut cursor = turn;
         let mut open = BTreeMap::new();
         let mut started = false;
         let mut terminal = false;
         let mut stop_event_id = None;
         let mut stop_source = None;
         let hidden = EventStore::agent_rewind_ranges(events_path, address, through)?;
-        'scan: loop {
-            let page = EventStore::read_page(events_path, cursor, 128)?;
-            if page.is_empty() {
-                break;
+        // A closed plain journal has no sparse offsets. Keep one reader for
+        // the whole committed span, including interleaved Agents.
+        EventStore::visit_committed(events_path, turn, |event| {
+            if event.id > through {
+                return Ok(false);
             }
-            for event in page {
-                if event.id > through {
-                    break 'scan;
-                }
-                cursor = event.id;
-                if hidden_range(&hidden, event.id).is_some() {
-                    continue;
-                }
-                if let Some(source) = event.payload.explicit_stop(address, turn) {
-                    stop_event_id.get_or_insert(event.id);
-                    stop_source.get_or_insert(source);
-                }
-                if event.payload.terminal_turn() == Some((address, turn)) {
-                    terminal = true;
-                    continue;
-                }
-                match event.payload {
-                    EventPayload::ToolCall {
-                        turn: target,
-                        conversation,
-                        tool_call_id,
-                        tool,
-                        args,
-                        ..
-                    } if target == turn && conversation == address => {
-                        let (action, _) = crate::tool::registry::action(&tool, &args);
-                        open.entry(tool_call_id)
-                            .or_insert_with(|| (action.to_owned(), false));
-                    }
-                    EventPayload::ToolResult {
-                        turn: target,
-                        conversation,
-                        tool_call_id,
-                        ..
-                    } if target == turn && conversation == address => {
-                        open.remove(&tool_call_id);
-                    }
-                    EventPayload::Unknown(ref value)
-                        if let Some(ToolFact {
-                            agent,
-                            turn: target,
-                            phase: ToolPhase::Dispatched { id, tool },
-                        }) = ToolFact::read(value)
-                            && target == turn
-                            && agent == address =>
-                    {
-                        let Some((_, dispatched)) =
-                            open.get_mut(id).filter(|(name, _)| name == tool)
-                        else {
-                            return Err(Error::InvalidEventStream(format!(
-                                "dispatch does not match a pending tool call in turn {turn}: {id}"
-                            )));
-                        };
-                        *dispatched = true;
-                    }
-                    EventPayload::TurnStarted {
-                        conversation,
-                        turn: target,
-                        ..
-                    } if conversation == address && target == turn => started = true,
-                    _ => {}
-                }
+            if hidden_range(&hidden, event.id).is_some() {
+                return Ok(true);
             }
-        }
+            if let Some(source) = event.payload.explicit_stop(address, turn) {
+                stop_event_id.get_or_insert(event.id);
+                stop_source.get_or_insert(source);
+            }
+            if event.payload.terminal_turn() == Some((address, turn)) {
+                terminal = true;
+                return Ok(true);
+            }
+            match event.payload {
+                EventPayload::ToolCall {
+                    turn: target,
+                    conversation,
+                    tool_call_id,
+                    tool,
+                    args,
+                    ..
+                } if target == turn && conversation == address => {
+                    let (action, _) = crate::tool::registry::action(&tool, &args);
+                    open.entry(tool_call_id)
+                        .or_insert_with(|| (action.to_owned(), false));
+                }
+                EventPayload::ToolResult {
+                    turn: target,
+                    conversation,
+                    tool_call_id,
+                    ..
+                } if target == turn && conversation == address => {
+                    open.remove(&tool_call_id);
+                }
+                EventPayload::Unknown(ref value)
+                    if let Some(ToolFact {
+                        agent,
+                        turn: target,
+                        phase: ToolPhase::Dispatched { id, tool },
+                    }) = ToolFact::read(value)
+                        && target == turn
+                        && agent == address =>
+                {
+                    let Some((_, dispatched)) = open.get_mut(id).filter(|(name, _)| name == tool)
+                    else {
+                        return Err(Error::InvalidEventStream(format!(
+                            "dispatch does not match a pending tool call in turn {turn}: {id}"
+                        )));
+                    };
+                    *dispatched = true;
+                }
+                EventPayload::TurnStarted {
+                    conversation,
+                    turn: target,
+                    ..
+                } if conversation == address && target == turn => started = true,
+                _ => {}
+            }
+            Ok(event.id < through)
+        })?;
         let mut cancellable = Vec::new();
         let mut blocked = None;
         for (id, (tool, dispatched)) in open {
@@ -831,6 +825,7 @@ impl Session {
                 "agent '{address}' requires its external Harness"
             )));
         }
+        self.check_advance(&state, address)?;
         let key = command.as_ref().map(|command| command.command_id.clone());
         self.resume(&mut state, address, command)?;
         state.agent_mut(address)?.wake_on_result = true;
@@ -1106,6 +1101,53 @@ mod rewind_guard_tests {
             )
             .unwrap();
         state.agents.remove("main").unwrap()
+    }
+
+    #[test]
+    fn closed_turn_scan_respects_the_cursor_across_interleaved_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.jsonl");
+        let mut writer = EventStore::open(&path).unwrap();
+        let call = |owner: &str, turn| EventPayload::ToolCall {
+            turn,
+            conversation: owner.into(),
+            ts: String::new(),
+            request_id: "request".into(),
+            tool_call_id: "call".into(),
+            index: 0,
+            tool: "write_file".into(),
+            args: serde_json::json!({}),
+        };
+        writer
+            .append(EventPayload::TurnStarted {
+                turn: 1,
+                conversation: "main".into(),
+                ts: String::new(),
+            })
+            .unwrap();
+        writer.append(call("main", 1)).unwrap();
+        writer
+            .append_batch(|_| Ok((3..300).map(|turn| call("other", turn)).collect()))
+            .unwrap();
+        let through = writer.last_id();
+        writer
+            .append(
+                cancelled_tool_result(
+                    "main",
+                    1,
+                    "call",
+                    crate::tool::ToolResultEnvelope::cancelled("cancelled"),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        drop(writer);
+        let before = Session::cancelled_turn(&path, "main", 1, through, None).unwrap();
+        assert_eq!(before.cancellable.len(), 1);
+        assert_eq!(before.cancellable[0].0, "call");
+        let after = Session::cancelled_turn(&path, "main", 1, u64::MAX, None).unwrap();
+        assert!(after.cancellable.is_empty());
     }
 
     #[test]

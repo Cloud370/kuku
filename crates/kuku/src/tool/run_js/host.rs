@@ -3,13 +3,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, OwnedSemaphorePermit};
+use tokio::sync::Notify;
 
-use crate::WorkspaceExecutionHost;
 use crate::tool::builtin::common::ExecutorObservation;
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 
@@ -31,7 +29,6 @@ pub(crate) struct ScriptCall {
     pub(crate) id: String,
     pub(crate) op: ScriptOperation,
     pub(crate) args: Value,
-    pub(crate) output_deadline: Option<tokio::time::Instant>,
 }
 
 pub(crate) trait ScriptHost: Send + Sync {
@@ -51,9 +48,6 @@ pub(crate) trait ScriptHost: Send + Sync {
         true
     }
     fn started(&self) {}
-    fn output_timeout(&self) -> Duration {
-        Duration::from_millis(crate::WorkspaceIoLimits::default().output_timeout_ms.get())
-    }
     fn retain_return(
         &self,
         _json: String,
@@ -64,7 +58,6 @@ pub(crate) trait ScriptHost: Send + Sync {
         &self,
         call: ScriptCall,
         execution: Arc<ScriptExecution>,
-        permit: OwnedSemaphorePermit,
     ) -> ScriptFuture<'_, ToolResultEnvelope>;
 }
 
@@ -75,7 +68,6 @@ pub(crate) struct ScriptExecution {
     pub(super) accepted: AtomicUsize,
     stopped: OnceLock<StopReason>,
     cancelling: Arc<Notify>,
-    host_capacity: WorkspaceExecutionHost,
     facts: Mutex<BTreeMap<usize, WorkspaceScriptActionFacts>>,
     staged_observations: Mutex<BTreeMap<String, ExecutorObservation>>,
     observations: Mutex<Vec<ExecutorObservation>>,
@@ -111,10 +103,7 @@ impl ScriptExecution {
         }
     }
 
-    pub(crate) fn new(
-        limits: WorkspaceScriptLimits,
-        host_capacity: WorkspaceExecutionHost,
-    ) -> Self {
+    pub(crate) fn new(limits: WorkspaceScriptLimits) -> Self {
         Self {
             outputs: super::outputs::DerivedOutputs::new(limits.clone()),
             limits,
@@ -123,7 +112,6 @@ impl ScriptExecution {
             cleanup_incomplete: AtomicBool::new(false),
             accepted: AtomicUsize::new(0),
             cancelling: Arc::new(Notify::new()),
-            host_capacity,
             facts: Mutex::new(BTreeMap::new()),
             staged_observations: Mutex::new(BTreeMap::new()),
             observations: Mutex::new(Vec::new()),
@@ -156,62 +144,71 @@ impl ScriptExecution {
         op: ScriptOperation,
         args: Value,
     ) -> ToolResultEnvelope {
-        let output_deadline = matches!(
-            op,
-            ScriptOperation::ReadOutput | ScriptOperation::SearchOutput
-        )
-        .then(|| tokio::time::Instant::now() + host.output_timeout());
-        let Some(permit) = (match output_deadline {
-            Some(deadline) => {
-                match tokio::time::timeout_at(deadline, self.operation_permit(&op)).await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        return ToolResultEnvelope::error(
-                            "retained output lookup timed out",
-                            "No output page was returned before the read deadline.",
-                        );
-                    }
-                }
-            }
-            None => self.operation_permit(&op).await,
-        }) else {
-            return not_dispatched();
-        };
+        use WorkspaceScriptActionStatus::{Blocked, Cancelled, Error, Ok, Unknown};
+
         if self.is_cancelled() {
             return not_dispatched();
         }
-        self.dispatch(
-            host,
-            ordinal,
-            ScriptCall {
-                id: action_id(ordinal),
-                op,
-                args,
-                output_deadline,
-            },
-            permit,
-        )
-        .await
-    }
-
-    pub(crate) async fn operation_permit(
-        &self,
-        op: &ScriptOperation,
-    ) -> Option<OwnedSemaphorePermit> {
-        let permits = match op {
-            ScriptOperation::ReadOutput | ScriptOperation::SearchOutput => {
-                self.host_capacity.output_reads()
-            }
-            operation if crate::tool::dispatch::is_workspace_file(operation.tool_name()) => {
-                self.host_capacity.workspace_io()
-            }
-            _ => self.host_capacity.operations(),
+        let call = ScriptCall {
+            id: action_id(ordinal),
+            op,
+            args,
         };
-        tokio::select! {
-            biased;
-            _ = self.cancelled() => None,
-            permit = permits.acquire_owned() => permit.ok(),
+        let written = (call.op == ScriptOperation::WriteFile)
+            .then(|| call.args["content"].as_str())
+            .flatten()
+            .map(|text| {
+                (
+                    text.len(),
+                    cap_str(text, MAX_WRITTEN_PREVIEW_BYTES).to_owned(),
+                )
+            });
+        let mut fact = WorkspaceScriptActionFacts {
+            id: call.id.clone(),
+            tool: call.op.clone(),
+            status: Unknown,
+            summary: "host action outcome is unconfirmed".into(),
+            truncated: false,
+            result: Value::Null,
+        };
+        self.facts.lock().unwrap().insert(ordinal, fact.clone());
+        let result = host.dispatch(call, self.clone()).await;
+        let unconfirmed = result
+            .structured
+            .as_ref()
+            .is_some_and(|facts| facts["outcome_unknown"] == true);
+        fact.status = match result.status.as_str() {
+            _ if unconfirmed => Unknown,
+            "ok" => Ok,
+            "error" => Error,
+            "blocked" => Blocked,
+            "cancelled" => Cancelled,
+            _ => Unknown,
+        };
+        if let ScriptOperation::External(name) = &fact.tool {
+            fact.summary = format!(
+                "{name} · {}",
+                cap_str(&result.summary, MAX_ACTION_SUMMARY_BYTES)
+            );
+            fact.summary
+                .truncate(cap_str(&fact.summary, MAX_ACTION_SUMMARY_BYTES).len());
+        } else {
+            fact.summary = cap_str(&result.summary, MAX_ACTION_SUMMARY_BYTES).into();
         }
+        fact.truncated = result.truncated;
+        fact.result = bounded_fact(result.structured.as_ref(), written);
+        self.facts.lock().unwrap().insert(ordinal, fact);
+        self.failed_persistence
+            .fetch_or(result.faults.output_persistence_failed, Ordering::AcqRel);
+        self.cleanup_incomplete
+            .fetch_or(result.faults.cleanup_incomplete, Ordering::AcqRel);
+        if result.faults.output_persistence_failed
+            || result.faults.cleanup_incomplete
+            || unconfirmed
+        {
+            self.stop();
+        }
+        result
     }
 
     pub(crate) fn remember_observation(&self, observation: ExecutorObservation) {
@@ -269,72 +266,6 @@ impl ScriptExecution {
             combined.push(fact.clone());
         }
         (combined, counts)
-    }
-
-    async fn dispatch(
-        self: &Arc<Self>,
-        host: &dyn ScriptHost,
-        ordinal: usize,
-        call: ScriptCall,
-        permit: OwnedSemaphorePermit,
-    ) -> ToolResultEnvelope {
-        use WorkspaceScriptActionStatus::{Blocked, Cancelled, Error, Ok, Unknown};
-
-        let written = (call.op == ScriptOperation::WriteFile)
-            .then(|| call.args["content"].as_str())
-            .flatten()
-            .map(|text| {
-                (
-                    text.len(),
-                    cap_str(text, MAX_WRITTEN_PREVIEW_BYTES).to_owned(),
-                )
-            });
-        let mut fact = WorkspaceScriptActionFacts {
-            id: call.id.clone(),
-            tool: call.op.clone(),
-            status: Unknown,
-            summary: "host action outcome is unconfirmed".into(),
-            truncated: false,
-            result: Value::Null,
-        };
-        self.facts.lock().unwrap().insert(ordinal, fact.clone());
-        let result = host.dispatch(call, self.clone(), permit).await;
-        let unconfirmed = result
-            .structured
-            .as_ref()
-            .is_some_and(|facts| facts["outcome_unknown"] == true);
-        fact.status = match result.status.as_str() {
-            _ if unconfirmed => Unknown,
-            "ok" => Ok,
-            "error" => Error,
-            "blocked" => Blocked,
-            "cancelled" => Cancelled,
-            _ => Unknown,
-        };
-        if let ScriptOperation::External(name) = &fact.tool {
-            fact.summary = format!(
-                "{name} · {}",
-                cap_str(&result.summary, MAX_ACTION_SUMMARY_BYTES)
-            );
-            fact.summary
-                .truncate(cap_str(&fact.summary, MAX_ACTION_SUMMARY_BYTES).len());
-        } else {
-            fact.summary = cap_str(&result.summary, MAX_ACTION_SUMMARY_BYTES).into();
-        }
-        fact.truncated = result.truncated;
-        fact.result = bounded_fact(result.structured.as_ref(), written);
-        self.facts.lock().unwrap().insert(ordinal, fact);
-        self.failed_persistence
-            .fetch_or(result.faults.output_persistence_failed, Ordering::AcqRel);
-        self.cleanup_incomplete
-            .fetch_or(result.faults.cleanup_incomplete, Ordering::AcqRel);
-        if result.faults.output_persistence_failed
-            || result.faults.cleanup_incomplete
-            || unconfirmed
-        {
-            self.stop();
-        }
-        result
     }
 }
 

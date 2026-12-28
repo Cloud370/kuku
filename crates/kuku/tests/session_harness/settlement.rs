@@ -46,6 +46,53 @@ fn assert_one_settlement(session: &Session, turn: u64, status: &str) {
     assert_eq!(settlements, [status]);
 }
 
+#[tokio::test]
+async fn a_second_delegation_cannot_resume_with_the_first_submission() {
+    let root = tempfile::tempdir().unwrap();
+    let (options, mut calls) = options(&root);
+    let options = options.with_harness("main", Arc::new(TwoReviews("reviewer")));
+    let session = Session::open(options.clone()).await.unwrap();
+    create_agents(&session);
+    let receipt = session.send(Input::new("review", "main", TASK)).unwrap();
+    let InputOutcome::Waiting { turn } = wait(&session, &receipt).await else {
+        panic!("expected two outstanding reviews");
+    };
+    let path = session.events_path().to_owned();
+    let second = session.events(0, 192).unwrap().into_iter().filter(|event| {
+        matches!(&event.payload, EventPayload::ToolCall { turn: owner, .. } if *owner == turn)
+    }).nth(1).unwrap().id;
+    next(&mut calls, "reviewer")
+        .await
+        .1
+        .send(Reply::Text(&LONG_REPLY))
+        .unwrap();
+    next(&mut calls, "reviewer")
+        .await
+        .1
+        .send(Reply::Text(FINDING))
+        .unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    assert_eq!(
+        wait(&session, &receipt).await,
+        completed(turn, "Both reviewed.")
+    );
+    cut_before_settlement(session, turn, |event| event.id == second).await;
+
+    let preview = Session::read_view(&path, "main").unwrap().snapshot;
+    assert!(preview.resume_blocked);
+    assert_eq!(preview.pending_delegations.len(), 1);
+    let reopened = Session::open(options).await.unwrap();
+    assert!(reopened.agent("main").unwrap().resume_blocked);
+    assert!(matches!(
+        reopened.advance_command("retry", "main"),
+        Err(kuku::Error::InterruptedOpenTool(_))
+    ));
+    assert!(reopened.receipt("retry").unwrap().is_none());
+    assert_eq!(EventStore::read_head(&path).unwrap(), second);
+    assert!(calls.try_recv().is_err());
+    reopened.close().await.unwrap();
+}
+
 #[derive(Debug)]
 struct UnfinishedModel(Vec<ModelEvent>);
 
@@ -295,7 +342,7 @@ impl Harness for ReportFailure {
     fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
         if let Some(reply) = turn.inputs()?.get(1) {
             assert!(matches!(
-                reply.source,
+                reply.input.source,
                 InputSource::Result {
                     status: DelegationStatus::Failed,
                     ..

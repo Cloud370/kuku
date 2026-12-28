@@ -27,6 +27,54 @@ async fn propose_script(
 const WRITE_SCRIPT: &str = "return await tools.write_file({path:'result.txt',content:'saved'});";
 
 #[tokio::test]
+async fn script_recovery_keeps_the_user_stop_recorded_before_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.permission_mode = PermissionMode::Ask;
+    options.limits.job_foreground_wait_ms = 60_000;
+    let session = Session::open(options.clone()).await.unwrap();
+    let (receipt, turn) = propose_script(&session, &mut calls, WRITE_SCRIPT).await;
+    assert_eq!(
+        wait(&session, &receipt).await,
+        InputOutcome::Waiting { turn }
+    );
+    let request = session.pending_permissions().pop().unwrap();
+    assert_eq!(request.tool, "write_file");
+    let execution = session.agent("main").unwrap().execution_id.unwrap();
+    let stop = session
+        .cancel_execution("stop", "main", execution, kuku::StopRequester::User)
+        .await
+        .unwrap();
+    super::settlement::cut_before_settlement(session, turn, |event| event.id == stop.event_id)
+        .await;
+
+    let restored = Session::open(options).await.unwrap();
+    assert!(restored.pending_permissions().is_empty());
+    assert_eq!(
+        restored.input_outcome(&receipt).unwrap(),
+        InputOutcome::Stopped { turn }
+    );
+    let events = restored.events(0, 128).unwrap();
+    let mut results = events.iter().filter_map(|event| match &event.payload {
+        EventPayload::ToolResult {
+            tool_call_id,
+            status,
+            structured: Some(facts),
+            ..
+        } if tool_call_id == "script" => {
+            assert_eq!(status, "cancelled");
+            Some(&facts["stop_source"])
+        }
+        _ => None,
+    });
+    assert_eq!(results.next().unwrap(), "user");
+    assert!(results.next().is_none());
+    assert!(calls.try_recv().is_err());
+    assert!(!root.path().join("result.txt").try_exists().unwrap());
+    restored.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn recovered_script_keeps_confirmed_effects_and_requires_verification_of_dispatched_writes() {
     use kuku::WorkspaceScriptActionStatus::{Ok as Confirmed, Unknown};
 
@@ -77,6 +125,7 @@ await tools.write_file({{path:"uncertain.txt",content:"second"}});"#,
                 ..
             } if tool_call_id == "script" => {
                 assert_eq!(status, "cancelled");
+                assert_eq!(facts["stop_source"], "unknown");
                 Some(kuku::WorkspaceScriptFacts::from_structured(facts).unwrap())
             }
             _ => None,

@@ -926,7 +926,9 @@ fn prepare_step(writer: &mut EventStore, segment: u64, head: u64, source: u64) {
 fn workspace_events(path: &std::path::Path, startup: &mut StartupCache) -> Vec<StoredEvent> {
     let mut cursor = ContextCursor::default();
     cursor.refresh(path, "main", 1024 * 1024).unwrap();
-    startup.read_for_workspace(path, "main", &cursor).unwrap()
+    startup
+        .read_for_workspace(path, "main", &cursor, "")
+        .unwrap()
 }
 
 #[test]

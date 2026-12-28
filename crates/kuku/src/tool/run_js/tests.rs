@@ -50,35 +50,9 @@ where
         &self,
         call: ScriptCall,
         execution: Arc<ScriptExecution>,
-        permit: tokio::sync::OwnedSemaphorePermit,
     ) -> ScriptFuture<'_, ToolResultEnvelope> {
-        Box::pin(async move {
-            let _permit = permit;
-            (self.callback)(call, execution).await
-        })
+        Box::pin((self.callback)(call, execution))
     }
-}
-
-#[tokio::test]
-async fn script_reads_retained_output_while_command_capacity_is_occupied() {
-    let capacity = WorkspaceExecutionHost::new(1, 1).unwrap();
-    let _command = capacity.operations().acquire_owned().await.unwrap();
-    let script = execute(
-        r#"return (await tools.read_output({id:"capture"})).output_id;"#.to_owned(),
-        Arc::new(TestHost {
-            operations: vec![ScriptOperation::ReadOutput],
-            callback: |_, _| async { command_output::output_page(0, 0, &[]) },
-        }),
-        WorkspaceScriptLimits::default(),
-        capacity,
-        Arc::new(Notify::new()),
-    );
-    let output = tokio::time::timeout(Duration::from_secs(5), script)
-        .await
-        .expect("retained output has independent capacity");
-    assert_eq!("ok", output.status, "{}", output.model_content);
-    assert_eq!("capture", facts(&output).value);
-    assert_eq!(1, facts(&output).actions.len());
 }
 
 #[tokio::test]

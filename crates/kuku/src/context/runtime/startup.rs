@@ -118,7 +118,7 @@ impl StartupCache {
 
     pub(crate) fn read(&mut self, path: &Path, agent: &str) -> Result<Vec<StoredEvent>> {
         match self.refresh(path, agent)? {
-            Some(startup) => startup.events(path, None),
+            Some(startup) => startup.events(path),
             None => Ok(Vec::new()),
         }
     }
@@ -128,6 +128,7 @@ impl StartupCache {
         path: &Path,
         agent: &str,
         cursor: &ContextCursor,
+        call_id: &str,
     ) -> Result<Vec<StoredEvent>> {
         if cursor.agent != agent {
             return Err(Error::InvalidEventStream(
@@ -135,7 +136,7 @@ impl StartupCache {
             ));
         }
         match self.refresh(path, agent)? {
-            Some(startup) => startup.events(path, Some(cursor)),
+            Some(startup) => startup.workspace_events(path, cursor, call_id),
             None => Ok(Vec::new()),
         }
     }
@@ -333,12 +334,60 @@ impl AgentStartup {
         Ok(())
     }
 
-    fn events(&mut self, path: &Path, cursor: Option<&ContextCursor>) -> Result<Vec<StoredEvent>> {
+    fn fit_snapshots(&mut self) -> Result<()> {
         trim_snapshot_cache(
             self.current_bytes + self.skills_bytes + self.pending_bytes,
             &mut self.snapshots,
             self.budget,
-        )?;
+        )
+    }
+
+    fn workspace_events(
+        &mut self,
+        path: &Path,
+        cursor: &ContextCursor,
+        call_id: &str,
+    ) -> Result<Vec<StoredEvent>> {
+        // A file operation needs visible snapshots, its own denial and the
+        // original supplied write. Never materialize peers or their approvals.
+        self.fit_snapshots()?;
+        let pending = self.pending.get_mut(call_id);
+        let batch_start = pending.as_ref().and_then(|_| {
+            self.current.iter().rev().find_map(|event| {
+                matches!(&event.payload, EventPayload::Unknown(value) if value["kind"] == tool::SUBMITTED)
+                    .then_some(event.id)
+            })
+        });
+        let mut events = self
+            .snapshots
+            .entries
+            .values()
+            .filter_map(|snapshot| snapshot.for_workspace(cursor, batch_start))
+            .collect::<Vec<_>>();
+        if let Some(denied) = self.current.iter().rev().find(|event| {
+            matches!(&event.payload, EventPayload::PermissionDeny { tool_call_id, .. } if tool_call_id == call_id)
+        }) {
+            events.push(denied.clone());
+        } else if let Some(pending) = pending.filter(|call| !call.wrapped)
+            && let Some(write) = self.current.iter().rev().find(|event| {
+                matches!(&event.payload, EventPayload::ToolCall { tool, tool_call_id, .. }
+                    if tool == "write_file" && tool_call_id == call_id)
+            })
+        {
+            pending.restore(path)?;
+            if let Some((_, body)) = pending.arguments.iter().find(|(id, _)| *id == write.id) {
+                let mut proposal = write.clone();
+                if let EventPayload::ToolCall { args, .. } = &mut proposal.payload {
+                    *args = body.clone();
+                }
+                events.push(proposal);
+            }
+        }
+        Ok(events)
+    }
+
+    fn events(&mut self, path: &Path) -> Result<Vec<StoredEvent>> {
+        self.fit_snapshots()?;
         for pending in self.pending.values_mut() {
             pending.restore(path)?;
         }
@@ -349,21 +398,6 @@ impl AgentStartup {
             .chain(&self.skills)
             .map(|event| (event.id, event.clone()))
             .collect::<BTreeMap<_, _>>();
-        if let Some(cursor) = cursor {
-            let batch_start = if self.pending.is_empty() {
-                None
-            } else {
-                self.current.iter().rev().find_map(|event| {
-                    matches!(&event.payload, EventPayload::Unknown(value) if value["kind"] == tool::SUBMITTED)
-                        .then_some(event.id)
-                })
-            };
-            for snapshot in self.snapshots.entries.values() {
-                if let Some(event) = snapshot.for_workspace(cursor, batch_start) {
-                    selected.insert(event.id, event);
-                }
-            }
-        }
         for pending in self.pending.values() {
             for (id, body) in &pending.arguments {
                 if let Some(StoredEvent {
@@ -583,6 +617,23 @@ mod tests {
             structured: None,
         };
         writer.append(result("large")).unwrap();
+        let cursor = super::ContextCursor {
+            agent: "main".into(),
+            ..Default::default()
+        };
+        // The other proposal and the prepared body are not file evidence.
+        let workspace = restored
+            .read_for_workspace(&path, "main", &cursor, "pending")
+            .unwrap();
+        assert!(matches!(workspace.as_slice(), [StoredEvent {
+            payload: EventPayload::ToolCall { tool_call_id, args, .. }, ..
+        }] if tool_call_id == "pending" && args["content"] == "x".repeat(6_000)));
+        assert!(
+            restored
+                .read_for_workspace(&path, "main", &cursor, "large")
+                .unwrap()
+                .is_empty()
+        );
         let selected = cache.read(&path, "main").unwrap();
         assert_eq!(selected, restored.read(&path, "main").unwrap());
         assert_eq!(

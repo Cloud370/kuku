@@ -16,7 +16,11 @@ async fn rewind_after_resume_removes_the_retry_and_its_selected_skill() {
     impl Harness for CaptureInputs {
         fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
             if turn.candidate.is_none() {
-                *self.0.lock().unwrap() = turn.inputs()?;
+                *self.0.lock().unwrap() = turn
+                    .inputs()?
+                    .into_iter()
+                    .map(|entry| entry.input)
+                    .collect();
             }
             DefaultHarness.next(turn)
         }

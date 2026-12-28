@@ -46,7 +46,7 @@ pub(crate) async fn execute(
     }
     let cancelling = cancellation.notified();
     tokio::pin!(cancelling);
-    let execution = Arc::new(ScriptExecution::new(limits, host_capacity.clone()));
+    let execution = Arc::new(ScriptExecution::new(limits));
     host.waiting_for_capacity();
     let admission = tokio::select! {
         biased;

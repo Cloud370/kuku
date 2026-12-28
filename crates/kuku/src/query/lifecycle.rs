@@ -85,6 +85,36 @@ pub(crate) fn last_completed_batch<'a>(
     Ok(Vec::new())
 }
 
+fn invalid_submission() -> Error {
+    Error::InvalidEventStream("submission does not match the tool batch".into())
+}
+
+// Both the Session's resume decision and queue reconstruction require the
+// entire proposal in model order. A submission grants no authority by itself.
+pub(crate) fn validate_submission<'a>(
+    value: &Value,
+    request: &str,
+    calls: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+) -> Result<super::batch::Origin> {
+    let ids = value["tool_call_ids"]
+        .as_array()
+        .ok_or_else(invalid_submission)?;
+    if ids.is_empty() || ids.len() != calls.len() || value["request_id"] != request {
+        return Err(invalid_submission());
+    }
+    for ((id, tool), recorded) in calls.zip(ids) {
+        if recorded != id
+            || !matches!(
+                value["definitions"].get(tool),
+                Some(Value::Null | Value::String(_))
+            )
+        {
+            return Err(invalid_submission());
+        }
+    }
+    serde_json::from_value(value["origin"].clone()).map_err(|_| invalid_submission())
+}
+
 impl<'a> RecordedBatch<'a> {
     pub(super) fn read(
         events: &'a [StoredEvent],
@@ -256,31 +286,23 @@ impl<'a> RecordedBatch<'a> {
     }
 
     fn submit(&mut self, value: &'a Value) -> Result<()> {
-        // Harness submits the entire preceding proposal in model order. A
-        // truncated list or a receipt for another Step cannot admit a subset.
-        let invalid =
-            || Error::InvalidEventStream("submission does not match the tool batch".into());
-        let request = value["request_id"].as_str().ok_or_else(invalid)?;
-        let origin = serde_json::from_value(value["origin"].clone()).map_err(|_| invalid())?;
-        let ids = value["tool_call_ids"].as_array().ok_or_else(invalid)?;
+        let request = self.calls.last().ok_or_else(invalid_submission)?.request_id;
         let start = self
             .calls
-            .len()
-            .checked_sub(ids.len())
-            .ok_or_else(invalid)?;
-        if ids.is_empty() || start > 0 && self.calls[start - 1].request_id == request {
-            return Err(invalid());
+            .iter()
+            .rposition(|call| call.request_id != request)
+            .map_or(0, |i| i + 1);
+        let proposal = &mut self.calls[start..];
+        if proposal.iter().any(|call| call.stage != Stage::Proposed) {
+            return Err(invalid_submission());
         }
-        for (call, id) in self.calls[start..].iter_mut().zip(ids) {
-            if call.request_id != request || call.stage != Stage::Proposed || id != call.id {
-                return Err(invalid());
-            }
-            call.reviewed_definition =
-                match value["definitions"].get(call.tool).ok_or_else(invalid)? {
-                    Value::Null => None,
-                    Value::String(digest) => Some(digest),
-                    _ => return Err(invalid()),
-                };
+        let origin = validate_submission(
+            value,
+            request,
+            proposal.iter().map(|call| (call.id, call.tool)),
+        )?;
+        for call in proposal {
+            call.reviewed_definition = value["definitions"][call.tool].as_str();
             call.origin = origin;
             call.stage = Stage::Submitted;
         }
@@ -329,6 +351,13 @@ impl<'a> RecordedBatch<'a> {
             queue.push_front(first);
         }
         Ok(queue)
+    }
+}
+
+impl PermissionRequest {
+    pub(crate) fn matches_tool_request(&self, agent: &str) -> bool {
+        self.conversation.as_str() == agent
+            && self.id == Self::tool_request_id(agent, self.turn, &self.tool_call_id)
     }
 }
 

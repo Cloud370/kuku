@@ -219,7 +219,7 @@ pub(super) async fn decide(
         Action::WaitFor(request) => {
             session.wait_for_delegation(address, execution, pending.turn, request, skills)?
         }
-        Action::Delegate { to, task } => {
+        Action::Delegate { to, task, values } => {
             if super::run::find_tool_definition(pending, "delegate").is_none() {
                 return Err(crate::Error::InvalidArgument(
                     "delegate is not granted to this Agent".into(),
@@ -235,11 +235,15 @@ pub(super) async fn decide(
                     "delegation call ID already in use".into(),
                 ));
             }
+            let mut args = serde_json::json!({"to":to,"task":task});
+            if !values.is_empty() {
+                args["values"] = serde_json::to_value(values)?;
+            }
             let call = ToolCall {
                 id: id.clone(),
                 index: 0,
                 name: "delegate".into(),
-                args: serde_json::json!({"to":to,"task":task}),
+                args,
             };
             let batch =
                 super::batch::propose(pending, &id, vec![call], super::batch::Origin::Harness, [])?;

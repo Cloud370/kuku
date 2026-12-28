@@ -1,7 +1,9 @@
 //! Policy lives here. The Session owns all mutations and the lifetime of a Turn.
 use crate::event::history::event_turn;
 use crate::event::{EventPayload, EventStore, StoredEvent};
-use crate::{DelegationStatus, Error, Input, InputSource, OutputReference, Receipt, Result};
+use crate::{
+    DelegationStatus, Error, InputSource, InputWithValues, OutputReference, Receipt, Result,
+};
 
 use super::Session;
 
@@ -31,6 +33,8 @@ pub enum Action {
         to: String,
         /// The task the recipient should complete.
         task: String,
+        /// Complete, accessible output references to share with the recipient.
+        values: Vec<OutputReference>,
     },
     /// Wait for this outstanding delegation, or admit its already available reply.
     WaitFor(String),
@@ -111,7 +115,7 @@ impl<'a> Turn<'a> {
     }
 
     /// Inputs admitted to this Turn in admission order, including selected replies.
-    pub fn inputs(&self) -> Result<Vec<Input>> {
+    pub fn inputs(&self) -> Result<Vec<InputWithValues>> {
         let state = self.session.inner.state.lock().unwrap();
         let agent = self
             .session
@@ -119,8 +123,27 @@ impl<'a> Turn<'a> {
         Ok(agent
             .accepted
             .iter()
-            .map(|entry| entry.input.clone())
+            .map(|entry| InputWithValues {
+                input: entry.input.clone(),
+                values: entry.values.clone(),
+            })
             .collect())
+    }
+
+    /// The earliest outstanding assignment, without copying any reply bodies.
+    pub fn first_pending_delegation(&self) -> Result<Option<Receipt>> {
+        let state = self.session.inner.state.lock().unwrap();
+        let agent = self
+            .session
+            .executing_turn(&state, self.agent, self.execution, self.id)?;
+        let mut first: Option<&Receipt> = None;
+        for id in agent.snapshot.pending_delegations.keys() {
+            let receipt = state.delegation_receipt(id)?;
+            if first.is_none_or(|prior| receipt.event_id < prior.event_id) {
+                first = Some(receipt);
+            }
+        }
+        Ok(first.cloned())
     }
 
     /// Outstanding requests and admitted replies in original dispatch order.
@@ -130,19 +153,10 @@ impl<'a> Turn<'a> {
         let agent = self
             .session
             .executing_turn(&state, self.agent, self.execution, self.id)?;
-        let request = |id: &str| {
-            state
-                .commands
-                .get(id)
-                .map(|(_, receipt)| receipt.clone())
-                .ok_or_else(|| {
-                    Error::InvalidEventStream(format!("missing delegation receipt for '{id}'"))
-                })
-        };
         let mut tasks = Vec::with_capacity(agent.snapshot.pending_delegations.len());
         for id in agent.snapshot.pending_delegations.keys() {
             tasks.push(Delegation {
-                request: request(id)?,
+                request: state.delegation_receipt(id)?.clone(),
                 reply: None,
             });
         }
@@ -154,7 +168,7 @@ impl<'a> Turn<'a> {
             } = &entry.input.source
             {
                 tasks.push(Delegation {
-                    request: request(id)?,
+                    request: state.delegation_receipt(id)?.clone(),
                     reply: Some(DelegationReply {
                         status: *status,
                         text: entry.input.text.clone(),
@@ -299,6 +313,17 @@ impl Turn<'_> {
     }
 }
 
+impl super::record::State {
+    fn delegation_receipt(&self, id: &str) -> Result<&Receipt> {
+        self.commands
+            .get(id)
+            .map(|(_, receipt)| receipt)
+            .ok_or_else(|| {
+                Error::InvalidEventStream(format!("missing delegation receipt for '{id}'"))
+            })
+    }
+}
+
 /// The built-in model and tool loop, available to other Harnesses as a default.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultHarness;
@@ -308,12 +333,8 @@ impl Harness for DefaultHarness {
         let Some(answer) = turn.candidate else {
             return Ok(Action::Model);
         };
-        if let Some(task) = turn
-            .delegations()?
-            .into_iter()
-            .find(|task| task.reply.is_none())
-        {
-            return Ok(Action::WaitFor(task.request.command_id));
+        if let Some(request) = turn.first_pending_delegation()? {
+            return Ok(Action::WaitFor(request.command_id));
         }
         Ok(Action::Deliver(answer.to_owned()))
     }
@@ -358,7 +379,7 @@ mod tests {
     use super::*;
     use crate::event::ModelStopReason;
     use crate::session::runtime::record::Record;
-    use crate::{Activation, AgentConfig, SessionOptions};
+    use crate::{Activation, AgentConfig, Input, SessionOptions};
 
     async fn setup(root: &std::path::Path) -> (Session, SessionOptions) {
         let mut options =

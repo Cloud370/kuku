@@ -298,11 +298,12 @@ async fn reopening_settles_only_the_interrupted_script_before_its_first_approval
 
 #[tokio::test]
 async fn read_view_previews_only_job_controls_that_reopen_can_settle() {
-    for (control, with_write, terminal) in [
-        ("wait_job", false, false),
-        ("wait_job", true, false),
-        ("wait_job", false, true),
-        ("cancel_job", false, false),
+    for (control, with_write, terminal, finished) in [
+        ("wait_job", false, false, false),
+        ("wait_job", true, false, false),
+        ("wait_job", false, true, false),
+        ("cancel_job", false, false, true),
+        ("cancel_job", false, false, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (session, owner) = active_script(dir.path()).await;
@@ -338,8 +339,7 @@ async fn read_view_previews_only_job_controls_that_reopen_can_settle() {
             assert_eq!(head, view.cursor);
             assert_eq!(head, EventStore::read_head(&path).unwrap());
         };
-        if control == "cancel_job" {
-            preview(true);
+        if finished {
             session
                 .finish_job(
                     "main",
@@ -371,6 +371,12 @@ async fn read_view_previews_only_job_controls_that_reopen_can_settle() {
         preview(blocked);
         let reopened = Session::open(options).await.unwrap();
         assert_eq!(blocked, reopened.agent("main").unwrap().resume_blocked);
+        if control == "cancel_job" && !finished {
+            assert_eq!(
+                reopened.agent("main").unwrap().job_needing_review(),
+                Some("job-1")
+            );
+        }
         let events = reopened.events(0, 128).unwrap();
         let results: Vec<_> = events
             .iter()

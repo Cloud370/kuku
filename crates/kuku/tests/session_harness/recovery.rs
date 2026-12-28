@@ -154,7 +154,7 @@ async fn queue_review(
 async fn stopping_the_waiting_agent_invalidates_an_enqueued_review_wake() {
     let root = tempfile::tempdir().unwrap();
     let (mut options, mut calls) = options(&root);
-    options.delegation_activation = Activation::Enqueue;
+    options.background_activation = Activation::Enqueue;
     let session = create_pair(options).await;
     queue_review(&session, &mut calls).await;
     let receipt = session.pending_wakes().pop().unwrap();
@@ -169,8 +169,8 @@ async fn stopping_the_waiting_agent_invalidates_an_enqueued_review_wake() {
 async fn an_enqueued_review_requires_its_harness_and_wakes_once_after_reopen() {
     let root = tempfile::tempdir().unwrap();
     let (mut options, mut calls) = options(&root);
-    assert_eq!(options.delegation_activation, Activation::Wake);
-    options.delegation_activation = Activation::Enqueue;
+    assert_eq!(options.background_activation, Activation::Wake);
+    options.background_activation = Activation::Enqueue;
     let session = create_pair(options.clone()).await;
     let (task, turn) = queue_review(&session, &mut calls).await;
     let view = session.agent_view("main").unwrap();
@@ -222,10 +222,90 @@ async fn an_enqueued_review_requires_its_harness_and_wakes_once_after_reopen() {
 }
 
 #[tokio::test]
+async fn an_oversized_steer_blocks_only_its_own_wake_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.background_activation = Activation::Enqueue;
+    let session = create_pair(options.clone()).await;
+    let task = session.send(Input::new("review", "main", TASK)).unwrap();
+    let (_, reply) = next(&mut calls, "reviewer").await;
+    let InputOutcome::Waiting { turn } = wait(&session, &task).await else {
+        panic!("main must wait for review");
+    };
+    session
+        .send(Input {
+            activation: Activation::Enqueue,
+            ..Input::new("large", "main", "x".repeat(1024))
+        })
+        .unwrap();
+    reply.send(Reply::Text(FINDING)).unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    let review = session.pending_wakes().pop().unwrap();
+    session.close().await.unwrap();
+
+    options.limits.max_input_bytes = 128;
+    let session = Session::open(options.with_harness("main", Arc::new(Coordinator::default())))
+        .await
+        .unwrap();
+    assert!(session.pending_wakes().is_empty());
+    assert!(session.agent_view("main").unwrap().pending_wakes.is_empty());
+    assert!(!session.wake_input(&review).unwrap());
+    assert!(
+        session
+            .advance("main")
+            .unwrap_err()
+            .to_string()
+            .contains("large")
+    );
+    assert!(session.active_executions().is_empty());
+
+    let second = session
+        .send(Input::new("second", "reviewer", "Choose a format."))
+        .unwrap();
+    let (request, propose) = next(&mut calls, "reviewer").await;
+    propose.send(Reply::Batch(vec![(
+        "format", "ask_user",
+        json!({"question":"Which format?", "options":["csv","txt"], "if_unanswered":"use_first"}),
+    )])).unwrap();
+    next(&mut calls, "reviewer")
+        .await
+        .1
+        .send(Reply::Text("Waiting."))
+        .unwrap();
+    assert_eq!(
+        wait(&session, &second).await,
+        InputOutcome::Waiting { turn: request.turn }
+    );
+    let deadlines = session.question_deadlines();
+    let [(agent, question, deadline)] = deadlines.as_slice() else {
+        panic!("expected one independent timer");
+    };
+    assert!(session.expire_question(agent, question, *deadline).unwrap());
+    next(&mut calls, "reviewer")
+        .await
+        .1
+        .send(Reply::Text("CSV."))
+        .unwrap();
+    assert_eq!(
+        wait(&session, &second).await,
+        completed(request.turn, "CSV.")
+    );
+    assert!(session.question_deadlines().is_empty());
+    assert!(session.pending_wakes().is_empty());
+
+    session.withdraw_input("withdraw", "main", "large").unwrap();
+    assert_eq!(session.pending_wakes(), std::slice::from_ref(&review));
+    assert!(session.wake_input(&review).unwrap());
+    assert_eq!(wait(&session, &task).await, completed(turn, FINDING));
+    session.close().await.unwrap();
+    assert!(calls.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn only_the_requested_review_can_wake_a_waiting_agent() {
     let root = tempfile::tempdir().unwrap();
     let (mut options, mut calls) = options(&root);
-    options.delegation_activation = Activation::Enqueue;
+    options.background_activation = Activation::Enqueue;
     let session = Session::open(options.with_harness("main", Arc::new(TwoReviews("other"))))
         .await
         .unwrap();
@@ -288,12 +368,146 @@ async fn only_the_requested_review_can_wake_a_waiting_agent() {
     assert!(calls.try_recv().is_err());
 }
 
+fn background_command() -> serde_json::Value {
+    let mut command = common::shell_args(if cfg!(windows) {
+        "ping -n 61 127.0.0.1 >nul"
+    } else {
+        "sleep 60"
+    });
+    command["background"] = json!(true);
+    command
+}
+
+#[tokio::test]
+async fn only_a_confirmed_job_completion_can_wake_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.background_activation = Activation::Enqueue;
+    let session = Session::open(options.clone()).await.unwrap();
+    create_agents(&session);
+    let task = session
+        .send(Input::new("launch", "main", "Start a Job."))
+        .unwrap();
+    let (request, propose) = next(&mut calls, "main").await;
+    propose
+        .send(Reply::Batch(vec![(
+            "job",
+            "run_command",
+            background_command(),
+        )]))
+        .unwrap();
+    next(&mut calls, "main")
+        .await
+        .1
+        .send(Reply::Text("Started."))
+        .unwrap();
+    assert_eq!(
+        wait(&session, &task).await,
+        completed(request.turn, "Started.")
+    );
+    let (_, id) = session.running_jobs().pop().unwrap();
+    let job = session
+        .cancel_job("main", &id, kuku::StopRequester::User)
+        .await
+        .unwrap();
+    let receipt = session.pending_wakes().pop().unwrap();
+    assert_eq!(job.finished_at, Some(receipt.event_id));
+    let path = session.events_path().to_owned();
+    session.close().await.unwrap();
+    drop(session);
+    let view = Session::read_view(&path, "main").unwrap();
+    assert_eq!(view.pending_wakes, std::slice::from_ref(&receipt));
+    let session = Session::open(options.clone()).await.unwrap();
+    assert_eq!(session.pending_wakes(), view.pending_wakes);
+    assert!(session.wake_input(&receipt).unwrap());
+    assert!(!session.wake_input(&receipt).unwrap());
+    let (request, finish) = next(&mut calls, "main").await;
+    finish.send(Reply::Text("Handled.")).unwrap();
+    assert_eq!(
+        wait(&session, &receipt).await,
+        completed(request.turn, "Handled.")
+    );
+    session.close().await.unwrap();
+    drop(session);
+
+    // Lose the terminal event. Recovery must retain the uncertainty for review,
+    // even if the newly recorded interruption reuses the old event number.
+    let journal = fs::read_to_string(&path).unwrap();
+    let prefix: String = journal
+        .split_inclusive('\n')
+        .take(receipt.event_id as usize - 1)
+        .collect();
+    fs::write(&path, prefix).unwrap();
+    let session = Session::open(options).await.unwrap();
+    assert_eq!(
+        session.agent("main").unwrap().job_needing_review(),
+        Some(id.as_str())
+    );
+    assert!(session.pending_wakes().is_empty());
+    assert!(!session.wake_input(&receipt).unwrap());
+    assert!(session.active_executions().is_empty());
+    session.close().await.unwrap();
+    assert!(calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn independent_job_completion_cannot_activate_an_enqueued_review() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.background_activation = Activation::Enqueue;
+    let session = Session::open(options).await.unwrap();
+    create_agents(&session);
+    let task = session.send(Input::new("review", "main", TASK)).unwrap();
+    let (request, propose) = next(&mut calls, "main").await;
+    propose
+        .send(Reply::Batch(vec![
+            ("job", "run_command", background_command()),
+            ("review", "delegate", json!({"to":"reviewer","task":TASK})),
+        ]))
+        .unwrap();
+    let ((_, finish), (_, reply)) = concurrent_calls(&mut calls, "main", "reviewer").await;
+    let turn = request.turn;
+    finish.send(Reply::Text("Draft.")).unwrap();
+    assert_eq!(wait(&session, &task).await, InputOutcome::Waiting { turn });
+    let (owner, job) = session.running_jobs().pop().unwrap();
+    assert_eq!(owner, "main");
+    reply.send(Reply::Text(FINDING)).unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    let review = session.pending_wakes().pop().unwrap();
+    session
+        .cancel_job("main", &job, kuku::StopRequester::User)
+        .await
+        .unwrap();
+    assert!(session.active_executions().is_empty());
+    assert_eq!(session.pending_wakes(), std::slice::from_ref(&review));
+    assert_eq!(
+        session.input_outcome(&review).unwrap(),
+        InputOutcome::Queued
+    );
+    assert!(calls.try_recv().is_err());
+
+    assert!(session.wake_input(&review).unwrap());
+    assert!(!session.wake_input(&review).unwrap());
+    let (resumed, finish) = next(&mut calls, "main").await;
+    assert_eq!(resumed.turn, turn);
+    let body = resumed.body.to_string();
+    assert!(body.contains(FINDING) && body.contains(&format!("Job {job} (run_command)")));
+    finish.send(Reply::Text("Reviewed.")).unwrap();
+    assert_eq!(wait(&session, &task).await, completed(turn, "Reviewed."));
+    assert_eq!(
+        session.input_outcome(&review).unwrap(),
+        completed(turn, "Reviewed.")
+    );
+    session.close().await.unwrap();
+    assert!(calls.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn a_review_during_a_required_question_is_admitted_once_without_resolving_it() {
     for activation in [Activation::Wake, Activation::Enqueue] {
         let root = tempfile::tempdir().unwrap();
         let (mut options, mut calls) = options(&root);
-        options.delegation_activation = activation;
+        options.background_activation = activation;
         let session =
             Session::open(options.with_harness("main", Arc::new(ConfirmAnswer::default())))
                 .await

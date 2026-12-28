@@ -1201,6 +1201,98 @@ async fn restart_after_reply(server: &mut TestServer, id: &str, reply: &Value) {
     *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
 }
 
+#[test]
+#[ignore = "subprocess fixture for the background Job capacity test"]
+fn capacity_gate() {
+    if std::path::Path::new("capacity-gate").exists() {
+        kuku::test_support::run_gated_tool(Duration::from_secs(20)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_job_waits_for_the_occupied_execution_slot() {
+    let mut provider = ControlledProvider::start().await;
+    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
+    let id = "job-capacity";
+    std::fs::write(server.workspace.path().join("capacity-gate"), "").unwrap();
+    start_work(&server, &mut provider, id)
+        .await
+        .reply(mock_provider::tool_response(
+            "run_command",
+            "launch",
+            json!({
+                "program":std::env::current_exe().unwrap(),
+                "args":["--ignored","--exact","capacity_gate","--nocapture"],
+                "title":"Wait for the capacity gate",
+                "background":true
+            }),
+        ));
+    provider.next().await.reply(text_response("Started."));
+    server
+        .wait_for_snapshot(id, "main", |view| {
+            view["agent"]["status"] == "idle" && view["agent"]["running_jobs"] == 1
+        })
+        .await;
+
+    let occupied = start_work(&server, &mut provider, "occupied").await;
+    std::fs::write(server.workspace.path().join("release-tool"), "").unwrap();
+    let queued = server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["running_jobs"] == 0)
+        .await;
+    assert_eq!("idle", queued["agent"]["status"]);
+    assert_eq!(1, queued["agent"]["pending_inputs"]);
+    assert_eq!(1, operations(&server, id, "execution_started"));
+    assert_execution_limit(
+        &server,
+        id,
+        json!({"type":"advance","command_id":"advance"}),
+    )
+    .await;
+    provider.assert_idle();
+
+    finish_work(&server, "occupied", occupied).await;
+    let resumed = provider.next().await;
+    assert!(
+        resumed.request["messages"]
+            .to_string()
+            .contains("Job job-1 (run_command): Completed")
+    );
+    finish_work(&server, id, resumed).await;
+    assert_eq!(2, operations(&server, id, "execution_started"));
+    provider.assert_idle();
+}
+
+#[tokio::test]
+async fn a_queued_retry_behind_an_oversized_input_returns_its_original_receipt() {
+    let mut provider = ControlledProvider::start().await;
+    let config = mock_provider::make_test_config(provider.port());
+    let server = TestServer::start(config.clone()).await;
+    let id = "reduced-limit";
+    let mut options = SessionOptions::new(server.workspace.path(), server.home.path(), config);
+    options.session_id = Some(id.into());
+    let size = options.limits.max_input_bytes + 1;
+    options.limits.max_input_bytes = size;
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    session
+        .send(Input {
+            activation: Activation::Enqueue,
+            ..Input::new("large", "main", "x".repeat(size))
+        })
+        .unwrap();
+    session.close().await.unwrap();
+
+    let send = json!({"type":"send","command_id":"later","text":"still queued"});
+    let queued = server.submit(id, send.clone()).await;
+    assert_eq!("queued", queued["status"]);
+    assert_replays(&server, id, send, queued, ("text", json!("different"))).await;
+    assert_eq!(0, operations(&server, id, "execution_started"));
+    provider.assert_idle();
+}
+
 #[tokio::test]
 async fn next_turn_send_cannot_wake_a_recovered_question_reply_at_capacity() {
     let mut provider = ControlledProvider::start().await;

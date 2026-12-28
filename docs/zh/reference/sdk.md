@@ -65,13 +65,16 @@ Turn 仍在等待时，重复调用 `wait_for_input` 会再次返回 `Waiting`�
 
 回执始终对应首次接纳该输入的 Turn。多条输入可以共享同一轮的结果。后续 Turn 成功也不会覆盖之前的中断。[回执测试](../../../crates/kuku/tests/session_receipts.rs)
 
+中断后重试时，Harness 第一次决定下一步就能看到已经接纳的输入和回信。比如审查结果已经到了，就能直接用，无需再次委派。后来排队的新消息仍按各自的投递时机处理。
+
 ## 选择下一步动作
 
 在满足 `Debug + Send + Sync` 的类型上实现 `Harness`。其中 `next(&self, turn: &Turn<'_>)` 返回 `kuku::Result<Action>`。回调在 Session 锁外执行，等待恢复后可能再次进入，应保持简短且无副作用。
 
 `Turn` 提供 Agent 地址 `agent`、本轮编号 `id` 和可选的候选答复 `candidate`。根据你的策略，选读需要的记录。
 
-- `turn.inputs()?` 按接纳顺序返回本轮输入。
+- `turn.inputs()?` 按接纳顺序返回本轮的 `InputWithValues`。从 `input` 读取消息，从 `values` 取得随消息附带的输出引用。
+- `turn.first_pending_delegation()?` 返回最早一笔尚未收到答复的委派回执，无需复制回信正文。
 - `turn.delegations()?` 按派发顺序列出委派。请求回执里有接收者和请求编号。回信被接纳后，`reply` 里有状态、正文和保留输出的引用。
 - `turn.last_batch()?` 按提议顺序列出最近一批已完成的工具调用。可以只检查 `status`，也可以用 `call.result()?` 读取日志里的单项结果。
 - `turn.events()?` 适合逐条核对本轮事件。如果从本轮接纳输入起的日志跨度超过 16 MiB，读取会失败。这段跨度也计入其他 Agent 写入的记录。
@@ -79,7 +82,7 @@ Turn 仍在等待时，重复调用 `wait_for_input` 会再次返回 `Waiting`�
 | 动作 | 请求运行时执行的操作 |
 |---|---|
 | `Action::Model` | 接纳符合条件的输入，准备一个模型 Step。 |
-| `Action::Delegate { to, task }` | 通过受授权检查的 `delegate` 工具向已有 Agent 分派工作。 |
+| `Action::Delegate { to, task, values }` | 向已有 Agent 分派工作并转交选中的输出引用。`delegate` 工具会检查权限。 |
 | `Action::WaitFor(request)` | 接纳已到达的结果，或等待指定的未结委派。 |
 | `Action::Deliver(text)` | 提交候选答复，由运行时检查必需的用户决定后结算。 |
 
@@ -109,7 +112,11 @@ impl Harness for Coordinator {
         let [task] = inputs.as_slice() else {
             return Ok(Action::Deliver("Send one task at a time.".into()));
         };
-        Ok(Action::Delegate { to: "reviewer".into(), task: task.text.clone() })
+        Ok(Action::Delegate {
+            to: "reviewer".into(),
+            task: task.input.text.clone(),
+            values: task.values.clone(),
+        })
     }
 }
 
@@ -119,7 +126,7 @@ async fn run(session: &Session) -> kuku::Result<InputOutcome> {
     session.create_agent("create-main", "main", main)?;
     session.create_agent("create-reviewer", "reviewer", reviewer)?;
     let input = Input::new("review", "main", "Review 10 / n in Rust when n is zero.");
-    let receipt = session.send(input)?;
+    let receipt: Receipt = session.send(input)?;
     let outcome = session.wait_for_input(&receipt).await?;
     if matches!(outcome, InputOutcome::Waiting { .. }) {
         session.wait_for_agent("reviewer").await?;
@@ -219,7 +226,7 @@ async fn respond(
 | `active_execution_groups()` | 按委派关系列出仍有成员在执行的各组 Agent 地址。排在其他任务之后的委派不会加入当前任务所在的组。 |
 | `advance_needs_capacity(address)` | 预估显式推进是否需要执行名额。这个判断不授予任何操作权限。 |
 | `input_retry_needs_capacity(&receipt)` | 核对原输入后，判断重发是否可能唤醒 Agent。返回 `false` 时，宿主可直接返回原回执。 |
-| `pending_wakes()` | 查看可以继续处理的答复、超时决定和匹配的委派结果。每个 Agent 至多返回一个 `Receipt`。 |
+| `pending_wakes()` | 查看可以唤醒 Agent 的答复、超时决定、委派结果和 Job 完成通知。每个 Agent 至多返回一个 `Receipt`。 |
 | `wake_input(&receipt)` | 复核入箱记录并激活对应 Agent。回执失效或 Agent 当前无法运行时返回 `false` |
 | `manage_memory(command_id, address, action).await` | 提交 `kuku::memory::MemoryAction`，取得持久回执 |
 | `cancel(address).await` / `close().await` | 等待所属清理与持久结算 |
@@ -232,7 +239,7 @@ async fn respond(
 
 答复入箱后，进程可能在执行前退出。重开 Session 时，查看 `AgentView.pending_wakes` 或调用 `pending_wakes()`。为就绪的 Agent 取得执行名额后，调用 `wake_input(&receipt)`。它会复核回执、等待条件和权限，不会绕过 Job 审阅、重启已停止或已中断的工作，也不会重复投递。
 
-默认情况下，委派结果返回时会唤醒在本次打开期间等待它的 Agent。需要分配执行名额的宿主，可以把 `SessionOptions.delegation_activation` 设为 `Activation::Enqueue`，通过同一条唤醒队列处理这些回执。服务端采用这种方式。
+默认情况下，匹配的委派回信和 Job 完成通知可以唤醒符合条件的 Agent。宿主限制并发执行数时，设置 `SessionOptions.background_activation` 为 `Activation::Enqueue`，拿到执行名额后再调用 `wake_input`。服务端就是这样做的。某个 Agent 因输入超限无法推进时，其他 Agent 仍可正常唤醒。
 
 设 `SessionOptions.allow_memory_writes = true` 后，`main` 的工具配置可以启用 [`update_memory`](tools.md#update_memory)。默认值为 `false`。该工具受权限模式、宿主授权和项目策略约束。用 `AgentSnapshot.memory` 读取已提供的文档、近期改动和项目模式。用 `Session::read_memory_documents(data_dir, workspace, &agent)` 读取磁盘上的当前文档，用 `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` 读取当前策略。用户通过 `manage_memory` 管理笔记时，`Edit` 与 `SetMode` 均须传入读取文档时的工作区。使用该快照的 `agent.config.workspace`，未设置时使用 Session 工作区的规范绝对路径。`Edit` 还需传入文档版本。`Accept`、`Reject` 和 `Undo` 使用稳定的变更 ID。[协议字段](server-api.md#memory-操作)
 
@@ -360,6 +367,8 @@ options.tools.extend(server.tools().await?);
 
 ## 命名值
 
+调小输入限额后重开会话，用同一命令 ID 重发相同内容仍可取回原回执。队列里的输入超限时，`advance` 会指出哪条输入受阻。可以替换或撤回它，也可以调大限额后重开。
+
 把指令留在 `Input.text`。直接输入超过 `RuntimeLimits.max_input_bytes` 会失败。要发送大文件，请把已授权、可读的 `std::fs::File` 交给 `Session::save_named_file`，再按引用发送快照。在首个程序中为 `main` 设置 `tools: Some(vec!["read_output".into()])`，把发送问候的语句换成以下代码。
 
 ```rust
@@ -401,7 +410,7 @@ cargo run -p kuku --example session_task -- \
 
 `RuntimeLimits.workspace_io` 配置直接工具和 `run_js` 宿主动作共用的文件额度。每次操作获得自己的额度。需要共用 worker 和宿主动作容量的 Session 可使用同一 `WorkspaceExecutionHost` 的克隆。宿主容量独立于 Session 或 Agent 数量配置。
 
-原生文件 I/O 须在 30 秒内开始。开始后有独立的 30 秒协作取消期限，超过期限后仍需等待工作线程确认结果。保留输出读取或搜索的 10 秒期限包含排队。两类操作各有独立于命令的有界容量。
+等待审批不占用 I/O 时限。直调和脚本中的文件操作共用同一规则，等待名额和工作线程合计最多 30 秒。开始后另有 30 秒协作取消期限，超时仍要等工作线程确认结果。读取或搜索保留输出的 10 秒时限包含排队。两类操作的名额都独立于命令。
 
 | 工作区 I/O 额度 | 默认值 | 适用范围 |
 | --- | ---: | --- |

@@ -247,10 +247,11 @@ pub struct SessionOptions {
     pub tools: Vec<Arc<dyn crate::ToolAdapter>>,
     /// Host-supplied behavior for specific Agent addresses on this open.
     pub harnesses: std::collections::BTreeMap<String, Arc<dyn crate::Harness>>,
-    /// Whether a matching result wakes an Agent that began waiting on this open.
-    /// Defaults to [`Activation::Wake`]. Use [`Activation::Enqueue`] to reserve
-    /// capacity before activating the waiting Agent through `Session::wake_input`.
-    pub delegation_activation: Activation,
+    /// Whether Job completions and matching delegation results may start a worker.
+    /// Defaults to [`Activation::Wake`]. Hosts using [`Activation::Enqueue`] reserve
+    /// capacity for `Session::pending_wakes` before calling `Session::wake_input`.
+    /// An active worker can still consume these results at its next boundary.
+    pub background_activation: Activation,
 }
 
 impl SessionOptions {
@@ -298,7 +299,7 @@ impl SessionOptions {
             provider_trace: crate::ProviderTraceMode::Auto,
             tools: Vec::new(),
             harnesses: Default::default(),
-            delegation_activation: Activation::Wake,
+            background_activation: Activation::Wake,
         }
     }
 }
@@ -1185,8 +1186,9 @@ pub struct AgentView {
     pub cursor: u64,
     /// Selected agent's retractable deliveries in receipt order.
     pub pending_inputs: Vec<PendingInput>,
-    /// Queued question resolutions and matching delegation results ready to run.
+    /// Queued question resolutions, matching delegation results and Job completions.
     /// Includes at most one receipt per Agent across this Session.
+    /// Offline views use the default input byte limit and have no external Harness bindings.
     pub pending_wakes: Vec<Receipt>,
 }
 

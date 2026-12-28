@@ -10,12 +10,12 @@ use super::record::{AgentState, Record, State, timestamp};
 use super::turns::TurnProgress;
 use super::usage::UnfinishedSummary;
 use super::{
-    Activation, AgentStatus, Input, InputSource, InputStatus, InputTiming, Receipt, Session,
-    Worker, ensure_open,
+    Activation, AgentStatus, Input, InputSource, InputStatus, Receipt, Session, Worker, ensure_open,
 };
 
 pub(super) enum Trigger<'a> {
-    Wake,
+    // A control operation released the worker or cleared a blocker.
+    Released,
     Delivery(&'a Receipt),
     Advance,
 }
@@ -53,18 +53,17 @@ impl AgentState {
                 let Some(wait) = &self.waiting_for else {
                     return false;
                 };
-                let admits = |input: &Input| {
-                    input.timing == InputTiming::NextStep && wait.admits(&input.source)
-                };
                 // A delivery can only wake its own wait. Another queued reply
                 // may still be waiting for the host to reserve capacity.
                 self.snapshot.permission.is_none()
                     && match trigger {
-                        Trigger::Delivery(receipt) => self.queued_wake(receipt).is_some_and(admits),
-                        Trigger::Wake | Trigger::Advance => self.inbox.iter().any(|entry| {
+                        Trigger::Delivery(receipt) => self
+                            .queued_wake(receipt)
+                            .is_some_and(|input| wait.accepts(input)),
+                        Trigger::Released | Trigger::Advance => self.inbox.iter().any(|entry| {
                             (matches!(trigger, Trigger::Advance)
                                 || entry.input.activation == Activation::Wake)
-                                && admits(&entry.input)
+                                && wait.accepts(&entry.input)
                         }),
                     }
             }
@@ -86,7 +85,7 @@ impl Session {
     }
 
     pub(super) fn schedule_locked(&self, state: &mut State, address: &str) -> Result<()> {
-        self.start_ready(state, address, Trigger::Wake)
+        self.start_ready(state, address, Trigger::Released)
     }
 
     /// Whether retrying this delivery may start a worker. Verify the original
@@ -94,11 +93,14 @@ impl Session {
     pub fn input_retry_needs_capacity(&self, receipt: &Receipt) -> Result<bool> {
         let state = self.inner.state.lock().unwrap();
         let agent = state.agent(&receipt.agent)?;
-        Ok(
-            state.input_status(&receipt.agent, &receipt.command_id)? == InputStatus::Queued
-                && (agent.resumes_on_delivery(receipt, false)
-                    || self.ready_to_start(&state, agent, Trigger::Delivery(receipt))),
-        )
+        let ready = state.input_status(&receipt.agent, &receipt.command_id)? == InputStatus::Queued
+            && (agent.resumes_on_delivery(receipt, false)
+                || self.ready_to_start(&state, agent, Trigger::Delivery(receipt)));
+        // The receipt is already durable. A blocked queue needs no execution slot.
+        Ok(ready
+            && agent
+                .blocked_input(&state, &self.inner.options.limits)
+                .is_none())
     }
 
     /// Whether an explicit advance may start a worker, assuming the caller
@@ -106,14 +108,31 @@ impl Session {
     /// This is a scheduling hint. Advance rechecks all admission conditions.
     pub fn advance_needs_capacity(&self, address: &str) -> Result<bool> {
         let state = self.inner.state.lock().unwrap();
+        self.check_advance(&state, address)
+    }
+
+    pub(super) fn check_advance(&self, state: &State, address: &str) -> Result<bool> {
         let agent = state.agent(address)?;
-        Ok(agent.active_epoch.is_none()
+        let ready = agent.active_epoch.is_none()
             && match agent.snapshot.status {
                 AgentStatus::Interrupted | AgentStatus::Stopped => {
                     !agent.inbox.is_empty() || agent.continuing_turn()
                 }
-                _ => agent.ready(&state, Trigger::Advance),
-            })
+                _ => agent.ready(state, Trigger::Advance),
+            };
+        if ready && agent.snapshot.job_needing_review().is_none() {
+            self.check_next_input(state, agent)?;
+        }
+        Ok(ready)
+    }
+
+    // A blocked next Turn cannot undo the delivery or settlement that woke it.
+    fn can_activate(&self, state: &mut State, address: &str) -> Result<bool> {
+        if let Err(error) = self.check_next_input(state, state.agent(address)?) {
+            state.agent_mut(address)?.snapshot.last_error = Some(error.to_string());
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn ready_to_start(&self, state: &State, agent: &AgentState, trigger: Trigger<'_>) -> bool {
@@ -137,7 +156,7 @@ impl Session {
         ensure_open(state)?;
         self.ensure_journal_healthy()?;
         let agent = state.agent(address)?;
-        if !self.ready_to_start(state, agent, trigger) {
+        if !self.ready_to_start(state, agent, trigger) || !self.can_activate(state, address)? {
             return Ok(());
         }
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -317,6 +336,7 @@ impl Session {
                     .inbox
                     .iter()
                     .any(|entry| entry.input.activation == Activation::Wake)
+                || !self.can_activate(&mut state, address)?
             {
                 state.agent_mut(address)?.active_epoch = None;
                 return Ok(());

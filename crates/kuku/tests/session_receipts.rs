@@ -70,11 +70,19 @@ impl ModelAdapter for Fixture {
 }
 
 async fn open(root: &tempfile::TempDir) -> (Session, mpsc::Receiver<Call>) {
+    open_with_limit(root, kuku::RuntimeLimits::default().max_input_bytes).await
+}
+
+async fn open_with_limit(
+    root: &tempfile::TempDir,
+    limit: usize,
+) -> (Session, mpsc::Receiver<Call>) {
     let (requests, calls) = mpsc::channel(1);
     let fixture = Arc::new(Fixture(requests));
     let mut options =
         SessionOptions::new(root.path(), root.path().join("data"), common::test_config());
     options.session_id = Some("input-receipts".into());
+    options.limits.max_input_bytes = limit;
     options.model_adapter = Some(fixture.clone());
     options.authorizer = fixture;
     let session = Session::open(options).await.unwrap();
@@ -230,6 +238,99 @@ async fn approval_reopen_joins_steering_and_keeps_the_next_turn_separate() {
     }
     assert_eq!(wait(&session, &queued).await, result);
     assert!(calls.try_recv().is_err());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn smaller_reopen_limit_keeps_the_blocked_head_editable_without_starting_a_worker() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, _) = open(&root).await;
+    let original = session
+        .send(Input {
+            activation: Activation::Enqueue,
+            ..Input::new("oversized", "main", "x".repeat(1024))
+        })
+        .unwrap();
+    let extra = session
+        .send(Input {
+            activation: Activation::Enqueue,
+            ..Input::new("extra", "main", "y".repeat(256))
+        })
+        .unwrap();
+    session.close().await.unwrap();
+
+    let (session, mut calls) = open_with_limit(&root, 128).await;
+    let later = session
+        .send(Input::new("later", "main", "also queued"))
+        .unwrap();
+    let error = session.advance("main").unwrap_err().to_string();
+    assert!(
+        error.contains("oversized") && error.contains("128"),
+        "{error}"
+    );
+    assert_eq!(
+        session.agent("main").unwrap().last_error.as_ref(),
+        Some(&error)
+    );
+    assert!(!session.input_retry_needs_capacity(&later).unwrap());
+    assert_eq!(
+        session
+            .send(Input::new("later", "main", "also queued"))
+            .unwrap(),
+        later
+    );
+    assert_eq!(
+        session
+            .send(Input {
+                activation: Activation::Enqueue,
+                ..Input::new("oversized", "main", "x".repeat(1024))
+            })
+            .unwrap(),
+        original
+    );
+    assert_eq!(
+        session
+            .advance_needs_capacity("main")
+            .unwrap_err()
+            .to_string(),
+        error
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            session
+                .advance_command("advance", "main")
+                .unwrap_err()
+                .to_string(),
+            error
+        );
+    }
+    assert!(session.receipt("advance").unwrap().is_none());
+    assert!(session.active_executions().is_empty());
+    assert!(session.events(later.event_id, 16).unwrap().is_empty());
+    assert_eq!(
+        session.input_outcome(&original).unwrap(),
+        InputOutcome::Queued
+    );
+    assert_eq!(session.input_outcome(&later).unwrap(), InputOutcome::Queued);
+    assert!(calls.try_recv().is_err());
+
+    let updated = session
+        .replace_queued("edited", "main", "oversized", "shorter", &InputSource::User)
+        .unwrap();
+    assert_eq!(wait(&session, &original).await, InputOutcome::Withdrawn);
+    session.withdraw_input("withdraw", "main", "extra").unwrap();
+    assert_eq!(wait(&session, &extra).await, InputOutcome::Withdrawn);
+    session.advance_command("advance", "main").unwrap();
+    let (request, reply) = next(&mut calls).await;
+    let body = request.body.to_string();
+    assert!(body.contains("shorter") && body.contains("also queued"));
+    reply.send(Reply::Answer("done")).unwrap();
+    for receipt in [&updated, &later] {
+        assert_eq!(
+            wait(&session, receipt).await,
+            completed(request.turn, "done")
+        );
+    }
     session.close().await.unwrap();
 }
 

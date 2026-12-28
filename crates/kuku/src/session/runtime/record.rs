@@ -46,11 +46,14 @@ pub(super) struct InterruptedExecution {
     pub(super) usage: UsageTotals,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct InputWithValues {
-    pub(super) input: Input,
+/// A delivered input and the output references selected for its recipient.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputWithValues {
+    /// The message, including its origin and delivery identity.
+    pub input: Input,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) values: Vec<OutputReference>,
+    /// Captured outputs shared with this input, in selection order.
+    pub values: Vec<OutputReference>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,7 +394,7 @@ pub(super) struct AgentState {
     #[serde(skip)]
     pub(super) tool_io: HashMap<String, crate::query::ToolIoPhase>,
     pub(super) permission_reply: Option<(String, bool)>,
-    pub(super) submitted_batch_turn: Option<u64>,
+    pub(super) batch: Option<super::recovery::Batch>,
     #[serde(skip)]
     pub(super) active_epoch: Option<u64>,
     pub(super) stopped_at: Option<u64>,
@@ -409,8 +412,7 @@ impl AgentState {
     pub(super) fn has_resumable_batch(&self) -> bool {
         self.continuing_turn()
             && self.stopped_at.is_none()
-            && self.submitted_batch_turn.is_some()
-            && self.submitted_batch_turn == self.snapshot.turn
+            && matches!(self.batch, Some(super::recovery::Batch::Submitted(turn)) if self.snapshot.turn == Some(turn))
     }
 
     /// Work that can continue on explicit advance even with an empty inbox.
@@ -711,7 +713,7 @@ impl State {
                         reply_preview: None,
                         tool_io: HashMap::new(),
                         permission_reply: None,
-                        submitted_batch_turn: None,
+                        batch: None,
                         active_epoch: None,
                         stopped_at: None,
                         continue_queued: false,
@@ -1092,7 +1094,7 @@ impl State {
                 }
                 agent.snapshot.permission = None;
                 agent.permission_reply = None;
-                agent.submitted_batch_turn = None;
+                agent.batch = None;
             }
             Record::AgentStopped {
                 address,
@@ -1119,7 +1121,10 @@ impl State {
                 agent.snapshot.questions.clear();
                 let mut withdrawn = Vec::new();
                 agent.inbox.retain(|entry| {
-                    if entry.input.source.is_question_resolution() {
+                    // A retry may be queued but not yet readmitted. Its earlier
+                    // answers are part of that task, not pending resolutions.
+                    if entry.accepted_turn.is_none() && entry.input.source.is_question_resolution()
+                    {
                         withdrawn.push(entry.input.command_id.clone());
                         return false;
                     }
@@ -1128,7 +1133,7 @@ impl State {
                 agent.update_inbox();
                 agent.snapshot.permission = None;
                 agent.permission_reply = None;
-                agent.submitted_batch_turn = None;
+                agent.batch = None;
                 agent.stopped_at = Some(event_id);
                 agent.continue_queued = mode == StopMode::Interrupt;
                 for id in withdrawn {
@@ -1163,7 +1168,9 @@ impl State {
                         {
                             let mut retired = Vec::new();
                             agent.inbox.retain(|entry| {
-                                if matches!(entry.input.source, InputSource::Result { .. }) {
+                                if entry.accepted_turn.is_none()
+                                    && matches!(entry.input.source, InputSource::Result { .. })
+                                {
                                     retired.push(entry.input.command_id.clone());
                                     return false;
                                 }
@@ -1193,6 +1200,7 @@ impl State {
                 }
             }
             Record::PermissionWaiting { address, request } => {
+                self.validate_permission(&address, &request)?;
                 let agent = self.agent_mut(&address)?;
                 agent.reply_preview = None;
                 agent.snapshot.status = AgentStatus::Waiting;
@@ -1206,6 +1214,18 @@ impl State {
                 request_id,
                 allow,
             } => {
+                let agent = self.agent(&address)?;
+                if agent
+                    .snapshot
+                    .permission
+                    .as_ref()
+                    .is_none_or(|request| request.id != request_id)
+                    || agent.permission_reply.is_some()
+                {
+                    return Err(Error::InvalidEventStream(format!(
+                        "reply does not match a pending approval: {request_id}"
+                    )));
+                }
                 self.remember(command_id, fingerprint, event_id, address.clone());
                 let agent = self.agent_mut(&address)?;
                 agent.permission_reply = Some((request_id, allow));
@@ -1319,7 +1339,7 @@ impl State {
                 agent.reply_preview = None;
                 agent.snapshot.permission = None;
                 agent.permission_reply = None;
-                agent.submitted_batch_turn = None;
+                agent.batch = None;
                 agent.snapshot.status = AgentStatus::Waiting;
                 agent.waiting_for = Some(InputWait::Question);
             }
@@ -1442,18 +1462,21 @@ impl State {
     }
 
     pub(super) fn snapshot(&self, address: &str) -> Result<AgentSnapshot> {
-        Ok(self.timed_snapshot(&self.agent(address)?.snapshot))
+        Ok(self.timed_snapshot(self.agent(address)?))
     }
 
     pub(super) fn snapshots(&self) -> Vec<AgentSnapshot> {
         self.agents
             .values()
-            .map(|agent| self.timed_snapshot(&agent.snapshot))
+            .map(|agent| self.timed_snapshot(agent))
             .collect()
     }
 
-    fn timed_snapshot(&self, current: &AgentSnapshot) -> AgentSnapshot {
-        let mut snapshot = current.clone();
+    fn timed_snapshot(&self, agent: &AgentState) -> AgentSnapshot {
+        let mut snapshot = agent.snapshot.clone();
+        if agent.pending_permission().is_none() {
+            snapshot.permission = None;
+        }
         self.turns.time_snapshot(&mut snapshot);
         snapshot.running_jobs = self.jobs.running_count(&snapshot.address);
         snapshot

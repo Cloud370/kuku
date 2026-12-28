@@ -41,6 +41,16 @@ pub(super) struct ScriptWaiter {
     reply: oneshot::Sender<bool>,
 }
 
+impl AgentState {
+    // Recovery keeps the request bound to its reply until the action settles.
+    pub(super) fn pending_permission(&self) -> Option<&PermissionRequest> {
+        self.snapshot
+            .permission
+            .as_ref()
+            .filter(|_| self.permission_reply.is_none())
+    }
+}
+
 impl ScriptOwner {
     fn should_yield(&self, agent: &AgentState) -> bool {
         if !self.detached.load(Ordering::Acquire)
@@ -152,7 +162,9 @@ impl Session {
     fn recover_paused_script(&self, turn: u64, agent: &str, id: &str) -> Result<()> {
         let mut actions = BTreeMap::new();
         let mut workspace = None;
+        let mut stop_source = None;
         EventStore::visit_after_path(self.events_path(), turn.saturating_sub(1), |event| {
+            stop_source = stop_source.or_else(|| event.payload.explicit_stop(agent, turn));
             let EventPayload::Unknown(value) = &event.payload else {
                 return Ok(());
             };
@@ -198,7 +210,7 @@ impl Session {
         let facts = WorkspaceScriptFacts::recovered(actions)?;
         outcome.faults.cleanup_incomplete = facts.cleanup_incomplete;
         outcome.structured = Some(serde_json::to_value(facts)?);
-        let result = super::controls::cancelled_tool_result(agent, turn, id, outcome, None)?;
+        let result = super::controls::cancelled_tool_result(agent, turn, id, outcome, stop_source)?;
         let mut state = self.inner.state.lock().unwrap();
         self.ensure_journal_healthy()?;
         self.append_execution_fact(&mut state, result).map(drop)
@@ -210,13 +222,7 @@ impl Session {
         state
             .agents
             .values()
-            .filter_map(|agent| {
-                agent
-                    .snapshot
-                    .permission
-                    .as_ref()
-                    .filter(|_| agent.permission_reply.is_none())
-            })
+            .filter_map(AgentState::pending_permission)
             .chain(state.script_permissions.values())
             .cloned()
             .collect()

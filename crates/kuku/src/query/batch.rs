@@ -38,7 +38,7 @@ impl ToolBatch {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Origin {
+pub(crate) enum Origin {
     #[default]
     Model,
     Harness,

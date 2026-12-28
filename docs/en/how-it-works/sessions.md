@@ -37,7 +37,7 @@ Each successful [delegation](../reference/tools.md#session-coordination-tools) g
 
 `WaitFor(request)` selects that request's result, even if several reviews went to the same Agent. A ready reply can be used immediately. Otherwise the sender waits without calling a model. The Harness can still respond to an ordinary `NextStep` message from a user, host or Agent, or to a resolved question. The review remains outstanding. Withdrawing the message before admission preserves the wait.
 
-An open request gets one [outcome](../reference/events.md#input-sources), even when the ordinary queue is full. Reopening restores pending requests and queued replies. If a Harness delivers before an optional review finishes, the late result stays in the reviewer's history. It cannot wake the sender or join an unrelated Turn.
+An open request gets one [outcome](../reference/events.md#input-sources), even when the ordinary queue is full. Reopening restores pending requests and queued replies. If the coordinator receives a review and then fails, a retry gives it both the task and that review before it decides what to do. If a Harness delivers before an optional review finishes, the late result stays in the reviewer's history. It cannot wake the sender or join an unrelated Turn.
 
 ## Background Jobs
 
@@ -46,7 +46,7 @@ A long command or script can return a [Job handle](../reference/tools.md#session
 The handle is the tool result. The owner gets the outcome separately, through its inbox, `wait_job` or `cancel_job`. No polling is needed. A Job keeps its original deadline across Turn completion and client disconnects.
 
 - Stopping one execution leaves detached Jobs running. `Session::cancel(agent)` also cancels that Agent's Jobs. Closing the Session cancels all live Jobs.
-- If the service stops during `wait_job`, reopening ends the wait. Check the Job separately for its outcome. An interrupted `cancel_job` can be settled only when the journal confirms that Job ended.
+- If the service stops during `wait_job` or `cancel_job`, reopening records the Job outcome before closing the interrupted call. A closed call does not prove that cancellation succeeded. Check the Job for its outcome and any required cleanup review.
 - After a process crash, check any Job marked `interrupted` before retrying. A stop request or process signal alone cannot tell you what completed.
 - If cleanup is unconfirmed, inspect the Job and review it explicitly before the Agent takes ordinary queued work or starts new side effects. Review preserves the cleanup record. A capture failure affects that Job. A failed journal commit stops new work across the Session.
 

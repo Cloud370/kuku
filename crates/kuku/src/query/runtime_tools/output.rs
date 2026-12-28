@@ -2,12 +2,13 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::query::types::ToolCall;
+use crate::query::adapters::View;
 use crate::session::runtime::{OutputSelector, ToolIoObserver};
 use crate::tool::builtin::run_command::output::search::{
     DEFAULT_MATCHES, MAX_LITERAL_BYTES, MAX_MATCHES, OutputSearch,
 };
 use crate::tool::builtin::run_command::output::validate_output_id;
+use crate::tool::run_js::ScriptExecution;
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Error, MAX_VALUE_NAME_BYTES, OutputRead, OutputStream, Result, Session};
 
@@ -66,52 +67,86 @@ fn definition_with_bounds(bounds: PageBounds) -> ToolDefinition {
     }
 }
 
-pub(super) async fn execute_tool(
+fn page_bounds(view: View) -> PageBounds {
+    match view {
+        View::Model => MODEL_BOUNDS,
+        View::Script { inline_bytes } => PageBounds {
+            result: inline_bytes,
+            ..LOCAL_BOUNDS
+        },
+    }
+}
+
+pub(in crate::query) enum Reader {
+    Model(Option<Arc<ToolIoObserver>>),
+    Script(Arc<ScriptExecution>),
+}
+
+pub(in crate::query) async fn execute_tool(
     session: Session,
     agent: &str,
-    call: &ToolCall,
-    observer: Option<Arc<ToolIoObserver>>,
-    timeout: Duration,
+    name: &str,
+    args: Value,
+    reader: Reader,
 ) -> Result<ToolResultEnvelope> {
+    let limits = &session.inner.options.limits;
+    let timeout = Duration::from_millis(limits.workspace_io.output_timeout_ms.get());
+    let view = match &reader {
+        Reader::Model(_) => View::Model,
+        Reader::Script(_) => View::Script {
+            inline_bytes: limits.workspace_script.host_bytes / 2,
+        },
+    };
     // A live command can hold a host permit for its entire lifetime.
     // Its retained output must remain readable while those permits are occupied.
     let permits = session.workspace_execution_host().output_reads();
-    let deadline = tokio::time::Instant::now() + timeout;
-    let permit = match tokio::time::timeout_at(
-        deadline,
-        ToolIoObserver::acquire(observer.as_deref(), permits),
-    )
-    .await
-    {
-        Ok(Some(permit)) => permit,
-        Ok(None) => {
-            return Err(Error::InvalidArgument(
-                "output lookup capacity closed".into(),
-            ));
-        }
-        Err(_) => return Ok(lookup_timeout()),
-    };
     let agent = agent.to_owned();
-    let args = call.args.clone();
-    let search = call.name == "search_output";
-    read_on_worker(observer, permit, deadline, move || {
+    let search = name == "search_output";
+    run_lookup(reader, permits, timeout, move |cancelled| {
         if search {
-            execute_search(&session, &agent, &args, MAX_SEARCH_RESULT_BYTES, || {
-                tokio::time::Instant::now() >= deadline
-            })
+            let limit = match view {
+                View::Model => MAX_SEARCH_RESULT_BYTES,
+                View::Script { inline_bytes } => inline_bytes,
+            };
+            execute_search(&session, &agent, &args, limit, cancelled)
         } else {
-            execute(&session, &agent, &args)
+            execute_with_bounds(&session, &agent, &args, page_bounds(view), cancelled)
         }
     })
     .await
 }
 
-pub(crate) async fn read_on_worker(
-    observer: Option<Arc<ToolIoObserver>>,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    deadline: tokio::time::Instant,
-    read: impl FnOnce() -> Result<ToolResultEnvelope> + Send + 'static,
+async fn run_lookup(
+    reader: Reader,
+    permits: Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+    lookup: impl FnOnce(&dyn Fn() -> bool) -> Result<ToolResultEnvelope> + Send + 'static,
 ) -> Result<ToolResultEnvelope> {
+    let (observer, script) = match reader {
+        Reader::Model(observer) => (observer, None),
+        Reader::Script(execution) => (None, Some(execution)),
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let stop = async {
+        if let Some(execution) = &script {
+            tokio::select! {
+                biased;
+                _ = execution.cancelled() => return ToolResultEnvelope::cancelled("output lookup cancelled"),
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        } else {
+            tokio::time::sleep_until(deadline).await;
+        }
+        lookup_timeout()
+    };
+    tokio::pin!(stop);
+    let permit = tokio::select! {
+        biased;
+        result = &mut stop => return Ok(result),
+        permit = ToolIoObserver::acquire(observer.as_deref(), permits) =>
+            permit.ok_or_else(|| Error::InvalidArgument("output lookup capacity closed".into()))?,
+    };
+    let check = script.clone();
     let mut worker = ToolIoObserver::spawn(observer.clone(), permit, move |observer| {
         if tokio::time::Instant::now() >= deadline {
             return Ok(lookup_timeout());
@@ -119,50 +154,44 @@ pub(crate) async fn read_on_worker(
         if let Some(observer) = observer {
             observer.executing();
         }
-        read()
+        let cancelled = || {
+            check
+                .as_ref()
+                .is_some_and(|execution| execution.is_cancelled())
+        };
+        if cancelled() {
+            return Ok(ToolResultEnvelope::cancelled("output lookup cancelled"));
+        }
+        let result = lookup(&|| cancelled() || tokio::time::Instant::now() >= deadline);
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(lookup_timeout());
+        }
+        result
     });
-    let result = tokio::time::timeout_at(deadline, &mut worker).await;
+    let result = tokio::select! {
+        biased;
+        result = stop => {
+            // Abort queued reads. A running read has no effects to settle and
+            // keeps its own permit until the blocking closure actually exits.
+            worker.abort();
+            Ok(result)
+        }
+        result = &mut worker => result.unwrap_or_else(|error| Err(Error::InvalidEventStream(error.to_string()))),
+    };
     if let Some(observer) = observer {
         observer.finish();
     }
-    match result {
-        Ok(result) => result.map_err(|error| Error::InvalidEventStream(error.to_string()))?,
-        Err(_) => {
-            worker.abort();
-            Ok(lookup_timeout())
-        }
-    }
+    result
 }
 
-pub(crate) fn lookup_timeout() -> ToolResultEnvelope {
+fn lookup_timeout() -> ToolResultEnvelope {
     ToolResultEnvelope::error(
         "retained output lookup timed out",
         "No output page was returned before the read deadline.",
     )
 }
 
-pub(crate) fn execute(session: &Session, agent: &str, args: &Value) -> Result<ToolResultEnvelope> {
-    execute_with_bounds(session, agent, args, MODEL_BOUNDS)
-}
-
-pub(crate) fn execute_local(
-    session: &Session,
-    agent: &str,
-    args: &Value,
-    max_json_result_bytes: usize,
-) -> Result<ToolResultEnvelope> {
-    execute_with_bounds(
-        session,
-        agent,
-        args,
-        PageBounds {
-            result: max_json_result_bytes,
-            ..LOCAL_BOUNDS
-        },
-    )
-}
-
-pub(crate) fn execute_search(
+fn execute_search(
     session: &Session,
     agent: &str,
     args: &Value,
@@ -196,6 +225,7 @@ fn execute_with_bounds(
     agent: &str,
     args: &Value,
     bounds: PageBounds,
+    cancelled: impl Fn() -> bool,
 ) -> Result<ToolResultEnvelope> {
     let (mut selector, mut request) = request(args, bounds)?;
     let resolved;
@@ -204,6 +234,9 @@ fn execute_with_bounds(
         selector = OutputSelector::Id(&resolved);
     }
     loop {
+        if cancelled() {
+            return Ok(ToolResultEnvelope::cancelled("output lookup cancelled"));
+        }
         let chunk = session.read_selected_output(agent, selector, &request)?;
         let value = serde_json::to_value(&chunk)?;
         let content = serde_json::to_string(&value)?;
@@ -224,39 +257,19 @@ fn execute_with_bounds(
     }
 }
 
-pub(crate) fn prepare(session: &Session, agent: &str, turn: u64, args: &mut Value) -> Result<()> {
-    prepare_with_bounds(session, agent, turn, args, MODEL_BOUNDS)
-}
-
-pub(crate) fn prepare_local(
+pub(super) fn prepare(
     session: &Session,
     agent: &str,
     turn: u64,
+    name: &str,
     args: &mut Value,
+    view: View,
 ) -> Result<()> {
-    prepare_with_bounds(session, agent, turn, args, LOCAL_BOUNDS)
-}
-
-fn prepare_with_bounds(
-    session: &Session,
-    agent: &str,
-    turn: u64,
-    args: &mut Value,
-    bounds: PageBounds,
-) -> Result<()> {
-    let (selector, _) = request(args, bounds)?;
-    let pinned = pin_name(session, agent, turn, selector)?;
-    apply_pinned_name(args, pinned);
-    Ok(())
-}
-
-pub(crate) fn prepare_search(
-    session: &Session,
-    agent: &str,
-    turn: u64,
-    args: &mut Value,
-) -> Result<()> {
-    let (selector, _) = search_request(args)?;
+    let selector = if name == "search_output" {
+        search_request(args)?.0
+    } else {
+        request(args, page_bounds(view))?.0
+    };
     let pinned = pin_name(session, agent, turn, selector)?;
     apply_pinned_name(args, pinned);
     Ok(())
@@ -389,8 +402,16 @@ mod tests {
         DEFAULT_LOCAL_READ_BYTES, DEFAULT_READ_BYTES, LOCAL_BOUNDS, MAX_LOCAL_READ_BYTES,
         MAX_READ_BYTES, MAX_READ_RESULT_BYTES, MODEL_BOUNDS, definition, definition_local, request,
     };
-    use crate::query::types::ToolCall;
     use crate::session::runtime::OutputSelector;
+
+    fn readers() -> [super::Reader; 2] {
+        [
+            super::Reader::Model(None),
+            super::Reader::Script(std::sync::Arc::new(super::ScriptExecution::new(
+                Default::default(),
+            ))),
+        ]
+    }
 
     #[tokio::test]
     async fn retained_output_lookup_runs_while_all_command_permits_are_held() {
@@ -405,31 +426,66 @@ mod tests {
         session
             .create_agent("create", "main", Default::default())
             .unwrap();
-        let call = ToolCall {
-            id: "lookup".into(),
-            name: "read_output".into(),
-            args: json!({"id":"absent_fixture_output"}),
-            index: 0,
-        };
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            super::execute_tool(
-                session.clone(),
-                "main",
-                &call,
-                None,
-                std::time::Duration::from_secs(1),
-            ),
-        )
-        .await
-        .expect("the lookup waited on a command permit");
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("absent_fixture_output")
-        );
+        for reader in readers() {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                super::execute_tool(
+                    session.clone(),
+                    "main",
+                    "read_output",
+                    json!({"id":"absent_fixture_output"}),
+                    reader,
+                ),
+            )
+            .await
+            .expect("the lookup waited on a command permit");
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("absent_fixture_output")
+            );
+        }
         session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_script_lookup_releases_the_caller_but_not_the_running_read_permit() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+        let execution = Arc::new(super::ScriptExecution::new(Default::default()));
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (finished, stopped) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let lookup = tokio::spawn(super::run_lookup(
+            super::Reader::Script(execution.clone()),
+            capacity.clone(),
+            Duration::from_secs(10),
+            move |cancelled| {
+                started.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(5)).unwrap();
+                finished.send(cancelled()).unwrap();
+                Ok(super::ToolResultEnvelope::cancelled("read stopped"))
+            },
+        ));
+        entered.await.unwrap();
+        execution.stop();
+        let result = tokio::time::timeout(Duration::from_secs(2), lookup)
+            .await
+            .expect("the script waited for a read already in progress")
+            .unwrap()
+            .unwrap();
+        assert_eq!("cancelled", result.status);
+        assert!(!result.faults.cleanup_incomplete);
+        assert_eq!(0, capacity.available_permits());
+        release.send(()).unwrap();
+        assert!(stopped.await.unwrap());
+        let _permit = tokio::time::timeout(Duration::from_secs(2), capacity.acquire_owned())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -441,23 +497,20 @@ mod tests {
         let host = crate::WorkspaceExecutionHost::new(1, 1).unwrap();
         let _reader = host.output_reads().acquire_owned().await.unwrap();
         options.workspace_host = host;
+        options.limits.workspace_io.output_timeout_ms = std::num::NonZeroU64::new(20).unwrap();
         let session = crate::Session::open(options).await.unwrap();
-        let call = ToolCall {
-            id: "lookup".into(),
-            name: "read_output".into(),
-            args: json!({"id":"absent_fixture_output"}),
-            index: 0,
-        };
-        let result = super::execute_tool(
-            session.clone(),
-            "main",
-            &call,
-            None,
-            std::time::Duration::from_millis(20),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.summary, "retained output lookup timed out");
+        for reader in readers() {
+            let result = super::execute_tool(
+                session.clone(),
+                "main",
+                "read_output",
+                json!({"id":"absent_fixture_output"}),
+                reader,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.summary, "retained output lookup timed out");
+        }
         session.close().await.unwrap();
     }
 

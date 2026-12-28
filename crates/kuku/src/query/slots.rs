@@ -7,6 +7,7 @@ use crate::conversation::address::ConversationAddress;
 use crate::event::StoredEvent;
 use crate::session::runtime::{JobControl, ToolIoObserver};
 use crate::tool::ToolResultEnvelope;
+use crate::tool::builtin::run_command::CommandCapture;
 
 use super::job_slots::ForegroundJob;
 use super::types::{
@@ -94,8 +95,41 @@ pub(super) fn spawn_workspace_slot(
     }
 }
 
-// Claiming this gate is the last step before entering filesystem code. Once
-// claimed by the worker, its actual result settles the operation.
+// Capacity and the blocking pool share one queue budget. Script policy checks
+// and the dispatch receipt between those waits are not time spent in either queue.
+pub(super) struct WorkspaceIo {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    queue_remaining: std::time::Duration,
+}
+
+impl WorkspaceIo {
+    pub(super) async fn acquire(
+        capacity: Arc<tokio::sync::Semaphore>,
+        observer: Option<&ToolIoObserver>,
+        limits: crate::WorkspaceIoLimits,
+    ) -> Result<Self, ToolResultEnvelope> {
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(limits.queue_timeout_ms.get());
+        let permit = tokio::time::timeout_at(deadline, ToolIoObserver::acquire(observer, capacity))
+            .await
+            .map_err(|_| workspace_queue_timeout())?
+            .ok_or_else(|| {
+                ToolResultEnvelope::error(
+                    "workspace I/O capacity closed",
+                    "The operation did not start.",
+                )
+            })?;
+        let queue_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if queue_remaining.is_zero() {
+            return Err(workspace_queue_timeout());
+        }
+        Ok(Self {
+            permit,
+            queue_remaining,
+        })
+    }
+}
+
 async fn run_workspace_io(
     capacity: Arc<tokio::sync::Semaphore>,
     observer: Option<Arc<ToolIoObserver>>,
@@ -103,22 +137,38 @@ async fn run_workspace_io(
     limits: crate::WorkspaceIoLimits,
     operation: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> ToolResultEnvelope + Send + 'static,
 ) -> ToolResultEnvelope {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-    use tokio::time::{Instant, sleep_until, timeout_at};
-
-    let deadline = Instant::now() + Duration::from_millis(limits.queue_timeout_ms.get());
     let cancellation = cancel.notified();
     tokio::pin!(cancellation);
-    let permit = tokio::select! {
+    let io = tokio::select! {
         biased;
         _ = &mut cancellation => return ToolResultEnvelope::cancelled("workspace I/O cancelled before it started"),
-        permit = timeout_at(deadline, ToolIoObserver::acquire(observer.as_deref(), capacity)) => match permit {
-            Ok(Some(permit)) => permit,
-            Ok(None) => return ToolResultEnvelope::error("workspace I/O capacity closed", "The operation did not start."),
-            Err(_) => return workspace_queue_timeout(),
+        acquired = WorkspaceIo::acquire(capacity, observer.as_deref(), limits) => match acquired {
+            Ok(io) => io,
+            Err(result) => return result,
         }
     };
+    run_file_worker(io, observer, cancellation, limits, operation).await
+}
+
+// Claiming this gate is the last step before entering filesystem code. Once
+// claimed by the worker, its actual result settles the operation.
+pub(super) async fn run_file_worker(
+    io: WorkspaceIo,
+    observer: Option<Arc<ToolIoObserver>>,
+    cancellation: impl Future<Output = ()>,
+    limits: crate::WorkspaceIoLimits,
+    operation: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> ToolResultEnvelope + Send + 'static,
+) -> ToolResultEnvelope {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep_until};
+
+    let WorkspaceIo {
+        permit,
+        queue_remaining,
+    } = io;
+    let deadline = Instant::now() + queue_remaining;
+    tokio::pin!(cancellation);
     let claimed = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     let (claim, check) = (claimed.clone(), stopped.clone());
@@ -198,7 +248,7 @@ pub(super) fn spawn_command_slot(
     mut output: RetainedOutputSpec,
     capacity: crate::WorkspaceExecutionHost,
 ) -> ExecSlot {
-    use crate::tool::builtin::run_command::{CommandCapture, CommandCwd, run_command_to};
+    use crate::tool::builtin::run_command::{CommandCwd, run_command_to};
 
     let (job, completion) = ForegroundJob::start(pending, queued, Some(output.id.clone()));
     let execution = job.execution();
@@ -245,17 +295,11 @@ pub(super) fn spawn_command_slot(
             });
 
             let notify_started = || worker.admitted();
-            let capture =
-                CommandCapture::model(&output.dir, &output.id, output.limits, output.access)
-                    .with_process_limits(
-                        output.max_command_seconds,
-                        output.max_command_memory_bytes,
-                    )
-                    .with_admission(
-                        worker.admission_deadline(),
-                        &notify_started,
-                        worker.output_activity.clone(),
-                    );
+            let capture = output.command_capture(None).with_admission(
+                worker.admission_deadline(),
+                &notify_started,
+                worker.output_activity.clone(),
+            );
             let result = run_command_to(
                 &args,
                 CommandCwd::prepared(&workspace),
@@ -342,7 +386,15 @@ pub(super) struct RetainedOutputSpec {
 }
 
 impl RetainedOutputSpec {
-    fn keep_if_referenced(&mut self, result: &ToolResultEnvelope) {
+    pub(super) fn command_capture(&self, script_host_bytes: Option<usize>) -> CommandCapture<'_> {
+        match script_host_bytes {
+            Some(bytes) => CommandCapture::script(&self.dir, &self.id, self.limits, bytes),
+            None => CommandCapture::model(&self.dir, &self.id, self.limits, self.access),
+        }
+        .with_process_limits(self.max_command_seconds, self.max_command_memory_bytes)
+    }
+
+    pub(super) fn keep_if_referenced(&mut self, result: &ToolResultEnvelope) {
         if result
             .structured
             .as_ref()
@@ -415,7 +467,7 @@ mod tests {
         .await;
         assert_eq!(outcome.status, "ok");
 
-        let _io = host.workspace_io().acquire_owned().await.unwrap();
+        let held = host.workspace_io().acquire_owned().await.unwrap();
         let outcome = run_workspace_io(
             host.workspace_io(),
             None,
@@ -428,6 +480,56 @@ mod tests {
         )
         .await;
         assert_eq!(outcome.summary, "workspace I/O queue timed out");
+
+        // The blocking pool receives only the part not spent waiting for capacity.
+        let limits = crate::WorkspaceIoLimits::default();
+        let wait = std::time::Duration::from_millis(20);
+        let (admitted, waited) = tokio::join!(
+            biased;
+            WorkspaceIo::acquire(host.workspace_io(), None, limits),
+            async {
+                let started = tokio::time::Instant::now();
+                tokio::time::sleep(wait).await;
+                let waited = started.elapsed();
+                drop(held);
+                waited
+            }
+        );
+        let budget = std::time::Duration::from_millis(limits.queue_timeout_ms.get());
+        assert!(admitted.unwrap().queue_remaining <= budget - waited);
+    }
+
+    #[tokio::test]
+    async fn file_worker_holds_capacity_until_it_confirms_a_timeout() {
+        let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+        let limits = crate::WorkspaceIoLimits {
+            file_timeout_ms: std::num::NonZeroU64::new(20).unwrap(),
+            ..Default::default()
+        };
+        let io = WorkspaceIo::acquire(capacity.clone(), None, limits)
+            .await
+            .unwrap();
+        let (at_boundary, reached) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let task = tokio::spawn(run_file_worker(
+            io,
+            None,
+            std::future::pending(),
+            limits,
+            move |cancelled| {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                assert!(cancelled());
+                at_boundary.send(()).unwrap();
+                held.recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap();
+                ToolResultEnvelope::cancelled("confirmed")
+            },
+        ));
+        reached.await.unwrap();
+        assert_eq!(0, capacity.available_permits());
+        release.send(()).unwrap();
+        assert_eq!("workspace I/O timed out", task.await.unwrap().summary);
+        assert_eq!(1, capacity.available_permits());
     }
 
     #[test]

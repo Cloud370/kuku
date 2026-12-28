@@ -15,6 +15,16 @@ The [Agent loop](../how-it-works/agent-loop.md) separates policy from execution.
 
 The server and embedded Hosts use the same SDK. [Interactive clients](interactive-clients.md) can disconnect without stopping work. Model and tool I/O, Harness decisions and observer delivery run outside the writer's critical section.
 
+Keep each decision with the component that can verify it.
+
+- A delivery can wake only the work that accepts that delivery. The Host can explicitly advance queued work. If a changed limit prevents admission, keep the input available for replacement and tell the Host why.
+- A Host that manages execution capacity also schedules background Job completions and delegation results. An Agent blocked by a local limit cannot stall another Agent's wake or timer. Repeating a committed delivery returns its receipt even when the input cannot run under the current limits.
+- A Harness receives the output references admitted with each input. It can forward selected references through the same delegation and access checks as a model. Only the main Agent gets the default coordinator instructions. Explicit role instructions take precedence.
+- When retrying interrupted work, restore the admitted inputs and their replies before asking the Harness what to do. Later work keeps its own place in the queue. Live and reopened views show only unanswered approval requests.
+- A batch submission covers its own proposals. An approval covers the prepared action the user saw. Recovery checks both identities before resuming work.
+- Tool discovery describes the callable interface at the point of use. Direct calls and scripts share target preparation, resource admission and dispatch rules. Waiting for a person does not spend a file or output read's I/O budget.
+- The committed model request determines which results the model saw, both in a running Session and on reopen. Request limits alone do not change an admitted prefix. Provider-specific declarations are adapted before freezing a new prefix.
+
 The default Harness uses the same operations as application Harnesses. Both share [Prompt assets, context preparation and provider adaptation](prompt-assembly.md), native Skills, tools, JavaScript and Jobs. [Package discovery](extension-runtime.md) contributes Skills only. The default guidance covers coding, Shell, scripting and verification. Code and Personal can share it. A long-lived assistant can route work among Agents while preserving the original Session, Agent and request for every reply.
 
 ## Decision boundaries

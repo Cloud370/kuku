@@ -129,7 +129,7 @@ impl Harness for Coordinator {
         assert_eq!(turn.agent, "main");
         assert!(turn.candidate.is_none());
         let inputs = turn.inputs()?;
-        let task = &inputs[0];
+        let task = &inputs[0].input;
         assert_eq!(task.source, InputSource::User);
         if task.command_id == "later" {
             assert_eq!(inputs.len(), 1);
@@ -156,6 +156,7 @@ impl Harness for Coordinator {
         Ok(Action::Delegate {
             to: "reviewer".into(),
             task: task.text.clone(),
+            values: inputs[0].values.clone(),
         })
     }
 }
@@ -244,6 +245,158 @@ fn assert_one_review(session: &Session, turn: u64, request: &str) {
             ),
         ]
     );
+}
+
+#[tokio::test]
+async fn coordinator_can_forward_references_from_a_queued_input_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let (options, mut calls) = options(&root);
+    let session = create_pair(options.clone()).await;
+    let evidence = "source data, not inline context";
+    let value = session
+        .save_named_value(
+            "main",
+            "source",
+            kuku::NamedValueSource::Text(evidence.into()),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut input = Input::new("with-data", "main", TASK);
+    input.activation = Activation::Enqueue;
+    let receipt = session
+        .send_with_values(input.clone(), std::slice::from_ref(&value.reference))
+        .unwrap();
+    assert!(
+        session
+            .read_agent_output(
+                "reviewer",
+                &value.reference.id,
+                &kuku::OutputRead::default()
+            )
+            .is_err()
+    );
+    session.close().await.unwrap();
+    drop(session);
+
+    let mut restricted = options
+        .clone()
+        .with_harness("main", Arc::new(Coordinator::default()));
+    restricted.limits.max_input_bytes = 8;
+    let session = Session::open(restricted).await.unwrap();
+    assert_eq!(
+        session
+            .send_with_values(input.clone(), std::slice::from_ref(&value.reference))
+            .unwrap(),
+        receipt
+    );
+    assert!(
+        session.send(input).is_err(),
+        "an id cannot be reused without the attachment"
+    );
+    assert!(session.advance("main").is_err());
+    assert_eq!(session.agent("main").unwrap().pending_inputs, 1);
+    session.close().await.unwrap();
+    drop(session);
+
+    let session = Session::open(options.with_harness("main", Arc::new(Coordinator::default())))
+        .await
+        .unwrap();
+    session.advance("main").unwrap();
+    let (review, reply) = next(&mut calls, "reviewer").await;
+    let body = review.body.to_string();
+    assert!(body.contains(&value.reference.id));
+    assert!(!body.contains(evidence));
+    assert!(!body.contains("<kuku_identity>"));
+    let assignment = session.agent("reviewer").unwrap().assignment.unwrap();
+    let chunk = session
+        .read_agent_output(
+            "reviewer",
+            &value.reference.id,
+            &kuku::OutputRead::default(),
+        )
+        .unwrap();
+    assert_eq!(evidence.as_bytes(), chunk.segments[0].as_bytes());
+    assert!(session.named_values("reviewer").unwrap().is_empty());
+    let InputOutcome::Waiting { turn } = wait(&session, &receipt).await else {
+        panic!("coordinator should wait for the reviewer");
+    };
+    reply.send(Reply::Text(FINDING)).unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    assert_eq!(wait(&session, &receipt).await, completed(turn, FINDING));
+    assert_one_review(&session, turn, &assignment.request);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_retry_restores_the_admitted_review_before_the_first_decision() {
+    #[derive(Debug, Default)]
+    struct FailsAfterReply(Coordinator);
+    impl Harness for FailsAfterReply {
+        fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+            if turn.delegations()?.iter().any(|task| task.reply.is_some()) {
+                return Err(kuku::Error::InvalidArgument(
+                    "interrupted after reply".into(),
+                ));
+            }
+            self.0.next(turn)
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (options, mut calls) = options(&root);
+    let session = Session::open(
+        options
+            .clone()
+            .with_harness("main", Arc::new(FailsAfterReply::default())),
+    )
+    .await
+    .unwrap();
+    create_agents(&session);
+    let receipt = session.send(Input::new("task", "main", TASK)).unwrap();
+    let (_, reply) = next(&mut calls, "reviewer").await;
+    assert!(matches!(
+        wait(&session, &receipt).await,
+        InputOutcome::Waiting { .. }
+    ));
+    reply.send(Reply::Text(FINDING)).unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    let interrupted = session.wait_for_agent("main").await.unwrap();
+    assert_eq!(interrupted.status, AgentStatus::Interrupted);
+    session.close().await.unwrap();
+    drop(session);
+
+    // A worker can be stopped between requeue and admission. Its first
+    // decision must still see the task and reply together after another open.
+    let paused = Session::open(
+        options
+            .clone()
+            .with_harness("main", Arc::new(Coordinator::default())),
+    )
+    .await
+    .unwrap();
+    paused.advance("main").unwrap();
+    paused.close().await.unwrap();
+    drop(paused);
+
+    let coordinator = Arc::new(Coordinator::default());
+    let session = Session::open(options.with_harness("main", coordinator.clone()))
+        .await
+        .unwrap();
+    session.advance("main").unwrap();
+    let final_state = timeout(WAIT, session.wait_for_agent("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(coordinator.delegations.load(Ordering::SeqCst), 0);
+    assert_eq!(final_state.status, AgentStatus::Idle);
+    assert_ne!(final_state.turn, interrupted.turn);
+    assert_eq!(final_state.last_output.as_deref(), Some(FINDING));
+    // The original receipt still reports the first Turn's committed outcome.
+    assert!(
+        matches!(wait(&session, &receipt).await, InputOutcome::Interrupted { turn, .. } if Some(turn) == interrupted.turn)
+    );
+    assert_eq!(session.agent("reviewer").unwrap().usage.model_requests, 1);
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -364,11 +517,19 @@ struct TwoReviews(&'static str);
 impl Harness for TwoReviews {
     fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
         let tasks = turn.delegations()?;
+        assert_eq!(
+            turn.first_pending_delegation()?,
+            tasks
+                .iter()
+                .find(|task| task.reply.is_none())
+                .map(|task| task.request.clone())
+        );
         let recipients = ["reviewer", self.0];
         if let Some(to) = recipients.get(tasks.len()) {
             return Ok(Action::Delegate {
                 to: (*to).into(),
                 task: format!("Inspect part {}", tasks.len()),
+                values: Vec::new(),
             });
         }
         assert_eq!(tasks.len(), 2);
@@ -798,12 +959,12 @@ impl Harness for ConfirmAnswer {
             2..=4 => {
                 let inputs = turn.inputs()?;
                 let reply = inputs.iter().find(|input| {
-                    matches!(&input.source, InputSource::QuestionReply { turn: owner, .. }
+                    matches!(&input.input.source, InputSource::QuestionReply { turn: owner, .. }
                         if *owner == turn.id)
                 });
                 Ok(Action::Deliver(reply.map_or_else(
                     || "provisional".into(),
-                    |input| input.text.clone(),
+                    |input| input.input.text.clone(),
                 )))
             }
             _ => Err(kuku::Error::InvalidArgument(
@@ -1225,7 +1386,7 @@ struct DeliverAnswers;
 
 impl Harness for DeliverAnswers {
     fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
-        let input = &turn.inputs()?[0];
+        let input = &turn.inputs()?[0].input;
         if matches!(input.source, InputSource::Delegation { .. }) {
             return Ok(Action::Deliver(FINDING.into()));
         }

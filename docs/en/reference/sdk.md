@@ -65,13 +65,16 @@ For a Turn already in `Waiting`, `wait_for_input` returns immediately. Handle th
 
 The receipt follows the first Turn to admit the input. Several deliveries can share its outcome. A later successful Turn cannot replace an earlier interruption. [Receipt tests](../../../crates/kuku/tests/session_receipts.rs)
 
+If you retry an interrupted Turn, the first Harness decision sees the inputs and replies already admitted together. It can use the review it received without asking the reviewer to do the work again. Newly queued messages keep their own delivery timing.
+
 ## Choose the next action
 
 Implement `Harness` on a type that implements `Debug + Send + Sync`. Its `next(&self, turn: &Turn<'_>)` method returns `kuku::Result<Action>`. Keep callbacks short and free of side effects. They run outside the Session lock and can be entered again after a wait.
 
 A borrowed `Turn` gives you the Agent address (`agent`), Turn ID (`id`) and an optional draft answer (`candidate`). Choose the evidence your policy needs.
 
-- `turn.inputs()?` returns the inputs in the order the Agent accepted them.
+- `turn.inputs()?` returns one `InputWithValues` per admitted input, in order. Read the message from `input` and the attached output references from `values`.
+- `turn.first_pending_delegation()?` returns the oldest outstanding receipt without copying reply text.
 - `turn.delegations()?` lists tasks in dispatch order. The request receipt identifies the recipient and the request. Once the reply is admitted, `reply` holds its status, text and retained output references.
 - `turn.last_batch()?` lists the latest complete tool batch in proposal order. Check a call’s `status` or read its full journal result with `call.result()?`.
 - `turn.events()?` reads the committed events for this Turn. Use this for detailed inspection. It fails if the journal span since admission exceeds 16 MiB, including other Agents’ work.
@@ -79,7 +82,7 @@ A borrowed `Turn` gives you the Agent address (`agent`), Turn ID (`id`) and an o
 | Action | Request to the runtime |
 |---|---|
 | `Action::Model` | Prepare one model Step with eligible input. |
-| `Action::Delegate { to, task }` | Use the authorized `delegate` tool to assign work to an existing Agent. |
+| `Action::Delegate { to, task, values }` | Assign work to an existing Agent and share selected output references. The `delegate` tool checks access. |
 | `Action::WaitFor(request)` | Admit a ready result or wait for that outstanding delegation. |
 | `Action::Deliver(text)` | Offer an answer for settlement, subject to required user decisions. |
 
@@ -109,7 +112,11 @@ impl Harness for Coordinator {
         let [task] = inputs.as_slice() else {
             return Ok(Action::Deliver("Send one task at a time.".into()));
         };
-        Ok(Action::Delegate { to: "reviewer".into(), task: task.text.clone() })
+        Ok(Action::Delegate {
+            to: "reviewer".into(),
+            task: task.input.text.clone(),
+            values: task.values.clone(),
+        })
     }
 }
 
@@ -119,7 +126,7 @@ async fn run(session: &Session) -> kuku::Result<InputOutcome> {
     session.create_agent("create-main", "main", main)?;
     session.create_agent("create-reviewer", "reviewer", reviewer)?;
     let input = Input::new("review", "main", "Review 10 / n in Rust when n is zero.");
-    let receipt = session.send(input)?;
+    let receipt: Receipt = session.send(input)?;
     let outcome = session.wait_for_input(&receipt).await?;
     if matches!(outcome, InputOutcome::Waiting { .. }) {
         session.wait_for_agent("reviewer").await?;
@@ -219,7 +226,7 @@ If the response was lost, check `reply_permission_receipt` first. Repeating a sa
 | `active_execution_groups()` | Read the Agent addresses in each delegation tree with a running worker. A task queued behind unrelated work does not join that work’s group. |
 | `advance_needs_capacity(address)` | Check whether explicit advancement may start a worker. This hint does not authorize an operation. |
 | `input_retry_needs_capacity(&receipt)` | After verifying the original input, check whether resending it may wake the Agent. If `false`, the Host can return the receipt directly. |
-| `pending_wakes()` | Find ready replies, timeout decisions and matching delegation results. Returns at most one `Receipt` per Agent. |
+| `pending_wakes()` | Find eligible replies, timeout decisions, delegation results and Job completions. Returns at most one `Receipt` per Agent. |
 | `wake_input(&receipt)` | Recheck the queued delivery and activate its Agent. Returns `false` if the receipt is stale or the Agent cannot run |
 | `manage_memory(command_id, address, action).await` | Submit a `kuku::memory::MemoryAction` and receive a durable receipt |
 | `cancel(address).await` / `close().await` | Await owned cleanup and durable settlement |
@@ -232,7 +239,7 @@ Use `AgentSnapshot.questions` to find open requests. An embedded host schedules 
 
 A process can exit after a reply arrives but before the Agent resumes. After opening the Session, inspect `AgentView.pending_wakes` or call `pending_wakes()`. Reserve capacity and call `wake_input(&receipt)` for each ready Agent. This rechecks the receipt, wait and permissions. It cannot start a stopped or interrupted Agent, bypass Job review or deliver an input twice.
 
-By default a matching delegation result wakes its waiting Agent during the same open Session. Hosts that allocate execution slots can set `SessionOptions.delegation_activation` to `Activation::Enqueue` and handle these receipts through the same wake queue. The server uses this mode.
+By default, matching delegation replies and completed Jobs can wake an eligible Agent. If your host limits concurrent executions, set `SessionOptions.background_activation` to `Activation::Enqueue`. Reserve a slot before calling `wake_input`. The server uses this mode. An Agent blocked by its input limit does not hold up other Agents.
 
 Set `SessionOptions.allow_memory_writes = true` to make [`update_memory`](tools.md#update_memory) available to `main` when selected by its tool configuration. It defaults to `false`. Permission mode, host authorization and project policy apply to the tool. Read `AgentSnapshot.memory` for supplied documents, recent updates and project mode. Read `Session::read_memory_documents(data_dir, workspace, &agent)` for the current on-disk documents and `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` for the on-disk policy. For user-directed management through `manage_memory`, pass the workspace used to read the documents in both `Edit` and `SetMode`. Use `agent.config.workspace` from that snapshot or the canonical Session workspace when unset. Pass the document version in `Edit`. Use the stable change ID for `Accept`, `Reject` and `Undo`. [Wire fields](server-api.md#memory-actions)
 
@@ -360,6 +367,8 @@ Decode [nested dispatch and outcome records](events.md#trace-a-tool-call) with `
 
 ## Named values
 
+When you reopen with a smaller input limit, retrying the same command and payload returns its original receipt. If queued work no longer fits, `advance` reports the blocked input. Replace or withdraw it, or reopen with a larger limit.
+
 Keep instructions in `Input.text`. A direct input over `RuntimeLimits.max_input_bytes` fails. For a large file, pass an authorized, readable `std::fs::File` to `Session::save_named_file` and send the snapshot by reference. In the first program, create `main` with `tools: Some(vec!["read_output".into()])` and replace the greeting submission with the following.
 
 ```rust
@@ -401,7 +410,7 @@ Registered `ToolAdapter` calls share the host operation capacity. Override `Tool
 
 `RuntimeLimits.workspace_io` configures the file budgets used by direct tools and `run_js` host actions. Each operation gets its own budget. Clone a `WorkspaceExecutionHost` into the Sessions that should share worker and host operation capacity. Set that capacity for the execution host independently of its Session or Agent count.
 
-Native file I/O has a 30-second deadline to start. A started file operation has a separate 30-second cooperative deadline, after which its result still needs confirmation from the worker. A retained output read or search has a 10-second deadline which includes admission. Both operations have bounded capacity independent of commands.
+Approval time does not count towards I/O deadlines. Direct and scripted file operations have 30 seconds of queue time across capacity and worker waits. A started operation has a separate 30-second cooperative deadline. After that the worker must still confirm its result. Retained output reads and searches have 10 seconds including queue time. Both pools are independent of command capacity.
 
 | Workspace I/O limit | Default | Applies to |
 | --- | ---: | --- |
