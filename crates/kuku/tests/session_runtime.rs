@@ -909,6 +909,14 @@ async fn presets_select_the_final_tools_and_accept_an_explicit_model_pair() {
         } else {
             assert_eq!("explicit", body["model"]);
             assert_eq!(vec!["ask_user"], names);
+            let guidance = body["messages"].to_string();
+            assert!(guidance.contains("Trace the requested behavior"));
+            for unavailable in ["find_files", "search_text", "read_file"] {
+                assert!(
+                    !guidance.contains(unavailable),
+                    "unexpected {unavailable} in guidance"
+                );
+            }
         }
     }
 }

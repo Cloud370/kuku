@@ -76,7 +76,7 @@ pub fn assemble_context(
     catalog: &crate::prompt::PromptCatalog,
 ) -> Result<ContextAssembly> {
     assemble_segment_context(input, catalog, agent_prompt_facts(None, false))
-        .map(|(assembly, _)| assembly)
+        .map(|(assembly, ..)| assembly)
 }
 
 pub(crate) fn agent_prompt_facts(
@@ -128,12 +128,7 @@ struct PromptModel<'a> {
     image_input_label: &'static str,
 }
 
-fn segment_facts(
-    input: &ContextInput,
-    catalog: &crate::prompt::PromptCatalog,
-    renderer: &crate::prompt::PromptRenderer,
-    agent: minijinja::Value,
-) -> Result<minijinja::Value> {
+fn segment_facts(input: &ContextInput, agent: minijinja::Value) -> minijinja::Value {
     let tools: Vec<_> = input.tools.iter().map(|tool| tool.name.as_str()).collect();
     let models = (!input.models.is_empty() && tools.contains(&"delegate")).then(|| {
         input
@@ -155,28 +150,12 @@ fn segment_facts(
         .iter()
         .map(|source| source.content.as_str())
         .collect();
-    let models_rendered = if models.is_some()
-        && catalog
-            .blocks
-            .get("project-policy")
-            .is_some_and(|asset| asset.text.contains("models_rendered"))
-    {
-        renderer
-            .render(
-                "blocks/models.md",
-                minijinja::context! { models => minijinja::value::Serde(&models), agent => agent.clone(), tools => minijinja::value::Serde(&tools) },
-            )?
-            .trim_end()
-            .to_owned()
-    } else {
-        String::new()
-    };
     let project_instructions_rendered = if project_instructions.is_empty() {
         "No project instructions found.".to_owned()
     } else {
         project_instructions.join("\n\n")
     };
-    Ok(minijinja::context! {
+    minijinja::context! {
         agent => agent,
         tools => minijinja::value::Serde(&tools),
         models => minijinja::value::Serde(&models),
@@ -185,19 +164,19 @@ fn segment_facts(
         current_date => &input.environment.current_date,
         project_instructions => minijinja::value::Serde(&project_instructions),
         project_instructions_rendered => project_instructions_rendered,
-        models_rendered => models_rendered,
         memory_enabled => input.enable_memory,
-    })
+    }
 }
 
 pub(crate) fn assemble_segment_context(
     input: ContextInput,
     catalog: &crate::prompt::PromptCatalog,
     agent: minijinja::Value,
-) -> Result<(ContextAssembly, usize)> {
+) -> Result<(ContextAssembly, usize, Option<String>)> {
     let renderer = catalog.renderer();
-    let facts = segment_facts(&input, catalog, &renderer, agent)?;
-    let project_policy_text = renderer.render("blocks/project-policy.md", facts.clone())?;
+    let facts = segment_facts(&input, agent);
+    let (project_policy_text, policy_date) =
+        renderer.project_policy(&facts, &input.environment.current_date)?;
 
     let has_tool = |name: &str| input.tools.iter().any(|tool| tool.name == name);
     let guidance = [
@@ -319,6 +298,7 @@ pub(crate) fn assemble_segment_context(
             runtime_context,
         },
         identity_slot,
+        policy_date,
     ))
 }
 

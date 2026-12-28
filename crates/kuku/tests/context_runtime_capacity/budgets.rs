@@ -178,6 +178,111 @@ async fn checkpoint_with_output_ceiling(context_window: u32) {
 }
 
 #[tokio::test]
+async fn measured_prefix_leaves_no_room_for_summary_and_replacement_confirms_read() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("guide.txt");
+    std::fs::write(&file, "original guide").unwrap();
+    let (mut config, path) = options(&server, workspace.path(), data.path());
+    config.config.handoff.enabled = true;
+    config.config.handoff.threshold = 0.9;
+    let prior = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                last_user(&request_body(request)).is_some_and(|text| text.starts_with(EARLIER))
+            });
+            then.status(200)
+                .body(response(json!({"content":EARLIER_REPLY}), "stop"));
+        })
+        .await;
+    // The local text estimate fits easily. The reported input plus the
+    // read result fits too, but appending the checkpoint instruction does not.
+    let read = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                let body = request_body(request);
+                last_user(&body) == Some("Update the guide.")
+                    && !body.to_string().contains("original guide")
+            });
+            then.status(200).body(common::openai_sse_response(json!({
+                "id":"guide", "model":"context-fixture",
+                "choices":[{"message":{"tool_calls":[{"id":"read","type":"function",
+                    "function":{"name":"read_file","arguments":"{\"path\":\"guide.txt\"}"}
+                }]},"finish_reason":"tool_calls"}],
+                "usage":{"prompt_tokens":11700,"completion_tokens":10}
+            })));
+        })
+        .await;
+    let summary = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                last_user(&request_body(request))
+                    .is_some_and(|text| text.starts_with("Write a checkpoint"))
+                    && common::capture_http_request(request)
+            });
+            then.status(200)
+                .body(response(json!({"content":CHECKPOINT}), "stop"));
+        })
+        .await;
+    let write = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                let body = request_body(request);
+                last_user(&body) == Some("Update the guide.")
+                    && super::contains_tool_pair(&body, "read")
+                    && !super::contains_tool_pair(&body, "write")
+                    && body.to_string().contains("original guide")
+            });
+            let args = json!({"path":"guide.txt","content":"updated guide"});
+            then.status(200).body(response(
+                json!({"tool_calls":[{"id":"write","type":"function",
+                "function":{"name":"write_file","arguments":args.to_string()}}]}),
+                "tool_calls",
+            ));
+        })
+        .await;
+    let finish = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(|request| super::contains_tool_pair(&request_body(request), "write"));
+            then.status(200)
+                .body(response(json!({"content":"done"}), "stop"));
+        })
+        .await;
+    let session = Session::open(config).await.unwrap();
+    let mut agent = agent();
+    agent.tools = Some(vec!["read_file".into(), "write_file".into()]);
+    session.create_agent("create", "main", agent).unwrap();
+    session
+        .set_context_limit("limit", "main", false, std::num::NonZeroU32::new(12_000))
+        .unwrap();
+    session
+        .send(Input::new("old", "main", EARLIER.repeat(600)))
+        .unwrap();
+    idle(&session, "main").await;
+    session
+        .send(Input::new("new", "main", "Update the guide."))
+        .unwrap();
+    idle(&session, "main").await;
+    let events = EventStore::replay(session.events_path()).unwrap();
+    session.close().await.unwrap();
+    for request in [prior, read, summary, write, finish] {
+        request.assert_hits_async(1).await;
+    }
+    let summaries = common::take_http_requests(&path);
+    assert_eq!(1, summaries.len());
+    assert!(!checkpoint_evidence(&summaries[0]).is_empty());
+    let starts = facts(&events, "runtime.compaction_started", "main");
+    let measured = starts[0]["estimated_input_tokens"].as_u64().unwrap();
+    assert!((11_700..12_000).contains(&measured));
+    let steps = facts(&events, "runtime.step_prepared", "main");
+    assert_eq!(steps[2]["context_head"], steps[2]["prefix_context_head"]);
+    assert_eq!("updated guide", std::fs::read_to_string(file).unwrap());
+}
+
+#[tokio::test]
 async fn one_small_tool_result_does_not_retry_a_failed_pressure_checkpoint() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();

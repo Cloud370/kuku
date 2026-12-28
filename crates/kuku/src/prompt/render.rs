@@ -1,12 +1,9 @@
-use std::borrow::Cow;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use lru::LruCache;
 use minijinja::{Environment, UndefinedBehavior, Value, syntax::SyntaxConfig};
-
-use regex::Regex;
 
 use crate::error::{Error, Result};
 use crate::prompt::PromptCatalog;
@@ -55,9 +52,7 @@ impl PromptRenderer {
                 .expect("default Prompt template syntax"),
         );
         environment.set_loader(move |name| {
-            Ok(catalog
-                .template_asset(name)
-                .map(|asset| template_source(name, &asset.text)))
+            Ok(catalog.template_asset(name).map(|asset| asset.text.clone()))
         });
         Self(Arc::new(environment))
     }
@@ -94,46 +89,6 @@ impl Write for PromptOutput {
     }
 }
 
-fn template_source(name: &str, text: &str) -> String {
-    match name {
-        "blocks/tool-guidance.md" => {
-            let mut source = String::new();
-            for line in text.split_inclusive('\n') {
-                if let Some(rest) = line.strip_prefix("<!-- tools: ") {
-                    let Some((names, body)) = rest.split_once(" -->") else {
-                        continue;
-                    };
-                    let condition = names
-                        .split_whitespace()
-                        .map(|name| format!("{} in tools", serde_json::json!(name)))
-                        .collect::<Vec<_>>()
-                        .join(" and ");
-                    if condition.is_empty() {
-                        source.push_str(body);
-                    } else {
-                        source.push_str(&format!("{{% if {condition} %}}{body}{{% endif %}}"));
-                    }
-                } else {
-                    source.push_str(line);
-                }
-            }
-            source
-        }
-        "blocks/delegation.md" if !text.contains("{%") => format!(
-            "{{% if \"delegate\" in tools and \"send_message\" in tools and \"list_agents\" in tools %}}{text}{{% endif %}}"
-        ),
-        "blocks/project-policy.md" if text.contains("{{models_rendered}}") => models_section()
-            .replace_all(text, |captures: &regex::Captures<'_>| {
-                format!(
-                    "{{% if models is not none %}}\n{}{{% endif %}}",
-                    &captures[0]
-                )
-            })
-            .into_owned(),
-        _ => text.to_owned(),
-    }
-}
-
 pub(crate) fn render_runtime_date(catalog: &PromptCatalog, current_date: &str) -> Result<String> {
     catalog.renderer().render(
         "runtime/current-date.md",
@@ -141,52 +96,33 @@ pub(crate) fn render_runtime_date(catalog: &PromptCatalog, current_date: &str) -
     )
 }
 
-pub(crate) fn project_policy_has_date(text: &str, template: &str, current_date: &str) -> bool {
-    if matches_project_policy_date(text, template, current_date) {
-        return true;
-    }
-    if let Cow::Owned(template) = without_models(template) {
-        return matches_project_policy_date(text, &template, current_date);
-    }
-    false
-}
-
-fn models_section() -> &'static Regex {
-    static MODEL_TIERS_SECTION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\r?\n<kuku_models>\r?\n\{\{models_rendered\}\}\r?\n</kuku_models>\r?\n")
-            .expect("model section pattern is valid")
-    });
-    &MODEL_TIERS_SECTION
-}
-
-fn without_models(template: &str) -> Cow<'_, str> {
-    models_section().replace_all(template, "")
-}
-
-fn matches_project_policy_date(text: &str, template: &str, current_date: &str) -> bool {
-    let mut pattern = String::from(r"\A");
-    let mut rest = template;
-    let mut date = false;
-    while let Some((literal, placeholder)) = rest.split_once("{{") {
-        pattern.push_str(&regex::escape(literal));
-        let Some((name, tail)) = placeholder.split_once("}}") else {
-            return false;
+impl PromptRenderer {
+    /// Capture the date when rendering the policy, before adding memory or
+    /// other prelude messages. A date quoted in project instructions is data.
+    pub(crate) fn project_policy(
+        &self,
+        facts: &Value,
+        date: &str,
+    ) -> Result<(String, Option<String>)> {
+        const NAME: &str = "blocks/project-policy.md";
+        let text = self.render(NAME, facts.clone())?;
+        let rendered_date = if !date.is_empty() && text.contains(date) {
+            // Let MiniJinja resolve conditions, filters and includes. A probe
+            // that cannot render must not invalidate the real policy.
+            // Keep truthiness and ISO date formatting intact for the probe.
+            let other = if date == "2000-01-01" {
+                "2000-01-02"
+            } else {
+                "2000-01-01"
+            };
+            let probe = minijinja::context! { current_date => other, ..facts.clone() };
+            self.render(NAME, probe)
+                .is_ok_and(|without| without.matches(date).count() < text.matches(date).count())
+        } else {
+            false
         };
-        match name.trim() {
-            "current_date" => {
-                date = true;
-                pattern.push_str(&regex::escape(current_date));
-            }
-            "workspace_root" | "platform" | "project_instructions_rendered" | "models_rendered" => {
-                pattern.push_str("(?s:.*?)");
-            }
-            _ => return false,
-        }
-        rest = tail;
+        Ok((text, rendered_date.then(|| date.to_owned())))
     }
-    pattern.push_str(&regex::escape(rest));
-    pattern.push_str(r"\z");
-    date && Regex::new(&pattern).is_ok_and(|pattern| pattern.is_match(text))
 }
 
 #[cfg(test)]
@@ -356,54 +292,47 @@ mod tests {
     }
 
     #[test]
-    fn project_date_matches_policy_with_models_removed() {
-        let template = "Project policy\r\n- Date: {{current_date}}\r\n\r\n<kuku_models>\r\n{{models_rendered}}\r\n</kuku_models>\r\nEnd of policy";
-        let without_models = render_project(
+    fn custom_blocks_use_their_own_template_conditions() {
+        let mut catalog = crate::prompt::builtin_prompt_catalog();
+        catalog.blocks.get_mut("delegation").unwrap().text =
+            "Use the available messaging tools.".into();
+        let renderer = catalog.renderer();
+        let text = renderer
+            .render(
+                "blocks/delegation.md",
+                minijinja::context! { tools => vec!["send_message"] },
+            )
+            .unwrap();
+        assert_eq!(text, "Use the available messaging tools.");
+        let template =
+            "Date: {{ current_date }}{% if models %} ({{ models | join(', ') }}){% endif %}";
+        let date = render_project(
             template,
-            minijinja::context! { current_date => "2026-05-19", models => Option::<Vec<String>>::None },
-        ).unwrap();
-        assert_eq!(
-            without_models,
-            "Project policy\r\n- Date: 2026-05-19\r\nEnd of policy"
-        );
+            minijinja::context! { current_date => "2026-05-19", models => Vec::<String>::new() },
+        )
+        .unwrap();
+        assert_eq!(date, "Date: 2026-05-19");
         let with_models = render_project(
             template,
-            minijinja::context! { current_date => "2026-05-19", models => vec!["connection=work model=fixture"], models_rendered => "connection=work model=fixture" },
-        ).unwrap();
-        assert!(
-            with_models
-                .contains("<kuku_models>\r\nconnection=work model=fixture\r\n</kuku_models>")
-        );
-        for text in [without_models, with_models] {
-            assert!(project_policy_has_date(&text, template, "2026-05-19"));
-            assert!(!project_policy_has_date(&text, template, "2026-05-20"));
-        }
+            minijinja::context! { current_date => "2026-05-19", models => vec!["fixture"] },
+        )
+        .unwrap();
+        assert_eq!(with_models, "Date: 2026-05-19 (fixture)");
     }
 
     #[test]
-    fn project_date_matches_the_rendered_template_not_incidental_dates() {
-        let template =
-            "Project policy\n- Date: {{current_date}}\n{{project_instructions_rendered}}";
-        assert!(project_policy_has_date(
-            "Project policy\n- Date: 2026-05-19\nfirst note\nsecond note",
-            template,
-            "2026-05-19"
-        ));
-        for text in [
-            "Project policy\n- Date: 2026-05-18\nnotes dated 2026-05-19",
-            "memory recorded on 2026-05-19",
-            "Project policy\n- Date: 2026-05-19",
-            "- Date: 2026-05-19",
-            "",
-        ] {
-            assert!(!project_policy_has_date(text, template, "2026-05-19"));
+    fn project_date_uses_rendered_conditions_and_ignores_incidental_dates() {
+        let date = "2026-05-19";
+        let mut catalog = crate::prompt::builtin_prompt_catalog();
+        catalog.blocks.get_mut("project-policy").unwrap().text =
+            "Policy\r\n{% if show %}Date: {{ current_date | trim }}{% endif %}\r\n{{ notes }}"
+                .into();
+        for show in [false, true] {
+            let facts = minijinja::context! { current_date => date, show, notes => "notes dated 2026-05-19" };
+            let (policy, rendered) = catalog.renderer().project_policy(&facts, date).unwrap();
+            assert_eq!(rendered.as_deref(), show.then_some(date));
+            assert!(policy.contains("notes dated 2026-05-19"));
         }
-        assert!(!project_policy_has_date("2026-05-19", "", "2026-05-19"));
-        assert!(!project_policy_has_date(
-            "2026-05-19",
-            "{{broken {{current_date}}",
-            "2026-05-19"
-        ));
     }
 
     fn guidance(tools: &[&str], platform: &str) -> String {

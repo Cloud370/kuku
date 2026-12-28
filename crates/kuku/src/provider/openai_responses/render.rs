@@ -5,7 +5,7 @@ use crate::context::{CanonicalMessage, MessageBlock, Role};
 use crate::execution::ModelImage;
 
 use super::super::media::{ImageTargets, ToolImageTarget};
-use super::super::replay::native_replay;
+use super::super::replay::{AssistantReplay, assistant_replay};
 use super::super::types::ProviderRequest;
 
 fn convert_to_input_items(
@@ -13,13 +13,10 @@ fn convert_to_input_items(
     input_offset: usize,
     mut images: Option<&mut ImageTargets>,
 ) -> Vec<Value> {
-    if message.role == Role::Assistant {
-        if let Some(items) = native_replay(message, ProviderFormat::OpenAiResponses)
-            .and_then(|value| value.get("output"))
-            .and_then(Value::as_array)
-        {
-            return items.clone();
-        }
+    if let Some(AssistantReplay::Items(items)) =
+        assistant_replay(message, Some(ProviderFormat::OpenAiResponses))
+    {
+        return items.to_vec();
     }
     match message.role {
         Role::User => {

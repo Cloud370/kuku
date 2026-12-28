@@ -10,7 +10,10 @@ use crate::execution::ModelImage;
 
 use super::chunk::ProviderChunk;
 use super::media::{ImageTargets, ToolImageTarget};
-use super::replay::{MAX_REPLAY_ITEMS, ReplayBudget, native_replay, validate_replay_size};
+use super::replay::{
+    AssistantReplay, MAX_REPLAY_ITEMS, ReplayBudget, assistant_replay, chat_reasoning,
+    validate_replay_size,
+};
 use super::report::ReportAccumulator;
 use super::sse::{parse_sse_frame, stream_sse_events};
 use super::transport::send_prepared;
@@ -171,14 +174,11 @@ fn convert_assistant_message(message: &CanonicalMessage, has_tools: bool) -> Val
         .collect::<Vec<_>>();
 
     let mut msg = json!({"role": "assistant"});
-    if let Some(replay) = native_replay(message, ProviderFormat::OpenAiChat) {
-        if let Some(details) = replay.get("reasoning_details") {
-            msg["reasoning_details"] = details.clone();
-        } else if has_tools {
-            if let Some(content) = replay.get("reasoning_content") {
-                msg["reasoning_content"] = content.clone();
-            }
-        }
+    if let Some(AssistantReplay::Chat(replay)) =
+        assistant_replay(message, Some(ProviderFormat::OpenAiChat))
+        && let Some((field, value)) = chat_reasoning(replay, has_tools)
+    {
+        msg[field] = value.clone();
     }
     if tool_calls.is_empty() {
         msg["content"] = json!(text);

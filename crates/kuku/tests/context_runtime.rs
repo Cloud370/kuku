@@ -152,6 +152,84 @@ fn assert_incremental_read(previous: &Value, next: &Value) {
 }
 
 #[tokio::test]
+async fn step_settings_change_without_readmitting_history_across_reopen() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut options, path) = options(&server, workspace.path(), data.path());
+    options
+        .config
+        .providers
+        .get_mut("openai")
+        .unwrap()
+        .options
+        .service_tiers = Some(vec!["priority".into()]);
+    let model = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"done"}), "stop"));
+        })
+        .await;
+    let session = Session::open(options.clone()).await.unwrap();
+    options.session_id = Some(session.id().into());
+    let mut config = agent();
+    session
+        .create_agent("create", "main", config.clone())
+        .unwrap();
+    session
+        .send(Input::new("first", "main", "Remember this."))
+        .unwrap();
+    idle(&session, "main").await;
+    config.max_output_tokens = Some(512);
+    session
+        .configure_agent("limit", "main", config.clone())
+        .unwrap();
+    session
+        .send(Input::new("second", "main", "Continue."))
+        .unwrap();
+    idle(&session, "main").await;
+    session.close().await.unwrap();
+
+    let reopened = Session::open(options).await.unwrap();
+    config.reasoning_effort = Some("high".into());
+    config.service_tier = Some("priority".into());
+    reopened
+        .configure_agent("settings", "main", config)
+        .unwrap();
+    reopened
+        .send(Input::new("third", "main", "Finish."))
+        .unwrap();
+    idle(&reopened, "main").await;
+    let events = EventStore::replay(reopened.events_path()).unwrap();
+    reopened.close().await.unwrap();
+    model.assert_hits_async(3).await;
+    let bodies = common::take_http_requests(&path);
+    let steps = facts(&events, "runtime.step_prepared", "main");
+    assert_eq!(3, steps.len());
+    assert_eq!(1, facts(&events, "runtime.context_segment", "main").len());
+    assert_eq!(128, steps[0]["max_output_tokens"]);
+    assert_eq!(512, steps[1]["max_output_tokens"]);
+    assert_eq!(512, bodies[2]["max_tokens"]);
+    assert_eq!("high", bodies[2]["reasoning_effort"]);
+    assert_eq!("priority", bodies[2]["service_tier"]);
+    for index in 1..3 {
+        assert_prepared_body(&steps[index], &bodies[index]);
+        assert_wire_prefix(&bodies[index - 1], &bodies[index]);
+        assert_eq!(
+            steps[index - 1]["context_head"],
+            steps[index]["prefix_context_head"]
+        );
+    }
+    assert_eq!(
+        facts(&events, "runtime.context_admitted", "main").len(),
+        steps[2]["context_head"]
+    );
+}
+
+#[tokio::test]
 async fn consecutive_turns_read_only_the_suffix_and_match_indexed_replay_after_a_jump() {
     const BASE_TURNS: usize = 12;
     let server = MockServer::start_async().await;

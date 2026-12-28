@@ -12,8 +12,8 @@ use crate::context::runtime::{
     budget_new_evidence,
 };
 use crate::context::{CanonicalMessage, ContextInput, EnvironmentSource, MessageBlock};
-use crate::event::EventPayload;
 use crate::prompt::PromptCatalog;
+use crate::provider::prepare::adapt_new_segment_tools;
 use crate::provider::types::{
     PreparedProviderRequest, ProviderCapabilities, ProviderKind, ResolvedProvider,
 };
@@ -23,7 +23,7 @@ use super::helpers::{
     current_date_string, load_memory_sources, load_project_instruction_sources, now_timestamp,
     platform_label,
 };
-use super::request::{OwnedRequestBase, estimated_message_tokens};
+use super::request::OwnedRequestBase;
 use super::types::TurnState;
 
 mod admission;
@@ -144,19 +144,24 @@ pub(super) async fn prepare(
     );
     let mut segment = match previous {
         Some(segment) if !rebuild => Arc::clone(segment),
-        _ => {
-            let notes = load_memory_sources(pending).await?;
-            Arc::new(initial_segment(
+        _ => Arc::new(
+            initial_segment(
                 pending,
                 catalog.into_owned(),
                 &tools,
                 &behavior,
                 resolved,
                 &route_selectors,
-                notes,
-            )?)
-        }
+                &current_date,
+            )
+            .await?,
+        ),
     };
+    let date_message = CanonicalMessage::user_text(crate::prompt::render_runtime_date(
+        &segment.catalog,
+        &current_date,
+    )?);
+    let date_in_policy = segment.policy_date.as_deref() == Some(&current_date);
     if rebuild {
         // Corrections, tool directories and Skill notices belong to this selection.
         messages.retain(|entry| {
@@ -164,7 +169,8 @@ pub(super) async fn prepare(
                 entry.origin,
                 MessageOrigin::Memory | MessageOrigin::ToolDirectory
             ) && (entry.origin != MessageOrigin::Runtime
-                || crate::skill::model_catalog::anchor(&entry.message).is_none())
+                || crate::skill::model_catalog::anchor(&entry.message).is_none()
+                    && !(date_in_policy && entry.message == date_message))
         });
     }
     let handoff = route_changed || workspace_changed;
@@ -194,13 +200,10 @@ pub(super) async fn prepare(
         }
         messages.retain(|admitted| !admitted.message.blocks.is_empty());
     }
-    let date_message = CanonicalMessage::user_text(crate::prompt::render_runtime_date(
-        &segment.catalog,
-        &current_date,
-    )?);
-    let date_already_admitted = messages.iter().any(|admitted| {
-        admitted.origin == MessageOrigin::Runtime && admitted.message == date_message
-    }) || custom_project_policy_has_date(&segment, &current_date);
+    let date_already_admitted = date_in_policy
+        || messages.iter().any(|admitted| {
+            admitted.origin == MessageOrigin::Runtime && admitted.message == date_message
+        });
     if new_segment {
         let segment = Arc::make_mut(&mut segment);
         replace_behavior(segment, &behavior)?;
@@ -284,15 +287,7 @@ pub(super) async fn prepare(
         current_input,
     )?;
     let measured = cursor.measured_input.filter(|_| !new_segment);
-    let estimated_input_tokens = measured
-        .and_then(|(head, tokens)| {
-            messages.get(head..).map(|suffix| {
-                tokens.saturating_add(estimated_message_tokens(
-                    suffix.iter().map(|entry| &entry.message),
-                ))
-            })
-        })
-        .unwrap_or_else(|| request.estimated_input_tokens());
+    let estimated_input_tokens = request.estimated_input_tokens(measured);
     let commit = ContextCommit {
         segment,
         runtime_date_index: messages.iter().rposition(|entry| {
@@ -343,7 +338,7 @@ pub(super) fn record_prepared(
         pending.resolved.config.options.endpoint_url.is_some(),
     );
     let payload = json!({"kind":"runtime.step_prepared","ts":now_timestamp()?,"agent":pending.conversation.as_str(),"turn":pending.turn,"request_id":request_id,
-        "segment":context.segment.id,"context_head":context.messages.len(),"current_input":context.current_input,"source_head":context.source_head,
+        "current_input":context.current_input,
         "connection":prepared.connection_name,"protocol":context.segment.protocol,"model":prepared.model,"url":url,"endpoint_hash":context.segment.endpoint_hash,
         "settings":prepared.settings,"correlation_id":prepared.correlation_id,
         "max_output_tokens":body.get("max_output_tokens").or_else(|| body.get("max_tokens")).or_else(|| body.get("max_completion_tokens")),"temperature":body.get("temperature"),
@@ -352,57 +347,15 @@ pub(super) fn record_prepared(
         "body_hash":body_hash,"prefix_context_head":context.prefix_context_head,"prefix_hash":prefix_hash,"history_prefix_hash":history_prefix_hash,
         "context_prepare_us":context.context_prepare_us,"request_prepare_us":request_prepare_us,"context_events_read":context.events_read,
         "input_skills":context.input_skills});
-    // A regeneration or a just-committed checkpoint already owns this exact
-    // prefix. Only the new request receipt belongs in the journal.
-    if Arc::ptr_eq(&cursor.admitted, &context.messages)
-        && cursor
-            .segment
-            .as_ref()
-            .is_some_and(|segment| Arc::ptr_eq(segment, &context.segment))
-    {
-        pending.session.commit_model_facts(
-            pending.conversation.as_str(),
-            pending.execution,
-            [EventPayload::Unknown(payload)],
-        )?;
-    } else {
-        commit_context(pending, context, payload, false)?;
-    }
+    // Even a Step with no new admissions confirms which checkpoint results
+    // are now visible to file tools, just as replaying its receipt does.
+    commit_context(pending, context, payload, false)?;
     context.new_segment = false;
     context.prefix_context_head = context.messages.len();
     context.context_prepare_us = 0;
     context.events_read = 0;
     context.input_skills.clear();
     Ok(())
-}
-
-// Keep this out of the signature and provider serializer so an admitted segment
-// reuses its original declaration, including when reopened by a newer binary.
-fn adapt_new_segment_tools(resolved: &ResolvedProvider, tools: &mut [crate::context::ToolSchema]) {
-    use crate::provider::{prepare, types::ProviderKind};
-
-    if resolved.kind != ProviderKind::OpenAiCompatible
-        || !resolved.model.starts_with("google/gemini-")
-        || !prepare::request_url(resolved)
-            .ok()
-            .and_then(|url| url::Url::parse(&url).ok())
-            .is_some_and(|url| prepare::is_official_openrouter(&url))
-    {
-        return;
-    }
-    // OpenRouter's Gemini conversion turns a root oneOf into a required "input"
-    // object. Keep the properties flat; the tool handlers still enforce exactly
-    // one selector before accessing or creating any retained output.
-    for tool in tools {
-        if matches!(
-            tool.name.as_str(),
-            "read_output" | "search_output" | "save_value"
-        ) {
-            if let Some(schema) = tool.input_schema.as_object_mut() {
-                schema.remove("oneOf");
-            }
-        }
-    }
 }
 
 fn load_catalog(pending: &TurnState) -> Result<PromptCatalog> {
@@ -417,15 +370,16 @@ fn load_catalog(pending: &TurnState) -> Result<PromptCatalog> {
     })
 }
 
-fn initial_segment(
-    pending: &TurnState,
+async fn initial_segment(
+    pending: &mut TurnState,
     catalog: PromptCatalog,
     tools: &[crate::context::ToolSchema],
     behavior: &str,
     resolved: &ResolvedProvider,
     route_selectors: &RouteSelectors,
-    notes: super::helpers::Notes,
+    current_date: &str,
 ) -> Result<FrozenSegment> {
+    let notes = load_memory_sources(pending).await?;
     let max_bytes = pending
         .session
         .inner
@@ -444,7 +398,7 @@ fn initial_segment(
         environment: EnvironmentSource {
             workspace_path: pending.workspace.display().to_string(),
             platform: platform_label().into(),
-            current_date: current_date_string(),
+            current_date: current_date.into(),
         },
         project_instructions,
         global_memory,
@@ -460,7 +414,7 @@ fn initial_segment(
         Some(resolved),
         pending.session.inner.options.model_adapter.is_none(),
     );
-    let (mut assembly, slot) = assemble_segment_context(input, &catalog, agent)?;
+    let (mut assembly, slot, policy_date) = assemble_segment_context(input, &catalog, agent)?;
     if !pending.conversation.is_main() {
         assembly
             .prelude_messages
@@ -506,6 +460,7 @@ fn initial_segment(
             })
             .collect(),
         identity_slot: slot,
+        policy_date,
         checkpoint_files: Default::default(),
         checkpoint_files_omitted: false,
         workspace: pending.workspace.to_string_lossy().into_owned(),
@@ -518,6 +473,8 @@ fn resolved_endpoint_hash(resolved: &ResolvedProvider) -> Result<String> {
     Ok(crate::config::request_url_hash(&url))
 }
 
+// Request limits, reasoning and service tier belong to each prepared Step.
+// Only changes to the frozen route, scope or prompt should restart admission.
 fn signature(
     pending: &TurnState,
     resolved: &ResolvedProvider,
@@ -539,8 +496,6 @@ fn signature(
                 .image_input_support(pending.session.inner.options.model_adapter.is_none()),
         ),
         route_selectors,
-        &resolved.settings,
-        resolved.max_output_tokens,
         &pending.workspace,
         tools,
         behavior,
@@ -795,16 +750,6 @@ fn insert_runtime_notice(
     insertion_index
 }
 
-fn custom_project_policy_has_date(segment: &FrozenSegment, current_date: &str) -> bool {
-    segment.catalog.blocks.get("project-policy").is_some_and(|template| {
-        segment.prelude.iter().any(|message| {
-            message.blocks.iter().any(|block| {
-                matches!(block, MessageBlock::Text(text) if crate::prompt::render::project_policy_has_date(text, &template.text, current_date))
-            })
-        })
-    })
-}
-
 fn segment_prefix_hash(segment: &FrozenSegment) -> Result<String> {
     crate::util::json::fingerprint(&(&segment.system_prompt, &segment.tools, &segment.prelude))
 }
@@ -844,6 +789,7 @@ pub(super) fn snapshot_fixture() -> (FrozenSegment, ResolvedProvider, RouteSelec
         route_selectors: selectors.clone(),
         behavior: String::new(),
         identity_slot: 1,
+        policy_date: None,
         project_instruction_sources: Vec::new(),
         checkpoint_files: Default::default(),
         checkpoint_files_omitted: false,

@@ -9,7 +9,9 @@ use crate::execution::ModelImage;
 
 use super::chunk::ProviderChunk;
 use super::media::{ImageTargets, ToolImageTarget};
-use super::replay::{MAX_REPLAY_ITEMS, ReplayBudget, native_replay, validate_replay_size};
+use super::replay::{
+    AssistantReplay, MAX_REPLAY_ITEMS, ReplayBudget, assistant_replay, validate_replay_size,
+};
 use super::report::ReportAccumulator;
 use super::sse::{parse_sse_frame, stream_sse_events};
 use super::transport::send_prepared;
@@ -87,14 +89,10 @@ fn convert_canonical_message(
     index: usize,
     mut images: Option<&mut ImageTargets>,
 ) -> Value {
-    if message.role == Role::Assistant {
-        if let Some(native) = native_replay(message, ProviderFormat::Anthropic) {
-            if native.get("role").and_then(Value::as_str) == Some("assistant")
-                && native.get("content").is_some_and(Value::is_array)
-            {
-                return native.clone();
-            }
-        }
+    if let Some(AssistantReplay::Message(native)) =
+        assistant_replay(message, Some(ProviderFormat::Anthropic))
+    {
+        return native.clone();
     }
     match message.role {
         Role::User => {

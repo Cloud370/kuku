@@ -92,7 +92,9 @@ pub(super) async fn compact(
     let headroom = task.context_headroom(resolved);
     let context_limit = headroom.total_budget();
     let budget = headroom.input_budget();
-    let before_tokens = task.estimated_input_tokens();
+    // Savings compare two local estimates. Only the original request can
+    // reuse a provider measurement, never its rewritten successor.
+    let before_tokens = task.estimated_input_tokens(None);
     let pressure = matches!(trigger, Trigger::Pressure) && context.estimated_input_tokens <= budget;
     let mut minimum_savings = 1;
     let material_tokens = if pressure {
@@ -166,7 +168,7 @@ pub(super) async fn compact(
             && !pressure
             && limits.any(|limit| candidate.limit_pending_results(next, turn, limit))
     };
-    while !fits_tokens(next.estimated_input_tokens())
+    while !fits_tokens(next.estimated_input_tokens(None))
         || (matches!(trigger, Trigger::RequestBytes)
             && !prepare_request(pending, resolved, correlation, &next)
                 .is_ok_and(|request| fits_bytes(request.body.as_bytes().len())))
@@ -182,8 +184,8 @@ pub(super) async fn compact(
         } else {
             context_limit
         };
-        let prepare_summary = |mut checkpoint: OwnedRequestBase| {
-            let estimated_input = checkpoint.estimated_input_tokens();
+        let prepare_summary = |mut checkpoint: OwnedRequestBase, prefix| {
+            let estimated_input = checkpoint.estimated_input_tokens(prefix);
             if estimated_input > budget || estimated_input >= max_summary_input {
                 return None;
             }
@@ -193,15 +195,19 @@ pub(super) async fn compact(
                 .is_none_or(|limit| prepared.body.as_bytes().len() <= limit)
                 .then_some(prepared)
         };
-        // Adding an instruction cannot make a provider-rejected request smaller.
-        let warm = rejected_request.is_none().then(|| {
-            task.checkpoint_request(
-                task.request().history[..source_end].to_vec(),
-                instruction.clone(),
-                true,
-            )
-        });
-        match warm.and_then(&prepare_summary) {
+        // Only an unchanged task prefix can carry its Step estimate forward.
+        // Manual compaction can exclude the interrupted Turn.
+        let prefix = (source_end == task.request().history.len())
+            .then_some((source_end, context.estimated_input_tokens));
+        let warm = (rejected_request.is_none() && prefix.is_none_or(|(_, tokens)| tokens < budget))
+            .then(|| {
+                task.checkpoint_request(
+                    task.request().history[..source_end].to_vec(),
+                    instruction.clone(),
+                    true,
+                )
+            });
+        match warm.and_then(|checkpoint| prepare_summary(checkpoint, prefix)) {
             Some(prepared) => prepared,
             None => {
                 let Some(prepared) = prepare_isolated_summary(
@@ -210,7 +216,7 @@ pub(super) async fn compact(
                     source_end,
                     &retained,
                     &instruction,
-                    prepare_summary,
+                    |checkpoint| prepare_summary(checkpoint, None),
                 )?
                 else {
                     return Ok(Outcome::Keep);
@@ -305,7 +311,7 @@ pub(super) async fn compact(
         let text = next.render_checkpoint(&summary_with_files)?;
         candidate.fill_checkpoint(&mut next, pending.turn, text);
         loop {
-            let after_tokens = next.estimated_input_tokens();
+            let after_tokens = next.estimated_input_tokens(None);
             if fits_tokens(after_tokens)
                 && let Ok(body) = prepare_request(pending, resolved, correlation, &next)
                 && fits_bytes(body.body.as_bytes().len())

@@ -48,6 +48,7 @@ pub(crate) struct FrozenSegment {
     pub(crate) route_selectors: RouteSelectors,
     pub(crate) behavior: String,
     pub(crate) identity_slot: usize,
+    pub(crate) policy_date: Option<String>,
     pub(crate) workspace: String,
     pub(crate) project_instruction_sources: Vec<crate::context::FileSource>,
     pub(crate) memory: Arc<Vec<crate::memory::MemoryDocument>>,

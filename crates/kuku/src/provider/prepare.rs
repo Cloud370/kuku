@@ -179,6 +179,36 @@ pub(crate) fn request_url(config: &ResolvedProvider) -> Result<String, ProviderF
     .map_err(|error| invalid_request(&error.to_string()))
 }
 
+// Keep this out of the signature and provider serializer so an admitted segment
+// reuses its original declaration, including when reopened by a newer binary.
+pub(crate) fn adapt_new_segment_tools(
+    resolved: &ResolvedProvider,
+    tools: &mut [crate::context::ToolSchema],
+) {
+    if resolved.kind != ProviderKind::OpenAiCompatible
+        || !resolved.model.starts_with("google/gemini-")
+        || !request_url(resolved)
+            .ok()
+            .and_then(|url| url::Url::parse(&url).ok())
+            .is_some_and(|url| is_official_openrouter(&url))
+    {
+        return;
+    }
+    // OpenRouter's Gemini conversion turns a root oneOf into a required "input"
+    // object. Keep the properties flat; the tool handlers still enforce exactly
+    // one selector before accessing or creating any retained output.
+    for tool in tools {
+        if matches!(
+            tool.name.as_str(),
+            "read_output" | "search_output" | "save_value"
+        ) {
+            if let Some(schema) = tool.input_schema.as_object_mut() {
+                schema.remove("oneOf");
+            }
+        }
+    }
+}
+
 pub(crate) fn is_official_openrouter(url: &url::Url) -> bool {
     url.scheme() == "https"
         && matches!(

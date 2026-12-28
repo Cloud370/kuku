@@ -10,6 +10,10 @@ Use the user's goal to judge whether further work could change the result. Use t
 
 On first preparation, the SDK loads the Prompt catalog, Agent instructions, workspace instruction files, [Memory available to that Agent](../how-it-works/memory.md), and tool definitions. It renders the system and prelude with the selected resources. The built-in project policy excludes the current date; frozen Session preparation appends it as a durable runtime admission on first use and when the date changes. Static Agent catalogs omit changing conversation counts, while Turn-specific notices remain in the suffix. With Skill tools enabled, the initial prelude contains discovery guidance and the complete [Skill name catalog](../reference/skill-format.md#runtime-snapshotting). Catalog changes enter the suffix without rewriting the frozen prelude. Discovery tools read the current Turn’s pinned catalog. Skill reuse is based on the exact body in admitted context, not a separate loaded flag. The journal records the catalog, rendered material and tool schemas in `runtime.context_segment`. The workspace is read again when preparing a segment for a different workspace. [Preparation and segment creation](../../../crates/kuku/src/query/frozen.rs) · [Prompt assets](../../../crates/kuku/prompts)
 
+Only `main` gets the default [coordinator instructions](../../../crates/kuku/prompts/agents/main.md). A worker without a role gets the shared guidance and its assignment. Explicit instructions or a preset supply the role instead. YAML metadata stays out of the model request. Use MiniJinja conditions for tool-specific guidance, including in custom blocks.
+
+The main role file may start with a YAML mapping between two lines containing `---`. Ordinary Markdown dividers leave the instructions intact. If a custom project policy already renders today's date, the segment remembers it. A new day adds a notice without changing the earlier messages. Dates in project files and memory do not count as runtime notices.
+
 A readable, nonblank `AGENTS.override.md` at the selected workspace root supplies all project instructions from that directory, even if Git ignores it. Otherwise, kuku loads the readable `AGENTS.md` and `CLAUDE.md` in that order. The lookup stays within the selected root. Changes apply on fresh assembly. Resuming a Session reuses its committed prelude.
 
 The execution context includes the workspace root and the platform of the process that runs tools. The platform label includes the operating system and architecture. On Linux it also includes the distribution ID and version when the operating system reports them.
@@ -66,7 +70,7 @@ Never guess what the image contains. Attribute any prior observation that you re
 | `agent.image_input.supported` | Boolean for image input through the current Agent's actual adapter. It is false when support is unconfirmed or the adapter sends text only. |
 | `agent.image_input.status` | Machine-readable reason such as `supported`, `unconfirmed`, `unsupported_by_model`, or `unsupported_on_route`. |
 | `tools` | Final tool names after selection and policy filtering. |
-| `models` | Candidate connection and exact model pairs with declared and effective modalities. |
+| `models` | Model metadata supplied to custom context assembly. Session prompts use `list_models` on demand. |
 | `step.permission_mode` | Effective permission mode for the current Step. |
 | `host` | Reserved for read-only values supplied by an SDK host. |
 

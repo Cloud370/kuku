@@ -6,6 +6,112 @@ use sha2::{Digest, Sha256};
 
 const PATH: &str = "/guidance/chat/completions";
 
+#[tokio::test]
+async fn custom_role_and_policy_keep_markdown_and_emit_the_date_once_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    let prompts = root.path().join("prompts");
+    for (name, text) in [
+        (
+            "agents/main.md",
+            "---\nNever publish drafts.\n---\nReview changes.",
+        ),
+        (
+            "blocks/project-policy.md",
+            "{% if 'read_file' in tools %}Policy day {{ current_date | trim }}{% endif %}",
+        ),
+        ("runtime/current-date.md", "Date notice {{ current_date }}"),
+    ] {
+        let path = prompts.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    options.prompts_dir = Some(prompts);
+    for command in ["first", "switch", "reopen"] {
+        let session = Session::open(options.clone()).await.unwrap();
+        if command == "first" {
+            session
+                .create_agent(
+                    "create",
+                    "main",
+                    AgentConfig {
+                        tools: Some(vec![]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        } else if command == "switch" {
+            session
+                .configure_agent(
+                    "switch-tools",
+                    "main",
+                    AgentConfig {
+                        tools: Some(vec!["read_file".into()]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let receipt = session.send(Input::new(command, "main", TASK)).unwrap();
+        let (request, reply) = next(&mut calls, "main").await;
+        let body = request.body.to_string();
+        assert!(body.contains("Never publish drafts."));
+        assert_eq!(
+            body.matches("Policy day ").count(),
+            usize::from(command != "first")
+        );
+        assert_eq!(
+            body.matches("Date notice ").count(),
+            usize::from(command == "first")
+        );
+        reply.send(Reply::Text(FINDING)).unwrap();
+        assert!(matches!(
+            wait(&session, &receipt).await,
+            InputOutcome::Completed { .. }
+        ));
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn role_instructions_match_the_recipient_and_granted_tools() {
+    let root = tempfile::tempdir().unwrap();
+    let (options, mut calls) = options(&root);
+    let session = Session::open(options).await.unwrap();
+    for (address, tools, instructions) in [
+        ("main", vec![], None),
+        ("worker", vec![], None),
+        ("editor", vec![], Some("Check only the glossary.")),
+    ] {
+        let config = AgentConfig {
+            tools: Some(tools),
+            instructions: instructions.map(String::from),
+            ..Default::default()
+        };
+        session
+            .create_agent(&format!("create-{address}"), address, config)
+            .unwrap();
+        let receipt = session
+            .send(Input::new(format!("task-{address}"), address, TASK))
+            .unwrap();
+        let (request, reply) = next(&mut calls, address).await;
+        let body = request.body.to_string();
+        assert_eq!(body.contains("<kuku_identity>"), address == "main");
+        assert_eq!(
+            body.contains("Check only the glossary."),
+            address == "editor"
+        );
+        assert!(!body.contains("name: main"));
+        assert!(!body.contains("give each delegate"));
+        reply.send(Reply::Text(FINDING)).unwrap();
+        assert!(matches!(
+            wait(&session, &receipt).await,
+            InputOutcome::Completed { .. }
+        ));
+    }
+    session.close().await.unwrap();
+}
+
 fn configured_session(root: &std::path::Path, server: &MockServer) -> SessionOptions {
     let config = root.join("config.toml");
     fs::write(

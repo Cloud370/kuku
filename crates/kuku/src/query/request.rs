@@ -6,6 +6,7 @@ use crate::context::estimate_text_tokens as estimate_text;
 use crate::context::runtime::FrozenSegment;
 use crate::context::{CanonicalMessage, MessageBlock};
 use crate::provider::config::ContextHeadroom;
+use crate::provider::replay::{AssistantReplay, assistant_replay, chat_reasoning};
 use crate::provider::types::{ProviderRequest, ResolvedProvider};
 
 #[derive(Debug, Clone)]
@@ -99,10 +100,18 @@ impl OwnedRequestBase {
         }
     }
 
-    pub(super) fn estimated_input_tokens(&self) -> u32 {
+    pub(super) fn estimated_input_tokens(&self, prefix: Option<(usize, u32)>) -> u32 {
         let request = self.request();
-        let prelude = estimate_text(request.system_prompt)
-            .saturating_add(estimated_message_tokens(request.prelude_messages.iter()));
+        let estimate = |messages: &[CanonicalMessage]| {
+            estimate_messages(messages.iter(), !request.tools.is_empty())
+        };
+        if let Some((head, tokens)) = prefix
+            && let Some(suffix) = request.history.get(head..)
+        {
+            return tokens.saturating_add(estimate(suffix));
+        }
+        let prelude =
+            estimate_text(request.system_prompt).saturating_add(estimate(request.prelude_messages));
         let tools = request.tools.iter().fold(0u32, |total, tool| {
             total
                 .saturating_add(estimate_text(&tool.name))
@@ -111,7 +120,7 @@ impl OwnedRequestBase {
         });
         prelude
             .saturating_add(tools)
-            .saturating_add(estimated_message_tokens(request.history.iter()))
+            .saturating_add(estimate(request.history))
     }
 
     pub(super) fn limit_checkpoint_output(&mut self, available: u32) {
@@ -142,37 +151,65 @@ impl OwnedRequestBase {
 pub(super) fn estimated_message_tokens<'a>(
     messages: impl Iterator<Item = &'a CanonicalMessage>,
 ) -> u32 {
+    // Measure checkpoint source material including tool-dependent Chat reasoning.
+    estimate_messages(messages, true)
+}
+
+fn estimate_messages<'a>(
+    messages: impl Iterator<Item = &'a CanonicalMessage>,
+    has_tools: bool,
+) -> u32 {
     messages.fold(0u32, |total, message| {
-        message
-            .blocks
-            .iter()
-            .fold(total.saturating_add(4), |tokens, block| {
-                let addition = match block {
-                    MessageBlock::Text(text) | MessageBlock::Thinking(text) => estimate_text(text),
-                    MessageBlock::ToolUse(call) => estimate_text(&call.name)
-                        .saturating_add(estimate_json(&call.args))
-                        .saturating_add(estimate_text(&call.id)),
-                    MessageBlock::ToolResult(result) => estimate_text(&result.model_content)
-                        .saturating_add(estimate_text(&result.tool_call_id)),
-                    MessageBlock::ProviderReplay { value, .. } => estimate_json(value),
-                    MessageBlock::InputImage(_) => 1_200,
-                };
-                tokens.saturating_add(addition)
-            })
+        let total = total.saturating_add(4);
+        let replay = assistant_replay(message, None);
+        let total = match replay {
+            Some(AssistantReplay::Message(native)) => {
+                return total.saturating_add(estimate_json(native));
+            }
+            Some(AssistantReplay::Items(items)) => {
+                return total.saturating_add(estimate_array(items));
+            }
+            Some(AssistantReplay::Chat(native)) => chat_reasoning(native, has_tools)
+                .map_or(total, |(key, value)| {
+                    total.saturating_add(estimate_field(key, value))
+                }),
+            None => total,
+        };
+        message.blocks.iter().fold(total, |tokens, block| {
+            let addition = match block {
+                MessageBlock::Thinking(_) if matches!(replay, Some(AssistantReplay::Chat(_))) => 0,
+                MessageBlock::Text(text) | MessageBlock::Thinking(text) => estimate_text(text),
+                MessageBlock::ToolUse(call) => estimate_text(&call.name)
+                    .saturating_add(estimate_json(&call.args))
+                    .saturating_add(estimate_text(&call.id)),
+                MessageBlock::ToolResult(result) => estimate_text(&result.model_content)
+                    .saturating_add(estimate_text(&result.tool_call_id)),
+                MessageBlock::ProviderReplay { .. } => 0,
+                MessageBlock::InputImage(_) => 1_200,
+            };
+            tokens.saturating_add(addition)
+        })
     })
+}
+
+fn estimate_array(items: &[Value]) -> u32 {
+    items.iter().fold(2u32, |total, value| {
+        total.saturating_add(estimate_json(value)).saturating_add(1)
+    })
+}
+
+fn estimate_field(key: &str, value: &Value) -> u32 {
+    estimate_text(key)
+        .saturating_add(estimate_json(value))
+        .saturating_add(3)
 }
 
 fn estimate_json(value: &Value) -> u32 {
     match value {
         Value::String(text) => estimate_text(text).saturating_add(2),
-        Value::Array(items) => items.iter().fold(2u32, |total, value| {
-            total.saturating_add(estimate_json(value)).saturating_add(1)
-        }),
+        Value::Array(items) => estimate_array(items),
         Value::Object(fields) => fields.iter().fold(2u32, |total, (key, value)| {
-            total
-                .saturating_add(estimate_text(key))
-                .saturating_add(estimate_json(value))
-                .saturating_add(3)
+            total.saturating_add(estimate_field(key, value))
         }),
         _ => 4,
     }
@@ -181,7 +218,166 @@ fn estimate_json(value: &Value) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProviderFormat;
+    use crate::provider::{anthropic, openai_compat, openai_responses};
     use crate::query::frozen::snapshot_fixture;
+    use serde_json::json;
+
+    fn replay_request(
+        protocol: ProviderFormat,
+        reply: CanonicalMessage,
+        has_tools: bool,
+    ) -> OwnedRequestBase {
+        let (mut segment, _, _) = snapshot_fixture();
+        segment.protocol = protocol.as_str().into();
+        if has_tools {
+            segment.tools.push(crate::context::ToolSchema {
+                name: "read".into(),
+                description: "read".into(),
+                input_schema: json!({}),
+            });
+        }
+        let current = CanonicalMessage::user_text("task");
+        OwnedRequestBase::new(
+            Arc::new(segment),
+            vec![current.clone(), reply],
+            &current,
+            None,
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn full_and_measured_estimates_charge_only_the_rendered_native_reply() {
+        let text = "x".repeat(4_000);
+        for (protocol, value) in [
+            (
+                ProviderFormat::Anthropic,
+                json!({"role":"assistant","content":[
+                    {"type":"thinking","thinking":"plan","signature":"signed"},
+                    {"type":"text","text":text}
+                ]}),
+            ),
+            (
+                ProviderFormat::OpenAiResponses,
+                json!({"output":[
+                    {"type":"reasoning","encrypted_content":"opaque"},
+                    {"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}
+                ]}),
+            ),
+        ] {
+            let reply = CanonicalMessage::assistant(vec![
+                MessageBlock::Thinking("plan".into()),
+                MessageBlock::Text(text.clone()),
+                MessageBlock::ProviderReplay {
+                    protocol,
+                    value: value.clone(),
+                },
+            ]);
+            let base = replay_request(protocol, reply, false);
+            let request = base.request();
+            let prompt_cost = estimated_message_tokens(request.history[..1].iter());
+            let cost = match protocol {
+                ProviderFormat::Anthropic => {
+                    let body = anthropic::render_body(&request);
+                    assert_eq!(body["messages"][1], value);
+                    estimate_json(&value)
+                }
+                ProviderFormat::OpenAiResponses => {
+                    let body = openai_responses::render_body(&request);
+                    assert_eq!(
+                        &body["input"].as_array().unwrap()[1..],
+                        value["output"].as_array().unwrap().as_slice()
+                    );
+                    estimate_json(&value["output"])
+                }
+                ProviderFormat::OpenAiChat => unreachable!(),
+            } + 4;
+            assert_eq!(base.estimated_input_tokens(None), prompt_cost + cost);
+            assert_eq!(base.estimated_input_tokens(Some((1, 1_000))), 1_000 + cost);
+            assert_eq!(estimated_message_tokens(request.history[1..].iter()), cost);
+        }
+    }
+
+    #[test]
+    fn chat_counts_text_tools_and_only_the_selected_reasoning_field() {
+        let mut reply = CanonicalMessage::assistant(vec![
+            MessageBlock::Text("answer".into()),
+            MessageBlock::ToolUse(crate::context::ToolUse {
+                id: "call".into(),
+                name: "read".into(),
+                args: json!({"path":"file"}),
+            }),
+        ]);
+        let canonical = estimated_message_tokens(std::iter::once(&reply));
+        reply
+            .blocks
+            .push(MessageBlock::Thinking("plan".repeat(100)));
+        for (has_tools, value, field) in [
+            (false, json!({"reasoning_content":"plan"}), None),
+            (
+                true,
+                json!({"reasoning_content":"plan"}),
+                Some("reasoning_content"),
+            ),
+            (
+                false,
+                json!({"reasoning_details":[{"text":"plan"}]}),
+                Some("reasoning_details"),
+            ),
+            (
+                true,
+                json!({"reasoning_details":[{"text":"plan"}],"reasoning_content":"other"}),
+                Some("reasoning_details"),
+            ),
+        ] {
+            let mut reply = reply.clone();
+            reply.blocks.push(MessageBlock::ProviderReplay {
+                protocol: ProviderFormat::OpenAiChat,
+                value: value.clone(),
+            });
+            let base = replay_request(ProviderFormat::OpenAiChat, reply, has_tools);
+            let body = openai_compat::render_body(&base.request());
+            let rendered = &body["messages"][2];
+            assert_eq!(rendered["content"], "answer");
+            assert_eq!(rendered["tool_calls"][0]["id"], "call");
+            for key in ["reasoning_content", "reasoning_details"] {
+                assert_eq!(
+                    rendered.get(key),
+                    field.filter(|name| *name == key).map(|name| &value[name])
+                );
+            }
+            let extra = field.map_or(0, |key| estimate_field(key, &value[key]));
+            assert_eq!(
+                base.estimated_input_tokens(Some((1, 100))),
+                100 + canonical + extra
+            );
+        }
+    }
+
+    #[test]
+    fn unusable_native_replay_leaves_canonical_text_in_the_budget() {
+        let mut reply = CanonicalMessage::assistant(vec![MessageBlock::Text("answer".repeat(100))]);
+        let expected = estimated_message_tokens(std::iter::once(&reply));
+        for (protocol, value) in [
+            (
+                ProviderFormat::Anthropic,
+                json!({"role":"user","content":[]}),
+            ),
+            (
+                ProviderFormat::Anthropic,
+                json!({"role":"assistant","content":"invalid"}),
+            ),
+            (ProviderFormat::OpenAiResponses, json!({"output":false})),
+        ] {
+            reply
+                .blocks
+                .push(MessageBlock::ProviderReplay { protocol, value });
+            assert_eq!(estimated_message_tokens(std::iter::once(&reply)), expected);
+            reply.blocks.pop();
+        }
+    }
 
     #[test]
     fn effective_context_limit_reserves_thinking_overhead() {
@@ -248,7 +444,7 @@ mod tests {
         assert!(cold.prelude_messages.is_empty());
         assert!(cold.tools.is_empty());
         assert_eq!(cold.history, [CanonicalMessage::user_text("summarize")]);
-        assert!(isolated.estimated_input_tokens() < summary.estimated_input_tokens());
+        assert!(isolated.estimated_input_tokens(None) < summary.estimated_input_tokens(None));
 
         let mut replacement = task.clone();
         assert!(std::ptr::eq(

@@ -126,10 +126,7 @@ pub(super) struct DiscardedTools {
 }
 
 impl DiscardedTools {
-    pub(super) fn retain_correction(&mut self, entry: &mut AdmittedMessage) -> bool {
-        if entry.origin == MessageOrigin::Memory {
-            return true;
-        }
+    pub(super) fn correction(&mut self, entry: &AdmittedMessage) -> Option<AdmittedMessage> {
         let mut changes = Vec::new();
         for block in &entry.message.blocks {
             match block {
@@ -161,11 +158,11 @@ impl DiscardedTools {
                 _ => {}
             }
         }
-        if changes.is_empty() {
-            return false;
-        }
-        entry.origin = MessageOrigin::Memory;
-        entry.message = CanonicalMessage::user(changes);
-        true
+        (!changes.is_empty()).then(|| AdmittedMessage {
+            turn: entry.turn,
+            origin: MessageOrigin::Memory,
+            message: CanonicalMessage::user(changes),
+            admitted_at: entry.admitted_at,
+        })
     }
 }

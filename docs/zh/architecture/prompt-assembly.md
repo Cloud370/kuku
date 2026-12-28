@@ -10,6 +10,10 @@
 
 首次准备时，SDK 加载 Prompt 目录、Agent 指令、工作区指令文件、[该 Agent 可用的 Memory](../how-it-works/memory.md)，以及工具定义。使用选定的资源渲染系统提示和前置消息。内置项目策略不包含当前日期；冻结的 Session 准备会在首次使用以及日期变化时将日期作为持久化运行时消息追加。静态 Agent 目录不包含变化中的对话数量；每轮通知仍保留在后缀中。启用 Skill 工具时，初始前置消息包含发现指引和完整的 [Skill 名称目录](../reference/skill-format.md#运行时快照)。目录变化追加到后缀，不改写冻结的前置消息。发现工具读取当前 Turn 固定的目录。Skill 是否可以复用，取决于实际纳入上下文的正文，而不是单独的“已加载”标记。日志在 `runtime.context_segment` 中记录 Prompt 目录、渲染结果和工具 schema。为不同工作目录准备上下文段时，会重新读取对应目录。[Step 准备与上下文段创建](../../../crates/kuku/src/query/frozen.rs) · [Prompt 资源](../../../crates/kuku/prompts)
 
+只有 `main` 默认使用[协调指引](../../../crates/kuku/prompts/agents/main.md)。未指定角色的子 Agent 读取通用指引和分给它的任务。指定指令或预设后，按指定的角色工作。模型请求里不包含角色文件的 YAML 元数据。自定义模板也用 MiniJinja 条件来控制各工具的使用指引。
+
+主角色文件开头可以在两行独立的 `---` 之间填写 YAML 键值。普通 Markdown 分隔线之间的指令会保留。自定义项目模板已经显示当天日期时，上下文段会记住它。跨天后只追加新日期，保留之前的消息。项目文件和记忆里提到的日期不算运行时通知。
+
 所选工作区根目录下可读取且含有非空白内容的 `AGENTS.override.md` 是该目录唯一的项目指令来源，即使 Git 忽略了它也会加载。否则 kuku 按顺序加载可读取的 `AGENTS.md`、`CLAUDE.md`。查找仅限所选根目录。更改在重新组装上下文时生效，恢复 Session 时沿用已提交的前置消息。
 
 执行环境包含工作区根目录和实际执行工具的进程平台。平台包含操作系统与架构，Linux 上还会带上系统提供的发行版 ID 和版本。
@@ -66,7 +70,7 @@ Never guess what the image contains. Attribute any prior observation that you re
 | `agent.image_input.supported` | 当前 Agent 的实际适配器能否传入图像。能力未确认或适配器只传文本时为 `false`。 |
 | `agent.image_input.status` | 机器可读的原因，例如 `supported`、`unconfirmed`、`unsupported_by_model` 或 `unsupported_on_route`。 |
 | `tools` | 经过选择和策略过滤后最终提供给模型的工具名。 |
-| `models` | 候选连接和精确模型组合，包含声明模态和实际可用模态。 |
+| `models` | 自定义上下文组装时传入的模型信息。会话中按需调用 `list_models` 查询。 |
 | `step.permission_mode` | 当前 Step 的实际权限模式。 |
 | `host` | 预留给 SDK 宿主提供只读的扩展值。 |
 

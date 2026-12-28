@@ -336,18 +336,19 @@ impl ContextCommit {
         }];
         let mut current_input = 0;
         let mut updates = super::memory::DiscardedTools::default();
-        for (index, mut entry) in Arc::unwrap_or_clone(std::mem::take(&mut self.messages))
-            .into_iter()
-            .enumerate()
-        {
-            if !retained.contains(&index) && !updates.retain_correction(&mut entry) {
+        // The original request stays available if compaction fails. Copy
+        // only the entries that survive into the successor.
+        for (index, entry) in self.messages.iter().enumerate() {
+            if retained.contains(&index) || entry.origin == MessageOrigin::Memory {
+                if entry.origin == MessageOrigin::Input {
+                    current_input = history.len();
+                }
+                history.push(entry.clone());
+            } else if let Some(correction) = updates.correction(entry) {
+                history.push(correction);
+            } else {
                 self.checkpointed_messages += 1;
-                continue;
             }
-            if entry.origin == MessageOrigin::Input {
-                current_input = history.len();
-            }
-            history.push(entry);
         }
         self.messages = Arc::new(history);
         self.current_input = current_input;

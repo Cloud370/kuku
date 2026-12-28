@@ -61,7 +61,8 @@ fn context_batch(
             "endpoint_hash":context.segment.endpoint_hash,
             "capabilities":context.segment.capabilities,"route_selectors":context.segment.route_selectors,
             "system_prompt":context.segment.system_prompt,"prelude":context.segment.prelude,"tools":context.segment.tools,"catalog":context.segment.catalog,
-            "behavior":context.segment.behavior,"identity_slot":context.segment.identity_slot,"workspace":context.segment.workspace,
+            "behavior":context.segment.behavior,"identity_slot":context.segment.identity_slot,
+            "policy_date":context.segment.policy_date,"workspace":context.segment.workspace,
             "project_instruction_sources":context.segment.project_instruction_sources,
             "memory":context.segment.memory, "memory_unavailable":context.segment.memory_unavailable, "memory_reused":context.memory_reused,
             "checkpoint_files":context.segment.checkpoint_files,
@@ -73,30 +74,12 @@ fn context_batch(
             &now_timestamp()?,
         )?;
     }
-    let frozen_head = context.prefix_context_head;
-    let expected_frozen_head = if context.new_segment {
-        0
-    } else {
-        cursor.admitted.len()
-    };
-    if frozen_head != expected_frozen_head {
-        return Err(Error::InvalidEventStream(
-            "prepared history boundary differs from the committed prefix".into(),
-        ));
-    }
-    if context.messages.len() < frozen_head
-        || context
-            .messages
-            .iter()
-            .zip(cursor.admitted.iter())
-            .take(frozen_head)
-            .any(|(selected, frozen)| selected.message != frozen.message)
+    for (ordinal, admitted) in context
+        .messages
+        .iter()
+        .enumerate()
+        .skip(context.prefix_context_head)
     {
-        return Err(Error::InvalidEventStream(
-            "prepared context would change its committed prefix without a successor segment".into(),
-        ));
-    }
-    for (ordinal, admitted) in context.messages.iter().enumerate().skip(frozen_head) {
         let value = json!({"kind":"runtime.context_admitted","ts":now_timestamp()?,"agent":pending.conversation.as_str(),"segment":context.segment.id,
             "ordinal":ordinal,"turn":admitted.turn,"origin":admitted.origin,"source_head":context.source_head,"admitted_at":admitted.admitted_at,"message":admitted.message});
         if large.contains(&ordinal) {
@@ -125,6 +108,30 @@ pub(super) fn commit_context(
         .context_cursor
         .as_ref()
         .expect("runtime context cursor exists");
+    let frozen_head = context.prefix_context_head;
+    let expected_frozen_head = if context.new_segment {
+        0
+    } else {
+        cursor.admitted.len()
+    };
+    if frozen_head != expected_frozen_head {
+        return Err(Error::InvalidEventStream(
+            "prepared history boundary differs from the committed prefix".into(),
+        ));
+    }
+    if context.messages.len() < frozen_head
+        || (!Arc::ptr_eq(&context.messages, &cursor.admitted)
+            && context
+                .messages
+                .iter()
+                .zip(cursor.admitted.iter())
+                .take(frozen_head)
+                .any(|(selected, frozen)| selected.message != frozen.message))
+    {
+        return Err(Error::InvalidEventStream(
+            "prepared context would change its committed prefix without a successor segment".into(),
+        ));
+    }
     let mut encoding = cursor.staged_encoding(context.new_segment);
     let mut large = Vec::new();
     for (ordinal, admitted) in context

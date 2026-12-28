@@ -194,19 +194,26 @@ pub(super) fn render_agent_behavior(
     if let Some(instructions) = &pending.selection.instructions {
         return Ok(instructions.clone());
     }
+    if !pending.conversation.is_main() {
+        return Ok(String::new());
+    }
     let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
     let agent = crate::context::assembly::agent_prompt_facts(
         Some(resolved),
         pending.session.inner.options.model_adapter.is_none(),
     );
-    catalog.render(
+    let rendered = catalog.render(
         "agents/main.md",
         minijinja::context! {
             agent => minijinja::context! { address => pending.conversation.as_str(), ..agent },
             tools => minijinja::value::Serde(&names),
             workspace_root => pending.workspace.to_string_lossy().as_ref(),
         },
-    )
+    )?;
+    Ok(crate::util::yaml::split_yaml_frontmatter(&rendered)
+        .1
+        .trim()
+        .to_owned())
 }
 
 const MODEL_MODALITIES_TAG: &str = "<kuku_model_modalities>";
