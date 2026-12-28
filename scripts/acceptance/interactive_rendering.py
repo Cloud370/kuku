@@ -517,7 +517,9 @@ def targeted_delegation(client):
             "reasoning_effort", "service_tier", "values",
         }
         assert schemas["delegate"]["required"] == ["task"]
-        assert not schemas["list_agents"]["properties"]
+        listing = schemas["list_agents"]
+        assert set(listing["properties"]) == {"after", "limit"} and not listing.get("required"), listing
+        assert listing["properties"]["limit"]["maximum"] == 32, listing
         parent, child, request = client.provider.delegate(call, "writer", task, tools=[])
         assert not child.request.get("tools"), "Reply-only delegation exposed tools"
         child_context = json.dumps(child.request["messages"])

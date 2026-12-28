@@ -12,6 +12,7 @@ import threading
 import time
 from urllib.parse import urlencode, urlsplit
 
+from ci_plan import UI_LAB
 from interactive_composer import agent_setup, composer_actions, startup_info
 from interactive_permissions import workspace_permissions
 from interactive_questions import expect_decision, inline_questions, question_timeout
@@ -1022,12 +1023,12 @@ def delegated_agent_cards(client):
         print(f"{caption}\n{screen.rstrip()}")
 
 
-def markdown_document(client, document=None, reference=False):
-    document = MarkdownDocument() if document is None else document
+def markdown_document(client):
+    document = MarkdownDocument()
     workspace = client.workspace("markdown-document")
     outer = f"╭─ {document.label} "
     preview = "Markdown preview"
-    reply_state = "Streaming reply" if reference else "↓  Reply"
+    reply_state = "↓  Reply"
     frames = {}
 
     def check_preview(screen, complete):
@@ -1047,53 +1048,48 @@ def markdown_document(client, document=None, reference=False):
         terminal.submit(document.prompt)
         with document.stream(client.provider) as (opened, inner):
             assert opened.arrived.wait(10), "The provider opener must arrive before its body"
-            frames["opener"] = terminal.expect(outer if reference else preview, state=reply_state)["screen"]
+            frames["opener"] = terminal.expect(preview, state=reply_state)["screen"]
             assert document.intro in frames["opener"] and document.code_anchor not in frames["opener"], frames["opener"]
             opened.release.set()
             assert inner.arrived.wait(10), "The provider must pause with the inner fence still open"
             frames["partial"] = terminal.expect(document.code_anchor, state=reply_state)["screen"]
             assert document.trailer not in frames["partial"], frames["partial"]
-            if not reference:
-                check_preview(frames["partial"], complete=False)
+            check_preview(frames["partial"], complete=False)
 
         frames["complete"] = terminal.expect(document.trailer, state="Finished")["screen"]
-        if reference:
-            before = frames["complete"]
-            assert all(marker in before for marker in (outer, document.heading, document.table)), before
-        else:
-            check_preview(frames["complete"], complete=True)
-            terminal.type(document.draft)
-            terminal.press("\x10")
-            help_screen = terminal.expect(
-                "Help and shortcuts", state="Finished", also=(document.draft,)
-            )["screen"]
-            assert document.draft in help_screen, help_screen
-            terminal.press("\x1b")
+        check_preview(frames["complete"], complete=True)
+        terminal.type(document.draft)
+        terminal.press("\x10")
+        help_screen = terminal.expect(
+            "Help and shortcuts", state="Finished", also=(document.draft,)
+        )["screen"]
+        assert document.draft in help_screen, help_screen
+        terminal.press("\x1b")
 
-            def help_closed():
-                screen = terminal.request("screen")["screen"]
-                if (
-                    document.draft in screen
-                    and preview in screen
-                    and "Finished" in screen
-                    and "Help and shortcuts" not in screen
-                ):
-                    return screen
+        def help_closed():
+            screen = terminal.request("screen")["screen"]
+            if (
+                document.draft in screen
+                and preview in screen
+                and "Finished" in screen
+                and "Help and shortcuts" not in screen
+            ):
+                return screen
 
-            preserved = eventually("shortcut help to close without changing the draft", help_closed)
-            terminal.press("\x03")
-            empty = terminal.expect("Enter send", state="Finished")["screen"]
-            assert document.draft not in empty, empty
-            toggle_source(terminal)
-            frames["source"] = terminal.expect(document.fence, state="Finished")["screen"]
-            source = frames["source"]
-            assert all(
-                marker in source
-                for marker in (document.heading, document.table, "```python")
-            ), source
-            toggle_source(terminal)
-            restored = terminal.expect("╭─ python ", state="Finished", also=(preview,))["screen"]
-            check_preview(restored, complete=True)
+        eventually("shortcut help to close without changing the draft", help_closed)
+        terminal.press("\x03")
+        empty = terminal.expect("Enter send", state="Finished")["screen"]
+        assert document.draft not in empty, empty
+        toggle_source(terminal)
+        frames["source"] = terminal.expect(document.fence, state="Finished")["screen"]
+        source = frames["source"]
+        assert all(
+            marker in source
+            for marker in (document.heading, document.table, "```python")
+        ), source
+        toggle_source(terminal)
+        restored = terminal.expect("╭─ python ", state="Finished", also=(preview,))["screen"]
+        check_preview(restored, complete=True)
         verification = document.verify(client, workspace)
         terminal.exit_cleanly()
 
@@ -1373,8 +1369,8 @@ def main():
 
     if options.cases is not None:
         available = dict([*cases, *lifecycle, ("browser", browser)])
+        available[UI_LAB] = lambda: native(UI_LAB, ui_lab)
         # The real 60-second deadline is a focused installed check, outside the default suite.
-        available["ui-lab"] = lambda: native("ui-lab", ui_lab)
         available["question-timeout"] = lambda: native("question-timeout", question_timeout)
         names = list(dict.fromkeys(options.cases.split(",")))
         unknown = [name for name in names if name not in available]

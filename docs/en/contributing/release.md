@@ -62,10 +62,7 @@ Release archives include the terminal client, server API, the built-in `kuku-doc
 
 ## Update channels
 
-- `stable` checks `releases/latest/download/latest.json` and skips pre-releases
-- `alpha` checks the latest pre-release manifest
-
-Set the channel with `kuku config set --patch 'update.channel = "alpha"'`. Use `stable` for published stable releases.
+The installers read the stable release manifest by default. To install a pre-release, pass the URL of that release’s `latest.json` with `--source` in the shell installer or `-Source` in PowerShell. Saving `update.channel` in the kuku configuration does not change the installer’s source.
 
 ## When 1.0 matters
 

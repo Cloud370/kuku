@@ -14,7 +14,7 @@ target/debug/kuku lab --record target/session.jsonl
 target/debug/kuku lab --replay target/session.jsonl
 ```
 
-录制会打开真实 TUI，沿用普通[连接参数](../reference/cli.md#连接与工作区选项)。使用 `/resume` 或发送测试消息，正常退出即可结束录制。实际发送可能产生费用或执行工具。文件包含客户端看到的快照、近期对话历史和带时间的更新，包括流式输出与工具结果。切换 Session 或 Agent 也可能录入对应内容。请私下保管，未经检查不要提交或分享。
+录制会打开真实 TUI，沿用普通[连接参数](../reference/cli.md#连接与工作区选项)。使用 `/resume` 或发送测试消息，正常退出即可结束录制。实际发送可能产生费用或执行工具。文件包含客户端看到的快照、近期对话历史和带时间的更新，包括流式输出与工具结果。录制时会从 Memory 快照中去掉笔记正文和编辑记录。对话和工具结果仍可能引用笔记或其他隐私内容。切换 Session 或 Agent 也可能录入对应内容。请私下保管，未经检查不要提交或分享。
 
 离线回放使用同一套 TUI，按当前终端尺寸重新排版。按**空格**暂停或继续，按 **R** 重播，按 **Esc** 退出。播完停在最后一帧。回放展示会话事件，无法还原未发送的草稿、按键和本地菜单，这些交互直接在正式客户端检查。比较不同版本时保持同一份录制和终端尺寸，再缩窄窗口检查换行。
 
@@ -59,6 +59,8 @@ cargo test --release -p kuku-tui stream_layout_profile -- --ignored --nocapture
 
 ### 付费安装验收
 
+用 `--expected-revision` 指定 Git 提交（`--intent` 必填），用 `--expected-version` 指定发行版本。两种付费模式都会在预留预算前核对安装的二进制文件是否符合指定值。
+
 使用已授权的[账本与凭据文件](#凭据与运行产物)。发行包真实交接场景核对实际文件修改和测试结果、工具执行期间更换客户端，以及终端、浏览器和脚本客户端之间的交接。证据见 `live-result.json`。[真实场景](../../../scripts/acceptance/interactive_live.py)
 
 ```bash
@@ -72,7 +74,7 @@ python3 scripts/acceptance/run.py --run-id LIVE_RUN_ID interactive \
 python3 scripts/acceptance/run.py --run-id INTENT_RUN_ID interactive \
   --intent openrouter --intent-case delegation --binary PATH_TO_BINARY \
   --intent-model MODEL --intent-effort EFFORT --intent-upstream UPSTREAM \
-  --revision EXPECTED_GIT_COMMIT --scratch-base PATH_OUTSIDE_CHECKOUT \
+  --expected-revision EXPECTED_GIT_COMMIT --scratch-base PATH_OUTSIDE_CHECKOUT \
   --secrets CREDENTIAL_FILE --ledger AUTHORIZED_LEDGER
 ```
 

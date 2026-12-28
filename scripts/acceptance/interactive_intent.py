@@ -12,12 +12,13 @@ import shutil
 import sys
 from urllib.parse import urlencode
 
+from evidence import require
 from interactive_fixture import EXE, InstalledClient, eventually, history, install, scratch_directory, serve
 from interactive_review import (
     APPROVAL, AUDIT, CLOSE, DELEGATE, EDIT, LOCATE, replay_release_review, review_workspace, verify_workspace,
 )
 from paid_model import RequestBoundary, RunLimits, paid_budget, route_for
-from run import ROOT, config_record, load_secrets, now, redact, write_json
+from run import ROOT, add_build_expectations, config_record, load_secrets, now, redact, verify_installed_build, write_json
 
 
 INTENT_REQUEST_BYTES = 64000
@@ -381,7 +382,7 @@ def run_selected_live(args, directory, record, scratch, bridge, checked):
     if args.intent:
         script, label, evidence, key = "interactive_intent.py", "installed-intent", directory / "intent", "intent_result"
         product = ["--archive" if args.archive else "--binary", str(artifact.resolve())]
-        options = ["--scratch-base", str(scratch), "--provider", args.intent, "--case", args.intent_case, "--revision", args.revision]
+        options = ["--scratch-base", str(scratch), "--provider", args.intent, "--case", args.intent_case]
         for flag, value in (("model", args.intent_model), ("effort", args.intent_effort), ("upstream", args.intent_upstream)):
             if value is not None:
                 options.extend(["--" + flag, value])
@@ -393,6 +394,9 @@ def run_selected_live(args, directory, record, scratch, bridge, checked):
         product = ["--archive", str(artifact.resolve())]
         options = ["--directory", str(scratch / "test")]
         result = evidence / "live-result.json"
+    for flag, value in (("--expected-revision", args.expected_revision), ("--expected-version", args.expected_version)):
+        if value is not None:
+            options.extend([flag, value])
     command = [sys.executable, str(Path(__file__).with_name(script)), *product, *options, "--bridge", str(bridge),
                "--evidence", str(evidence), "--run-id", record["run_id"], "--ledger", str(args.ledger.resolve()),
                "--secrets", str(args.secrets.resolve())]
@@ -407,6 +411,8 @@ def run_selected_live(args, directory, record, scratch, bridge, checked):
     finally:
         if result.is_file():
             record[key] = str(result)
+    require(json.loads(result.read_text(encoding="utf-8")).get("passed") is True,
+            "Paid installed checks did not report success")
     record["passed"] = True
 
 
@@ -427,12 +433,10 @@ def main():
     parser.add_argument("--max-output-tokens", type=int, default=2048)
     parser.add_argument("--case", default="all", choices=("all", "delivery", "delegation", "release-review"))
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--revision", required=True)
+    add_build_expectations(parser, require_revision=True)
     args = parser.parse_args()
     if args.keep_session and (args.case != "release-review" or args.scratch_base is None):
         parser.error("--keep-session requires --case release-review and an explicit --scratch-base")
-    if not re.fullmatch(r"[0-9a-f]{7,40}", args.revision):
-        parser.error("--revision must be a Git commit ID of at least seven hexadecimal characters")
     credentials = load_secrets(args.secrets)
     upstream_key = credentials.get(f"KUKU_TEST_{args.provider.upper()}_API_KEY")
     if not upstream_key:
@@ -448,9 +452,9 @@ def main():
     evidence = args.evidence.resolve()
     if args.scratch_base and args.scratch_base.resolve().is_relative_to(ROOT):
         raise ValueError("Intent installation requires a scratch directory outside the source tree")
-    assert args.bridge.is_file() and args.ledger.is_file()
+    require(args.bridge.is_file() and args.ledger.is_file(), "Intent checks require a PTY helper and budget ledger")
     evidence.mkdir(parents=True)
-    report = {"passed": False, "run_id": args.run_id, "started_at": now(), "revision": args.revision,
+    report = {"passed": False, "run_id": args.run_id, "started_at": now(), "revision": args.expected_revision,
               "selected_case": args.case, "artifact": config_record(artifact), "bridge": config_record(args.bridge),
               **route.evidence(limits), "ledger": str(budget.path), "requests": boundary.attempts,
               "transport_rejections": boundary.rejections, "cases": []}
@@ -469,16 +473,14 @@ def main():
             (client.home / "config.toml").write_text(route.config(endpoint, limits), encoding="utf-8")
             version, _ = client.cli(scratch, "--version")
             report.update(version=version.strip(), binary=config_record(executable))
-            installed_revision = re.search(r"\(([0-9a-f]{7,40})\)$", version.strip())
-            assert installed_revision and installed_revision[1].startswith(args.revision[:len(installed_revision[1])]), (
-                "Installed source revision does not match the selection"
-            )
+            verify_installed_build(report["version"], args.expected_revision, args.expected_version)
             try:
                 with client.terminal(scratch) as terminal:
                     terminal.expect("New session", state="Ready")
                     selected = client.request("GET", "/models/resolve").as_json()["selection"]
-                    assert selected["model"] == route.model and selected["connection"] == route.connection
-                    assert selected["settings"]["reasoning_effort"] == route.effort and not boundary.attempts
+                    require(selected["model"] == route.model and selected["connection"] == route.connection
+                            and selected["settings"]["reasoning_effort"] == route.effort and not boundary.attempts,
+                            "Unexpected model route, reasoning effort or premature provider request")
                     terminal.exit_cleanly()
                 boundary.reserve(budget, args.run_id, f"Native intent: {args.case}")
                 if args.case in {"all", "delivery"}:

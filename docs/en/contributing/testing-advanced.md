@@ -14,7 +14,7 @@ target/debug/kuku lab --record target/session.jsonl
 target/debug/kuku lab --replay target/session.jsonl
 ```
 
-Recording opens the real TUI with its usual [connection options](../reference/cli.md#connection-and-workspace-options). Use `/resume` or send a test prompt, then exit normally to finish the file. Real submissions can incur charges or run tools. The recording contains observed snapshots, recent conversation history and timed updates, including streamed output and tool results. Switching Sessions or Agents can include their data too. Keep recordings private. Do not commit or share them without reviewing their contents.
+Recording opens the real TUI with its usual [connection options](../reference/cli.md#connection-and-workspace-options). Use `/resume` or send a test prompt, then exit normally to finish the file. Real submissions can incur charges or run tools. The recording contains observed snapshots, recent conversation history and timed updates, including streamed output and tool results. The recorder omits note contents and edit history from the Memory snapshot. Conversations and tool results can still quote notes or other private data. Switching Sessions or Agents can include their data too. Keep recordings private. Do not commit or share them without reviewing their contents.
 
 Replay runs offline in the same TUI at the current terminal size. Press **Space** to pause or continue, **R** to start over and **Esc** to exit. The final frame stays visible. Replay shows Session events. It cannot reconstruct unsent drafts, key presses or local menus. Check these directly in the interactive client. Use the same recording and terminal dimensions across revisions, then repeat at a narrow width to check wrapping.
 
@@ -59,6 +59,8 @@ cargo test --release -p kuku-tui stream_layout_profile -- --ignored --nocapture
 
 ### Paid installed runs
 
+Use `--expected-revision` to pin the Git commit (required for `--intent`) and `--expected-version` to pin a release version. Both paid modes check the installed binary against the supplied values before reserving budget.
+
 Use an authorized [ledger and credential file](#credentials-and-run-artifacts). The live release handoff checks a real edit and test result, client replacement during a tool, and handoff among terminal, browser, and script clients. Read `live-result.json`. [Live scenario](../../../scripts/acceptance/interactive_live.py)
 
 ```bash
@@ -72,7 +74,7 @@ Use `--intent deepseek` or `--intent openrouter` to verify native reply, edit, a
 python3 scripts/acceptance/run.py --run-id INTENT_RUN_ID interactive \
   --intent openrouter --intent-case delegation --binary PATH_TO_BINARY \
   --intent-model MODEL --intent-effort EFFORT --intent-upstream UPSTREAM \
-  --revision EXPECTED_GIT_COMMIT --scratch-base PATH_OUTSIDE_CHECKOUT \
+  --expected-revision EXPECTED_GIT_COMMIT --scratch-base PATH_OUTSIDE_CHECKOUT \
   --secrets CREDENTIAL_FILE --ledger AUTHORIZED_LEDGER
 ```
 

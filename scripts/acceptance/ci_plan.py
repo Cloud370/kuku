@@ -15,6 +15,7 @@ PLATFORMS = {
 
 # Always include the unified binary so installed checks can reuse the test build.
 TERMINAL = ("kuku-tui", "kuku-cli", "kuku-app")
+UI_LAB = "ui-lab"
 RUST_SCOPES = {"terminal": TERMINAL, "hosts": (*TERMINAL, "kuku-client", "kuku-server"), "workspace": ()}
 
 # Exercise the process boundary that changed. The full suite owns variants of each flow.
@@ -45,7 +46,8 @@ CASE_RULES = (
     (("crates/kuku-cli/src/commands/run*",), ("delegated-json",)),
     (("crates/kuku-tui/src/ui*", "crates/kuku-tui/src/markup*", "crates/kuku-tui/src/transcript*",
       "crates/kuku-tui/src/theme*", "crates/kuku-tui/src/text.rs"), ("reading-activities",)),
-    (("scripts/acceptance/interactive_rendering.py",), ("rendering",)),
+    (("crates/kuku-tui/src/recording.rs", "crates/kuku-tui/src/recording/*", "locales/*/tui/lab.ftl"), (UI_LAB,)),
+    (("scripts/acceptance/interactive_rendering.py",), ("rendering", UI_LAB)),
     (("crates/kuku-tui/src/jobs*", "crates/kuku-tui/src/app/background_jobs.rs",
       "crates/kuku-tui/src/transcript/job.rs", "crates/kuku/src/session/runtime/jobs*",
       "crates/kuku/src/query/job_slots.rs", "crates/kuku-server/src/routes/jobs.rs",
@@ -66,19 +68,20 @@ WEB = ("apps/web/*", ".github/workflows/web-ci.yml",
 BROWSER = (*WEB, "apps/kuku/src/*", "apps/kuku/Cargo.toml", "crates/kuku-server/src/routes/*",
            "crates/kuku-server/src/service/access.rs", "crates/kuku-server/src/service/mod.rs",
            "crates/kuku-server/src/wire*", "scripts/acceptance/interactive_browser.py")
-SHARED_BUILD = ("Cargo.toml", "Cargo.lock", ".cargo/*", "crates/kuku/Cargo.toml", "crates/kuku/build.rs")
+SHARED_SDK = ("Cargo.toml", "Cargo.lock", ".cargo/*", "crates/kuku/Cargo.toml", "crates/kuku/build.rs",
+              "crates/kuku/src/util/process_tree.rs")
 TERMINAL_BACKEND = ("crates/kuku-tui/Cargo.toml", "crates/kuku-tui/src/terminal*", "apps/kuku/Cargo.toml")
 NATIVE_SDK = {
-    "windows": (*SHARED_BUILD, "crates/kuku/src/event/store.rs", "crates/kuku/src/event/store/archive.rs",
+    "windows": (*SHARED_SDK, "crates/kuku/src/event/store.rs", "crates/kuku/src/event/store/archive.rs",
                 "crates/kuku/src/event/store/snapshot.rs", "crates/kuku/src/event/store/packing.rs",
                 "crates/kuku/src/util/fs_sync*", "crates/kuku/src/util/private_directory*",
                 "crates/kuku/src/tool/builtin/common/file_io.rs",
                 "crates/kuku/src/tool/builtin/run_command*", "crates/kuku/tests/event_store.rs"),
-    "macos": (*SHARED_BUILD, "crates/kuku/src/util/bound_directory.rs",
-              "crates/kuku/src/tool/builtin/run_command/process.rs", "crates/kuku/src/*macos*"),
+    "macos": (*SHARED_SDK, "crates/kuku/src/util/bound_directory.rs", "crates/kuku/src/*macos*"),
 }
 NATIVE_TERMINAL = {
     "windows": (*TERMINAL_BACKEND, "crates/kuku-client/src/local*", "apps/kuku/*",
+                "crates/kuku-tui/build.rs", "crates/kuku-tui/src/setup/config/credential.rs",
                 "scripts/acceptance/desktop/*windows*", ".github/workflows/release.yml"),
     "macos": (*TERMINAL_BACKEND, "crates/kuku-tui/src/*macos*", "crates/kuku-client/src/*macos*"),
 }

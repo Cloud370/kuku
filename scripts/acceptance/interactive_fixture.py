@@ -26,6 +26,10 @@ from urllib.parse import quote, urlencode, urlsplit
 from evidence import FailureSummary
 
 
+if not __debug__:
+    raise RuntimeError("Acceptance requires Python assertions. Remove -O and unset PYTHONOPTIMIZE.")
+
+
 CONFIG = Path(__file__).resolve().with_name("fixtures") / "config.toml"
 TIMEOUT = 30
 TERMINAL_ROWS = 32

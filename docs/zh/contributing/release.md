@@ -64,10 +64,7 @@ release profile 使用 `opt-level = 2` 优先优化运行性能。构建去除�
 
 ## Update channels
 
-- `stable` 检查 `releases/latest/download/latest.json`，并跳过预发布
-- `alpha` 检查最新的预发布 manifest
-
-用 `kuku config set --patch 'update.channel = "alpha"'` 设置通道。选择已发布的稳定版本时使用 `stable`。
+安装脚本默认读取稳定版清单。安装预发布版本时，把该版本的 `latest.json` 地址传给 shell 脚本的 `--source` 或 PowerShell 脚本的 `-Source`。保存 `update.channel` 配置不会改变安装脚本的下载来源。
 
 ## When 1.0 matters
 

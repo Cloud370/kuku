@@ -12,13 +12,14 @@ import sys
 import threading
 from urllib.parse import quote, urlencode
 
+from evidence import require
 from interactive_browser import open_session
 from interactive_fixture import InstalledClient, eventually, install, serve
 from interactive_rendering import select_message_action
 from playwright.sync_api import sync_playwright
 
 from paid_model import paid_budget
-from run import ROOT, load_secrets, write_json
+from run import ROOT, add_build_expectations, load_secrets, verify_installed_build, write_json
 
 MODEL = "deepseek-flash"
 MAX_REQUESTS = 12
@@ -130,7 +131,8 @@ def setup_workspace(workspace):
     subprocess.run(["git", "-c", "user.name=Acceptance", "-c", "user.email=check@localhost",
                     "commit", "-qm", "Initial CSV totals"], cwd=workspace, check=True)
     result = subprocess.run([sys.executable, "-m", "unittest", "-v"], cwd=workspace, capture_output=True)
-    assert result.returncode != 0 and b"test_quoted_groups" in result.stderr
+    require(result.returncode != 0 and b"test_quoted_groups" in result.stderr,
+            "The unmodified CSV fixture must fail the quoted groups test")
 
 
 def config(endpoint):
@@ -154,12 +156,12 @@ def handoff(client, workspace, browser, args, result):
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
         assets = client.request("GET", "/", authenticated=False)
-        assert assets.status == 200 and assets.content_type.startswith("text/html"), (
-            "The live browser case requires an archive built with embedded Web assets"
-        )
+        require(assets.status == 200 and assets.content_type.startswith("text/html"),
+                "The live browser case requires an archive built with embedded Web assets")
         catalog = client.request("GET", "/models").as_json()
-        assert catalog["default_model"] == {"connection": "deepseek-chat", "model": MODEL}
-        assert all("error" not in model for model in catalog["models"]), "Server cannot resolve its model configuration"
+        require(catalog["default_model"] == {"connection": "deepseek-chat", "model": MODEL}
+                and all("error" not in model for model in catalog["models"]),
+                "Server did not resolve the selected model configuration")
         paid_budget(args.ledger, "deepseek").reserve(
             args.run_id, RESERVATION_USD,
             "One installed-client development task. At most 12 upstream requests, 48000 serialized bytes "
@@ -215,8 +217,8 @@ def handoff(client, workspace, browser, args, result):
     (args.evidence / "project.diff").write_bytes(subprocess.check_output(["git", "diff"], cwd=workspace))
     checks = subprocess.run([sys.executable, "-m", "unittest", "-v"], cwd=workspace, capture_output=True)
     (args.evidence / "project-checks.txt").write_bytes(checks.stdout + checks.stderr)
-    assert checks.returncode == 0
-    result.update(passed=True, changed_files=files, check_exit=0, upgrade_during_tool=True)
+    result.update(changed_files=files, check_exit=checks.returncode, upgrade_during_tool=True)
+    require(checks.returncode == 0, "CSV regression checks failed")
 
 
 def saved_output_rows(screen):
@@ -319,6 +321,7 @@ def main():
     for arg in ("archive", "bridge", "directory", "evidence", "ledger", "secrets"):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--run-id", required=True)
+    add_build_expectations(parser)
     args = parser.parse_args()
     directory = args.directory.resolve()
     if directory.is_relative_to(ROOT) or directory.exists() and any(directory.iterdir()):
@@ -329,15 +332,18 @@ def main():
     key = load_secrets(args.secrets).get("KUKU_TEST_DEEPSEEK_API_KEY")
     if not key:
         raise ValueError("DeepSeek acceptance credential is missing")
-    client.env.update(KUKU_TEST_DEEPSEEK_API_KEY=key,
-                      PATH=str(binary.parent) + os.pathsep + client.env["PATH"])
-    install(args.archive, client.home, client.env)
-    workspace = client.workspace("csv-project")
-    setup_workspace(workspace)
     attempts = []
     result = {"passed": False, "provider": PROVIDER_HOST, "model": MODEL,
               "reasoning_effort": "low", "reservation_usd": RESERVATION_USD, "requests": attempts}
     try:
+        install(args.archive, client.home, client.env)
+        version, _ = client.cli(directory, "--version")
+        result["version"] = version.strip()
+        verify_installed_build(result["version"], args.expected_revision, args.expected_version)
+        client.env.update(KUKU_TEST_DEEPSEEK_API_KEY=key,
+                          PATH=str(binary.parent) + os.pathsep + client.env["PATH"])
+        workspace = client.workspace("csv-project")
+        setup_workspace(workspace)
         with sync_playwright() as playwright, serve(provider_boundary(attempts)) as endpoint:
             browser = playwright.chromium.launch()
             try:
@@ -347,6 +353,7 @@ def main():
                 (workspace / ".review-ready").touch()
                 client.stop()
                 browser.close()
+        result["passed"] = True
     finally:
         write_json(args.evidence / "live-result.json", result)
     print("Installed TUI, browser and CLI completed the budgeted real-provider task")

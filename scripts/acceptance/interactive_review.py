@@ -356,12 +356,12 @@ return {checked: checks.length, checks};
     print(f"Settlement review Session {session} in {client.directory}")
 
 
-def dense_transcript(client, reference=False):
+def dense_transcript(client):
     workspace = client.workspace("dense-transcript")
     scenario = DenseTranscript(client, workspace)
     screens = []
-    tool_state = "Running tools" if reference else "Running command"
-    reply_state = "Streaming reply" if reference else "Reply"
+    tool_state = "Running command"
+    reply_state = "Reply"
     tool_heading = re.compile(
         r"(?:Read-only activity · \d+ calls|Read (?:file|\d+ files)|Find files|Search text|"
         r"Write file|Edit file|Run command|Tool [a-z_]+)"
@@ -397,7 +397,7 @@ def dense_transcript(client, reference=False):
                             "the full tool transcript in a tall terminal")
         # Following now opens the newest activity by default. This scenario
         # measures and inspects the deliberately compact presentation.
-        if not reference and scenario.read_target in screen:
+        if scenario.read_target in screen:
             terminal.click_text(screen, scenario.activity_group)
             screen = read_while(terminal, lambda value: running_view(value, height)
                                 and scenario.activity_group in value and scenario.read_target not in value,
@@ -405,12 +405,9 @@ def dense_transcript(client, reference=False):
         lines = screen.splitlines()
         headings = [index for index, line in enumerate(lines) if tool_heading.search(line)]
         last = next(index for index, line in enumerate(lines) if TOOL_PROGRAM in line)
-        if reference:
-            assert len(headings) == 21, screen
-        else:
-            first = next(index for index, line in enumerate(lines) if scenario.activity_group in line)
-            assert lines[first].lstrip().startswith(f"▸ {scenario.activity_group}"), screen
-            assert all(not row.lstrip().startswith("▸ ") for row in lines[first + 1:last + 1]), screen
+        first = next(index for index, line in enumerate(lines) if scenario.activity_group in line)
+        assert lines[first].lstrip().startswith(f"▸ {scenario.activity_group}"), screen
+        assert all(not row.lstrip().startswith("▸ ") for row in lines[first + 1:last + 1]), screen
         assert last >= headings[-1], screen
         return {"summary_rows": len(headings), "tool_rows": last - headings[0] + 1}
 
@@ -475,20 +472,18 @@ def dense_transcript(client, reference=False):
             terminal.expect(tool_state)
             terminal.type(scenario.draft)
             measurements = measure_tools(terminal)
-            overview_height = 36 if reference else 48
+            overview_height = 48
             terminal.request("resize", rows=overview_height, cols=140)
             wide = read_while(terminal, lambda value: running_view(value, overview_height)
                               and scenario.missing in value and scenario.draft in value,
                               "the wide tool turn")
             screens.append(("Dense tool turn with a running command and local draft", wide))
-            if not reference:
-                assert all(text in wide for text in (scenario.activity_group, *scenario.file_cards)), wide
-                inspect_tools(terminal, wide)
+            assert all(text in wide for text in (scenario.activity_group, *scenario.file_cards)), wide
+            inspect_tools(terminal, wide)
             terminal.request("resize", rows=26, cols=74)
-            running_card = "Run command · running" if reference else TOOL_PROGRAM
             narrow = read_while(terminal, lambda value: running_view(value, 26) and scenario.missing in value
                                 and scenario.draft in value
-                                and any(running_card in line and "running" in line for line in value.splitlines()),
+                                and any(TOOL_PROGRAM in line and "running" in line for line in value.splitlines()),
                                 "the narrow tool turn")
             screens.append(("Narrow tool turn with the same draft", narrow))
             terminal.request("resize", rows=32, cols=140)
@@ -500,10 +495,9 @@ def dense_transcript(client, reference=False):
             narrow = terminal.expect(scenario.source, state=reply_state, also=(scenario.draft,), rows=26)["screen"]
             assert scenario.draft in narrow and scenario.end not in narrow, narrow
             screens.append(("Narrow Chinese report while the Rust fence is open", narrow))
-        if not reference:
-            terminal.request("resize", rows=32, cols=74)
+        terminal.request("resize", rows=32, cols=74)
         complete = terminal.expect(scenario.end, state="Finished", also=(scenario.draft,),
-                                   rows=26 if reference else 32)["screen"]
+                                   rows=32)["screen"]
         assert all(text in complete for text in (scenario.draft, "验证项目", "十二项通过", "dense-literal verification saved")), complete
         screens.append(("Complete report and unchanged draft", complete))
         verification = scenario.verify()

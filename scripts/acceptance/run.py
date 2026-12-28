@@ -29,7 +29,7 @@ from benchmark_resources import (CASE_RESOURCE_LIMITS, ResourceSampler, case_res
                                  read_case_cgroup, validate_case_limits)
 from benchmark_runtime import (attempt_passed, bundle_ca, file_hashes, fresh_verifier_directory,
                                inspect_reference_agent, prepare_benchmark_agent, reward, verifier_passed, verifier_summary)
-from ci_plan import RUST_SCOPES, cargo_args, changed_paths, rust_scope
+from ci_plan import RUST_SCOPES, UI_LAB, cargo_args, changed_paths, rust_scope
 from evidence import FailureSummary, inspect_sdk
 
 
@@ -672,8 +672,9 @@ def run_interactive(args, directory, record):
         raise ValueError("Desktop interactive acceptance requires Linux and Docker")
     if args.live and (not args.archive or not args.secrets or not args.ledger):
         raise ValueError("Live interactive acceptance requires --archive, --secrets and --ledger")
-    if args.intent and (not args.secrets or not args.ledger or not args.revision or not (args.archive or args.binary) or args.browser):
-        raise ValueError("--intent requires --archive or --binary, --secrets, --ledger and --revision, without --browser")
+    if args.intent and (not args.secrets or not args.ledger or not args.expected_revision
+                        or not (args.archive or args.binary) or args.browser):
+        raise ValueError("--intent requires --archive or --binary, --secrets, --ledger and --expected-revision, without --browser")
     if not args.intent and any((args.intent_model, args.intent_effort, args.intent_upstream,
                                 args.intent_max_requests != 36, args.intent_max_output_tokens != 2048)):
         raise ValueError("Select --intent to set its model, reasoning effort, or upstream endpoint")
@@ -725,8 +726,8 @@ def run_interactive(args, directory, record):
                 shutil.copy2(args.binary, binary)
         else:
             features = ["kuku-app/embedded-web-assets"] if record["browser"] or args.embedded_web_assets else []
-            if "ui-lab" in cases:
-                features.append("kuku-app/ui-lab")
+            if UI_LAB in cases:
+                features.append(f"kuku-app/{UI_LAB}")
             record["input"] = {"type": "source_install", "features": features,
                                "profile": "debug", "target_dir": str(ROOT / "target")}
             if record["browser"] and not args.embedded_web_assets:
@@ -740,8 +741,7 @@ def run_interactive(args, directory, record):
         version = checked([str(binary), "--version"], "installed-version", timeout=30, cwd=scratch_dir)
         build_version = Path(version["log"]).read_text(encoding="utf-8").strip()
         record["binary"]["version"] = build_version
-        if args.expected_revision or args.expected_version:
-            verify_installed_build(build_version, args.expected_revision, args.expected_version)
+        verify_installed_build(build_version, args.expected_revision, args.expected_version)
         bridge = scratch_dir / f"interactive_pty{EXE}"
         shutil.copy2(bridge_source or build_bridge(), bridge)
         record["bridge"] = config_record(bridge)
@@ -786,14 +786,26 @@ def run_interactive(args, directory, record):
     record["passed"] = True
 
 
+def add_build_expectations(parser, *, require_revision=False):
+    parser.add_argument("--expected-revision", required=require_revision,
+                        help="require the installed binary to identify this Git commit (7–40 hex digits)")
+    parser.add_argument("--expected-version", help="require the installed binary to report this version")
+
+
 def verify_installed_build(build, expected_revision, expected_version):
+    if expected_revision is None and expected_version is None:
+        return
     parsed = re.fullmatch(r"kuku (\S+) \(([0-9a-f]{7,40})\)", build)
     if not parsed:
         raise ValueError(f"Expected a release version and source revision, got {build!r}")
     version, revision = parsed.groups()
-    if expected_revision and not expected_revision.startswith(revision):
-        raise ValueError(f"Installed revision {revision} does not match {expected_revision}")
-    if expected_version and version != expected_version:
+    if expected_revision is not None:
+        if not re.fullmatch(r"[0-9a-f]{7,40}", expected_revision):
+            raise ValueError("--expected-revision must be a Git commit ID of 7–40 hexadecimal characters")
+        # Either the selected commit or the binary's Git ID may be abbreviated.
+        if not (expected_revision.startswith(revision) or revision.startswith(expected_revision)):
+            raise ValueError(f"Installed revision {revision} does not match {expected_revision}")
+    if expected_version is not None and version != expected_version:
         raise ValueError(f"Installed version {version} does not match {expected_version}")
 
 
@@ -822,8 +834,7 @@ def parser():
     interactive.add_argument("--cases", help="run only the comma-separated installed scenarios")
     interactive.add_argument("--native-smoke", action="store_true", help="exercise composer actions, first run, model editing and paste on the native terminal")
     interactive.add_argument("--scope", choices=(*RUST_SCOPES, "sdk"), help="reuse the Cargo package selection of the preceding contract")
-    interactive.add_argument("--expected-revision", help="require the installed binary to identify this source commit")
-    interactive.add_argument("--expected-version", help="require the installed binary to report this version")
+    add_build_expectations(interactive)
     scenario = interactive.add_mutually_exclusive_group()
     scenario.add_argument("--desktop", action="store_true", help="also exercise an isolated Linux or Windows graphical terminal")
     scenario.add_argument("--desktop-only", action="store_true", help="exercise only the isolated graphical terminal")
@@ -836,7 +847,6 @@ def parser():
     interactive.add_argument("--intent-upstream", help="exact OpenRouter endpoint tag for --intent")
     interactive.add_argument("--intent-max-requests", type=int, default=36)
     interactive.add_argument("--intent-max-output-tokens", type=int, default=2048)
-    interactive.add_argument("--revision", help="expected installed source revision for --intent")
     interactive.add_argument("--windows-terminal", type=Path, help="existing WindowsTerminal.exe in a dedicated test desktop")
     interactive.add_argument("--secrets", type=Path, help="explicit credentials file for budgeted interactive checks")
     interactive.add_argument("--ledger", type=Path, help="existing budget ledger for the selected API service")

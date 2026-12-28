@@ -16,10 +16,11 @@ def expect_decision(call, question, text, *, default=False):
     assert text not in messages, "The decision also arrived as a normal message"
 
 
-def reply(client, workspace, session, question, command_id, text):
+def reply(client, workspace, session, question, command_id, text, *, channel=None):
     return client.request("POST", f"/sessions/{session}/commands", payload={
         "workspace": str(workspace), "agent": question["agent"], "type": "reply_question",
         "command_id": command_id, "request_id": question["id"], "text": text,
+        **({"channel": channel} if channel is not None else {}),
     })
 
 
@@ -81,7 +82,10 @@ def inline_questions(client):
         terminal.resume(prompt)
         screen = terminal.expect(final, also=(answer, "Answer"), absent=("F2 Reply", "Turn 2"))["screen"]
         assert screen.count(answer) == 1, screen
-        replay = reply(client, workspace, session, request, decision["command_id"], answer).as_json()
+        # Reusing a command ID requires the original input channel as well as the answer.
+        assert reply(client, workspace, session, request, decision["command_id"], answer).status == 409
+        replay = reply(client, workspace, session, request, decision["command_id"], answer,
+                       channel="kuku TUI").as_json()
         assert replay["replayed"] and replay["receipt"]["command_id"] == decision["command_id"]
         provider.assert_idle(0.15)
         terminal.submit(answer)

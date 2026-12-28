@@ -130,6 +130,10 @@ fn main() {
                 ids.insert(name.clone()),
                 "duplicate message ID {id} in {file}"
             );
+            // Only Unix syncs the newly created credential directory's parent.
+            if id == "setup-key-parent" {
+                out.push_str("#[cfg(unix)]\n");
+            }
             if let (Some(a), Some(b)) = (msg.text, &translated.text) {
                 writeln!(&mut out,"pub(crate) fn {name}(self)->&'static str{{match self{{Self::En=>{a:?},Self::Zh=>{b:?}}}}}").unwrap();
             } else {
