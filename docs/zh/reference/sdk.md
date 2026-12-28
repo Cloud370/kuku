@@ -181,7 +181,9 @@ async fn respond(
 }
 ```
 
-重开后仍待审批的工具调用也适用此流程。同一 Turn 可能因另一项调用再次等待。如果决定已经提交，用 `reply_permission_receipt` 校验，重开后显式推进符合条件的工作。重试中断的操作前，先检查[恢复与副作用](../how-it-works/permissions.md#恢复与副作用)。
+上面的示例也适用于重开后仍待审批的调用。同一 Turn 稍后可能还有其他调用需要审批。
+
+如果没收到响应，先用 `reply_permission_receipt` 核对。重复提交已保存的审批决定只会返回原回执。如果工作一直没有恢复，先检查[恢复与副作用](../how-it-works/permissions.md#恢复与副作用)，确认可以继续后调用 `advance`。
 
 ## 操作
 
@@ -214,6 +216,7 @@ async fn respond(
 | `expire_question(address, request_id, now_ms)` | 到期后提交第一项假设，过早或已失效的回调返回 `false` |
 | `active_execution_groups()` | 按委派关系列出仍有成员在执行的各组 Agent 地址。排在其他任务之后的委派不会加入当前任务所在的组。 |
 | `advance_needs_capacity(address)` | 预估显式推进是否需要执行名额。这个判断不授予任何操作权限。 |
+| `input_retry_needs_capacity(&receipt)` | 核对原输入后，判断重发是否可能唤醒 Agent。返回 `false` 时，宿主可直接返回原回执。 |
 | `pending_wakes()` | 查看可以继续处理的答复、超时决定和匹配的委派结果。每个 Agent 至多返回一个 `Receipt`。 |
 | `wake_input(&receipt)` | 复核入箱记录并激活对应 Agent。回执失效或 Agent 当前无法运行时返回 `false` |
 | `manage_memory(command_id, address, action).await` | 提交 `kuku::memory::MemoryAction`，取得持久回执 |

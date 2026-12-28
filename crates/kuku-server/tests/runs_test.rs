@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::TestServer;
-use common::mock_provider::{self, ControlledProvider, text_response};
+use common::mock_provider::{self, ControlledProvider, ProviderCall, text_response};
 use httpmock::Method;
 use kuku::config::ModelRef;
 use kuku::event::{EventPayload, EventStore};
@@ -1134,6 +1134,239 @@ async fn a_late_stop_cannot_cancel_a_replacement_execution() {
         .await;
 }
 
+async fn start_work(
+    server: &TestServer,
+    provider: &mut ControlledProvider,
+    id: &str,
+) -> ProviderCall {
+    let command = json!({"type":"send","command_id":"start","text":id,"create":{}});
+    server.submit(id, command).await;
+    provider.next().await
+}
+
+async fn finish_work(server: &TestServer, id: &str, call: ProviderCall) {
+    call.reply(text_response("Done"));
+    server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["last_output"] == "Done")
+        .await;
+}
+
+async fn assert_execution_limit(server: &TestServer, id: &str, command: Value) {
+    let (status, problem) = server.command(id, command).await;
+    assert_eq!(429, status, "{problem}");
+    assert_eq!("execution_limit", problem["code"]);
+}
+
+async fn assert_replays(
+    server: &TestServer,
+    id: &str,
+    mut command: Value,
+    mut expected: Value,
+    conflict: (&str, Value),
+) {
+    command["workspace"] = json!(server.workspace.path());
+    command["agent"] = json!("main");
+    expected["replayed"] = json!(true);
+    let mut changed = command.clone();
+    changed[conflict.0] = conflict.1;
+    for replay_only in [true, false] {
+        let submit = |body: &Value| {
+            server
+                .request(wreq::Method::POST, &format!("/sessions/{id}/commands"))
+                .query(&[("replay_only", replay_only)])
+                .json(body)
+                .send()
+        };
+        let response = submit(&command).await.unwrap();
+        assert_eq!(200, response.status());
+        assert_eq!(expected, response.json::<Value>().await.unwrap());
+        let response = submit(&changed).await.unwrap();
+        assert_eq!(409, response.status());
+        assert_eq!(
+            "command_conflict",
+            response.json::<Value>().await.unwrap()["code"]
+        );
+    }
+}
+
+// Recover the actual journal after the reply committed but before its worker started.
+async fn restart_after_reply(server: &mut TestServer, id: &str, reply: &Value) {
+    server.restart().await;
+    let path = server.events_path(id);
+    let end = reply["receipt"]["event_id"].as_u64().unwrap();
+    let journal = std::fs::read_to_string(&path).unwrap();
+    let prefix: String = journal.split_inclusive('\n').take(end as usize).collect();
+    std::fs::write(&path, prefix).unwrap();
+    assert_eq!(end, EventStore::read_head(&path).unwrap());
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
+}
+
+#[tokio::test]
+async fn next_turn_send_cannot_wake_a_recovered_question_reply_at_capacity() {
+    let mut provider = ControlledProvider::start().await;
+    let mut server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    let id = "queued-question-reply";
+    let first = start_work(&server, &mut provider, id).await;
+    first.reply(mock_provider::tool_response(
+        "ask_user",
+        "question",
+        json!({"question":"Which name?","options":["Ada","Ren"],"if_unanswered":"wait"}),
+    ));
+    provider
+        .next()
+        .await
+        .reply(text_response("Waiting for a name."));
+    let waiting = server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["status"] == "waiting")
+        .await;
+    let answer = json!({
+        "type":"reply_question","command_id":"answer","text":"chosen-name",
+        "request_id":waiting["agent"]["questions"][0]["id"]
+    });
+    let reply = server.submit(id, answer).await;
+    finish_work(&server, id, provider.next().await).await;
+    restart_after_reply(&mut server, id, &reply).await;
+    assert_eq!(1, operations(&server, id, "question_replied"));
+
+    let ongoing = start_work(&server, &mut provider, "occupied").await;
+    let next =
+        json!({"type":"send","command_id":"next","text":"separate-task","timing":"next_turn"});
+    let queued = server.submit(id, next.clone()).await;
+    assert_eq!("queued", queued["status"]);
+    assert_eq!(1, operations(&server, id, "execution_started"));
+    assert_replays(&server, id, next, queued, ("timing", json!("steer"))).await;
+    let blocked = server.snapshot(id, "main").await;
+    assert_eq!("waiting", blocked["agent"]["status"]);
+    assert_eq!(2, blocked["agent"]["pending_inputs"]);
+    assert_execution_limit(&server, id, json!({"type":"advance","command_id":"resume"})).await;
+    provider.assert_idle();
+
+    finish_work(&server, "occupied", ongoing).await;
+    let resumed = provider.next().await;
+    let messages = resumed.request["messages"].to_string();
+    assert_eq!(1, messages.matches("chosen-name").count());
+    assert!(!messages.contains("separate-task"));
+    let turn = &waiting["agent"]["turn"];
+    assert_eq!(*turn, server.snapshot(id, "main").await["agent"]["turn"]);
+    resumed.reply(text_response("Answered"));
+    let later = provider.next().await;
+    assert_eq!(
+        1,
+        later.request["messages"]
+            .to_string()
+            .matches("separate-task")
+            .count()
+    );
+    assert_ne!(*turn, server.snapshot(id, "main").await["agent"]["turn"]);
+    finish_work(&server, id, later).await;
+    assert_eq!(3, operations(&server, id, "execution_started"));
+    provider.assert_idle();
+}
+
+#[tokio::test]
+async fn permission_replay_after_restart_waits_for_explicit_advance_at_capacity() {
+    let mut provider = ControlledProvider::start().await;
+    let mut server =
+        TestServer::start_deferred(mock_provider::make_test_config(provider.port())).await;
+    let id = "committed-approval";
+    let first = start_work(&server, &mut provider, id).await;
+    first.reply(mock_provider::tool_response(
+        "write_file",
+        "write",
+        json!({"path":"approved.txt","content":"approved\n","brief":"write after approval"}),
+    ));
+    let waiting = server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["permission"].is_object())
+        .await;
+    let decision = json!({
+        "type":"reply_permission","command_id":"allow","allow":true,
+        "request_id":waiting["agent"]["permission"]["id"]
+    });
+    let original = server.submit(id, decision.clone()).await;
+    finish_work(&server, id, provider.next().await).await;
+    restart_after_reply(&mut server, id, &original).await;
+    // The approved write had not happened at this journal position.
+    let proof = server.workspace.path().join("approved.txt");
+    std::fs::remove_file(&proof).unwrap();
+    assert_eq!(1, operations(&server, id, "permission_replied"));
+
+    let ongoing = start_work(&server, &mut provider, "occupied").await;
+    assert_replays(&server, id, decision, original, ("allow", json!(false))).await;
+    assert_eq!(1, operations(&server, id, "execution_started"));
+    assert!(!proof.exists());
+    provider.assert_idle();
+    let advance = json!({"type":"advance","command_id":"resume"});
+    assert_execution_limit(&server, id, advance.clone()).await;
+    assert_eq!(0, operations(&server, id, "agent_resumed"));
+
+    finish_work(&server, "occupied", ongoing).await;
+    server.submit(id, advance).await;
+    finish_work(&server, id, provider.next().await).await;
+    assert_eq!("approved\n", std::fs::read_to_string(proof).unwrap());
+    assert_eq!(1, operations(&server, id, "permission_replied"));
+    assert_eq!(2, operations(&server, id, "execution_started"));
+    let events = EventStore::replay(server.events_path(id)).unwrap();
+    assert_eq!(
+        1,
+        events
+            .iter()
+            .filter(
+                |event| matches!(&event.payload, EventPayload::Unknown(value)
+        if value["kind"] == "runtime.tool_dispatched" && value["tool_call_id"] == "write")
+            )
+            .count()
+    );
+    provider.assert_idle();
+}
+
+#[tokio::test]
+async fn queued_send_replay_after_cancel_stays_queued_at_capacity() {
+    let mut provider = ControlledProvider::start().await;
+    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
+    let id = "cancel-with-queue";
+    let first = start_work(&server, &mut provider, id).await;
+    let execution = server.snapshot(id, "main").await["agent"]["execution_id"].clone();
+    let queued =
+        json!({"type":"send","command_id":"later","text":"Queued follow-up","timing":"next_turn"});
+    let original = server.submit(id, queued.clone()).await;
+    assert_eq!("queued", original["status"]);
+    let cancel = json!({"type":"cancel","command_id":"cancel","execution_id":execution});
+    server.submit(id, cancel).await;
+    drop(first);
+
+    let ongoing = start_work(&server, &mut provider, "occupied").await;
+    let conflict = ("text", json!("Conflicting work"));
+    assert_replays(&server, id, queued.clone(), original.clone(), conflict).await;
+    let fresh = json!({"type":"send","command_id":"new","text":"New work"});
+    assert_execution_limit(&server, id, fresh).await;
+    let advance = json!({"type":"advance","command_id":"resume"});
+    assert_execution_limit(&server, id, advance.clone()).await;
+    finish_work(&server, "occupied", ongoing).await;
+    assert_eq!("queued", server.submit(id, queued.clone()).await["status"]);
+    assert_eq!(
+        "stopped",
+        server.snapshot(id, "main").await["agent"]["status"]
+    );
+    assert_eq!(1, operations(&server, id, "execution_started"));
+    assert_eq!(2, operations(&server, id, "input_delivered"));
+    provider.assert_idle();
+
+    server.submit(id, advance).await;
+    let resumed = provider.next().await;
+    assert!(
+        resumed.request["messages"]
+            .to_string()
+            .contains("Queued follow-up")
+    );
+    finish_work(&server, id, resumed).await;
+    let accepted = server.submit(id, queued).await;
+    assert_eq!(original["receipt"], accepted["receipt"]);
+    assert_eq!("accepted", accepted["status"]);
+    assert_eq!(2, operations(&server, id, "execution_started"));
+    provider.assert_idle();
+}
+
 #[tokio::test]
 async fn editing_an_interrupted_input_respects_the_server_execution_limit() {
     let mut provider = ControlledProvider::start().await;
@@ -1159,29 +1392,15 @@ async fn editing_an_interrupted_input_respects_the_server_execution_limit() {
         .unwrap()
         .id;
 
-    let other = "occupied";
-    server
-        .submit(
-            other,
-            json!({"type":"send","command_id":"occupied","text":"Keep this worker active","create":{}}),
-        )
-        .await;
-    let ongoing = provider.next().await;
+    let ongoing = start_work(&server, &mut provider, "occupied").await;
     let edited = json!({
         "type":"send","command_id":"edit","text":"Replacement input","original_message":original_event
     });
-    let (status, problem) = server.command(session, edited.clone()).await;
-    assert_eq!(429, status);
-    assert_eq!("execution_limit", problem["code"]);
+    assert_execution_limit(&server, session, edited.clone()).await;
     assert_eq!(0, operations(&server, session, "message_rewind"));
     provider.assert_idle();
 
-    ongoing.reply(text_response("Released capacity"));
-    server
-        .wait_for_snapshot(other, "main", |snapshot| {
-            snapshot["agent"]["status"] == "idle"
-        })
-        .await;
+    finish_work(&server, "occupied", ongoing).await;
     server.submit(session, edited).await;
     let replacement = provider.next().await;
     let messages = replacement.request["messages"].to_string();

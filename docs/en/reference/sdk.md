@@ -181,7 +181,9 @@ async fn respond(
 }
 ```
 
-This also works after reopening a pending tool approval. The same Turn can wait again for a different call. If the decision was already committed, verify it with `reply_permission_receipt` and explicitly advance eligible work after reopen. Check [recovery and side effects](../how-it-works/permissions.md#recovery-and-side-effects) before retrying interrupted operations.
+Use this example for a pending approval, including one restored after reopening. The same Turn may ask about another call later.
+
+If the response was lost, check `reply_permission_receipt` first. Repeating a saved decision returns its receipt without starting a worker. If execution never resumed, check [recovery and side effects](../how-it-works/permissions.md#recovery-and-side-effects) and call `advance` when the Agent can continue.
 
 ## Operations
 
@@ -214,6 +216,7 @@ This also works after reopening a pending tool approval. The same Turn can wait 
 | `expire_question(address, request_id, now_ms)` | Commit a due first-option assumption. Early or stale callbacks return `false` |
 | `active_execution_groups()` | Read the Agent addresses in each delegation tree with a running worker. A task queued behind unrelated work does not join that work’s group. |
 | `advance_needs_capacity(address)` | Check whether explicit advancement may start a worker. This hint does not authorize an operation. |
+| `input_retry_needs_capacity(&receipt)` | After verifying the original input, check whether resending it may wake the Agent. If `false`, the Host can return the receipt directly. |
 | `pending_wakes()` | Find ready replies, timeout decisions and matching delegation results. Returns at most one `Receipt` per Agent. |
 | `wake_input(&receipt)` | Recheck the queued delivery and activate its Agent. Returns `false` if the receipt is stale or the Agent cannot run |
 | `manage_memory(command_id, address, action).await` | Submit a `kuku::memory::MemoryAction` and receive a durable receipt |

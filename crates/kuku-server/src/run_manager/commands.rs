@@ -54,20 +54,16 @@ impl RunManager {
             })
             .transpose()?
             .flatten();
-        if replay_only {
-            if let Some(receipt) = original_input {
+        let needs_capacity = if let Some(receipt) = original_input {
+            if replay_only || !open.session.input_retry_needs_capacity(&receipt)? {
                 let status = input_status(&open.session, &receipt);
                 return Ok(CommandResult::new(receipt, true, status));
             }
-        }
-        let deliverable = original_input.as_ref().is_none_or(|receipt| {
-            input_status(&open.session, receipt) == Some(InputStatus::Queued)
-        });
-        if deliverable
-            && (!replayed || input.is_some())
-            && activating(&command, &open.session, address)
-            && !open.capacity.covers(address)
-        {
+            true
+        } else {
+            !replayed && activating(&command, &open.session, address)
+        };
+        if needs_capacity && !open.capacity.covers(address) {
             open.capacity.reserve(address, self.acquire_permit()?);
         }
         let stops_execution = matches!(command, Command::Cancel { .. } | Command::Interrupt { .. });

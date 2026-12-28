@@ -9,10 +9,14 @@ use crate::{Error, Result};
 use super::record::{AgentState, Record, State, timestamp};
 use super::turns::TurnProgress;
 use super::usage::UnfinishedSummary;
-use super::{Activation, AgentStatus, InputSource, Session, Worker, ensure_open};
+use super::{
+    Activation, AgentStatus, Input, InputSource, InputStatus, InputTiming, Receipt, Session,
+    Worker, ensure_open,
+};
 
-pub(super) enum Trigger {
+pub(super) enum Trigger<'a> {
     Wake,
+    Delivery(&'a Receipt),
     Advance,
 }
 
@@ -22,24 +26,53 @@ pub(super) enum Work {
 }
 
 impl AgentState {
-    fn ready(&self, state: &State, trigger: Trigger) -> bool {
-        match self.snapshot.status {
-            AgentStatus::Stopped | AgentStatus::Interrupted => false,
-            AgentStatus::Waiting => {
-                // The same delivery must both satisfy the wait and request a wake.
-                // An unrelated result cannot activate an enqueue-only instruction.
+    fn queued_wake(&self, receipt: &Receipt) -> Option<&Input> {
+        self.inbox
+            .iter()
+            .rev()
+            .find(|entry| entry.receipt == *receipt && entry.input.activation == Activation::Wake)
+            .map(|entry| &entry.input)
+    }
+
+    pub(super) fn resumes_on_delivery(&self, receipt: &Receipt, new_input: bool) -> bool {
+        (self.snapshot.status == AgentStatus::Stopped
+            || new_input && self.snapshot.status == AgentStatus::Interrupted)
+            && self.active_epoch.is_none()
+            && !self.snapshot.resume_blocked
+            && self.snapshot.job_needing_review().is_none()
+            && self.stopped_at.is_none_or(|stop| receipt.event_id > stop)
+            && self.queued_wake(receipt).is_some_and(|input| {
+                matches!(input.source, InputSource::User | InputSource::Host(_))
+            })
+    }
+
+    fn ready(&self, state: &State, trigger: Trigger<'_>) -> bool {
+        match (self.snapshot.status, trigger) {
+            (AgentStatus::Stopped | AgentStatus::Interrupted, _) => false,
+            (AgentStatus::Waiting, trigger) => {
+                let Some(wait) = &self.waiting_for else {
+                    return false;
+                };
+                let admits = |input: &Input| {
+                    input.timing == InputTiming::NextStep && wait.admits(&input.source)
+                };
+                // A delivery can only wake its own wait. Another queued reply
+                // may still be waiting for the host to reserve capacity.
                 self.snapshot.permission.is_none()
-                    && self.waiting_for.as_ref().is_some_and(|wait| {
-                        self.inbox.iter().any(|entry| {
-                            entry.input.timing == super::InputTiming::NextStep
-                                && (matches!(trigger, Trigger::Advance)
-                                    || entry.input.activation == Activation::Wake)
-                                && wait.admits(&entry.input.source)
-                        })
-                    })
+                    && match trigger {
+                        Trigger::Delivery(receipt) => self.queued_wake(receipt).is_some_and(admits),
+                        Trigger::Wake | Trigger::Advance => self.inbox.iter().any(|entry| {
+                            (matches!(trigger, Trigger::Advance)
+                                || entry.input.activation == Activation::Wake)
+                                && admits(&entry.input)
+                        }),
+                    }
             }
-            AgentStatus::Idle => !self.inbox.is_empty() || self.has_resumable_work(&state.turns),
-            AgentStatus::Running => !self.inbox.is_empty(),
+            (_, Trigger::Delivery(receipt)) => self.queued_wake(receipt).is_some(),
+            (AgentStatus::Idle, _) => {
+                !self.inbox.is_empty() || self.has_resumable_work(&state.turns)
+            }
+            (AgentStatus::Running, _) => !self.inbox.is_empty(),
         }
     }
 }
@@ -54,6 +87,18 @@ impl Session {
 
     pub(super) fn schedule_locked(&self, state: &mut State, address: &str) -> Result<()> {
         self.start_ready(state, address, Trigger::Wake)
+    }
+
+    /// Whether retrying this delivery may start a worker. Verify the original
+    /// payload first. A host can return the receipt directly if no wake is due.
+    pub fn input_retry_needs_capacity(&self, receipt: &Receipt) -> Result<bool> {
+        let state = self.inner.state.lock().unwrap();
+        let agent = state.agent(&receipt.agent)?;
+        Ok(
+            state.input_status(&receipt.agent, &receipt.command_id)? == InputStatus::Queued
+                && (agent.resumes_on_delivery(receipt, false)
+                    || self.ready_to_start(&state, agent, Trigger::Delivery(receipt))),
+        )
     }
 
     /// Whether an explicit advance may start a worker, assuming the caller
@@ -71,22 +116,28 @@ impl Session {
             })
     }
 
+    fn ready_to_start(&self, state: &State, agent: &AgentState, trigger: Trigger<'_>) -> bool {
+        agent.active_epoch.is_none()
+            && agent.snapshot.job_needing_review().is_none()
+            && (!agent.external_harness
+                || self
+                    .inner
+                    .options
+                    .harnesses
+                    .contains_key(&agent.snapshot.address))
+            && agent.ready(state, trigger)
+    }
+
     pub(super) fn start_ready(
         &self,
         state: &mut State,
         address: &str,
-        trigger: Trigger,
+        trigger: Trigger<'_>,
     ) -> Result<()> {
         ensure_open(state)?;
         self.ensure_journal_healthy()?;
         let agent = state.agent(address)?;
-        if agent.active_epoch.is_some()
-            || agent.snapshot.job_needing_review().is_some()
-            || agent.external_harness && !self.inner.options.harnesses.contains_key(address)
-        {
-            return Ok(());
-        }
-        if !agent.ready(state, trigger) {
+        if !self.ready_to_start(state, agent, trigger) {
             return Ok(());
         }
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {

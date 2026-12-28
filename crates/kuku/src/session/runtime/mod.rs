@@ -713,17 +713,9 @@ impl Session {
         if state.input_status(address, &receipt.command_id)? != InputStatus::Queued {
             return Ok(());
         }
-        let agent = state.agent(address)?;
-        if (agent.snapshot.status == AgentStatus::Stopped
-            || new_input && agent.snapshot.status == AgentStatus::Interrupted)
-            && agent.active_epoch.is_none()
-            && !agent.snapshot.resume_blocked
-            && agent.snapshot.job_needing_review().is_none()
-            && agent.stopped_at.is_none_or(|stop| receipt.event_id > stop)
-            && agent.inbox.iter().any(|entry| {
-                entry.receipt.event_id == receipt.event_id
-                    && matches!(entry.input.source, InputSource::User | InputSource::Host(_))
-            })
+        if state
+            .agent(address)?
+            .resumes_on_delivery(receipt, new_input)
         {
             if let Err(error) = self.resume(state, address, None) {
                 if matches!(error, Error::InterruptedOpenTool(_)) {
@@ -736,7 +728,7 @@ impl Session {
                 return Err(error);
             }
         }
-        self.schedule_locked(state, address)
+        self.start_ready(state, address, driver::Trigger::Delivery(receipt))
     }
 
     /// Return an agent's derived state without affecting execution or observations.
@@ -944,6 +936,8 @@ impl Session {
     }
 
     /// Reply once to the exact pending authorization and resume its bound action.
+    /// A retry only verifies and returns the receipt. After reopening, use
+    /// [`Self::advance`] to continue a decision committed before execution started.
     pub fn reply_permission(
         &self,
         command_id: &str,
@@ -955,14 +949,6 @@ impl Session {
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(command_id, &digest)? {
-            if state
-                .agent(address)?
-                .permission_reply
-                .as_ref()
-                .is_some_and(|(pending, _)| pending == request_id)
-            {
-                self.schedule_locked(&mut state, address)?;
-            }
             return Ok(receipt);
         }
         let agent = state.agent(address)?;

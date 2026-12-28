@@ -101,6 +101,8 @@ Each replacement marker contains the original attachment's `label` and its new U
 
 If a response is lost, query the receipt endpoint with `workspace`. A missing receipt returns `404` and `receipt_not_found`. If you resend, keep the original Session, Agent, command ID and payload. Replaying a committed command returns the original receipt. Reusing a command ID for a conflicting intent returns HTTP `409`. `?replay_only=true` validates a candidate replay and returns `receipt_not_found` if the command has yet to commit.
 
+Replaying a saved approval does not start execution. If the server stopped between saving the decision and resuming work, use `advance` once capacity is available. While an Agent is stopped, resending an input queued before the stop leaves it queued.
+
 Client errors use `{"ok":false,"code":"...","message":"..."}`. Invalid requests return `400`, absent resources `404`, conflicting operations `409`, and an exhausted execution limit `429`. A stale execution identity or mismatched reply is a conflict. Retain the original command identity when retrying an uncertain delivery.
 
 ### Memory actions
