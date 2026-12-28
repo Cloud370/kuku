@@ -92,7 +92,7 @@ fn write_file_with_evidence(
         return result;
     }
     if let Some(current_hash) = &before {
-        let snapshot = match evidence.find(&resolved.path, true, None, current_hash) {
+        let snapshot = match evidence.find(&resolved.path, true, current_hash) {
             WriteSnapshotLookup::Found(snapshot) => snapshot,
             WriteSnapshotLookup::Rejected(reason) => {
                 return ToolResultEnvelope::error_with_reason(

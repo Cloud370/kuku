@@ -1283,6 +1283,61 @@ fn admitted_output<'a>(request: &'a ModelRequest, id: &str) -> &'a str {
     block["content"].as_str().unwrap()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn native_missing_target_uses_the_symlink_parent_for_authorization_and_creation() {
+    #[derive(Debug, Default)]
+    struct ReviewPaths(Mutex<Vec<Value>>);
+    impl ToolAuthorizer for ReviewPaths {
+        fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+            if matches!(action.tool.name.as_str(), "stat_file" | "write_file") {
+                self.0.lock().unwrap().push(action.args["path"].clone());
+            }
+            Ok(AuthorizationDecision::Allow)
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(work.path().join("deep/sub")).unwrap();
+    std::os::unix::fs::symlink("deep/sub", work.path().join("alias")).unwrap();
+    let root = work.path().join("note.txt");
+    std::fs::write(&root, "keep").unwrap();
+    let request = "alias/../note.txt";
+    let mut options = file_tool_options(
+        &work,
+        &data,
+        vec![
+            vec![("read-root", "read_file", json!({"path":"note.txt"}))],
+            vec![("before", "stat_file", json!({"path":request}))],
+            vec![(
+                "create",
+                "write_file",
+                json!({"path":request,"content":"new"}),
+            )],
+            vec![("after", "stat_file", json!({"path":request}))],
+            vec![],
+        ],
+    );
+    let gate = Arc::new(ReviewPaths::default());
+    options.authorizer = gate.clone();
+    let session = start(options).await;
+    completed_turns(&session, 1).await;
+    assert_eq!("ok", result_for(&session, "read-root").0);
+    assert_eq!("missing", result_for(&session, "before").1["entry_kind"]);
+    let (status, created) = result_for(&session, "create");
+    assert_eq!("ok", status);
+    assert_eq!(true, created["created"]);
+    assert_eq!("file", result_for(&session, "after").1["entry_kind"]);
+    assert_eq!(*gate.0.lock().unwrap(), vec![json!("deep/note.txt"); 3]);
+    assert_eq!("keep", std::fs::read_to_string(root).unwrap());
+    assert_eq!(
+        "new",
+        std::fs::read_to_string(work.path().join(request)).unwrap()
+    );
+    session.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn protected_targets_are_blocked_before_authorization_on_both_routes() {
     #[derive(Debug)]

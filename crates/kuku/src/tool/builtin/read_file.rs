@@ -665,18 +665,15 @@ mod tests {
         };
         let canonical = path.canonicalize().unwrap();
         let hash = content_hash(source.as_bytes());
-        assert!(matches!(
-            evidence.find(&canonical, false, Some("界"), &hash),
-            WriteSnapshotLookup::Found(_)
-        ));
+        let WriteSnapshotLookup::Found(snapshot) = evidence.find(&canonical, false, &hash) else {
+            panic!("expected the visible page");
+        };
+        assert_eq!(snapshot.visible_matches(&source, "界").count(), 80);
         for old in ["middle", "last"] {
-            assert!(matches!(
-                evidence.find(&canonical, false, Some(old), &hash),
-                WriteSnapshotLookup::Rejected(crate::tool::ToolErrorReason::OldTextNotVisible)
-            ));
+            assert!(snapshot.visible_matches(&source, old).next().is_none());
         }
         assert!(matches!(
-            evidence.find(&canonical, true, None, &hash),
+            evidence.find(&canonical, true, &hash),
             WriteSnapshotLookup::Rejected(crate::tool::ToolErrorReason::FullSnapshotRequired)
         ));
 

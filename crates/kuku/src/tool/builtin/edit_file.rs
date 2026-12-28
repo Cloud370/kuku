@@ -242,17 +242,16 @@ fn select_unique_replacement<'a>(
             "old_text is not unique; provide more context or read the intended occurrence",
         )
     };
+    let WriteSnapshotLookup::Found(snapshot) = evidence.find(&resolved.path, false, current_hash)
+    else {
+        return Err(ambiguous());
+    };
+    if snapshot.content_hash != current_hash {
+        return Err(ambiguous());
+    }
     let mut visible = None;
     for candidate in candidates {
         let text = &candidate.old_text;
-        let WriteSnapshotLookup::Found(snapshot) =
-            evidence.find(&resolved.path, false, Some(text), current_hash)
-        else {
-            continue;
-        };
-        if snapshot.content_hash != current_hash {
-            continue;
-        }
         for offset in snapshot.visible_matches(content, text).take(2) {
             if visible.replace(replacement(offset, candidate)).is_some() {
                 return Err(ambiguous());
@@ -275,7 +274,7 @@ fn require_full_snapshot(
     evidence: &WriteEvidence<'_>,
 ) -> Result<(), ToolResultEnvelope> {
     let relative = &resolved.relative;
-    match evidence.find(&resolved.path, true, None, current_hash) {
+    match evidence.find(&resolved.path, true, current_hash) {
         WriteSnapshotLookup::Found(snapshot) if snapshot.content_hash == current_hash => Ok(()),
         WriteSnapshotLookup::Found(snapshot) => {
             Err(snapshot_stale_error(relative, snapshot.event_id))
@@ -302,8 +301,11 @@ fn all_replacements<'a>(
     content: &'a str,
     candidates: &'a [EditTextCandidate<'_>],
 ) -> impl Iterator<Item = Replacement<'a>> {
-    let stream = |candidate: &'a EditTextCandidate<'_>| {
-        text_matches(content, &candidate.old_text, false)
+    let stream = move |candidate: &'a EditTextCandidate<'_>| {
+        // Only the merged stream can decide which matches overlap a chosen
+        // replacement. A rejected CRLF suffix must not hide a later LF match.
+        let overlapping = candidates.len() > 1 || candidate.old_text.starts_with('\n');
+        text_matches(content, &candidate.old_text, overlapping)
             .map(move |offset| replacement(offset, candidate))
     };
     let mut left = stream(&candidates[0]).peekable();

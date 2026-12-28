@@ -84,22 +84,17 @@ enum ReadCoverage {
 
 enum ObservedSpan {
     Bytes(Range<usize>),
-    Lines { start: usize, count: usize },
+    Lines { start: usize, len: usize },
 }
 
 impl ObservedSpan {
     fn bytes(&self, content: &str) -> Option<Range<usize>> {
         match self {
             Self::Bytes(range) => Some(range.clone()),
-            Self::Lines { start, count } => {
-                let mut lines = content.split_inclusive('\n');
-                let prefix: usize = lines
-                    .by_ref()
-                    .take(start.checked_sub(1)?)
-                    .map(str::len)
-                    .sum();
-                let len: usize = lines.take(*count).map(str::len).sum();
-                Some(prefix..prefix + len)
+            Self::Lines { start, len } => {
+                let lines = content.split_inclusive('\n');
+                let prefix: usize = lines.take(start.checked_sub(1)?).map(str::len).sum();
+                Some(prefix..prefix.checked_add(*len)?)
             }
         }
     }
@@ -118,21 +113,13 @@ impl WriteEvidence<'_> {
         &self,
         path: &Path,
         require_full: bool,
-        required_text: Option<&str>,
         current_hash: &str,
     ) -> WriteSnapshotLookup {
         match self {
             Self::Model {
                 conversation,
                 events,
-            } => find_write_snapshot(
-                events,
-                conversation,
-                path,
-                require_full,
-                required_text,
-                Some(current_hash),
-            ),
+            } => find_write_snapshot(events, conversation, path, require_full, current_hash),
             Self::Executor(observations) => {
                 find_executor_snapshot(observations, path, require_full, current_hash, true)
             }
@@ -141,7 +128,7 @@ impl WriteEvidence<'_> {
 
     pub(crate) fn find_for_removal(&self, path: &Path, current_hash: &str) -> WriteSnapshotLookup {
         match self {
-            Self::Model { .. } => self.find(path, true, None, current_hash),
+            Self::Model { .. } => self.find(path, true, current_hash),
             // A script must read the file in this execution or pin its version.
             Self::Executor(observations) => {
                 find_executor_snapshot(observations, path, true, current_hash, false)
@@ -248,13 +235,12 @@ pub(crate) fn find_covering_read(
         })
 }
 
-pub(crate) fn find_write_snapshot(
+fn find_write_snapshot(
     events: &[StoredEvent],
     conversation: &ConversationAddress,
     canonical_path: &Path,
     require_full_file: bool,
-    required_text: Option<&str>,
-    current_content_hash: Option<&str>,
+    current_hash: &str,
 ) -> WriteSnapshotLookup {
     let canonical_path = canonical_path.to_string_lossy();
     let mut saw_path_snapshot = false;
@@ -280,8 +266,7 @@ pub(crate) fn find_write_snapshot(
         // A native read in the current batch can locate an exact edit. Until
         // Context confirms visibility it cannot supply a whole file, even by
         // filling the final gap between previously admitted pages.
-        let locate_edit =
-            !require_full_file && required_text.is_some() && structured["kind"] == "file_content";
+        let locate_edit = !require_full_file && structured["kind"] == "file_content";
         if !locate_edit && structured["context_visible"] != true {
             continue;
         }
@@ -293,13 +278,12 @@ pub(crate) fn find_write_snapshot(
                     continue;
                 };
                 saw_path_snapshot = true;
-                if require_full_file && current_content_hash == Some(hash) {
+                if require_full_file && current_hash == hash {
                     if let Some((range, size)) = model_page_bytes(structured) {
                         current_pages.push((range, size, event.id));
                     }
                 }
-                let Some(coverage) = model_coverage(structured, require_full_file, required_text)
-                else {
+                let Some(coverage) = model_coverage(structured, require_full_file) else {
                     continue;
                 };
                 (
@@ -313,11 +297,11 @@ pub(crate) fn find_write_snapshot(
             content_hash: content_hash.to_owned(),
             coverage,
         };
-        if current_content_hash.is_some_and(|current| current != content_hash) {
+        if current_hash != content_hash {
             stale_snapshot.get_or_insert(snapshot);
             continue;
         }
-        if current_content_hash.is_none() || matches!(snapshot.coverage, ReadCoverage::Full) {
+        if matches!(snapshot.coverage, ReadCoverage::Full) {
             return WriteSnapshotLookup::Found(snapshot);
         }
         let Some(current) = &mut current_snapshot else {
@@ -330,9 +314,7 @@ pub(crate) fn find_write_snapshot(
             current.extend(new);
         }
     }
-    if let Some((&(_, size, event_id), current_hash)) =
-        current_pages.first().zip(current_content_hash)
-    {
+    if let Some(&(_, size, event_id)) = current_pages.first() {
         let ranges = merged_ranges(
             current_pages
                 .into_iter()
@@ -351,7 +333,7 @@ pub(crate) fn find_write_snapshot(
     }
     let reason = if require_full_file {
         ToolErrorReason::FullSnapshotRequired
-    } else if saw_path_snapshot && required_text.is_some() {
+    } else if saw_path_snapshot {
         ToolErrorReason::OldTextNotVisible
     } else {
         ToolErrorReason::SnapshotRequired
@@ -371,21 +353,16 @@ fn model_page_bytes(structured: &Value) -> Option<(Range<usize>, usize)> {
         .then_some((start..end, size))
 }
 
-fn model_coverage(
-    structured: &Value,
-    require_full: bool,
-    required_text: Option<&str>,
-) -> Option<ReadCoverage> {
+fn model_coverage(structured: &Value, require_full: bool) -> Option<ReadCoverage> {
     if structured["is_full_file_snapshot"] == true {
         return Some(ReadCoverage::Full);
     }
     if require_full {
         return None;
     }
+    // A match may cross page boundaries. Collect every visible span of the
+    // current version before checking occurrences against the merged ranges.
     let raw = visible_snapshot_raw_text(structured)?;
-    if required_text.is_some_and(|text| text_matches(raw, text, true).next().is_none()) {
-        return None;
-    }
     let span = match structured["start_byte"].as_u64() {
         Some(start) => {
             let start = usize::try_from(start).ok()?;
@@ -393,7 +370,7 @@ fn model_coverage(
         }
         None => ObservedSpan::Lines {
             start: usize::try_from(structured["start_line"].as_u64()?).ok()?,
-            count: usize::try_from(structured["line_count"].as_u64()?).ok()?,
+            len: raw.len(),
         },
     };
     Some(ReadCoverage::Ranges(vec![span]))
