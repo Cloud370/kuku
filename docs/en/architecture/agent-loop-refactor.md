@@ -1,109 +1,50 @@
-# Agent loop refactoring proposal
+# Agent loop architecture
 
-**Goal.** A new way of working should fit the existing execution model. A developer can write a different Agent loop using the same public operations as kuku, without implementing tool scheduling, approval recovery, cancellation or journal replay. A user can add a message during a long operation without stopping it.
+The [Agent loop](../how-it-works/agent-loop.md) separates policy from execution. The Harness chooses what to do with the available evidence. The Session decides whether an action may run and records its outcome. A Turn can finish without a model request. See the [Rust SDK examples](../reference/sdk.md#choose-the-next-action) for a coordinator and a batch reviewer.
 
-This design expands the [delivery plan](evolution.md). [Core Direction](core-direction.md) defines the commitments. Keep changes to interactive defaults, automated approval and protocol integration separate.
+## Execution ownership
 
-## What should survive the next change
+| Owner | Responsibility |
+|---|---|
+| [Session driver](../../../crates/kuku/src/session/runtime/driver.rs) | Maintain each Agent's inbox and context across Turns. Serialize commits through one journal writer, allow one advancing execution per Agent and settle the Turn against its admitted inputs and usage. |
+| [Harness](../../../crates/kuku/src/session/runtime/harness.rs) | Use a borrowed `Turn` to request a model Step, delegate to an existing Agent, wait for a specific reply or deliver an answer. Review each complete model proposal before preparation. |
+| [Turn worker](../../../crates/kuku/src/query/run.rs) | Advance the chosen action, drain owned work on failure or cancellation and report completion, a committed pause, a permission request, cancellation or failure to the driver. |
+| [Step](../../../crates/kuku/src/query/step.rs) | Bind one logical model request to its admitted context, tools, route and settings. Bound technical retries within that Step. Each stream owns its transport buffers. |
+| [Tool batch](../../../crates/kuku/src/query/batch.rs) | Keep the submitted calls, queue, active slots, approval references and result pairing together. Overlap independent work within capacity and order conflicts. |
+| [Host](../reference/sdk.md#host-adapters) | Grant capabilities, supply policy and reviewers, route external inputs and manage timers. The address `main` confers no general authority over other Agents. |
 
-An Agent receives information, decides what to do, acts and uses the outcome to decide again. The default Harness usually asks a model for that decision. Other Harnesses can apply a rule, consult another Agent or wait for a person. A new outcome makes a decision possible. It never requires a model call by itself.
+The server and embedded Hosts use the same SDK. [Interactive clients](interactive-clients.md) can disconnect without stopping work. Model and tool I/O, Harness decisions and observer delivery run outside the writer's critical section.
 
-Keep the guarantees stable. Runtime records who requested work, who may act, what happened and where the outcome belongs. Harness decides which evidence matters and when to continue or deliver. Waiting for a new source of evidence should reuse request correlation and wakeup. The source owns the meaning of its reply. The Session driver should not need a new branch for every source.
+The default Harness uses the same operations as application Harnesses. Both share [Prompt assets, context preparation and provider adaptation](prompt-assembly.md), native Skills, tools, JavaScript and Jobs. [Package discovery](extension-runtime.md) contributes Skills only. The default guidance covers coding, Shell, scripting and verification. Code and Personal can share it. A long-lived assistant can route work among Agents while preserving the original Session, Agent and request for every reply.
 
-Keep proposals and actions distinct. A proposed call may never run. One script call can produce [several authorized workspace operations](../../../crates/kuku/src/execution/receipt.rs). A Harness can delegate without a model call. Keep the links between them without requiring every action to start and finish inside a model Step.
+## Decision boundaries
 
-When a feature seems to require changing the shared loop, name the execution guarantee that is missing. If the existing guarantees suffice, implement the change in the Harness, Host or relevant adapter. A new guarantee should have one owner and a focused failure test.
+- **Evidence for decisions.** The Harness can inspect the latest completed batch in proposal order and read individual results on demand. It can also follow delegations in dispatch order, including admitted replies and retained output references. Both views use existing Session facts. Neither requires a full journal scan. Runtime bounds a batch refusal like any other tool preview and marks truncation.
+- **Recovery.** A recorded cancellation retires the accepted input even if cleanup is interrupted. Withdrawal covers a retry queued for readmission. A stop request and the actual tool outcome are separate facts. Only eligible wake requests can start a waiting worker. A question reply alone cannot release a foreground workspace action.
+- **Context continuity.** A retry keeps unconsumed calls and results paired across Turn boundaries. Rewind excludes withdrawn history before charging replay budgets. Undoing a checkpoint cannot authorize a new endpoint.
+- **Admission and settlement.** [Session admission](../../../crates/kuku/src/session/runtime/boundary.rs) commits inputs before the Harness sees them. Runtime rechecks the execution identity on commit. A worker can release a waiting Turn for another execution to resume. An exit without a valid outcome is an error. [Input receipts](../../../crates/kuku/src/session/runtime/receipts.rs) follow the original Turn across worker changes.
+- **Waiting and delivery.** Runtime admits an eligible reply or records the wait under the same lock as delivery. Waiting consumes no model slot. Delivery can replace a draft and must preserve every call/result pair. Runtime checks [required questions](../../../crates/kuku/src/session/runtime/questions.rs) before settling and releases remaining [delegation dependencies](../../../crates/kuku/src/session/runtime/delegation.rs) at settlement.
+- **Model requests.** Only the Harness requests another logical Step. A retry keeps the prepared input. A size rejection can trigger a [checkpoint](../how-it-works/sessions.md#model-context-and-compaction) over that input. New steering, route changes and fresh Job timing belong at a later boundary.
+- **Execution.** [Action preparation and authorization](../../../crates/kuku/src/query/runtime_tools.rs) follow batch submission. One call can cause any number of workspace actions. A grant resumes the original prepared action through the same policy check. Runtime rechecks permission mode and ownership at dispatch. A failed authorization returns a bounded error without dispatch. Only Runtime records action results. A batch must account for every call before the next model request. A Job can take ownership of live work. The [startup projection](../../../crates/kuku/src/context/runtime/startup.rs) keeps full arguments only for unpaired calls. Historical evidence stays in the journal. [Recovery](../../../crates/kuku/src/query/lifecycle.rs) distinguishes authorization, dispatch and results. See [side effects](../how-it-works/permissions.md#recovery-and-side-effects).
 
-## What to replace
+## Acceptance for extensions
 
-Today Session starts a nested Query and consumes Run events to drive work. When an Agent needs a reply from the user, the pause can pass through `QuestionPaused`, `Done(None)` and an empty stream before the driver infers a normal pause from the execution identity. The same code must distinguish cancellation and an unexpectedly broken stream. Independent Query startup also selects different recovery, tool dispatch and persistence paths.
+Put a new algorithm in the Harness, host policy in the Host and protocol translation in the adapter. Extend Runtime only for a missing execution guarantee. Give it one owner and a focused failure test.
 
-**Give each decision one owner.** Keep one SDK crate, journal, provider stack, Prompt assets, context preparation, native Skills, tools, JavaScript and Jobs. Retire the external process hook lifecycle and its matcher language. Keep package Skill discovery. Remove duplicate assistant text, empty result fields and permission rule strings. Store exact proposals, prepared actions and decisions. Omit inert budget and permission settings from the public Agent and Skill types.
-
-| Owner | Decision or fact it owns | Code to retire |
-| --- | --- | --- |
-| Session Runtime | Durable Agent addresses, inboxes, admission, one active execution per Agent, stop, cleanup and Turn settlement | Driver interpreting UI events or end of stream as an execution outcome |
-| Harness | Context selection, delegation, whether to proceed with proposed calls, next action and sufficient evidence for delivery | Completion policy embedded in stream decoding, question handling and tool helpers |
-| Step and tool batch within Runtime | One prepared request, its attempts, proposed calls and paired results | Repeated transfers of the whole `PendingRun` between stream, permission and tool states |
-| Runtime execution of an action | Authorization, dispatch, actual outcome and cleanup, including work that outlives the Step | Inferring the effect of an action from a model-facing receipt |
-| Host | Granted capabilities, choice of reviewer, external triggers and routing | Privileges inferred solely from the name `main`, or a protocol-specific Agent loop |
-| Observer | Read committed facts and bounded live progress | Polling UI events to advance models or dispatch tools |
-
-**What remains in the default loop?** Use `step()` to combine a model request with normal handling of its proposed calls. Continue with tool results or return when a wait is committed. Given a candidate answer, decide whether to request another Step, wait for specific evidence or deliver. The name is illustrative. A custom Harness can use the two operations separately.
-
-The default Harness keeps programming, Shell, JavaScript and verification guidance. Code and Personal can initially share it. A long-lived assistant can route to several Session-local Agents. A reply to an existing request always targets its original Session, Agent and request. The server is one Host using the public SDK. Keep the TUI, Web client and server architecture outside this rewrite.
-
-## Replacement order
-
-### 1. Separate worker exit from Turn settlement
-
-Start with [the Session driver](../../../crates/kuku/src/session/runtime/driver.rs), [question handling](../../../crates/kuku/src/session/runtime/questions.rs) and [Run advancement](../../../crates/kuku/src/query/run.rs). Carry a committed pause directly to the driver. Remove the empty-stream inference for it. Then move completion, cancellation and failure to explicit outcomes. Keep progress delivery bounded and independent. A worker can exit while its Turn remains open. Keep execution identity checks to reject stale writes.
-
-Session owns the durable settlement decision. History, summaries, delegated results and SDK completion must agree after interruption on either side of the commit.
-
-**First test.** In the [question suite](../../../crates/kuku/tests/session_interactive/questions.rs), hold the old worker after recording the wait and releasing execution ownership. Answer, let a new worker resume, then release the old one. With no observer, assert one admission of the reply and one settlement of the original Turn. Repeat with an observer disconnecting. A missing outcome must still surface as failure.
-
-### 2. Give each tool batch an owner
-
-Record all calls from a model response as one batch. Let the Harness inspect the complete proposal before [tool preparation](../../../crates/kuku/src/query/runtime_tools.rs). It can decline the batch or submit it to Runtime. Submission grants no authority. Runtime still checks each actual operation after preparation. A declined batch retains the proposals and a paired, truthful non-execution outcome for each call. Reopening an undecided batch cannot silently authorize or dispatch it.
-
-The batch owns the ready queue, active calls, approval references and result pairing. Track the model-facing result, authorization status and actual outcome independently. Keep the current conflict order, concurrency bounds and foreground approval timing for this change. A call needing approval can coexist with other active calls. Release the worker only when those calls settle or transfer to an owner such as a Job. After resumption, pair outstanding calls with actual results or valid receipts before the next model request.
-
-Remove both event-driven call loops in the Session driver, including the one in `cleanup_failed_run`. The batch also owns cancellation and cleanup after failure. A failed output commit prevents further model calls. A cleanup failure remains visible on close even with no observer. Reuse the [adapter failure tests](../../../crates/kuku/tests/adapter_runtime.rs).
-
-Each model response has one owner until every call is accounted for. Only the Harness requests another logical Step. Runtime owns bounded technical retries of a prepared request.
-
-Separate approval and dispatch in [lifecycle recovery](../../../crates/kuku/src/query/lifecycle.rs). Retry a confirmed undispatched action only after checking the current grant, origin, tool definition, arguments and target. Treat dispatch without a confirmed result as unknown until reconciled. Reuse committed results. Record stop source, observed outcome and cleanup independently.
-
-**Test.** Interrupt before dispatch, after dispatch and after result commit. Count actual calls and paired results. Include two successive approvals, a failed sibling, conflicting file edits and a cancelled batch. Reuse [batch tests](../../../crates/kuku/tests/session_runtime/batches.rs) and [interactive recovery](../../../crates/kuku/tests/session_interactive.rs).
-
-### 3. Remove standalone execution
-
-Give [Session admission](../../../crates/kuku/src/session/runtime/boundary.rs) sole ownership of Turn creation and admitted messages, including single inputs currently recorded by [Query startup](../../../crates/kuku/src/query/start.rs). A Turn must be able to settle without calling a model. Reopen and retrieve the original input and the Harness's answer without a synthetic model response.
-
-Retire the public Query builder, standalone locking, event-driven Run API, independent replay and dispatch, inline XML handoff, secondary webpage summarizer and output-length regeneration. Keep Session streaming, approval and targeted cancellation. A truncated model response interrupts the Turn and its incomplete calls never execute. Reuse Session selection at each effective configuration change and recheck authority at dispatch.
-
-Move [manual compaction](../../../crates/kuku/src/session/runtime/compaction.rs) onto shared context preparation and delete its throwaway Run. Verify that compaction admits no empty message, starts no Turn and only summarizes the selected Agent's completed work. Cover [interrupted compaction on reopen](../../../crates/kuku/tests/context_runtime_capacity/mod.rs).
-
-Track a submission by its durable receipt, the Turn that admits it and that Turn's settlement. Several messages can join one Turn. Expose withdrawal, waiting and interruption. Dropping a listener or a result future only ends observation. Retire duplicate inference from worker lifetime or the latest Agent snapshot, including [CLI tracking](../../../crates/kuku-cli/src/commands/run/observe.rs) once that information reaches the client.
-
-**Test.** Exercise Session using controlled model responses. Reopen during approval, steer the current Turn and queue a separate next Turn. Each caller must recover its own outcome.
-
-### 4. Extract the default Harness and delete residual state
-
-Let a Harness advance a Turn through a scoped public SDK handle. It can select work, request a model response, decide how to handle the returned batch, delegate under the current Turn's authority, wait for specific replies or offer an answer with the results it used. The default Harness composes these same operations. Only Runtime can dispatch authorized actions and record their results. Keep raw result injection private.
-
-The Harness decides outside the Session lock. Runtime rechecks ownership, required input and the selected dependencies at commit. If a requested reply has arrived before a wait is recorded, return it to the Harness without starting inference. Otherwise record the wait. On delivery, account for required replies received during generation and release any remaining waits for optional evidence. An optional reply cannot replace an answer owed to a delegator. A committed pause needs no second suspend call.
-
-Recover each [delegation](../../../crates/kuku/src/session/runtime/delegation.rs) by originating Turn, request, received result and remaining wait. Derive these from committed facts where possible. Record when work requires an external Harness. Until the application supplies it again, keep that work queryable and inactive. No serialized Rust continuation, policy registry or automatic fallback to the default Harness is needed.
-
-**SDK test.** An external coordinator delegates one review without calling a model and delivers the result. Reopen after the result is recorded. Require no private interfaces, polling, duplicate delegation or automatic execution under the wrong Harness.
-
-**Race test.** Check late results separately. A result must stay with its request and cannot spuriously trigger a model or enter an unrelated Turn.
-
-Delete remaining execution overrides and duplicated transition flags in [Query state](../../../crates/kuku/src/query/types.rs). Keep Agent context and inbox across Turns, usage and admitted IDs for the Turn, frozen request and retry state for the Step, and call queues for the batch. Streams own transport buffers. End with no shared mutable object carrying all these lifetimes.
-
-## Acceptance for the four changes
-
-- **Change the algorithm using only the SDK.** Add a review Harness outside the SDK. Allow an all-read batch to proceed normally. If a response proposes a read followed by a write, present the whole plan without running either call. Assert zero authorization attempts and zero dispatches for that batch, including after reopen. Verify that the plan is still queryable. No change to the driver, provider, approval, scheduling or replay code should be needed to add this Harness.
-- **Extend at integration time.** Test multiple reviewers, optional evidence and a correlated external CI reply when the corresponding integration needs them.
-- **Demonstrate removal.** Aim for a net reduction in production execution code. Include moved files and replacements, explain any growth and list retired decisions and transitions. Eliminate duplicate settlement, hidden model calls from hooks, standalone dispatch, UI-driven execution, end-of-stream inference and whole-Run handoffs. Keep regression coverage.
-- **Preserve resource behavior.** Compare the same small task and a large reopened Session with a background update. Count model calls, tool dispatches, journal I/O, peak memory and delay from steering to admission. No polling or inference just to wait. Verify the next request's reusable prefix across retry, steering and reopen. Use [the existing acceptance checks](../contributing/testing.md).
+- **Public SDK.** [Delegate without a model](../../../crates/kuku/tests/session_harness.rs), reopen after the reviewer replies and resume with the correct Harness exactly once. Test a late optional reply and a failed delegation. Submit an all-read batch. For a mixed read/write batch, retain the plan and all non-execution results with zero preparations, authorization attempts or dispatches, including after reopen.
+- **Races.** [Hold a worker after it commits a wait](../../../crates/kuku/tests/session_interactive/questions.rs). Resume before releasing it. With no observer and with a disconnect, require one admission, one settlement and no stale writes. [Follow receipts](../../../crates/kuku/tests/session_receipts.rs) through steering, approval and a separate next Turn.
+- **Effects.** Interrupt [before dispatch, after dispatch and after result commit](../../../crates/kuku/tests/session_runtime/batch_recovery.rs). Count actual executions and results. Test [overlapping reads and conflicting edits](../../../crates/kuku/tests/session_runtime/batches.rs), [successive approvals and cancellation](../../../crates/kuku/tests/session_interactive.rs), and failed calls alongside successful ones. A failed output commit must stop dependent work. Surface cleanup failures on close.
+- **Cost.** Compare a small task and a large reopened Session with a background update. Measure model calls, dispatches, journal I/O, peak memory and delay to admission. Check [prefix reuse](../contributing/testing.md#performance-and-cache-checks) after steering, retries and reopen. Waiting alone must require neither polling nor inference.
 
 ## Interaction changes proposed separately
 
-**Steering during slow work.** Accept messages immediately. Show whether a message is queued or already admitted. Keep one model chain per Agent. Return fast results inline. When a supported long operation needs to yield, give the model one correlated receipt and deliver the eventual outcome separately. Preserve the existing call/result pairing. Only a true dependency should prevent further work. Start with [foreground Job steering](../../../crates/kuku/tests/session_jobs.rs). Extend to deferred actions only when ownership, cancellation and result delivery are tested.
+The following cases need product decisions and acceptance tests before changing defaults.
 
-**Approval during a batch.** With A running, B awaiting approval and C independent, propose showing B immediately and letting C proceed when ordering and capacity allow. Repeat with C dependent on B and verify it waits. A superseded or cancelled action rejects late approval. Do not treat a normal message, silence or a question default as approval.
-
-**Explain before approval.** The Host can immediately show the prepared action, target and reason. To let the same Agent answer a follow-up before approval, first pair every call in that model response with a result or an explicit deferral receipt. Keep the action pending and report its eventual outcome separately. Never use the [missing-result recovery message](../../../crates/kuku/src/context/replay.rs) for a live approval.
-
-**Different waits recover differently.** Reuse request identity, idempotent replies and wake checks. Keep optional questions skippable. Required decisions block dependent work. A detached Job can outlive its Turn. An interrupted script retains evidence of completed effects and loses its live continuation. Do not replay a script to recreate an approval. External schedules belong to the Host or Harness.
-
-**Optional automatic review.** Keep the [authorization gate](../../../crates/kuku/src/permission/runtime.rs) fast. Check both tool access and the requested operation on its target. A grant to read a file confers no write access. Enforce explicit restrictions first. Apply known grants to routine actions. Persist requests that need review. For actions the Host permits an AI to review, let it inspect trusted user intent and the exact prepared action asynchronously. Record who decided and why. Revalidate before dispatch. Route uncertainty, reviewer failure and actions requiring human consent to the user. Keep manual and read-only choices binding. No mandatory model calls, custom sandbox or user-maintained command regexes. Approval alone cannot confine a running process.
-
-**Joint test.** During automatic review, the user says “Explain what this command changes first. I'll decide.” Once the user takes over the pending decision, discard a late AI approval. Answer before execution. Verify that automatic approval needs no confirmation and fallback to human review prompts only once. Decide separately which tools may yield, how to recognize takeover, what invalidates an action after steering and which effects may be approved automatically. Keep existing defaults until then.
+- **Yielding work.** Keep fast results inline. Extend [foreground Job steering](../../../crates/kuku/tests/session_jobs.rs) only where ownership, cancellation and eventual delivery are clear. To let the same Agent explain an action before approval, pair every call first, using an explicit deferral receipt where needed. Keep the action pending and report its outcome separately. A missing-result recovery message cannot stand in for a live decision.
+- **Concurrent approval.** With A running and B needing approval, try displaying B immediately. Allow independent C when ordering and capacity permit. Make dependent C wait. Reject late approvals after cancellation or supersession.
+- **Optional automatic review.** Keep manual and read-only choices binding. Check tool and target restrictions before grants. For actions the host permits an AI to review, persist the exact action for asynchronous review against trusted user intent. Attribute the decision and reason, then revalidate before dispatch. Uncertainty, reviewer failure or required human consent should prompt once. An automatic allow should need no confirmation. Keep the [gate](../../../crates/kuku/src/permission/runtime.rs) fast, without mandatory inference, a custom sandbox or user-maintained command patterns.
+- **User takeover.** Test “Explain what this command changes first. I'll decide.” Answer before execution and discard a late automatic approval. Decide which tools may yield, how to detect takeover, which changes invalidate pending actions and which effects qualify for automatic approval.
 
 ## Subsequent protocol integration
 
-Use T3 Code launching kuku over ACP with an injected MCP tool as the first integration case. The ACP Host maps incoming work to SDK submissions. Injected tools use the same batch, authorization and cancellation path as local tools. Reconnect with a changed tool source and reject an obsolete grant even if the schema matches. Test outbound ACP as a correlated external delegation. Keep a T3-owned MCP delegation distinct from one kuku starts directly. Neither adapter adds a new loop. These checks belong to integration and can follow the four structural changes.
+The first proposed test has T3 Code launch kuku over ACP and inject an MCP tool. Map incoming work to SDK submissions and use the existing batch, permission and cancellation paths. On reconnect, reject stale approval if the tool source changes even with an identical schema. Distinguish delegation through a T3-owned MCP tool from direct outbound ACP delegation by kuku. Test multiple reviewers, optional evidence and correlated external CI replies as those integrations require them. Keep one execution path across adapters.

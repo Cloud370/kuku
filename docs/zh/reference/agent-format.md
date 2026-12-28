@@ -27,9 +27,10 @@ Identify one missing test case and explain the expected behavior.
 | `description` | 可选的目录简介 |
 | `connection`、`model` | 可选的已配置连接名与精确模型 ID，须成对填写。都省略时使用 Session 默认值。 |
 | `tools` | 精确的工具名列表。空列表禁用所有工具，委派结果仍会自动回传。 |
-| `tool_profile` | 省略 `tools` 时的默认工具集：`read`（默认）、`read_write` 或 `none` |
 
-加载器会将 `max_turns`（默认 `10`）解析为元数据。执行预算由 Session 运行时限额控制。[预设解析](../../../crates/kuku/src/session/runtime/selection.rs) · [SDK 限额](sdk.md#限额与用量)
+如果预设省略 `tools`，[预设加载器](../../../crates/kuku/src/agent/loader.rs)会选择 `run_js`、`list_jobs`、`list_models`、`wait_job`、`cancel_job`、`stat_file`、`find_files`、`read_file`、`read_output`、`list_values`、`search_text` 和 `fetch_url`。用 `kuku agents show NAME` 查看预设的工具列表。元数据仅用于描述预设。执行预算由 [Session 限额](sdk.md#限额与用量)控制。
+
+内置的 `explore` 和 `review` 预设都明确列出 `find_files`、`read_file`、`search_text`、`fetch_url` 和 `read_output`。若要用自定义预设查看下载的响应正文，请同时列出 `fetch_url` 和 [`read_output`](tools.md#保留的工具输出)。
 
 ## 使用预设
 

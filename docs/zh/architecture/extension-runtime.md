@@ -1,52 +1,17 @@
-# Extension Runtime
+# 扩展运行时
 
-扩展通过 package、hook、Skill 以及未来的外部 Tool 来源，挂接在核心运行时周围。
+根据应用要做的决定选择扩展点。所有宿主都由 [Session 运行时](module-contracts.md)负责接纳、调度、派发、恢复和清理。
 
-## Package model
+| 要改变的行为 | 扩展位置 |
+|---|---|
+| Agent 下一步做什么，接受哪些工具调用批次 | 打开 Session 时按 Agent 地址提供的 [Harness](../reference/sdk.md#选择下一步动作) |
+| 哪些已准备的操作可以执行、应拒绝或需要审批 | 宿主的 [`ToolAuthorizer` 与权限模式](../how-it-works/permissions.md) |
+| 可用的模型传输和额外工具 | 宿主注册的 [`ModelAdapter` 和 `ToolAdapter`](../reference/sdk.md#宿主适配器) |
+| 如何执行可复用的流程 | Agent 选择的 [Skill](../reference/skill-format.md) |
+| 何时投递外部事件或激活排队工作 | [宿主应用](host-apps.md)通过 Session 投递输入或显式推进 |
 
-package 会从用户和项目的 package 目录中发现，这些目录位于 `.kuku/packages/` 和 `~/.kuku/packages/` 下。
+## 包中的 Skill
 
-一个 package 可以打包：
+[包](../reference/package-format.md)只提供 Skill 目录。启用[包发现](../reference/config.md#plugin)后，Skill 注册表会将它们与独立的 Skill 收录到同一目录。加载指令不会改变 Agent 的工具和权限。
 
-- hook 可执行文件
-- Skills
-- 面向未来外部 Tool 集成的 MCP 配置
-
-package manifest 是 hook 注册的事实来源。
-
-## Hook model
-
-hook 作为外部进程运行。kuku 传入最小化的结构化输入，读取 stdout，并解释退出码。
-
-这让扩展边界保持：
-
-- 与语言无关
-- 可审计
-- 与 SDK 进程隔离
-
-## Runtime integration points
-
-当前已实现的生命周期 hook 覆盖这些位置：
-
-- `session.start`
-- `session.end`
-- `tool.pre_execute`
-- `tool.post_execute`
-- `model.pre_request`
-- `model.post_response`
-
-hook 可以在特定位置添加上下文、修改部分输入或输出，或阻止某些操作。它们不会替代核心 Session 模型。
-
-## Permission boundary
-
-扩展不会绕过权限门。package 可以影响 loop 周围的行为，但硬性防护和运行时权限检查仍然生效。
-
-## Skills inside packages
-
-启用 package 加载时，package 内打包的 Skill 会由与独立 Skill 相同的 skill registry 发现。运行时模型保持不变；package 化只改变分发方式，以及它与 hook 的共址关系。关闭 `plugin.enabled` 后，运行时会同时移除 package 提供的 hook 和 package 提供的 Skill。
-
-## Forward path
-
-下一个主要扩展边界是外部 Tool 来源，例如基于 MCP 的 Tool provider。这项工作建立在同样的运行时假设之上：稳定的 Tool schema、运行时权限，以及以文件为后盾的 Session 真相。
-
-host 边界见 [Host Apps](host-apps.md)，当前实现顺序见 [Evolution](evolution.md)。
+宿主可以组合使用这些扩展点。例如，审查用的 Harness 可以拒绝混合读写的批次，宿主仍可独立限制已提交的读取操作能访问哪些路径。见[公开 SDK 示例](../reference/sdk.md#审查整批工具调用)。

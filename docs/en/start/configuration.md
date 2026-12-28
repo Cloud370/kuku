@@ -1,86 +1,89 @@
 # Configuration
 
-## Config file location
-
-Run `kuku config show` to see the selected file with credentials redacted. Run `kuku config validate` for its absolute path, diagnostics, and whether the local service has loaded that version. The [CLI reference](../reference/cli.md#kuku-config) explains how kuku selects the file and how to target another with `--config PATH`.
-
-Check the running service's config path with `kuku server status`. To switch a managed service to a different file, wait until it is idle and run `kuku server restart --config PATH`. [File layout](../reference/file-layout.md) · [Run the server](../guides/run-the-server.md)
+Run `kuku` in your project directory for [interactive setup](#interactive-setup). You can also [connect a custom API by hand](#providers-and-credentials), [sign in to ChatGPT](#sign-in-to-a-subscription-on-a-headless-host) or [test an existing connection](#common-config-commands).
 
 ## Interactive setup
 
-Run `kuku` from your project directory. On first use, choose **System**, **简体中文** or **English** before signing in. Move with ↑ and ↓ and press Enter to save. Use `/language` to preview a change later. Esc cancels the preview.
+1. Choose your language with ↑ and ↓ and press Enter. You can change it later with `/language`.
+2. Choose **Find and test models**, then a preset, a saved connection or **New custom connection**. For API access, enter the URL, choose a network mode and paste the key or enter its environment variable name.
+3. Select an exact model ID or type it if the list is unavailable. For a custom base URL, kuku checks which API the model accepts. If prompted, choose the [API type](../reference/config.md#endpoints-and-proxies) your service provides.
+4. Review **Model tests**. For an Agent that needs tools, try **Settings → Test tools**. If the service requires Responses for tools, switch **Settings → API type** to **Responses** and test again.
+5. Choose **Save and continue**. Send a short message such as `Reply with OK` and check the model in the status line. [First task](quickstart.md)
 
-If you need a model, setup opens in a centered dialog. Choose **Set up later** with Esc to reach the workspace. Use `Ctrl+L` or `/model` to return. Press `F1` at the configuration choice for the guide matching this build. If the config is malformed, fix the indicated file or select another one with `--config PATH`.
+API-key tests can use your balance. Text, thinking and optional image trials each have a 4,096-token output budget and a 30-second timeout. ChatGPT setup reads the account catalog. Generation tests are optional.
 
-Choose how to configure the model.
-
-- **Edit config file** — opens the config path without sending any provider requests.
-- **Find and test models** — discovers models from the provider and runs short text, thinking, and optional image checks (4,096-token output cap, 30 s timeout per test; may use API balance).
-
-ChatGPT setup reads your account catalog. You can opt in to generation tests from **Settings**.
-
-Use the model picker to search and save one exact model in the initial setup. Review test outcomes in **Model tests** or adjust thinking, output limits, capabilities, and pricing under **Settings**. Run **Settings → Test tools** to verify synthetic tool calls on the route. If a Chat route requires Responses for tools, switch under **Settings → API type → Responses** and re-test before saving.
-
-Choose a custom connection, saved connection, or preset. For API-key connections, enter the provider URL, network path, and key. A custom connection takes its name from the URL host and any non-default port. Connections with the same host and port get distinct names. Setup uses the protocol from a saved connection, preset, or standard request URL. After model selection, setup tests the eligible protocols for a new custom base URL in parallel. It prefers Responses, then Chat Completions, then Messages when the preceding protocols are unsupported. An ambiguous result opens the API type picker. The network choices are the proxy environment, a direct connection, or an HTTP, SOCKS5, or SOCKS5H proxy. When a bare address has more than one standard candidate path, the editor checks them concurrently and opens the first usable model list automatically. The screen lists each request and its outcome. An unreadable catalog still allows a known model ID to be entered directly.
-
-For more models, open `/model` and press `Alt+A`. To edit a connection or model, highlight the row and press `Alt+E`. To remove it, press `Alt+X` and choose the model alone or the entire provider. Review the affected entries. The initial selection keeps the configuration. Choose **Confirm removal** and press Enter to apply it.
-
-Change a protected default first. Removing a provider removes all its model settings and any inline credentials. Separately stored keys and subscription credentials remain. If another window changed the configuration, reopen `/model` to review the new state. A saved change may still be waiting for the local service to load it.
-
-## Select a model
-
-In `/model`, type or paste to filter the list, highlight a connection and model and press Enter to switch the current Agent. To change the default for new Sessions, highlight a model and press `Alt+D`, then confirm the config change. These actions let you change the current Agent and the default independently. [Terminal controls](../reference/cli.md#slash-commands) · [Config reference](../reference/config.md)
-
-When saving a model with no configured thinking level, setup selects `medium` when supported. Otherwise it uses the lower middle of known ordered levels, the only available level, or a valid provider-declared default when the levels have no known order. A route with insufficient capability information follows the provider default. Manual settings take precedence.
-
-To edit service tiers you added, select the route, press `Alt+E`, and open **Settings → Model capabilities → Custom service tiers**. [Model and service tier keyboard controls](../reference/cli.md#slash-commands) · [Config reference](../reference/config.md)
+Choose **Edit config file** to see the path without sending requests. Press `F1` for your build’s setup guide or Esc to defer setup. Return with `Ctrl+L` or `/model`.
 
 ## Providers and credentials
 
-Choose whether to enter a key or reference an environment variable in setup. Enter the variable name you set for that service, for example `MY_GATEWAY_KEY`. The config records it as `api_key = "$MY_GATEWAY_KEY"`. When you paste a key, kuku writes it to an owner-only plaintext file under the data directory's `credentials/` and records its `file:` reference. [Environment variables](../reference/environment-variables.md) · [File layout](../reference/file-layout.md)
+A **connection** names an API and its credentials. Each connection can have its own settings for the same **model ID**.
 
-To write the file by hand, start with the [one-model TOML](../reference/config.md#minimal-config). Set referenced variables on the machine that runs the service. After you change the environment of an already-running local service, start a replacement with `kuku server restart` once the service is idle.
+1. Copy the [one-model example](../reference/config.md#minimal-config) into an empty [config file](#config-file-location), uncomment it in the starter template, or [create the file from a shell](../guides/run-a-task.md#set-up-from-a-shell).
+2. Replace `your-model-id` and the URL. If you rename `work`, change it in both places. [Match the protocol](../reference/config.md#endpoints-and-proxies) to your service. Use `base_url` for an API root and `endpoint_url` for a complete request URL. For native Anthropic Messages, add `max_output_tokens` to the [model settings](../reference/config.md#model-settings).
+3. Set `MY_GATEWAY_KEY` in the environment that starts the service. The file contains `api_key = "$MY_GATEWAY_KEY"`. If you paste a key in setup, kuku saves it as owner-only plaintext under `credentials/` and puts a `file:` reference in the config. [Credential storage](../reference/file-layout.md)
+4. Add [extra request fields](../reference/config.md#request-headers-and-body) if your gateway requires them. Then [test the connection](#common-config-commands).
 
 ### Sign in to a subscription on a headless host
 
-In first-run setup or `/model`, choose **Preset · ChatGPT subscription** when adding a connection. Choose the network mode and optionally name the account. Choose **Open authorization link** in a terminal with hyperlinks, or use **Ctrl+Y** to copy the complete address between the URL separators. After authorizing, paste the callback URL from its address bar into kuku. If the browser cannot reach the callback page, copy the address from the error page. The callback prompt shows a cursor while keeping the pasted URL hidden. If OpenAI rejects the code, use the fresh authorization link shown by kuku. After sign-in, the account is saved and setup starts finding models for that account.
+On the service host, choose **Preset · ChatGPT subscription** in setup or `/model`, then choose a network mode. Or run `kuku auth login chatgpt` there. Give each account an alias or accept a name such as `chatgpt` or `chatgpt-2`. To sign in again, pass the saved connection name or alias.
 
-From a shell you can also run `kuku auth login chatgpt [name]` on the host running kuku. Sign-in without a name saves a short connection name such as `chatgpt` or `chatgpt-2`. To reauthorize an account, use its saved connection name or account alias.
+1. Open the authorization link in your browser. In the TUI, `Ctrl+Y` copies the URL.
+2. Copy the full callback URL from the address bar, even if the page fails to load. Paste it into kuku’s hidden input and press Enter. If the code is rejected, use the new link.
+3. Save the connection and select a model. In a shell, use `kuku auth models chatgpt NAME` to see the account's models, then set the [default model](../reference/config.md#minimal-config) using the saved connection name.
 
-Setup defaults to the environment's proxy settings, with options for direct access or an explicit proxy. The selected mode applies to token exchange, renewal, model discovery, and inference. An explicit proxy failure stops the request. Set a SOCKS proxy to `socks5h://` to resolve provider addresses at the proxy. The browser follows its own network settings.
-
-Adding or editing a ChatGPT model refreshes the model list with the selected account's access token. Setup shows the account name and masked email when available. Give registrations distinct names if you use multiple workspaces with the same email. OpenAI's public sign-in API does not specify a field for the plan name, such as Plus or Pro.
-
-In the model editor, **Settings → Service tier** uses the speeds listed by OpenAI for the selected account and model. Speeds without a catalog declaration are marked unconfirmed. Choose **Settings → Test model** to opt into a text trial with the current model, speed, and thinking settings. The trial uses your ChatGPT plan. **Model tests** shows the speed reported for a completed trial, when available, or the error returned by OpenAI.
-
-For ChatGPT, open [Manage usage](https://chatgpt.com/settings/usage) to review plan and app limits. kuku can report a limit error from ChatGPT and the token counts returned by completed requests. Other subscription providers can expose remaining allowance when their integration supplies it.
+Adding or editing a model refreshes the account catalog. Check the alias and masked email when available. **Settings → Service tier** marks unlisted speeds as unconfirmed. **Settings → Test model** uses plan allowance. Check **Model tests** for the reported speed or error. [Manage ChatGPT usage](https://chatgpt.com/settings/usage) · [Sign-in and proxy options](../reference/cli.md#kuku-auth)
 
 ### Recover an authentication failure
 
-If a provider request fails authentication in the TUI, press `F2` → **Repair credentials**. On a managed local service, paste the replacement key and confirm **Save credentials and restart local service**. Only that provider's `api_key` is updated; the key is stored in `$KUKU_HOME/credentials/` and is not validated on save. If the service is busy with another task, you can retry the restart once idle. After restart, kuku restores your Session, Agent, and draft so you can explicitly retry the original input.
+For an API key error, use `F2` → **Repair credentials** when offered. Paste the replacement key and confirm **Save credentials and restart local service**. This updates only the failing connection’s `api_key` without testing it. Retry the restart when idle if necessary. Once your Session, Agent and draft return, resend the input yourself.
 
-For remote or token-authenticated servers, fix the credentials on the server side and restart it there — the TUI never writes local key files for remote connections.
+For remote or token-authenticated services, repair credentials on the service host. If you changed an environment variable, restart the service there. For a subscription, [sign in again](#sign-in-to-a-subscription-on-a-headless-host).
+
+## Config file location
+
+`kuku config validate` reports the absolute file path and any errors. `kuku config show` prints a redacted summary. The usual file is `~/.kuku/config.toml`. Use `kuku --config ./draft.toml config validate` to check a different file without switching the service. [Path selection](../reference/cli.md#kuku-config)
 
 ## Common config commands
 
+First check the file without contacting the provider.
+
 ```bash
-kuku config show
 kuku config validate
 kuku config models
-kuku config models --discover --connection work
-kuku config test --connection work --model MODEL_ID
 ```
 
-Replace `work` with a connection saved in your config. To create or edit a config from a script, see [Run a task](../guides/run-a-task.md).
+Look for `"status": "valid"` and the exact connection and model. `service.state` can be `stopped` before your first run.
+
+Replace `work` and `your-model-id` with your saved connection and model. If you need an ID, the first command lists `models[].id`. Register your choice before testing. The two tests send model requests and can use API balance or subscription allowance.
+
+```bash
+kuku config models --discover --connection work
+kuku config test --connection work --model your-model-id
+kuku config test --connection work --model your-model-id --check tools
+```
+
+Check for `true` in `evidence.text_returned` for text and `evidence.tool_round_trip` for tools. `"status": "tested"` alone only confirms the test ran. These commands leave the file unchanged. [Image and reasoning tests](../reference/cli.md#kuku-config)
+
+| What happened | What to check |
+|---|---|
+| The catalog fails or the API returns 404 | Check for a duplicated path such as `/responses/responses`. Set `models_url` if listing uses another URL, or skip discovery and register a known ID. [URL examples](../reference/config.md#endpoints-and-proxies) |
+| The model is listed by the provider but kuku says it is unregistered | Add a [model table](../reference/config.md#model-settings) under the same connection. Discovery alone saves nothing. |
+| kuku reports an unsupported thinking level or service tier | Check `kuku config models`. Choose a supported value or omit the override. [Custom capabilities](../reference/config.md#capabilities-profiles-and-routing) |
+| A ChatGPT text test reports `cannot enforce max_output_tokens` | Remove `max_output_tokens` from that model’s settings. If you need an explicit limit, choose a connection that supports one. |
+| A test works but the Agent fails to sign in | Local tests use your shell environment. Check the service host's [variables](../reference/environment-variables.md#config-references) and restart the managed service with `kuku server restart` when idle if they changed. |
+| A saved edit seems to have no effect | For `pending_reload`, wait a few seconds and validate again. For `different_path`, check `kuku server status`. To switch files, run `kuku server restart --config PATH` when idle. [When changes take effect](../reference/config.md#when-changes-take-effect) |
+| An existing Agent reports a changed provider route or capabilities | Restore its previous settings, explicitly select a different connection and model pair, or start a new Session with `/new`. |
+
+## Select a model
+
+Open `/model`, type to filter and press Enter to switch **the selected Agent**. To change **the default for new Sessions**, highlight a model, press `Alt+D` and confirm. Reopening a Session keeps its original default.
+
+On a managed local service, `Alt+A` adds a connection or model and `Alt+E` edits one. Under **Settings**, adjust thinking, output limits, capabilities or prices. To edit added tiers, open **Model capabilities → Custom service tiers**. [Thinking and speed controls](../reference/cli.md#slash-commands)
+
+Press `Alt+X` to review removing a model or its entire connection. Switch the default first if protected. Select **Confirm removal** and press Enter. Removing a connection deletes its model settings and inline key. Separate key files and subscription credentials stay on disk. If another window changed the file, reopen `/model` before saving.
 
 ## Other sections
 
-Non-provider sections in `config.toml`:
-
-- `[discovery]` — Agent and Skill auto-discovery
-- `[handoff]` — long-session summarization thresholds
-- `[logs]` — observability log retention (always on; defaults to `max_age_days = 14`, `max_total_size_mb = 512`)
-- `[plugin]` — package extension loading
-- `[update]` — release manifest source and channel (defaults to `source = "github"`, `channel = "stable"`)
-
-See [Config reference](../reference/config.md) for exact keys and [Update Manifest](../reference/update-manifest.md) for release channels.
+- Put project instructions in `AGENTS.md` at the workspace root. To change the built-in wording, [customize the Prompt files](../reference/config.md#prompt-files-and-project-instructions). Start a new Session to try your edits.
+- Set [discovery paths](../reference/config.md#discovery) for local Agent presets and Skills. Enable [packaged Skills](../reference/config.md#plugin) with `plugin.enabled = true` and check `kuku skills list`. A fresh Turn picks up Skill changes.
+- Adjust [context compaction](../reference/config.md#handoff), [log retention](../reference/config.md#logs), [update channels](../reference/config.md#update) or [terminal preferences](../reference/config.md#terminal-preferences).

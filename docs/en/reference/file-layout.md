@@ -50,8 +50,11 @@ $KUKU_HOME/p/code/my-app/
 └── outputs/<output-id>.output
 ```
 
-- `events.jsonl` is the single source of truth; `events.jsonl.lock` holds the single-writer OS lock (the lock file may stay on disk after close).
-- `outputs/` holds bounded framed command captures, derived outputs, and named values. Naming and sharing metadata live in the journal.
+To restore a conversation, copy the committed `events.jsonl` into an empty Session directory. The journal contains Agent identities, inputs, admitted context, [Skill snapshots](skill-format.md#runtime-snapshotting), actions, pending decisions, receipts and Turn outcomes. You can recover these records without a separate catalog, cache or index.
+
+- `events.jsonl.lock` holds the single-writer OS lock. The lock file may remain after close.
+- `outputs/` stores command captures, downloads, derived outputs and named values in bounded frames. Copy this directory with the journal if you need the original bytes. The journal alone preserves names, sharing metadata and the results the model saw. Missing output bytes remain unavailable.
+- Workspace files and credentials remain outside the Session directory.
 - Agents use flat addresses inside the journal with no per-Agent subdirectories or hidden aliases.
 - Journals start as plain JSONL. On [eligible clean closes](../how-it-works/sessions.md#when-the-journal-compacts), kuku can seal older records into independent gzip frames with an inline checkpoint while continuing to append JSONL to the tail. `kuku events --file <path> --all --json` reads both layouts transparently. [Session events](events.md) · [Sessions](../how-it-works/sessions.md) · [SDK](sdk.md)
 

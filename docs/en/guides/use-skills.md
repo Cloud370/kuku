@@ -21,7 +21,7 @@ Create a directory containing a `SKILL.md` file in either location:
 - `~/.kuku/skills/<name>/` — personal workflows
 - `<workspace>/.kuku/skills/<name>/` — repository-specific workflows
 
-With auto-discovery enabled, kuku also scans other user and project dot-directories for `skills/` (such as `.claude/skills/`). If a Skill needs to ship together with hooks or other extension assets, bundle it under `.kuku/packages/`. [Skill format](../reference/skill-format.md) · [Package format](../reference/package-format.md)
+With auto-discovery enabled, kuku also scans other user and project dot-directories for `skills/` (such as `.claude/skills/`). To distribute several Skills together, put their directories under `skills/` in a [package](../reference/package-format.md) with a `kuku.toml` manifest. [Skill format](../reference/skill-format.md)
 
 ## Check discovery
 
@@ -30,7 +30,7 @@ kuku skills list
 kuku skills show <name>
 ```
 
-If a Skill does not show up, check `[discovery]` in [Config](../reference/config.md).
+For missing Skills, check [directory discovery](../reference/config.md#discovery) for standalone directories or [`plugin.enabled`](../reference/config.md#plugin) for packages.
 
 ## Use Skills during a run
 

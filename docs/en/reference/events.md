@@ -1,58 +1,78 @@
 # Session events
 
-Each Session writes one `events.jsonl` journal. Every row has a Session-local increasing `id`, a `kind`, and a timestamp `ts`. Cursors point to committed history; correlate work across Agents by combining Agent address, Turn, and request or tool-call ID.
+Use `kuku show SESSION_ID` for the latest saved answer. To find out which Turn handled your message or whether a command ran, inspect the Session's `events.jsonl`.
 
 ## Reading events
 
 ```bash
 kuku events SESSION_ID --limit 20 --json
+kuku events SESSION_ID --kind tool.result --all --json
 ```
 
-Outputs one JSON record per line to `stdout` and prints the next-page flag/cursor to `stderr`. Use `--before` for older records, `--after` to scan forward, `--agent` / `--kind` to filter, or `--file <path> --all --json` to export a local journal (including sealed history). [CLI](cli.md#kuku-events) · [Server API](server-api.md)
+The first command prints the last 20 records. The second lists saved tool results. Each line on `stdout` has an increasing Session-local `id` and a `kind`. Where present, `ts` is the timestamp. Pagination goes to `stderr`.
+
+After a disconnect, pass the last committed `id` to `--after`. Use `--before` for older records, `--agent` to narrow the search, or `--file PATH --all --json` to read a local journal including sealed history. [CLI](cli.md#kuku-events) · [Server API](server-api.md)
+
+## Trace a receipt
+
+```bash
+kuku events SESSION_ID --kind runtime.operation --all --json
+```
+
+1. Find the first `inputs_accepted` operation whose `record.input_ids` contains the input's `command_id`. Use `record.turn` if present. Otherwise the acceptance event's `id` names the new Turn. Several receipts can share it.
+2. Match `record.address` and the Turn on `turn_settled`. Read `status`, `output`, `error` and `usage`. A successful settlement has status `idle`. The delivered answer can differ from the last `model.response`. For a stopped execution also check `agent_stopped` and `record.interruption.turn`.
+3. For an open Turn, inspect `delegation_waiting`, `question_waiting`, `permission_waiting` or `script_permission_waiting` and the corresponding replies. Use the [SDK receipt API](sdk.md#follow-an-input) to resolve the current outcome.
+
+To check a command, match `tool_call_id` within the Agent's Turn. If you find `runtime.tool_dispatched` without a `tool.result`, [check for side effects before retrying](../how-it-works/permissions.md#recovery-and-side-effects).
 
 ## Record kinds
 
-| Kind or group | What it records |
+| Kind | What it records |
 |---|---|
-| `session.created` | Session metadata. |
-| `runtime.operation` | Durable state transitions keyed by `record.operation`: `session_claimed`, `agent_created`, `agent_configured`, `input_delivered`, `inputs_accepted`, `input_withdrawal`, `turn_settled`, `execution_started`, `agent_stopped`, `agent_resumed`, plus pending requests and replies. |
-| `turn.started`, `message.user`, `model.response`, `model.error` | Turn inputs and provider outcomes. The [input source](#input-sources) identifies who sent each message. `turn.completed`, `turn.interrupted`, and `turn.cancelled` mark terminal states. |
-| `context.skills` | The content-addressed Skill catalog for a Turn, identified by `catalog_id`, with any bootstrap Skill names. |
-| `runtime.context_segment`, `runtime.context_admitted`, `runtime.step_prepared` | Frozen static context, newly admitted messages, and prepared Step bounds (`body_hash` identifies the encoded request). |
-| `runtime.checkpoint_file_changes` | A batch of recorded file changes added by a checkpoint, linked by `segment`. The model receives a bounded preview. |
-| `runtime.provider_report`, `runtime.model_usage`, `runtime.provider_replay` | Provider metadata, token counters, and protocol-native continuation payloads when available. |
-| `runtime.model_retry` | `waiting`, `started`, and `stopped` retry phases for a prepared request (see payload schema below). |
-| `model.recovery` | One-time output-limit recovery retry for a direct `Query` (`attempt`, `max_attempts`, `reason`, `from_request_id`, `to_request_id`, and recovery-notice provenance). |
-| `tool.call`, `runtime.tool_prepared`, `runtime.tool_dispatched`, `tool.result` | Requested tool call, bound args/definition, pre-side-effect dispatch, and recorded result (denied calls have a result without a dispatch). |
-| `permission.requested`, `permission.allow`, `permission.deny` | Deferred authorization request and decision for a tool call; resumable wait/reply state lives in `runtime.operation`. |
-| `handoff` | Compaction summary boundary used to open a successor context segment. |
+| `session.created` | Session identity, creation time and initial default model. |
+| `runtime.operation` | `record.operation` names a Session state change. For example, `agent_created` or `execution_started` can carry `external_harness: true`. See [Session records](../../../crates/kuku/src/session/runtime/record.rs). |
+| `turn.started`, `message.user` | A new Turn and individual admitted messages with [trusted sources](#input-sources). These also exist for Turns without a model request. |
+| `turn.interrupted`, `turn.cancelled` | Interruption reason and optional bounded `partial_reply`, or cancellation with `stop_source` and an optional `stop_event_id`. |
+| `runtime.skill_catalog`, `context.skills` | Each new [Skill snapshot](skill-format.md#runtime-snapshotting) is split into `data` chunks numbered by `part` from zero. The following `context.skills` associates `catalog_id` with a Turn. Later Turns can reference it without repeating the chunks. |
+| `runtime.context_segment`, `runtime.context_admitted`, `runtime.step_prepared` | Frozen static context, appended messages and prepared Step bounds. `body_hash` identifies the encoded request. `input_skills` lists input selections. |
+| `runtime.model_dispatched`, `model.response`, `model.error` | Dispatch marker, response text and `stop_reason`, or request failure. Match by Agent, `turn` and `request_id`. |
+| `runtime.provider_report`, `runtime.model_usage`, `runtime.provider_replay` | Provider metadata, accounting and protocol-native continuation data when available. |
+| `runtime.model_retry`, `runtime.tool_arguments_rejected` | [Retry phases](#runtimemodel_retry-payload) and invalid tool arguments discarded before execution. |
+| `runtime.model_rejected` | Provider rejection for context size before a [compaction attempt](../how-it-works/sessions.md#model-context-and-compaction). |
+| `runtime.compaction_started`, `runtime.compaction_finished`, `runtime.checkpoint_file_changes` | Trigger and outcome. A successful finish includes the new `segment`, `summary` and estimated input tokens before and after compaction. File changes link to the segment. After failure, check `continues_with_previous_context`. |
+| `tool.call` | A proposal with `tool`, original `args`, `request_id`, `index` and `tool_call_id`. |
+| `runtime.tool_batch_submitted` | `origin` (`model` or `harness`), `request_id`, ordered `tool_call_ids` and `definitions` mapping each tool name to a fingerprint or `null` for an unknown tool. |
+| `runtime.tool_prepared` | Final `args`, input `source` and target `workspace` for the call. |
+| `permission.requested`, `permission.allow`, `permission.deny` | Request or decision for a tool and call ID. Decisions include `source`. Denials include `reason`. |
+| `runtime.tool_dispatched`, `tool.result` | Pre-execution dispatch marker and [paired result](tools.md#tool-result-envelope). A Harness decline produces one `blocked` result per call with `structured.kind` set to `not_dispatched` and `structured.source` set to `harness`. |
+| `workspace.action` | An operation inside `run_js`. Match `action_id` within `tool_call_id` and inspect `tool`, `target`, `status` and `facts`. |
 
-Model responses and errors record the Agent address in `conversation`. Prepared Steps and provider reports use `agent`, and Session operations place the target inside `record`. Read an Agent snapshot for current state. [Session records](../../../crates/kuku/src/session/runtime/record.rs) · [Session SDK](sdk.md)
+### Counting large tool results
 
-Read `stop_source` on `turn.cancelled` and the `agent_stopped` record. A `stop_event_id` links the Turn to the stop request. A tool can report `structured.stop_source` and a `job_finished` record can carry `result.stop_source`. Keep [stop attribution](server-api.md#background-jobs) separate from the actual outcome and cleanup. The owning Agent receives bounded feedback in the next normal context update. This does not add a human message.
+A Step can return more tool results than fit on one journal line. Read the `block_offset` parts in order for the same Agent, `segment` and `ordinal`. Together they contain `block_count` blocks and count as one message in `context_head`. A new part at offset zero restarts that message. Only a matching `runtime.step_prepared` or successful `runtime.compaction_finished` confirms it. The SDK handles this when you reopen a Session.
 
 ## Input sources
 
-On `message.user`, `conversation` identifies the recipient. When present, `delivery.command_id` links the message to its delivery. Read `source` to identify the author and purpose. `delivery.values` holds any granted output references separately from `text`. During context assembly the runtime renders them as `<kuku_output_refs>`. Pasting that tag in a message grants no access. The queue and [server history](server-api.md#snapshot-history-and-observation) use the same structure.
+On `message.user`, `conversation` is the recipient. `delivery.command_id` links to the input and `delivery.steering` marks admission into an existing Turn. `delivery.values` carries granted output references separately from `text`. Pasting a reference into text grants no access. The queue and [server history](server-api.md#snapshot-history-and-observation) use the same source structure.
 
 | `source.kind` | `source.identity` |
 |---|---|
 | `user` | Omitted for human input |
-| `question_reply` | Object with `request`, original `turn` and `question` for a user's answer |
-| `question_default` | Same correlation for a runtime assumption after the deadline |
+| `question_reply` | Object with `request`, original `turn`, `question` and `if_unanswered` |
+| `question_default` | Object with `request`, original `turn` and `question` for an assumption after the deadline |
 | `host`, `external` | Host or external source name |
 | `agent` | Sender's Session address for an ordinary message |
 | `job` | Background Job ID |
 | `delegation` | Object with the delegating `agent` and `request` ID |
 | `result` | Object with the responding `agent`, matching `request` ID and `status` (`completed`, `failed`, `cancelled` or `withdrawn`) |
 
-For example, `{"kind":"result","identity":{"agent":"reviewer","request":"r1","status":"completed"}}` identifies the answer to `r1`. A completed Turn still needs a check of the actual work.
+For example, `{"kind":"result","identity":{"agent":"reviewer","request":"r1","status":"completed"}}` identifies the answer to `r1`. Verify the actual work separately.
 
 Question operations in `runtime.operation` include `question_requested`, `question_extended`, `question_waiting`, `question_replied` and `question_defaulted`. The subsequent `message.user` admission retains the source. Render a linked answer once. Memory uses `memory_updated` and `memory_mode`. Inspect `record.updates` in a `memory_updated` operation for saved changes and suggestions. Inspect the `update_memory` tool result for a failed tool action.
 
 ## `runtime.model_retry` payload
 
-`runtime.model_retry` is stored as an `EventPayload::Unknown` JSON object:
+Use these fields to follow provider retries of a prepared request.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -61,16 +81,16 @@ Question operations in `runtime.operation` include `question_requested`, `questi
 | `turn` | integer | Owning Turn. |
 | `failed_kind` | enum | `authentication`, `permission_denied`, `quota_exhausted`, `context_too_large`, `invalid_request`, `rate_limited`, `timeout`, `provider_unavailable`, `transport`, `internal`, `unknown`, or `invalid_response`. |
 | `phase` | enum | `waiting` (logged before sleep), `started` (before redispatch), or `stopped`. |
-| `failed_attempt`, `max_attempts`, `attempt` | integer | One-based counters. `attempt` is the upcoming attempt in `waiting`/`started` and the final failed attempt in `stopped`; `failed_attempt` is the prior failed call when retrying and the current failed call when stopped. |
-| `delay_ms` | integer | Backoff wait in `waiting`; `0` in `started` and `stopped`. |
+| `failed_attempt`, `max_attempts`, `attempt` | integer | One-based counters. `attempt` is the upcoming attempt in `waiting`/`started` and the final failed attempt in `stopped`. `failed_attempt` is the prior failed call when retrying and the current failed call when stopped. |
+| `delay_ms` | integer | Backoff in `waiting` and `0` otherwise. |
 | `will_retry` | boolean | `true` for `waiting`/`started`, `false` for `stopped`. |
 | `message` | string | Bounded, sanitized error text (no credentials or terminal escape codes). |
 | `status` | HTTP `u16` or null | HTTP status when known. |
-| `stop_reason` | enum or null | `non_retryable`, `attempt_limit`, `request_budget`, `disabled`, or `stream_started`; `null` before stop. |
+| `stop_reason` | enum or null | `non_retryable`, `attempt_limit`, `request_budget`, `disabled`, or `stream_started`. `null` before stop. |
 | `ts` | timestamp string | Event timestamp. |
 
-Attempt counters include `started` rows, not `waiting` or `stopped`.
+Count a provider retry when its `started` record appears. A `waiting` record with `recovery: "regenerate_tool_arguments"` identifies a separate regeneration after `runtime.tool_arguments_rejected`. It omits `status` and `stop_reason`. A `model.response` with `stop_reason` set to `length` interrupts the Turn without dispatching its calls.
 
 ## Live deltas vs. committed records
 
-Text deltas and progress notices are transient; the journal holds settled replies, tool results, and retained output references. After reconnecting, resume from your last committed cursor. A `runtime.tool_dispatched` without a matching `tool.result` means the action may already have modified the workspace. [Sessions](../how-it-works/sessions.md) · [File layout](file-layout.md)
+Text deltas and progress notices are transient. Use the journal for saved answers and results. A tool result can carry `structured.stop_source` and a `job_finished` operation can carry `result.stop_source`. Read [stop attribution](server-api.md#background-jobs) separately from the outcome and cleanup. [File layout](file-layout.md#session-layout)

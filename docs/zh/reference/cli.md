@@ -227,7 +227,9 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 
 CLI 默认为 `main` 开启 [Agent 记忆写入](../how-it-works/memory.md)。从文件或标准输入读取的内容会按文本传入，包括其中的换行。若要[显式调用 Skill](../guides/use-skills.md#运行时使用-skill)，请使用位置参数传入提示词。
 
-最终结果包含 `type: "session"`、表示结果的 `status` 和 `event`，以及可用的 `session_id` 和 `agent`。运行完成后返回最终 `response`，运行失败时返回 `error`。已知的实际连接、模型和用量分别见 `connection`、`model` 和 `usage`。从 `questions[]` 和 `permission` 读取请求 ID。已完成的结果仍可能包含可选问题。诊断写往 stderr。参数无效时可能在生成 Session 结果前退出。
+使用 `--stream-json` 时，在同一 Turn 内按 `conversation` 和 `tool_call_id` 关联 `tool_call` 与 `tool_result` 行。结果中的 `output` 对应[日志里的 `model_content`](tools.md#tool-result-envelope)（若有）。工具特有的细节见 `structured`。
+
+最终 JSON 对象包含 `type: "session"`、表示结果的 `status` 和 `event`，以及可用的 `session_id` 和 `agent`。运行完成后返回最终 `response`，运行失败时返回 `error`。已知的实际连接、模型和用量分别见 `connection`、`model` 和 `usage`。从 `questions[]` 和 `permission` 读取请求 ID。已完成的结果仍可能包含可选问题。诊断写往 stderr。参数无效时可能在生成 Session 结果前退出。
 
 回执标识本次提交的输入。Agent 接纳输入后，即使另一客户端开启了后续 Turn，流式输出和最终结果也只来自接纳该输入的 Turn。[委派的工作](../how-it-works/sessions.md#委派的工作)还有结果未到时，进度回复不会结束本次运行。若委派任务需要你答复或授权，CLI 以状态码 `3` 退出。执行 `kuku reply` 时，将 `questions[i].agent` 或 `permission.conversation` 作为 `--agent` 的值。委派者收到结果后会自动继续。结果会在用量信息可用时返回该 Turn 的用量。排队中的输入被撤回或替换后，本次运行结束，返回 `status: "cancelled"` 和 `input_status: "withdrawn"`。
 
@@ -252,7 +254,9 @@ kuku reply <SESSION_ID> <REQUEST_ID> --deny
 kuku reply <SESSION_ID> <REQUEST_ID> --answer "<text>"
 ```
 
-答复持久授权请求或问题，并观察后续运行。要回复 `main` 之外的 Agent，请传 `--agent <address>`。可用 `--command-id <id>` 原样重试回复。首次答复返回接纳答案或恢复授权操作的 Turn 结果。答复后台脚本的授权请求会返回对应 Job 的结果。Ctrl-C 针对本次答复的后续执行。原样重试时，返回原回执及 `state` 中的当前 Agent 快照。
+答复持久授权请求或问题，并观察后续运行。要回复 `main` 之外的 Agent，请传 `--agent <address>`。首次用 `--allow` 或 `--deny` 答复时，CLI 输出一行 `permission_decision` JSON，包含 `request_id`、`conversation`、`tool`、`decision` 和 `source: "host"`。
+
+结果标识接纳答案或恢复授权操作的 Turn。答复后台脚本的授权请求会返回对应 Job 的结果。Ctrl-C 针对本次答复的后续执行。用相同的 `--command-id <id>` 原样重试时，返回原回执及 `state` 中的当前 Agent 快照。
 
 ## `kuku show`
 
@@ -260,7 +264,7 @@ kuku reply <SESSION_ID> <REQUEST_ID> --answer "<text>"
 kuku show <SESSION_ID> [--agent <name>] [--json]
 ```
 
-打印 Session 或指定 Agent 的最终回复。
+打印所选 Agent（默认 `main`）最后保存的输出。传入 `--json` 时打印 Agent 快照。
 
 ## `kuku events`
 
@@ -370,7 +374,7 @@ kuku skills list
 kuku skills show <name>
 ```
 
-列出和查看已发现的 Agent 预设与 Skill。
+`agents list` 显示每个[预设](agent-format.md)的工具数量。`agents show` 列出具体工具名和指令。启用包发现后，`skills list` 会列出[包内的 Skill](package-format.md)。`skills show` 显示所选 Skill 的来源和指令。两个 `show` 命令都会在有元数据时一并显示。
 
 ## `kuku server`
 

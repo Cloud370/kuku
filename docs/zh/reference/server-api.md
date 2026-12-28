@@ -72,7 +72,7 @@
 
 | 命令 `type` | 其他字段 | 行为 |
 |---|---|---|
-| `send` | `text`，可选 `timing`、`create`、`values` 和 `original_message` | 持久投递。默认的 `steer` 可在下一个安全的模型请求边界接纳，`next_turn` 等待下一轮。向已有 Agent 发送修改时，`original_message` 指向可见用户消息的事件 ID。一次回执同时确认对话回退和新版投递。 |
+| `send` | `text`，可选 `timing`、`create`、`values` 和 `original_message` | 持久投递。默认的 `steer` 允许输入在安全边界加入当前 Turn，`next_turn` 等待下一轮。向已有 Agent 发送修改时，`original_message` 指向可见用户消息的事件 ID。一次回执同时确认对话回退和新版投递。 |
 | `create_agent` | `config` | 按地址创建拥有独立上下文的 Agent。 |
 | `configure` | `config` | 在安全边界修改模型或默认值。 |
 | `reply_question` | `request_id`、`text` | 回答精确的待决问题。 |
@@ -89,7 +89,7 @@
 | `cancel` | `execution_id`, `requester` | 停止观察到的那次执行，等待清理并暂停排队输入。 |
 | `interrupt` | `execution_id`, `requester` | 打断观察到的执行，在成功清理后继续处理符合条件的排队输入，不重试被打断的 Turn。 |
 
-命令成功时返回含 `ok`、`receipt` 和 `replayed` 的 JSON。回执包含 `command_id`、`event_id` 和 `agent`。输入命令可以报告 `status` 为 `queued`、`accepted` 或 `withdrawn`。持久回执表示已经投递。模型接纳和执行结算分别记录。
+命令成功时返回含 `ok`、`receipt` 和 `replayed` 的 JSON。回执包含 `command_id`、`event_id` 和 `agent`。输入命令可以报告 `status` 为 `queued`、`accepted` 或 `withdrawn`。持久回执表示已经投递。运行时分别记录输入被哪个 Turn 接纳以及该 Turn 的结算结果。
 
 在给已有 Agent 发送输入的同时修改模型选择时，传入 `config_patch`。若脚本需要在已有 Session 中创建缺失的 Agent，还要传入 `create_agent_if_missing: true`。新 Session 使用 `create` 设置初始 Agent，也可以用 `prompts_dir` 指定服务端自定义 Prompt 资源的绝对路径。
 
@@ -119,11 +119,11 @@
 
 ## 快照、历史与观察
 
-1. 请求 `/snapshot?workspace=...&agent=...`。JSON 响应包含 `session_id`、`workspace`、已提交 `cursor`、所选 `agent` 快照、`agents` 摘要、`pending` 输入和模型 `selection`。模型设置解析失败时返回 `selection_error`。Agent 快照可包含从已记录请求得到的 `last_model_route`。其中的端点以摘要表示。请求的服务档位已知时，`service_tier` 包含档位名称，由供应商使用默认档位时为 null。Agent 状态包含相应的执行标识、待答问题列表和待决授权。每个 Agent 快照及摘要均包含持久 `creation_event_id`，客户端可以据此按创建顺序展示，不受名称和当前活动影响。每个待接纳条目都含有 `receipt` 和 `input`。Agent 不存在时返回 `404` 和 `agent_not_found`。`/agents?workspace=...` 可直接取得所有 Agent 摘要及游标。加上 `progress=true` 可请求快照游标处已观察到的执行阶段。`progress.phase` 可以是 `waiting_for_model`、`thinking`、`streaming`、`tool_arguments`、`running_tools`、`waiting_for_job`、`retrying_model`、`retry_stopped` 或 `retry_decision_unknown`。`waiting_for_job` 阶段带有 `job_id`，标明自动转入后台并影响下一次模型请求的前台工具。快照的 `reply_preview` 以及实时 `tool_arguments` 或 `reply_preview` 事件中的可选 `preparing_file_contents: true` 表示 provider 已识别文件写入工具，并不代表写入已开始。重试阶段会带有 `retry` 对象，包含持久化的尝试编号、失败类型或恢复原因、请求标识和可用策略元数据。停止重试时 `will_retry` 为 `false`。
+1. 请求 `/snapshot?workspace=...&agent=...`。JSON 响应包含 `session_id`、`workspace`、已提交 `cursor`、所选 `agent` 快照、`agents` 摘要、`pending` 输入和模型 `selection`。模型设置解析失败时返回 `selection_error`。Agent 快照可包含从已记录请求得到的 `last_model_route`。其中的端点以摘要表示。请求的服务档位已知时，`service_tier` 包含档位名称，由供应商使用默认档位时为 null。Agent 状态包含相应的执行标识、待答问题列表和待决授权。每个 Agent 快照及摘要均包含持久 `creation_event_id`，客户端可以据此按创建顺序展示，不受名称和当前活动影响。每个待接纳条目都含有 `receipt` 和 `input`。Agent 不存在时返回 `404` 和 `agent_not_found`。`/agents?workspace=...` 可直接取得所有 Agent 摘要及游标。加上 `progress=true` 可请求快照游标处已观察到的执行阶段。`progress.phase` 可以是 `waiting_for_model`、`thinking`、`streaming`、`tool_arguments`、`running_tools`、`waiting_for_job`、`retrying_model`、`retry_stopped` 或 `retry_decision_unknown`。`waiting_for_job` 阶段带有 `job_id`，标明自动转入后台并影响下一次模型请求的前台工具。快照的 `reply_preview` 以及实时 `tool_arguments` 或 `reply_preview` 事件中的可选 `preparing_file_contents: true` 表示 provider 已识别文件写入工具，并不代表写入已开始。重试阶段会带有 `retry` 对象，包含尝试编号、失败类型、请求标识和可用策略元数据。停止重试时 `will_retry` 为 `false`。
 
 对于原生文件 I/O 和保留输出读取，快照可带有以工具调用 ID 为键的 `tool_io`。阶段包括 `waiting_for_capacity`、`waiting_for_worker`、`executing` 和 `confirming_after_timeout`。实时 `tool_io` 事件携带同样的阶段及调用 `id`。派发记录本身只表明调用已经交给执行器。
 
-2. 请求 `/history?workspace=...&agent=...&before=CURSOR_PLUS_ONE&limit=...`，取得截至该快照、按升序排列的最新一页。用返回的 `next_before` 读取上一页。`before` 为排他游标。`entries` 只包含活动对话历史；单独的 `rewind_groups` 默认是空数组，包含 `rewind_event_id`、原始时间线位置 `target_event_id`、`agent`、以及可选的显示轮次 `turn_number`。组标题按目标消息的原始位置与活动条目共同分页，并计入页面条目数与字节上限。重试决定和模型恢复会以 `type:"retry"` 条目及结构化 `retry` 对象呈现；历史记录不代表重试仍在进行。 事件提供记录时间时，`ts` 为 RFC 3339 时间戳。
+2. 请求 `/history?workspace=...&agent=...&before=CURSOR_PLUS_ONE&limit=...`，取得截至该快照、按升序排列的最新一页。用返回的 `next_before` 读取上一页。`before` 为排他游标。`entries` 只包含活动对话历史；单独的 `rewind_groups` 默认是空数组，包含 `rewind_event_id`、原始时间线位置 `target_event_id`、`agent`、以及可选的显示轮次 `turn_number`。组标题按目标消息的原始位置与活动条目共同分页，并计入页面条目数与字节上限。重试决定以 `type:"retry"` 条目及结构化 `retry` 对象呈现。当前进度请查看快照。事件提供记录时间时，`ts` 为 RFC 3339 时间戳。
 3. 展开某组时按需请求 `/history/rewinds/{rewind_event_id}?workspace=...&agent=...&before=...&limit=...`。必须提供与该组匹配的 `agent`。`before` 是可选的排他游标，`limit` 与 `/history` 一样有界。响应包含 `entries` 和 `next_before`，并复用普通历史条目的显示投影。重叠范围中的每个条目只归属于同一 Agent 的第一个适用回退。只读分页不会把隐藏条目放回活动历史或模型上下文；后续回退也不会使早期回退组无法查看。
 
 向较新的历史翻页时，传入排他游标 `after`，用返回的 `next_after` 继续。扫描触及上限时，响应可能没有条目但仍包含续页游标。轮次的首次接纳时间可用时，历史条目包含 `turn_started_at_ms`，客户端可在任意页显示本轮累计用时。
@@ -149,7 +149,7 @@
 
 带 `progress=true` 的快照可以包含所选 Agent 的 `reply_preview`，其中有 `execution_id`、`turn`、可选的 `turn_number`、`phase`、`text` 和 `truncated`。阶段为 `thinking`、`streaming` 或 `tool_arguments`。文本是活动请求的可见回复 UTF-8 前缀，最多 64 KiB。`truncated` 表示回复已经超过保留前缀的上限。所选 Agent 的可选字段 `reasoning_preview` 保存服务方公开的思考文字或摘要的有界前缀。Responses 可通过流或最终输出中带类型的思考和摘要文本提供这些内容。不透明思考状态仅用于报告活动，并留在 provider 重放记录中。实时 `reasoning_preview` 事件追加文本，已提交的助手条目也可包含此字段。
 
-重试进度来自持久化的 `runtime.model_retry` 和 `model.recovery` 记录。`will_retry` 指明是否还会发送下一次请求。供应商重试记录包含 `phase` 和 `will_retry`。`model.recovery` 的阶段为 `started`。`delay_ms` 只在 `phase:"waiting"` 时表示等待时长。客户端可以根据该事件的 `ts` 计算剩余时间。
+重试进度来自持久化的 [`runtime.model_retry` 记录](events.md#runtimemodel_retry-载荷)。`phase` 标识重试阶段，`will_retry` 表示运行时是否计划再次尝试。在 `phase:"waiting"` 阶段，可用 `delay_ms` 和事件时间戳 `ts` 计算剩余等待时间。
 
 在同一快照游标处，`agents` 中其他 Agent 的条目也可包含 `progress.phase`。`streaming` 条目的 `progress.preview` 包含该 Agent 当前回复开头的 UTF-8 文本，最多 512 字节。`thinking` 与 `tool_arguments` 仅报告活动。
 
@@ -161,7 +161,9 @@
 
 在 `user` 条目中，`agent` 标识接收者，`source` 记录[输入来源](events.md#输入来源)。`pending[].input` 与实时提交条目使用同一字段。只有 `source.kind: "user"` 表示用户本人输入。用 `source.identity.request` 关联两边对话中的委派任务和结果。
 
-若有 `agent.pending_delegations`，其中的请求 ID 映射到接收方地址，直到委派者接纳对应结果。已接纳输入附带输出引用时，历史和实时观察条目的 `values` 保留这些引用。接收方的 `assignment` 标明当前正在处理的委派者 `sender` 和请求 `request`。查找阻塞本轮的提问或授权时，只跟踪匹配的委派。上一项结果被接纳前，接收方可能已经开始另一项任务。等待委派结果期间，Turn 可以保持 `running`。
+若有 `agent.pending_delegations`，其中的请求 ID 映射到接收方地址，直到委派者接纳对应结果。已接纳输入附带输出引用时，历史和实时观察条目的 `values` 保留这些引用。接收方的 `assignment` 标明当前正在处理的委派者 `sender` 和请求 `request`。查找阻塞本轮的提问或授权时，只跟踪匹配的委派。上一项结果被接纳前，接收方可能已经开始另一项任务。委派者停下来等某项结果时，状态变为 `waiting`。
+
+接收任务的 Agent 和委派者共享一个服务端执行名额。即使委派者出错，只要接收方还在执行，它就保留这个名额。整组都暂停或结束后，其他任务才能使用这个名额。收到答复、问题到期或委派结果返回后，服务端先取得名额再继续执行。
 
 显式打断可以产生 `status` 为 `"interrupted"` 的 `status` 条目，包含 `execution_id` 和 `stop_source`，也会提供已知的轮次标识和序号。`text` 保留最多 64 KiB 的中断回复，未保留可见正文时为 `null`。`truncated` 表示中断回复超过上限。原始日志可用 `stop_event_id` 将 `turn.cancelled` 对应到停止记录。
 
@@ -186,8 +188,6 @@ Agent 快照和摘要可以包含 `admitted_task` 和 `queued_task`。这两个�
 `/events?workspace=...&after=0&limit=100` 返回 `events` 和 `next_after`，供核查原始事实。每条记录含 `id` 和 `payload`。可用 `agent` 过滤扫描页，即使没有匹配条目，`next_after` 也会前移。日志结构见 [Session 事件](events.md)。
 
 用 `reverse=true` 读取最近一页，或用 `before=<id>` 读取 ID 小于指定值的事件。页内仍按事件 ID 升序排列，`next_before` 给出已扫描的最旧 ID，用于向更早的记录续页。
-
-持久事件页可能包含直接 `Query` 或子 Agent 查询因输出上限重试产生的 `model.recovery`。这些记录遵循同一 `agent` 过滤规则，含义见 [Session 事件](events.md)。
 
 通过 `/outputs/{output_id}` 读取已知工具输出，传入 `workspace` 及可选的 `agent`（默认 `main`）、`offset` 和 `max_bytes`。Agent 必须持有或收到过该输出。可用 `search` 在读取范围内作字面搜索。响应将数据块放在 `output` 中。当 `output.has_more` 为 true 时，传入 `output.next_offset` 续读。[保留输出](tools.md)
 

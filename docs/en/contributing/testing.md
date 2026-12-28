@@ -20,10 +20,10 @@ Use `--since BASE` to check changes from the merge base with `BASE`, including s
 
 After formatting the edited Rust files, run `integration` once. It checks formatting, runs Clippy on all targets of the selected packages with warnings denied, and runs `contract` for those packages. Both enable `kuku/test_support`. The workspace check includes the gated runtime suites. `protocol` runs controlled provider fixtures without paid calls.
 
-To focus on the feature-gated provider and query integration suites, use the dedicated Cargo targets.
+To focus on the feature-gated provider and Session execution suites, use the dedicated Cargo targets.
 
 ```bash
-cargo test -p kuku --features test_support --test provider_integration --test query_runtime
+cargo test -p kuku --features test_support --test provider_integration --test session_execution
 ```
 
 Before merging, confirm the selected ready-PR checks pass for the intended revision. Keep a PR check when it tests a distinct failure at a changed boundary. Rust tests cover state and rendering variants. Linux covers shared Unix behavior and representative PTY interactions. Web and shared HTTP changes add browser handoff to that same build. Reuse the contract’s Cargo package selection for the app and PTY helper.

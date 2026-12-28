@@ -1,6 +1,6 @@
 # SDK
 
-`kuku::Session` 是嵌入入口。产品服务使用同一 SDK，为终端和脚本提供接口。[HTTP 服务接口](server-api.md)
+打开 `kuku::Session`，发送 `Input`，再用 `Receipt` 跟踪这次输入。可以沿用内置循环，也可以按 Agent 指定 `Harness`，让它[不调用模型就能委派](#不调用模型的委派)或[审查整批工具调用](#审查整批工具调用)。两种做法都使用与[产品服务](server-api.md)相同的 Session 接口。
 
 ## 发送首个请求
 
@@ -18,39 +18,177 @@ cargo add tokio --features macros,rt-multi-thread
 ```rust
 use std::{env, path::Path};
 
-use kuku::{AgentConfig, AgentStatus, Input, Session, SessionOptions};
+use kuku::{AgentConfig, Input, InputOutcome, Receipt, Session, SessionOptions};
+
+async fn run(session: &Session) -> kuku::Result<InputOutcome> {
+    let config = AgentConfig { tools: Some(vec![]), ..Default::default() };
+    session.create_agent("create-main", "main", config)?;
+    let receipt: Receipt = session.send(Input::new("greet", "main", "Say hello."))?;
+    session.wait_for_input(&receipt).await
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workspace = env::current_dir()?;
     let data_dir = workspace.join(".kuku-sdk-data");
     let config = kuku::config::load_config(Path::new("config.toml"))?.resolve()?;
-    let session = Session::open(SessionOptions::new(workspace, data_dir, config)).await?;
-
-    session.create_agent("create-main", "main", AgentConfig::default())?;
-    session.send(Input::new("first-input", "main", "Reply with a short greeting."))?;
-    let result = session.wait_for_agent("main").await;
+    let options = SessionOptions::new(workspace, data_dir, config);
+    let session = Session::open(options).await?;
+    let result = run(&session).await;
     session.close().await?;
 
-    let agent = result?;
-    if let Some(error) = agent.last_error {
-        return Err(error.into());
+    match result? {
+        InputOutcome::Completed { output: Some(text), .. } => println!("{text}"),
+        other => return Err(format!("Expected a text answer, got {other:?}").into()),
     }
-    if agent.status != AgentStatus::Idle {
-        return Err(format!("Agent settled as {:?}", agent.status).into());
-    }
-    println!("{}", agent.last_output.ok_or("Agent returned no text")?);
     Ok(())
 }
 ```
 
-运行 `cargo run` 可打印模型回复。没有显式选择模型的 Agent 会用 Session 的默认连接和模型。宿主也可以在内存中构造 `kuku::config::Config`，传给同一个 `SessionOptions::new`。用 `ModelRef::new(connection, model)` 表示默认值和 `Config.models` 的键，并在 `Config.providers` 中提供凭据。`ApiKey::Plaintext` 接受直接传入的密钥值。[完整命令行嵌入示例](../../../crates/kuku/examples/session_task.rs)
+运行 `cargo run`。这个 Agent 使用 Session 的默认模型，不启用工具，也无需订阅事件。宿主也可在内存中构造 `kuku::config::Config` 并传给 `SessionOptions::new`。用 `ModelRef::new(connection, model)` 表示默认模型和 `Config.models` 的键，在 `Config.providers` 中设置凭据。[命令行嵌入示例](../../../crates/kuku/examples/session_task.rs)
+
+## 跟踪一次输入
+
+保存 Session ID（`session.id().to_owned()`）和这次输入的 `command_id`。重连时设置 `options.session_id = Some(session_id)`，使用同一数据目录打开 Session，再用 `session.receipt(command_id)?` 取回原回执。还需校验输入内容时用 `input_receipt(&input)`。回执包含 `command_id`、`agent` 和提交游标 `event_id`。
+
+`input_outcome(&receipt)?` 查询这次投递的当前状态。处于排队 `Queued` 或已接纳 `Accepted { turn }` 状态时，`wait_for_input(&receipt).await?` 会继续等待，直到出现下列状态之一或 Session 关闭。关闭时返回最后已知状态。两者都不会激活排队工作。丢弃 future 只会结束本次等待。
+
+| `InputOutcome` | 调用方可以确认的事实 |
+|---|---|
+| `Withdrawn` | 排队输入已撤回或被替换。 |
+| `Waiting { turn }` | 本轮仍在进行。检查[问题](../how-it-works/sessions.md#等待与回复)、[委派](../how-it-works/sessions.md#委派的工作)或[待审批操作](#恢复待审批操作)。 |
+| `Completed { turn, output }` | 本轮已提交答复，`output` 可以为空。 |
+| `Stopped { turn }` | 本轮已停止。 |
+| `Interrupted { turn, error }` | 本轮失败或执行中断，错误信息可能为空。 |
+
+Turn 仍在等待时，重复调用 `wait_for_input` 会再次返回 `Waiting`。处理请求或等到新结果后再调用。请保留输入回执，传入创建 Agent 或回复审批的回执会报错。
+
+回执始终对应首次接纳该输入的 Turn。多条输入可以共享同一轮的结果。后续 Turn 成功也不会覆盖之前的中断。[回执测试](../../../crates/kuku/tests/session_receipts.rs)
+
+## 选择下一步动作
+
+在满足 `Debug + Send + Sync` 的类型上实现 `Harness`。其中 `next(&self, turn: &Turn<'_>)` 返回 `kuku::Result<Action>`。回调在 Session 锁外执行，等待恢复后可能再次进入，应保持简短且无副作用。
+
+`Turn` 提供 Agent 地址 `agent`、本轮编号 `id` 和可选的候选答复 `candidate`。根据你的策略，选读需要的记录。
+
+- `turn.inputs()?` 按接纳顺序返回本轮输入。
+- `turn.delegations()?` 按派发顺序列出委派。请求回执里有接收者和请求编号。回信被接纳后，`reply` 里有状态、正文和保留输出的引用。
+- `turn.last_batch()?` 按提议顺序列出最近一批已完成的工具调用。可以只检查 `status`，也可以用 `call.result()?` 读取日志里的单项结果。
+- `turn.events()?` 适合逐条核对本轮事件。如果从本轮接纳输入起的日志跨度超过 16 MiB，读取会失败。这段跨度也计入其他 Agent 写入的记录。
+
+| 动作 | 请求运行时执行的操作 |
+|---|---|
+| `Action::Model` | 接纳符合条件的输入，准备一个模型 Step。 |
+| `Action::Delegate { to, task }` | 通过受授权检查的 `delegate` 工具向已有 Agent 分派工作。 |
+| `Action::WaitFor(request)` | 接纳已到达的结果，或等待指定的未结委派。 |
+| `Action::Deliver(text)` | 提交候选答复，由运行时检查必需的用户决定后结算。 |
+
+### 不调用模型的委派
+
+在首个程序中，用下方代码替换 `run`，并将打开 Session 的调用改为 `Session::open(options.with_harness("main", Arc::new(Coordinator))).await?`。协调器一次接收一项任务，最多委派一次。只有 `reviewer` 调用模型。
+
+```rust
+use std::sync::Arc;
+use kuku::{Action, DelegationStatus, Harness, Turn};
+
+#[derive(Debug)]
+struct Coordinator;
+
+impl Harness for Coordinator {
+    fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+        if let Some(review) = turn.delegations()?.pop() {
+            let Some(reply) = review.reply else {
+                return Ok(Action::WaitFor(review.request.command_id));
+            };
+            return Ok(Action::Deliver(match reply.status {
+                DelegationStatus::Completed => reply.text,
+                other => format!("Review {other}. {}", reply.text),
+            }));
+        }
+        let inputs = turn.inputs()?;
+        let [task] = inputs.as_slice() else {
+            return Ok(Action::Deliver("Send one task at a time.".into()));
+        };
+        Ok(Action::Delegate { to: "reviewer".into(), task: task.text.clone() })
+    }
+}
+
+async fn run(session: &Session) -> kuku::Result<InputOutcome> {
+    let main = AgentConfig { tools: Some(vec!["delegate".into()]), ..Default::default() };
+    let reviewer = AgentConfig { tools: Some(vec![]), ..Default::default() };
+    session.create_agent("create-main", "main", main)?;
+    session.create_agent("create-reviewer", "reviewer", reviewer)?;
+    let input = Input::new("review", "main", "Review 10 / n in Rust when n is zero.");
+    let receipt = session.send(input)?;
+    let outcome = session.wait_for_input(&receipt).await?;
+    if matches!(outcome, InputOutcome::Waiting { .. }) {
+        session.wait_for_agent("reviewer").await?;
+        return session.wait_for_input(&receipt).await;
+    }
+    Ok(outcome)
+}
+```
+
+协调器先检查已有请求，再决定是否委派。用户可以[在等待期间插话](../how-it-works/sessions.md#委派的工作)，这里的策略会继续等同一份审查结果。示例使用受信任的本地策略，只有一个未启用工具的审查者，因此可以等它的当前执行结束（最多 30 秒）再查原输入回执。若宿主要求审批委派，先[处理审批](#恢复待审批操作)，再等审查者答复。
+
+创建 Agent 时指定了外部 Harness，重开时也需要提供。若 `session.needs_harness("main")?` 为真，宿主仍可检查回执和待处理输入，但无法推进该 Agent。关闭 Session，用 `with_harness` 为同一地址提供实现后重开。若回信已入队，调用 `session.advance("main")?`，再跟踪原回执。日志记录对外部 Harness 的要求和 Turn 事实，Rust 实现由宿主提供。
+
+### 审查整批工具调用
+
+若只想改变处理模型提议的方式，从首个程序开始，把 `options.with_harness("main", std::sync::Arc::new(ReadOnly))` 传给 `Session::open`，设置 `tools: Some(vec!["read_file".into(), "write_file".into()])`，再让 Agent 审查文件。
+
+```rust
+use kuku::{Action, BatchDecision, DefaultHarness, Harness, ProposedCall, Turn};
+
+#[derive(Debug)]
+struct ReadOnly;
+
+impl Harness for ReadOnly {
+    fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+        DefaultHarness.next(turn)
+    }
+
+    fn review(
+        &self,
+        _turn: &Turn<'_>,
+        calls: &[ProposedCall<'_>],
+    ) -> kuku::Result<BatchDecision> {
+        Ok(if calls.iter().all(|call| call.read_only) {
+            BatchDecision::Submit
+        } else {
+            BatchDecision::Decline("Review permits only read-only plans.".into())
+        })
+    }
+}
+```
+
+每个提议提供 `id`、`name`、原始 `arguments` 和所选工具定义声明的 `read_only`。未知工具按 false 处理。若先读后写，**两项都被拒绝**，不会进入准备、授权或派发。每项提议及其配对的 `blocked` 结果都可查询。全部只读时，整批进入[逐项授权](../how-it-works/permissions.md)，宿主仍可拒绝某项读取。默认的 `review` 会提交整批提议。[公开 Harness 接口测试](../../../crates/kuku/tests/session_harness.rs)
+
+## 恢复待审批操作
+
+输入进入等待时，读取 `session.pending_permissions()`。核对原 Agent（`conversation`）、`turn` 和审批人选中的确切请求 `id`。先展示准备好的操作，再请审批人决定。每次决定使用新的命令 ID，仅在重试同一答复时复用。
+
+```rust
+async fn respond(
+    session: &Session,
+    input: &Receipt,
+    decision_id: &str,
+    request_id: &str,
+    allow: bool,
+) -> kuku::Result<InputOutcome> {
+    session.reply_permission(decision_id, &input.agent, request_id, allow)?;
+    session.wait_for_input(input).await
+}
+```
+
+重开后仍待审批的工具调用也适用此流程。同一 Turn 可能因另一项调用再次等待。如果决定已经提交，用 `reply_permission_receipt` 校验，重开后显式推进符合条件的工作。重试中断的操作前，先检查[恢复与副作用](../how-it-works/permissions.md#恢复与副作用)。
 
 ## 操作
 
 | 操作 | 结果 |
 |---|---|
 | `Session::open(SessionOptions).await` | 获取 writer 并重建事实，不自动激活 |
+| `SessionOptions::with_harness(address, harness)` / `session.needs_harness(address)` | 打开时提供 Harness，或检查某个 Agent 是否缺少所需实现 |
 | `Session::open_for_creation(options, &input, &config).await` | 为首次发送意图认领显式指定的 Session，或在创建中断后重开同一认领 |
 | `create_agent(command_id, address, AgentConfig)` | 持久幂等创建回执 |
 | `configure_agent(command_id, address, AgentConfig)` | 下一安全边界的 Agent 局部默认值 |
@@ -62,19 +200,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `wait_for_agent(address).await` | 最多等待当前 Agent 执行 30 秒，返回结算后的快照 |
 | `receipt(command_id)` / `input_receipt(&Input)` | 查询和校验既有回执，不恢复执行 |
 | `input_status(address, input_command_id)` | 查询输入已排队、已接纳或已撤回 |
+| `input_outcome(&receipt)` / `wait_for_input(&receipt).await` | 跨等待和重开[跟踪一次输入](#跟踪一次输入) |
 | `withdraw_input(command_id, address, input_command_id)` | 撤回排队中的消息或委派并返回其状态。已提交的问题回复和运行时结果不能撤回 |
 | `advance_command(command_id, address)` | 幂等的显式推进 |
 | `reply_permission_receipt(...)` / `reply_question_receipt(...)` | 校验既有回复回执，不恢复执行 |
 | `events(after, limit)` / `observe(after)` | 有界分页与可续接观察 |
 | `history_points(address, before, limit)` / `jump_history(command_id, address, target_event_id)` | 列出轮次，从已结算的位置继续并保留当前文件 |
 | `read_output(output_id, &OutputRead)` | 有界范围、字面搜索、增量输出 |
-| `reply_permission(command_id, address, request_id, allow)` | 精确待决动作回复 |
+| `pending_permissions()` / `reply_permission(command_id, address, request_id, allow)` | 查看待审批操作或回复其中一项 |
 | `reply_question(command_id, address, request_id, text)` | 以关联输入投递精确问题回复 |
 | `question_deadlines()` | 读取宿主计时信息，每项包括 Agent 地址、请求 ID 和 Unix 毫秒截止时间 |
 | `extend_question(command_id, address, request_id, now_ms)` | 到期前为计时问题延长一次 |
 | `expire_question(address, request_id, now_ms)` | 到期后提交第一项假设，过早或已失效的回调返回 `false` |
-| `pending_question_wakes()` | 查询重开后可继续处理的已入箱答复或第一项假设。每个 Agent 至多返回一个 `Receipt` |
-| `wake_question_reply(&receipt)` | 复核入箱记录并激活对应 Agent。回执失效或 Agent 当前无法运行时返回 `false` |
+| `active_execution_groups()` | 按委派关系列出仍有成员在执行的各组 Agent 地址。排在其他任务之后的委派不会加入当前任务所在的组。 |
+| `advance_needs_capacity(address)` | 预估显式推进是否需要执行名额。这个判断不授予任何操作权限。 |
+| `pending_wakes()` | 查看可以继续处理的答复、超时决定和匹配的委派结果。每个 Agent 至多返回一个 `Receipt`。 |
+| `wake_input(&receipt)` | 复核入箱记录并激活对应 Agent。回执失效或 Agent 当前无法运行时返回 `false` |
 | `manage_memory(command_id, address, action).await` | 提交 `kuku::memory::MemoryAction`，取得持久回执 |
 | `cancel(address).await` / `close().await` | 等待所属清理与持久结算 |
 | `cancel_execution(command_id, address, execution_id, requester).await` | 停止所观察到的执行，等待所属清理并暂停队列 |
@@ -84,11 +225,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 通过 `AgentSnapshot.questions` 查找待答请求。嵌入式宿主负责安排[问题计时](../how-it-works/sessions.md#等待与回复)，包括重开后的计时。延期后重新读取截止时间，使用宿主时钟传入 Unix 毫秒值。答复使用原 Agent 和请求 ID。
 
-答复或超时决定入箱后，进程可能在启动执行前退出。`AgentView.pending_question_wakes` 列出整个 Session 中这类待处理的回执。打开 Session 后仍由宿主调度。重开后调用 `pending_question_wakes()`，为符合条件的 Agent 取得执行名额，再调用 `wake_question_reply(&receipt)`，无需重发输入。该操作不能跳过待决授权或 Job 审阅，不会重启已停止或已中断的工作，也不会重复投递答复。服务端重开 Session 时会自动处理这类恢复。
+答复入箱后，进程可能在执行前退出。重开 Session 时，查看 `AgentView.pending_wakes` 或调用 `pending_wakes()`。为就绪的 Agent 取得执行名额后，调用 `wake_input(&receipt)`。它会复核回执、等待条件和权限，不会绕过 Job 审阅、重启已停止或已中断的工作，也不会重复投递。
+
+默认情况下，委派结果返回时会唤醒在本次打开期间等待它的 Agent。需要分配执行名额的宿主，可以把 `SessionOptions.delegation_activation` 设为 `Activation::Enqueue`，通过同一条唤醒队列处理这些回执。服务端采用这种方式。
 
 设 `SessionOptions.allow_memory_writes = true` 后，`main` 的工具配置可以启用 [`update_memory`](tools.md#update_memory)。默认值为 `false`。该工具受权限模式、宿主授权和项目策略约束。用 `AgentSnapshot.memory` 读取已提供的文档、近期改动和项目模式。用 `Session::read_memory_documents(data_dir, workspace, &agent)` 读取磁盘上的当前文档，用 `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` 读取当前策略。用户通过 `manage_memory` 管理笔记时，`Edit` 与 `SetMode` 均须传入读取文档时的工作区。使用该快照的 `agent.config.workspace`，未设置时使用 Session 工作区的规范绝对路径。`Edit` 还需传入文档版本。`Accept`、`Reject` 和 `Undo` 使用稳定的变更 ID。[协议字段](server-api.md#memory-操作)
-
-较低层的 `Query` `Run` 通过 non-exhaustive 的 `UiEvent` 和 `ToolEvent` 枚举提供宿主事件；两者匹配时都应保留兜底分支。`UiEvent` 包含 `ModelRequest` 和 `ModelRecovery` 变体；`ModelRequest` 携带请求 ID 和序号，`ModelRecovery` 携带失败／重试请求 ID 与有界重试信息。行为说明见 [Agent 执行循环](../how-it-works/agent-loop.md)。
 
 `SessionOptions::new(workspace, data_dir, config)` 接收解析完成的配置，还可设置 Prompt 资源、限额与宿主 `ToolAuthorizer`。显式选模型时，同时填写 `AgentConfig.connection` 和 `AgentConfig.model`。两项都留空时，先用预设指定的模型，再用 Session 默认值。可用 `Session::default_model()` 查询保留的初始默认值。
 
@@ -96,7 +237,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `AgentConfig` 还可设置预设、思考强度、服务档位、输出 token、指令、工作目录和 Skill 选项。`AgentConfig.tools` 覆盖预设的工具选择。创建或配置 Agent 时会解析并保存预设指令、连接与模型以及工具。重新应用预设时，文件上的修改才会生效。[Session 生命周期和回执](../how-it-works/sessions.md)
 
-`Input::new` 默认使用 `InputSource::User`。宿主输入、外部事件和普通 Agent 消息应分别将 `Input.source` 设为 `Host(name)`、`External(name)` 或 `Agent(address)`。运行时保留 `Job`、`Delegation` 和 `Result` 用于内部投递。宿主可以单独创建 Agent，用 `Activation::Enqueue` 仅入箱，再自行决定何时推进。[输入来源](events.md#输入来源) · [委派的工作](../how-it-works/sessions.md#委派的工作)
+`Input::new` 默认使用 `InputSource::User`。宿主输入、外部事件和普通 Agent 消息应分别将 `Input.source` 设为 `Host(name)`、`External(name)` 或 `Agent(address)`。运行时保留 `Job`、`Delegation`、`Result`、`QuestionReply` 和 `QuestionDefault` 用于内部投递。宿主可以单独创建 Agent，用 `Activation::Enqueue` 仅入箱，再自行决定何时推进。[输入来源](events.md#输入来源) · [委派的工作](../how-it-works/sessions.md#委派的工作)
 
 `Input.timing` 区分默认的 `InputTiming::NextStep` 和 `InputTiming::NextTurn`。`AgentSnapshot.execution_id` 标识本次执行。`Observation::Live` 包含来源 Agent、执行标识、Turn 和发布该进度时最新的已提交游标。用 `agent_view` 取得与所选 Agent 状态对应的游标，从那里开始观察。
 
@@ -162,7 +303,11 @@ cargo run -p kuku --example session_task -- \
   --output /path/to/result.json
 ```
 
-使用 `--session-id` 重开，使用 `--command-id` 在回执丢失后重试。结果包含持久模型、工具和 Turn 事实数、日志路径和游标、provider 设置和报告、限额、耗时和清理状态。`runtime_completed` 表示执行结算，benchmark 仍需实际判定器。`--max-requests N` 可限制本次打开期间的尝试次数。省略时，示例用 `null` 报告 `max_requests`。`--max-agents` 设置保留的 Agent 上限。`--max-context-tokens` 按 token 设置配置上下文窗口的上限。`--max-request-bytes` 独立限制序列化请求字节数，省略时继承 SDK 默认值。
+使用 `--session-id` 重开。回执丢失时，使用相同的 `--command-id`、Agent 和提示词取回 `receipt` 和 `input_outcome`，不会推进其他排队工作。结果给出输入状态、首次接纳它的 Turn，以及已有的输出或错误。`agent` 快照可能对应后续 Turn。提交新任务时使用新的命令 ID。
+
+只有该输入已完成、任务未超时且清理成功，程序才会以成功状态退出并报告 `runtime_completed: true`。等待、排队、停止、中断和撤回都会返回非零退出码。benchmark 仍需实际判定器。
+
+结果还包含持久模型、工具和 Turn 事实数、日志路径和游标、provider 设置和报告、限额、耗时和清理状态。`--max-requests N` 可限制本次打开期间的尝试次数。省略时，示例用 `null` 报告 `max_requests`。`--max-agents` 设置保留的 Agent 上限。`--max-context-tokens` 按 token 设置配置上下文窗口的上限。`--max-request-bytes` 独立限制序列化请求字节数，省略时继承 SDK 默认值。
 
 ## 限额与用量
 

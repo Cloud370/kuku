@@ -10,34 +10,36 @@ Each module should have one clear job. Dependency rules keep the ledger model un
 
 | Module | Owns | May depend on | Must not |
 |---|---|---|---|
-| `query/` | one execution chain, turn execution, slot lifecycle | all other modules | — |
+| `session/runtime/` | Agent addresses, receipts, admission, activation, Turn settlement, writer and cleanup | Step and batch execution, `event/`, `permission/`, `config/` | derive completion from a progress stream |
+| `session/runtime/harness.rs` | scoped Turn view, next action and batch review, default policy | read-only Turn facts and proposals | dispatch actions or grant permission |
+| `query/` | internal Step preparation, model attempts, tool batch scheduling and result pairing | Session operations, `context/`, `provider/`, `permission/`, `tool/` | admit a new Turn or choose the Agent's algorithm |
 | `conversation/` | conversation addresses, bindings, reduction, conversation-scoped status | `event/`, `context/` | provider logic, host transport |
-| `agent/` | agent definitions, catalog, registry, delegated-run preparation | `conversation/`, `tool/`, `query/`, `session/` | unrelated host concerns |
+| `agent/` | Agent preset definitions, loading and registry | `config/`, `prompt/`, discovery | schedule delegated work |
 | `context/` | message replay, provenance, rollback planning | `event/`, `conversation/`, `prompt/`, `config/` | provider calls, permission decisions |
 | `provider/` | protocol conversion for model APIs | canonical messages, tool schemas, config | session state, event store, permissions |
 | `tool/` | definitions, registry, dispatch, built-ins | `event/`, `conversation/`, shared context types | provider protocol, slot scheduling policy |
 | `permission/` | runtime gate decisions | `event/`, `conversation/` | tool execution, provider logic, session ownership |
-| `session/` | runtime ownership, agent delivery/scheduling, paths, queries, cleanup | `query/`, `event/`, `permission/`, `config/` | provider logic, prompt ownership |
+| `session/` | Session files, listings and public runtime access | `session/runtime/`, `event/`, `config/` | provider logic, Prompt wording |
 | `event/` | event types and `events.jsonl` storage | — | provider, tools, permissions |
 | `prompt/` | prompt assets and rendering | — | runtime decisions, session state |
 | `config/` | config parsing, validation, defaults, patching | — | provider logic, tool execution |
-| `skill/` | skill definitions, loader, registry, loaded-skill recovery | `prompt/`, `event/` | provider logic, host transport |
-| `plugin/` | package discovery, manifests, hook execution, registry | `event/`, `config/`, `skill/` | provider logic, permission logic |
-| `notice/` | runtime Skill and context drift notices | `event/`, `conversation/`, `prompt/`, `skill/`, `agent/` | provider logic |
+| `skill/` | Skill discovery, package validation and precedence, registry and recovery | discovery, filesystem, `prompt/`, `event/` | execute package code, grant permissions, handle providers or host transport |
 
 ## Important Boundaries
 
-### `query/`
+### Session and Harness
 
-`session/runtime/` owns the public Session operations, one writer, agent inboxes, one active execution epoch per agent, observations, and asynchronous cleanup. It schedules the existing `query/` state machine as the single execution engine; observers never advance that engine. `query/` advances one chain and owns prepared model steps and tool slots. Model and tool I/O do not hold the Session commit lock.
+`Session` is the SDK execution entry point. Its [admission boundary](../../../crates/kuku/src/session/runtime/boundary.rs) assigns the Turn and records accepted inputs before the first Harness decision. The [driver](../../../crates/kuku/src/session/runtime/driver.rs) distinguishes a committed pause from completion, failure and cancellation. A resumed Turn keeps its identity and uses a new execution ID. The Session checks execution ownership before accepting writes.
+
+The [default and application Harnesses](../../../crates/kuku/src/session/runtime/harness.rs) use the same borrowed Turn view. Decisions and model or tool I/O run outside the Session commit lock. The Session serializes changes to waits and inboxes so a reply arriving during a decision cannot be lost. [Input outcomes](../../../crates/kuku/src/session/runtime/receipts.rs) follow the admitting Turn independently of worker and observer lifetimes.
+
+### Steps and batches
+
+One Step owns the prepared request and its technical retries. A model proposal is recorded before review. Only a submitted batch enters scheduling. The runtime owns preparation, authorization, ordered dispatch, result pairing and cancellation of outstanding calls. A Job can take ownership of a running operation. See [workspace execution](workspace-execution.md#host-facts-and-model-evidence) and [recovery rules](../how-it-works/permissions.md#recovery-and-side-effects).
 
 ### `conversation/`
 
 `conversation/` retains the event codec and history-reduction representation. Public Session Agent identities are validated flat addresses, owned by `session/runtime/`.
-
-### `agent/`
-
-`agent/` owns contact-card discovery and delegated-run preparation. It does not own the ledger itself.
 
 ### `event/`
 

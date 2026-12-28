@@ -65,4 +65,4 @@ kuku delete <session-id>
 
 Add `--workspace` if the Session belongs to another workspace.
 
-Closing a Session preserves its committed context and pending requests. Queued inputs can be withdrawn while waiting in the queue, but become immutable once admitted into model context. [Sessions](../how-it-works/sessions.md) · [CLI](../reference/cli.md) · [File layout](../reference/file-layout.md) · [Events](../reference/events.md)
+Closing a Session preserves its committed context and pending requests. You can withdraw a queued input until the Agent admits it to a Turn. [Sessions](../how-it-works/sessions.md) · [CLI](../reference/cli.md) · [File layout](../reference/file-layout.md) · [Events](../reference/events.md)

@@ -10,6 +10,6 @@ When an Agent starts a fresh context, kuku assembles the selected Prompt assets,
 
 Clients read committed events by cursor or fetch an Agent's latest settled snapshot; live stream deltas only show in-flight progress. If a client disconnects, everything committed stays in the Session.
 
-Reopening repairs any partial tail line in `events.jsonl` and restores pending questions or permission requests. If execution was interrupted *after* an external side effect was dispatched, that action's outcome is marked unknown so you or the Agent can check before retrying.
+Reopening repairs a partial tail line in `events.jsonl` and reconstructs [pending work](sessions.md). A dispatch record alone leaves the effect unknown. See [recovery and side effects](permissions.md#recovery-and-side-effects) for how to handle approvals, interrupted scripts and missing results.
 
 The HTTP service (including the managed local service used by `kuku` and `kuku run`) owns Session execution for its clients, so closing a terminal leaves active tasks running. Direct Rust SDK embedders own the `Session` in-process instead. [Sessions](sessions.md) · [Run the server](../guides/run-the-server.md)

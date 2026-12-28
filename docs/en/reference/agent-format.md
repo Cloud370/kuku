@@ -27,9 +27,10 @@ Identify one missing test case and explain the expected behavior.
 | `description` | Optional catalog description |
 | `connection`, `model` | Optional pair of a configured connection name and exact model ID. Omit both to use the Session's default selection. |
 | `tools` | Exact tool names. An empty list disables tools. The runtime delivers delegated replies automatically. |
-| `tool_profile` | Fallback tool set when `tools` is omitted: `read` (default), `read_write`, or `none` |
 
-The loader also parses `max_turns` (default `10`) as metadata. Execution budgets come from the Session's runtime limits. [Preset resolution](../../../crates/kuku/src/session/runtime/selection.rs) · [SDK limits](sdk.md#limits-and-accounting)
+If a preset omits `tools`, the [preset loader](../../../crates/kuku/src/agent/loader.rs) selects `run_js`, `list_jobs`, `list_models`, `wait_job`, `cancel_job`, `stat_file`, `find_files`, `read_file`, `read_output`, `list_values`, `search_text` and `fetch_url`. Use `kuku agents show NAME` to inspect a preset's tool list. Metadata is descriptive. [Session limits](sdk.md#limits-and-accounting) control execution budgets.
+
+The built-in `explore` and `review` presets explicitly select `find_files`, `read_file`, `search_text`, `fetch_url` and `read_output`. To inspect a fetched response body in a custom preset, include both `fetch_url` and [`read_output`](tools.md#retained-tool-output).
 
 ## Using a preset
 

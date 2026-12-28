@@ -65,4 +65,4 @@ kuku delete <session-id>
 
 属于其他工作区时加上 `--workspace`。
 
-关闭 Session 会保留已提交上下文与待决请求。输入在排队期间可以从客户端撤回，一旦接纳进模型上下文就不可修改。[Session 模型](../how-it-works/sessions.md) · [CLI 参考](../reference/cli.md) · [文件布局](../reference/file-layout.md) · [事件参考](../reference/events.md)
+关闭 Session 会保留已提交上下文与待决请求。排队中的输入可以撤回，直到 Agent 将其接纳到某个 Turn。[Session 模型](../how-it-works/sessions.md) · [CLI 参考](../reference/cli.md) · [文件布局](../reference/file-layout.md) · [事件参考](../reference/events.md)

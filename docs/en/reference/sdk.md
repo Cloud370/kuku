@@ -1,6 +1,6 @@
 # SDK
 
-`kuku::Session` is the embedding entry point. The product server uses the same SDK and exposes it to terminal and script clients. [Server API](server-api.md)
+Open a `kuku::Session`, send an `Input` and follow its `Receipt`. Use the built-in Agent loop or supply a `Harness` per Agent to [delegate without calling a model](#delegate-without-calling-a-model) or [review an entire tool batch](#review-an-entire-tool-batch). Both use the same Session operations as the [product server](server-api.md).
 
 ## First request
 
@@ -18,63 +18,204 @@ Save the [minimal one-model config](config.md#minimal-config) as `config.toml` i
 ```rust
 use std::{env, path::Path};
 
-use kuku::{AgentConfig, AgentStatus, Input, Session, SessionOptions};
+use kuku::{AgentConfig, Input, InputOutcome, Receipt, Session, SessionOptions};
+
+async fn run(session: &Session) -> kuku::Result<InputOutcome> {
+    let config = AgentConfig { tools: Some(vec![]), ..Default::default() };
+    session.create_agent("create-main", "main", config)?;
+    let receipt: Receipt = session.send(Input::new("greet", "main", "Say hello."))?;
+    session.wait_for_input(&receipt).await
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workspace = env::current_dir()?;
     let data_dir = workspace.join(".kuku-sdk-data");
     let config = kuku::config::load_config(Path::new("config.toml"))?.resolve()?;
-    let session = Session::open(SessionOptions::new(workspace, data_dir, config)).await?;
-
-    session.create_agent("create-main", "main", AgentConfig::default())?;
-    session.send(Input::new("first-input", "main", "Reply with a short greeting."))?;
-    let result = session.wait_for_agent("main").await;
+    let options = SessionOptions::new(workspace, data_dir, config);
+    let session = Session::open(options).await?;
+    let result = run(&session).await;
     session.close().await?;
 
-    let agent = result?;
-    if let Some(error) = agent.last_error {
-        return Err(error.into());
+    match result? {
+        InputOutcome::Completed { output: Some(text), .. } => println!("{text}"),
+        other => return Err(format!("Expected a text answer, got {other:?}").into()),
     }
-    if agent.status != AgentStatus::Idle {
-        return Err(format!("Agent settled as {:?}", agent.status).into());
-    }
-    println!("{}", agent.last_output.ok_or("Agent returned no text")?);
     Ok(())
 }
 ```
 
-Run `cargo run` to print the model's reply. An Agent without an explicit selection starts with the Session's default connection and model. A host can also build `kuku::config::Config` in memory and pass it to the same `SessionOptions::new`. Use `ModelRef::new(connection, model)` for the default and as the key of each `Config.models` entry, and set credentials in `Config.providers`. The SDK's `ApiKey::Plaintext` accepts the value directly. [Complete command-line embedding example](../../../crates/kuku/examples/session_task.rs)
+Run `cargo run`. This Agent uses the Session's default model with no tools. It needs no event subscriber. For in-memory configuration pass `kuku::config::Config` to `SessionOptions::new`, using `ModelRef::new(connection, model)` for the default and the keys in `Config.models`. Set credentials in `Config.providers`. [Command-line embedding example](../../../crates/kuku/examples/session_task.rs)
+
+## Follow an input
+
+Keep the Session ID (`session.id().to_owned()`) and the input's `command_id`. To reconnect, set `options.session_id = Some(session_id)`, reopen with the same data directory and retrieve the original receipt with `session.receipt(command_id)?`. Use `input_receipt(&input)` to verify the payload too. A receipt contains `command_id`, `agent` and the commit cursor `event_id`.
+
+`input_outcome(&receipt)?` reads the current state of that delivery. `wait_for_input(&receipt).await?` waits through `Queued` and `Accepted { turn }` until one of these outcomes or Session close. Closing returns the last known state. Neither call activates queued work. Dropping the future stops only the wait.
+
+| `InputOutcome` | What the caller knows |
+|---|---|
+| `Withdrawn` | The queued input was withdrawn or replaced. |
+| `Waiting { turn }` | The Turn is open. Check for a [question](../how-it-works/sessions.md#waiting-and-replies), [delegation](../how-it-works/sessions.md#delegated-work) or [pending approval](#resume-an-approval). |
+| `Completed { turn, output }` | The Turn committed its answer. `output` is optional. |
+| `Stopped { turn }` | The Turn was stopped. |
+| `Interrupted { turn, error }` | The Turn failed or lost its execution. The error may be absent. |
+
+For a Turn already in `Waiting`, `wait_for_input` returns immediately. Handle the request or await new evidence before calling again. Keep the input receipt. A creation or approval receipt is rejected.
+
+The receipt follows the first Turn to admit the input. Several deliveries can share its outcome. A later successful Turn cannot replace an earlier interruption. [Receipt tests](../../../crates/kuku/tests/session_receipts.rs)
+
+## Choose the next action
+
+Implement `Harness` on a type that implements `Debug + Send + Sync`. Its `next(&self, turn: &Turn<'_>)` method returns `kuku::Result<Action>`. Keep callbacks short and free of side effects. They run outside the Session lock and can be entered again after a wait.
+
+A borrowed `Turn` gives you the Agent address (`agent`), Turn ID (`id`) and an optional draft answer (`candidate`). Choose the evidence your policy needs.
+
+- `turn.inputs()?` returns the inputs in the order the Agent accepted them.
+- `turn.delegations()?` lists tasks in dispatch order. The request receipt identifies the recipient and the request. Once the reply is admitted, `reply` holds its status, text and retained output references.
+- `turn.last_batch()?` lists the latest complete tool batch in proposal order. Check a call’s `status` or read its full journal result with `call.result()?`.
+- `turn.events()?` reads the committed events for this Turn. Use this for detailed inspection. It fails if the journal span since admission exceeds 16 MiB, including other Agents’ work.
+
+| Action | Request to the runtime |
+|---|---|
+| `Action::Model` | Prepare one model Step with eligible input. |
+| `Action::Delegate { to, task }` | Use the authorized `delegate` tool to assign work to an existing Agent. |
+| `Action::WaitFor(request)` | Admit a ready result or wait for that outstanding delegation. |
+| `Action::Deliver(text)` | Offer an answer for settlement, subject to required user decisions. |
+
+### Delegate without calling a model
+
+In the first program, replace `run` with the following code and change the open call to `Session::open(options.with_harness("main", Arc::new(Coordinator))).await?`. The coordinator accepts one task and makes at most one assignment. Only `reviewer` uses a model.
+
+```rust
+use std::sync::Arc;
+use kuku::{Action, DelegationStatus, Harness, Turn};
+
+#[derive(Debug)]
+struct Coordinator;
+
+impl Harness for Coordinator {
+    fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+        if let Some(review) = turn.delegations()?.pop() {
+            let Some(reply) = review.reply else {
+                return Ok(Action::WaitFor(review.request.command_id));
+            };
+            return Ok(Action::Deliver(match reply.status {
+                DelegationStatus::Completed => reply.text,
+                other => format!("Review {other}. {}", reply.text),
+            }));
+        }
+        let inputs = turn.inputs()?;
+        let [task] = inputs.as_slice() else {
+            return Ok(Action::Deliver("Send one task at a time.".into()));
+        };
+        Ok(Action::Delegate { to: "reviewer".into(), task: task.text.clone() })
+    }
+}
+
+async fn run(session: &Session) -> kuku::Result<InputOutcome> {
+    let main = AgentConfig { tools: Some(vec!["delegate".into()]), ..Default::default() };
+    let reviewer = AgentConfig { tools: Some(vec![]), ..Default::default() };
+    session.create_agent("create-main", "main", main)?;
+    session.create_agent("create-reviewer", "reviewer", reviewer)?;
+    let input = Input::new("review", "main", "Review 10 / n in Rust when n is zero.");
+    let receipt = session.send(input)?;
+    let outcome = session.wait_for_input(&receipt).await?;
+    if matches!(outcome, InputOutcome::Waiting { .. }) {
+        session.wait_for_agent("reviewer").await?;
+        return session.wait_for_input(&receipt).await;
+    }
+    Ok(outcome)
+}
+```
+
+The coordinator checks for an existing request before assigning work. A user can [steer while it waits](../how-it-works/sessions.md#delegated-work). This policy keeps waiting for the same review. The example uses the trusted local policy and a single tool-free reviewer, so it can wait for that worker (up to 30 seconds) before checking the original receipt again. With a host that defers delegation, handle [approval](#resume-an-approval) before waiting for the reviewer.
+
+An Agent created with an external Harness requires one on reopen. If `session.needs_harness("main")?` is true, the host can inspect receipts and pending inputs, but cannot advance that Agent. Close and reopen with `with_harness` for the same address. If the reply is already queued, call `session.advance("main")?` and follow the original receipt. The journal retains the requirement and Turn facts. The host supplies the Rust implementation.
+
+### Review an entire tool batch
+
+To change only the treatment of model proposals, start from the first program. Pass `options.with_harness("main", std::sync::Arc::new(ReadOnly))` to `Session::open`. Set `tools: Some(vec!["read_file".into(), "write_file".into()])` and ask for a file review.
+
+```rust
+use kuku::{Action, BatchDecision, DefaultHarness, Harness, ProposedCall, Turn};
+
+#[derive(Debug)]
+struct ReadOnly;
+
+impl Harness for ReadOnly {
+    fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+        DefaultHarness.next(turn)
+    }
+
+    fn review(
+        &self,
+        _turn: &Turn<'_>,
+        calls: &[ProposedCall<'_>],
+    ) -> kuku::Result<BatchDecision> {
+        Ok(if calls.iter().all(|call| call.read_only) {
+            BatchDecision::Submit
+        } else {
+            BatchDecision::Decline("Review permits only read-only plans.".into())
+        })
+    }
+}
+```
+
+Each proposal exposes `id`, `name`, original `arguments` and the selected tool definition's `read_only` flag. Unknown tools count as false. A read followed by a write declines **both** before preparation, authorization or dispatch. Each proposal remains inspectable with its own `blocked` result. An all-read batch proceeds to [per-action authorization](../how-it-works/permissions.md), where the host can still deny a read. The default `review` submits the batch. [Public Harness tests](../../../crates/kuku/tests/session_harness.rs)
+
+## Resume an approval
+
+For a waiting input, inspect `session.pending_permissions()`. Match the original Agent (`conversation`), `turn` and the exact `id` chosen by the reviewer. Show the prepared action before requesting the decision. Pass a fresh command ID for each decision and reuse it only to retry that same reply.
+
+```rust
+async fn respond(
+    session: &Session,
+    input: &Receipt,
+    decision_id: &str,
+    request_id: &str,
+    allow: bool,
+) -> kuku::Result<InputOutcome> {
+    session.reply_permission(decision_id, &input.agent, request_id, allow)?;
+    session.wait_for_input(input).await
+}
+```
+
+This also works after reopening a pending tool approval. The same Turn can wait again for a different call. If the decision was already committed, verify it with `reply_permission_receipt` and explicitly advance eligible work after reopen. Check [recovery and side effects](../how-it-works/permissions.md#recovery-and-side-effects) before retrying interrupted operations.
 
 ## Operations
 
 | Operation | Result |
 |---|---|
 | `Session::open(SessionOptions).await` | Acquire writer ownership and reconstruct facts without automatic activation |
+| `SessionOptions::with_harness(address, harness)` / `session.needs_harness(address)` | Supply a Harness at open or detect a missing one |
 | `Session::open_for_creation(options, &input, &config).await` | Claim an explicitly named Session for a first-send intent, or reopen that same claim after interrupted creation |
 | `create_agent(command_id, address, AgentConfig)` | Durable idempotent creation receipt |
 | `configure_agent(command_id, address, AgentConfig)` | Agent-local defaults for the next safe boundary |
 | `send(Input)` / `advance(address)` | Durable delivery and explicit activation |
 | `send_configured(Input, AgentConfig)` | Commit delivery and configuration together with a correlation that identifies the configuration intent |
-| `agent(address)` / `agents()` | Query derived snapshots without consuming output |
+| `agent(address)` / `agents()` | Read derived snapshots without consuming output |
 | `agent_view(address)` | Selected Agent snapshot, queued inputs and a matching committed cursor |
 | `agent_selection(address)` | Inspect effective model settings, capabilities and final tool schemas without dispatch |
 | `wait_for_agent(address).await` | Wait up to 30 seconds for an Agent's current execution and read its settled snapshot |
-| `receipt(command_id)` / `input_receipt(&Input)` | Query and verify an earlier acknowledgement without resuming work |
-| `input_status(address, input_command_id)` | Query whether an input is queued, accepted or withdrawn |
+| `receipt(command_id)` / `input_receipt(&Input)` | Retrieve or verify an earlier acknowledgement without resuming work |
+| `input_status(address, input_command_id)` | Check whether an input is queued, accepted or withdrawn |
+| `input_outcome(&receipt)` / `wait_for_input(&receipt).await` | [Follow an input](#follow-an-input) across waits and reopen |
 | `withdraw_input(command_id, address, input_command_id)` | Withdraw a queued message or delegation and return its status. Committed question replies and runtime results cannot be withdrawn |
 | `advance_command(command_id, address)` | Idempotent explicit advancement |
 | `reply_permission_receipt(...)` / `reply_question_receipt(...)` | Verify an earlier reply acknowledgement without resuming work |
 | `events(after, limit)` / `observe(after)` | Bounded pages and reconnectable observation |
 | `history_points(address, before, limit)` / `jump_history(command_id, address, target_event_id)` | List Turns and continue an Agent from a settled point, keeping the current files |
 | `read_output(output_id, &OutputRead)` | Bounded range, literal search, or incremental output |
-| `reply_permission(command_id, address, request_id, allow)` | Exact pending-action reply |
+| `pending_permissions()` / `reply_permission(command_id, address, request_id, allow)` | Inspect pending approvals or reply to one prepared action |
 | `reply_question(command_id, address, request_id, text)` | Exact question reply delivered as correlated input |
 | `question_deadlines()` | Read host timers as (Agent address, request ID, Unix deadline in milliseconds) |
 | `extend_question(command_id, address, request_id, now_ms)` | Extend a pending timed question once before its deadline |
 | `expire_question(address, request_id, now_ms)` | Commit a due first-option assumption. Early or stale callbacks return `false` |
-| `pending_question_wakes()` | Find queued replies or first-option assumptions ready to run after reopen. Returns at most one `Receipt` per Agent |
-| `wake_question_reply(&receipt)` | Recheck the queued delivery and activate its Agent. Returns `false` if the receipt is stale or the Agent cannot run |
+| `active_execution_groups()` | Read the Agent addresses in each delegation tree with a running worker. A task queued behind unrelated work does not join that work’s group. |
+| `advance_needs_capacity(address)` | Check whether explicit advancement may start a worker. This hint does not authorize an operation. |
+| `pending_wakes()` | Find ready replies, timeout decisions and matching delegation results. Returns at most one `Receipt` per Agent. |
+| `wake_input(&receipt)` | Recheck the queued delivery and activate its Agent. Returns `false` if the receipt is stale or the Agent cannot run |
 | `manage_memory(command_id, address, action).await` | Submit a `kuku::memory::MemoryAction` and receive a durable receipt |
 | `cancel(address).await` / `close().await` | Await owned cleanup and durable settlement |
 | `cancel_execution(command_id, address, execution_id, requester).await` | Stop the particular observed execution, await owned cleanup, and pause its queue |
@@ -84,11 +225,11 @@ Run `cargo run` to print the model's reply. An Agent without an explicit selecti
 
 Use `AgentSnapshot.questions` to find open requests. An embedded host schedules [question timers](../how-it-works/sessions.md#waiting-and-replies), including after reopen. Read deadlines again after extensions and pass Unix milliseconds from the host clock. A reply uses the original Agent and request ID.
 
-A crash can leave a reply or timeout decision in the inbox before its worker starts. `AgentView.pending_question_wakes` lists these receipts across the Session. Opening the Session leaves scheduling to the host. After reopening, call `pending_question_wakes()`, reserve execution capacity for each eligible Agent and call `wake_question_reply(&receipt)` without sending the input again. This cannot bypass a pending permission or Job review, restart stopped or interrupted work, or deliver a reply twice. The server handles this recovery when it reopens the Session.
+A process can exit after a reply arrives but before the Agent resumes. After opening the Session, inspect `AgentView.pending_wakes` or call `pending_wakes()`. Reserve capacity and call `wake_input(&receipt)` for each ready Agent. This rechecks the receipt, wait and permissions. It cannot start a stopped or interrupted Agent, bypass Job review or deliver an input twice.
+
+By default a matching delegation result wakes its waiting Agent during the same open Session. Hosts that allocate execution slots can set `SessionOptions.delegation_activation` to `Activation::Enqueue` and handle these receipts through the same wake queue. The server uses this mode.
 
 Set `SessionOptions.allow_memory_writes = true` to make [`update_memory`](tools.md#update_memory) available to `main` when selected by its tool configuration. It defaults to `false`. Permission mode, host authorization and project policy apply to the tool. Read `AgentSnapshot.memory` for supplied documents, recent updates and project mode. Read `Session::read_memory_documents(data_dir, workspace, &agent)` for the current on-disk documents and `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` for the on-disk policy. For user-directed management through `manage_memory`, pass the workspace used to read the documents in both `Edit` and `SetMode`. Use `agent.config.workspace` from that snapshot or the canonical Session workspace when unset. Pass the document version in `Edit`. Use the stable change ID for `Accept`, `Reject` and `Undo`. [Wire fields](server-api.md#memory-actions)
-
-The lower-level `Query` `Run` exposes host events through the non-exhaustive `UiEvent` and `ToolEvent` enums; keep a fallback match arm for each. `UiEvent` includes `ModelRequest` and `ModelRecovery`. `ModelRequest` carries the request ID and ordinal, while `ModelRecovery` carries request IDs and bounded retry information. See [Agent loop](../how-it-works/agent-loop.md) for their behavior.
 
 `SessionOptions::new(workspace, data_dir, config)` accepts resolved configuration. Options add Prompt assets, resource limits, and a host `ToolAuthorizer`. Set both `AgentConfig.connection` and `AgentConfig.model` for an explicit selection. With neither set, kuku uses the preset's pair if one is configured, then the Session default. Read the retained starting pair with `Session::default_model()`.
 
@@ -96,7 +237,7 @@ When you supply an `AgentConfig.workspace`, kuku resolves it to an absolute path
 
 `AgentConfig` can also set a preset, reasoning effort, service tier, output tokens, instructions, working directory, and Skill options. `AgentConfig.tools` overrides the preset's tool selection. The resolved preset instructions, model pair, and tools are stored when creating or configuring the Agent. Later file edits take effect when the preset is applied again. [Session lifecycle and receipts](../how-it-works/sessions.md)
 
-`Input::new` defaults to `InputSource::User`. Set `Input.source` to `Host(name)`, `External(name)` or `Agent(address)` for host input, an external event or an ordinary Agent message. The runtime reserves `Job`, `Delegation` and `Result` for its own deliveries. Hosts can create an Agent separately, send with `Activation::Enqueue` and choose when to advance it. [Input sources](events.md#input-sources) · [Delegated work](../how-it-works/sessions.md#delegated-work)
+`Input::new` defaults to `InputSource::User`. Set `Input.source` to `Host(name)`, `External(name)` or `Agent(address)` for host input, an external event or an ordinary Agent message. The runtime reserves `Job`, `Delegation`, `Result`, `QuestionReply` and `QuestionDefault` for its own deliveries. Hosts can create an Agent separately, send with `Activation::Enqueue` and choose when to advance it. [Input sources](events.md#input-sources) · [Delegated work](../how-it-works/sessions.md#delegated-work)
 
 `Input.timing` distinguishes `InputTiming::NextStep`, the default, from `InputTiming::NextTurn`. `AgentSnapshot.execution_id` identifies the current execution. `Observation::Live` carries its source Agent, execution identity, Turn and latest committed cursor when the update was published. Use `agent_view` to start observation at the cursor that matches the selected Agent state.
 
@@ -162,7 +303,11 @@ cargo run -p kuku --example session_task -- \
   --output /path/to/result.json
 ```
 
-Use `--session-id` to reopen and `--command-id` to retry delivery after losing a receipt. Results include durable model, tool, and Turn counts, the journal path and cursor, provider settings and reports, limits, duration, and cleanup. `runtime_completed` means execution settled. A benchmark still needs its actual judge. `--max-requests N` optionally caps attempts across this open runtime. The example reports `null` for `max_requests` when this option is omitted. `--max-agents` sets the retained Agent limit. `--max-context-tokens` caps the configured context window in tokens. `--max-request-bytes` independently caps serialized request bytes and inherits the SDK default when omitted.
+Use `--session-id` to reopen. Repeat the same `--command-id`, Agent and prompt to recover a lost `receipt` and its `input_outcome` without advancing other queued work. The outcome reports the status, the first accepting Turn and its output or error when available. The `agent` snapshot can describe a later Turn. Use a new command ID to submit new work.
+
+The program exits successfully with `runtime_completed: true` only when that input completed, the task stayed within its deadline and cleanup succeeded. Waiting, queued, stopped, interrupted and withdrawn inputs return a nonzero exit status. A benchmark still needs its actual judge.
+
+Results also include durable model, tool, and Turn counts, the journal path and cursor, provider settings and reports, limits, duration, and cleanup. `--max-requests N` optionally caps attempts across this open runtime. The example reports `null` for `max_requests` when this option is omitted. `--max-agents` sets the retained Agent limit. `--max-context-tokens` caps the configured context window in tokens. `--max-request-bytes` independently caps serialized request bytes and inherits the SDK default when omitted.
 
 ## Limits and accounting
 

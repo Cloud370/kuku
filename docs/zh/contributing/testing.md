@@ -20,10 +20,10 @@
 
 格式化修改过的 Rust 文件后跑一次 `integration`。它依次做只读格式检查、所选包所有目标的 Clippy 零警告检查和同范围的 `contract`。Clippy 和测试都启用 `kuku/test_support`。全工作区检查包含受该 feature 控制的运行时测试。`protocol` 使用可控 Provider 夹具，不产生付费调用。
 
-只跑受 feature 控制的 Provider 和查询集成测试时，使用以下命令。
+只跑受 feature 控制的 Provider 和 Session 执行集成测试时，使用以下命令。
 
 ```bash
-cargo test -p kuku --features test_support --test provider_integration --test query_runtime
+cargo test -p kuku --features test_support --test provider_integration --test session_execution
 ```
 
 合并前，确认待合版本通过就绪 PR 选定的检查。PR 检查应能发现改动边界上的独有问题。状态和渲染变体由 Rust 测试覆盖。Linux 验证共用的 Unix 行为和有代表性的 PTY 交互。Web 客户端或共用 HTTP 契约变化时，用同一份构建验证浏览器交接。应用程序和 PTY 辅助程序沿用合约测试的 Cargo 包选择。

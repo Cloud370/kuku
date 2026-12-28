@@ -228,7 +228,9 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 
 The CLI enables [Agent Memory writes](../how-it-works/memory.md) for `main` by default. File and stdin prompts are passed as text, including newlines. Use a positional prompt for explicit [Skill invocation](../guides/use-skills.md#use-skills-during-a-run).
 
-The final object has `type: "session"`, a `status` and `event` describing the outcome, and the `session_id` and `agent` when available. A completed run includes its final `response`, a failed run includes its `error`, and available route and usage information appears in `connection`, `model`, and `usage`. Read `questions[]` and `permission` for request IDs. A completed result can still include optional questions. Diagnostics go to stderr. Argument errors can exit before there is a Session result.
+With `--stream-json`, match `tool_call` and `tool_result` lines by `conversation` and `tool_call_id` within a Turn. The result's `output` carries the [journal's `model_content`](tools.md#tool-result-envelope) when available. Tool-specific details appear in `structured`.
+
+The final JSON object has `type: "session"`, a `status` and `event` describing the outcome, and the `session_id` and `agent` when available. A completed run includes its final `response`, a failed run includes its `error`, and available route and usage information appears in `connection`, `model`, and `usage`. Read `questions[]` and `permission` for request IDs. A completed result can still include optional questions. Diagnostics go to stderr. Argument errors can exit before there is a Session result.
 
 The receipt identifies the submitted input. Once the Agent admits it, streamed output and the final result belong to that Turn, even if another client starts a later Turn. While [delegated work](../how-it-works/sessions.md#delegated-work) is pending, a progress reply leaves the run open. If a delegated task needs your input, the CLI exits with code `3`. Use `questions[i].agent` or `permission.conversation` as the `--agent` for `kuku reply`. The original Agent resumes when the result arrives. The result reports that Turn's usage when available. Withdrawing or replacing the input while it is queued ends the run with `status: "cancelled"` and `input_status: "withdrawn"`.
 
@@ -253,7 +255,9 @@ kuku reply <SESSION_ID> <REQUEST_ID> --deny
 kuku reply <SESSION_ID> <REQUEST_ID> --answer "<text>"
 ```
 
-Answers a durable permission request or question and observes the continuation. Pass `--agent <address>` for a request from an Agent other than `main`. Use `--command-id <id>` to retry the same reply. A new reply reports the Turn that admitted the answer or resumed the permission request. A reply to a detached script permission reports its Job. Ctrl-C targets that continuation. An exact retry returns the original acknowledgement and the current Agent snapshot in `state`.
+Answers a durable permission request or question and observes the continuation. Pass `--agent <address>` for a request from an Agent other than `main`. A new `--allow` or `--deny` reply emits a `permission_decision` JSON line with `request_id`, `conversation`, `tool`, `decision`, and `source: "host"`.
+
+The result identifies the Turn that admitted the answer or resumed the permission request. A reply to a detached script permission reports its Job. Ctrl-C targets that continuation. Retrying the same reply with the same `--command-id <id>` returns the original acknowledgement and the current Agent snapshot in `state`.
 
 ## `kuku show`
 
@@ -261,7 +265,7 @@ Answers a durable permission request or question and observes the continuation. 
 kuku show <SESSION_ID> [--agent <name>] [--json]
 ```
 
-Prints the final assistant reply for the Session or selected Agent.
+Prints the last saved output of the selected Agent (default `main`). With `--json`, prints the Agent snapshot.
 
 ## `kuku events`
 
@@ -371,7 +375,7 @@ kuku skills list
 kuku skills show <name>
 ```
 
-Lists and inspects discovered Agent presets and Skills.
+`agents list` includes the tool count for each [preset](agent-format.md). `agents show` lists the exact tool names and instructions. `skills list` includes [packaged Skills](package-format.md) when enabled. `skills show` prints the selected Skill's source and instructions. Both `show` commands include metadata when present.
 
 ## `kuku server`
 

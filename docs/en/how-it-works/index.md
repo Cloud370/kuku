@@ -4,7 +4,7 @@ Mental model and runtime behavior behind kuku.
 
 - [Session files and the Rust SDK](why-kuku.md) — journal inspection, resumable Sessions, and SDK embedding
 - [File-native execution](file-native-model.md) — on-disk Session logs, context snapshots, and recovery
-- [Agent loop](agent-loop.md) — Turns, Steps, tool batches, waiting, and handoff
+- [Agent loop](agent-loop.md) — how a Harness chooses the next action, reviews tool batches and delivers an answer
 - [Sessions](sessions.md) — delivery, Background Jobs, journal sealing, compaction, rewind, and cleanup
 - [Performance](performance.md) — measured install, idle memory, reopen latency, and ARM64 numbers
 - [Memory](memory.md) — how Agents save project and global notes and when those notes enter context

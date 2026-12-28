@@ -18,6 +18,7 @@ Leave the generation limit to the provider when its protocol allows omission. An
 
 - **Keep behavioral Prompt text in versioned assets/templates**, outside Rust execution branches and tool implementations. Structured runtime facts are not themselves Prompt templates.
 - **Keep Prompt rendering, context assembly, and provider adaptation separate.** Assets own wording; context owns selection, ordering, and recorded sources; providers declare model capabilities and translate prepared requests. Persist what entered model context.
+- Keep provider connections and model selection configurable in files. Compose the stable Prompt from separate template layers. Append situational guidance at the Step where it becomes relevant. Check the assembled requests for missing or repeated guidance across retries, model switches and reopens.
 - Preserve native Skills, configurable Presets/Tiers, file-backed facts, inspectable assembly, useful provider/tool implementations, and relevant tests. Rewrite coupled ownership and execution paths; the existing [Prompt Assembly](prompt-assembly.md) is evidence, not a requirement to keep its replay algorithm.
 
 ## Persistent objects and execution records
@@ -61,6 +62,7 @@ Resolve the input limit at each new request from the configured route's availabl
 
 ## Durable facts and cache continuity
 
+- **One Session journal is enough to recover the conversation.** Copying `events.jsonl` into an empty Session directory restores the Agent identities, inputs, admitted context, Skill snapshots, actions, pending decisions, receipts and settlements. Store each distinct Skill catalog once in that journal and reuse its reference. No database, catalog directory, cache or second index is required. Workspace files, credentials and large external output bytes stay outside the conversation. Recover their recorded metadata and model-visible results without claiming unavailable bytes still exist.
 - **Committed files are authoritative; memory is disposable acceleration.** Start with one append-only Session log, one owning writer, and separate large-output files. Recover with bounded streaming reads and append incrementally without rescanning history. Small rebuildable indexes may support identity, idempotency, and lookup; add checkpoints or physical segmentation only for measured needs.
 - Define durable barriers before acknowledging input, dispatching effects, and confirming results. Save referenced output before confirming its reference. Recovery reconstructs facts, not suspended async stacks. Unknown effects are not automatically repeated; persistence failure stops dependent work. Record necessary facts, not every internal transition.
 - Stream tool output with bounded buffers and explicit quotas. First model admission uses a rule-based structured summary or bounded fallback with readable references and visible filtering/incompleteness. Preserve that exact view. Short calls and Jobs share execution/output; later Job completion is not a second result for the original ToolCall. No hidden command rewriting, global shell hooks, or default summarizer LLM.

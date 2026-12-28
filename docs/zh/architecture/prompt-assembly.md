@@ -1,6 +1,6 @@
 # Prompt 装配
 
-公开 Session SDK 为一个 Agent 准备一个模型 Step。输入包括稳定的系统提示、前置消息、该 Agent 已接纳的消息和可用工具。provider 适配器把这份规范请求转换成所选线路协议。
+[Harness 请求模型 Step](../how-it-works/agent-loop.md) 时，Session 准备稳定的系统提示、前置消息、该 Agent 已接纳的消息和可用工具。provider 适配器把这份规范请求转换成所选线路协议。Turn 也可以在不请求模型的情况下接纳输入并交付答复，无需构造虚假的模型响应。
 
 稳定的行为指引保持简短，适用于能力各异的模型。结合上下文理解最新任务，再按要求交付的成果分别决定是否回复、写入工作区或执行命令。用通用职责表达规则，用同一意图的不同措辞和任务核验其适用范围。
 
@@ -22,7 +22,7 @@
 2. 新选入的用户输入、模型消息、工具结果视图和运行时消息记入 `runtime.context_admitted`。大工具输出通过有界视图进入模型，调用者仍可读取保留下来的完整范围。
 3. 适配器编码请求。派发之前，`runtime.step_prepared` 记录上下文段、输入边界、源事件游标、有效设置和请求正文哈希。`prefix_hash` 对固定上下文段边界（系统指令、工具和前置消息）计算哈希；上下文段不变时该值保持稳定。它是规范内容诊断，不保证缓存命中。`prefix_context_head` 与 `history_prefix_hash` 标识并哈希新后缀之前已确认的历史；新上下文段的边界为零，确认历史增长时，该哈希也会变化。匹配的准备记录确认新增消息。重开 Session 后按这些记录恢复已确认的前缀。
 
-接纳输入和回放时，上下文装配都使用[已记录的输入来源](../reference/events.md#输入来源)。普通用户文本保持原样。其他来源通过 `kuku_host_message`、`kuku_external_event`、`kuku_job_result` 或 `kuku_agent_message` 标签呈现给模型。Agent 消息带有 `from`。委派任务和结果还带有 `kind`（`request` 或 `result`）以及相同的请求 ID `request`。结果附带 `status`。正文里引用的来源标签会转义。[上下文渲染](../../../crates/kuku/src/context/replay.rs)
+接纳输入和回放时，上下文装配都根据[已记录的输入来源](../reference/events.md#输入来源)渲染消息。普通用户文本保持原样。渲染器标明宿主消息、外部事件、Job 结果、Agent 消息、问题答复和到期假设，并转义正文中引用的来源标记。委派任务和结果携带相同的请求 ID。Session 根据已保存的标识路由回复，不依赖提供给模型的文本。[上下文渲染](../../../crates/kuku/src/context/replay.rs)
 
 普通记忆保存沿用已提交的前置消息。需要让现有上下文接收纠正、忘记或撤销时，运行时把局部 `<kuku_memory_update>` 消息追加到末尾，以更新对应笔记。直接编辑工作区指令或 Memory 文件会在新建上下文时生效。交接或不兼容的路线变更会建立后继上下文段。切换路线会移除不兼容的 provider 原生续接数据。模型服务的缓存命中取决于具体端点和它返回的用量。[模块契约](module-contracts.md) · [重开与工具输出测试](../../../crates/kuku/tests/context_runtime.rs)
 
@@ -32,7 +32,7 @@
 
 采用 [MiniJinja](https://docs.rs/minijinja/latest/minijinja/syntax/) 作为 PromptCatalog 资源共用的运行时渲染器。`system.md`、`agents/`、`blocks/`、`runtime/`、`tools/` 和 `memory/` 中的内置模板和宿主覆盖模板使用同一种语法。Rust 提供结构化事实并决定渲染结果放在哪一层。模板负责发给模型的措辞、条件和排版。
 
-首批迁移包括模型与图像能力、项目策略与模型选择、工具指引、委派、工作区权限和会话交接。这些模板在相关事实解析后渲染。已经提交的上下文段继续使用已记录的 Prompt。
+解析相关输入后再渲染模型能力、项目策略、工具指引、委派和工作区权限。[上下文压缩](../how-it-works/sessions.md#模型上下文与压缩)时，将[生成摘要的指令](../../../crates/kuku/prompts/runtime/compaction-instruction.md)与[交给 Agent 的检查点](../../../crates/kuku/prompts/runtime/compaction-context.md)分开。已提交的上下文段继续使用记录中的 Prompt。
 
 MiniJinja 支持从字符串加载模板，并且可以限制一次渲染的工作量。Tera 也支持运行时模板。Askama 在构建时生成 Rust 代码，适合打包的模板，运行时覆盖需要单独的实现。kuku 保持一套渲染器。 [MiniJinja 环境](https://docs.rs/minijinja/latest/minijinja/struct.Environment.html) · [Tera](https://docs.rs/tera/latest/tera/) · [Askama](https://askama.rs/en/stable/)
 
@@ -74,7 +74,8 @@ MiniJinja 支持从字符串加载模板，并且可以限制一次渲染的工�
 
 ### 渲染与验收
 
+- 只要把想改的模板放进自定义目录即可。加载时，kuku 会用内置模板补齐其余文件。Session 保存这份完整的模板目录后，渲染时就只用这一份。缺少必要模板时，错误信息会指出文件名。
 - 每份已加载的目录编译一次模板。事实稳定时复用编译结果及已渲染的上下文段。到了配置变更边界，用新事实渲染受影响的上下文段。恢复 Session 时沿用已经提交的文本。
 - `include` 和 `import` 按名称引用已加载目录里的模板。工作区指令、Memory 内容、Skill 正文、用户消息和工具输出作为插入值传递。模板指令只在目录资源的原文中解析，插入值按文字保留。
 - 按纯文本渲染并启用严格未定义模式。语法错误或必需字段未定义时，在派发前报告模板名和位置。已知的空值按字段契约用 `none`、空集合或 `false` 表示。循环和引用片段也计入渲染工作量和输出上限。 [环境配置](https://docs.rs/minijinja/latest/minijinja/struct.Environment.html) · [严格未定义模式](https://docs.rs/minijinja/latest/minijinja/enum.UndefinedBehavior.html)
-- 资源迁移时同步转换现有工具标记和手工替换。同一迁移后的资源只有一条渲染路径。验收覆盖内置及覆盖模板、能力条件的两条分支、插入值中的模板语法原样保留，以及连续 Step 的请求前缀保持稳定。
+- 验证内置模板和自定义模板、能力条件的两条分支、插入值里的模板语法是否按原文保留，以及连续请求的前缀是否稳定。

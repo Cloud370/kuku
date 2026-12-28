@@ -26,18 +26,6 @@ All builds default to full provider traces. Each record identifies the Session, 
 
 Full traces capture request bodies, request and response headers, raw SSE frames, and up to the first 4 KiB of non-success HTTP response bodies. Recognized credential fields and known request credential values are redacted, including where the provider echoes them. Non-credential content, including ordinary custom fields, prompts, images, tool results, and replies, remains visible. The trace is separate from the Session journal. For requests containing inline images, HTTP and stream errors in the Session use local messages instead of copying provider text that might echo image data. Generic error summaries use kuku's error classification and point to the Provider Trace when full tracing is active.
 
-Use `KUKU_PROVIDER_TRACE=0` to turn traces off. SDK embedders can also choose lightweight diagnostics (protocol metadata without headers or content) via `SessionOptions::provider_trace` or `Query::provider_trace`. Traces cover inference requests, not subscription sign-in or token refresh exchanges.
+Use `KUKU_PROVIDER_TRACE=0` to turn traces off. SDK hosts can set `SessionOptions::provider_trace` to `ProviderTraceMode::Diagnostic` to record protocol metadata without headers or content. Traces cover inference requests, not subscription sign-in or token refresh exchanges.
 
 Traces write to rotating JSONL segments under `$KUKU_HOME/logs/provider-trace/`. They obey [log retention](config.md#logs) and are capped at write time to `min(64 MiB, total log budget)`, with each segment capped at `min(8 MiB, trace budget)` (oldest segments evicted first).
-
-## Hook process variables
-
-When kuku runs a package hook, it injects:
-
-| Variable | Meaning |
-|---|---|
-| `KUKU_SESSION_DIR` | Absolute path to the current Session directory |
-| `KUKU_WORKSPACE` | Absolute path to the current workspace |
-| `KUKU_PACKAGE_DIR` | Absolute path to the package root |
-
-Hook processes also inherit `PATH`, `HOME`, `USERPROFILE` (Windows), `LANG`, and `LC_ALL`. Other environment variables and secrets are not forwarded automatically.

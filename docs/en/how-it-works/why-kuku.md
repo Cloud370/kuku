@@ -10,4 +10,4 @@ Reopen any Session later and pick up with each Agent's context, pending requests
 
 ## Embeddable Rust runtime
 
-Embed the Rust SDK directly in your own application to run Agents and persist Sessions in-process, with no daemon or CLI subprocess required. The terminal, scripts, and browser all drive the exact same runtime through the HTTP server. [Rust SDK](../reference/sdk.md) · [Server API](../reference/server-api.md)
+Embed the Rust SDK directly to run Agents and persist Sessions in-process. Start with a [first request](../reference/sdk.md#first-request), then [supply a Harness](../reference/sdk.md#choose-the-next-action) to choose when to use a model, delegate, wait or deliver. The terminal, scripts and browser use the same runtime through the [HTTP server](../reference/server-api.md).

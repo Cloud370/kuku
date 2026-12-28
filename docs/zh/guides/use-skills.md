@@ -21,7 +21,7 @@ Skill 提供用法和出处。你要求执行操作时，Agent 使用运行时�
 - `~/.kuku/skills/<name>/` — 个人工作流
 - `<workspace>/.kuku/skills/<name>/` — 仓库专用工作流
 
-开启自动发现后，kuku 还会扫描其他用户级和项目级点目录下的 `skills/`（例如 `.claude/skills/`）。如果 Skill 需要和 Hook 或其他扩展资源一起打包，放到 `.kuku/packages/` 下。[Skill 格式](../reference/skill-format.md) · [Package 格式](../reference/package-format.md)
+开启自动发现后，kuku 还会扫描其他用户级和项目级点目录下的 `skills/`（例如 `.claude/skills/`）。要一起分发多个 Skill，可将各自的目录放到[包](../reference/package-format.md)内的 `skills/` 下，并在包根目录添加 `kuku.toml` 清单。[Skill 格式](../reference/skill-format.md)
 
 ## 检查是否被发现
 
@@ -30,7 +30,7 @@ kuku skills list
 kuku skills show <name>
 ```
 
-如果列表里没看到，检查 [Config 参考](../reference/config.md) 中的 `[discovery]` 配置。
+如果列表里没看到单独安装的 Skill，请检查[目录发现配置](../reference/config.md#discovery)。如果缺少包内的 Skill，请检查 [`plugin.enabled`](../reference/config.md#plugin)。
 
 ## 运行时使用 Skill
 
