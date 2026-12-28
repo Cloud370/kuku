@@ -38,6 +38,13 @@ pub(super) fn press(app: &mut App, code: KeyCode) {
     app.key(KeyEvent::new(code, KeyModifiers::NONE));
 }
 
+pub(super) fn command_from_help(app: &mut App, name: &str) {
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    press(app, KeyCode::Char('/'));
+    app.paste(name);
+    press(app, KeyCode::Enter);
+}
+
 fn finish_rewind_source(app: &mut App, event_id: u64, text: &str) {
     let (selection, ticket) = app
         .effects
@@ -242,10 +249,11 @@ fn sidebar_drag_and_job_click_leave_the_composer_intact() {
     let buffer = draw(&mut app, &mut terminal);
     assert!(app.composer_area.width < original);
     screen_position(&buffer, "job-3");
-    press(&mut app, KeyCode::F(7));
+    click_screen(&mut app, &buffer, screen_position(&buffer, "−"));
     draw(&mut app, &mut terminal);
     assert!(!app.background.visible);
-    press(&mut app, KeyCode::F(6));
+    let buffer = draw(&mut app, &mut terminal);
+    click_screen(&mut app, &buffer, screen_position(&buffer, "×"));
     draw(&mut app, &mut terminal);
     assert!(app.composer_area.width > original);
     assert_eq!(app.pane().draft.text(), "work in progress");
@@ -257,7 +265,7 @@ fn jobs_bind_selection_to_the_owning_agent_and_ignore_late_results() {
     app.pane_mut().exists = true;
     app.paste("draft");
     let active = app.selection();
-    press(&mut app, KeyCode::F(5));
+    command_from_help(&mut app, "jobs");
     assert!(
         matches!(app.effects.last(),Some(Job::Browse(_,s,Request::List{current:false,before:None})) if s==&active)
     );
@@ -306,7 +314,8 @@ fn jobs_searches_summaries_and_holds_identity_when_a_new_job_arrives() {
 fn job_output_opens_at_tail_and_scrolls_on_a_narrow_screen() {
     let mut app = connected_app();
     app.pane_mut().exists = true;
-    press(&mut app, KeyCode::F(5));
+    app.paste("/jobs");
+    press(&mut app, KeyCode::Enter);
     let mut job = running("main", "job-23");
     job.output_id = Some("build".into());
     listed(&mut app, vec![job.clone()]);
@@ -610,25 +619,25 @@ fn deferred_queued_withdrawal_uses_the_refreshed_input_identity() {
 }
 
 #[test]
-fn help_shortcuts_are_read_only_and_slash_opens_actions() {
+fn help_is_read_only_and_slash_opens_actions() {
     let mut app = connected_app();
     app.paste("unsent draft");
-    for key in [
-        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
-        KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
-    ] {
-        app.key(key);
-        assert!(matches!(&app.modal, Some(Modal::Help(_))));
-        assert_eq!("unsent draft", app.pane().draft.text());
-        app.paste("ignored paste");
-        press(&mut app, KeyCode::F(3));
-        press(&mut app, KeyCode::Enter);
-        assert!(matches!(&app.modal, Some(Modal::Help(_))));
-        assert_eq!("unsent draft", app.pane().draft.text());
-        assert!(app.effects.is_empty());
-        press(&mut app, KeyCode::Esc);
-        assert!(app.effects.is_empty());
-    }
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(matches!(&app.modal, Some(Modal::Help(_))));
+    assert_eq!("unsent draft", app.pane().draft.text());
+    app.paste("ignored paste");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.modal, Some(Modal::Help(_))));
+    assert_eq!("unsent draft", app.pane().draft.text());
+    assert!(app.effects.is_empty());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.effects.is_empty());
+
+    command_from_help(&mut app, "permissions");
+    assert!(matches!(&app.modal, Some(Modal::Permissions(_))));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!("unsent draft", app.pane().draft.text());
     press(&mut app, KeyCode::Char('/'));
     assert_eq!("unsent draft/", app.pane().draft.text());
     assert!(app.modal.is_none());
@@ -805,7 +814,7 @@ fn contextual_focus_consumes_alt_enter_and_ctrl_c_keeps_the_draft() {
     let mut app = connected_app();
     app.paste("unsent draft");
     app.connection_problem = Some("offline".into());
-    press(&mut app, KeyCode::F(2));
+    press(&mut app, KeyCode::Tab);
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
     assert!(!app.composer_focused());
     assert!(app.modal.is_none());
@@ -1101,11 +1110,25 @@ fn tab_inserts_paths_and_skills_in_the_draft() {
     let mut app = connected_app();
     let path = Choice::new("Cargo.toml", "", ChoiceKind::Path("Cargo.toml".into()));
     app.paste("inspect Car");
-    let range = app.pane().draft.completion_range();
-    app.picker(PickerKind::Paths(range), vec![path]);
+    press(&mut app, KeyCode::Tab);
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!("Tab opens path completion when there are no pending actions")
+    };
+    assert!(matches!(picker.kind, PickerKind::Paths(_)));
+    assert_eq!(picker.query.text(), "Car");
+    let ticket = picker.ticket;
+    app.update(Update::Found(ticket, Ok((vec![path], String::new()))));
+    // A new action while completing a path must not steal the next Tab.
+    app.connection_problem = Some("offline".into());
     press(&mut app, KeyCode::Tab);
     assert_eq!("inspect Cargo.toml ", app.pane().draft.text());
     assert!(app.modal.is_none());
+    assert!(app.composer_focused());
+    press(&mut app, KeyCode::Tab);
+    assert!(app.pane().contextual_focus.active);
+    assert!(app.modal.is_none());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!("inspect Cargo.toml ", app.pane().draft.text());
 
     let skill = Choice::new("/skill:review", "", ChoiceKind::Skill("review".into()));
     app.picker(PickerKind::Commands, vec![skill]);
@@ -1150,7 +1173,7 @@ fn restart_requires_confirmation_and_preserves_draft_across_cancel_defer_and_suc
             matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::Restart && picker.selected == 1)
         );
     };
-    press(&mut app, KeyCode::F(2));
+    press(&mut app, KeyCode::BackTab);
     assert!(app.composer_focused());
     assert!(!app.restarting);
     assert!(

@@ -121,10 +121,17 @@ def agent_setup(client):
         choose_agent_entry(terminal, review, "Service tier · Default")
         service = terminal.expect("Fast", state="Agent service tier", also=("Flex",))["screen"]
         choose_agent_entry(terminal, service, "Fast")
-        terminal.expect("Service tier · Fast", also=("Model · review-model", "Thinking · High", "› Create Agent"))
+        review = terminal.expect("Service tier · Fast", also=("Model · review-model", "Thinking · High",
+                                                              "› Create Agent", "Optional title"))["screen"]
+        choose_agent_entry(terminal, review, "Optional title")
+        terminal.expect("Optional title · @reviewer")
+        terminal.submit("样例复核")
+        terminal.expect("› Create Agent", also=("Optional title · 样例复核", "Service tier · Fast"))
         terminal.press("\r")
-        terminal.expect("Subagent reviewer", also=("review-model high priority",), absent=("› Create Agent",))
+        terminal.expect("Subagent 样例复核 · @reviewer", also=("样例复核 ▾", "review-model high priority"),
+                        absent=("› Create Agent",))
         session = client.session(workspace)
+        assert client.snapshot(workspace, session, "reviewer")["title"] == "样例复核"
         original_main_tier = client.snapshot(workspace, session)["config"].get("service_tier")
         terminal.submit("Review at the initial tier")
         call = client.provider.next("Review at the initial tier")

@@ -1,5 +1,15 @@
 app-version = 正在等待上一个版本退出。完成后会自动连接。
 app-create = 新建 Agent
+cmd-previous = 返回本会话中上次查看的 Agent
+cmd-rename = 重命名当前 Agent 的对话
+cmd-sidebar = 显示或隐藏工作台
+app-optional-title = 标题（可选）
+app-title-rules = 请输入 1–120 个字符，不能含换行或控制字符。
+app-title-invalid = 标题无效。请输入 1–120 个字符，不能全为空白或含换行、控制字符。
+app-agent-rename = 重命名对话
+app-agent-renamed = 已重命名与 @{ $agent } 的对话
+app-rename-changed = 当前 Agent 已切换。请重新打开 /rename 修改标题。
+app-no-previous = 本会话还没有上次查看的 Agent · /agents
 app-agent-model = Agent 模型
 app-agent-effort = Agent 思考等级
 app-agent-tier = Agent 服务等级

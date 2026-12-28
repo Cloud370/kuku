@@ -1,15 +1,14 @@
-//! The two panes share one roster and one paginated Jobs browser. Focus stays
-//! on the conversation until an explicit selection opens a job or an Agent.
+//! One workspace for the conversation, its collaborators and background work.
+//! A narrow terminal borrows the screen while the workspace is open.
 use super::background::{elapsed, status, title};
 use crate::{
     app::{Address, App, Modal, background_jobs::Control},
     i18n::ui,
     jobs::background::Key,
-    keys::Shortcut,
     text::{shorten, single_line},
     theme::*,
 };
-use crossterm::event::{KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use kuku_client::{JobStatus, Target};
 use ratatui::{
     Frame,
@@ -17,17 +16,23 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
-const MIN_WIDTH: u16 = 26;
-const MAIN_WIDTH: u16 = 54;
-const MIN_HEIGHT: u16 = 10;
+mod agents;
+mod changes;
+mod context;
+
+const MIN_WIDTH: u16 = 30;
+const MAIN_WIDTH: u16 = 58;
+const MIN_HEIGHT: u16 = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
     #[default]
     Agents,
     Jobs,
+    Changes,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,96 +41,158 @@ enum Drag {
     Height,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Action {
     Toggle,
     Split,
     Pick(usize, Tab),
     Agent(Target),
+    Filter(bool),
+    All,
     Job(Key),
+    Change(changes::ChangeKey),
     Scope,
     Browse,
 }
 
 pub(crate) struct Sidebar {
     pub(crate) show: Option<bool>,
-    split: bool,
-    first: Tab,
+    overlay: bool,
+    split: Option<bool>,
+    tabs: [Tab; 2],
     width: Option<u16>,
     ratio: u16,
     drag: Option<Drag>,
+    pressed: Option<Action>,
     screen: Rect,
     area: Rect,
-    agents: Rect,
-    jobs: Rect,
+    panes: [Rect; 2],
+    pending: bool,
+    cursor: Option<String>,
     agent_top: usize,
     jobs_top: usize,
-    separator: Option<u16>,
+    changes: changes::Changes,
     hits: Vec<(Rect, Action)>,
     generation: u64,
+    last_target: Option<Address>,
+    // Only visible running rows request a slow pulse. No background polling.
+    pub(crate) deadline: Option<Instant>,
+    pulse: bool,
 }
 
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
             show: None,
-            split: true,
-            first: Tab::Agents,
+            overlay: false,
+            split: None,
+            tabs: [Tab::Agents, Tab::Jobs],
             width: None,
-            ratio: 45,
+            ratio: 64,
             drag: None,
+            pressed: None,
             screen: Rect::ZERO,
             area: Rect::ZERO,
-            agents: Rect::ZERO,
-            jobs: Rect::ZERO,
+            panes: [Rect::ZERO; 2],
+            pending: false,
+            cursor: None,
             agent_top: 0,
             jobs_top: 0,
-            separator: None,
+            changes: Default::default(),
             hits: Vec::new(),
             generation: 0,
+            last_target: None,
+            deadline: None,
+            pulse: false,
         }
     }
 }
 
+fn narrow(screen: Rect) -> bool {
+    screen.width < MIN_WIDTH + MAIN_WIDTH
+}
+
 impl Sidebar {
-    fn layout(&mut self, screen: Rect, focused: bool, visible: bool) -> Rect {
+    fn layout(&mut self, screen: Rect, focused: bool, has_jobs: bool, enabled: bool) -> Rect {
         self.screen = screen;
         self.hits.clear();
-        self.agents = Rect::ZERO;
-        self.jobs = Rect::ZERO;
+        self.panes = [Rect::ZERO; 2];
         self.area = Rect::ZERO;
-        self.separator = None;
-        if !visible || screen.width < MAIN_WIDTH + MIN_WIDTH || screen.height < MIN_HEIGHT {
+        // Opening the drawer takes focus. A resize must never redirect the
+        // next Enter to a draft underneath it.
+        self.overlay &= enabled;
+        let docked = !narrow(screen) && self.show.unwrap_or(screen.width >= 100 || focused);
+        if !(docked || self.overlay) || screen.height < MIN_HEIGHT || screen.width < 22 {
             self.drag = None;
-            return screen;
+            return if self.overlay { Rect::ZERO } else { screen };
         }
-        let width = self
-            .width
-            .unwrap_or_else(|| (screen.width / 3).clamp(30, 48))
-            .clamp(MIN_WIDTH, screen.width - MAIN_WIDTH);
-        self.area = Rect::new(screen.right() - width, screen.y, width, screen.height);
-        let mut first = self.area;
-        let second = if self.split && screen.height > MIN_HEIGHT * 2 {
-            first.height = ((u32::from(first.height) * u32::from(self.ratio) / 100) as u16)
-                .clamp(MIN_HEIGHT, screen.height - MIN_HEIGHT - 1);
-            self.separator = Some(first.bottom());
-            Rect::new(
-                first.x,
-                first.bottom() + 1,
-                width,
-                screen.height - first.height - 1,
-            )
+        let width = if self.overlay {
+            screen.width
         } else {
-            Rect::ZERO
+            self.width
+                .unwrap_or_else(|| (screen.width / 3).clamp(MIN_WIDTH, 48))
+                .clamp(MIN_WIDTH, screen.width - MAIN_WIDTH)
         };
-        if self.first == Tab::Agents && !(second.is_empty() && focused) {
-            self.agents = first;
-            self.jobs = second;
-        } else {
-            self.jobs = first;
-            self.agents = second;
+        self.area = Rect::new(screen.right() - width, screen.y, width, screen.height);
+        let (can_split, split) = (self.can_split(), self.split.unwrap_or(has_jobs || focused));
+        self.panes[0] = self.area;
+        if can_split && split {
+            let height = ((u32::from(screen.height) * u32::from(self.ratio) / 100) as u16)
+                .clamp(MIN_HEIGHT, screen.height - MIN_HEIGHT - 1);
+            self.panes[0].height = height;
+            self.panes[1] = Rect::new(
+                self.area.x,
+                screen.y + height + 1,
+                width,
+                screen.height - height - 1,
+            );
         }
-        Rect::new(screen.x, screen.y, screen.width - width, screen.height)
+        if focused && self.region(Tab::Jobs).is_empty() {
+            self.pick(usize::from(!self.panes[1].is_empty()), Tab::Jobs);
+        }
+        Rect {
+            width: screen.width - width,
+            ..screen
+        }
+    }
+
+    fn can_split(&self) -> bool {
+        !self.overlay && self.area.height > MIN_HEIGHT * 2
+    }
+
+    pub(super) fn shows_agents(&self) -> bool {
+        !self.region(Tab::Agents).is_empty()
+    }
+
+    fn region(&self, tab: Tab) -> Rect {
+        self.tabs
+            .iter()
+            .position(|t| *t == tab)
+            .map_or(Rect::ZERO, |i| self.panes[i])
+    }
+
+    fn pick(&mut self, index: usize, tab: Tab) {
+        if self.tabs[1 - index] == tab {
+            self.tabs.swap(0, 1);
+        } else {
+            self.tabs[index] = tab;
+        }
+    }
+
+    pub(crate) fn tick(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|at| at <= now) {
+            self.deadline = None;
+            self.pulse = !self.pulse;
+            return true;
+        }
+        false
+    }
+
+    fn hit(&self, at: Position) -> Option<&Action> {
+        self.hits
+            .iter()
+            .find(|(rect, _)| rect.contains(at))
+            .map(|(_, a)| a)
     }
 }
 
@@ -137,342 +204,367 @@ impl App {
                 && self.background.confirm.is_none()
     }
 
-    pub(crate) fn sidebar_key(&mut self, key: KeyEvent) -> bool {
-        if key.kind != KeyEventKind::Press || !self.can_use_sidebar() {
-            return false;
-        }
-        let action = if Shortcut::SIDEBAR.matches(key) {
-            Action::Toggle
-        } else if Shortcut::SPLIT.matches(key) {
-            Action::Split
+    pub(crate) fn toggle_sidebar(&mut self) {
+        let s = &mut self.sidebar;
+        if s.overlay || narrow(s.screen) {
+            s.overlay = !s.overlay;
+            s.cursor = None;
         } else {
-            return false;
-        };
-        self.sidebar_action(action);
-        true
+            s.show = Some(s.area.is_empty());
+        }
     }
 
-    pub(crate) fn sidebar_mouse(&mut self, mouse: MouseEvent) -> bool {
-        use MouseEventKind::*;
+    pub(crate) fn workspace_event(&mut self, event: &Event) -> bool {
         if !self.can_use_sidebar() {
+            self.sidebar.pressed = None;
             self.sidebar.drag = None;
             return false;
         }
+        match event {
+            Event::Mouse(mouse) => return self.sidebar_mouse(*mouse),
+            Event::Resize(..) | Event::FocusLost => {
+                self.sidebar.pressed = None;
+                self.sidebar.drag = None;
+            }
+            Event::Key(key) if self.sidebar.overlay => {
+                match key.code {
+                    KeyCode::Esc => self.sidebar.overlay = false,
+                    _ if self.sidebar.area.is_empty() => {}
+                    KeyCode::Enter => match self.sidebar.tabs[0] {
+                        Tab::Agents => agents::select(self),
+                        Tab::Jobs => self.sidebar_action(Action::Browse),
+                        Tab::Changes => self.sidebar.overlay = !changes::open_selected(self),
+                    },
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                        let tabs = [Tab::Agents, Tab::Jobs, Tab::Changes];
+                        let index = self.sidebar.tabs[0] as usize;
+                        let back = matches!(key.code, KeyCode::Left | KeyCode::BackTab);
+                        self.sidebar
+                            .pick(0, tabs[(index + if back { 2 } else { 1 }) % tabs.len()]);
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        self.scroll_panel(
+                            self.sidebar.tabs[0],
+                            if key.code == KeyCode::Up { -1 } else { 1 },
+                        );
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+            Event::Paste(_) if self.sidebar.overlay => return true,
+            _ => {}
+        }
+        false
+    }
+
+    fn scroll_panel(&mut self, tab: Tab, delta: isize) {
+        match tab {
+            Tab::Agents if self.sidebar.overlay => agents::move_cursor(self, delta),
+            Tab::Agents => {
+                self.sidebar.agent_top = self.sidebar.agent_top.saturating_add_signed(delta)
+            }
+            Tab::Jobs if matches!(self.modal, Some(Modal::Jobs)) => {
+                self.job_control(Control::Move(delta))
+            }
+            Tab::Jobs => self.sidebar.jobs_top = self.sidebar.jobs_top.saturating_add_signed(delta),
+            Tab::Changes => changes::scroll(self, delta),
+        }
+    }
+
+    fn sidebar_mouse(&mut self, mouse: MouseEvent) -> bool {
+        use MouseEventKind::*;
         let s = &mut self.sidebar;
         let at = Position::new(mouse.column, mouse.row);
-        if let Some(drag) = s.drag {
-            match mouse.kind {
-                Drag(MouseButton::Left) => {
-                    match drag {
-                        self::Drag::Width => {
-                            s.width = Some(s.screen.right().saturating_sub(at.x).clamp(
-                                MIN_WIDTH,
-                                s.screen.width.saturating_sub(MAIN_WIDTH).max(MIN_WIDTH),
-                            ))
-                        }
-                        self::Drag::Height => {
-                            s.ratio = (100 * u32::from(at.y) / u32::from(s.area.height.max(1)))
-                                .min(100) as u16
-                        }
-                    }
-                    return true;
-                }
-                Up(_) => {
-                    s.drag = None;
-                    return true;
-                }
-                Down(_) => s.drag = None,
-                _ => {}
-            }
-        }
-        if !s.area.contains(at) {
-            return false;
+        let inside = s.overlay || s.area.contains(at);
+        if s.generation != self.generation {
+            s.pressed = None;
+            s.drag = None;
+            return inside;
         }
         match mouse.kind {
-            Down(MouseButton::Left) if s.area.x == at.x => s.drag = Some(self::Drag::Width),
-            Down(MouseButton::Left) if s.separator == Some(at.y) => {
-                s.drag = Some(self::Drag::Height)
-            }
             Down(MouseButton::Left) => {
-                if s.generation == self.generation
-                    && let Some((_, action)) = s.hits.iter().find(|(r, _)| r.contains(at))
-                {
-                    let action = action.clone();
-                    self.sidebar_action(action);
+                s.pressed = s.hit(at).cloned();
+                s.drag = if inside && !s.overlay && s.area.x == at.x {
+                    Some(self::Drag::Width)
+                } else if inside && !s.panes[1].is_empty() && s.panes[0].bottom() == at.y {
+                    Some(self::Drag::Height)
+                } else {
+                    None
+                };
+                return inside || s.pressed.is_some();
+            }
+            Drag(MouseButton::Left) => {
+                s.pressed = None;
+                match s.drag {
+                    Some(self::Drag::Width) => {
+                        s.width = Some(s.screen.right().saturating_sub(at.x).clamp(
+                            MIN_WIDTH,
+                            s.screen.width.saturating_sub(MAIN_WIDTH).max(MIN_WIDTH),
+                        ))
+                    }
+                    Some(self::Drag::Height) => {
+                        s.ratio = (100 * u32::from(at.y.saturating_sub(s.area.y))
+                            / u32::from(s.area.height.max(1)))
+                        .min(100) as u16
+                    }
+                    None => return inside,
+                }
+                return true;
+            }
+            Up(MouseButton::Left) => {
+                if s.drag.take().is_some() {
+                    return true;
+                }
+                if let Some(action) = s.pressed.take() {
+                    if s.hit(at) == Some(&action) {
+                        self.sidebar_action(action);
+                    }
+                    return true;
                 }
             }
-            ScrollUp | ScrollDown => {
-                let delta = if mouse.kind == ScrollDown { 1 } else { -1 };
-                if s.jobs.contains(at) {
-                    if matches!(self.modal, Some(Modal::Jobs)) {
-                        self.job_control(Control::Move(delta));
-                    } else {
-                        s.jobs_top = s.jobs_top.saturating_add_signed(delta);
-                    }
-                } else if s.agents.contains(at) {
-                    s.agent_top = s.agent_top.saturating_add_signed(delta);
+            ScrollUp | ScrollDown if inside => {
+                if let Some(i) = s.panes.iter().position(|p| p.contains(at)) {
+                    let tab = s.tabs[i];
+                    self.scroll_panel(tab, if mouse.kind == ScrollDown { 1 } else { -1 });
                 }
             }
             _ => {}
         }
-        true
+        inside
     }
 
     fn sidebar_action(&mut self, action: Action) {
         match action {
-            Action::Split | Action::Toggle => {
-                let s = &mut self.sidebar;
-                if s.screen.width < MIN_WIDTH + MAIN_WIDTH
-                    || s.screen.height
-                        < if matches!(action, Action::Split) {
-                            MIN_HEIGHT * 2 + 1
-                        } else {
-                            MIN_HEIGHT
-                        }
-                {
-                    self.confirmation(ui().side_tiny());
-                    return;
-                }
-                if matches!(action, Action::Split) {
-                    s.split = s.area.is_empty() || !s.split;
-                    s.show = Some(true);
-                } else {
-                    s.show = Some(s.area.is_empty());
-                }
-            }
+            Action::Toggle => self.toggle_sidebar(),
+            Action::Split => self.sidebar.split = Some(self.sidebar.panes[1].is_empty()),
             Action::Pick(index, tab) => {
-                if self.sidebar.separator.is_none()
-                    && tab == Tab::Agents
-                    && matches!(self.modal, Some(Modal::Jobs))
-                {
+                if tab != Tab::Jobs && matches!(self.modal, Some(Modal::Jobs)) {
                     self.job_control(Control::Close);
                 }
-                self.sidebar.first = if index == 0 {
-                    tab
-                } else {
-                    match tab {
-                        Tab::Agents => Tab::Jobs,
-                        Tab::Jobs => Tab::Agents,
-                    }
-                };
+                self.sidebar.pick(index, tab);
             }
             Action::Agent(target) => {
-                if !self
-                    .related_agents
-                    .roster()
-                    .any(|a| a.address == target.agent)
+                if target.workspace != self.workspace
+                    || target.session_id != self.active.session
+                    || !self
+                        .related_agents
+                        .roster()
+                        .any(|a| a.address == target.agent)
                 {
                     return;
                 }
                 if matches!(self.modal, Some(Modal::Jobs)) {
                     self.job_control(Control::Close);
                 }
-                self.select_agent(target);
+                self.sidebar.overlay = false;
+                if target.agent == self.active.agent {
+                    self.open_current_request();
+                } else {
+                    self.select_agent(target);
+                }
+            }
+            Action::Filter(pending) => {
+                self.sidebar.pending = pending;
+                self.sidebar.cursor = self
+                    .related_agents
+                    .roster()
+                    .find(|agent| pending && agents::pending(agent) > 0)
+                    .map(|agent| agent.address.clone());
+                self.sidebar.agent_top = 0;
+            }
+            Action::All => {
+                self.sidebar.overlay = false;
+                self.open_agents();
             }
             Action::Job(key) => {
                 if self.background.matching().any(|job| key.matches(job)) {
+                    self.sidebar.overlay = false;
                     self.select_job(key);
                 }
             }
+            Action::Change(key) => {
+                self.sidebar.overlay = false;
+                changes::select(self, key);
+            }
             Action::Scope => self.job_control(Control::Scope),
-            Action::Browse => self.open_jobs(),
+            Action::Browse => {
+                self.sidebar.overlay = false;
+                self.open_jobs()
+            }
         }
     }
 }
 
 pub(super) fn render(frame: &mut Frame<'_>, screen: Rect, app: &mut App) -> Rect {
     let focused = matches!(app.modal, Some(Modal::Jobs));
-    let auto_show = screen.width >= 116;
-    let visible =
-        app.sidebar.show.unwrap_or(auto_show || focused) && !(focused && app.background.zoom);
-    let main = app.sidebar.layout(screen, focused, visible);
-    app.sync_jobs(!app.sidebar.jobs.is_empty());
-    let area = app.sidebar.area;
-    if area.is_empty() {
-        return main;
-    }
-    app.sidebar.generation = app.generation;
-    let drag = app.sidebar.drag;
-    let buffer = frame.buffer_mut();
-    buffer.set_style(area, panel().bg(SIDEBAR));
-    let line = |kind| {
-        Style::new().fg(if drag == Some(kind) {
-            ACCENT
-        } else {
-            TURN_RULE
-        })
+    let enabled = app.can_use_sidebar() && !focused;
+    let main = if focused && app.background.zoom {
+        app.sidebar.layout(Rect::ZERO, false, false, false);
+        screen
+    } else {
+        app.sidebar
+            .layout(screen, focused, !app.background.page.is_empty(), enabled)
     };
-    for y in area.y..area.bottom() {
-        buffer.set_string(area.x, y, "│", line(Drag::Width));
+    let s = &mut app.sidebar;
+    if s.generation != app.generation {
+        s.pressed = None;
+        s.drag = None;
+        s.generation = app.generation;
     }
-    if let Some(y) = app.sidebar.separator {
-        buffer.set_string(
-            area.x,
-            y,
-            format!("├{}", "─".repeat(usize::from(area.width - 1))),
-            line(Drag::Height),
-        );
-        buffer.set_string(
-            area.x + area.width / 2 - 2,
-            y,
-            " ━━━ ",
-            emphasis(if drag == Some(Drag::Height) {
+    let area = s.area;
+    let mut moving = false;
+    // An empty lower pane takes no space. Keep its single subscription so a
+    // newly started job can reveal itself without another browser.
+    let watch = !area.is_empty()
+        && (!s.region(Tab::Jobs).is_empty()
+            || (s.split.is_none() && s.can_split() && s.tabs[1] == Tab::Jobs));
+    app.sync_jobs(watch);
+    if app.sidebar.overlay && area.is_empty() {
+        frame.render_widget(Line::styled(ui().jobs_resize(), emphasis(WARNING)), screen);
+    } else if !area.is_empty() {
+        let s = &app.sidebar;
+        let buffer = frame.buffer_mut();
+        buffer.set_style(area, panel().bg(SIDEBAR));
+        let line = |kind| {
+            Style::new().fg(if s.drag == Some(kind) {
                 ACCENT
             } else {
-                MUTED
-            }),
-        );
+                TURN_RULE
+            })
+        };
+        if !s.overlay {
+            for y in area.y..area.bottom() {
+                buffer.set_string(area.x, y, "│", line(Drag::Width));
+            }
+        }
+        if !s.panes[1].is_empty() {
+            let y = s.panes[0].bottom();
+            buffer.set_string(
+                area.x,
+                y,
+                format!("├{}", "─".repeat(usize::from(area.width - 1))),
+                line(Drag::Height),
+            );
+            buffer.set_string(
+                area.x + area.width / 2 - 2,
+                y,
+                " ━━━ ",
+                emphasis(if s.drag == Some(Drag::Height) {
+                    ACCENT
+                } else {
+                    MUTED
+                }),
+            );
+        }
+        for (i, region) in app
+            .sidebar
+            .panes
+            .into_iter()
+            .enumerate()
+            .filter(|(_, p)| !p.is_empty())
+        {
+            let tab = app.sidebar.tabs[i];
+            let body = header(frame, &mut app.sidebar, region, i);
+            match tab {
+                Tab::Agents => moving = agents::render(frame, app, body),
+                Tab::Jobs => jobs(frame, app, body, focused),
+                Tab::Changes => changes::render(frame, app, body),
+            }
+        }
     }
-    for (tab, region) in [
-        (Tab::Agents, app.sidebar.agents),
-        (Tab::Jobs, app.sidebar.jobs),
-    ] {
-        if region.is_empty() {
-            continue;
-        }
-        let body = header(frame, &mut app.sidebar, region, tab);
-        if tab == Tab::Agents {
-            agents(frame, app, body);
-        } else {
-            jobs(frame, app, body, focused);
-        }
+    let s = &mut app.sidebar;
+    if moving && enabled && app.model_editor.is_none() {
+        s.deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(650));
+    } else {
+        s.deadline = None;
     }
     main
 }
 
-fn header(frame: &mut Frame<'_>, s: &mut Sidebar, area: Rect, tab: Tab) -> Rect {
-    let index = usize::from(area.y != s.area.y);
-    let mut x = area.x + 2;
-    let y = area.y + 1;
-    let stripe = Rect::new(area.x + 1, y, area.width - 1, 1);
-    frame.buffer_mut().set_style(stripe, panel());
-    for (name, value, color) in [("Agent", Tab::Agents, ACCENT), ("Jobs", Tab::Jobs, JOBS)] {
-        let rect = Rect::new(x, y, name.width() as u16, 1);
-        let style = if tab == value {
+/// Share the existing Session header with the workspace button. Keep the
+/// transcript and composer at their original height even on phones.
+pub(super) fn opener(frame: &mut Frame<'_>, app: &mut App, area: Rect) -> Rect {
+    if !app.sidebar.area.is_empty()
+        || app.sidebar.screen.height < MIN_HEIGHT
+        || area.width < 22
+        || area.is_empty()
+    {
+        return area;
+    }
+    let pending = app
+        .related_agents
+        .roster()
+        .filter(|a| agents::pending(a) > 0)
+        .count();
+    let label = if pending != 0 {
+        format!(" ☰ {pending}◆ ")
+    } else if area.width >= 52 {
+        format!(" ☰ {} ", ui().side_menu())
+    } else {
+        " ☰ ".to_owned()
+    };
+    let width = label.width() as u16;
+    let button = Rect::new(area.right() - width, area.y, width, 1);
+    let color = if pending == 0 { ACCENT } else { WARNING };
+    frame.render_widget(Line::styled(label, emphasis(color).bg(SIDEBAR)), button);
+    app.sidebar.hits.push((button, Action::Toggle));
+    Rect {
+        width: area.width - width - 1,
+        ..area
+    }
+}
+
+fn header(frame: &mut Frame<'_>, s: &mut Sidebar, area: Rect, index: usize) -> Rect {
+    let mut x = area.x + if area.width < 24 { 0 } else { 2 };
+    let y = area.y + u16::from(index == 0 && area.height >= 13);
+    let t = ui();
+    let end = if index != 0 {
+        area.right()
+    } else if s.can_split() {
+        area.right() - 6
+    } else {
+        area.right() - 3
+    };
+    let tabs = [
+        (t.side_team(), Tab::Agents, ACCENT),
+        ("Jobs", Tab::Jobs, JOBS),
+        (t.side_changes(), Tab::Changes, SUCCESS),
+    ];
+    let gap = if tabs.iter().map(|t| t.0.width()).sum::<usize>() + 5 <= usize::from(end - x) {
+        2
+    } else {
+        1
+    };
+    for (name, value, color) in tabs {
+        let rect = Rect::new(x, y, (name.width() as u16).min(end.saturating_sub(x)), 1);
+        let style = if s.tabs[index] == value {
             emphasis(color).add_modifier(Modifier::UNDERLINED)
         } else {
             Style::new().fg(MUTED)
         };
         frame.render_widget(Line::styled(name, style), rect);
         s.hits.push((rect, Action::Pick(index, value)));
-        x = rect.right() + 2;
+        x = rect.right() + gap;
     }
     if index == 0 {
-        for (n, (button, action)) in [
-            (if s.separator.is_some() { "−" } else { "+" }, Action::Split),
-            ("×", Action::Toggle),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let rect = Rect::new(area.right() - 6 + n as u16 * 3, y, 2, 1);
+        if s.can_split() {
+            let rect = Rect::new(area.right() - 6, y, 2, 1);
+            let button = if s.panes[1].is_empty() { "+" } else { "−" };
             frame.render_widget(Line::styled(button, emphasis(MUTED)), rect);
-            s.hits.push((rect, action));
+            s.hits.push((rect, Action::Split));
         }
+        let rect = Rect::new(area.right() - 3, y, 2, 1);
+        frame.render_widget(Line::styled("×", emphasis(MUTED)), rect);
+        s.hits.push((rect, Action::Toggle));
     }
-    Rect::new(area.x + 2, y + 2, area.width - 3, area.height - 4)
+    let top = y + 1 + u16::from(area.height >= 13);
+    Rect::new(area.x + 2, top, area.width - 3, area.bottom() - top)
 }
 
 fn row(area: Rect, offset: u16) -> Rect {
     Rect::new(area.x, area.y + offset, area.width, 1)
-}
-
-fn agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let t = ui();
-    let width = usize::from(area.width);
-    let limit = usize::from(area.height - 1) / 2;
-    let n = app.agent_count();
-    app.sidebar.agent_top = app.sidebar.agent_top.min(n.saturating_sub(limit));
-    let selected = &app.active.agent;
-    if n == 0 {
-        frame.render_widget(
-            Line::styled(format!("› @{selected}"), emphasis(MAIN_AGENT)),
-            row(area, 0),
-        );
-        let state = if !app.available() {
-            app.service_status().label()
-        } else if app.pane().exists {
-            app.pane().activity().label()
-        } else {
-            t.side_new()
-        };
-        frame.render_widget(Line::styled(state, Style::new().fg(MUTED)), row(area, 1));
-    }
-    for (i, a) in app
-        .related_agents
-        .roster()
-        .skip(app.sidebar.agent_top)
-        .take(limit)
-        .enumerate()
-    {
-        let active = a.address == *selected;
-        let y = i as u16 * 2;
-        let activity = app.agent_activity(a);
-        let pending = a.questions.len() + usize::from(a.permission.is_some());
-        let (text, color) = if pending > 0 {
-            (t.side_pending(pending), WARNING)
-        } else if a.pending_inputs > 0
-            && matches!(
-                activity,
-                crate::app::Activity::Stopped
-                    | crate::app::Activity::Interrupted
-                    | crate::app::Activity::Failed
-            )
-        {
-            (
-                t.shell_queued_state(a.pending_inputs, t.shell_paused()),
-                WARNING,
-            )
-        } else if a.pending_inputs > 0 {
-            (t.side_queue(a.pending_inputs), MODEL)
-        } else {
-            (activity.label().into(), MUTED)
-        };
-        let child = a.address != "main";
-        let indent = if child { "↳ " } else { "" };
-        let label = format!(
-            "{} {indent}@{}",
-            if active { "›" } else { " " },
-            single_line(&a.address)
-        );
-        frame.render_widget(
-            Line::styled(
-                shorten(&label, width),
-                if active {
-                    emphasis(if child { MODEL } else { ACCENT })
-                } else {
-                    Style::new().fg(if child { MODEL } else { MAIN_AGENT })
-                },
-            ),
-            row(area, y),
-        );
-        frame.render_widget(
-            Line::styled(
-                format!(
-                    "  {}{}",
-                    " ".repeat(indent.width()),
-                    shorten(&text, width.saturating_sub(2 + indent.width()))
-                ),
-                Style::new().fg(color),
-            ),
-            row(area, y + 1),
-        );
-        let address = Address::new(app.active.session.clone(), a.address.clone());
-        let target = app.target(&address);
-        app.sidebar.hits.push((
-            Rect::new(area.x, area.y + y, area.width, 2),
-            Action::Agent(target),
-        ));
-    }
-    let hint = if app.available() {
-        format!("Alt+←/→  {}", t.side_switch())
-    } else {
-        t.side_last().into()
-    };
-    frame.render_widget(
-        Line::styled(hint, Style::new().fg(MUTED)),
-        row(area, area.height - 1),
-    );
 }
 
 fn jobs(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
@@ -592,7 +684,7 @@ fn jobs(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
     let text = if focused {
         format!("↑↓ {}  A {}", t.jobs_switch(), t.jobs_scope())
     } else {
-        format!("{} {}", Shortcut::JOBS.label, t.jobs_browse())
+        format!("/jobs {}", t.jobs_browse())
     };
     frame.render_widget(Line::styled(text, Style::new().fg(MUTED)), footer);
     app.sidebar.hits.push((

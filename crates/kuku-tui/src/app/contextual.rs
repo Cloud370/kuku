@@ -5,6 +5,17 @@ use crate::contextual::{ContextControl, PendingCommandIdentity, PendingCommandKi
 use super::{App, PendingStage, ServiceStatus};
 
 impl App {
+    /// A draft waiting for an explicit Tab owns the next forward Tab.
+    pub(crate) fn guarded_draft(&self) -> bool {
+        let pane = self.pane();
+        self.wait_for_enter_release
+            && self.composer_focused()
+            && (!pane.draft.text().is_empty()
+                || !pane.value_attachments.is_empty()
+                || pane.draft.is_recalling()
+                || pane.original_message().is_some())
+    }
+
     pub(crate) fn cache_warning(&self) -> Option<&kuku::session::runtime::CacheWarning> {
         let pane = self.pane();
         let warning = pane.snapshot.as_ref()?.agent.cache_warning.as_ref()?;
@@ -13,17 +24,25 @@ impl App {
 
     pub(crate) fn contextual_controls(&self) -> Vec<ContextControl> {
         let mut controls = Vec::new();
-        if let Some(request_id) = self.pane().pending_request_id() {
+        if let Some(request_id) = self.pane().pending_request_id()
+            && !self.request_reply_pending(&self.active, request_id)
+        {
             controls.push(ContextControl::Request {
                 target: self.selection().target,
                 request_id: request_id.to_owned(),
             });
         }
-        if let Some(request) = self.question_list().first() {
-            controls.push(ContextControl::Request {
+        // Tab reaches the question first unless an approval needs that slot.
+        // In that case put the question last so Shift+Tab reaches it directly.
+        let mut question = self
+            .question_list()
+            .first()
+            .map(|request| ContextControl::Request {
                 target: self.question_target(request),
                 request_id: request.id.clone(),
             });
+        if self.pane().permission().is_none() && self.approvals().is_empty() {
+            controls.extend(question.take());
         }
         if let Some(request) = self.credential_failure() {
             controls.push(ContextControl::RepairCredentials { request });
@@ -64,6 +83,7 @@ impl App {
                 since_turn: warning.since_turn,
             });
         }
+        controls.extend(question);
         controls
     }
 

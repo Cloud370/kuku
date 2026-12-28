@@ -359,7 +359,8 @@ def run_native(args, scratch, workspace, config, environment, provider, evidence
                 try:
                     if isinstance(provider, RequestBoundary):
                         provider.phase = label
-                    submit(terminal, prompt, marker=("replay available.", "replay again.")[index])
+                    # The sidebar can wrap the final phrase across composer rows.
+                    submit(terminal, prompt, marker=prompt.rsplit(" ", 1)[-1])
                     if isinstance(provider, Provider):
                         drive_mock(provider, index, turn)
                     session_id, snapshot = wait_for_turn(client, workspace, prior, timeout=TURN_TIMEOUT)

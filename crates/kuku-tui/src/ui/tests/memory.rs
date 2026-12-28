@@ -18,6 +18,16 @@ fn press(app: &mut App, code: KeyCode) {
     key(app, code, KeyModifiers::NONE);
 }
 
+fn open_memory(app: &mut App) {
+    if !app.pane().draft.text().is_empty() {
+        key(app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+    }
+    press(app, KeyCode::Char('/'));
+    event(app, Event::Paste("memory".into()));
+    press(app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::Memory(_))));
+}
+
 fn origin() -> MemoryOrigin {
     MemoryOrigin {
         id: "evidence-6".into(),
@@ -199,7 +209,7 @@ fn memory_banner_and_evidence_distinguish_supplied_path_from_previous_text() {
     let mut terminal = Terminal::new(TestBackend::new(95, 29)).unwrap();
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let buffer = terminal.backend().buffer();
-    let target = text_position(buffer, "F4 Memory · 2 supplied to reviewer");
+    let target = text_position(buffer, "Memory · /memory · 2 supplied to reviewer");
     click(&mut app, buffer, target);
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let buffer = terminal.backend().buffer();
@@ -240,7 +250,7 @@ fn memory_correction_pins_selected_text_and_version_while_new_evidence_arrives()
             ..Default::default()
         },
     );
-    press(&mut app, KeyCode::F(4));
+    open_memory(&mut app);
     let mut disk = document();
     disk.version = "current-version".into();
     disk.entries[1].text = "Use bench-current".into();
@@ -256,7 +266,7 @@ fn memory_correction_pins_selected_text_and_version_while_new_evidence_arrives()
         ..Default::default()
     });
     app.update(Update::Refreshed(app.selection(), Ok(next)));
-    assert!(screen(&mut app, 90, 22).contains("F4 Show latest changes"));
+    assert!(screen(&mut app, 90, 22).contains("R Show latest changes"));
     press(&mut app, KeyCode::Char('e'));
     key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
     event(&mut app, Event::Paste("Use bench-next".into()));
@@ -320,7 +330,7 @@ fn memory_changes_need_explicit_review_and_keep_the_original_draft() {
         assert!(app.modal.is_none() && app.composer_focused());
         let rendered = screen(&mut app, 90, 26);
         assert!(rendered.contains(label), "{rendered}");
-        press(&mut app, KeyCode::F(4));
+        open_memory(&mut app);
         press(&mut app, KeyCode::Char(shortcut));
         let review = screen(&mut app, 90, 26);
         assert!(review.contains("Enter Confirm"));
@@ -341,7 +351,7 @@ fn memory_changes_need_explicit_review_and_keep_the_original_draft() {
 fn memory_is_quiet_after_no_change_and_mode_is_explicit() {
     let mut app = app();
     load(&mut app, MemorySnapshot::default());
-    assert!(!screen(&mut app, 80, 24).contains("F4 Memory"));
+    assert!(!screen(&mut app, 80, 24).contains("Memory · /memory"));
     app.update(Update::Observation(
         app.selection(),
         serde_json::from_value(json!({
@@ -354,7 +364,7 @@ fn memory_is_quiet_after_no_change_and_mode_is_explicit() {
     let mut next = snapshot(&app, "idle", json!(null), json!(null));
     next.cursor = 57;
     app.update(Update::Refreshed(app.selection(), Ok(next)));
-    assert!(!screen(&mut app, 80, 24).contains("F4 Memory"));
+    assert!(!screen(&mut app, 80, 24).contains("Memory · /memory"));
     app.pane_mut().draft.insert("/memory");
     press(&mut app, KeyCode::Enter);
     assert!(matches!(app.modal, Some(Modal::Memory(_))));
@@ -376,7 +386,7 @@ fn memory_is_quiet_after_no_change_and_mode_is_explicit() {
 fn memory_add_and_forget_show_scope_and_never_use_composer_text() {
     for (shortcut, before, after, version) in [
         ('f', Some("Include p50"), None, "version-a"),
-        ('n', None, Some("Ship on Mondays"), ""),
+        ('n', None, Some("report on Mondays"), ""),
     ] {
         let mut app = app();
         load(
@@ -388,13 +398,16 @@ fn memory_add_and_forget_show_scope_and_never_use_composer_text() {
             },
         );
         app.pane_mut().draft.insert("temporary request");
-        press(&mut app, KeyCode::F(4));
+        open_memory(&mut app);
         if before.is_some() {
             on_disk(&mut app, document());
         }
         press(&mut app, KeyCode::Char(shortcut));
         if let Some(text) = after {
-            event(&mut app, Event::Paste(text.to_owned()));
+            // The initial r edits the note and must not reload the panel.
+            for ch in text.chars() {
+                press(&mut app, KeyCode::Char(ch));
+            }
             press(&mut app, KeyCode::Enter);
         }
         assert!(screen(&mut app, 80, 24).contains("Project"));
@@ -428,7 +441,7 @@ fn memory_panel_pins_the_agent_workspace_and_rejects_a_different_document_target
             next_before: None,
         },
     ));
-    press(&mut app, KeyCode::F(4));
+    open_memory(&mut app);
     on_disk(&mut app, document());
     for key in ['n', 'm', 'f'] {
         press(&mut app, KeyCode::Char(key));
@@ -436,7 +449,7 @@ fn memory_panel_pins_the_agent_workspace_and_rejects_a_different_document_target
         assert!(screen(&mut app, 90, 24).contains("workspace changed"));
     }
     assert!(app.pending.is_empty());
-    press(&mut app, KeyCode::F(4));
+    press(&mut app, KeyCode::Char('r'));
     app.update(Update::MemoryDocuments(
         app.selection(),
         documents_ticket(&app),
@@ -466,14 +479,14 @@ fn memory_disk_reload_disregards_an_older_result_and_preserves_read_only_supplie
             .iter()
             .any(|job| matches!(job, Job::MemoryDocuments(..)))
     );
-    press(&mut app, KeyCode::F(4));
+    open_memory(&mut app);
     let old = documents_ticket(&app);
     for code in ['e', 'f'] {
         press(&mut app, KeyCode::Char(code));
         assert!(screen(&mut app, 90, 24).contains("Tab On disk to edit"));
     }
     press(&mut app, KeyCode::Tab);
-    press(&mut app, KeyCode::F(4));
+    press(&mut app, KeyCode::Char('r'));
     let current = documents_ticket(&app);
     app.update(Update::MemoryDocuments(
         app.selection(),
@@ -522,7 +535,7 @@ fn dismissed_changes_are_visible_without_save_or_undo_actions() {
             banner.contains(&format!("{label} · Include p50")) && !banner.contains("/ Undo"),
             "{banner}"
         );
-        press(&mut app, KeyCode::F(4));
+        open_memory(&mut app);
         let panel = screen(&mut app, 90, 24);
         assert!(
             panel.contains(label)
@@ -542,7 +555,7 @@ fn dismissed_changes_are_visible_without_save_or_undo_actions() {
 fn memory_open_before_first_save_shows_the_result_without_a_second_open() {
     let mut app = app();
     load(&mut app, MemorySnapshot::default());
-    press(&mut app, KeyCode::F(4));
+    open_memory(&mut app);
     assert!(screen(&mut app, 48, 20).contains("No memory supplied"));
     let mut next = snapshot(&app, "idle", json!(null), json!(null));
     next.cursor += 1;
@@ -574,11 +587,11 @@ fn memory_unreadable_scope_is_visible_but_never_counted_as_supplied() {
     );
     let status = screen(&mut app, 80, 24);
     assert!(
-        status.contains("F4 Memory · Could not read memory · Project"),
+        status.contains("Memory · /memory · Could not read memory · Project"),
         "{status}"
     );
     assert!(!status.contains("supplied to main"));
-    press(&mut app, KeyCode::F(4));
+    open_memory(&mut app);
     let panel = screen(&mut app, 80, 24);
     assert!(
         panel.contains("Supplied to main (0)") && panel.contains("Could not read memory · Project"),
@@ -636,7 +649,7 @@ fn memory_result_and_banner_report_each_change_once_and_leave_no_op_quiet() {
             if let Some(label) = expected {
                 assert!(view.contains(label), "{view}");
             } else {
-                assert!(!view.contains("F4 Memory"), "{view}");
+                assert!(!view.contains("Memory · /memory"), "{view}");
             }
             assert!(
                 !view.contains("Update memory") && !view.contains("update_memory"),
@@ -670,7 +683,7 @@ fn memory_permission_review_shows_effect_and_replies_once_without_saving_a_secon
         preview.contains(r#"Update project memory · replace "Include p50" with "Include p95""#),
         "{preview}"
     );
-    press(&mut app, KeyCode::F(2));
+    press(&mut app, KeyCode::Tab);
     assert!(screen(&mut app, 96, 28).contains("Allow once"));
     press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Enter);
@@ -698,7 +711,7 @@ fn memory_expired_suggestion_can_be_dismissed_without_applying_it() {
             ..Default::default()
         },
     );
-    press(&mut app, KeyCode::F(4));
+    open_memory(&mut app);
     let mut disk = document();
     disk.version = "newer".to_owned();
     app.update(Update::MemoryDocuments(

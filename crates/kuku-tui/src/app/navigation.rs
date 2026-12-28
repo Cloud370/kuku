@@ -57,11 +57,53 @@ impl App {
         self.active.agent != super::DEFAULT_AGENT
     }
 
+    pub(crate) fn active_agent_summary(&self) -> Option<&AgentSummary> {
+        if let Some(snapshot) = &self.pane().snapshot
+            && let Some(summary) = self
+                .related_agents
+                .summary(snapshot.agent.creation_event_id)
+            && summary.address == self.active.agent
+        {
+            return Some(summary);
+        }
+        // Show the last observed identity while the newly selected pane opens.
+        self.related_agents
+            .roster()
+            .find(|summary| summary.address == self.active.agent)
+    }
+
+    pub(crate) fn active_agent_title(&self) -> Option<&str> {
+        self.active_agent_summary()
+            .and_then(|summary| summary.title.as_deref())
+            .or_else(|| self.pane().snapshot.as_ref()?.agent.title.as_deref())
+    }
+
     pub(crate) fn visible_recipient(&self) -> Option<&str> {
-        (self.is_subagent()
-            || self.related_agents.roster().len() > 1
-            || self.related_agents.iter().next().is_some())
-        .then_some(self.active.agent.as_str())
+        self.active_agent_title().or_else(|| {
+            (self.is_subagent()
+                || self.related_agents.roster().len() > 1
+                || self.related_agents.iter().next().is_some())
+            .then_some(self.active.agent.as_str())
+        })
+    }
+
+    pub(crate) fn previous_agent(&self) -> Option<&str> {
+        self.cached
+            .iter()
+            .rev()
+            .find(|address| {
+                address.session == self.active.session && address.agent != self.active.agent
+            })
+            .map(|address| address.agent.as_str())
+    }
+
+    pub(crate) fn select_previous_agent(&mut self) {
+        let Some(previous) = self.previous_agent() else {
+            self.confirmation(ui().app_no_previous());
+            return;
+        };
+        let address = Address::new(self.active.session.clone(), previous.to_owned());
+        self.select_agent(self.target(&address));
     }
 
     pub(crate) fn agent_count(&self) -> usize {
@@ -151,12 +193,14 @@ impl App {
             .selected_choice()
             .unwrap_or_else(|| ChoiceKind::Agent {
                 target: self.target(&self.active),
+                title: None,
             });
         let service = state.service;
         let mut choices = Vec::new();
         let has_snapshot = self.related_agents.has_roster();
         if has_snapshot {
-            choices.reserve(self.related_agents.roster().len() + 1);
+            choices.reserve(self.related_agents.roster().len() + 2);
+            let previous = self.previous_agent();
             for summary in self.related_agents.roster() {
                 let current = summary.address == self.active.agent;
                 let activity = self.agent_activity(summary);
@@ -164,12 +208,23 @@ impl App {
                     self.active.session.clone(),
                     summary.address.clone(),
                 ));
-                choices.push(agent_choice(summary, target, activity, current));
+                choices.push(agent_choice(
+                    summary,
+                    target,
+                    activity,
+                    current,
+                    previous == Some(summary.address.as_str()),
+                ));
             }
             choices.push(Choice::new(
                 ui().app_create(),
                 ui().app_independent(),
                 ChoiceKind::CreateAgent,
+            ));
+            choices.push(Choice::new(
+                ui().app_agent_rename(),
+                format!("@{} · /rename", single_line(&self.active.agent)),
+                ChoiceKind::RenameAgent,
             ));
         }
         self.agent_picker = Some(state);
@@ -194,10 +249,14 @@ impl App {
                 .visible_choices()
                 .iter()
                 .position(|choice| match (&choice.kind, &selected) {
-                    (ChoiceKind::Agent { target }, ChoiceKind::Agent { target: previous }) => {
-                        target == previous
-                    }
-                    (ChoiceKind::CreateAgent, ChoiceKind::CreateAgent) => true,
+                    (
+                        ChoiceKind::Agent { target, .. },
+                        ChoiceKind::Agent {
+                            target: previous, ..
+                        },
+                    ) => target == previous,
+                    (ChoiceKind::CreateAgent, ChoiceKind::CreateAgent)
+                    | (ChoiceKind::RenameAgent, ChoiceKind::RenameAgent) => true,
                     _ => false,
                 })
         {
@@ -226,10 +285,13 @@ fn agent_choice(
     target: Target,
     activity: Activity,
     current: bool,
+    previous: bool,
 ) -> Choice {
-    let mut label = format!("{} · {}", single_line(&summary.address), activity.label());
+    let mut label = activity.label().to_owned();
     if current {
         label.push_str(&format!(" · {}", ui().label_current()));
+    } else if previous {
+        label.push_str(" · /previous");
     }
     let mut details = Vec::new();
     match summary.questions.len() {
@@ -257,13 +319,29 @@ fn agent_choice(
         }
         details.push(pending);
     }
+    if let Some(model) = &summary.model {
+        details.push(single_line(model));
+    }
+    if let Some(task) = &summary.assignment_task
+        && Some(task) != summary.admitted_task.as_ref()
+        && Some(task) != summary.queued_task.as_ref()
+    {
+        details.push(format!("{}  {}", ui().history_task(), single_line(task)));
+    }
     if let Some(task) = &summary.admitted_task {
         details.push(ui().app_admitted(single_line(task)));
     }
     if let Some(task) = &summary.queued_task {
         details.push(ui().app_task_queued(single_line(task)));
     }
-    Choice::new(label, details.join(" · "), ChoiceKind::Agent { target })
+    Choice::new(
+        label,
+        details.join(" · "),
+        ChoiceKind::Agent {
+            target,
+            title: summary.title.clone(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -271,7 +349,9 @@ mod tests {
     use std::path::PathBuf;
 
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    use kuku_client::{Error, HistoryEntry, HistoryPage, Snapshot};
+    use kuku_client::{
+        Acknowledgement, Action, Error, HistoryEntry, HistoryPage, Receipt, Snapshot,
+    };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -304,6 +384,13 @@ mod tests {
 
     fn type_in_picker(app: &mut App, text: &str) {
         app.event(Event::Paste(text.into()), &Buffer::empty(Rect::default()));
+    }
+
+    fn command(app: &mut App, name: &str) {
+        key(app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        key(app, KeyCode::Char('/'), KeyModifiers::NONE);
+        type_in_picker(app, name);
+        key(app, KeyCode::Enter, KeyModifiers::NONE);
     }
 
     fn snapshot(app: &App, cursor: u64, agents: Value) -> Box<Snapshot> {
@@ -357,7 +444,7 @@ mod tests {
             .visible_choices()
             .into_iter()
             .filter_map(|choice| match &choice.kind {
-                ChoiceKind::Agent { target } => Some(target.agent.clone()),
+                ChoiceKind::Agent { target, .. } => Some(target.agent.clone()),
                 _ => None,
             })
             .collect()
@@ -367,7 +454,7 @@ mod tests {
         let Some(Modal::Picker(picker)) = &app.modal else {
             panic!("expected Agent picker");
         };
-        let Some(ChoiceKind::Agent { target }) = picker.selected_choice() else {
+        let Some(ChoiceKind::Agent { target, .. }) = picker.selected_choice() else {
             panic!("expected Agent selection");
         };
         target.agent
@@ -447,6 +534,64 @@ mod tests {
     }
 
     #[test]
+    fn creation_and_rename_share_snapshot_refresh_and_preserve_selection_by_address() {
+        let mut app = connected();
+        let initial = snapshot(
+            &app,
+            1,
+            json!([
+                {"address":"main","creation_event_id":1,"status":"idle","pending_inputs":0}
+            ]),
+        );
+        load(&mut app, initial, Vec::new());
+        app.open_agents();
+        app.effects.clear();
+        for (id, operation) in [(2, "agent_created"), (3, "agent_renamed")] {
+            app.update(Update::Observation(
+                app.selection(),
+                serde_json::from_value(json!({
+                    "type":"committed","id":id,"kind":"runtime.operation","agent":"audit",
+                    "operation":operation,"state_changed":true
+                }))
+                .unwrap(),
+            ));
+            if id == 2 {
+                key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            }
+            assert_eq!("audit", selected(&app));
+        }
+        assert!(matches!(app.effects.as_slice(), [Job::Refresh(_)]));
+        app.effects.clear();
+        let refreshed = snapshot(
+            &app,
+            3,
+            json!([
+                {"address":"main","creation_event_id":1,"status":"idle","pending_inputs":0},
+                {"address":"audit","creation_event_id":2,"status":"idle","pending_inputs":0,
+                    "title":"Retry audit","model":"Model-Z","assignment_task":"Check replay"}
+            ]),
+        );
+        app.update(Update::Refreshed(app.selection(), Ok(refreshed)));
+        assert_eq!("audit", selected(&app));
+        assert!(!app.effects.iter().any(|job| matches!(job, Job::Refresh(_))));
+        type_in_picker(&mut app, "retry Model-Z replay");
+        assert_eq!(["audit"], addresses(&app).as_slice());
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(Some("Retry audit"), app.visible_recipient());
+        for width in [32, 80, 132] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let buffer = terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap()
+                .buffer;
+            let header = (0..width)
+                .map(|x| buffer.cell((x, 1)).unwrap().symbol())
+                .collect::<String>();
+            assert!(header.contains("Retry audit · @audit"), "{width}: {header}");
+        }
+    }
+
+    #[test]
     fn http_refresh_updates_roster_without_reviving_live_activity_when_watch_is_unavailable() {
         for failed in [false, true] {
             let mut app = connected();
@@ -501,7 +646,7 @@ mod tests {
                 panic!("expected Agent picker");
             };
             let choices = picker.visible_choices();
-            assert_eq!("z-review · Waiting · 2 queued", choices[1].label);
+            assert_eq!("Waiting · 2 queued", choices[1].label);
             assert_eq!("Queued: Review changes", choices[1].detail);
             assert!(app.related_agents.iter().next().is_none());
 
@@ -591,7 +736,7 @@ mod tests {
             &app,
             4,
             json!([
-                {"address":"main","creation_event_id":1,"status":"idle","pending_inputs":0},
+                {"address":"main","title":"Home","creation_event_id":1,"status":"idle","pending_inputs":0},
                 {"address":"z-review","creation_event_id":3,"status":"idle","pending_inputs":0}
             ]),
         );
@@ -628,7 +773,7 @@ mod tests {
                     .expect("picker label visible");
                 (cell.fg, cell.bg)
             };
-            let (main_fg, main_bg) = colors("main · Ready");
+            let (main_fg, main_bg) = colors("Home · @main");
             let (peer_fg, peer_bg) = colors("z-review · Ready");
             assert_eq!(crate::theme::MAIN_AGENT, main_fg);
             assert_ne!(main_fg, peer_fg);
@@ -665,6 +810,8 @@ mod tests {
         app.pane_mut()
             .draft
             .set_text("Keep the parent draft".into());
+        key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        let cursor = app.pane().draft.cursor();
         key(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
         let reading = app.pane_mut().transcript.project(80, 16);
         assert!(!reading.following);
@@ -687,6 +834,7 @@ mod tests {
         key(&mut app, KeyCode::Right, KeyModifiers::ALT);
         assert_eq!("main", &app.active.agent);
         assert_eq!("Keep the parent draft", app.pane().draft.text());
+        assert_eq!(cursor, app.pane().draft.cursor());
         assert!(
             matches!(app.effects.as_slice(), [Job::Observe(selection)] if selection == &app.selection())
         );
@@ -696,10 +844,6 @@ mod tests {
         assert!(!restored.following);
         assert_eq!(reading.lines, restored.lines);
 
-        let focus = app.pane().keyboard_focus;
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-        assert_eq!(app.pane().keyboard_focus, focus);
-        assert!(!app.pane().contextual_focus.active);
         assert_eq!("main", app.active.agent);
         key(&mut app, KeyCode::Left, KeyModifiers::ALT);
         assert_eq!("reviewer", app.active.agent);
@@ -721,6 +865,228 @@ mod tests {
         app.select_agent(old_target);
         assert_eq!(Address::main("another-session".into()), app.active);
         assert!(app.visible_recipient().is_none());
+        assert_eq!(None, app.previous_agent());
+    }
+
+    #[test]
+    fn duplicate_titles_search_work_and_model_but_previous_and_send_use_addresses() {
+        let mut app = connected();
+        let agents = json!([
+            {"address":"main","creation_event_id":1,"status":"idle","pending_inputs":0},
+            {"address":"notes","creation_event_id":2,"status":"idle","pending_inputs":0,"title":"缓存审查"},
+            {"address":"audit","creation_event_id":3,"status":"idle","pending_inputs":0,"title":"缓存审查",
+                "assignment_task":"Inspect prefixes","model":"Model-Z","admitted_task":"Recent steering"}
+        ]);
+        let state = snapshot(&app, 3, agents.clone());
+        load(&mut app, state, Vec::new());
+        app.pane_mut().draft.set_text("parent draft".into());
+        key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        command(&mut app, "agents");
+        type_in_picker(&mut app, "缓存");
+        assert_eq!(["notes", "audit"], addresses(&app).as_slice());
+        type_in_picker(&mut app, " model-z prefixes steering");
+        assert_eq!(["audit"], addresses(&app).as_slice());
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!("audit", app.active.agent);
+        assert_eq!(Some("缓存审查"), app.visible_recipient());
+        let mut state = snapshot(&app, 4, agents);
+        state.agent.assignment_task = Some("Inspect prefixes".into());
+        state.agent.admitted_task = Some("Recent steering".into());
+        load(&mut app, state, Vec::new());
+        assert_eq!(Some("Inspect prefixes"), app.pane().task_excerpt.as_deref());
+        app.pane_mut().draft.set_text("audit draft".into());
+        key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        command(&mut app, "previous");
+        assert_eq!("main", app.active.agent);
+        assert_eq!("parent draft", app.pane().draft.text());
+        assert_eq!("parent draf".len(), app.pane().draft.cursor());
+        assert_eq!(Some("audit"), app.previous_agent());
+        command(&mut app, "previous");
+        assert_eq!("audit", app.active.agent);
+        assert_eq!("audit draft", app.pane().draft.text());
+        assert_eq!("audit draf".len(), app.pane().draft.cursor());
+        assert!(app.pending.is_empty());
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.effects.last(), Some(Job::Save(command))
+            if command.target.agent == "audit"
+                && matches!(&command.action, Action::Send { text, .. } if text == "audit draft")));
+    }
+
+    #[test]
+    fn rename_validates_the_full_title_and_a_late_receipt_keeps_the_selected_pane() {
+        let mut app = connected();
+        let mut agents = json!([
+            {"address":"main","creation_event_id":1,"status":"idle","pending_inputs":0,"title":"Planning"},
+            {"address":"audit","creation_event_id":2,"status":"idle","pending_inputs":0}
+        ]);
+        let state = snapshot(&app, 2, agents.clone());
+        load(&mut app, state, Vec::new());
+        app.pane_mut().draft.set_text("draft".into());
+        command(&mut app, "rename");
+        assert!(
+            matches!(&app.modal, Some(Modal::Prompt(prompt)) if prompt.editor.text() == "Planning")
+        );
+        for invalid in [
+            "",
+            "   ",
+            "a\nb",
+            "a\tb",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            &"审".repeat(121),
+        ] {
+            key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+            type_in_picker(&mut app, invalid);
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(
+                matches!(&app.modal, Some(Modal::Prompt(prompt)) if prompt.editor.text() == invalid)
+            );
+            assert!(app.pending.is_empty());
+        }
+        let title = "审".repeat(120);
+        key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        type_in_picker(&mut app, &title);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.modal.is_none());
+        let Some(Job::Save(saved)) = app.effects.pop() else {
+            panic!("expected a durable rename command");
+        };
+        assert_eq!("main", saved.target.agent);
+        assert_eq!(
+            Action::RenameAgent {
+                title: title.clone()
+            },
+            saved.action
+        );
+        assert_eq!("draft", app.pane().draft.text());
+        assert_eq!(Some("Planning"), app.active_agent_title());
+        key(&mut app, KeyCode::Right, KeyModifiers::ALT);
+        let state = snapshot(&app, 2, agents.clone());
+        load(&mut app, state, Vec::new());
+        app.effects.clear();
+        app.update(Update::Sent(
+            saved.command_id.clone(),
+            Ok(Acknowledgement {
+                receipt: Receipt {
+                    command_id: saved.command_id,
+                    event_id: 3,
+                    agent: "main".into(),
+                },
+                replayed: false,
+                status: None,
+                warnings: Vec::new(),
+            }),
+        ));
+        assert!(
+            matches!(app.effects.as_slice(), [Job::Refresh(selection)] if *selection == app.selection())
+        );
+        agents[0]["title"] = json!(title);
+        let refreshed = snapshot(&app, 3, agents);
+        app.update(Update::Refreshed(app.selection(), Ok(refreshed)));
+        assert_eq!("audit", app.active.agent);
+        assert_eq!(None, app.active_agent_title());
+        app.open_agents();
+        type_in_picker(&mut app, "@main");
+        assert_eq!("main", selected(&app));
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(Some(title.as_str()), app.active_agent_title());
+        assert_eq!("Navigation fixture", app.pane().title);
+        assert_eq!("draft", app.pane().draft.text());
+    }
+
+    #[test]
+    fn rename_from_agent_picker_cannot_follow_a_changed_recipient() {
+        let mut app = connected();
+        let state = snapshot(
+            &app,
+            2,
+            json!([
+                {"address":"main","creation_event_id":1,"status":"idle","pending_inputs":0},
+                {"address":"audit","creation_event_id":2,"status":"idle","pending_inputs":0}
+            ]),
+        );
+        load(&mut app, state, Vec::new());
+        app.open_agents();
+        type_in_picker(&mut app, "/rename");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(&app.modal, Some(Modal::Prompt(prompt)) if prompt.title.contains("@main"))
+        );
+        type_in_picker(&mut app, "Main plan");
+        app.select(
+            Address::new(app.active.session.clone(), "audit".into()),
+            true,
+            String::new(),
+        );
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.modal.is_none());
+        assert!(app.pending.is_empty());
+        assert_eq!("audit", app.active.agent);
+    }
+
+    #[test]
+    fn agent_setup_can_edit_or_skip_the_title_without_losing_the_selected_model() {
+        for title in [None, Some("数据库迁移")] {
+            let mut app = connected();
+            let state = snapshot(
+                &app,
+                1,
+                json!([
+                    {"address":"main","creation_event_id":1,"status":"idle","pending_inputs":0}
+                ]),
+            );
+            load(&mut app, state, Vec::new());
+            app.open_agents();
+            key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            type_in_picker(&mut app, "data");
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let Some(Job::AgentModels(ticket)) = app.effects.pop() else {
+                panic!("expected the model catalog");
+            };
+            let catalog = serde_json::from_value(json!({
+                "default_model":{"connection":"fixture","model":"route"},
+                "connections":[{"name":"fixture","protocol":"openai-responses"}],
+                "models":[{"connection":"fixture","model":"route"}]
+            }))
+            .unwrap();
+            app.update(Update::AgentModels(ticket, Ok(catalog)));
+            for code in [
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Enter,
+                KeyCode::Down,
+                KeyCode::Enter,
+            ] {
+                key(&mut app, code, KeyModifiers::NONE);
+            }
+            if let Some(title) = title {
+                key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                type_in_picker(&mut app, title);
+                key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                type_in_picker(&mut app, " discard this edit");
+                key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            }
+            assert!(app.pending.is_empty());
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let Some(Job::Save(saved)) = app.effects.pop() else {
+                panic!("creation must be explicit");
+            };
+            assert_eq!("data", saved.target.agent);
+            let Action::CreateAgent {
+                config,
+                title: submitted,
+            } = saved.action
+            else {
+                panic!("expected create");
+            };
+            assert_eq!(title, submitted.as_deref());
+            assert_eq!(Some("fixture"), config.connection.as_deref());
+            assert_eq!(Some("route"), config.model.as_deref());
+        }
     }
 
     #[test]
@@ -729,9 +1095,10 @@ mod tests {
         let agents = json!([
             {"address":"main","creation_event_id":1,"status":"idle","pending_inputs":0,"admitted_task":"Ask the reviewer"},
             {"address":"reviewer","creation_event_id":2,"status":"idle","pending_inputs":0},
-            {"address":"review","creation_event_id":3,"status":"idle","pending_inputs":0}
+            {"address":"review","creation_event_id":3,"status":"idle","pending_inputs":0},
+            {"address":"audit","creation_event_id":4,"status":"idle","pending_inputs":0,"title":"Review project"}
         ]);
-        let initial = snapshot(&app, 3, agents);
+        let initial = snapshot(&app, 4, agents);
         load(&mut app, initial, Vec::new());
         app.open_agents();
         type_in_picker(&mut app, "review");
@@ -742,11 +1109,14 @@ mod tests {
             .visible_choices()
             .into_iter()
             .filter_map(|choice| match &choice.kind {
-                ChoiceKind::Agent { target } => Some(target.agent.as_str()),
+                ChoiceKind::Agent { target, .. } => Some(target.agent.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(["review", "reviewer", "main"], addresses.as_slice());
+        assert_eq!(
+            ["review", "reviewer", "audit", "main"],
+            addresses.as_slice()
+        );
     }
 
     #[test]
@@ -782,7 +1152,7 @@ mod tests {
             _ => panic!("expected Agent picker"),
         };
         let (label, detail, _) = choice(&app);
-        assert_eq!("reviewer · Waiting for model · 1 queued", label);
+        assert_eq!("Waiting for model · 1 queued", label);
         assert_eq!(
             "Delegated to tester · request-8 · Admitted: Inspect receipts · Queued: Check retry behavior",
             detail
@@ -795,13 +1165,13 @@ mod tests {
             }))
             .unwrap(),
         ));
-        assert_eq!("reviewer · Streaming reply · 1 queued", choice(&app).0);
+        assert_eq!("Streaming reply · 1 queued", choice(&app).0);
         app.update(Update::WatchReconnecting(
             app.selection(),
             kuku_client::Error::ObservationEnded,
         ));
         let (label, _, problem) = choice(&app);
-        assert_eq!("reviewer · Waiting for model · 1 queued", label);
+        assert_eq!("Waiting for model · 1 queued", label);
         assert_eq!(
             Some("Reconnecting · last observed state"),
             problem.as_deref()
@@ -821,10 +1191,7 @@ mod tests {
             ]),
         );
         load(&mut app, waiting, Vec::new());
-        assert_eq!(
-            "reviewer · Waiting · Question pending · 1 queued",
-            choice(&app).0
-        );
+        assert_eq!("Waiting · Question pending · 1 queued", choice(&app).0);
         assert!(choice(&app).1.contains("Which branch?"));
         assert!(choice(&app).2.is_none());
         assert!(matches!(app.effects.as_slice(), [Job::PendingApprovals(_)]));

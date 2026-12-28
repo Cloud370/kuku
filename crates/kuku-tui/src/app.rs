@@ -370,15 +370,15 @@ impl Pane {
             .cleaning_up
             .then(|| Instant::now() + CLEANUP_REFRESH);
         self.deliveries.snapshot(&snapshot);
-        if self
-            .snapshot
-            .as_ref()
-            .is_none_or(|old| old.agent.admitted_task != snapshot.agent.admitted_task)
-        {
+        if self.snapshot.as_ref().is_none_or(|old| {
+            old.agent.assignment_task != snapshot.agent.assignment_task
+                || old.agent.admitted_task != snapshot.agent.admitted_task
+        }) {
             self.task_excerpt = snapshot
                 .agent
-                .admitted_task
+                .assignment_task
                 .as_deref()
+                .or(snapshot.agent.admitted_task.as_deref())
                 .filter(|_| snapshot.agent.address != DEFAULT_AGENT)
                 .map(crate::markup::excerpt);
         }
@@ -491,7 +491,7 @@ pub(crate) struct App {
     outstanding_checks: usize,
     quit_after_save: bool,
     resolved_workspace: bool,
-    cached: VecDeque<Address>,
+    pub(crate) cached: VecDeque<Address>,
     agent_picker: Option<AgentPickerState>,
     pub(crate) rewind_armed: Option<Instant>,
     pub(crate) wait_for_enter_release: bool,
@@ -751,6 +751,7 @@ impl App {
             .chain(self.pane().cleanup_at)
             .chain(self.questions.countdown_at)
             .chain(self.background.deadline)
+            .chain(self.sidebar.deadline)
             .chain(self.image_countdown_deadline(Instant::now()))
             .chain(
                 self.model_editor
@@ -781,7 +782,14 @@ impl App {
             self.questions.countdown_at = None;
         }
         let jobs = self.tick_jobs(now);
-        self.tick_image_countdown(now) || jobs || countdown || expired || alias_expired || probes
+        let pulse = self.sidebar.tick(now);
+        self.tick_image_countdown(now)
+            || pulse
+            || jobs
+            || countdown
+            || expired
+            || alias_expired
+            || probes
     }
 
     pub(crate) fn update(&mut self, update: Update) {

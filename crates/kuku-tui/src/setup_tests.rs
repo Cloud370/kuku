@@ -196,7 +196,7 @@ async fn minimum_size_renders_the_working_connection_choices() {
 
     state.step = SetupStep::Consent;
     let consent = screen(&settings, &mut state, SetupMode::FirstRun, 60, 20);
-    assert!(consent.contains("F1  Configuration guide"));
+    assert!(consent.contains("Ctrl+P  Configuration guide"));
     assert!(
         consent
             .lines()

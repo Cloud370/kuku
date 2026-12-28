@@ -665,7 +665,7 @@ fn value_summary(value: &Value) -> Line<'static> {
 fn action_change(action: &WorkspaceScriptActionFacts) -> Option<(&str, FileChange)> {
     let path = action.result["path"].as_str()?;
     let change = FileChange::from_result(&action.result, action.truncated)?;
-    (action.status == WorkspaceScriptActionStatus::Ok || change.unconfirmed)
+    (action.status == WorkspaceScriptActionStatus::Ok || change.unconfirmed())
         .then_some((path, change))
 }
 
@@ -779,20 +779,9 @@ fn script_action_output(index: usize, action: &WorkspaceScriptActionFacts) -> Op
     })
 }
 
-fn file_change_view(action: &WorkspaceScriptActionFacts) -> Option<ToolView> {
+pub(super) fn file_change_view(action: &WorkspaceScriptActionFacts) -> Option<ToolView> {
     let (path, change) = action_change(action)?;
-    let summary = if change.unconfirmed {
-        ui().tool_save_pending(change.stats())
-    } else {
-        change.stats()
-    };
-    Some(ToolView {
-        name: format!("{} {}", change.verb(), single_line(path)),
-        invocation: path.to_owned(),
-        summary,
-        format: OutputFormat::Change(change),
-        ..ToolView::default()
-    })
+    Some(change.view(path))
 }
 
 fn is_read_only(facts: &WorkspaceScriptFacts) -> bool {
@@ -970,7 +959,7 @@ fn action_detail(action: &WorkspaceScriptActionFacts) -> Line<'static> {
     line
 }
 
-fn changed_file(action: &WorkspaceScriptActionFacts) -> Option<FileMutationFacts> {
+pub(super) fn changed_file(action: &WorkspaceScriptActionFacts) -> Option<FileMutationFacts> {
     if !matches!(
         action.result["kind"].as_str(),
         Some("file_edit" | "file_write" | "file_remove")

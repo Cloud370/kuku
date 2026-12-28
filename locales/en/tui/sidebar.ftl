@@ -1,6 +1,13 @@
-side-tiny = Make the window wider to show the sidebar.
 side-queue = { $count } queued
 side-pending = { $count } to review
 side-last = Last known status
-side-switch = Cycle Agents
 side-new = Waiting for the first message
+sidebar-usage-speed = Avg. speed
+sidebar-usage-cost = Reported cost
+changes-loaded = Loaded history
+changes-empty = No confirmed writes
+side-team = Agents
+side-changes = Changes
+side-previous = Previous
+side-all = All
+side-menu = Workspace

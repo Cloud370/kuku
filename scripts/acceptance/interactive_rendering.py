@@ -35,7 +35,7 @@ def ui_lab(client):
         with client.terminal(workspace, "lab", "--record", recording) as terminal:
             terminal.request("resize", cols=164, rows=46)
             terminal.resume(prompt)
-            terminal.expect(prompt, also=("Recording", "No jobs in this session"), absent=("New session",))
+            terminal.expect(prompt, also=("Recording", "Agents  Jobs  Changes", "@main"), absent=("New session",))
             opening.tool("write_file", "save-note", path=note.name, content="sample")
             call = client.provider.next("save-note")
             call.tool_result("save-note")
@@ -70,7 +70,7 @@ def ui_lab(client):
     (client.home / "config.toml").write_text("[invalid", encoding="utf-8")
     with client.terminal(workspace, "lab", "--replay", recording, color=True, confirm_permissions=False) as terminal:
         terminal.request("resize", cols=164, rows=46)
-        terminal.expect(first, also=("Replay", prompt, note.name, "No jobs in this session"), absent=(last, draft))
+        terminal.expect(first, also=("Replay", prompt, note.name, "Agents  Jobs  Changes", "@main"), absent=(last, draft))
         terminal.press(" ")
         terminal.press("xyz123\r")
         # Remain on the partial reply past the recorded gap, ignoring normal input.
@@ -505,6 +505,9 @@ def reading_activity_history(client):
 def targeted_delegation(client):
     workspace = client.workspace("work-reply-only")
     prompt = "Delegate a reply-only Markdown sample"
+    title = "文档示例"
+    recipient = f"{title} ▾"
+    identity = f"{title} · @writer"
     task = "Generate a Markdown sample in your reply."
     result = "# Proof of delivery"
     with client.terminal(workspace) as terminal:
@@ -520,7 +523,7 @@ def targeted_delegation(client):
         listing = schemas["list_agents"]
         assert set(listing["properties"]) == {"after", "limit"} and not listing.get("required"), listing
         assert listing["properties"]["limit"]["maximum"] == 32, listing
-        parent, child, request = client.provider.delegate(call, "writer", task, tools=[])
+        parent, child, request = client.provider.delegate(call, "writer", task, title=title, tools=[])
         assert not child.request.get("tools"), "Reply-only delegation exposed tools"
         child_context = json.dumps(child.request["messages"])
         # Shared memory policy stays in the frozen prefix, even with no tools.
@@ -561,21 +564,25 @@ def targeted_delegation(client):
             action = "Open →" if columns == 44 else "Open agent →"
             scene = terminal.expect(action, state="Agent writer")["screen"]
             terminal.click_text(scene, action)
-            back = terminal.expect("writer ▾", state="Proof of delivery", absent=("F2 Back",))["screen"]
-            assert "↳  Subagent writer" in back.splitlines()[1], back
-            writer_heading = next(row for row in back.splitlines() if "writer ▾" in row)
+            back = terminal.expect(recipient, state="Proof of delivery", also=(identity,))["screen"]
+            assert f"↳  Subagent {identity}" in back.splitlines()[1], back
+            writer_heading = next(row for row in back.splitlines() if recipient in row)
             assert is_composer_heading(writer_heading), back
             if columns == 100:
-                terminal.click_text(back, "writer ▾")
-                terminal.expect("Switch Agent", also=("Create Agent",))
+                terminal.click_text(back, recipient)
+                menu = terminal.expect("Switch Agent", also=("Create Agent", "Rename conversation", "/previous"))["screen"]
+                assert "/previous" in menu.partition("Switch Agent")[2]
+                terminal.press(title)
+                filtered = terminal.expect(f"› {identity}", also=("Switch Agent",), absent=("Create Agent",))["screen"]
+                assert "/previous" not in filtered.partition("Switch Agent")[2]
                 terminal.press("\x1b")
-                terminal.expect("writer ▾", absent=("Switch Agent", "F2 Back"))
-            terminal.press("\x1b[1;3D")
+                terminal.expect(recipient, absent=("Switch Agent",))
+            terminal.press("/previous\r")
             main = terminal.expect("main ▾", state="Received the delegated document.")["screen"]
             assert "Agent main" in main.splitlines()[1], main
             main_heading = next(row for row in main.splitlines() if "main ▾" in row)
             assert is_composer_heading(main_heading), main
-            for heading, name in [(main_heading, "main"), (writer_heading, "writer")]:
+            for heading, name in [(main_heading, "main"), (writer_heading, title)]:
                 assert heading.lstrip(" │").startswith((f"Send to {name} ▾", f"To {name} ▾")), heading
         terminal.exit_cleanly()
     client.provider.assert_idle()
@@ -600,7 +607,7 @@ def file_change_cards(client):
             "3 + - Prepared the example.", "5 + - Checked the greeting.",
             '1 - print("Hello")', '1 + print("Welcome")',
         ))["screen"]
-        blank_row = re.compile(r"│ 2 \+ *$", re.MULTILINE)
+        blank_row = re.compile(r"│ 2 \+ *(?:│|$)", re.MULTILINE)
         assert not blank_row.search(screen), screen
         # The short one-line edit has the same compact and expanded text.
         # Expand the write card first so the second click uses an observed
@@ -788,7 +795,7 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         terminal.click_text(display, read_row)
         viewer = terminal.expect("Read saved output", state="S Name", also=(
             f"9–15 / {reference['bytes']} bytes",))["screen"]
-        assert any(line.strip() == "screen" for line in viewer.splitlines()), viewer
+        assert any(line.partition("│")[0].strip() == "screen" for line in viewer.splitlines()), viewer
         assert log not in viewer, viewer
         terminal.press("\x1b")
         display = terminal.expect(read_row, also=("Output · 1 field",), absent=("S Name",))["screen"]
@@ -1069,7 +1076,7 @@ def published_reasoning(client):
         assert hidden not in settled and hidden not in notes
         outside_notes = len(notes.splitlines())
         note_row = next(i for i, row in enumerate(notes.splitlines()) if "Note 5" in row)
-        last_note = max(int(row.rsplit("Note ", 1)[1].strip()) for row in notes.splitlines() if "│ Note " in row)
+        last_note = max(map(int, re.findall(r"│ Note (\d+)", notes)))
         reopened.press(f"\x1b[<65;5;{outside_notes}M")
         scrolled = reopened.expect(f"Note {last_note + 3}", also=("Note 5", "Reading history"), rows=17)["screen"]
         moved = next(i for i, row in enumerate(scrolled.splitlines()) if "Note 5" in row)

@@ -148,6 +148,14 @@ pub enum Action {
     CreateAgent {
         /// Agent-local initial configuration.
         config: Box<AgentConfig>,
+        /// Optional conversation title, independent of the Agent's address and configuration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Change the target Agent's conversation title without changing its address.
+    RenameAgent {
+        /// New title supplied by the user.
+        title: String,
     },
     /// Set a new Agent configuration for a safe execution boundary.
     Configure {
@@ -292,6 +300,10 @@ pub struct ApiError {
 pub struct AgentSummary {
     /// Stable Session-local address.
     pub address: String,
+    /// Conversation title, independent of the current assignment.
+    pub title: Option<String>,
+    /// Exact model ID from the currently effective configuration, when known.
+    pub model: Option<String>,
     /// Durable journal event identity of the Agent's creation.
     pub creation_event_id: u64,
     /// Current execution state.
@@ -304,6 +316,8 @@ pub struct AgentSummary {
     pub pending_inputs: usize,
     /// The incoming request this Agent is handling.
     pub assignment: Option<crate::AgentAssignment>,
+    /// Task excerpt for that request, independent of later inputs.
+    pub assignment_task: Option<String>,
     /// Outstanding delegation request IDs and their recipients.
     #[serde(default)]
     pub pending_delegations: BTreeMap<String, String>,

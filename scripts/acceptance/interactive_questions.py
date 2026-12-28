@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 
 from interactive_fixture import delegate_reviewer, eventually, history
-from interactive_permissions import DOWN, F2
+from interactive_permissions import DOWN
 
 
 def expect_decision(call, question, text, *, default=False):
@@ -37,7 +37,7 @@ def inline_questions(client):
         opening = provider.next(prompt)
         terminal.type(draft)
         provider.ask(opening, "timezone", question, options)
-        terminal.expect("F2 Reply", also=(draft, question))
+        terminal.expect("Tab Reply", also=(draft, question))
         terminal.press("!")
         terminal.expect(draft + "!")
         session = client.session(workspace)
@@ -47,12 +47,12 @@ def inline_questions(client):
         request, = waiting["questions"]
         assert request["options"] == options and request["turn"] == waiting["turn"]
         terminal.request("resize", rows=28, cols=42)
-        terminal.press(F2)
+        terminal.press("\t")
         terminal.expect("Enter reply", also=(question, "客户端"), rows=28)
         terminal.type(answer)
         terminal.press("\x1b")
-        terminal.expect(draft + "!", also=("F2 Reply",))
-        terminal.press(F2)
+        terminal.expect(draft + "!", also=("Tab Reply",))
+        terminal.press("\t")
         terminal.expect(answer, also=("Enter reply",))
         provider.assert_idle(0.15)
         terminal.request("resize", rows=56, cols=120)
@@ -80,7 +80,7 @@ def inline_questions(client):
     with client.terminal(workspace) as terminal:
         terminal.request("resize", rows=56, cols=120)
         terminal.resume(prompt)
-        screen = terminal.expect(final, also=(answer, "Answer"), absent=("F2 Reply", "Turn 2"))["screen"]
+        screen = terminal.expect(final, also=(answer, "Answer"), absent=("Tab Reply", "Turn 2"))["screen"]
         assert screen.count(answer) == 1, screen
         # Reusing a command ID requires the original input channel as well as the answer.
         assert reply(client, workspace, session, request, decision["command_id"], answer).status == 409
@@ -118,35 +118,54 @@ def delegated_questions(client):
         provider.next("language").expect_tool_output("language", "pending").tool("read_file", "build", path="build.txt")
         provider.next("build").expect_tool_output("build", "build 417").text(result)
         returned = provider.delegation_result("reviewer", delegation, result)
-        provider.ask(returned, "format", "Which format?", ["JSON", "CSV"])
         session = client.session(workspace)
         child_state = client.snapshot(workspace, session, "reviewer")
         optional, = child_state["questions"]
         assert child_state["status"] == "idle" and optional["deadline_ms"] is None
+
+        # The parent's approval and the reviewer's question have separate targets.
+        terminal.press("/permissions ask\r")
+        terminal.expect("Permissions · Ask")
+        returned.tool("write_file", "save-build", path="report.txt", content=result)
+        terminal.expect("Tool approvals (1) · Tab Review", also=("Shift+Tab Reply",))
+        terminal.press("\x1b[Z")
+        terminal.expect("Enter reply", also=("Next report language?", "reviewer", "English"))
+        terminal.press("\x1b")
+        terminal.expect("Shift+Tab Reply", absent=("Enter reply",))
+        terminal.press("\t")
+        terminal.expect("n  Deny", also=("Tool approval", "report.txt"))
+        terminal.press("n")
+        denied = provider.next("save-build")
+        assert "denied" in denied.tool_result("save-build", error=True)["content"]
+        assert not (workspace / "report.txt").exists()
+        assert client.snapshot(workspace, session, "reviewer")["questions"] == [optional]
+        terminal.press("/permissions full\r")
+        terminal.expect("Permissions · Full access")
+        provider.ask(denied, "format", "Which format?", ["JSON", "CSV"])
         required, = client.snapshot(workspace, session)["questions"]
-        terminal.expect("F2 Reply", also=("Which format?",))
-        terminal.press(F2)
+        terminal.expect("Tab Reply", also=("Which format?",), absent=("Shift+Tab Reply",))
+        terminal.press("\t")
         terminal.expect("Enter reply", also=("CSV",))
         terminal.press("\t")
         terminal.expect("Next report language?", also=("reviewer", "English"))
-        terminal.press("\t")
+        terminal.press("\x1b[Z")
         terminal.expect("Enter reply", also=("CSV",), absent=("English",))
         terminal.press(DOWN + DOWN + "\r")
         continued = provider.next("CSV")
         expect_decision(continued, required, "CSV")
         continued.text("Build 417 delivered.")
-        terminal.expect("Build 417 delivered.", also=("F2 Reply",))
+        terminal.expect("Build 417 delivered.", also=("Tab Reply",))
         terminal.exit_cleanly()
     client.cli(workspace, "server", "restart")
     with client.terminal(workspace) as terminal:
         terminal.resume(prompt)
-        terminal.expect("F2 Reply", also=("reviewer",))
-        terminal.press(F2)
+        terminal.expect("Tab Reply", also=("reviewer",))
+        terminal.press("\t")
         terminal.expect("Next report language?", also=("English",))
         terminal.press("\x1b")
-        terminal.expect("F2 Reply")
+        terminal.expect("Tab Reply")
         provider.assert_idle(0.2)
-        terminal.press(F2)
+        terminal.press("\t")
         terminal.expect("Enter reply")
         terminal.submit("Bilingual")
         awakened = provider.next("Bilingual")
@@ -177,8 +196,8 @@ def question_timeout(client):
         required, = client.snapshot(workspace, session, "reviewer")["questions"]
         original, = client.snapshot(workspace, session)["questions"]
         assert started_ms <= original["deadline_ms"] - 30_000 <= time.time_ns() // 1_000_000
-        terminal.expect("F2 Reply", also=("Question 1/2", "Option 1 in"))
-        terminal.press(F2)
+        terminal.expect("Tab Reply", also=("Question 1/2", "Option 1 in"))
+        terminal.press("\t")
         terminal.expect("Enter reply", also=("omega",))
         terminal.type("late")
         extended = eventually("first typed input to extend the deadline", lambda: next(
@@ -195,13 +214,13 @@ def question_timeout(client):
         default.text("Using the default label.")
         terminal.expect("Closed · draft kept", also=("late-draft",))
         terminal.press("\r")
-        terminal.expect("F2 Reply", absent=("late-draft",))
-        terminal.press(F2)
+        terminal.expect("Tab Reply", absent=("late-draft",))
+        terminal.press("\t")
         terminal.expect("Enter reply", also=("Which name?",))
         terminal.press("\t")
         terminal.expect("Closed · draft kept", also=("late-draft",))
         terminal.press("\x1b")
-        terminal.expect("F2 Reply")
+        terminal.expect("Tab Reply")
         assert reply(client, workspace, session, original, "late", "omega").status == 409
         entries = history(client, workspace, session)
         assumed, = [e for e in entries if e["type"] == "question_defaulted"]

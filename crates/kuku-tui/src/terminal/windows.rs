@@ -377,8 +377,8 @@ fn key_code(code: VirtualKey) -> Option<KeyCode> {
         VirtualKey::PageDown => KeyCode::PageDown,
         VirtualKey::Insert => KeyCode::Insert,
         VirtualKey::Delete => KeyCode::Delete,
-        VirtualKey::Function(number) => KeyCode::F(number),
-        VirtualKey::KeypadBegin
+        VirtualKey::Function(_)
+        | VirtualKey::KeypadBegin
         | VirtualKey::CapsLock
         | VirtualKey::ScrollLock
         | VirtualKey::NumLock

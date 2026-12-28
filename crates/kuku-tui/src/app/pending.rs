@@ -566,6 +566,15 @@ impl App {
                     self.select(address, true, title);
                 }
             }
+            Action::RenameAgent { .. } => {
+                if active {
+                    self.confirmation(ui().app_agent_renamed(address.agent));
+                }
+                if address.session == self.active.session {
+                    self.request_refresh(super::SnapshotRefresh::AfterCommit(ack.receipt.event_id));
+                }
+                return;
+            }
             Action::SetContextLimit { .. } => self.message(ui().receipt_limit()),
             Action::Configure { config } => {
                 let route_changed = self

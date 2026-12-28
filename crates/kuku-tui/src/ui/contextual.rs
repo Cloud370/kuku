@@ -12,15 +12,28 @@ use crate::keys::Shortcut;
 use crate::text::{compact_token_count, shorten};
 use crate::theme::{ACCENT, MUTED, WARNING, emphasis, focused_row};
 
-pub(super) fn label(control: &ContextControl) -> String {
+pub(super) fn tab_hint(app: &App) -> &'static str {
+    if app.guarded_draft() {
+        "›"
+    } else {
+        Shortcut::TAB.label
+    }
+}
+
+pub(super) fn label(app: &App, control: &ContextControl) -> String {
+    if app.guarded_draft() {
+        return action_label(control).to_owned();
+    }
     match control {
         ContextControl::Request { .. } => ui().shell_request_key().into(),
         ContextControl::RepairCredentials { .. } => ui().shell_repair_key().into(),
-        ContextControl::Interrupt { .. } => ui().shell_stop_key().into(),
+        ContextControl::Interrupt { .. } => {
+            format!("{} {}", Shortcut::TAB.label, ui().shell_stop())
+        }
         ContextControl::ReviewJobCleanup { .. }
         | ContextControl::ReviewBlocked { .. }
         | ContextControl::PendingRecovery { .. } => {
-            format!("{} · F2", action_label(control))
+            format!("{} · {}", action_label(control), Shortcut::TAB.label)
         }
         ContextControl::Reconnect { .. } => ui().shell_reconnect_action(Shortcut::RECONNECT.label),
         ContextControl::CacheWarning { .. } => ui().shell_cache_key().into(),
@@ -147,7 +160,7 @@ pub(super) fn render_chip(
     if area.is_empty() {
         return;
     }
-    let text = shorten(&label(control), usize::from(area.width));
+    let text = shorten(&label(app, control), usize::from(area.width));
     let focused = app.pane().contextual_focus.active
         && app.pane().contextual_focus.cursor.as_ref() == Some(control);
     let style = if focused {
@@ -180,7 +193,7 @@ pub(super) fn render_service(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         if remaining == 0 {
             break;
         }
-        let width = u16::try_from(label(&control).width())
+        let width = u16::try_from(label(app, &control).width())
             .unwrap_or(u16::MAX)
             .min(remaining);
         render_chip(

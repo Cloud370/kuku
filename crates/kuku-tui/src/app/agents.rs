@@ -46,6 +46,10 @@ impl AgentActivities {
         self.roster.values()
     }
 
+    pub(super) fn summary(&self, creation: u64) -> Option<&AgentSummary> {
+        self.roster.get(&creation)
+    }
+
     pub(super) fn has_roster(&self) -> bool {
         self.roster_cursor.is_some()
     }
@@ -139,12 +143,15 @@ impl AgentActivities {
                 *id,
                 AgentSummary {
                     address: address.clone(),
+                    title: None,
+                    model: None,
                     creation_event_id: *id,
                     status: AgentStatus::Idle,
                     turn: None,
                     execution_id: None,
                     pending_inputs: 0,
                     assignment: None,
+                    assignment_task: None,
                     pending_delegations: BTreeMap::new(),
                     admitted_task: None,
                     queued_task: None,

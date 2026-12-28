@@ -1,4 +1,4 @@
-use crate::app::{App, KeyboardFocus, Modal};
+use crate::app::{App, KeyboardFocus};
 use crate::contextual::ContextControl;
 use crate::i18n::ui;
 use crate::keys::Shortcut;
@@ -7,12 +7,10 @@ use crossterm::event::KeyEvent;
 
 impl App {
     pub(super) fn contextual_key(&mut self, key: KeyEvent) -> bool {
-        if Shortcut::REPLY.matches(key) {
-            return self.cycle_context_control(false);
-        }
-        let request_focused = self.pane().keyboard_focus == KeyboardFocus::Request;
-        if (self.pane().contextual_focus.active || request_focused)
-            && let Some(offset) = Shortcut::tab_offset(key)
+        if let Some(offset) = Shortcut::tab_offset(key)
+            && (self.composer_focused()
+                || self.pane().contextual_focus.active
+                || self.pane().keyboard_focus == KeyboardFocus::Request)
         {
             return self.cycle_context_control(offset < 0);
         }
@@ -43,6 +41,10 @@ impl App {
             self.problem(ui().actions_stale());
             return false;
         }
+        self.focus_current_control(control)
+    }
+
+    fn focus_current_control(&mut self, control: ContextControl) -> bool {
         if let ContextControl::Request { target, request_id } = &control {
             if !self.activate_request_id(target.clone(), request_id.clone()) {
                 return false;
@@ -63,25 +65,36 @@ impl App {
     }
 
     fn cycle_context_control(&mut self, reverse: bool) -> bool {
-        let controls = self.contextual_controls();
-        if controls.is_empty() {
-            let focus = &mut self.pane_mut().contextual_focus;
-            focus.cursor = None;
-            focus.active = false;
+        let from_composer = self.composer_focused();
+        // A guarded draft promises Tab then Enter to send. Let the composer
+        // consume that Tab before any request or run control can take Enter.
+        if !reverse && self.guarded_draft() {
             return false;
         }
-        // Preserve a draft when F2 leaves an editor. Don't reopen that same
-        // request or reset a permission choice when there is nowhere to cycle.
-        let question_open = self.question_prompt().is_some();
-        if question_open && let Some(Modal::Prompt(prompt)) = self.modal.take() {
-            self.save_question_draft(prompt);
-        }
-        if matches!(controls.as_slice(), [ContextControl::Request { .. }])
-            && (question_open || self.pane().focused_permission_id().is_some())
+        let controls = self.contextual_controls();
+        // Session approvals can also belong to peers and detached jobs.
+        if !self.pane().contextual_focus.active
+            && (!reverse || controls.is_empty())
+            && self.open_approvals()
         {
             return true;
         }
-        let current = self.pane().contextual_focus.cursor.as_ref();
+        if controls.is_empty() {
+            let focus = &mut self.pane_mut().contextual_focus;
+            focus.cursor = None;
+            return std::mem::take(&mut focus.active);
+        }
+        if matches!(controls.as_slice(), [ContextControl::Request { .. }])
+            && self.pane().focused_permission_id().is_some()
+        {
+            return true;
+        }
+        let current = self
+            .pane()
+            .contextual_focus
+            .cursor
+            .as_ref()
+            .filter(|_| !from_composer);
         let index = current
             .and_then(|current| controls.iter().position(|control| control == current))
             .map_or_else(
@@ -94,7 +107,8 @@ impl App {
                     }
                 },
             );
-        self.focus_context_control(controls[index].clone())
+        self.focus_current_control(controls[index].clone());
+        true
     }
 
     pub(super) fn activate_context_control(&mut self) {
@@ -246,7 +260,7 @@ mod tests {
         app.connection_problem = Some("kuku service offline".into());
         app.pane_mut().draft.insert("unsent");
         app.key(KeyEvent::new(
-            crossterm::event::KeyCode::F(2),
+            crossterm::event::KeyCode::Tab,
             KeyModifiers::NONE,
         ));
         app.key(KeyEvent::new(
@@ -259,10 +273,10 @@ mod tests {
     }
 
     #[test]
-    fn idle_f2_leaves_the_draft_and_focus_alone() {
+    fn idle_back_tab_leaves_the_draft_and_focus_alone() {
         let mut app = crate::interaction::tests::connected_app();
         app.pane_mut().draft.insert("unsent draft");
-        crate::interaction::tests::press(&mut app, crossterm::event::KeyCode::F(2));
+        crate::interaction::tests::press(&mut app, crossterm::event::KeyCode::BackTab);
         assert!(app.composer_focused() && app.pane().contextual_focus.cursor.is_none());
         assert!(app.modal.is_none() && app.notice.is_none() && app.effects.is_empty());
         assert_eq!("unsent draft", app.pane().draft.text());

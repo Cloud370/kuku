@@ -6,10 +6,9 @@ from unittest.mock import MagicMock, Mock, patch
 
 from interactive import wait_restart_and_recover_crash
 from interactive_composer import choose_agent_entry
-from interactive_fixture import InstalledClient, ProviderCall, Terminal, TOOL_OUTPUT, run_cases
 from interactive_fixture import (
-    page_up_after_rendered_resize, rendered_running_transcript,
-    wait_for_resized_transcript,
+    InstalledClient, Provider, ProviderCall, Response, Terminal, TOOL_OUTPUT, json_response,
+    page_up_after_rendered_resize, rendered_running_transcript, run_cases, wait_for_resized_transcript,
 )
 from interactive_intent import assistant_lines
 from interactive_rendering import (
@@ -26,6 +25,7 @@ class AcceptanceCaseTests(unittest.TestCase):
     def test_subagent_on_sidebar_does_not_start_the_composer(self):
         from interactive_fixture import is_composer_heading
         self.assertFalse(is_composer_heading(" " * 97 + "│   ↳ @reviewer"))
+        self.assertFalse(is_composer_heading(" " * 97 + "│    ✓ 代码审查         @reviewer"))
         self.assertTrue(is_composer_heading(" " * 32 + "│  Send to writer ▾  ✓  Finished"))
         self.assertTrue(is_composer_heading("   │ ↳  Reading"))
         self.assertTrue(is_composer_heading("   │ Send to reviewer ▾  ✓  Finished"))
@@ -124,6 +124,36 @@ class AcceptanceCaseTests(unittest.TestCase):
 
 
 class ProviderToolResultTests(unittest.TestCase):
+    def test_gateway_gets_the_original_body_and_only_protocol_headers(self):
+        provider = Provider()
+        provider.gateway = "http://127.0.0.1:1234"
+        body = b'{"messages": [], "stream":true}'
+        protocol = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+        headers = {**protocol, "Authorization": "Bearer secret", "x-api-key": "secret"}
+        generated = Response(200, b"unaltered stream", "text/event-stream")
+        with (
+            patch.object(provider.calls, "put", lambda call: call.tool("read_file", "read", path="seed")),
+            patch("interactive_fixture.local_request", side_effect=[json_response({}), generated, json_response({})]) as send,
+        ):
+            self.assertIs(provider.dispatch("POST", "/v1/messages", headers, body), generated)
+        register, request, reset = send.call_args_list
+        fixture, = json.loads(register.kwargs["body"])["fixtures"]
+        self.assertEqual(fixture["response"]["blocks"], [
+            {"type": "toolCall", "name": "read_file", "id": "read", "arguments": {"path": "seed"}},
+        ])
+        self.assertEqual(request.args, (provider.gateway, "POST", "/v1/messages"))
+        self.assertEqual(request.kwargs, {"body": body, "headers": protocol})
+        self.assertEqual(reset.args, (provider.gateway, "POST", "/__aimock/reset"))
+
+    def test_gateway_failure_resets_the_fixture_and_propagates(self):
+        provider = Provider()
+        provider.gateway = "http://127.0.0.1:1234"
+        with patch("interactive_fixture.local_request",
+                   side_effect=[json_response({}), ConnectionError, json_response({})]) as send:
+            with self.assertRaises(ConnectionError):
+                provider.generate(b"{}", {}, {})
+        self.assertEqual(send.call_args.args, (provider.gateway, "POST", "/__aimock/reset"))
+
     def call(self, result):
         body = json.dumps({"messages": [{"role": "user", "content": [result]}]})
         return ProviderCall(body, None, 1)

@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent};
 
 use super::{App, Job, Modal, PromptKind, Shortcut};
 use crate::menu::{ChoiceKind, PickerKind};
@@ -6,9 +6,6 @@ use crate::menu::{ChoiceKind, PickerKind};
 impl App {
     pub(super) fn key(&mut self, key: KeyEvent) {
         if !Shortcut::accepts_event(key) {
-            return;
-        }
-        if self.sidebar_key(key) {
             return;
         }
         if matches!(self.modal, Some(Modal::Jobs)) {
@@ -21,36 +18,6 @@ impl App {
         }
         if self.modal.is_none() && self.pane().transcript.browsing_edits() {
             self.message_edit_navigation_key(key);
-            return;
-        }
-        if self.modal.is_none() && key.kind == KeyEventKind::Press && Shortcut::JOBS.matches(key) {
-            self.open_jobs();
-            return;
-        }
-        if self.modal.is_none() && Shortcut::MEMORY.matches(key) && key.kind == KeyEventKind::Press
-        {
-            self.open_memory();
-            return;
-        }
-        if self.modal.is_none()
-            && Shortcut::PERMISSIONS.matches(key)
-            && key.kind == KeyEventKind::Press
-        {
-            self.open_permissions();
-            return;
-        }
-        if self.modal.is_none()
-            && Shortcut::QUESTIONS.matches(key)
-            && key.kind == KeyEventKind::Press
-            && self.first_question()
-        {
-            return;
-        }
-        if self.modal.is_none()
-            && Shortcut::REPLY.matches(key)
-            && key.kind == KeyEventKind::Press
-            && self.open_approvals()
-        {
             return;
         }
         if matches!(self.modal, Some(Modal::SendRouteConfirmation(_)))
@@ -72,7 +39,6 @@ impl App {
             self.modal_selection.cancel_drag();
         } else if !(self.opens_command_menu(key)
             || Shortcut::ACTIONS.matches(key)
-            || Shortcut::ACTIONS_ALIAS.matches(key)
             || Shortcut::CYCLE_THINKING.matches(key)
             || (Shortcut::ENTER.matches(key) || Shortcut::NEXT_TURN.matches(key))
                 && self.bare_exit_draft())
@@ -225,6 +191,9 @@ impl App {
         } else if let Some(Modal::Prompt(prompt)) = &mut self.modal {
             if matches!(&prompt.kind, PromptKind::WithdrawAgentInput { .. }) {
                 return;
+            } else if matches!(prompt.kind, PromptKind::AgentTitle { .. }) {
+                // Keep line breaks visible so an invalid paste cannot silently rename an Agent.
+                prompt.editor.insert(text);
             } else if prompt.kind.multiline() {
                 prompt.editor.insert(text);
                 self.question_edited();

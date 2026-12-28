@@ -318,7 +318,7 @@ impl MemoryPanel {
 
     fn choose(&mut self, key: char) {
         self.view = match (key, self.item(self.selected)) {
-            // Both actions target the workspace pinned when F4 opened. They
+            // Both actions target the workspace pinned when the panel opened. They
             // need no document contents, so accept the next key immediately.
             ('m', _) if !self.documents_failed() => View::Mode(
                 MODES
@@ -441,7 +441,8 @@ impl App {
         let Some(Modal::Memory(panel)) = &mut self.modal else {
             return;
         };
-        if Shortcut::MEMORY.matches(key)
+        if matches!(key.code, KeyCode::Char('r' | 'R'))
+            && super::is_text(key)
             && key.kind == KeyEventKind::Press
             && matches!(panel.view, View::Browse)
         {

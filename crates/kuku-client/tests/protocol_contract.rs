@@ -338,6 +338,40 @@ fn shared_protocol_preserves_the_command_id_for_each_queue_transition() {
 }
 
 #[test]
+fn agent_titles_are_independent_of_configuration_and_tasks() {
+    for title in [None, Some("发布前检查".to_owned())] {
+        let create = Action::CreateAgent {
+            config: Box::default(),
+            title: title.clone(),
+        };
+        let wire = serde_json::to_value(&create).unwrap();
+        assert_eq!("create_agent", wire["type"]);
+        assert_eq!(title.is_some(), wire.get("title").is_some());
+        assert_eq!(title.as_deref(), wire["title"].as_str());
+        assert!(wire["config"].get("title").is_none());
+        assert_eq!(create, serde_json::from_value(wire).unwrap());
+    }
+    let rename = Action::RenameAgent {
+        title: "测试覆盖".into(),
+    };
+    assert_eq!(
+        json!({"type":"rename_agent","title":"测试覆盖"}),
+        serde_json::to_value(&rename).unwrap()
+    );
+    let summary: kuku_client::AgentSummary = serde_json::from_value(json!({
+        "address":"reviewer","creation_event_id":2,"status":"running","pending_inputs":0,
+        "title":"测试覆盖","model":"review-model",
+        "assignment":{"sender":"main","request":"check-tests"},
+        "assignment_task":"检查测试覆盖率","admitted_task":"关注边界用例"
+    }))
+    .unwrap();
+    assert_eq!(Some("测试覆盖"), summary.title.as_deref());
+    assert_eq!(Some("review-model"), summary.model.as_deref());
+    assert_eq!(Some("检查测试覆盖率"), summary.assignment_task.as_deref());
+    assert_eq!(Some("关注边界用例"), summary.admitted_task.as_deref());
+}
+
+#[test]
 fn optional_and_timed_questions_are_independent_of_agent_status() {
     let summary: kuku_client::AgentSummary = serde_json::from_value(json!({
         "address":"reviewer","creation_event_id":1,"status":"running","turn":9,

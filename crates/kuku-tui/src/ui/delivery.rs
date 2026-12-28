@@ -10,6 +10,7 @@ use crate::app::{App, DeliveryRow, KeyboardFocus, SubmissionStatus};
 use crate::contextual::ContextControl;
 use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap_bounded};
+use crate::selection::RequestAction;
 use crate::text::{shorten, single_line};
 use crate::theme::{ACCENT, ERROR, MUTED, emphasis, focused_row};
 
@@ -24,6 +25,7 @@ pub(super) struct DeliveryView {
 
 pub(super) struct RequestView {
     pub(super) lines: Vec<Line<'static>>,
+    pub(super) buttons: super::RequestButtons,
     pub(super) permission_choices: Option<(usize, Range<usize>, Range<usize>)>,
     pub(super) detail_page_size: usize,
 }
@@ -265,7 +267,11 @@ fn action_title(
     let separator = " · ";
     let focused = app.pane().contextual_focus.active
         && app.pane().contextual_focus.cursor.as_ref() == Some(control);
-    let key = if focused { " · Enter" } else { " · F2" };
+    let key = if focused {
+        Shortcut::ENTER.label
+    } else {
+        super::contextual::tab_hint(app)
+    };
     let fits = |prefix: &str, action: &str| {
         prefix.width() + usize::from(!prefix.is_empty()) * separator.width() + action.width()
             <= width
@@ -295,7 +301,8 @@ fn action_title(
     let start = line.width();
     let end = start + action.width();
     line.push_span(Span::styled(action, style));
-    if end + key.width() <= width {
+    if end + separator.width() + key.width() <= width {
+        line.push_span(Span::styled(separator, emphasis(MUTED)));
         line.push_span(Span::styled(key, emphasis(MUTED)));
     }
     (
@@ -379,9 +386,11 @@ fn message(
 }
 
 pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView {
+    let mut buttons = super::RequestButtons::default();
     if width == 0 || limit == 0 {
         return RequestView {
             lines: Vec::new(),
+            buttons,
             permission_choices: None,
             detail_page_size: 0,
         };
@@ -390,16 +399,36 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
     let Some(request) = app.pane().permission() else {
         return RequestView {
             lines: Vec::new(),
+            buttons,
             permission_choices: None,
             detail_page_size: 0,
         };
     };
-    let title = if focused {
+    let title = if focused || app.guarded_draft() {
         ui().shell_permission(single_line(&request.tool), single_line(&request.risk))
     } else {
         ui().shell_permission_keys(single_line(&request.tool), single_line(&request.risk))
     };
     let choice = app.pane().permission_choice;
+    let deny_prefix = if focused && choice == Some(false) {
+        "› "
+    } else {
+        "  "
+    };
+    let allow_prefix = if focused && choice == Some(true) {
+        "› "
+    } else {
+        "  "
+    };
+    let deny_start = deny_prefix.width();
+    let deny_range = deny_start..deny_start + ui().shell_deny().width();
+    let gap = if deny_range.end + 5 + allow_prefix.width() + ui().shell_allow().width() <= width {
+        "     "
+    } else {
+        " "
+    };
+    let allow_start = deny_range.end + gap.width() + allow_prefix.width();
+    let allow_range = allow_start..allow_start + ui().shell_allow().width();
     let mut lines = vec![Line::styled(
         shorten(&title, width),
         emphasis(crate::theme::WARNING),
@@ -407,7 +436,36 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
     let mut detail_page_size = 0;
     if focused {
         if limit > 2 {
-            lines.push(Line::raw(shorten(ui().shell_choice(), width)));
+            let mut controls = Line::default();
+            let row = lines.len();
+            let (decide, back) =
+                if ui().perm_decide().width() + 3 + ui().ask_back().width() <= width {
+                    (ui().perm_decide(), ui().ask_back())
+                } else {
+                    (ui().perm_apply_short(), ui().setup_back())
+                };
+            let visible = choice.is_none_or(|allow| {
+                let range = if allow { &allow_range } else { &deny_range };
+                range.end <= width
+            });
+            if visible && decide.width() + 3 + back.width() <= width {
+                buttons.push(
+                    &mut controls,
+                    row,
+                    width,
+                    decide,
+                    choice.map(|_| RequestAction::Inline(Shortcut::ENTER, choice)),
+                );
+            }
+            buttons.push(
+                &mut controls,
+                row,
+                width,
+                back,
+                Some(RequestAction::Inline(Shortcut::ESCAPE, choice)),
+            );
+            buttons.push(&mut controls, row, width, ui().shell_choice(), None);
+            lines.push(controls);
         }
         let detail_height = usize::from(limit.saturating_sub(3));
         detail_page_size = detail_height;
@@ -434,20 +492,6 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
     }
     let mut permission_choices = None;
     if limit > 1 {
-        let deny_prefix = if focused && choice == Some(false) {
-            "› "
-        } else {
-            "  "
-        };
-        let allow_prefix = if focused && choice == Some(true) {
-            "› "
-        } else {
-            "  "
-        };
-        let deny_start = deny_prefix.width();
-        let deny_range = deny_start..deny_start + ui().shell_deny().width();
-        let allow_start = deny_range.end + "     ".width() + allow_prefix.width();
-        let allow_range = allow_start..allow_start + ui().shell_allow().width();
         let row = lines.len();
         lines.push(Line::from(vec![
             Span::raw(deny_prefix),
@@ -459,7 +503,7 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
                     Style::default()
                 },
             ),
-            Span::raw("     "),
+            Span::raw(gap),
             Span::raw(allow_prefix),
             Span::styled(
                 ui().shell_allow(),
@@ -474,6 +518,7 @@ pub(super) fn request_lines(app: &App, width: usize, limit: u16) -> RequestView 
     }
     RequestView {
         lines: lines.into_iter().take(limit as usize).collect(),
+        buttons,
         permission_choices,
         detail_page_size,
     }
@@ -485,7 +530,10 @@ pub(super) fn choice_area(
     range: Range<usize>,
 ) -> ratatui::layout::Rect {
     let offset = u16::try_from(range.start).unwrap_or(u16::MAX);
-    if offset >= area.width {
+    if offset >= area.width
+        || range.end > usize::from(area.width)
+        || row >= usize::from(area.height)
+    {
         return ratatui::layout::Rect::ZERO;
     }
     let width = u16::try_from(range.end.saturating_sub(range.start))

@@ -237,7 +237,7 @@ fn question_stays_visible_when_execution_is_hidden_or_the_service_is_offline() {
     );
     let custom = StatusLine::parse("workspace").unwrap();
     let rows = screen(&mut app, &custom, 66, 14);
-    assert!(rows.iter().any(|row| row.contains("F2 Reply")));
+    assert!(rows.iter().any(|row| row.contains("Tab Reply")));
     assert!(rows.iter().any(|row| row.contains("Which test target?")));
     assert_eq!("/workspace", rows.last().unwrap().trim());
 

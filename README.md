@@ -47,7 +47,7 @@ Open a terminal in your project directory and run kuku.
 kuku
 ```
 
-Choose a connection and a model. Type `Inspect the files in this directory` and press Enter. You can also ask `How do I use kuku?` once the model is configured. [Terminal quickstart](docs/en/start/quickstart.md)
+Choose a connection and a model. Type `Inspect the files in this directory` and press Enter. Press `Ctrl+P` for shortcuts, or ask `How do I use kuku?`. [Terminal quickstart](docs/en/start/quickstart.md)
 
 ## Documentation
 

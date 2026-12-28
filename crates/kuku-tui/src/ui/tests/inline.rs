@@ -575,14 +575,14 @@ fn request_card_is_visible_without_focus_and_question_answer_is_scoped_and_stale
     assert_eq!(KeyboardFocus::Composer, app.pane().keyboard_focus);
     assert_eq!("my independent draft", app.pane().draft.text());
     app.effects.clear();
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
         if matches!(&prompt.kind, PromptKind::Question { request, .. } if request.id == "q-1")
             && prompt.editor.text() == "answer draft"));
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(app.modal.is_none());
     assert!(!app.pane().contextual_focus.active);
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
         if prompt.editor.text() == "answer draft"));
     let replacement_question = json!({
@@ -655,7 +655,7 @@ fn reconnect_shortcut_survives_permission_request_focus_without_answering_it() {
     });
     let permission_state = snapshot(&app, "waiting", json!(null), permission);
     load(&mut app, permission_state);
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert_eq!(KeyboardFocus::Request, app.pane().keyboard_focus);
     key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(!app.pane().contextual_focus.active);
@@ -685,7 +685,7 @@ fn question_reply_restores_composer_after_request_clears() {
     load(&mut app, waiting);
     app.effects.clear();
     app.pane_mut().draft.insert("existing draft");
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     if let Some(Modal::Prompt(prompt)) = &mut app.modal {
         prompt.editor.set_text("run workspace tests".into());
@@ -719,7 +719,7 @@ fn repeated_enter_after_question_reply_cannot_submit_the_main_draft() {
         );
         load(&mut app, waiting);
         event(&mut app, Event::Paste("independent".into()));
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         event(&mut app, Event::Paste("workspace".into()));
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(
@@ -765,7 +765,7 @@ fn question_reply_is_single_pending_action_and_acknowledgement_invalidates_snaps
     let waiting = snapshot(&app, "waiting", question, json!(null));
     load(&mut app, waiting.clone());
     app.pane_mut().draft.insert("independent draft");
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     let Some(Modal::Prompt(prompt)) = &mut app.modal else {
         panic!("question prompt expected");
     };
@@ -777,7 +777,7 @@ fn question_reply_is_single_pending_action_and_acknowledgement_invalidates_snaps
         if request_id == "q-ack" && text == "workspace tests")
     );
     app.effects.clear();
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
     assert!(app.modal.is_none());
     assert!(app.effects.is_empty());
 
@@ -809,9 +809,16 @@ fn question_reply_is_single_pending_action_and_acknowledgement_invalidates_snaps
     app.update(Update::Refreshed(app.selection(), Ok(waiting)));
     assert!(app.open_questions().next().is_none());
     app.effects.clear();
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
     assert!(app.modal.is_none() && app.effects.is_empty());
     assert_eq!("independent draft", app.pane().draft.text());
+}
+
+fn tab_to_question_after_enter(app: &mut App) {
+    assert!(app.wait_for_enter_release);
+    key(app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(!app.wait_for_enter_release && app.composer_focused() && app.modal.is_none());
+    key(app, KeyCode::Tab, KeyModifiers::NONE);
 }
 
 #[test]
@@ -824,7 +831,7 @@ fn returning_to_cached_question_requires_a_fresh_snapshot_even_without_peer_comm
     let waiting = snapshot(&app, "waiting", question, json!(null));
     load(&mut app, waiting.clone());
     app.pane_mut().draft.insert("independent draft");
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     let Some(Modal::Prompt(prompt)) = &mut app.modal else {
         panic!("question prompt expected");
     };
@@ -862,7 +869,7 @@ fn returning_to_cached_question_requires_a_fresh_snapshot_even_without_peer_comm
     let mut fresh = waiting;
     fresh.cursor = 54;
     load(&mut app, fresh);
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    tab_to_question_after_enter(&mut app);
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
         if prompt.editor.text() == "unsent answer"));
 }
@@ -883,8 +890,9 @@ fn settled_approval_modal_cannot_change_mode_or_reply_from_a_lagging_list() {
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list.clone())));
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+    assert!(screen(&mut app, 84, 22).contains("Trust this workspace"));
     // Trigger a list refresh which can complete with the still-pending view.
     app.update(Update::Observation(
         app.selection(),
@@ -924,8 +932,9 @@ fn approval_reply_pending_and_acknowledged_are_not_reusable() {
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list)));
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+    assert!(screen(&mut app, 84, 22).contains("y  Allow once"));
     key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     let command = saved_input(&app);
     assert!(
@@ -982,8 +991,9 @@ fn with_peer_approval() -> App {
 fn repeated_enter_after_peer_approval_cannot_submit_the_main_draft() {
     let mut app = with_peer_approval();
     event(&mut app, Event::Paste("independent".into()));
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+    assert!(screen(&mut app, 84, 22).contains("y  Allow once"));
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let command = saved_input(&app);
     assert_eq!(command.target.agent, "worker");
@@ -1004,8 +1014,9 @@ fn repeated_enter_after_peer_approval_cannot_submit_the_main_draft() {
 #[test]
 fn peer_commit_invalidates_approval_and_deferred_full_reply_before_refresh() {
     let mut app = with_peer_approval();
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+    assert!(screen(&mut app, 84, 22).contains("Trust this workspace"));
     app.effects.clear();
     key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
     let ticket = app
@@ -1059,7 +1070,7 @@ fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
         load(&mut app, state.clone());
         app.effects.clear();
         app.pane_mut().draft.insert("main draft");
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         let Some(Modal::Prompt(prompt)) = &mut app.modal else {
             panic!("question editor expected")
         };
@@ -1130,7 +1141,7 @@ fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
         fresh.cursor = 54;
         app.update(Update::Refreshed(app.selection(), Ok(fresh)));
         assert_eq!(app.open_questions().next().unwrap().id, "q-2");
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        tab_to_question_after_enter(&mut app);
         assert!(matches!(&app.modal, Some(Modal::Prompt(prompt))
             if matches!(&prompt.kind, PromptKind::Question { request, .. } if request.id == "q-2")
                 && prompt.editor.text().is_empty()));
@@ -1150,7 +1161,7 @@ fn unrelated_permission_and_peer_question_commits_do_not_invalidate_pending_answ
         json!(null),
     );
     load(&mut app, state);
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     let Some(Modal::Prompt(prompt)) = &mut app.modal else {
         panic!("question editor expected")
     };
@@ -1195,7 +1206,7 @@ fn retained_question_in_non_answerable_snapshot_never_submits() {
         });
         let state = snapshot(&app, "running", question.clone(), json!(null));
         load(&mut app, state);
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         let Some(Modal::Prompt(prompt)) = &mut app.modal else {
             panic!("question prompt expected while running")
         };
@@ -1219,7 +1230,7 @@ fn retained_question_in_non_answerable_snapshot_never_submits() {
                 .text(),
             "pending answer"
         );
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert!(screen(&mut app, 74, 18).contains("Closed · draft kept"));
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
@@ -1243,7 +1254,7 @@ fn peer_question_settlement_invalidates_cached_pane_before_switch_back_refresh()
     );
     load(&mut app, state);
     app.pane_mut().draft.insert("main draft");
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     let Some(Modal::Prompt(prompt)) = &mut app.modal else {
         panic!("question prompt expected")
     };
@@ -1291,7 +1302,7 @@ fn peer_question_settlement_invalidates_cached_pane_before_switch_back_refresh()
         "pending answer"
     );
     assert_eq!(app.pane().draft.text(), "main draft");
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    tab_to_question_after_enter(&mut app);
     let checking = screen(&mut app, 74, 18);
     assert!(
         checking.contains("Checking status") && checking.contains("pending answer"),
@@ -1313,7 +1324,7 @@ fn question_reply_is_rejected_after_switching_panes() {
     let state = snapshot(&app, "waiting", question, json!(null));
     load(&mut app, state);
     app.pane_mut().draft.insert("keep this draft");
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     if let Some(Modal::Prompt(prompt)) = &mut app.modal {
         prompt.editor.set_text("workspace tests".into());
@@ -1370,7 +1381,7 @@ fn permission_click_keeps_its_decision_before_and_after_approvals_load() {
             click(&mut app, buffer, super::text_position(buffer, label));
             if open_after_click {
                 approvals(&mut app);
-                key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+                key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
             }
             assert_eq!(
                 matches!(app.modal, Some(Modal::Approvals(_))),
@@ -1406,7 +1417,7 @@ fn permission_card_requires_an_explicit_choice_and_stale_requests_do_not_reply()
     app.pane_mut().draft.insert("keep this draft");
     let view = screen(&mut app, 84, 22);
     assert!(view.contains("Permission") && view.contains("Change app.rs"));
-    assert!(view.contains("F2 focus") && view.contains("Enter decide"));
+    assert!(view.contains("Tab focus") && view.contains("Enter decide"));
     assert!(view.contains("Deny") && view.contains("Allow once"));
     assert!(app.composer_focused());
 
@@ -1432,7 +1443,7 @@ fn permission_card_requires_an_explicit_choice_and_stale_requests_do_not_reply()
     assert_eq!("keep this drafty", app.pane().draft.text());
 
     app.effects.clear();
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert_eq!(KeyboardFocus::Composer, app.pane().keyboard_focus);
     assert!(app.effects.is_empty());
@@ -1448,7 +1459,8 @@ fn permission_card_requires_an_explicit_choice_and_stale_requests_do_not_reply()
 
     let deny_state = snapshot(&deny, "waiting", json!(null), permission.clone());
     load(&mut deny, deny_state);
-    key(&mut deny, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut deny, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(screen(&mut deny, 84, 22).contains("Deny"));
     key(&mut deny, KeyCode::Left, KeyModifiers::NONE);
     assert_eq!(Some(false), deny.pane().permission_choice);
     key(&mut deny, KeyCode::Enter, KeyModifiers::NONE);
@@ -1458,7 +1470,7 @@ fn permission_card_requires_an_explicit_choice_and_stale_requests_do_not_reply()
     let mut stale = super::app();
     let state = snapshot(&stale, "waiting", json!(null), permission);
     load(&mut stale, state);
-    key(&mut stale, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut stale, KeyCode::Tab, KeyModifiers::NONE);
     let no_request = snapshot(&stale, "waiting", json!(null), json!(null));
     stale.pane_mut().snapshot = Some(no_request);
     stale.effects.clear();
@@ -1478,7 +1490,7 @@ fn short_permission_details_scroll_reaches_the_end_and_clamps() {
     });
     let state = snapshot(&app, "waiting", json!(null), permission);
     load(&mut app, state);
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     let mut view = screen(&mut app, 48, 12);
     let page = app.pane().request_detail_page_size;
     assert!(
@@ -1555,6 +1567,18 @@ fn help_overlay_is_inert_on_mouse_and_fits_narrow_terminals() {
     key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
     let regular = screen(&mut app, 90, 24);
     assert!(regular.contains("Help and shortcuts") && regular.contains("Alt+Enter"));
+    for entry in [
+        "Tab",
+        "Shift+Tab",
+        "/permissions",
+        "/memory",
+        "/jobs",
+        "/agents",
+        "/sidebar",
+        "Ctrl+P",
+    ] {
+        assert!(regular.contains(entry), "missing {entry} in {regular}");
+    }
     assert!(regular.contains("Back or interrupt work"));
     assert!(regular.contains("How do I use kuku?") && regular.contains("kuku-docs"));
     assert!(!regular.contains("/queue"));
@@ -1647,7 +1671,7 @@ fn questions_switch_across_agents_and_preserve_both_cursors_without_redirecting_
         view.contains("Question 1/2 · reviewer · Decision required") && view.contains("abc"),
         "{view}"
     );
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     let view = screen(&mut app, 28, 17);
     assert!(
         view.contains("reviewer") && view.replace(' ', "").contains("客户端"),
@@ -1672,7 +1696,7 @@ fn questions_switch_across_agents_and_preserve_both_cursors_without_redirecting_
         if request_id == "old" && text == "All tests")
     );
     app.effects.clear();
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
     key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let command = saved_input(&app);
@@ -1700,14 +1724,14 @@ fn question_extension_is_once_on_edit_and_default_preserves_the_unsent_draft() {
     );
     load(&mut app, state.clone());
     app.effects.clear();
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(screen(&mut app, 100, 20).contains("Option 1 in"));
     assert!(app.next_deadline().is_some());
     assert!(app.effects.is_empty());
     event(&mut app, Event::Paste("late".into()));
     key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     key(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
     assert_eq!(1, app.effects.iter().filter(|effect| matches!(effect,
         crate::jobs::Job::Save(command) if matches!(&command.action, Action::ExtendQuestion { request_id } if request_id == "timer"))).count());
@@ -1726,7 +1750,7 @@ fn question_extension_is_once_on_edit_and_default_preserves_the_unsent_draft() {
             .iter()
             .any(|effect| matches!(effect, crate::jobs::Job::Save(_)))
     );
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(screen(&mut app, 74, 20).contains("late!?"));
 }
 
@@ -1757,7 +1781,7 @@ fn question_resolutions_never_duplicate_the_queue_or_hide_an_identical_user_mess
 }
 
 #[test]
-fn peer_question_commit_only_closes_that_request_and_approval_keeps_its_own_shortcut() {
+fn peer_question_commit_only_closes_that_request_and_tab_still_reaches_approval() {
     let mut app = app();
     let mut state = snapshot(
         &app,
@@ -1768,6 +1792,13 @@ fn peer_question_commit_only_closes_that_request_and_approval_keeps_its_own_shor
             "risk":"high","summary":"Change app.rs","candidate":"diff","source":"tool"
         }),
     );
+    // The question must remain reachable in one step with other controls visible.
+    state.agent.cache_warning = Some(kuku::session::runtime::CacheWarning {
+        since_turn: 1,
+        latest_percent: 0,
+        read_tokens: 0,
+        input_tokens: 2000,
+    });
     state.agents.push(
         serde_json::from_value(json!({
             "address":"reviewer","creation_event_id":7,"status":"waiting","pending_inputs":0,
@@ -1781,11 +1812,15 @@ fn peer_question_commit_only_closes_that_request_and_approval_keeps_its_own_shor
         .unwrap(),
     );
     load(&mut app, state);
+    app.pane_mut().draft.insert("keep the composer");
     let view = screen(&mut app, 96, 24);
-    assert!(view.contains("Shift+F2 Reply"), "{view}");
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    assert!(view.contains("Shift+Tab Reply"), "{view}");
+    key(&mut app, KeyCode::Tab, KeyModifiers::SHIFT);
+    assert!(app.question_prompt().is_some());
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert_eq!(app.pane().keyboard_focus, KeyboardFocus::Request);
-    key(&mut app, KeyCode::F(2), KeyModifiers::SHIFT);
+    key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
     key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
     event(&mut app, Event::Paste("separate choice".into()));
     app.update(Update::Observation(
@@ -1811,4 +1846,386 @@ fn peer_question_commit_only_closes_that_request_and_approval_keeps_its_own_shor
         if request_id == "q2" && text == "separate choice")
     );
     assert_eq!(app.pane().permission().unwrap().id, "p-1");
+    assert_eq!(app.pane().draft.text(), "keep the composer");
+}
+
+mod mouse {
+    use super::super::{mouse, text_position};
+    use super::*;
+    use crate::jobs::Job;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::buffer::Buffer;
+
+    fn draw(app: &mut App) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(84, 26)).unwrap();
+        terminal
+            .draw(|frame| render(frame, app))
+            .unwrap()
+            .buffer
+            .clone()
+    }
+
+    fn press(app: &mut App, label: &str) {
+        let buffer = draw(app);
+        click(app, &buffer, text_position(&buffer, label));
+    }
+
+    fn waiting(loaded: bool) -> App {
+        let mut app = app();
+        app.permission_mode = Some(kuku_client::PermissionMode::Ask);
+        let request = json!({
+            "id":"p-main", "conversation":"main", "turn":1, "tool_call_id":"write",
+            "tool":"write_file", "risk":"high", "summary":"Change file",
+            "candidate":"start of diff\nchange\n".repeat(15), "source":"permission_mode"
+        });
+        let state = snapshot(&app, "waiting", json!(null), request.clone());
+        load(&mut app, state);
+        if loaded {
+            let list = serde_json::from_value(json!([
+                {"request":{"id":"script:other","conversation":"worker","turn":1,
+                    "tool_call_id":"script","tool":"run_js","risk":"write",
+                    "summary":"Other file","candidate":"path","source":"script"},
+                    "job_id":"job-23","blocks_turn":false},
+                {"request":request,"job_id":null,"blocks_turn":true}
+            ]))
+            .unwrap();
+            app.update(Update::PendingApprovals(app.selection(), Ok(list)));
+        }
+        app.pane_mut().draft.insert("main draft");
+        app.effects.clear();
+        app
+    }
+
+    #[test]
+    fn mouse_approval_selects_then_applies_only_the_rendered_decision() {
+        for allow in [true, false] {
+            let mut app = waiting(true);
+            press(&mut app, "Allow once");
+            assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+            assert!(screen(&mut app, 84, 26).contains("Change file"));
+            if !allow {
+                press(&mut app, "n  Deny");
+            }
+            let buffer = draw(&mut app);
+            let point = text_position(&buffer, "Enter Apply");
+            let left = MouseButton::Left;
+            app.event(
+                mouse(MouseEventKind::Down(left), point, KeyModifiers::NONE),
+                &buffer,
+            );
+            assert!(app.effects.is_empty());
+            let buffer = draw(&mut app);
+            app.event(
+                mouse(MouseEventKind::Up(left), point, KeyModifiers::NONE),
+                &buffer,
+            );
+            app.event(
+                mouse(MouseEventKind::Up(left), point, KeyModifiers::NONE),
+                &buffer,
+            );
+            assert!(app.modal.is_none());
+            assert!(matches!(app.effects.as_slice(), [Job::Save(command)]
+                if command.target.agent == "main" && matches!(&command.action,
+                    Action::ReplyPermission { request_id, allow: value } if request_id == "p-main" && *value == allow)));
+            assert_eq!(app.pane().draft.text(), "main draft");
+        }
+    }
+
+    #[test]
+    fn mouse_narrow_approval_confirms_only_after_a_choice_is_visible() {
+        let mut app = waiting(true);
+        press(&mut app, "Allow once");
+        let mut narrow = Terminal::new(TestBackend::new(26, 18)).unwrap();
+        let buffer = narrow.draw(|frame| render(frame, &mut app)).unwrap().buffer;
+        let point = text_position(buffer, "Apply");
+        let left = MouseButton::Left;
+        app.event(
+            mouse(MouseEventKind::Down(left), point, KeyModifiers::NONE),
+            buffer,
+        );
+        let mut tiny = Terminal::new(TestBackend::new(12, 12)).unwrap();
+        let buffer = tiny.draw(|frame| render(frame, &mut app)).unwrap().buffer;
+        app.event(
+            mouse(MouseEventKind::Up(left), point, KeyModifiers::NONE),
+            buffer,
+        );
+        assert!(app.effects.is_empty());
+        let buffer = narrow.draw(|frame| render(frame, &mut app)).unwrap().buffer;
+        click(&mut app, buffer, text_position(buffer, "Apply"));
+        assert!(
+            matches!(saved_input(&app).action, Action::ReplyPermission { request_id, allow: true } if request_id == "p-main")
+        );
+    }
+
+    #[test]
+    fn clipped_inline_allow_cannot_be_applied_but_back_still_works() {
+        for width in 12..=19 {
+            let mut app = waiting(false);
+            press(&mut app, "Allow once");
+            let mut terminal = Terminal::new(TestBackend::new(width, 22)).unwrap();
+            let buffer = terminal
+                .draw(|frame| render(frame, &mut app))
+                .unwrap()
+                .buffer;
+            if width == 19 {
+                click(&mut app, buffer, text_position(buffer, "Apply"));
+                assert!(matches!(saved_input(&app).action,
+                    Action::ReplyPermission { request_id, allow: true } if request_id == "p-main"));
+                continue;
+            }
+            assert!(app.permission_choice_areas[1].is_empty());
+            assert!(!super::super::buffer_rows(buffer).any(|row| row.contains("Apply")));
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.effects.is_empty());
+            assert_eq!(app.pane().permission_choice, Some(true));
+            click(&mut app, buffer, text_position(buffer, "Back"));
+            assert!(app.composer_focused());
+            assert!(app.effects.is_empty());
+            assert_eq!(app.pane().draft.text(), "main draft");
+        }
+    }
+
+    #[test]
+    fn resizing_invalidates_approval_before_the_next_draw() {
+        for loaded in [false, true] {
+            let mut app = waiting(loaded);
+            press(&mut app, "Allow once");
+            let buffer = draw(&mut app);
+            app.event(Event::Resize(12, 18), &buffer);
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.effects.is_empty());
+            assert!(!screen(&mut app, 12, 18).contains("Apply"));
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            if loaded {
+                key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+            }
+            assert!(app.effects.is_empty());
+            assert!(screen(&mut app, 84, 26).contains("Allow once"));
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(saved_input(&app).action,
+                Action::ReplyPermission { request_id, allow: true } if request_id == "p-main"));
+        }
+    }
+
+    #[test]
+    fn approval_shortcuts_cannot_apply_clipped_trust_or_a_different_request() {
+        let mut app = waiting(true);
+        press(&mut app, "Allow once");
+        press(&mut app, "Trust this workspace");
+        assert!(!screen(&mut app, 26, 18).contains("Apply"));
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        assert!(app.effects.is_empty());
+        press(&mut app, "Tab Next");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.effects.is_empty());
+        assert!(screen(&mut app, 84, 26).contains("Other file"));
+        // Both keys can arrive before the new highlight has been drawn.
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let command = saved_input(&app);
+        assert_eq!(command.target.agent, "worker");
+        assert!(matches!(command.action,
+            Action::ReplyPermission { request_id, allow: false } if request_id == "script:other"));
+    }
+
+    #[test]
+    fn mouse_inline_approval_and_banner_can_cancel_and_confirm_without_a_list() {
+        let mut app = waiting(false);
+        press(&mut app, "Review authorization");
+        press(&mut app, "Esc back");
+        assert!(app.composer_focused());
+        assert!(app.effects.is_empty());
+        press(&mut app, "Deny");
+        let buffer = draw(&mut app);
+        let point = text_position(&buffer, "Enter decide");
+        app.event(
+            mouse(MouseEventKind::ScrollDown, point, KeyModifiers::NONE),
+            &buffer,
+        );
+        assert!(app.pane().request_scroll > 0);
+        press(&mut app, "Enter decide");
+        assert!(
+            matches!(saved_input(&app).action, Action::ReplyPermission { request_id, allow: false } if request_id == "p-main")
+        );
+        assert_eq!(app.pane().draft.text(), "main draft");
+    }
+
+    #[test]
+    fn mouse_approval_wheel_drag_switch_and_close_never_authorize() {
+        let mut app = waiting(true);
+        assert!(app.open_current_request());
+        let left = MouseButton::Left;
+        for interruption in [MouseEventKind::ScrollDown, MouseEventKind::Drag(left)] {
+            let buffer = draw(&mut app);
+            let point = text_position(&buffer, "Enter Apply");
+            let before = text_position(&buffer, "start of diff").1;
+            app.event(
+                mouse(MouseEventKind::Down(left), point, KeyModifiers::NONE),
+                &buffer,
+            );
+            app.event(
+                mouse(interruption, (point.0 + 2, point.1), KeyModifiers::NONE),
+                &buffer,
+            );
+            let buffer = draw(&mut app);
+            if interruption == MouseEventKind::ScrollDown {
+                assert_ne!(before, text_position(&buffer, "start of diff").1);
+            }
+            app.event(
+                mouse(MouseEventKind::Up(left), point, KeyModifiers::NONE),
+                &buffer,
+            );
+            assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+        }
+        press(&mut app, "Tab Next");
+        assert!(screen(&mut app, 84, 26).contains("Other file"));
+        press(&mut app, "Esc Close");
+        assert!(app.modal.is_none());
+        assert!(
+            !app.effects
+                .iter()
+                .any(|job| matches!(job, Job::Save(_) | Job::WorkspacePermission { .. }))
+        );
+        assert_eq!(app.pane().draft.text(), "main draft");
+    }
+
+    #[test]
+    fn mouse_approval_rechecks_mode_and_peer_settlement_before_release() {
+        for settled in [true, false] {
+            let mut app = with_peer_approval();
+            assert!(!app.open_current_request());
+            press(&mut app, "Tool approvals");
+            press(&mut app, "Trust this workspace");
+            let buffer = draw(&mut app);
+            let point = text_position(&buffer, "Enter Apply");
+            let left = MouseButton::Left;
+            app.event(
+                mouse(MouseEventKind::Down(left), point, KeyModifiers::NONE),
+                &buffer,
+            );
+            if settled {
+                app.update(Update::Observation(
+                    app.selection(),
+                    serde_json::from_value(json!({
+                        "type":"committed", "id":53, "agent":"worker", "kind":"runtime.operation",
+                        "operation":"permission_replied","state_changed":true
+                    }))
+                    .unwrap(),
+                ));
+            } else {
+                app.permission_mode = Some(kuku_client::PermissionMode::ReadOnly);
+            }
+            app.event(
+                mouse(MouseEventKind::Up(left), point, KeyModifiers::NONE),
+                &buffer,
+            );
+            if !settled {
+                key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            }
+            assert!(!app.effects.iter().any(|job| matches!(
+                job,
+                Job::Save(_) | Job::WorkspacePermission { mode: Some(_), .. }
+            )));
+            press(&mut app, "Esc Close");
+            assert!(app.modal.is_none());
+        }
+    }
+
+    #[test]
+    fn mouse_stale_question_keeps_the_answer_without_replying_to_a_replacement() {
+        let mut app = app();
+        let state = snapshot(
+            &app,
+            "waiting",
+            json!({
+                "id":"old","agent":"main","turn":1,"tool_call_id":"ask","text":"Old question?"
+            }),
+            json!(null),
+        );
+        load(&mut app, state);
+        press(&mut app, "Tab Reply");
+        event(&mut app, Event::Paste("answer to the old question".into()));
+        let buffer = draw(&mut app);
+        let point = text_position(&buffer, "Enter reply");
+        let left = MouseButton::Left;
+        app.event(
+            mouse(MouseEventKind::Down(left), point, KeyModifiers::NONE),
+            &buffer,
+        );
+        let mut replacement = snapshot(
+            &app,
+            "waiting",
+            json!({
+                "id":"new","agent":"main","turn":2,"tool_call_id":"ask2","text":"New question?"
+            }),
+            json!(null),
+        );
+        replacement.cursor += 1;
+        app.update(Update::Refreshed(app.selection(), Ok(replacement)));
+        app.effects.clear();
+        // A release may arrive before the next frame.
+        app.event(
+            mouse(MouseEventKind::Up(left), point, KeyModifiers::NONE),
+            &buffer,
+        );
+        assert!(!app.effects.iter().any(|job| matches!(job, Job::Save(_))));
+        assert_eq!(
+            app.questions.drafts[&(app.selection().target, "old".into())]
+                .editor
+                .text(),
+            "answer to the old question"
+        );
+    }
+
+    #[test]
+    fn mouse_questions_preserve_draft_and_submit_text_or_option_to_its_owner() {
+        let mut app = app();
+        let mut state = snapshot(
+            &app,
+            "idle",
+            json!({
+                "id":"mine","agent":"main","turn":1,"tool_call_id":"later","text":"Which local tests?",
+                "if_unanswered":"skip"
+            }),
+            json!(null),
+        );
+        state.agents.push(serde_json::from_value(json!({
+            "address":"reviewer","creation_event_id":7,"status":"waiting","pending_inputs":0,
+            "questions":[{"id":"peer","agent":"reviewer","turn":2,"tool_call_id":"now",
+                "text":"What time?","options":["Tomorrow"],"if_unanswered":"wait","extended":false}]
+        })).unwrap());
+        load(&mut app, state);
+        app.pane_mut().draft.insert("keep composing");
+        app.effects.clear();
+        press(&mut app, "Tab Reply");
+        event(&mut app, Event::Paste("Later".into()));
+        press(&mut app, "ater");
+        event(&mut app, Event::Paste("!".into()));
+        press(&mut app, "Esc back");
+        assert!(app.composer_focused());
+        assert!(app.open_current_request());
+        assert!(screen(&mut app, 84, 26).contains("Which local tests?"));
+        press(&mut app, "Tab switch");
+        assert_eq!(app.question_prompt().unwrap().editor.text(), "L!ater");
+        assert!(app.effects.is_empty());
+        press(&mut app, "Enter reply");
+        let command = saved_input(&app);
+        assert_eq!(command.target.agent, "reviewer");
+        assert!(
+            matches!(command.action, Action::ReplyQuestion { request_id, text } if request_id == "peer" && text == "L!ater")
+        );
+        app.effects.clear();
+        assert!(app.guarded_draft());
+        press(&mut app, "› Reply");
+        press(&mut app, "All tests");
+        assert!(app.effects.is_empty());
+        press(&mut app, "Enter reply");
+        let command = saved_input(&app);
+        assert_eq!(command.target.agent, "main");
+        assert!(
+            matches!(command.action, Action::ReplyQuestion { request_id, text } if request_id == "mine" && text == "All tests")
+        );
+        assert_eq!(app.pane().draft.text(), "keep composing");
+    }
 }

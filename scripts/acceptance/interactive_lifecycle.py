@@ -160,7 +160,7 @@ def host_jobs(client):
         terminal.press("\x1b[A\r")
         terminal.expect("已保存界面语言", also=(draft,))
         terminal.request("resize", rows=18, cols=72)
-        terminal.press("\x1b[15~")
+        terminal.press("\x10/jobs\r")
         terminal.expect("后台任务", also=("运行中", "@audit", TOOL_PROGRAM, draft))
         assert cursor() == before, "Host operations changed the committed Session"
         client.provider.assert_idle()
@@ -178,7 +178,7 @@ def host_jobs(client):
         terminal.expect("One verified report.", also=(draft,))
         terminal.exit_cleanly("\x03\x03")
     with client.terminal(workspace) as terminal:
-        terminal.expect("新会话", also=("全部 Agent",))
+        terminal.expect("新会话", also=("成员  Jobs  变更", "等待第一条消息"))
         terminal.exit_cleanly()
     client.provider.assert_idle()
     print("Cross-Agent jobs, mouse, focus, zoom, narrow layout and language preview/reopen left both cursors intact.")
@@ -199,7 +199,9 @@ def job_reader(client):
         "time.sleep(max(0, deadline - time.monotonic()))\n", encoding="utf-8")
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
-        screen = terminal.expect("All Agents")["screen"]
+        start = terminal.expect("Agents  Jobs  Changes", also=("+  ×",))["screen"]
+        terminal.click_text(start, "+  ×")
+        screen = terminal.expect("All Agents", also=(" ━━━ ",))["screen"]
 
         handle = " ━━━ "
 
@@ -215,10 +217,15 @@ def job_reader(client):
         eventually("sidebar width changed", lambda: divider(terminal.request("screen")["screen"])[0] == x - 6)
         drag(x, y, 0, 4)
         eventually("sidebar split moved", lambda: divider(terminal.request("screen")["screen"])[1] > y)
-        terminal.press("\x1b[18~")
-        terminal.expect("Agent", absent=(handle,))
-        terminal.press("\x1b[18~")
-        terminal.expect(handle)
+        split = terminal.expect("−  ×", also=(handle,))["screen"]
+        terminal.click_text(split, "−  ×")
+        single = terminal.expect("+  ×", also=("Agent",), absent=(handle,))["screen"]
+        terminal.click_text(single, "+  ×")
+        split = terminal.expect(handle, also=("All Agents",))["screen"]
+        terminal.click_text(split, "×")
+        terminal.expect("New session", absent=(handle, "All Agents"))
+        terminal.press("/sidebar\r")
+        terminal.expect(handle, also=("All Agents",))
         prompt = "Run a streaming report."
         terminal.submit(prompt)
         client.provider.next(prompt).tool("run_command", "stream", program=sys.executable,
@@ -228,7 +235,7 @@ def job_reader(client):
         assert "command" not in receipt
         job = receipt["job_id"]
         terminal.type("preserved draft")
-        terminal.press("\x1b[15~")
+        terminal.press("\x10/jobs\r")
         screen = terminal.expect("record-319", also=("X Cancel job", "stream-output.py", "@main"))["screen"]
         row = next(y for y, line in enumerate(screen.splitlines(), 1) if "record-319" in line)
         terminal.press(f"\x1b[<64;12;{row}M")
@@ -330,9 +337,9 @@ def focus_action(terminal, action):
         before = focused()
         if before and f"▶ {action}" in before:
             return
-        terminal.press("\x1bOQ")
+        terminal.press("\t")
         try:
-            eventually("F2 to focus the next visible action", lambda: (
+            eventually("Tab to focus the next visible action", lambda: (
                 after if (after := focused()) is not None and after != before else None
             ))
         except AssertionError as error:
@@ -378,7 +385,7 @@ def first_run_credential_repair(binary, bridge, directory):
     assert not (fresh / "config.toml").exists()
     with Terminal(bridge, binary, project, zh) as terminal:
         terminal.request("resize", rows=20, cols=60)
-        terminal.expect("模型初始化", also=("配置指南",), absent=("语言 / Language",))
+        terminal.expect("模型初始化", also=("Ctrl+P  配置指南",), absent=("语言 / Language",))
         terminal.press("\x03")
         terminal.expect("/model", also=("等待配置",), absent=("查找并测试模型",))
         terminal.exit_cleanly()
@@ -413,7 +420,7 @@ def first_run_credential_repair(binary, bridge, directory):
             terminal.expect("Paste your API key")
             terminal.press("\x03")
             terminal.expect("New session", also=("/model", "Set up a model"),
-                            absent=("kuku service offline", "F2 Reconnect", "Enter send"))
+                            absent=("kuku service offline", "Reconnect", "Enter send"))
             terminal.press("\x0c")
             terminal.expect_first_model_settings()
             terminal.press("\x1b")
@@ -591,7 +598,7 @@ def shared_model_editor(binary, bridge, directory):
             terminal.request("resize", rows=32, cols=110)
             terminal.expect("› Save and continue", also=("kuku   /   Model setup", "╰", "╯"), rows=32)
             terminal.press("\r")
-            terminal.expect("New session", state="Ready", absent=("Connected", "F2 Restart", "Save and continue", "Model setup"))
+            terminal.expect("New session", state="Ready", absent=("Connected", "Restart local service", "Save and continue", "Model setup"))
             terminal.submit("Use the first saved default")
             first = client.provider.next("Use the first saved default")
             assert first.request["model"] == "beta"
@@ -639,7 +646,7 @@ def shared_model_editor(binary, bridge, directory):
             terminal.press("\x1b[A\r")
             terminal.expect("gamma", state="Model route", also=("delta",))
             terminal.press("\x1b")
-            terminal.expect(draft, absent=("Connected", "F2 Restart", "Model route"))
+            terminal.expect(draft, absent=("Connected", "Restart local service", "Model route"))
             assert len(list((client.home / "credentials").iterdir())) == 1
             catalog = client.request("GET", "/models").as_json()
             connection = endpoint.removeprefix("http://")
@@ -699,7 +706,7 @@ def shared_model_editor(binary, bridge, directory):
                     return False
 
             eventually("a replacement kuku service", replaced_service)
-            terminal.expect(draft, state="Finished", absent=("Connected", "F2 Restart"))
+            terminal.expect(draft, state="Finished", absent=("Connected", "Restart local service"))
             terminal.exit_cleanly("\x03\x03")
         assert ("GET", "/gateway/models") in addresses and ("POST", "/gateway/messages") in addresses
         (client.directory / "review-layout.json").write_text(

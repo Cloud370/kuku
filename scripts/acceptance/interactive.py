@@ -106,7 +106,7 @@ def two_workspaces_and_disconnect(client):
             right.expect("Service status", also=(f"Build {status['version']}", "Local ", "Workspace "))
             right.press("\x1b")
             right.expect("New session", state="Ready", absent=("Service status",))
-            right.press("\x1b[17~")  # Use the full 180 columns for the detailed status line.
+            right.press("/sidebar\r")  # Use the full 180 columns for the detailed status line.
             right.submit("right workspace check")
             client.provider.next("right workspace check").tool(
                 "write_file", "write-right-marker", path="right-marker.txt",
@@ -163,12 +163,12 @@ def two_workspaces_and_disconnect(client):
         assert client.session(other)
 
         left.type(prompt)
-        left.expect("Draft", absent=("Connected", "F2 Restart"))
+        left.expect("Draft", absent=("Connected", "Restart local service"))
         left.press("\r")
         call = client.provider.next(prompt)
-        left.expect("Waiting", absent=("Connected", "F2 Restart"))
+        left.expect("Waiting", absent=("Connected", "Restart local service"))
         client.gated_tool(workspace, call, tool_id)
-        left.expect("Running command", absent=("Connected", "F2 Restart"))
+        left.expect("Running command", absent=("Connected", "Restart local service"))
         session = client.session(workspace)
         assert session != client.session(other)
         stdout, _ = client.cli(workspace, "server", "status")
@@ -203,7 +203,7 @@ def two_workspaces_and_disconnect(client):
         assert screen.count(final) == 1, (
             f"Restored terminal must show one durable response (count={screen.count(final)})\n{screen}"
         )
-        reopened.press("\x1b[17~")  # Inspect all usage fields at full width.
+        reopened.press("/sidebar\r")  # Inspect all usage fields at full width.
         compact = reopened.expect("TPS")["screen"].splitlines()[-1]
         assert "main" in compact and "Context" in compact and "Cache hit 0%" in compact, compact
         for direction in ("in", "out"):
@@ -299,7 +299,7 @@ def configure_statusline(client):
             })
             restored.expect(reply, state="Finished")
             footer(restored, lambda line: "Ctx 92%" in line and "Cache 75%" in line)
-            restored.press("\x1b[17~")  # F6 returns the full width to the transcript.
+            restored.press("/sidebar\r")  # Give the status line the full terminal width.
             footer(restored, lambda line: "Context 178K/193K (92%)" in line and "Cache hit 75%" in line)
             followup = "Measure a second request."
             prefix = "Streaming the next measurement."
@@ -648,7 +648,7 @@ def wait_restart_and_recover_crash(client, workspace, session, title):
         terminal.resume(title)
         terminal.submit(started)
         crashed_call = client.provider.next(started)
-        terminal.expect("Waiting", absent=("Connected", "F2 Restart"))
+        terminal.expect("Waiting", absent=("Connected", "Restart local service"))
         client.kill(restarted)
         terminal.expect("Reconnecting to kuku service", also=("Ctrl+R",))
     crashed_call.text("Uncommitted response after crash")
@@ -1135,7 +1135,7 @@ def skill_real_path(client):
 def project_memory(client):
     workspace = client.workspace("work-memory", permissions="ask")
     provider = client.provider
-    f2, f4, down = "\x1bOQ", "\x1bOS", "\x1b[B"
+    down = "\x1b[B"
     first = "Always include the median in build reports"
     proposal = "Always include the build count"
     rejected = "Always include the oldest build"
@@ -1151,9 +1151,9 @@ def project_memory(client):
         assert any(tool["name"] == "update_memory" for tool in call.request["tools"])
         call.tool("update_memory", call_id, text=note, quote=note)
         if approval:
-            terminal.expect("Tool approvals (1) · F2 Review")
-            terminal.press(f2)
-            terminal.expect("Allow once", also=("Deny", "update_memory", note))
+            terminal.expect("Tool approvals (1) · Tab Review")
+            terminal.press("\t")
+            terminal.expect("y  Allow once", also=("n  Deny", "update_memory", note))
             assert not on_disk(note)
             terminal.press(approval)
         result = provider.next(call_id)
@@ -1166,7 +1166,7 @@ def project_memory(client):
         terminal.expect(f"Processed {call_id}.")
 
     def confirm(terminal, keys, title, *details):
-        terminal.press(f4 + keys)
+        terminal.press("/memory\r" + keys)
         terminal.expect(title, also=("Enter Confirm", *details))
         terminal.press("\r")
 
@@ -1179,16 +1179,16 @@ def project_memory(client):
         terminal.submit("/perm ask")
         terminal.expect("Permissions · Ask")
         update(terminal, "save-note", first, suffix=". Add the maximum today.", approval="y")
-        terminal.expect("Saved · Project · " + first, also=("F4",))
+        terminal.expect("Saved · Project · " + first, also=("Memory · /memory",))
         saved = client.snapshot(workspace, client.session(workspace))["memory"]["updates"][-1]
         origin = saved["change"]["origin"]
         assert origin["agent"] == "main" and "maximum today" in origin["excerpt"]
-        terminal.press(f4)
+        terminal.press("\x10/memory\r")
         terminal.expect("Evidence · main", also=("maximum today", "U Undo"))
         terminal.press("m")
         terminal.expect("Suggest only")
         terminal.press(down + "\r")
-        terminal.expect("F4 Memory", also=("keep my draft", "Suggest only"), absent=("Enter Apply",))
+        terminal.expect("Memory · /memory", also=("keep my draft", "Suggest only"), absent=("Enter Apply",))
         terminal.press("\x03")
         terminal.expect("Processed save-note.", absent=("keep my draft",))
         terminal.submit("/perm full")
@@ -1201,7 +1201,18 @@ def project_memory(client):
         update(terminal, "accept-note", proposal)
         terminal.expect("Suggested · Project · " + proposal)
         assert not on_disk(proposal)
-        confirm(terminal, "a", "Save suggestion", proposal)
+        with client.terminal(workspace) as observer:
+            observer.resume("Always include the branch")
+            observer.expect("Suggested · Project · " + proposal)
+            observer.press("/memory\r")
+            observer.expect("A Accept · D Reject", also=(proposal,))
+            confirm(terminal, "a", "Save suggestion", proposal)
+            observer.expect("R Show latest changes")
+            observer.press("r")
+            observer.expect("U Undo", also=(proposal,), absent=("R Show latest changes", "A Accept"))
+            observer.press("\x1b")
+            observer.expect("Saved · Project · " + proposal, also=("Memory · /memory",), absent=("U Undo",))
+            observer.exit_cleanly()
         terminal.expect("Saved · Project · " + proposal)
         assert on_disk(proposal)
         confirm(terminal, "u", "Undo saved change", proposal)
@@ -1218,10 +1229,10 @@ def project_memory(client):
             proposal, rejected, "maximum today", "Always include the branch"))
         call.text("Compared the builds.")
         terminal.expect("1 supplied to main", also=("Compared the builds.",))
-        terminal.press(f4)
+        terminal.press("/memory\r")
         terminal.expect("Supplied to main (1)", also=(first, "Evidence · main", "maximum today", "Suggest only"))
         terminal.press("\t")
-        terminal.expect("On disk", also=(first, "E Correct", "F Forget"))
+        terminal.expect("On disk", also=(first, "E Correct", "F Forget", "R Reload"))
         terminal.press("e\x03")
         terminal.submit(replacement)
         terminal.expect("Correct memory", also=(first, replacement, "Enter Confirm"))
@@ -1241,19 +1252,19 @@ def project_memory(client):
         assert replacement in payload and first not in payload and proposal not in payload
         call.text("Current preference confirmed.")
         terminal.expect("Current preference confirmed.", also=("1 supplied to main",))
-        terminal.press(f4 + "\t")
+        terminal.press("/memory\r\t")
         terminal.expect("On disk", also=(replacement, "F Forget"))
         terminal.press("f")
         terminal.expect("Forget memory", also=(replacement, "Enter Confirm"))
         terminal.press("\r")
         terminal.expect("Forgotten · Project · " + replacement)
         assert not on_disk(replacement)
-        terminal.press(f4 + "m")
+        terminal.press("/memory\rm")
         terminal.expect("Suggest only · current", also=("Agent writes off",))
         terminal.press(down + "\r")
-        terminal.expect("F4 Memory", also=("Agent writes off",), absent=("Enter Apply",))
+        terminal.expect("Memory · /memory", also=("Agent writes off",), absent=("Enter Apply",))
         update(terminal, "disabled-note", "Always include the author", blocked=True)
-        terminal.press(f4 + "n")
+        terminal.press("/memory\rn")
         terminal.expect("Add project memory")
         terminal.submit(replacement)
         terminal.expect("Enter Confirm", also=(replacement,))

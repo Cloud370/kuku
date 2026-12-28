@@ -914,7 +914,7 @@ fn tokens(value: Option<u64>, complete: bool, direction: &str) -> Segment {
     Segment::metric(label, &format!("— {direction}"))
 }
 
-fn compact_cost(reported: u64, estimated: u64, unknown: u64) -> Option<String> {
+pub(crate) fn compact_cost(reported: u64, estimated: u64, unknown: u64) -> Option<String> {
     let total = u128::from(reported) + u128::from(estimated);
     if total == 0 && unknown != 0 {
         return None;
@@ -950,7 +950,7 @@ fn compact_cost(reported: u64, estimated: u64, unknown: u64) -> Option<String> {
     ))
 }
 
-fn tokens_per_second(rate: f64) -> String {
+pub(crate) fn tokens_per_second(rate: f64) -> String {
     if rate == 0.0 {
         "0 TPS".into()
     } else if rate < 0.1 {

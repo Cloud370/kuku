@@ -94,19 +94,14 @@ When `Enter` loads a past message or a result from **Input history**, release it
 | `Ctrl+C` | Back out of message selection. In a text field, clear the current draft. From an empty composer, exit the TUI while active server work continues. |
 | `Shift+Enter` or `Ctrl+J` | Insert a newline in the draft. |
 | `Esc` | Close an overlay or leave focused controls without submitting; with the composer focused, interrupt the running Turn. Closing a reply editor preserves the reply draft. When idle with an empty composer, press `Esc` twice to locate a past user message. |
-| `Ctrl+P` or `F1` | Browse shortcuts by task and find help about kuku. Scroll with ↑↓, PgUp/PgDn or the wheel. Esc returns to the draft. |
+| `Ctrl+P` | Browse shortcuts by task and find help about kuku. Scroll with ↑↓, PgUp/PgDn or the wheel. Esc returns to the draft. |
 | `/` (on empty draft) or `Ctrl+P` then `/` | Search slash commands and Skills above the composer. Picking a Skill inserts an editable `/skill:NAME` prefix. |
 | `@` or `Tab` | Complete workspace-relative file paths into the draft. |
-| `Alt+←` / `Alt+→` | Cycle between Agents (`main` first, others sorted by address, wrapping at ends). |
+| `Alt+←` / `Alt+→` | Cycle through Agents in creation order. |
 | `Enter` when paused | Continue a recoverable Session from an empty composer or the selected queue. With new text, submit it through the usual send flow. |
 | `Alt+↑` in composer | Focus pending inputs. Use `E` to edit your message or `Delete` to withdraw it. Withdrawing an Agent message or delegated task requires confirmation. Other sources are read-only. |
-| `F2` | Open pending approvals or focus an available action such as a question or recovery. With no action available, focus stays where it is. |
-| `Shift+F2` | Open questions across Agents even when an approval is waiting. [Answer a question](../guides/manage-sessions.md) |
-| `F3` | Open workspace permission modes. |
-| `F4` | Inspect supplied Memory, sources and activity for the current Agent. |
-| `F5` | Browse Jobs. Select a job for a live preview. |
-| `F6` | Toggle the Agent and Jobs sidebar. |
-| `F7` | Switch between one and two sidebar panes when space permits. |
+| `Tab` from the composer | When no menu or completion is active, review pending approvals or move to the available controls. Use `Enter` to activate a focused control. |
+| `Shift+Tab` | Move back through controls. When approvals and questions are both pending, press it from the composer to [answer a question](../guides/manage-sessions.md). |
 | `Ctrl+T` | Cycle supported thinking levels at the next safe request boundary. The TUI remembers the main Agent’s choice per connection and model for restarts and `/new`. Existing Sessions and subagents retain their own settings. |
 | **Repair credentials** | Shown after a matching auth failure to update the failing managed local connection and explicitly restart its service (remote connections show server-side instructions). [Recovering from an auth failure](../start/configuration.md#recover-an-authentication-failure) |
 | **Messages** (narrow: **Msg**) | Inspect user, assistant, and tool entries in the current Agent's transcript. Pick an entry, then choose an action (`Full output` opens retained output or full inline content; multi-output JS scripts let you pick individual actions). `Esc` takes you back to the previous panel and selection. |
@@ -120,7 +115,7 @@ When `Enter` loads a past message or a result from **Input history**, release it
 
 In panels, `↑` / `↓` move through choices, `Enter` applies the focused action, and `Esc` goes back or closes the panel. `Tab` / `Shift+Tab` move between choices or controls. Actions, paths, and service-tier completion use `Tab` to complete text. In tool approvals, `Tab` / `Shift+Tab` switch between pending requests. Read-only output uses the arrow and page keys to scroll.
 
-Clicking rows in picker modals highlights them; clicking can also switch Agents/Sessions, open model input, or inspect messages and retained outputs. Applying model/thinking changes, permission decisions, or service restarts still requires `Enter`.
+Click the recipient to pick an Agent or **Messages** to inspect the conversation. For a question or approval, click a choice and then the confirmation button, or use the arrow keys and `Enter`. [Review a request](../how-it-works/permissions.md#review-a-request)
 
 ### Input history
 
@@ -139,7 +134,10 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 | `/messages` | | Inspect or edit a message and browse conversation branches. |
 | `/input-history` | | Search and recall previously sent inputs. |
 | `/compact` | `/compress`, `/summarize` | Compact older context for the selected Agent once idle (also `/compact retry` and `/compact undo`). |
-| `/agents` | `/agent`, `/subagents` | Search Session Agents, switch recipients, or create an Agent. |
+| `/agents` | `/agent`, `/subagents` | Search by title, address, model or task. Switch recipients, create an Agent with an optional title or rename the current one. |
+| `/previous` | | Return to the Agent you last viewed in this Session. |
+| `/rename` | | Edit the current Agent's conversation title. The address stays the same. |
+| `/sidebar` | | Show or hide the [sidebar](#sidebar). |
 | `/jobs` | `/job`, `/ps` | [Browse background Jobs](#background-jobs) or review cancellation with `/jobs cancel <id>`. |
 | `/language` | | **语言 / Language**. Preview System, 简体中文 or English with ↑/↓. Enter saves locally and Esc restores the previous choice. |
 | `/model` | `/models` | Type to filter. Use ↑/↓ and Enter to switch the current Agent. Local actions include `Alt+A` add, `Alt+E` edit, `Alt+D` set default and `Alt+X` [review removal](../start/configuration.md#interactive-setup). |
@@ -156,9 +154,19 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 | `/help` | `/hotkeys` | Show keyboard shortcuts and how to ask about kuku. |
 | `/quit` | `/exit`, `/q` | Exit the TUI (accepted work continues on the server). |
 
+### Sidebar
+
+Wide terminals show the sidebar beside the conversation. Drag the dividers to resize the panes. On narrow terminals, click `☰` or use `/sidebar` to open it over the conversation.
+
+Click an Agent to switch recipients, or use `/agents` with ↑/↓ and `Enter`. Titles can repeat, so check the address. Each Agent keeps its own draft and reading position.
+
+The sidebar shows the selected Agent's latest context use and [cache hit rate](#status-and-usage), along with the Session's [background Jobs](#background-jobs).
+
+The file list covers confirmed writes, edits and removals in the loaded history of this Session's Agents, including operations inside `run_js`. Click a change to inspect the recorded result. The list can change as you load older messages.
+
 ### Background Jobs
 
-Wide windows show a sidebar by default. Click a tab to change the contents. Drag the vertical edge to resize it or the horizontal divider to redistribute space. Select an Agent to change your input target. Selecting a Job shows that owner's command, status and latest output while leaving the input target and draft in place. On small terminals use `F5` directly.
+Open `/jobs` or select a Job in the sidebar. The preview shows the owner, command, status and latest output. Your recipient and draft stay in place.
 
 | Control | Action |
 |---|---|
@@ -186,7 +194,7 @@ The default bottom status bar shows the active model, resolved thinking level, a
 
 If the next message would use a different model route or effective service tier from this Agent’s last request, the composer shows the change and warns that the cached prefix may miss. Press Enter again to send using the original send timing. Esc closes the notice and keeps the draft.
 
-Above the composer, kuku displays the recipient (`To <agent>`), input delivery state (`Draft`, `Awaiting receipt`, `Input queued`, `Input accepted`), live elapsed Turn timer, and Agent execution state:
+The composer shows the recipient by title or address when switching between Agents. It also shows delivery status (`Draft`, `Awaiting receipt`, `Input queued`, `Input accepted`), elapsed Turn time and the Agent's execution state.
 
 - `Waiting for model`, `Thinking`, `Streaming reply`, `Writing tool arguments`, `Running tools`
 - `Waiting for reviewer` (a delegated result from `reviewer`), `Waiting for answer`, `Waiting for approval`, `Failed` (execution error)
@@ -285,7 +293,7 @@ kuku list [-a | --all] [--json]
 kuku list <SESSION_ID> [--json]
 ```
 
-Lists Sessions for the selected workspace or all workspaces with `--all`. Pass a Session ID to list its Agents.
+Lists Sessions for the selected workspace or all workspaces with `--all`. Pass a Session ID to list its Agents. Add `--json` for [Agent summaries](server-api.md#snapshot-history-and-observation) with titles, model IDs and task excerpts.
 
 ## `kuku pending`
 

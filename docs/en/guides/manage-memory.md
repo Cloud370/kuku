@@ -1,12 +1,12 @@
 # Manage Memory
 
-In an open conversation, press **F4** or enter `/memory`. Use **Tab** to cycle through **Activity**, **Supplied to** and **On disk**. Use **↑/↓** to select a row and **PgUp/PgDn** to read its details. While browsing the panel, press **F4** to reload it. If the Agent switches projects while the panel is open, reload and check the displayed workspace before editing notes or changing the mode.
+In an open conversation, click **Memory** or enter `/memory`. Use **Tab** to cycle through **Activity**, **Supplied to** and **On disk**. Use **↑/↓** to select a row and **PgUp/PgDn** to read its details. While browsing the panel, press **R** to reload it. If the Agent switches projects while the panel is open, reload and check the displayed workspace before editing notes or changing the mode.
 
 ## Check what was saved
 
 1. Give a lasting instruction during ordinary work, for example “In this project, always include the median in benchmark reports.” A saved change shows its content and scope in the conversation when it happens.
 2. Open **Activity** to inspect saved changes and suggestions. The details can include the Agent that supplied the evidence, its Session and Turn, the excerpt and the referenced file. A manual note may lack a recorded source.
-3. Press **U** to undo a saved change, **A** to accept a suggestion or **D** to reject it. Review the effect and press **Enter** to confirm or **Esc** to go back. When a suggestion is marked **Suggestion expired**, press **D** to reject it or **F4** to reload the current state.
+3. Press **U** to undo a saved change, **A** to accept a suggestion or **D** to reject it. Review the effect and press **Enter** to confirm or **Esc** to go back. When a suggestion is marked **Suggestion expired**, press **D** to reject it or **R** to reload the current state.
 4. In a new conversation in the same workspace, send a task and open **Supplied to** for the selected Agent. Press **V** to inspect the actual Markdown supplied. A stale entry can show its prior text in the details even when the model received only a reference to the file.
 
 ## Correct or forget a note
@@ -17,4 +17,4 @@ You can also edit the [Markdown files](../reference/file-layout.md) directly. Us
 
 ## Control Agent writes
 
-Press **M**, select **Auto-save**, **Suggest only** or **Agent writes off**, then press **Enter**. This stores the project policy across Agents and models. You can still manage notes yourself in every mode. Use **F2** for any pending tool permission request. [Memory modes](../how-it-works/memory.md#how-notes-are-saved) · [Permissions](../how-it-works/permissions.md#memory)
+Press **M**, select **Auto-save**, **Suggest only** or **Agent writes off**, then press **Enter**. This stores the project policy across Agents and models. You can still manage notes yourself in every mode. Return to the composer and press **Tab** to review pending tool approvals. [Memory modes](../how-it-works/memory.md#how-notes-are-saved) · [Permissions](../how-it-works/permissions.md#memory)

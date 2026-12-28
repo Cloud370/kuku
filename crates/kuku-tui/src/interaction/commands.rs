@@ -180,6 +180,9 @@ impl App {
             CommandMenu::Rewind => self.browse_message_edits(None),
             CommandMenu::Tree => self.open_history_jump(),
             CommandMenu::Agents => self.open_agents(),
+            CommandMenu::Previous => self.select_previous_agent(),
+            CommandMenu::Rename => self.rename_agent(),
+            CommandMenu::Sidebar => self.toggle_sidebar(),
             CommandMenu::Jobs => self.open_jobs(),
             CommandMenu::Compact => {
                 if self.pane().exists {

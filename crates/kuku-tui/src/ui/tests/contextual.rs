@@ -63,7 +63,7 @@ fn inline_answer_separates_scrolling_question_focused_editor_and_actions() {
     let pending = screen(&mut app, 82, 28);
     assert_eq!(1, pending.matches("Final check?").count(), "{pending}");
     assert!(
-        pending.contains("main · Decision required · F2 Reply"),
+        pending.contains("main · Decision required · Tab Reply"),
         "{pending}"
     );
 
@@ -168,7 +168,7 @@ fn question_clicks_select_wrapped_options_without_sending_or_replacing_a_draft()
             next_before: None,
         },
     ));
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     app.effects.clear();
     let mut terminal = Terminal::new(TestBackend::new(40, 30)).unwrap();
     let mut click_label = |app: &mut crate::app::App, label| {
@@ -500,7 +500,7 @@ fn tab_cycles_between_stop_and_reconnect_in_both_directions() {
     let mut app = app();
     load_snapshot(&mut app, "running", true);
     app.connection_problem = Some("offline".into());
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(matches!(
         app.pane().contextual_focus.cursor,
         Some(ContextControl::Interrupt { .. })
@@ -524,7 +524,7 @@ fn narrow_layout_keeps_contextual_service_action_keyboard_reachable() {
     app.pane_mut().exists = true;
     let view = screen(&mut app, 24, 12);
     assert!(!view.is_empty());
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(app.pane().contextual_focus.active);
     let focused = screen(&mut app, 24, 12);
     assert!(focused.contains("Reconnect"));
@@ -543,7 +543,7 @@ fn focused_control_hints_render_with_default_and_custom_statuslines() {
     assert!(!ordinary_view.contains("Restart"));
     assert!(!ordinary_view.contains("Connected"));
 
-    key(&mut ordinary, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut ordinary, KeyCode::BackTab, KeyModifiers::NONE);
     assert_eq!(ordinary_view, screen(&mut ordinary, 82, 20));
 
     for custom in [false, true] {
@@ -553,7 +553,7 @@ fn focused_control_hints_render_with_default_and_custom_statuslines() {
             running.statusline_settings =
                 StatusLineSettings::in_memory(StatusLine::parse("input").unwrap());
         }
-        key(&mut running, KeyCode::F(2), KeyModifiers::NONE);
+        key(&mut running, KeyCode::Tab, KeyModifiers::NONE);
         let view = screen(&mut running, 82, 20);
         assert!(
             view.contains("Stop") && view.contains("Enter act") && view.contains("Esc back"),
@@ -615,12 +615,145 @@ fn enter_with_new_text_sends_on_a_paused_session() {
 }
 
 #[test]
-fn idle_f2_does_not_focus_messages_or_continue_a_paused_queue() {
+fn idle_back_tab_does_not_focus_messages_or_continue_a_paused_queue() {
     let mut app = app();
     load_snapshot(&mut app, "stopped", true);
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
     assert!(app.composer_focused() && app.pane().contextual_focus.cursor.is_none());
     assert!(app.effects.is_empty());
+}
+
+#[test]
+fn guarded_tab_then_enter_sends_the_draft_after_execution_resumes() {
+    let mut app = app();
+    load_snapshot(&mut app, "running", false);
+    app.pane_mut().draft.insert("follow up");
+    app.wait_for_enter_release = true;
+    assert!(matches!(
+        app.run_control(),
+        Some(ContextControl::Interrupt { .. })
+    ));
+
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(app.composer_focused() && app.modal.is_none());
+    assert!(!app.wait_for_enter_release && app.effects.is_empty());
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(super::saved_input(&app).action,
+        Action::Send { text, .. } if text == "follow up"
+    ));
+}
+
+fn approvals_with_peer_first(main_listed: bool) -> crate::app::App {
+    let mut app = app();
+    app.permission_mode = Some(kuku_client::PermissionMode::Ask);
+    let request = |agent: &str| {
+        json!({
+            "id":format!("p-{agent}"), "conversation":agent, "turn":1,
+            "tool_call_id":"write", "tool":"write_file", "risk":"high",
+            "summary":format!("Change {agent}"), "candidate":"diff", "source":"permission_mode"
+        })
+    };
+    let mut state = super::snapshot(&app, "waiting", json!(null), request("main"));
+    state.agents.push(
+        serde_json::from_value(json!({
+            "address":"alpha","creation_event_id":2,"status":"waiting",
+            "pending_inputs":0,"permission":request("alpha")
+        }))
+        .unwrap(),
+    );
+    app.update(Update::Loaded(
+        app.selection(),
+        state,
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        },
+    ));
+    let mut approvals: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
+        {"request":request("alpha"),"job_id":null,"blocks_turn":true},
+        {"request":request("main"),"job_id":null,"blocks_turn":true}
+    ]))
+    .unwrap();
+    if !main_listed {
+        approvals.truncate(1);
+    }
+    app.update(Update::PendingApprovals(app.selection(), Ok(approvals)));
+    app.effects.clear();
+    app
+}
+
+#[test]
+fn tab_and_banner_prioritize_the_visible_approval_even_while_the_list_catches_up() {
+    for main_listed in [false, true] {
+        for mouse in [false, true] {
+            let mut app = approvals_with_peer_first(main_listed);
+            let mut terminal = Terminal::new(TestBackend::new(96, 28)).unwrap();
+            let buffer = terminal
+                .draw(|frame| render(frame, &mut app))
+                .unwrap()
+                .buffer;
+            if mouse {
+                click(
+                    &mut app,
+                    buffer,
+                    super::text_position(buffer, "Tool approvals"),
+                );
+            } else {
+                key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+            }
+            if !main_listed {
+                assert!(app.modal.is_none() && app.effects.is_empty());
+                assert_eq!(app.pane().focused_permission_id(), Some("p-main"));
+                assert_eq!(app.pane().permission_choice, None);
+                continue;
+            }
+            assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+            screen(&mut app, 96, 28);
+            key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+            assert!(screen(&mut app, 96, 28).contains("Change alpha"));
+            key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+            screen(&mut app, 96, 28);
+            assert!(app.effects.is_empty());
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let reply = super::saved_input(&app);
+            assert_eq!(reply.target.agent, "main");
+            assert!(matches!(reply.action,
+                Action::ReplyPermission { request_id, allow: true } if request_id == "p-main"));
+
+            // With no draft to protect, Tab still opens the remaining request.
+            key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+            assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+            assert!(screen(&mut app, 96, 28).contains("Change alpha"));
+        }
+    }
+}
+
+#[test]
+fn guarded_tab_then_enter_sends_the_draft_while_a_peer_still_needs_approval() {
+    let mut app = approvals_with_peer_first(true);
+    app.pane_mut().draft.insert("main follow up");
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    screen(&mut app, 96, 28);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(super::saved_input(&app).action,
+        Action::ReplyPermission { request_id, allow: true } if request_id == "p-main"));
+    assert!(app.wait_for_enter_release);
+    assert_eq!(app.first_approval(false).unwrap().1, "p-alpha");
+    app.effects.clear();
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let view = screen(&mut app, 96, 28);
+    assert!(view.contains("Tab then Enter to send"));
+    assert!(!view.contains("Tab Review"), "{view}");
+    assert!(app.wait_for_enter_release && app.effects.is_empty());
+
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(app.composer_focused() && app.modal.is_none());
+    assert!(!app.wait_for_enter_release && app.effects.is_empty());
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.effects.as_slice(), [Job::Save(command)]
+        if command.target.agent == "main"
+            && matches!(&command.action, Action::Send { text, .. } if text == "main follow up")));
 }
 
 #[test]
@@ -628,7 +761,7 @@ fn focused_escape_returns_to_composer_before_interrupting_a_running_task() {
     let mut app = app();
     load_snapshot(&mut app, "running", true);
     app.pane_mut().draft.insert("draft not submitted");
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(app.pane().contextual_focus.active);
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(!app.pane().contextual_focus.active);
@@ -648,7 +781,7 @@ fn escape_from_reconnect_returns_to_composer_without_side_effects() {
     let mut app = app();
     load_snapshot(&mut app, "idle", false);
     app.connection_problem = Some("offline".into());
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert!(app.pane().contextual_focus.active);
     app.effects.clear();
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -677,7 +810,7 @@ fn blocked_queue_shows_read_only_review_instead_of_continue() {
     assert!(compact.contains("View tool"), "{compact}");
     assert!(compact.contains("1 saved"), "{compact}");
 
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
         if picker.kind == PickerKind::ResumeBlocked && picker.header.contains("call_held")));
@@ -706,7 +839,7 @@ fn interrupt_with_unknown_receipt_checks_once_without_resubmitting_the_command()
     assert!(!pending.contains("Enter send queue"), "{pending}");
     app.effects.clear();
     app.pane_mut().contextual_focus.cursor = None;
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(app.effects.as_slice(), [Job::Check(checked)] if checked == &command));
 
@@ -783,6 +916,10 @@ fn failed_configure_and_other_saved_action_open_recovery_without_a_send() {
         },
         Action::CreateAgent {
             config: Box::default(),
+            title: None,
+        },
+        Action::RenameAgent {
+            title: "Conversation".into(),
         },
     ] {
         app.issue(app.active.clone(), action);
@@ -808,7 +945,7 @@ fn failed_configure_and_other_saved_action_open_recovery_without_a_send() {
         .unwrap();
     assert!(matches!(&control,
         ContextControl::PendingRecovery { commands }
-            if commands.len() == 2
+            if commands.len() == 3
                 && commands.iter().all(|command| command.kind == PendingCommandKind::Action)
     ));
     assert!(
@@ -845,7 +982,7 @@ fn job_review_opens_exact_job_and_requires_explicit_confirmation() {
         "{view}"
     );
     assert!(view.contains("Enter queue only"), "{view}");
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     use crate::jobs::background::{Preview, Request, Response};
     let Some(Job::Browse(ticket, selection, Request::Preview { key: job_key, .. })) =

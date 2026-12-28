@@ -75,7 +75,8 @@
 | 命令 `type` | 其他字段 | 行为 |
 |---|---|---|
 | `send` | `text`，可选 `timing`、`create`、`values` 和 `original_message` | 持久投递。默认的 `steer` 允许输入在安全边界加入当前 Turn，`next_turn` 等待下一轮。向已有 Agent 发送修改时，`original_message` 指向可见用户消息的事件 ID。一次回执同时确认对话回退和新版投递。 |
-| `create_agent` | `config` | 按地址创建拥有独立上下文的 Agent。 |
+| `create_agent` | `config`、可选的 `title` | 按地址创建拥有独立上下文的 Agent。 |
+| `rename_agent` | `title` | 修改指定 Agent 的对话标题，不启动工作。 |
 | `configure` | `config` | 在安全边界修改模型或默认值。 |
 | `reply_question` | `request_id`、`text` | 回答精确的待决问题。 |
 | `extend_question` | `request_id` | 计时问题到期前可请求一次延期，由服务端提供时钟。 |
@@ -92,6 +93,8 @@
 | `interrupt` | `execution_id`, `requester` | 打断观察到的执行，在成功清理后继续处理符合条件的排队输入，不重试被打断的 Turn。 |
 
 命令成功时返回含 `ok`、`receipt` 和 `replayed` 的 JSON。回执包含 `command_id`、`event_id` 和 `agent`。输入命令可以报告 `status` 为 `queued`、`accepted` 或 `withdrawn`。持久回执表示已经投递。运行时分别记录输入被哪个 Turn 接纳以及该 Turn 的结算结果。
+
+Rust 客户端使用 `Action::CreateAgent { config, title }` 或 `Action::RenameAgent { title }`，两者遵循相同的[标题规则](sdk.md#操作)。创建时 `title` 和 `config` 同级。改名后，`agent` 字段仍填写 Agent 地址。
 
 在给已有 Agent 发送输入的同时修改模型选择时，传入 `config_patch`。若脚本需要在已有 Session 中创建缺失的 Agent，还要传入 `create_agent_if_missing: true`。新 Session 使用 `create` 设置初始 Agent，也可以用 `prompts_dir` 指定服务端自定义 Prompt 资源的绝对路径。
 
@@ -175,7 +178,9 @@
 
 已结算的轮次可以有 `turn_summary` 条目。显式打断轮次时，中断的 `status` 条目可以附带同样的摘要。`turn_summary` 对象的 `tool_calls` 是已提交的工具调用数，包括等待授权的调用。可用测量包括从接纳到结算的 `elapsed_ms`、所有模型请求均报告相应计数时的 `input_tokens` 或 `output_tokens`，以及按成对输入与缓存读取计数计算的 `cache_hit_percent`。
 
-Agent 快照和摘要可以包含 `admitted_task` 和 `queued_task`。这两个可为空的字符串分别摘录最近接纳的任务输入和仍在排队的最新任务输入，摘录长度有限。任务摘录不含问题回复。排队数量和待决事项分别读取 `pending_inputs`、`questions` 和 `permission`。
+Agent 快照和摘要中都有可为空的 `title`。提交 `agent_renamed` 操作时，`state_changed` 为 `true`，不会新增对话条目。刷新 Agent 摘要即可显示新标题。摘要的 `model` 是当前生效的模型 ID，未知时为 `null`。执行已绑定配置时，使用该配置中的模型，待生效的改动不会提前显示。
+
+`assignment_task` 摘录当前 `assignment` 的任务，委派结束时清空。`admitted_task` 和 `queued_task` 分别摘录最近接纳的任务输入和仍在排队的最新任务输入。这些摘录长度有限，可为空，均不含问题回复。排队数量和待决事项分别读取 `pending_inputs`、`questions` 和 `permission`。
 
 `questions` 按创建顺序列出未解决的请求。每项包含 `id`、`agent`、原 `turn`、`tool_call_id`、`text`、`options`、`if_unanswered`、可为空的 `deadline_ms`（Unix 毫秒值）和 `extended`。有待答问题的 Agent 仍可能在工作。重连时刷新快照并使用它的游标。请求尚未打开的 Session 快照时，服务端可以恢复计时。
 

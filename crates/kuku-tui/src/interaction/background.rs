@@ -113,7 +113,7 @@ impl App {
             } else {
                 n
             }));
-        } else if Shortcut::CLEAR.matches(key) || Shortcut::JOBS.matches(key) {
+        } else if Shortcut::CLEAR.matches(key) {
             self.job_control(Control::Close);
         } else if let Some((action, _)) = Control::BINDINGS.iter().find(|(_, s)| s.matches(key)) {
             self.job_control(*action);

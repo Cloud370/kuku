@@ -64,7 +64,7 @@ fn composer_animates_only_observed_work_and_keeps_feedback_in_place() {
     assert_eq!(first.0.lines().last(), next.0.lines().last());
     assert!(!first.0.lines().last().unwrap().contains("Running"));
 
-    key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
     let hidden = activity_screen(&mut app, 92, 24, Some(5));
     assert!(!hidden.1);
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -406,7 +406,7 @@ fn observed_new_execution_enables_escape_and_stop_before_snapshot_refresh() {
         ));
         app.effects.clear();
         app.pane_mut().draft.insert("unsent draft");
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert!(app.pane().contextual_focus.active);
         if explicit_stop {
             key(&mut app, KeyCode::Enter, KeyModifiers::NONE);

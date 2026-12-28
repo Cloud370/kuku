@@ -138,7 +138,7 @@ impl Outcome {
                 .as_u64()
                 .is_some_and(|lines| lines > 0);
         let change = FileChange::from_result(structured, truncated)
-            .filter(|change| succeeded || change.unconfirmed);
+            .filter(|change| succeeded || change.unconfirmed());
         Self {
             stop_source: structured
                 .get("stop_source")

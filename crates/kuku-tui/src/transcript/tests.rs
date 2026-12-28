@@ -1112,7 +1112,7 @@ fn assistant_markdown_keeps_the_model_sections_as_prose_and_raw_copy() {
     );
     assert!(rendered_lines.contains(&"1. Inspect the log."));
     assert!(rendered_lines.contains(&"Should I proceed?"));
-    assert!(!rendered.contains("Permission") && !rendered.contains("F2"));
+    assert!(!rendered.contains("Permission") && !rendered.contains("Tab Reply"));
 }
 
 #[test]

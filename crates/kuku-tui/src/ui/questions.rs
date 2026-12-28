@@ -15,12 +15,14 @@ use crate::editor::EditorView;
 use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap, wrap_with_indent};
 use crate::menu::PromptKind;
+use crate::selection::{RequestAction, TextSelection};
 use crate::text::{cap, shorten, single_line};
 use crate::theme::{self, ACCENT, MUTED, SURFACE_TEXT, WARNING, emphasis, focused_row};
 
 pub(super) struct QuestionPanel {
     pub(super) lines: Vec<Line<'static>>,
     pub(super) hit: (Target, String),
+    buttons: super::RequestButtons,
     inset: u16,
     editor: Option<ReplyField>,
 }
@@ -87,48 +89,66 @@ fn answer_option(
 }
 
 fn answer_hints(
-    actions: &str,
+    open: bool,
     width: usize,
     room: usize,
     body_rows: usize,
     multiple: bool,
     can_choose: bool,
-) -> Vec<Line<'static>> {
-    if room < 3 {
-        return vec![option_hint(actions, width)];
+) -> Vec<Vec<(&'static str, Option<Shortcut>)>> {
+    let mut actions = if open {
+        vec![
+            (ui().ask_submit(), Some(Shortcut::ENTER)),
+            (ui().ask_back(), Some(Shortcut::ESCAPE)),
+        ]
+    } else {
+        vec![
+            (ui().ask_back(), Some(Shortcut::ESCAPE)),
+            (ui().ask_clear(), Some(Shortcut::CLEAR)),
+        ]
+    };
+    let size = |items: &[(&str, Option<Shortcut>)]| {
+        items
+            .iter()
+            .map(|(s, _)| s.width() + 3)
+            .sum::<usize>()
+            .saturating_sub(3)
+    };
+    if size(&actions) > width {
+        actions = vec![(ui().setup_back(), Some(Shortcut::ESCAPE))];
+        if open && ui().ask_reply().width() + 3 + ui().setup_back().width() <= width {
+            actions.insert(0, (ui().ask_reply(), Some(Shortcut::ENTER)));
+        }
     }
     let mut nav = Vec::with_capacity(3);
     if multiple {
-        nav.push(ui().ask_cycle());
+        nav.push((ui().ask_cycle(), Some(Shortcut::TAB)));
     }
     if can_choose {
-        nav.push(ui().ask_select());
+        nav.push((ui().ask_select(), None));
     }
-    // Reserve the normal shortcuts first. Only advertise paging if the
-    // question and choices would actually need to scroll.
-    let combined = actions.width() + nav.iter().map(|s| s.width() + 3).sum::<usize>();
-    let scroll = body_rows + 1 + usize::from(combined > width) > room;
-    if scroll {
-        nav.push("PgUp/PgDn");
+    // Only advertise paging when the body actually needs to scroll.
+    let combined = size(&actions) + nav.iter().map(|(s, _)| s.width() + 3).sum::<usize>();
+    if body_rows + 1 + usize::from(combined > width) > room {
+        nav.push(("PgUp/PgDn", None));
     }
-    let mut nav = nav.join(" · ");
-    if nav.width() > width {
-        nav = [
-            multiple.then_some("Tab"),
-            can_choose.then_some("↑↓"),
-            scroll.then_some("PgUp/PgDn"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
+    if size(&nav) > width {
+        if multiple {
+            nav[0].0 = Shortcut::TAB.label;
+        }
+        if can_choose {
+            nav[usize::from(multiple)].0 = "↑↓";
+        }
     }
     if nav.is_empty() {
-        vec![option_hint(actions, width)]
-    } else if nav.width() + actions.width() + 3 <= width {
-        vec![option_hint(&format!("{nav} · {actions}"), width)]
+        vec![actions]
+    } else if size(&nav) + size(&actions) + 3 <= width {
+        nav.extend(actions);
+        vec![nav]
+    } else if room >= 3 {
+        vec![nav, actions]
     } else {
-        vec![option_hint(&nav, width), option_hint(actions, width)]
+        vec![actions]
     }
 }
 
@@ -177,6 +197,7 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
     let mut panel = QuestionPanel {
         lines: Vec::new(),
         hit: (app.question_target(request), request.id.clone()),
+        buttons: super::RequestButtons::default(),
         inset: inset as u16,
         editor: None,
     };
@@ -199,9 +220,9 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
         };
     if prompt.is_none() {
         let key = if app.pane().permission().is_some() || !app.approvals().is_empty() {
-            Shortcut::QUESTIONS.label
+            Shortcut::BACK_TAB.label
         } else {
-            Shortcut::REPLY.label
+            super::contextual::tab_hint(app)
         };
         let action = if open {
             ui().ask_reply()
@@ -283,11 +304,6 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
         }
 
         let available = limit.saturating_sub(panel.lines.len());
-        let actions = if open {
-            ui().ask_submit()
-        } else {
-            ui().ask_clear()
-        };
         let numbered = !options.is_empty();
         let label = !numbered && available >= 6;
         let can_choose = open && numbered && prompt.editor.text().is_empty();
@@ -301,7 +317,7 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
         let view = prompt.editor.project(field_width, editor_limit);
         let editor_rows = view.lines.len().max(1);
         let room = available.saturating_sub(editor_rows + usize::from(label));
-        let hints = answer_hints(actions, width, room, body.len(), count > 1, can_choose);
+        let hints = answer_hints(open, width, room, body.len(), count > 1, can_choose);
         let budget = room.saturating_sub(hints.len()).max(1);
         let extra = budget.saturating_sub(body.len());
         if extra >= 1 && numbered {
@@ -378,7 +394,23 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
         if extra >= 2 {
             panel.lines.push(Line::default());
         }
-        panel.lines.extend(hints);
+        let revision = prompt.editor.content_revision();
+        for hints in hints {
+            let mut line = Line::default();
+            for (label, key) in hints {
+                let action = key
+                    .filter(|key| {
+                        *key != Shortcut::ENTER
+                            || choice.is_some()
+                            || !prompt.editor.text().trim().is_empty()
+                    })
+                    .map(|key| RequestAction::Question(key, choice, revision));
+                panel
+                    .buttons
+                    .push(&mut line, panel.lines.len(), width, label, action);
+            }
+            panel.lines.push(line);
+        }
         if extra >= 4 {
             panel.lines.push(Line::default());
         }
@@ -389,7 +421,12 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
     Some(panel)
 }
 
-pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: QuestionPanel) {
+pub(super) fn render(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    panel: QuestionPanel,
+    selection: &mut TextSelection,
+) {
     frame.buffer_mut().set_style(area, theme::panel());
     let content = Rect::new(
         area.x + panel.inset,
@@ -397,6 +434,7 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: QuestionPanel) {
         area.width.saturating_sub(2 * panel.inset),
         area.height,
     );
+    panel.buttons.place(selection, content);
     frame.render_widget(Paragraph::new(panel.lines), content);
     let Some(editor) = panel.editor else { return };
     let field = Rect::new(
@@ -418,6 +456,9 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: QuestionPanel) {
         field.width - editor.prefix,
         field.height,
     );
+    selection
+        .request_hits
+        .push((inner, RequestAction::AnswerField(inner)));
     super::render_editor_view(
         frame,
         inner,

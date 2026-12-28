@@ -25,17 +25,10 @@ pub(crate) struct Shortcut {
 
 impl Shortcut {
     pub(crate) const ACTIONS: Self = Self::control('p', "Ctrl+P");
-    pub(crate) const ACTIONS_ALIAS: Self = Self::plain(KeyCode::F(1), "F1");
-    pub(crate) const REPLY: Self = Self::plain(KeyCode::F(2), "F2");
-    pub(crate) const QUESTIONS: Self = Self::new(KeyCode::F(2), KeyModifiers::SHIFT, "Shift+F2");
-    pub(crate) const PERMISSIONS: Self = Self::plain(KeyCode::F(3), "F3");
-    pub(crate) const SIDEBAR: Self = Self::plain(KeyCode::F(6), "F6");
-    pub(crate) const SPLIT: Self = Self::plain(KeyCode::F(7), "F7");
-    pub(crate) const JOBS: Self = Self::plain(KeyCode::F(5), "F5");
-    pub(crate) const MEMORY: Self = Self::plain(KeyCode::F(4), "F4");
     pub(crate) const ESCAPE: Self = Self::plain(KeyCode::Esc, "Esc");
     pub(crate) const ENTER: Self = Self::plain(KeyCode::Enter, "Enter");
     pub(crate) const TAB: Self = Self::plain(KeyCode::Tab, "Tab");
+    pub(crate) const BACK_TAB: Self = Self::new(KeyCode::BackTab, KeyModifiers::SHIFT, "Shift+Tab");
     pub(crate) const UP: Self = Self::plain(KeyCode::Up, "↑");
     pub(crate) const DOWN: Self = Self::plain(KeyCode::Down, "↓");
     pub(crate) const PREVIOUS_PROMPT: Self =

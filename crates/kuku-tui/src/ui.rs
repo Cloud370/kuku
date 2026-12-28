@@ -13,6 +13,7 @@ use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap};
 use crate::menu::{ChoiceKind, Picker, PickerKind, Prompt, PromptKind};
 use crate::output::OutputViewer;
+use crate::selection::{RequestAction, TextSelection};
 use crate::text::{shorten, single_line};
 use crate::theme::{
     ACCENT, ERROR, MAIN_AGENT, MAX_DRAFT_ROWS, MODEL, MUTED, WARNING, composer_padding, emphasis,
@@ -40,6 +41,54 @@ const MIN_ACTIVITY_WIDTH: u16 = 8;
 const FOOTER_SPACE_HEIGHT: u16 = 16;
 const COMPOSER_SPACE_HEIGHT: u16 = 20;
 const COMPOSER_SPACE_WIDTH: usize = 42;
+
+// Build labels and hit regions together. Only fully visible controls can act.
+#[derive(Default)]
+pub(crate) struct RequestButtons(Vec<(Rect, RequestAction)>);
+
+impl RequestButtons {
+    pub(crate) fn push(
+        &mut self,
+        line: &mut Line<'static>,
+        row: usize,
+        width: usize,
+        label: &'static str,
+        action: Option<RequestAction>,
+    ) {
+        let gap = if line.width() == 0 { "" } else { " · " };
+        let x = line.width() + gap.width();
+        if x + label.width() > width {
+            return;
+        }
+        if let Some(action) = action {
+            self.0.push((
+                Rect::new(x as u16, row as u16, label.width() as u16, 1),
+                action,
+            ));
+        }
+        line.push_span(Span::styled(gap, Style::new().fg(MUTED)));
+        let style = if action.is_some() {
+            emphasis(ACCENT)
+        } else {
+            Style::new().fg(MUTED)
+        };
+        line.push_span(Span::styled(label, style));
+    }
+
+    pub(crate) fn add(&mut self, rect: Rect, action: RequestAction) {
+        self.0.push((rect, action));
+    }
+
+    fn place(self, selection: &mut TextSelection, area: Rect) {
+        for (mut rect, action) in self.0 {
+            if rect.right() <= area.width && rect.bottom() <= area.height {
+                rect.x += area.x;
+                rect.y += area.y;
+                selection.request_hits.push((rect, action));
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn render(frame: &mut Frame<'_>, app: &mut App) {
@@ -102,6 +151,10 @@ fn render_workspace(
         return false;
     }
     let outer = sidebar::render(frame, outer, app);
+    app.text_selection.request_hits.clear();
+    app.modal_selection.request_hits.clear();
+    app.text_selection.approval_hit = None;
+    app.modal_selection.approval_hit = None;
     app.contextual_hits.clear();
     app.recipient_area = Rect::ZERO;
     app.memory_area = Rect::ZERO;
@@ -113,7 +166,6 @@ fn render_workspace(
         app.request_area = Rect::ZERO;
         app.request_hit = None;
         app.permission_choice_areas = [Rect::ZERO; 2];
-        app.contextual_hits.clear();
         app.reading_area = Rect::ZERO;
         app.composer_area = Rect::ZERO;
         return false;
@@ -235,13 +287,13 @@ fn render_workspace(
         } else {
             ui().hint_recall()
         })
-    } else if app.wait_for_enter_release && !app.pane().draft.text().is_empty() {
+    } else if app.guarded_draft() {
         Some(ui().hint_arm())
     } else {
         None
     };
     let hint_rows = u16::from(draft_hint.is_some() && banner_rows > 0);
-    let mut banner = banner(app, width, usize::from(banner_rows - hint_rows));
+    let (mut banner, waiting_rows) = banner(app, width, usize::from(banner_rows - hint_rows));
     if let Some(hint) = draft_hint.filter(|_| hint_rows > 0) {
         banner.push(Line::raw(shorten(hint, width)));
     }
@@ -315,6 +367,20 @@ fn render_workspace(
             memory_rows as u16,
         );
     }
+    if !waiting_rows.is_empty() {
+        app.text_selection.approval_hit = app.first_approval(false);
+        for row in waiting_rows {
+            let area = Rect::new(
+                banner_area.x,
+                banner_area.y + row as u16,
+                banner[row].width() as u16,
+                1,
+            );
+            app.text_selection
+                .request_hits
+                .push((area, RequestAction::Review));
+        }
+    }
     frame.render_widget(Paragraph::new(banner), banner_area);
     let dock_inner = Rect::new(
         composer_content.x,
@@ -350,10 +416,11 @@ fn render_workspace(
     }
     app.request_hit = if let Some(panel) = question {
         let hit = panel.hit.clone();
-        questions::render(frame, request_area, panel);
+        questions::render(frame, request_area, panel, &mut app.modal_selection);
         Some(hit)
     } else {
         frame.render_widget(Paragraph::new(request.lines), request_area);
+        request.buttons.place(&mut app.text_selection, request_area);
         app.pane()
             .pending_request_id()
             .filter(|_| !request_area.is_empty())
@@ -410,7 +477,7 @@ fn render_workspace(
                         ))
         });
         let (area, control) = if let Some(control) = run_control.filter(|_| heading.width >= 48) {
-            let chip_width = u16::try_from(contextual::label(&control).width())
+            let chip_width = u16::try_from(contextual::label(app, &control).width())
                 .unwrap_or(u16::MAX)
                 .min(heading.width);
             let gap = u16::from(chip_width < heading.width);
@@ -626,6 +693,7 @@ fn render_transcript(
     if view.lines.is_empty() && height > 0 {
         view.lines = header::empty_notice(app, width, show_service_problem);
     }
+    let header = sidebar::opener(frame, app, header);
     let messages_area = header::render_session(
         frame,
         header,
@@ -638,9 +706,9 @@ fn render_transcript(
     (body, view.row_insets, dock)
 }
 
-fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+fn banner(app: &App, width: usize, height: usize) -> (Vec<Line<'static>>, std::ops::Range<usize>) {
     if height == 0 {
-        return Vec::new();
+        return (Vec::new(), 0..0);
     }
     let pane = app.pane();
     let mut lines = Vec::new();
@@ -728,7 +796,9 @@ fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
             }
         }
     }
+    let waiting_start = lines.len();
     lines.extend(waiting(app, width));
+    let waiting_rows = waiting_start..lines.len().min(height);
     if !pane.value_attachments.is_empty() {
         let names: Vec<_> = pane
             .value_attachments
@@ -784,14 +854,14 @@ fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         ));
     }
     lines.truncate(height);
-    lines
+    (lines, waiting_rows)
 }
 
 fn waiting(app: &App, width: usize) -> Vec<Line<'static>> {
     if !app.approvals().is_empty() && app.available() {
         let count = app.approvals().len();
         return vec![Line::styled(
-            shorten(&ui().shell_approve(count, Shortcut::REPLY.label), width),
+            shorten(&ui().shell_approve(count, contextual::tab_hint(app)), width),
             emphasis(WARNING),
         )];
     }
@@ -802,7 +872,7 @@ fn waiting(app: &App, width: usize) -> Vec<Line<'static>> {
     };
     let agent = single_line(&app.active.agent);
     let compact = if app.available() {
-        format!("{} {action}", Shortcut::REPLY.label)
+        format!("{} {action}", contextual::tab_hint(app))
     } else {
         ui().approval_last().into()
     };
@@ -905,7 +975,9 @@ fn render_modal(
     };
     if let Some(Modal::Approvals(editor)) = &app.modal {
         let inner = panel(frame, t.approval_tool());
-        editor.render(frame, inner, app.approvals(), app.permission_mode);
+        let buttons = editor.render(frame, inner, app.approvals(), app.permission_mode);
+        app.modal_selection.approval_hit = Some(editor.request_hit(app));
+        buttons.place(&mut app.modal_selection, inner);
         return Some(inner);
     }
     Some(match app.modal.as_mut()? {
@@ -1063,9 +1135,13 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
         } else {
             label
         };
-        let main = matches!(&choice.kind, ChoiceKind::Agent { target } if target.agent == "main");
         lines.push(picker_label_line(
-            prefix, &label, main, width, active, style,
+            prefix,
+            &label,
+            &choice.kind,
+            width,
+            active,
+            style,
         ));
         if cell_height == 2 {
             lines.push(picker_line(
@@ -1189,25 +1265,45 @@ fn picker_line(text: &str, width: usize, selected: bool, style: Style) -> Line<'
 fn picker_label_line(
     prefix: &str,
     label: &str,
-    main: bool,
+    kind: &ChoiceKind,
     width: usize,
     selected: bool,
     style: Style,
 ) -> Line<'static> {
-    let line = picker_line(&format!("{prefix}{label}"), width, selected, style);
-    if main
-        && let Some(suffix) = line
-            .spans
-            .first()
-            .and_then(|span| span.content.strip_prefix(prefix))
-            .and_then(|label| label.strip_prefix("main"))
-    {
-        // The row keeps its focus background; only the durable identity gets its own color.
-        return Line::from(vec![
-            Span::styled(prefix.to_owned(), style),
-            Span::styled("main", style.patch(emphasis(MAIN_AGENT))),
-            Span::styled(suffix.to_owned(), style),
-        ]);
+    let ChoiceKind::Agent { target, title } = kind else {
+        return picker_line(&format!("{prefix}{label}"), width, selected, style);
+    };
+    let available = width.saturating_sub(prefix.width());
+    let identity = header::agent_identity(
+        title.as_deref(),
+        &target.agent,
+        if available >= 36 {
+            available - 12
+        } else {
+            available
+        },
+    );
+    let identity_style = if target.agent == crate::app::DEFAULT_AGENT {
+        style.patch(emphasis(MAIN_AGENT))
+    } else {
+        style
+    };
+    let remaining = available.saturating_sub(identity.width());
+    let mut line = Line::from(vec![
+        Span::styled(shorten(prefix, width), style),
+        Span::styled(identity, identity_style),
+    ]);
+    if remaining > 3 {
+        line.push_span(Span::styled(
+            shorten(&format!(" · {label}"), remaining),
+            style,
+        ));
+    }
+    if selected {
+        line.push_span(Span::styled(
+            " ".repeat(width.saturating_sub(line.width())),
+            style,
+        ));
     }
     line
 }

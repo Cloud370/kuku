@@ -7,6 +7,7 @@ use kuku_client::{Connection, ConnectionOptions};
 use ratatui::{Frame, layout::Rect};
 
 use crate::editor::Editor;
+use crate::keys::Shortcut;
 use crate::local_settings::{active_service, ensure_same_service, wait_for_config};
 
 use super::config::{self, Settings};
@@ -94,14 +95,10 @@ impl ModelEditor {
 
     pub(crate) fn handle(&mut self, event: Event) -> ModelEditorAction {
         let mode = self.mode();
-        if matches!(
-            event,
-            Event::Key(KeyEvent {
-                code: KeyCode::F(1),
-                kind: KeyEventKind::Press,
-                ..
-            })
-        ) && mode == SetupMode::FirstRun
+        if mode == SetupMode::FirstRun
+            && let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+            && Shortcut::ACTIONS.matches(key)
         {
             self.state.problem = configuration_guide_url()
                 .ok_or_else(|| ui().setup_guide_missing().to_owned())

@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{App, ServiceStatus, StartupSkills};
 use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap};
-use crate::text::{shorten, shorten_middle, single_line, single_line_path};
+use crate::text::{shorten, shorten_middle, single_line, single_line_path, with_suffix};
 use crate::theme::{ACCENT, KUKU_MARK, MODEL, MUTED, TURN_CARD, WARNING, emphasis};
 
 const BRAND: &str = "kuku";
@@ -34,23 +34,17 @@ pub(super) fn render_session(
     following: bool,
     tool_hint: Option<&str>,
 ) -> Option<Rect> {
-    let mut recipient = app.visible_recipient().map(single_line);
-    if area.height > 1 {
-        if let Some(name) = recipient.take() {
-            render_agent(
-                frame,
-                Rect::new(area.x, area.y + 1, area.width, 1),
-                &name,
-                app,
-            );
-        }
+    let recipient = app.visible_recipient().is_some();
+    let compact_recipient = recipient && area.height == 1;
+    if area.height > 1 && recipient {
+        render_agent(frame, Rect::new(area.x, area.y + 1, area.width, 1), app);
     }
     let area = Rect { height: 1, ..area };
     let width = usize::from(area.width);
     let t = ui();
     let messages_label = if width >= 72 {
         format!(" {} ", t.shell_messages())
-    } else if width >= 28 {
+    } else if width >= 22 {
         format!(" {} ", t.shell_inbox())
     } else {
         String::new()
@@ -73,7 +67,7 @@ pub(super) fn render_session(
     };
     let content_width = usize::from(title_area.width);
     let mut line = wordmark(content_width >= SESSION_PREFIX_WIDTH);
-    if let Some(name) = recipient {
+    if compact_recipient {
         let available = content_width.saturating_sub(line.width() + SEPARATOR.width());
         let prefix = if available < 10 {
             ""
@@ -82,7 +76,11 @@ pub(super) fn render_session(
         } else {
             "Agent "
         };
-        let name = shorten_middle(&name, available - prefix.width());
+        let name = agent_identity(
+            app.active_agent_title(),
+            &app.active.agent,
+            available - prefix.width(),
+        );
         let color = if app.is_subagent() { MODEL } else { ACCENT };
         append(
             &mut line,
@@ -105,30 +103,15 @@ pub(super) fn render_session(
     );
     let title = single_line(&app.pane().title);
     let room = content_width.saturating_sub(line.width() + TITLE_RESERVE);
-    let primary_hint = following.then_some(tool_hint).flatten();
-    let switch_hint = ui().hint_agent();
-    let navigation = if switch_hint.width() <= room && app.agent_count() > 1 {
-        switch_hint
-    } else {
-        "/agents"
-    };
-    let hint = match primary_hint {
-        Some(primary) => {
-            let combined = format!("{primary}{SEPARATOR}{navigation}");
-            if combined.width() <= room {
-                combined
-            } else {
-                primary.to_owned()
-            }
-        }
-        None => navigation.to_owned(),
-    };
-    let hint = (hint.width() <= room).then_some(hint);
-    let title_width = content_width - hint.as_ref().map_or(0, |hint| hint.width() + 2);
+    let hint = tool_hint
+        .filter(|_| following)
+        .or_else(|| (!app.sidebar.shows_agents()).then_some("/agents"))
+        .filter(|hint| hint.width() <= room);
+    let title_width = content_width - hint.map_or(0, |hint| hint.width() + 2);
     append(&mut line, &title, title_width, Style::new().fg(MUTED));
     if let Some(hint) = hint {
         line.push_span(" ".repeat(content_width - line.width() - hint.width()));
-        line.push_span(Span::styled(hint, Style::default().fg(MUTED)));
+        line.push_span(Span::styled(hint.to_owned(), Style::default().fg(MUTED)));
     }
     frame.render_widget(Paragraph::new(line), title_area);
     if let Some(messages_area) = messages_area {
@@ -140,11 +123,27 @@ pub(super) fn render_session(
     messages_area
 }
 
-fn render_agent(frame: &mut Frame<'_>, area: Rect, name: &str, app: &App) {
+pub(super) fn agent_identity(title: Option<&str>, address: &str, width: usize) -> String {
+    let address = single_line(address);
+    let Some(title) = title else {
+        return shorten_middle(&address, width);
+    };
+    let address = format!("@{address}");
+    if width < 8 {
+        return shorten(&address, width);
+    }
+    let address = shorten_middle(&address, (width - 7).max(width / 2));
+    with_suffix(&single_line(title), &address, width)
+}
+
+fn render_agent(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let color = if app.is_subagent() { MODEL } else { ACCENT };
     let width = usize::from(area.width);
     let child = app.is_subagent();
+    let title = app.active_agent_title();
     let prefix = match (child, width) {
+        (true, ..=34) if title.is_some() => "↳ ".into(),
+        (false, ..=34) if title.is_some() => "│ ".into(),
         (true, 18..) => format!("↳  {} ", ui().header_subagent()),
         (true, _) => "↳ ".into(),
         (false, 14..) => "│  Agent ".into(),
@@ -152,7 +151,7 @@ fn render_agent(frame: &mut Frame<'_>, area: Rect, name: &str, app: &App) {
     };
     let mut line = Line::styled(shorten(&prefix, width), Style::new().fg(color));
     line.push_span(Span::styled(
-        shorten_middle(name, width.saturating_sub(line.width())),
+        agent_identity(title, &app.active.agent, width.saturating_sub(line.width())),
         emphasis(color),
     ));
     if child && let Some(snapshot) = &app.pane().snapshot {
@@ -178,6 +177,17 @@ fn render_agent(frame: &mut Frame<'_>, area: Rect, name: &str, app: &App) {
             );
         }
     }
+    if let Some(model) = app
+        .active_agent_summary()
+        .and_then(|agent| agent.model.as_deref())
+    {
+        append(
+            &mut line,
+            &single_line(model),
+            width,
+            Style::new().fg(MUTED),
+        );
+    }
     let bg = if child {
         crate::theme::SUBAGENT_HEADER
     } else {
@@ -186,9 +196,10 @@ fn render_agent(frame: &mut Frame<'_>, area: Rect, name: &str, app: &App) {
     frame.render_widget(Paragraph::new(line).style(Style::new().bg(bg)), area);
 }
 
-pub(super) fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &App, show_problem: bool) {
+pub(super) fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &mut App, show_problem: bool) {
     let spacious = area.width >= WELCOME_WIDTH && area.height >= WELCOME_HEIGHT;
     let top = u16::from(spacious);
+    let heading = Rect::new(area.x, area.y + top, area.width, 1);
     let area = Rect {
         y: area.y + top,
         height: area.height - top,
@@ -256,6 +267,9 @@ pub(super) fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &App, show_
         }
     }
     frame.render_widget(Paragraph::new(lines), area);
+    if heading.width >= 26 && !area.is_empty() {
+        super::sidebar::opener(frame, app, heading);
+    }
 }
 
 fn welcome_details(app: &App, width: usize, rows: usize, separated: bool) -> Vec<Line<'static>> {

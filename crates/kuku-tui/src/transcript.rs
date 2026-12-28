@@ -40,7 +40,7 @@ use self::rewound::RewindGroupState;
 pub(crate) use self::rewound::{RewindGroupAction, RewindGroupChoice, RewindGroupRequest};
 use self::timing::CardTiming;
 use self::tool::Tool;
-pub(crate) use self::tool::{ToolView, render_invocation};
+pub(crate) use self::tool::{ChangeId, RecordedChange, ToolView, render_invocation};
 use self::window::{AutoActivity, Block, Layout, RenderCache, Window};
 
 pub(crate) const HISTORY_PAGE: usize = 48;

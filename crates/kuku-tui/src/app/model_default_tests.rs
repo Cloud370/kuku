@@ -113,12 +113,15 @@ fn snapshot(selection: AgentSelection, pending_selection: Option<AgentSelection>
     };
     let summary = AgentSummary {
         address: "main".into(),
+        title: None,
+        model: Some(selection.model.clone()),
         creation_event_id: 1,
         status: AgentStatus::Running,
         turn: Some(3),
         execution_id: Some(12),
         pending_inputs: 0,
         assignment: None,
+        assignment_task: None,
         pending_delegations: Default::default(),
         admitted_task: Some("unchanged task".into()),
         queued_task: None,

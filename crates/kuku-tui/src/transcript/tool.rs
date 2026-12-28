@@ -19,6 +19,8 @@ use super::details::{InlineOutput, ScriptDetail};
 use super::{Row, ToolDetails, append_bounded, body_inset, capped, render_rows};
 
 mod activity;
+mod changes;
+pub(crate) use changes::{ChangeId, RecordedChange};
 mod command;
 pub(crate) use command::render_invocation;
 mod file_change;
@@ -771,7 +773,9 @@ impl Tool {
         self.state
             .outcome()
             .is_some_and(|outcome| outcome.status == "ok" && !outcome.attention)
-            && self.file_change().is_some_and(|change| !change.unconfirmed)
+            && self
+                .file_change()
+                .is_some_and(|change| !change.unconfirmed())
     }
 
     fn file_change(&self) -> Option<&FileChange> {

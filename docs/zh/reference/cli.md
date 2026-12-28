@@ -93,19 +93,14 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 | `Ctrl+C` | 在消息选择中返回。编辑时清空当前输入框。输入框为空时退出 TUI，服务端工作继续。 |
 | `Shift+Enter` 或 `Ctrl+J` | 草稿中换行。 |
 | `Esc` | 关闭弹窗或退出聚焦控件，不提交消息；输入框聚焦时打断正在运行的 Turn。关闭答复编辑器保留草稿；空闲且草稿为空时连按两次 `Esc` 在对话中定位旧消息。 |
-| `Ctrl+P` 或 `F1` | 按任务查看快捷键和用法帮助。用 ↑↓、PgUp/PgDn 或滚轮浏览，Esc 返回原草稿。 |
+| `Ctrl+P` | 按任务查看快捷键和用法帮助。用 ↑↓、PgUp/PgDn 或滚轮浏览，Esc 返回原草稿。 |
 | 空草稿按 `/`，或 `Ctrl+P` 后按 `/` | 搜索斜杠命令和 Skill；选中 Skill 会填入可编辑的 `/skill:NAME` 前缀。 |
 | `@` 或 `Tab` | 补全工作区相对路径。 |
-| `Alt+←` / `Alt+→` | 在 Agent 间循环切换（`main` 排第一，其余按地址排序）。 |
+| `Alt+←` / `Alt+→` | 按创建顺序循环切换 Agent。 |
 | 暂停时按 `Enter` | 在空输入框或选中的队列上继续可恢复的会话。输入了新消息时，按正常流程发送。 |
 | 输入框内按 `Alt+↑` | 选中排队输入。用 `E` 编辑自己的消息，或用 `Delete` 撤回。撤回 Agent 消息或委派任务需要确认。其他来源只读。 |
-| `F2` | 打开待审批的操作，或聚焦可处理的问题、恢复操作等。没有可用操作时保持当前焦点。 |
-| `Shift+F2` | 跨 Agent 打开问题，即使同时有待审批的操作。[回答问题](../guides/manage-sessions.md) |
-| `F3` | 打开工作区权限模式菜单。 |
-| `F4` | 查看提供给当前 Agent 的 Memory、来源与动态。 |
-| `F5` | 查看 Jobs，选中一项即显示实时预览。 |
-| `F6` | 开关 Agent 和 Jobs 侧栏。 |
-| `F7` | 空间足够时切换单区和双区。 |
+| 输入框内按 `Tab` | 没有菜单或补全时，查看待审批的操作或移到可用控件。按 `Enter` 执行选中的操作。 |
+| `Shift+Tab` | 移到上一个控件。审批和问题同时出现时，在输入框按此键[回答问题](../guides/manage-sessions.md)。 |
 | `Ctrl+T` | 切换当前模型支持的思考等级，下次安全请求时生效。TUI 按连接和模型记住主 Agent 的选择，重开或 `/new` 后沿用。旧会话和子 Agent 各自保留原设置。 |
 | **Repair credentials** | 出现匹配的认证失败后显示，用于更新受管本地连接并明确重启其服务；远程连接显示服务端修复步骤。[认证失败后的恢复](../start/configuration.md#认证失败后的恢复) |
 | **Messages**（窄屏 **Msg**） | 浏览当前 Agent 的用户、助手和工具条目并执行操作（`Full output` 打开保留输出或完整内联内容；多输出 JS 脚本可进一步选择单个动作）。按 `Esc` 返回上一层并保留选中项。 |
@@ -119,7 +114,7 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 
 面板内用 `↑` / `↓` 选择，`Enter` 确认当前操作，`Esc` 返回上一步或关闭。`Tab` / `Shift+Tab` 在选项或控件间移动。操作、路径和服务档位补全使用 `Tab` 补全输入。工具审批内用 `Tab` / `Shift+Tab` 切换待审批请求。只读输出用方向键和 Page Up / Page Down 滚动。
 
-弹窗中点击行可高亮；点击也可切换 Agent/Session、打开模型输入框或查看消息与输出。应用模型/思考设置、权限决定或服务重启仍需按 `Enter` 确认。
+点击接收方可以选择 Agent，点击**消息**可查看对话。回答问题或审批时，点击选项后再点确认按钮，也可以用方向键选择，按 `Enter` 提交。[审批一次操作](../how-it-works/permissions.md#审批一次操作)
 
 ### 输入历史
 
@@ -138,7 +133,10 @@ TUI 在客户端数据目录的 `input-history/` 保存已收到接收回执的�
 | `/messages` | | 查看或编辑消息，也可浏览对话分支。 |
 | `/input-history` | | 搜索并召回已发送的输入。 |
 | `/compact` | `/compress`、`/summarize` | 空闲时压缩当前 Agent 的较早上下文（支持 `/compact retry` 与 `/compact undo`）。 |
-| `/agents` | `/agent`、`/subagents` | 搜索 Session 中的 Agent、切换接收者或新建 Agent。 |
+| `/agents` | `/agent`、`/subagents` | 按标题、地址、模型或任务搜索，切换接收方或为当前 Agent 改名。新建 Agent 时可填写标题。 |
+| `/previous` | | 返回本 Session 中上一个查看过的 Agent。 |
+| `/rename` | | 编辑当前 Agent 的对话标题，地址不变。 |
+| `/sidebar` | | 显示或隐藏[侧栏](#侧栏)。 |
 | `/jobs` | `/job`、`/ps` | [浏览后台 Jobs](#后台-jobs)，也可用 `/jobs cancel <id>` 查看取消影响。 |
 | `/language` | | **语言 / Language**。用 ↑/↓ 预览跟随系统、简体中文或 English，Enter 保存到本地，Esc 恢复原设置。 |
 | `/model` | `/models` | 直接输入筛选，用 ↑/↓ 和 Enter 为当前 Agent 切换模型。本地操作包括 `Alt+A` 新增、`Alt+E` 编辑、`Alt+D` 设为默认和 `Alt+X` [核对删除范围](../start/configuration.md#交互式配置)。 |
@@ -155,9 +153,19 @@ TUI 在客户端数据目录的 `input-history/` 保存已收到接收回执的�
 | `/help` | `/hotkeys` | 查看键盘快捷键和用法帮助入口。 |
 | `/quit` | `/exit`、`/q` | 退出 TUI（已接纳任务在服务端继续）。 |
 
+### 侧栏
+
+宽屏时侧栏与对话并排显示，拖动分隔线可调整分区大小。窄屏时点击 `☰` 或输入 `/sidebar`，即可在对话上方打开工作台。
+
+点击 Agent 即可切换接收方，也可以用 `/agents` 打开列表，按 ↑/↓ 选择，按 `Enter` 切换。标题可以重复，注意核对地址。各 Agent 分别保留草稿和阅读位置。
+
+侧栏显示当前 Agent 最近一次的上下文占用和[缓存命中率](#状态与用量)，以及本 Session 的[后台任务](#后台-jobs)。
+
+文件列表只显示本 Session 各 Agent 已加载历史中确认的写入、编辑和删除，包括 `run_js` 中的操作。点击一条变更即可查看当时记录的结果。加载较早的消息时，列表可能随之变化。
+
 ### 后台 Jobs
 
-宽屏默认显示侧栏。点击顶部标签切换内容，拖动竖边调整宽度，拖动横向分隔线调整上下分区。选择 Agent 会切换输入目标。选择 Job 会显示所属 Agent 的命令、状态和最近输出，保留当前收件人和草稿。小屏可直接按 `F5`。
+输入 `/jobs` 或在侧栏选择 Job，即可预览所属 Agent、命令、状态和最近输出。当前接收方和草稿保持不变。
 
 | 操作 | 作用 |
 |---|---|
@@ -185,7 +193,7 @@ TUI 在客户端数据目录的 `input-history/` 保存已收到接收回执的�
 
 如果下一条消息的模型路由或生效服务档位与该 Agent 上一次请求不同，输入框上方会显示变化并提醒缓存可能无法复用。再按一次 Enter，按原先的时机发送。Esc 收起提示并保留草稿。
 
-输入区上方显示收件人（`To <agent>`）、输入投递状态（`Draft`、`Awaiting receipt`、`Input queued`、`Input accepted`）、当前 Turn 实时耗时及执行状态：
+切换 Agent 时，输入区显示接收方的标题或地址。这里还会显示输入投递状态（`Draft`、`Awaiting receipt`、`Input queued`、`Input accepted`）、当前 Turn 耗时和 Agent 的执行状态。
 
 - `Waiting for model`、`Thinking`、`Streaming reply`、`Writing tool arguments`、`Running tools`
 - `Waiting for reviewer`（等待 `reviewer` 返回委派结果）、`Waiting for answer`（等待答复）、`Waiting for approval`（等待授权）、`Failed`（执行出错）
@@ -284,7 +292,7 @@ kuku list [-a | --all] [--json]
 kuku list <SESSION_ID> [--json]
 ```
 
-列出所选工作区的 Session，也可用 `--all` 查看所有工作区。传入 Session ID 可列出其中的 Agent。
+列出所选工作区的 Session，也可用 `--all` 查看所有工作区。传入 Session ID 可列出其中的 Agent。加上 `--json` 可查看包含标题、模型 ID 和任务摘录的 [Agent 摘要](server-api.md#快照历史与观察)。
 
 ## `kuku pending`
 

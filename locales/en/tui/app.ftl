@@ -1,6 +1,16 @@
 app-version = Waiting for the previous version to finish.
     This window will connect automatically.
 app-create = Create Agent
+cmd-previous = Return to the previous Agent in this Session
+cmd-rename = Rename the current Agent conversation
+cmd-sidebar = Show or hide the workspace panel
+app-optional-title = Optional title
+app-title-rules = Use 1–120 characters on one line with no control characters.
+app-title-invalid = Invalid title. Enter 1–120 characters, including a non-space character, without line breaks or control characters.
+app-agent-rename = Rename conversation
+app-agent-renamed = Renamed the conversation with @{ $agent }
+app-rename-changed = The selected Agent changed. Reopen /rename to change the title.
+app-no-previous = No previous Agent in this Session · /agents
 app-agent-model = Agent model
 app-agent-effort = Agent thinking
 app-agent-tier = Agent service tier

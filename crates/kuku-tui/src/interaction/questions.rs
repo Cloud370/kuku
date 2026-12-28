@@ -60,14 +60,6 @@ impl App {
         true
     }
 
-    pub(super) fn first_question(&mut self) -> bool {
-        let Some(request) = self.question_list().first().copied() else {
-            return false;
-        };
-        let (target, id) = (self.question_target(request), request.id.clone());
-        self.answer_question(&target, &id)
-    }
-
     fn switch_question(&mut self, direction: isize) {
         let Some(Prompt {
             kind: PromptKind::Question { request, .. },
@@ -133,10 +125,6 @@ impl App {
     }
 
     pub(super) fn question_key(&mut self, key: KeyEvent) {
-        if Shortcut::REPLY.matches(key) {
-            self.contextual_key(key);
-            return;
-        }
         if let Some(direction) = Shortcut::tab_offset(key) {
             self.switch_question(direction);
             return;

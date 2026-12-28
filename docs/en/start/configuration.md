@@ -12,7 +12,7 @@ Run `kuku` in your project directory for [interactive setup](#interactive-setup)
 
 API-key tests can use your balance. Text, thinking and optional image trials each have a 4,096-token output budget and a 30-second timeout. ChatGPT setup reads the account catalog. Generation tests are optional.
 
-Choose **Edit config file** to see the path without sending requests. Press `F1` for your build’s setup guide or Esc to defer setup. Return with `Ctrl+L` or `/model`.
+Choose **Edit config file** to see the path without sending requests. Press `Ctrl+P` for your build’s setup guide or Esc to defer setup. Return with `Ctrl+L` or `/model`.
 
 ## Providers and credentials
 
@@ -35,7 +35,7 @@ Adding or editing a model refreshes the account catalog. Check the alias and mas
 
 ### Recover an authentication failure
 
-For an API key error, use `F2` → **Repair credentials** when offered. Paste the replacement key and confirm **Save credentials and restart local service**. This updates only the failing connection’s `api_key` without testing it. Retry the restart when idle if necessary. Once your Session, Agent and draft return, resend the input yourself.
+For an API key error, focus **Repair credentials** with a click or `Tab` when offered, then press `Enter`. Paste the replacement key and confirm **Save credentials and restart local service**. This updates only the failing connection’s `api_key` without testing it. Retry the restart when idle if necessary. Once your Session, Agent and draft return, resend the input yourself.
 
 For remote or token-authenticated services, repair credentials on the service host. If you changed an environment variable, restart the service there. For a subscription, [sign in again](#sign-in-to-a-subscription-on-a-headless-host).
 

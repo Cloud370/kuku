@@ -24,8 +24,10 @@ pub(crate) enum ChoiceKind {
     },
     Agent {
         target: Target,
+        title: Option<String>,
     },
     CreateAgent,
+    RenameAgent,
     AgentSetup(crate::app::agent_setup::AgentSetupAction),
     ModelRoute {
         model: Box<kuku_client::ModelSummary>,
@@ -91,6 +93,9 @@ impl ChoiceKind {
                     | CommandMenu::Rewind
                     | CommandMenu::Tree
                     | CommandMenu::Agents
+                    | CommandMenu::Previous
+                    | CommandMenu::Rename
+                    | CommandMenu::Sidebar
                     | CommandMenu::Jobs
                     | CommandMenu::Model
                     | CommandMenu::Thinking
@@ -105,6 +110,7 @@ impl ChoiceKind {
             ) | Self::Session { .. }
                 | Self::Agent { .. }
                 | Self::CreateAgent
+                | Self::RenameAgent
                 | Self::AgentSetup(_)
                 | Self::ModelRoute { .. }
                 | Self::Speed(_)
@@ -171,7 +177,14 @@ impl Choice {
     ) -> Self {
         let label = label.into();
         let detail = detail.into();
-        let search = format!("{label} {detail}").to_lowercase();
+        let search = match &kind {
+            ChoiceKind::Agent { target, title } => {
+                let name = title.as_deref().unwrap_or_default();
+                format!("{name} @{} {label} {detail}", target.agent)
+            }
+            _ => format!("{label} {detail}"),
+        }
+        .to_lowercase();
         Self {
             label,
             detail,
@@ -533,6 +546,7 @@ impl Picker {
         });
         let mut choices: Vec<_> = local.chain(remote).collect();
         if matches!(self.kind, PickerKind::Commands | PickerKind::Agents) && !query.is_empty() {
+            let address = query.strip_prefix('@').unwrap_or(query);
             choices.sort_by_key(|choice| match choice.kind {
                 ChoiceKind::Command(command) if Some(command) == exact_command => 0,
                 ChoiceKind::Command(command)
@@ -540,9 +554,10 @@ impl Picker {
                 {
                     1
                 }
-                ChoiceKind::Agent { ref target } if target.agent == query => 0,
-                ChoiceKind::Agent { ref target } if target.agent.starts_with(query) => 1,
-                _ => 2,
+                ChoiceKind::Agent { ref target, .. } if target.agent == address => 0,
+                ChoiceKind::Agent { ref target, .. } if target.agent.starts_with(address) => 1,
+                ChoiceKind::Agent { .. } if choice.search.starts_with(query) => 2,
+                _ => 3,
             });
         }
         choices
@@ -630,6 +645,10 @@ pub(crate) enum RewindLoad {
 #[derive(Debug)]
 pub(crate) enum PromptKind {
     Agent,
+    AgentTitle {
+        selection: Selection,
+        setup: Option<Box<crate::app::agent_setup::AgentSetup>>,
+    },
     Question {
         request: Box<kuku_client::QuestionRequest>,
         target: Target,
@@ -702,6 +721,10 @@ mod tests {
             "/resume",
             "/messages",
             "/input-history",
+            "/agents",
+            "/previous",
+            "/rename",
+            "/sidebar",
             "/compact",
             "/speed",
             "/fast",

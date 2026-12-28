@@ -1,11 +1,12 @@
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use kuku_client::Target;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
 
 use crate::app::{App, Modal};
 use crate::contextual::ContextControl;
 use crate::menu::PromptKind;
-use crate::selection::{ClickTarget, MouseAction};
+use crate::selection::{ClickTarget, MouseAction, RequestAction};
 
 impl App {
     pub(super) fn pointer(
@@ -58,38 +59,12 @@ impl App {
             }
             Some(MouseAction::Click(ClickTarget::Agent(target))) => self.select_agent(target),
             Some(MouseAction::Click(ClickTarget::Recipient)) => self.open_agents(),
-            Some(MouseAction::Click(ClickTarget::Request { target, request_id })) => {
-                self.focus_context_control(ContextControl::Request { target, request_id });
-            }
-            Some(MouseAction::Click(ClickTarget::AnswerChoice {
+            Some(MouseAction::Click(ClickTarget::Request {
                 target,
                 request_id,
-                index,
+                action,
             })) => {
-                if let Some(Modal::Prompt(prompt)) = &mut self.modal
-                    && let PromptKind::Question {
-                        target: current,
-                        request,
-                        choice,
-                        ..
-                    } = &mut prompt.kind
-                    && *current == target
-                    && request.id == request_id
-                    && prompt.editor.text().is_empty()
-                    && index.is_none_or(|i| i < request.options.len())
-                {
-                    *choice = index;
-                }
-            }
-            Some(MouseAction::Click(ClickTarget::Permission {
-                target,
-                request_id,
-                allow,
-            })) => {
-                if self.focus_permission(target.clone(), request_id.clone(), Some(allow)) {
-                    self.pane_mut().contextual_focus.cursor =
-                        Some(ContextControl::Request { target, request_id });
-                }
+                self.request_click(target, request_id, action, mouse);
             }
             Some(MouseAction::Click(ClickTarget::Contextual(control))) => {
                 if dismiss_cache_warning {
@@ -128,6 +103,83 @@ impl App {
         }
     }
 
+    fn request_click(
+        &mut self,
+        target: Target,
+        request_id: String,
+        action: RequestAction,
+        mouse: MouseEvent,
+    ) {
+        match action {
+            RequestAction::Open | RequestAction::Review => {
+                if action == RequestAction::Open || !self.open_approval_for(&target, &request_id) {
+                    self.focus_context_control(ContextControl::Request { target, request_id });
+                }
+            }
+            RequestAction::Permission(allow) => {
+                if self.focus_permission(target.clone(), request_id.clone(), Some(allow)) {
+                    self.pane_mut().contextual_focus.cursor =
+                        Some(ContextControl::Request { target, request_id });
+                }
+            }
+            RequestAction::Inline(key, choice) => {
+                if self.modal.is_none()
+                    && self.selection().target == target
+                    && self.pane().focused_permission_id() == Some(request_id.as_str())
+                    && self.pane().permission_choice == choice
+                {
+                    self.key(key.event());
+                }
+            }
+            RequestAction::Approval(button) => {
+                if let Some(key) = self.approval_button(&target, &request_id, button) {
+                    self.key(key.event());
+                }
+            }
+            RequestAction::AnswerChoice(_)
+            | RequestAction::AnswerField(_)
+            | RequestAction::Question(..) => {
+                let Some(Modal::Prompt(prompt)) = &mut self.modal else {
+                    return;
+                };
+                let PromptKind::Question {
+                    target: current,
+                    request,
+                    choice,
+                    ..
+                } = &mut prompt.kind
+                else {
+                    return;
+                };
+                if *current != target || request.id != request_id {
+                    return;
+                }
+                match action {
+                    RequestAction::AnswerChoice(index)
+                        if prompt.editor.text().is_empty()
+                            && index.is_none_or(|i| i < request.options.len()) =>
+                    {
+                        *choice = index
+                    }
+                    RequestAction::AnswerField(field) => {
+                        *choice = None;
+                        prompt.editor.place_cursor(
+                            usize::from(field.width),
+                            usize::from(mouse.column - field.x),
+                            usize::from(mouse.row - field.y),
+                        );
+                    }
+                    RequestAction::Question(key, selected, revision)
+                        if *choice == selected && prompt.editor.content_revision() == revision =>
+                    {
+                        self.key(key.event())
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn click_target(&self, mouse: MouseEvent) -> Option<ClickTarget> {
         if !matches!(
             mouse.kind,
@@ -137,6 +189,28 @@ impl App {
             return None;
         }
         let position = Position::new(mouse.column, mouse.row);
+        let selection = if self.modal.is_some() {
+            &self.modal_selection
+        } else {
+            &self.text_selection
+        };
+        if let Some(&(_, action)) = selection
+            .request_hits
+            .iter()
+            .find(|(area, _)| area.contains(position))
+        {
+            let (target, request_id) = match action {
+                RequestAction::Review | RequestAction::Approval(_) => {
+                    selection.approval_hit.as_ref()?
+                }
+                _ => self.request_hit.as_ref()?,
+            };
+            return Some(ClickTarget::Request {
+                target: target.clone(),
+                request_id: request_id.clone(),
+                action,
+            });
+        }
         match &self.modal {
             Some(Modal::Picker(picker)) => {
                 picker.hit(position).map(ClickTarget::Picker).or_else(|| {
@@ -162,10 +236,10 @@ impl App {
                     .option_rows
                     .iter()
                     .find(|(rows, _)| rows.contains(&row))?;
-                Some(ClickTarget::AnswerChoice {
+                Some(ClickTarget::Request {
                     target: target.clone(),
                     request_id: request_id.clone(),
-                    index: *index,
+                    action: RequestAction::AnswerChoice(*index),
                 })
             }
             Some(
@@ -203,29 +277,24 @@ impl App {
                     Some(ClickTarget::Composer)
                 } else if self.recipient_area.contains(position) {
                     Some(ClickTarget::Recipient)
-                } else if self.permission_choice_areas[0].contains(position) {
-                    self.request_hit
-                        .as_ref()
-                        .map(|(target, request_id)| ClickTarget::Permission {
-                            target: target.clone(),
-                            request_id: request_id.clone(),
-                            allow: false,
-                        })
-                } else if self.permission_choice_areas[1].contains(position) {
-                    self.request_hit
-                        .as_ref()
-                        .map(|(target, request_id)| ClickTarget::Permission {
-                            target: target.clone(),
-                            request_id: request_id.clone(),
-                            allow: true,
-                        })
                 } else if self.request_area.contains(position) {
-                    self.request_hit
-                        .as_ref()
-                        .map(|(target, request_id)| ClickTarget::Request {
-                            target: target.clone(),
-                            request_id: request_id.clone(),
-                        })
+                    let (target, request_id) = self.request_hit.as_ref()?;
+                    let action = if let Some(index) = self
+                        .permission_choice_areas
+                        .iter()
+                        .position(|area| area.contains(position))
+                    {
+                        RequestAction::Permission(index == 1)
+                    } else if self.pane().focused_permission_id().is_some() {
+                        return None;
+                    } else {
+                        RequestAction::Open
+                    };
+                    Some(ClickTarget::Request {
+                        target: target.clone(),
+                        request_id: request_id.clone(),
+                        action,
+                    })
                 } else if self.delivery_area.contains(position) {
                     let row = mouse.row.saturating_sub(self.delivery_area.y);
                     self.delivery_hits

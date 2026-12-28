@@ -1,6 +1,6 @@
 # Tool permissions
 
-To review a project without changing files, choose **Read-only**. To approve each edit or command, choose **Ask**. Press `F3` or enter `/permissions` in the TUI. One mode applies to every Agent in the Session.
+To review a project without changing files, choose **Read-only**. To approve each edit or command, choose **Ask**. Enter `/permissions` in the TUI. The mode applies to every Session in this workspace.
 
 | Mode | Workspace actions |
 |---|---|
@@ -10,7 +10,9 @@ To review a project without changing files, choose **Read-only**. To approve eac
 
 ## Review a request
 
-Press `F2` to see the Agent, action, working directory and reason. Use `Tab` to switch requests. `Y` allows once and `N` denies. For an Ask-mode request, `A` trusts the workspace and switches to Full access before approval. Host requests offer only one-time decisions.
+Click the request or press `Tab` from the composer. Check the Agent, action, working directory and reason. In the approval panel, switch requests with `Tab` or `Shift+Tab`. Click a choice and then **Apply**, or use ↑/↓ and `Enter`.
+
+The panel also accepts direct decisions. `y` allows once and `n` denies. For an Ask-mode request, `a` trusts the workspace and switches to Full access before approval. Host requests offer only one-time decisions.
 
 For example, to deny a command requested by `reviewer`, use its Session and request IDs.
 

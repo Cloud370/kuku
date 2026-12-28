@@ -1,6 +1,13 @@
-side-tiny = 加宽窗口即可显示侧栏。
 side-queue = 排队 { $count } 条
 side-pending = 待处理 { $count } 项
 side-last = 上次记录的状态
-side-switch = 切换 Agent
 side-new = 等待第一条消息
+sidebar-usage-speed = 平均生成速度
+sidebar-usage-cost = 已报告费用
+changes-loaded = 本会话已加载记录
+changes-empty = 暂无已确认的写入
+side-team = 成员
+side-changes = 变更
+side-previous = 上一个
+side-all = 全部
+side-menu = 工作台

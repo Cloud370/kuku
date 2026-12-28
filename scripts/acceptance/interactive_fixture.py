@@ -40,10 +40,10 @@ TOOL_PROGRAM = f"./fixture-command{EXE}"
 
 
 def is_composer_heading(line):
-    # Centering changes the left margin. Exclude sidebar children (↳ @name) by content.
+    # The composer has one or two cells of padding. Sidebar rows add a selection gutter.
     activity = r"(?:[\u2800-\u28ff]{2}|[↑…◇↓✓]|↳(?!\s+@))\s+\S"
     recipient = r"(?:(?:Send to|To) [^▾]+ ▾\s+)?"
-    return bool(re.match(r"^ *[│┃]\s+" + recipient + activity, line))
+    return bool(re.match(r"^ *[│┃] {1,2}" + recipient + activity, line))
 
 
 def cleanup_path(path):
@@ -376,8 +376,8 @@ def history(client, workspace, session, agent="main"):
     return client.request("GET", f"/sessions/{session}/history?{params}").as_json()["entries"]
 
 
-def delegate_reviewer(provider, prompt, instructions, task):
-    parent, child, request = provider.delegate(provider.next(prompt), "reviewer", task, instructions=instructions)
+def delegate_reviewer(provider, prompt, instructions, task, **options):
+    parent, child, request = provider.delegate(provider.next(prompt), "reviewer", task, instructions=instructions, **options)
     assert prompt not in json.dumps(child.request["messages"], ensure_ascii=False), (
         "The reviewer must receive the delegated input in its own context"
     )
@@ -797,8 +797,8 @@ class Terminal:
             raise AssertionError(f"{error}\nLast terminal screen:\n{viewport.get('screen', '')}") from error
 
     def expect_first_model_settings(self):
-        self.expect("Set up a model", also=("Find and test models", "Edit config file"),
-                    absent=("kuku service offline", "F2 Reconnect"))
+        self.expect("Set up a model", also=("Find and test models", "Edit config file", "Ctrl+P  Configuration guide"),
+                    absent=("kuku service offline", "Reconnect"))
 
     def exit_cleanly(self, keys="/quit\r"):
         self.press(keys)

@@ -2,9 +2,11 @@
 
 ## 把任务交给第二个 Agent
 
-在终端启动 `kuku`，让主 Agent 分工。例如：“把测试审查委派给新 Agent，取名 reviewer。你同时检查构建说明，最后汇总两边的发现。”
+在终端启动 `kuku`，让主 Agent 分工。例如：“把测试审查委派给新 Agent，地址用 `reviewer`，标题用‘测试覆盖’。你同时检查构建说明，最后汇总两边的发现。”
 
-打开 reviewer 的卡片即可跟进进度。reviewer 正常回答后，结果会回到发起委派的 Agent。需要复查时，请主 Agent 再次委派给已有的 `reviewer`，沿用它自己的上下文。
+在侧栏选择**测试覆盖**，或用 `/agents` 选中 `reviewer`。用 `/rename` 更改它的标题，用 `/previous` 返回刚才的对话。
+
+`reviewer` 的答复会回到发起委派的 Agent。需要复查时，请主 Agent 再次委派给已有的 `reviewer`，沿用它自己的上下文。
 
 ## 直接指定接收方
 

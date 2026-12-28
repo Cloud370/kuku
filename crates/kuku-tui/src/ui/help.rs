@@ -111,12 +111,12 @@ fn contents(width: usize) -> Vec<Line<'static>> {
         (
             t.help_workspace(),
             [
-                (Key::REPLY.label, t.help_review()),
-                (Key::PERMISSIONS.label, t.help_permission()),
-                (Key::MEMORY.label, t.help_memory()),
-                (Key::JOBS.label, t.help_jobs()),
-                (Key::SIDEBAR.label, t.help_sidebar()),
-                (Key::SPLIT.label, t.help_split()),
+                (Key::TAB.label, t.help_review()),
+                (Key::BACK_TAB.label, t.help_questions()),
+                ("/permissions", t.help_permission()),
+                ("/memory", t.help_memory()),
+                ("/jobs", t.help_jobs()),
+                ("/sidebar", t.help_sidebar()),
             ],
         ),
         (
@@ -136,9 +136,9 @@ fn contents(width: usize) -> Vec<Line<'static>> {
                 (Key::MODEL.label, t.help_model()),
                 (Key::CYCLE_THINKING.label, t.shell_cycle()),
                 ("Alt+←/→", t.help_switch()),
-                (Key::QUESTIONS.label, t.help_questions()),
+                ("/agents", t.cmd_agents()),
                 ("/", t.help_search()),
-                ("Ctrl+P / F1", t.help_open()),
+                (Key::ACTIONS.label, t.help_open()),
             ],
         ),
     ];

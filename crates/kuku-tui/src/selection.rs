@@ -2,10 +2,24 @@ use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Position, Rect};
 
+use crate::app::permissions::ApprovalAction;
 use crate::contextual::ContextControl;
+use crate::keys::Shortcut;
 use crate::menu::PickerHit;
 use crate::theme;
 use crate::transcript::{DetailKey, RewindGroupAction};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestAction {
+    Open,
+    Review,
+    Permission(bool),
+    Inline(Shortcut, Option<bool>),
+    Approval(ApprovalAction),
+    AnswerChoice(Option<usize>),
+    AnswerField(Rect),
+    Question(Shortcut, Option<usize>, u64),
+}
 
 #[derive(PartialEq, Eq)]
 pub(crate) enum ClickTarget {
@@ -23,16 +37,7 @@ pub(crate) enum ClickTarget {
     Request {
         target: kuku_client::Target,
         request_id: String,
-    },
-    AnswerChoice {
-        target: kuku_client::Target,
-        request_id: String,
-        index: Option<usize>,
-    },
-    Permission {
-        target: kuku_client::Target,
-        request_id: String,
-        allow: bool,
+        action: RequestAction,
     },
     Transcript,
     Composer,
@@ -59,6 +64,10 @@ pub(crate) struct TextSelection {
     areas: Vec<Rect>,
     transcript_insets: Option<(Rect, Vec<TextInsets>)>,
     messages_area: Option<Rect>,
+    pub(crate) request_hits: Vec<(Rect, RequestAction)>,
+    // The approval banner or dialog can address a different Agent from
+    // the inline question. Keep its rendered identity until the next frame.
+    pub(crate) approval_hit: Option<(kuku_client::Target, String)>,
     drag: Option<Drag>,
 }
 
@@ -135,6 +144,9 @@ impl TextSelection {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(drag) = &mut self.drag {
+                    // Terminals can report a drag in the same cell, or clamp
+                    // motion at the edge. Neither may activate a button.
+                    drag.click = None;
                     drag.move_to(
                         point,
                         buffer,
@@ -155,14 +167,14 @@ impl TextSelection {
                 return (drag.anchor != drag.end && !drag.text.trim().is_empty())
                     .then_some(MouseAction::Copy(drag.text));
             }
-            MouseEventKind::Moved => self.drag = None,
-            MouseEventKind::Down(MouseButton::Middle | MouseButton::Right)
+            MouseEventKind::Moved
+            | MouseEventKind::Down(MouseButton::Middle | MouseButton::Right)
             | MouseEventKind::Drag(MouseButton::Middle | MouseButton::Right)
             | MouseEventKind::Up(MouseButton::Middle | MouseButton::Right)
             | MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown
             | MouseEventKind::ScrollLeft
-            | MouseEventKind::ScrollRight => {}
+            | MouseEventKind::ScrollRight => self.drag = None,
         }
         None
     }
@@ -187,6 +199,8 @@ impl TextSelection {
 
     pub(crate) fn clear(&mut self) {
         self.areas.clear();
+        self.request_hits.clear();
+        self.approval_hit = None;
         self.transcript_insets = None;
         self.messages_area = None;
         self.cancel_drag();

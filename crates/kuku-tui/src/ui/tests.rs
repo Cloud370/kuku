@@ -484,8 +484,15 @@ fn blank_welcome_scales_down_and_active_session_uses_one_branded_row() {
         let rows: Vec<_> = buffer_rows(frame.buffer).collect();
         let x = usize::from(app.composer_area.x);
         assert_eq!("", rows[0].trim());
+        let heading = format!("{}⢎⡱  kuku · New session", " ".repeat(x));
+        assert!(
+            rows[1].starts_with(&heading) && rows[1].trim_end().ends_with("Workspace"),
+            "{}",
+            rows[1]
+        );
+        let (button, _) = cell(frame.buffer, "☰");
+        assert!((0..button - 1).all(|x| frame.buffer[(x, 1)].bg == ratatui::style::Color::Reset));
         for (row, text) in [
-            (1, "⢎⡱  kuku · New session"),
             (3, "Workspace  /workspace"),
             (4, "Model      work/fixture-model"),
             (6, "Skills   /skill: Browse"),
@@ -512,6 +519,11 @@ fn blank_welcome_scales_down_and_active_session_uses_one_branded_row() {
         );
     }
 
+    let mut terminal = Terminal::new(TestBackend::new(118, 28)).unwrap();
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    click(&mut app, frame.buffer, cell(frame.buffer, "☰"));
+    assert_eq!(app.sidebar.show, Some(true));
+    app.sidebar.show = Some(false);
     let short = screen(&mut app, 29, 6);
     assert!(short.lines().next().unwrap().contains("kuku · New session"));
     assert!(short.contains("Ask “How do I use kuku?”"));
@@ -558,6 +570,113 @@ fn blank_configuration_screen_keeps_pasted_draft_on_wide_and_narrow_terminals() 
     let view = screen(&mut app, 29, 13);
     assert!(view.contains("last e\u{301}"));
     assert!(view.contains("Offline"));
+}
+
+fn team() -> App {
+    let mut app = app();
+    app.sidebar.show = None;
+    app.select(app.active.clone(), true, "Review".into());
+    let mut state = snapshot(&app, "idle", json!(null), json!(null));
+    state.agents = (0..=10)
+        .map(|i| {
+            let agent = if i == 0 {
+                "main".to_owned()
+            } else {
+                format!("reviewer{i:02}")
+            };
+            serde_json::from_value(json!({
+                "address":agent, "creation_event_id":i+1, "status":"idle", "pending_inputs":0,
+                "model":"fixture-model", "title":(i>0).then(|| format!("审查{i:02}"))
+            }))
+            .unwrap()
+        })
+        .collect();
+    app.update(Update::Loaded(
+        app.selection(),
+        state,
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        },
+    ));
+    app.pane_mut().draft.insert("unsent main");
+    app.effects.clear();
+    app
+}
+
+#[test]
+fn ten_conversations_fit_and_switch_by_address_with_separate_drafts() {
+    let mut app = team();
+    for (width, height) in [(166, 42), (106, 27), (39, 30)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        if width == 39 {
+            let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            click(&mut app, frame.buffer, cell(frame.buffer, "☰"));
+        }
+        let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let rows: Vec<_> = buffer_rows(frame.buffer)
+            .map(|s| s.replace(' ', ""))
+            .collect();
+        for index in 1..=10 {
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains(&format!("审查{index:02}"))),
+                "{width}: {rows:#?}"
+            );
+        }
+        assert!(rows.iter().any(|row| row.contains("Cachehit")));
+        assert!(!rows[0].contains("/agents") && !rows[0].contains("/previous"));
+        if width == 166 {
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains("fixture-model·@reviewer10"))
+            );
+        }
+        if width == 39 {
+            let y = rows.iter().position(|row| row.contains("审查10")).unwrap();
+            click(&mut app, frame.buffer, (7, y as u16));
+        }
+    }
+    assert_eq!(app.active.agent, "reviewer10");
+    app.pane_mut().draft.insert("review notes");
+    let mut terminal = Terminal::new(TestBackend::new(106, 27)).unwrap();
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    click(&mut app, frame.buffer, text_position(frame.buffer, "@main"));
+    assert_eq!(app.active.agent, "main");
+    assert_eq!(app.pane().draft.text(), "unsent main");
+    app.select_previous_agent();
+    assert_eq!(app.pane().draft.text(), "review notes");
+    assert!(
+        !app.effects
+            .iter()
+            .any(|job| matches!(job, Job::Save(_) | Job::Send(_)))
+    );
+}
+
+#[test]
+fn drawer_keeps_keyboard_focus_through_resize_and_cannot_edit_hidden_input() {
+    let mut app = team();
+    screen(&mut app, 39, 30);
+    app.toggle_sidebar();
+    for (width, height) in [(39, 30), (18, 8), (120, 32)] {
+        let view = screen(&mut app, width, height);
+        assert!(!view.contains("unsent main"));
+        key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+        event(&mut app, Event::Paste("hidden edit".into()));
+        assert_eq!(app.pane().draft.text(), "unsent main");
+        if width == 39 {
+            key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+    }
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.active.agent, "reviewer01");
+    assert!(
+        !app.effects
+            .iter()
+            .any(|job| matches!(job, Job::Save(_) | Job::Send(_)))
+    );
 }
 
 #[test]
@@ -806,9 +925,9 @@ fn waiting_request_is_explicit_and_escape_preserves_message_draft() {
     ));
     event(&mut app, Event::Paste("my independent draft".into()));
     let view = screen(&mut app, 82, 20);
-    assert!(view.contains("main · Decision required · F2 Reply"));
+    assert!(view.contains("main · Decision required · Tab Reply"));
     assert!(view.contains("Which test target?"));
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert_eq!("my independent draft", app.pane().draft.text());
     assert!(
@@ -816,7 +935,7 @@ fn waiting_request_is_explicit_and_escape_preserves_message_draft() {
             .iter()
             .any(|effect| matches!(effect, Job::Save(_)))
     );
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     event(&mut app, Event::Paste("workspace tests".into()));
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let action = app
@@ -1053,9 +1172,10 @@ fn picker_click_cannot_switch_agents_when_the_visible_choice_was_replaced() {
     let session_id = app.active.session.clone();
     let choice = |agent: &str| {
         Choice::new(
-            "评审者",
             "Ready",
+            "",
             ChoiceKind::Agent {
+                title: Some("评审者".into()),
                 target: Target {
                     workspace: workspace.clone(),
                     session_id: session_id.clone(),

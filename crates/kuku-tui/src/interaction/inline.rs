@@ -4,13 +4,44 @@ use kuku_client::{Action, Error, InputSource, MessageDraft, Target};
 use ratatui::style::Style;
 
 use crate::app::{App, KeyboardFocus, PendingStage, QueueAction};
+use crate::contextual::ContextControl;
 use crate::jobs::{Job, Selection};
 use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap_bounded};
 use crate::menu::PromptKind;
+use crate::selection::RequestAction;
 use crate::text::{shorten, single_line};
 
 impl App {
+    pub(crate) fn open_current_request(&mut self) -> bool {
+        if self.modal.is_some() {
+            return false;
+        }
+        if let Some(id) = self
+            .pane()
+            .pending_request_id()
+            .filter(|id| !self.request_reply_pending(&self.active, id))
+            .map(str::to_owned)
+        {
+            return self.focus_context_control(ContextControl::Request {
+                target: self.selection().target,
+                request_id: id,
+            });
+        }
+        if let Some((target, id)) = self.first_approval(true) {
+            return self.open_approval_for(&target, &id);
+        }
+        let Some(question) = self
+            .question_list()
+            .into_iter()
+            .find(|request| request.agent == self.active.agent)
+        else {
+            return false;
+        };
+        let id = question.id.clone();
+        self.answer_question(&self.selection().target, &id)
+    }
+
     pub(super) fn inline_key(&mut self, key: KeyEvent) -> bool {
         match self.pane().keyboard_focus {
             KeyboardFocus::Queue => self.queue_key(key),
@@ -135,18 +166,13 @@ impl App {
             self.problem(ui().actions_gone());
             return true;
         };
-        if key.code == KeyCode::PageUp {
-            let page = self.pane().request_detail_page_size.max(1);
-            let end = self.request_scroll_end(page);
-            let pane = self.pane_mut();
-            pane.request_scroll = pane.request_scroll.saturating_sub(page).min(end);
-            return true;
-        }
-        if key.code == KeyCode::PageDown {
-            let page = self.pane().request_detail_page_size.max(1);
-            let end = self.request_scroll_end(page);
-            let pane = self.pane_mut();
-            pane.request_scroll = pane.request_scroll.saturating_add(page).min(end);
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = self.pane().request_detail_page_size.max(1) as isize;
+            self.scroll_permission(if key.code == KeyCode::PageUp {
+                -page
+            } else {
+                page
+            });
             return true;
         }
         if Shortcut::UP.matches(key) || Shortcut::DOWN.matches(key) {
@@ -163,6 +189,13 @@ impl App {
             let Some(allow) = self.pane().permission_choice else {
                 return true;
             };
+            if !self.approval_choice_visible(
+                &self.active,
+                focused,
+                RequestAction::Permission(allow),
+            ) {
+                return true;
+            }
             let request_id = focused.to_owned();
             self.issue(
                 self.active.clone(),
@@ -173,19 +206,21 @@ impl App {
         true
     }
 
-    fn request_scroll_end(&self, page: usize) -> usize {
+    pub(super) fn scroll_permission(&mut self, amount: isize) {
         let Some(request) = self.pane().permission() else {
-            return 0;
+            return;
         };
+        let page = self.pane().request_detail_page_size.max(1);
+        let offset = self.pane().request_scroll.saturating_add_signed(amount);
         let details =
             ui().actions_summary(single_line(&request.summary), request.candidate.as_str());
         let total = wrap_bounded(
             render_literal(&details, Style::default()),
             usize::from(self.request_area.width).max(1),
-            usize::MAX,
+            offset.saturating_add(page),
         )
         .len();
-        total.saturating_sub(page)
+        self.pane_mut().request_scroll = offset.min(total.saturating_sub(page));
     }
 
     pub(crate) fn queue_mutation_pending(&self, input_id: &str) -> bool {

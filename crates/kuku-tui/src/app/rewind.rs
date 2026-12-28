@@ -20,6 +20,15 @@ pub(super) struct EditedDraft {
 }
 
 impl Pane {
+    pub(super) fn invalidate_rewind_history(&mut self, commit: u64) -> bool {
+        if commit <= self.last_history_change {
+            return false;
+        }
+        self.last_history_change = commit;
+        self.transcript.invalidate_after_rewind();
+        true
+    }
+
     pub(crate) fn original_message(&self) -> Option<u64> {
         self.edited_draft.as_ref().map(|draft| draft.event_id)
     }
@@ -217,11 +226,9 @@ impl App {
         let request = HistoryRequest::Recent;
         let selection = self.selection();
         let pane = self.pane_mut();
-        if commit <= pane.last_history_change {
+        if !pane.invalidate_rewind_history(commit) {
             return;
         }
-        pane.last_history_change = commit;
-        pane.transcript.invalidate_after_rewind();
         if pane.history_in_flight.is_some() {
             pane.history_invalidated = true;
             return;

@@ -33,7 +33,16 @@ impl ToolView {
         match &self.format {
             OutputFormat::Text => None,
             OutputFormat::Json => Some(file_source(&self.details, "json")),
-            OutputFormat::Change(change) => Some(change.lines(width, MAX_VISUAL_ROWS)),
+            OutputFormat::Change(change) => {
+                let mut lines = change.lines(width, MAX_VISUAL_ROWS);
+                if lines.is_empty() && change.tool() != "remove_file" {
+                    if let Some(line) = change.first_changed_line {
+                        lines.push(Line::from(ui().tool_number(line.to_string())));
+                    }
+                    lines.push(Line::styled(ui().tool_no_preview(), Style::new().fg(MUTED)));
+                }
+                Some(lines)
+            }
         }
     }
 }
@@ -47,7 +56,7 @@ impl Tool {
     ) -> Vec<Row> {
         let path = self.invocation();
         let mut rows = vec![compact_change_row(change, path, width)];
-        if change.unconfirmed {
+        if change.unconfirmed() {
             rows.push(Row::caption(ui().tool_durability(), "", WARNING, width));
         }
         rows.extend(match details {
@@ -80,7 +89,7 @@ pub(crate) struct FileChange {
     preview_line_numbers: Vec<u64>,
     first_changed_line: Option<u64>,
     stats: ChangeStats,
-    pub(super) unconfirmed: bool,
+    pub(super) commit_state: Option<FileCommitState>,
     diff: bool,
     truncated: bool,
 }
@@ -104,9 +113,29 @@ impl FileChange {
             }
             _ => None,
         }?;
-        change.unconfirmed = FileMutationFacts::from_structured(result)
-            .is_ok_and(|facts| facts.commit_state == FileCommitState::PublishedUnconfirmed);
+        change.commit_state = FileMutationFacts::from_structured(result)
+            .ok()
+            .map(|facts| facts.commit_state);
         Some(change)
+    }
+
+    pub(super) fn unconfirmed(&self) -> bool {
+        self.commit_state == Some(FileCommitState::PublishedUnconfirmed)
+    }
+
+    pub(super) fn view(self, path: &str) -> ToolView {
+        let summary = if self.unconfirmed() {
+            ui().tool_save_pending(self.stats.text())
+        } else {
+            self.stats.text()
+        };
+        ToolView {
+            name: format!("{} {}", self.verb(), single_line(path)),
+            invocation: path.to_owned(),
+            summary,
+            format: OutputFormat::Change(self),
+            ..ToolView::default()
+        }
     }
 
     fn from_write(result: &Value, content: Option<&str>, truncated: bool) -> Self {
@@ -304,10 +333,6 @@ impl FileChange {
         if width >= digits + 7 { digits } else { 0 }
     }
 
-    pub(super) fn stats(&self) -> String {
-        self.stats.text()
-    }
-
     fn lines(&self, width: usize, limit: usize) -> Vec<Line<'static>> {
         if self.diff {
             return diff::render(
@@ -351,7 +376,7 @@ impl FileChange {
             preview_line_numbers: Vec::new(),
             first_changed_line: None,
             stats,
-            unconfirmed: false,
+            commit_state: None,
             diff,
             truncated: truncated || head.len() != content.len(),
         }

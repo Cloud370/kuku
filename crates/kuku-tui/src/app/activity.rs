@@ -602,11 +602,22 @@ impl App {
         } = &event
         {
             // The selected Agent's observer also sees peer commits in this
-            // Session. Invalidate requests on cached panes before navigation
-            // can expose those older snapshots again.
+            // Session. Invalidate stale requests and history on the owning
+            // pane even while the user is viewing a different Agent.
             let address = Address::new(active_address.session.clone(), agent.clone());
             if let Some(pane) = self.panes.get_mut(&address) {
                 pane.note_permission_change(*id, Some(operation.as_str()));
+                if matches!(operation.as_str(), "message_rewind" | "history_jump")
+                    && *id > pane.last_event
+                {
+                    if agent == &active_agent {
+                        self.refresh_rewind_history(*id);
+                    } else {
+                        // Changes reads cached peers too. Discard both history
+                        // windows now and let normal selection reload this Agent.
+                        pane.invalidate_rewind_history(*id);
+                    }
+                }
             }
             if matches!(
                 operation.as_str(),
@@ -623,12 +634,6 @@ impl App {
                     self.question_defaulted(&address, id);
                 }
                 self.close_questions(&address, request, *id);
-            }
-            if agent == &active_agent
-                && matches!(operation.as_str(), "message_rewind" | "history_jump")
-                && *id > self.pane().last_event
-            {
-                self.refresh_rewind_history(*id);
             }
         }
         self.related_agents.observe(&event, &active_agent);

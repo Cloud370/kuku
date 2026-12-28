@@ -2,16 +2,19 @@ use crate::i18n::ui;
 use std::cell::Cell;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use kuku_client::{Action, Error, Observation, PendingApproval, PermissionMode};
+use kuku_client::{Action, Error, Observation, PendingApproval, PermissionMode, Target};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 use crate::jobs::{Job, Selection};
 use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap_bounded};
+use crate::selection::RequestAction;
 use crate::theme::{ACCENT, MUTED, emphasis};
+use crate::ui::RequestButtons;
 
 use super::{Address, App, KeyboardFocus, Modal};
 
@@ -184,10 +187,18 @@ impl App {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ApprovalChoice {
+pub(crate) enum ApprovalChoice {
     Allow,
     Deny,
     Full,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalAction {
+    Select(ApprovalChoice),
+    Apply(ApprovalChoice),
+    Next,
+    Close,
 }
 
 #[derive(Debug)]
@@ -199,6 +210,15 @@ pub(crate) struct ApprovalEditor {
 }
 
 impl ApprovalEditor {
+    pub(crate) fn request_hit(&self, app: &App) -> (Target, String) {
+        (app.target(&self.address), self.request_id.clone())
+    }
+
+    pub(crate) fn scroll(&self, amount: isize) {
+        self.detail_offset
+            .set(self.detail_offset.get().saturating_add_signed(amount));
+    }
+
     fn choice(&self, can_trust: bool) -> ApprovalChoice {
         match self.selected {
             ApprovalChoice::Full if !can_trust => ApprovalChoice::Deny,
@@ -216,13 +236,36 @@ impl ApprovalEditor {
         area: Rect,
         approvals: &[PendingApproval],
         mode: Option<PermissionMode>,
-    ) {
+    ) -> RequestButtons {
+        let mut buttons = RequestButtons::default();
+        let width = usize::from(area.width);
+        let height = usize::from(area.height);
+        let (apply, dismiss) = if ui().perm_apply().width() + 3 + ui().perm_close().width() <= width
+        {
+            (ui().perm_apply(), ui().perm_close())
+        } else {
+            (ui().perm_apply_short(), ui().actions_close())
+        };
+        let close = |buttons: &mut RequestButtons, line: &mut Line<'static>, row| {
+            buttons.push(
+                line,
+                row,
+                width,
+                dismiss,
+                Some(RequestAction::Approval(ApprovalAction::Close)),
+            );
+        };
         let Some(index) = approvals.iter().position(|item| {
             item.request.id == self.request_id
                 && item.request.conversation.as_str() == self.address.agent
         }) else {
-            frame.render_widget(Paragraph::new(ui().approval_closed()), area);
-            return;
+            let mut line = Line::default();
+            close(&mut buttons, &mut line, 0);
+            frame.render_widget(
+                Paragraph::new(vec![line, Line::raw(ui().approval_closed())]),
+                area,
+            );
+            return buttons;
         };
         let approval = &approvals[index];
         let request = &approval.request;
@@ -262,9 +305,8 @@ impl ApprovalEditor {
         ];
         let can_trust = Self::can_trust(approval, mode);
         let count = if can_trust { 3 } else { 2 };
-        let rows = usize::from(area.height)
-            .saturating_sub(lines.len() + count + 2)
-            .max(1);
+        let available = height.saturating_sub(lines.len() + count + 1);
+        let rows = available.saturating_sub(1).max(1);
         let offset = self.detail_offset.get();
         let detail_lines = wrap_bounded(
             render_literal(&details, emphasis(MUTED)),
@@ -275,12 +317,22 @@ impl ApprovalEditor {
         self.detail_offset.set(offset);
         let scrollable = detail_lines.len() > rows;
         lines.extend(detail_lines.into_iter().skip(offset).take(rows));
-        if scrollable {
+        if scrollable && available > rows {
             lines.push(Line::styled(ui().perm_scroll(), emphasis(MUTED)));
         }
+        let selected = self.choice(can_trust);
+        let mut visible = false;
         for (choice, label) in labels.into_iter().take(count) {
-            let active = self.choice(can_trust) == choice;
+            let active = selected == choice;
             let cursor = if active { "›" } else { " " };
+            let len = 2 + label.width();
+            if available > 0 && len <= width && lines.len() + 1 < height {
+                buttons.add(
+                    Rect::new(0, lines.len() as u16, len as u16, 1),
+                    RequestAction::Approval(ApprovalAction::Select(choice)),
+                );
+                visible |= active;
+            }
             lines.push(Line::styled(
                 format!("{cursor} {label}"),
                 if active {
@@ -290,8 +342,32 @@ impl ApprovalEditor {
                 },
             ));
         }
-        lines.push(Line::styled(ui().perm_requests(), emphasis(MUTED)));
+        let mut footer = Line::default();
+        lines.truncate(height.saturating_sub(1));
+        let row = lines.len();
+        if visible && apply.width() + 3 + dismiss.width() <= width {
+            buttons.push(
+                &mut footer,
+                row,
+                width,
+                apply,
+                Some(RequestAction::Approval(ApprovalAction::Apply(selected))),
+            );
+        }
+        close(&mut buttons, &mut footer, row);
+        if approvals.len() > 1 {
+            buttons.push(
+                &mut footer,
+                row,
+                width,
+                ui().perm_requests(),
+                Some(RequestAction::Approval(ApprovalAction::Next)),
+            );
+        }
+        buttons.push(&mut footer, row, width, ui().perm_select_choice(), None);
+        lines.push(footer);
         frame.render_widget(Paragraph::new(lines), area);
+        buttons
     }
 }
 
@@ -309,11 +385,13 @@ impl App {
     }
 
     fn approval_available(&self, address: &Address, request_id: &str) -> bool {
-        if address.session != self.active.session
-            || !self.approvals().iter().any(|item| {
-                item.request.id == request_id && item.request.conversation.as_str() == address.agent
-            })
-            || self.request_reply_pending(address, request_id)
+        self.approvals().iter().any(|item| {
+            item.request.id == request_id && item.request.conversation.as_str() == address.agent
+        }) && self.approval_waiting(address, request_id)
+    }
+
+    fn approval_waiting(&self, address: &Address, request_id: &str) -> bool {
+        if address.session != self.active.session || self.request_reply_pending(address, request_id)
         {
             return false;
         }
@@ -459,53 +537,128 @@ impl App {
         }
     }
 
-    pub(crate) fn open_approvals(&mut self) -> bool {
-        // If the list arrived while deciding inline, keep that exact request.
-        if let Some(id) = self.pane().focused_permission_id().map(str::to_owned) {
-            return self.open_approval(&id);
+    pub(crate) fn first_approval(&self, current_only: bool) -> Option<(Target, String)> {
+        // The visible request takes precedence even while the session list
+        // is catching up. In that case both Tab and a click use its inline card.
+        if let Some(id) = self.pane().pending_request_id()
+            && !self.request_reply_pending(&self.active, id)
+        {
+            return Some((self.target(&self.active), id.to_owned()));
         }
-        let Some(item) = self.approvals().iter().find(|item| {
-            let address = Address::new(
-                self.active.session.clone(),
-                item.request.conversation.as_str().into(),
-            );
-            self.approval_available(&address, &item.request.id)
-        }) else {
+        self.approvals().iter().find_map(|item| {
+            let agent = item.request.conversation.as_str();
+            if current_only && agent != self.active.agent {
+                return None;
+            }
+            let address = Address::new(self.active.session.clone(), agent.into());
+            self.approval_waiting(&address, &item.request.id)
+                .then(|| (self.target(&address), item.request.id.clone()))
+        })
+    }
+
+    pub(crate) fn open_approvals(&mut self) -> bool {
+        let Some((target, id)) = self.first_approval(false) else {
             return false;
         };
-        self.modal = Some(Modal::Approvals(ApprovalEditor {
-            address: Address::new(
-                self.active.session.clone(),
-                item.request.conversation.as_str().into(),
-            ),
-            request_id: item.request.id.clone(),
-            selected: ApprovalChoice::Allow,
-            detail_offset: Cell::default(),
-        }));
-        true
+        self.open_approval_for(&target, &id)
     }
 
     pub(crate) fn open_approval(&mut self, request_id: &str) -> bool {
-        if !self.approval_available(&self.active, request_id) {
+        self.open_approval_for(&self.selection().target, request_id)
+    }
+
+    pub(crate) fn open_approval_for(&mut self, target: &Target, request_id: &str) -> bool {
+        let address = Address::from_target(target);
+        if target.workspace != self.workspace || !self.approval_available(&address, request_id) {
             return false;
         }
         // Transfer the decision to the editor that will consume Enter.
-        let pane = self.pane_mut();
         let mut selected = ApprovalChoice::Allow;
-        if pane.focused_permission_id() == Some(request_id) {
+        if self.active == address && self.pane().focused_permission_id() == Some(request_id) {
+            let pane = self.pane_mut();
             if pane.permission_choice.take() == Some(false) {
                 selected = ApprovalChoice::Deny;
             }
             pane.focused_request = None;
             pane.keyboard_focus = KeyboardFocus::Composer;
         }
+        self.modal_selection.clear();
         self.modal = Some(Modal::Approvals(ApprovalEditor {
-            address: self.active.clone(),
+            address,
             request_id: request_id.into(),
             selected,
             detail_offset: Cell::default(),
         }));
         true
+    }
+
+    // A direction key and Enter can arrive in one frame. Check the option's
+    // full label and request identity, not whether its highlight has repainted.
+    pub(crate) fn approval_choice_visible(
+        &self,
+        address: &Address,
+        request_id: &str,
+        choice: RequestAction,
+    ) -> bool {
+        let hit = match choice {
+            RequestAction::Permission(allow)
+                if !self.permission_choice_areas[usize::from(allow)].is_empty() =>
+            {
+                self.request_hit.as_ref()
+            }
+            RequestAction::Approval(_)
+                if self
+                    .modal_selection
+                    .request_hits
+                    .iter()
+                    .any(|(_, action)| *action == choice) =>
+            {
+                self.modal_selection.approval_hit.as_ref()
+            }
+            _ => None,
+        };
+        hit.is_some_and(|(target, id)| {
+            id == request_id
+                && target.workspace == self.workspace
+                && target.session_id == address.session
+                && target.agent == address.agent
+        })
+    }
+
+    pub(crate) fn approval_button(
+        &mut self,
+        target: &Target,
+        id: &str,
+        action: ApprovalAction,
+    ) -> Option<Shortcut> {
+        let Some(Modal::Approvals(editor)) = &self.modal else {
+            return None;
+        };
+        if id != editor.request_id || *target != self.target(&editor.address) {
+            return None;
+        }
+        match action {
+            ApprovalAction::Close => return Some(Shortcut::ESCAPE),
+            ApprovalAction::Next => return Some(Shortcut::TAB),
+            _ => {}
+        }
+        let approval = self.approvals().iter().find(|item| {
+            item.request.id == id && item.request.conversation.as_str() == target.agent
+        })?;
+        let can_trust = ApprovalEditor::can_trust(approval, self.permission_mode);
+        match action {
+            ApprovalAction::Select(choice) if choice != ApprovalChoice::Full || can_trust => {
+                if let Some(Modal::Approvals(editor)) = &mut self.modal {
+                    editor.selected = choice;
+                }
+                None
+            }
+            // Enter must still mean the decision visible on the last frame.
+            ApprovalAction::Apply(choice) if editor.choice(can_trust) == choice => {
+                Some(Shortcut::ENTER)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn approval_key(&mut self, key: KeyEvent) {
@@ -566,9 +719,7 @@ impl App {
             }
             (KeyCode::PageUp | KeyCode::PageDown, None) => {
                 let amount = if key.code == KeyCode::PageUp { -5 } else { 5 };
-                editor
-                    .detail_offset
-                    .set(editor.detail_offset.get().saturating_add_signed(amount));
+                editor.scroll(amount);
                 None
             }
             (KeyCode::Enter, None) if Shortcut::ENTER.matches(key) => Some(selected),
@@ -592,6 +743,16 @@ impl App {
         let request_id = editor.request_id.clone();
         if !self.approval_available(&address, &request_id) {
             self.problem(ui().perm_submitted());
+            return;
+        }
+        // If trust was revoked, don't silently turn a pending Enter into Deny.
+        let action = if Shortcut::ENTER.matches(key) && selected != editor.selected {
+            ApprovalAction::Apply(choice)
+        } else {
+            ApprovalAction::Select(choice)
+        };
+        if !self.approval_choice_visible(&address, &request_id, RequestAction::Approval(action)) {
+            self.modal = Some(Modal::Approvals(editor));
             return;
         }
         match choice {

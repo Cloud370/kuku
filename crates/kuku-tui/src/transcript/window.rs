@@ -29,6 +29,7 @@ pub(super) struct Window {
     pub(super) records: Vec<Record>,
     pub(super) rewind_groups: Vec<RewindGroupState>,
     pub(super) older: Option<u64>,
+    pub(super) history_revision: u64,
     // A reading window keeps the automatic expansion it had on entry.
     activity: AutoActivity,
 }
@@ -145,8 +146,7 @@ impl Window {
         for record in page.entries.into_iter().filter_map(Record::from_entry) {
             self.insert_record(record);
         }
-        self.sort_records();
-        self.reconcile_retry_errors();
+        self.finish_insert();
         self.add_rewind_groups(page.rewind_groups);
     }
 
@@ -204,6 +204,17 @@ impl Window {
 
     pub(super) fn insert(&mut self, record: Record) {
         self.insert_record(record);
+        self.finish_insert();
+    }
+
+    fn finish_insert(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Reading windows start as clones and can page independently. Give
+        // each new batch of durable records a distinct cache identity. Live
+        // text, tool progress and layout updates leave it alone.
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        self.history_revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         self.sort_records();
         self.reconcile_retry_errors();
     }

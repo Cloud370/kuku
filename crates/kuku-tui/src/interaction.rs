@@ -62,9 +62,10 @@ impl App {
             self.credential_repair_input(event);
             return;
         }
-        if let Event::Mouse(mouse) = &event
-            && self.sidebar_mouse(*mouse)
-        {
+        if self.workspace_event(&event) {
+            // A drag or release consumed by the sidebar ends a press in the conversation.
+            self.text_selection.cancel_drag();
+            self.modal_selection.cancel_drag();
             return;
         }
         if matches!(self.modal, Some(Modal::Jobs)) && !matches!(event, Event::Key(_)) {
@@ -103,20 +104,25 @@ impl App {
         match event {
             Event::Key(key) => self.key(key),
             Event::Paste(text) => self.paste_transfer(text),
-            Event::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollUp,
-                ..
-            }) => self.wheel(-MOUSE_SCROLL_LINES),
-            Event::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                ..
-            }) => self.wheel(MOUSE_SCROLL_LINES),
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ) =>
+            {
+                self.wheel(mouse)
+            }
             Event::Mouse(mouse) => self.pointer(mouse, screen, open_link),
-            Event::FocusLost => {
+            Event::FocusLost | Event::Resize(_, _) => {
                 self.text_selection.cancel_drag();
                 self.modal_selection.cancel_drag();
+                if matches!(event, Event::Resize(..)) {
+                    // The previous frame's option positions are no longer reliable.
+                    self.request_hit = None;
+                    self.modal_selection.approval_hit = None;
+                }
             }
-            Event::Resize(_, _) | Event::FocusGained => {}
+            Event::FocusGained => {}
         }
         self.clear_model_default_if_closed();
     }
@@ -141,21 +147,32 @@ impl App {
         }
     }
 
-    fn wheel(&mut self, amount: isize) {
+    fn wheel(&mut self, mouse: MouseEvent) {
+        let amount = if mouse.kind == MouseEventKind::ScrollUp {
+            -MOUSE_SCROLL_LINES
+        } else {
+            MOUSE_SCROLL_LINES
+        };
         if self.modal.is_some() {
             self.modal_selection.cancel_drag();
         } else {
             self.text_selection.cancel_drag();
+            if self.pane().focused_permission_id().is_some()
+                && self.request_area.contains((mouse.column, mouse.row).into())
+            {
+                self.scroll_permission(amount);
+                return;
+            }
         }
         if self.move_rewind_selection(amount) {
             return;
         }
         match &mut self.modal {
             Some(Modal::Help(guide)) => guide.scroll(amount),
+            Some(Modal::Approvals(editor)) => editor.scroll(amount),
             Some(
                 Modal::Jobs
                 | Modal::Language(_)
-                | Modal::Approvals(_)
                 | Modal::ExitConfirmation
                 | Modal::SendRouteConfirmation(_),
             ) => {}
@@ -187,7 +204,7 @@ impl App {
     }
 
     fn composer_key(&mut self, key: KeyEvent) {
-        if Shortcut::ACTIONS.matches(key) || Shortcut::ACTIONS_ALIAS.matches(key) {
+        if Shortcut::ACTIONS.matches(key) {
             self.show_shortcut_help();
             return;
         }
@@ -369,6 +386,10 @@ impl App {
             return;
         }
         if Shortcut::ENTER.matches(key) {
+            if matches!(prompt.kind, PromptKind::AgentTitle { .. }) {
+                self.submit_agent_title();
+                return;
+            }
             let empty = if matches!(prompt.kind, PromptKind::SavePaste) {
                 prompt.editor.text().is_empty()
             } else {
@@ -416,6 +437,7 @@ impl App {
             let content = prompt.editor.text();
             match prompt.kind {
                 PromptKind::Agent => self.begin_agent_setup(content.trim().to_owned()),
+                PromptKind::AgentTitle { .. } => unreachable!("agent title handled above"),
                 PromptKind::Question { .. } => unreachable!("questions handled inline"),
                 PromptKind::SavePaste => self.name_paste(content.to_owned()),
                 PromptKind::SaveValue { .. } => unreachable!("saved value handled above"),
@@ -600,7 +622,8 @@ impl App {
             ChoiceKind::Session { id, title, exists } => {
                 self.select(Address::main(id), exists, title)
             }
-            ChoiceKind::Agent { target } => self.select_agent(target),
+            ChoiceKind::Agent { target, .. } => self.select_agent(target),
+            ChoiceKind::RenameAgent => self.rename_agent(),
             ChoiceKind::CreateAgent => self.prompt(
                 PromptKind::Agent,
                 ui().actions_new(),
@@ -891,7 +914,13 @@ fn pending_label(item: &PendingItem) -> String {
             || ui().actions_rewind().to_owned(),
             |text| ui().actions_rewind_title(shorten(&single_line(text), 110)),
         ),
-        Action::CreateAgent { .. } => ui().app_create().to_owned(),
+        Action::CreateAgent { title, .. } => title.as_deref().map_or_else(
+            || ui().app_create().to_owned(),
+            |title| format!("{} · {}", ui().app_create(), single_line(title)),
+        ),
+        Action::RenameAgent { title } => {
+            format!("{} · {}", ui().app_agent_rename(), single_line(title))
+        }
         Action::Configure { .. } => ui().actions_settings().to_owned(),
         Action::SetContextLimit { .. } => ui().actions_limit().to_owned(),
         Action::ExtendQuestion { .. } => ui().actions_extend().to_owned(),

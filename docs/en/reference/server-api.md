@@ -75,7 +75,8 @@ Use `create: {}` for the Session default. The service enables [Agent Memory writ
 | Command `type` | Additional fields | Effect |
 |---|---|---|
 | `send` | `text`, optional `timing`, `create`, `values`, and `original_message` | Durable delivery. The default `steer` lets the input join the current Turn at a safe boundary. `next_turn` waits for the next Turn. `original_message` sends an edit to an existing Agent. The event ID must identify a visible user message. A single receipt confirms the history rewind and replacement delivery. |
-| `create_agent` | `config` | Create the addressed Agent with independent context. |
+| `create_agent` | `config`, optional `title` | Create the addressed Agent with independent context. |
+| `rename_agent` | `title` | Change the addressed Agent's conversation title without starting work. |
 | `configure` | `config` | Change model or defaults at a safe boundary. |
 | `reply_question` | `request_id`, `text` | Answer the exact pending question. |
 | `extend_question` | `request_id` | Request one extension for a timed question before expiry. The server supplies the clock. |
@@ -92,6 +93,8 @@ Use `create: {}` for the Session default. The service enables [Agent Memory writ
 | `interrupt` | `execution_id`, `requester` | Interrupt the observed execution and continue eligible queued inputs after successful cleanup; do not retry the interrupted Turn. |
 
 A successful command returns JSON with `ok`, `receipt` and `replayed`. `receipt` includes `command_id`, `event_id` and `agent`. Input commands can report `status` as `queued`, `accepted` or `withdrawn`. A durable receipt acknowledges delivery. The runtime records admission to a Turn and that Turn’s settlement separately.
+
+In the Rust client use `Action::CreateAgent { config, title }` or `Action::RenameAgent { title }`. The [title rules](sdk.md#operations) apply to both. Send `title` alongside `config` on creation. Keep using the Agent address in `agent` after a rename.
 
 To pair an existing Agent's new input with selection changes, send `config_patch`. To let a script create an absent Agent in an existing Session, also send `create_agent_if_missing: true`. For a new Session, use `create` for its initial Agent and optional `prompts_dir` for an absolute path to custom Prompt assets on the server.
 
@@ -174,7 +177,9 @@ If the provider stream fails after emitting text, its `turn.interrupted` history
 
 A settled Turn can have a `turn_summary` entry. When a Turn is explicitly interrupted, its interrupted `status` entry can carry the same summary. The `turn_summary` object has `tool_calls`, the count of committed tool calls including calls awaiting authorization. Available measurements include `elapsed_ms` from admission to settlement, `input_tokens` and `output_tokens` when all model requests reported the corresponding count, and `cache_hit_percent` over requests with paired cache-read and input counts.
 
-Agent snapshots and summaries can include `admitted_task` and `queued_task`. These nullable strings are bounded excerpts of the latest admitted task input and the latest task input still queued, respectively. Replies to questions are excluded from task excerpts. Use `pending_inputs`, `questions` and `permission` for queue and decision state.
+Agent snapshots and summaries include a nullable `title`. A committed `agent_renamed` operation sets `state_changed: true` without adding a conversation entry. Refresh the Agent summary to display its new title. The summary's `model` is the effective model ID, or `null` if unknown. While an execution has a bound configuration, it takes precedence over pending changes.
+
+`assignment_task` previews the current `assignment` and clears when it ends. `admitted_task` and `queued_task` preview the latest admitted and still-queued task inputs independently. These excerpts are bounded, nullable and exclude question replies. Use `pending_inputs`, `questions` and `permission` for queue and decision state.
 
 `questions` lists unresolved requests in creation order. Each carries `id`, `agent`, original `turn`, `tool_call_id`, `text`, `options`, `if_unanswered`, nullable `deadline_ms` (Unix milliseconds) and `extended`. An open question alone does not mean the Agent is waiting. On reconnect, refresh the snapshot and use its cursor. The server can restore timers for an unopened Session when a snapshot is requested.
 

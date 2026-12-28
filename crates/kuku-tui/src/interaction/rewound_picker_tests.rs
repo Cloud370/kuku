@@ -3,7 +3,7 @@ use kuku_client::{HistoryEntry, HistoryKind, HistoryPage, RewindGroup, RewindGro
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
-use super::tests::{connected_app, press};
+use super::tests::{command_from_help, connected_app, press};
 use crate::app::{Address, App, KeyboardFocus, Modal};
 use crate::jobs::Job;
 use crate::menu::{ChoiceKind, PickerKind};
@@ -38,12 +38,7 @@ fn with_rewound_group() -> App {
 }
 
 pub(super) fn open_messages_from_help(app: &mut App) {
-    // The command menu opened from Help also works with an existing draft.
-    press(app, KeyCode::F(1));
-    for ch in "/messages".chars() {
-        press(app, KeyCode::Char(ch));
-    }
-    press(app, KeyCode::Enter);
+    command_from_help(app, "messages");
     assert!(
         matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::Messages)
     );

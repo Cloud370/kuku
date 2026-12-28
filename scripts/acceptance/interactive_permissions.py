@@ -9,8 +9,6 @@ from urllib.parse import urlencode
 from interactive_fixture import eventually
 
 
-F2 = "\x1bOQ"
-F3 = "\x1bOR"
 DOWN = "\x1b[B"
 
 
@@ -48,7 +46,7 @@ def exercise_permissions(client, workspace, outside):
             'return await tools.write_file({path:"after.txt",content:"continued"});'
         )
         call.tool("run_js", "approval-script", code=code, background=True)
-        terminal.expect("Tool approvals (1) · F2 Review")
+        terminal.expect("Tool approvals (1) · Tab Review")
         assert not outside_script.exists() and not (workspace / "after.txt").exists()
         job_call = client.provider.next("approval-script")
         job = json.loads(job_call.tool_result("approval-script")["content"])
@@ -64,10 +62,10 @@ def exercise_permissions(client, workspace, outside):
 
     with client.terminal(workspace, confirm_permissions=False) as terminal:
         terminal.resume(title)
-        terminal.expect("Tool approvals (1) · F2 Review")
+        terminal.expect("Tool approvals (1) · Tab Review")
         assert terminal.request("screen")["audible_bells"] == 0, "Replaying a pending request rang a bell"
         terminal.type(draft)
-        terminal.press(F2)
+        terminal.press("\t")
         terminal.expect("Tool approval", also=("Ask mode", job["job_id"], "Trust this workspace and allow"))
         terminal.press("a")
         terminal.expect(draft, absent=("Tool approval",))
@@ -79,7 +77,7 @@ def exercise_permissions(client, workspace, outside):
         terminal.expect("The script continued and persisted its results.")
         terminal.press("\x03")
 
-        terminal.press(F3)
+        terminal.press("/permissions\r")
         terminal.expect("Workspace permissions", also=("Full access · current",))
         terminal.press("\x1b")
         terminal.expect("The script continued and persisted its results.", absent=("Workspace permissions",))
@@ -133,10 +131,10 @@ def exercise_permissions(client, workspace, outside):
         call = client.provider.next("Ask to replace the contents")
         bells = terminal.request("screen")["audible_bells"]
         call.tool("write_file", "deny-write", path=str(direct), content="denied")
-        terminal.expect("Tool approvals (1) · F2 Review")
+        terminal.expect("Tool approvals (1) · Tab Review", also=("Tab focus",))
         assert terminal.request("screen")["audible_bells"] == bells, "Disabled approval bell fired"
-        terminal.press(F2)
-        terminal.expect("Tool approval", also=("Allow once", "Deny",))
+        terminal.press("\t")
+        terminal.expect("n  Deny", also=("y  Allow once", "write_file", "direct.txt"))
         terminal.press("n")
         result = client.provider.next("deny-write")
         assert "denied" in result.tool_result("deny-write", error=True)["content"]
@@ -175,9 +173,9 @@ def restart_pending_script(client, workspace, *, approved):
             {"type": "toolCall", "id": "queued-write", "name": "write_file",
              "arguments": {"path": sibling, "content": "must stay undispatched"}},
         ])
-        terminal.expect("Tool approvals (1) · F2 Review")
-        terminal.press(F2)
-        terminal.expect("Tool approval", also=(prefix, "write_file", '"content": "committed"'))
+        terminal.expect("Tool approvals (1) · Tab Review")
+        terminal.press("\t")
+        terminal.expect("y  Allow once", also=(prefix, "write_file", '"content": "committed"'))
         terminal.press("y")
         eventually("the approved first write", lambda: (workspace / prefix).exists())
         session = next(item["session_id"] for item in client.sessions(workspace) if item["title"] == title)
@@ -222,15 +220,15 @@ def restart_pending_script(client, workspace, *, approved):
         terminal.press("\r")
         # The submitted sibling never ran. Explicit continuation asks about
         # that action under the current policy, without reviving the script.
-        terminal.expect("Tool approvals (1) · F2 Review")
+        terminal.expect("Tool approvals (1) · Tab Review")
         approvals = client.request("GET", path).as_json()["approvals"]
         assert len(approvals) == 1
         request = approvals[0]["request"]
         assert request["tool_call_id"] == "queued-write"
         assert request["tool"] == "write_file" and request["candidate"] == sibling
         client.provider.assert_idle()
-        terminal.press(F2)
-        terminal.expect("Tool approval", also=(sibling, "write_file"))
+        terminal.press("\t")
+        terminal.expect("n  Deny", also=(sibling, "write_file"))
         terminal.press("n")
         resumed = client.provider.next("interrupted-script")
         result = resumed.tool_result("interrupted-script", error=True)["content"]
