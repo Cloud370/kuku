@@ -3,6 +3,7 @@
 按需查阅命令、配置、文件布局、工具、事件、API 与文件格式。
 
 - [CLI](cli.md) — TUI 快捷键、斜杠命令、`kuku run` 与全部子命令
+- [Agent Client Protocol](acp.md) — 从编辑器启动 kuku，或用 Rust 调用其他 Agent
 - [SDK](sdk.md) — 执行和观察 Agent 的 Rust `Session` API
 - [配置（Config）](config.md) — `config.toml`、Provider、费率与 `tui.toml`
 - [环境变量](environment-variables.md) — 运行时、认证与 Provider 追踪

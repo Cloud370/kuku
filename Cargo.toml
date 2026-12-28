@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/kuku",
+    "crates/kuku-acp",
     "crates/kuku-client",
     "crates/kuku-cli",
     "crates/kuku-server",

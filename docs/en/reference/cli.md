@@ -3,6 +3,7 @@
 ## Entry modes
 
 - `kuku` opens the full-screen terminal interface (TUI).
+- `kuku acp` lets an editor launch kuku over stdio.
 - `kuku run ...` runs a non-interactive task for scripts or headless terminals.
 
 The TUI and `kuku run` talk to a kuku service. Local clients share one managed service per data directory. [Run the server](../guides/run-the-server.md)
@@ -38,6 +39,7 @@ For `kuku run`, place all options before the prompt — remaining words are trea
 | `kuku prompts ...` | Inspect or export Prompt assets |
 | `kuku agents ...` | List or inspect Agent presets |
 | `kuku skills ...` | List or inspect Skills |
+| `kuku acp [--read-only] [--allow-mcp]` | [Serve an ACP v1 client](acp.md) over local stdio |
 | `kuku server ...` | Run an explicit HTTP server |
 | `kuku server status` | Inspect service identity and activity |
 | `kuku server restart` | Restart the managed local service when idle |

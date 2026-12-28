@@ -2128,6 +2128,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kuku-acp"
+version = "0.1.0"
+dependencies = [
+ "kuku",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
 name = "kuku-app"
 version = "0.1.0"
 dependencies = [
@@ -2154,6 +2166,7 @@ dependencies = [
  "clap",
  "httpmock",
  "kuku",
+ "kuku-acp",
  "kuku-client",
  "kuku-server",
  "kuku-tui",

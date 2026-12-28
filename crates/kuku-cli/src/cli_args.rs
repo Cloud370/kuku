@@ -112,6 +112,15 @@ pub enum Command {
         #[arg(long, value_name = "FILE", required_unless_present = "record")]
         replay: Option<PathBuf>,
     },
+    /// Serve a local Agent Client Protocol (ACP v1) connection on stdio
+    Acp {
+        /// Trust the connected client to launch local MCP stdio programs
+        #[arg(long)]
+        allow_mcp: bool,
+        /// Block writes and commands instead of requesting approval
+        #[arg(long)]
+        read_only: bool,
+    },
     /// Execute an agent task (non-interactive)
     Run(RunArgs),
     /// Reply to one durable question or authorization request

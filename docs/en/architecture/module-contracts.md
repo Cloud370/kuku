@@ -17,6 +17,7 @@ Each module should have one clear job. Dependency rules keep the ledger model un
 | `agent/` | Agent preset definitions, loading and registry | `config/`, `prompt/`, discovery | schedule delegated work |
 | `context/` | message replay, provenance, rollback planning | `event/`, `conversation/`, `prompt/`, `config/` | provider calls, permission decisions |
 | `provider/` | protocol conversion for model APIs | canonical messages, tool schemas, config | session state, event store, permissions |
+| `kuku-acp` (host) | ACP v1 sessions, stdio framing, client callbacks and remote process lifetime | public SDK, host configuration | own Turn scheduling, infer permission from a client name or forward local grants |
 | `mcp` | opt-in stdio connection, discovery and calls | SDK tool adapters and process cleanup | select tools for an Agent, approve actions or replay them |
 | `tool/` | definitions, registry, dispatch, built-ins | `event/`, `conversation/`, shared context types | provider protocol, slot scheduling policy |
 | `permission/` | runtime gate decisions | `event/`, `conversation/` | tool execution, provider logic, session ownership |
@@ -27,6 +28,10 @@ Each module should have one clear job. Dependency rules keep the ledger model un
 | `skill/` | Skill discovery, package validation and precedence, registry and recovery | discovery, filesystem, `prompt/`, `event/` | execute package code, grant permissions, handle providers or host transport |
 
 ## Important Boundaries
+
+### ACP transport
+
+The [ACP host](../reference/acp.md) bounds frames before parsing and uses the shared process tree for cleanup. Test each direction with an independent peer. Keep protocol dependencies out of the core SDK. Before linking an SDK that changes JSON map ordering, verify frozen tool bytes and request fingerprints across standalone and embedded builds.
 
 ### Session and Harness
 

@@ -14,9 +14,9 @@ use tokio::time::{Duration, Instant as TokioInstant, sleep_until, timeout};
 use crate::execution::CommandTermination;
 use crate::tool::ToolResultEnvelope;
 
+use crate::util::ProcessTree;
 use crate::util::bound_directory::BoundDirectory;
 use output::{OutputLimits, OutputRead, OutputStream, OutputWriter, read_output};
-pub(crate) use process::ProcessTree;
 use render::render_command_result;
 use request::{CommandRequest, command_directory_changed, run_command_request};
 
@@ -34,7 +34,6 @@ mod guard;
 #[cfg(unix)]
 mod native;
 pub(crate) mod output;
-mod process;
 mod render;
 mod reports;
 mod request;

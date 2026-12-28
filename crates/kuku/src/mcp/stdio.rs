@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::{Call, ToolOutput, ToolStatus, failure, output, write_bounded_json};
-use crate::tool::builtin::run_command::ProcessTree;
+use crate::util::ProcessTree;
 
 const MAX_MESSAGE: usize = 1024 * 1024;
 const MAX_INTERLEAVED: usize = 64;

@@ -3,6 +3,7 @@
 ## 入口模式
 
 - `kuku` 在交互终端打开全屏客户端（TUI）。
+- `kuku acp` 让编辑器通过标准输入输出使用 kuku。
 - `kuku run ...` 执行非交互任务，适用于脚本或无 TTY 环境。
 
 TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所选数据目录的受管服务。[运行服务](../guides/run-the-server.md)
@@ -37,6 +38,7 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 | `kuku prompts ...` | 查看或导出 Prompt 资产 |
 | `kuku agents ...` | 列出或查看 Agent 预设 |
 | `kuku skills ...` | 列出或查看 Skill |
+| `kuku acp [--read-only] [--allow-mcp]` | 通过本地标准输入输出[接入 ACP v1 客户端](acp.md) |
 | `kuku server ...` | 显式启动 HTTP 服务 |
 | `kuku server status` | 查看服务身份与当前活动 |
 | `kuku server restart` | 空闲时重启受管本地服务 |

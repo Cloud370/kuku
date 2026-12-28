@@ -11,7 +11,8 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 #[cfg(unix)]
-pub(crate) struct ProcessTree {
+/// Owned process group (Unix) or job object (Windows) for an external program.
+pub struct ProcessTree {
     group: Option<i32>,
     #[cfg(target_os = "macos")]
     exited: Signal,
@@ -19,7 +20,8 @@ pub(crate) struct ProcessTree {
 
 #[cfg(unix)]
 impl ProcessTree {
-    pub(crate) fn spawn(
+    /// Start the command in an owned process group or Windows job.
+    pub fn spawn(
         command: &mut Command,
         _memory_bytes: Option<std::num::NonZeroU64>,
     ) -> io::Result<(Child, Self)> {
@@ -38,7 +40,8 @@ impl ProcessTree {
         ))
     }
 
-    pub(crate) fn request_stop(&mut self, child: &mut Child) -> io::Result<()> {
+    /// Request termination of this tree, including descendants.
+    pub fn request_stop(&mut self, child: &mut Child) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         {
             if let Some(pid) = child.id() {
@@ -60,7 +63,8 @@ impl ProcessTree {
         }
     }
 
-    pub(crate) async fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+    /// Wait for the child and return its exit status.
+    pub async fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
         #[cfg(target_os = "macos")]
         while self.group.is_some() {
             if let Some(status) = self.reap_after_group_sweep(child)? {
@@ -76,7 +80,8 @@ impl ProcessTree {
         Ok(status)
     }
 
-    pub(super) fn try_wait(&mut self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+    /// Return the child’s exit status if it is already available.
+    pub fn try_wait(&mut self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
         #[cfg(target_os = "macos")]
         if self.group.is_some() {
             return self.reap_after_group_sweep(child);
@@ -236,12 +241,14 @@ mod windows {
         CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
 
-    pub(crate) struct ProcessTree {
+    /// Owned process group (Unix) or job object (Windows) for an external program.
+    pub struct ProcessTree {
         job: Option<OwnedHandle>,
     }
 
     impl ProcessTree {
-        pub(crate) fn spawn(
+        /// Start the command in an owned process group or Windows job.
+        pub fn spawn(
             command: &mut Command,
             memory_bytes: Option<NonZeroU64>,
         ) -> io::Result<(Child, Self)> {
@@ -258,17 +265,20 @@ mod windows {
             Ok((child, Self { job: Some(job) }))
         }
 
-        pub(crate) fn request_stop(&self, _child: &mut Child) -> io::Result<()> {
+        /// Request termination of this tree, including descendants.
+        pub fn request_stop(&self, _child: &mut Child) -> io::Result<()> {
             self.terminate_owned()
         }
 
-        pub(crate) async fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+        /// Wait for the child and return its exit status.
+        pub async fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
             let status = child.wait().await?;
             self.terminate_owned()?;
             Ok(status)
         }
 
-        pub(crate) fn try_wait(&mut self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+        /// Return the child’s exit status if it is already available.
+        pub fn try_wait(&mut self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
             let status = child.try_wait()?;
             if status.is_some() {
                 self.terminate_owned()?;
@@ -313,7 +323,8 @@ mod windows {
             Ok(info.ActiveProcesses == 0)
         }
 
-        pub(crate) async fn wait_for_empty(&self) -> io::Result<()> {
+        /// Wait until the Windows job has no more active processes.
+        pub async fn wait_for_empty(&self) -> io::Result<()> {
             while !self.is_empty()? {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -413,7 +424,7 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::ProcessTree;
+pub use windows::ProcessTree;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {

@@ -17,6 +17,7 @@
 | `agent/` | Agent 预设的定义、加载与注册 | `config/`、`prompt/`、发现机制 | 调度委派工作 |
 | `context/` | message replay、provenance、rollback 规划 | `event/`, `conversation/`, `prompt/`, `config/` | provider 调用、权限决策 |
 | `provider/` | 模型 API 协议转换 | canonical messages、tool schemas、config | session 状态、event store、permissions |
+| `kuku-acp`（宿主） | ACP v1 会话、stdio 消息边界、客户端回调与对端进程生命周期 | 公开 SDK、宿主配置 | 接管 Turn 调度、根据客户端名称推定权限、转交本地授权 |
 | `mcp` | 按需建立 stdio 连接、发现和调用工具 | SDK 工具适配器与进程清理 | 为 Agent 选工具、批准或重放动作 |
 | `tool/` | 定义、registry、dispatch、built-ins | `event/`, `conversation/`, 共享 context 类型 | provider 协议、slot 调度策略 |
 | `permission/` | 运行时 gate 决策 | `event/`, `conversation/` | tool 执行、provider 逻辑、session 归属 |
@@ -27,6 +28,10 @@
 | `skill/` | 发现 Skill、校验包清单、处理优先级、建立和恢复 Skill 目录 | 发现机制、文件系统、`prompt/`、`event/` | 执行包内代码、授予权限、处理 Provider 请求或宿主传输 |
 
 ## Important Boundaries
+
+### ACP 传输
+
+[ACP 宿主](../reference/acp.md)在解析前限制单条消息大小，复用进程树清理逻辑。两个方向都要用独立的对端验证。核心 SDK 不依赖 ACP 协议库。引入会改变 JSON 对象键顺序的库之前，先核对独立构建和嵌入式构建的冻结工具定义字节与请求指纹。
 
 ### Session 与 Harness
 

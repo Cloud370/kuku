@@ -116,7 +116,8 @@ fn valid_tool_name(name: &str) -> bool {
 }
 
 impl McpBinding {
-    pub(crate) fn valid_server(key: &str) -> bool {
+    /// Whether the server key can form an unambiguous MCP tool name.
+    pub fn valid_server(key: &str) -> bool {
         valid_tool_name(key)
             && key.len() <= 64
             && !key.contains('.')

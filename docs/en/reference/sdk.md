@@ -2,6 +2,8 @@
 
 Open a `kuku::Session`, send an `Input` and follow its `Receipt`. Use the built-in Agent loop or supply a `Harness` per Agent to [delegate without calling a model](#delegate-without-calling-a-model) or [review an entire tool batch](#review-an-entire-tool-batch). Both use the same Session operations as the [product server](server-api.md).
 
+Use [ACP](acp.md) to connect an editor or call a separate Agent process from Rust.
+
 ## First request
 
 With Rust and Cargo installed, create a project and add the SDK from the checkout that matches this guide. Replace `/path/to/kuku` with your checkout path.
@@ -49,6 +51,8 @@ Run `cargo run`. This Agent uses the Session's default model with no tools. It n
 
 ## Follow an input
 
+Set `Input.channel` to a short source label such as `kuku TUI`. Leave it unset if unknown. The label identifies where the user sent this message. It grants no permissions. Use `SessionOptions.host_guidance` for a short, trusted description of how the host handles replies during this open (up to 4096 bytes). Later opens can replace it or clear it with `None`. Both fields can reach the model and the Session log. Keep secrets out.
+
 Keep the Session ID (`session.id().to_owned()`) and the input's `command_id`. To reconnect, set `options.session_id = Some(session_id)`, reopen with the same data directory and retrieve the original receipt with `session.receipt(command_id)?`. Use `input_receipt(&input)` to verify the payload too. A receipt contains `command_id`, `agent` and the commit cursor `event_id`.
 
 `input_outcome(&receipt)?` reads the current state of that delivery. `wait_for_input(&receipt).await?` waits through `Queued` and `Accepted { turn }` until one of these outcomes or Session close. Closing returns the last known state. Neither call activates queued work. Dropping the future stops only the wait.
@@ -62,6 +66,8 @@ Keep the Session ID (`session.id().to_owned()`) and the input's `command_id`. To
 | `Interrupted { turn, error }` | The Turn failed or lost its execution. The error may be absent. |
 
 For a Turn already in `Waiting`, `wait_for_input` returns immediately. Handle the request or await new evidence before calling again. Keep the input receipt. A creation or approval receipt is rejected.
+
+A host that handles one conversation can call `session.foreground_wait("main")?` after a wait or a queued delivery. Handle the returned `ForegroundWait` once, then check again after a reply or new evidence. It follows only the active assignment and its matching delegations. It includes foreground script approvals and excludes independent background Jobs. `Blocked` means work needs attention before it can proceed. `None` means there is no decision to present right now.
 
 The receipt follows the first Turn to admit the input. Several deliveries can share its outcome. A later successful Turn cannot replace an earlier interruption. [Receipt tests](../../../crates/kuku/tests/session_receipts.rs)
 

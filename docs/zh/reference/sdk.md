@@ -2,6 +2,8 @@
 
 打开 `kuku::Session`，发送 `Input`，再用 `Receipt` 跟踪这次输入。可以沿用内置循环，也可以按 Agent 指定 `Harness`，让它[不调用模型就能委派](#不调用模型的委派)或[审查整批工具调用](#审查整批工具调用)。两种做法都使用与[产品服务](server-api.md)相同的 Session 接口。
 
+通过 [ACP](acp.md) 可以接入编辑器，也可以用 Rust 调用独立的 Agent 进程。
+
 ## 发送首个请求
 
 装好 Rust 和 Cargo 后，新建项目，并从与本指南对应的源码检出添加 SDK。把 `/path/to/kuku` 换成你的检出路径。
@@ -48,6 +50,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 运行 `cargo run`。这个 Agent 使用 Session 的默认模型，不启用工具，也无需订阅事件。宿主也可在内存中构造 `kuku::config::Config` 并传给 `SessionOptions::new`。用 `ModelRef::new(connection, model)` 表示默认模型和 `Config.models` 的键，在 `Config.providers` 中设置凭据。[命令行嵌入示例](../../../crates/kuku/examples/session_task.rs)
 
 ## 跟踪一次输入
+
+用 `Input.channel` 标明用户从哪里发送了这条消息，例如 `kuku TUI`。来源不明时留空。渠道不授予权限。宿主可以通过 `SessionOptions.host_guidance` 简要说明本次打开会话期间如何处理回复，最多 4096 字节。下次打开时可更新，或用 `None` 清除。两项都可能发送给模型并写入会话日志，请勿放入密钥。
+
+只处理一段对话的宿主可以在等待或消息排队时调用 `session.foreground_wait("main")?`。处理一次返回的 `ForegroundWait`，答复或有新事件后再检查。它沿当前任务和匹配的委派请求查找待办，包含前台脚本的审批，跳过独立的后台 Job。`Blocked` 表示要先处理阻塞，`None` 表示眼下无需用户决策。
 
 保存 Session ID（`session.id().to_owned()`）和这次输入的 `command_id`。重连时设置 `options.session_id = Some(session_id)`，使用同一数据目录打开 Session，再用 `session.receipt(command_id)?` 取回原回执。还需校验输入内容时用 `input_receipt(&input)`。回执包含 `command_id`、`agent` 和提交游标 `event_id`。
 

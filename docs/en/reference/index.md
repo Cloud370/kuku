@@ -3,6 +3,7 @@
 Exact lookups for commands, configuration, file layout, tools, events, APIs, and formats.
 
 - [CLI](cli.md) — TUI controls, slash commands, `kuku run`, and subcommands
+- [Agent Client Protocol](acp.md) — launch kuku in an editor or call another Agent from Rust
 - [SDK](sdk.md) — Rust `Session` API for execution and observation
 - [Config](config.md) — `config.toml`, provider settings, pricing, and `tui.toml`
 - [Environment variables](environment-variables.md) — runtime, authentication, and provider traces
