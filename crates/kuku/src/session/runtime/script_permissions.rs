@@ -41,6 +41,34 @@ pub(super) struct ScriptWaiter {
     reply: oneshot::Sender<bool>,
 }
 
+/// A live approval and its effect on the originating Turn.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingApproval {
+    /// Exact request to review and answer.
+    pub request: PermissionRequest,
+    /// Owning Job, including a tool automatically promoted while its Turn still waits.
+    pub job_id: Option<String>,
+    /// Whether the originating Turn still depends on this approval.
+    pub blocks_turn: bool,
+}
+
+impl State {
+    // Ownership can change while the request remains pending. Read both from one
+    // locked snapshot, without paging through completed Jobs or storing a stale flag.
+    pub(super) fn approval_context(&self, request: &PermissionRequest) -> (Option<&str>, bool) {
+        let address = request.conversation.as_str();
+        let turn = request.turn;
+        let Some(job) = self.jobs.active_call(address, turn, &request.tool_call_id) else {
+            return (None, true);
+        };
+        let blocking = self
+            .jobs
+            .foreground(address, turn)
+            .is_some_and(|fg| fg.id == job.id);
+        (Some(&job.id), blocking)
+    }
+}
+
 impl AgentState {
     // Recovery keeps the request bound to its reply until the action settles.
     pub(super) fn pending_permission(&self) -> Option<&PermissionRequest> {
@@ -73,7 +101,8 @@ impl ScriptOwner {
         if self.detached.load(Ordering::Acquire) {
             return Ok(state
                 .jobs
-                .capture_active(address, self.turn, &self.tool_call_id));
+                .active_call(address, self.turn, &self.tool_call_id)
+                .is_some());
         }
         let agent = state.agent(address)?;
         Ok(agent.active_epoch.is_some()
@@ -217,14 +246,21 @@ impl Session {
     }
 
     /// Return unresolved tool approvals for all Agents in this Session.
-    pub fn pending_permissions(&self) -> Vec<PermissionRequest> {
+    pub fn pending_approvals(&self) -> Vec<PendingApproval> {
         let state = self.inner.state.lock().unwrap();
         state
             .agents
             .values()
             .filter_map(AgentState::pending_permission)
             .chain(state.script_permissions.values())
-            .cloned()
+            .map(|request| {
+                let (job, blocks_turn) = state.approval_context(request);
+                PendingApproval {
+                    request: request.clone(),
+                    job_id: job.map(str::to_owned),
+                    blocks_turn,
+                }
+            })
             .collect()
     }
 

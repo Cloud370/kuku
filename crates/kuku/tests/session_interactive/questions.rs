@@ -121,12 +121,19 @@ async fn interrupted_foreground_question_recovers_the_pending_result() {
             .contains("Continue independent work now")
     );
     next.response.send(Reply::Text("waiting")).unwrap();
-    assert_eq!(
-        session.wait_for_agent("main").await.unwrap().status,
-        AgentStatus::Waiting
-    );
+    let waiting = session.wait_for_agent("main").await.unwrap();
+    assert_eq!(waiting.status, AgentStatus::Waiting);
+    let Some(kuku::ForegroundWait::Question {
+        request,
+        execution_id,
+    }) = session.foreground_wait("main").unwrap()
+    else {
+        panic!("the recovered question must be actionable");
+    };
+    assert_eq!(request, question);
+    assert_eq!(Some(execution_id), waiting.execution_id);
     session
-        .reply_question("answer", "main", &question.id, "UTC")
+        .reply_question("answer", "main", &request.id, "UTC")
         .unwrap();
     let next = next_call(&mut calls).await;
     assert_eq!(next.request.turn, resumed_turn);
@@ -578,6 +585,11 @@ async fn withdrawing_steering_before_admission_preserves_the_question_wait() {
 async fn unrelated_steering_keeps_wait_open_and_stop_revokes_its_timer() {
     let (_root, session, mut calls, _) = open_model().await;
     let q = pause(&session, &mut calls, "main", "use_first").await;
+    let Some(kuku::ForegroundWait::Question { execution_id, .. }) =
+        session.foreground_wait("main").unwrap()
+    else {
+        panic!("missing initial form");
+    };
     session
         .send(Input::new("note", "main", "also read the build number"))
         .unwrap();
@@ -593,6 +605,18 @@ async fn unrelated_steering_keeps_wait_open_and_stop_revokes_its_timer() {
     independent.response.send(Reply::Text("build 10")).unwrap();
     let waiting = session.wait_for_agent("main").await.unwrap();
     assert_eq!(waiting.status, AgentStatus::Waiting);
+    // The same question is still open, but a late decline belongs to its old execution.
+    assert!(matches!(
+        session
+            .cancel_execution("stale", "main", execution_id, kuku::StopRequester::User)
+            .await,
+        Err(Error::ExecutionNotActive(_))
+    ));
+    assert!(matches!(
+        session.foreground_wait("main").unwrap(),
+        Some(kuku::ForegroundWait::Question { request, execution_id })
+            if request == q && Some(execution_id) == waiting.execution_id
+    ));
     session
         .cancel_execution(
             "stop",
@@ -661,6 +685,10 @@ async fn late_optional_answer_never_reopens_delivery_or_resolves_a_new_assignmen
     let waiting = session.wait_for_agent("worker").await.unwrap();
     assert_eq!(waiting.status, AgentStatus::Waiting);
     let current = &waiting.questions[1];
+    assert!(matches!(
+        session.foreground_wait("worker").unwrap(),
+        Some(kuku::ForegroundWait::Question { request, .. }) if &request == current
+    ));
     session
         .reply_question("old", "worker", &old.id, "English")
         .unwrap();

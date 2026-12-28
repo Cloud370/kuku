@@ -37,7 +37,7 @@
 | `PUT` | `/sessions/{id}/values/{name}` | 绑定命名值或显式替换来源 |
 | `GET` | `/models` | 已配置的模型目录 |
 | `GET` | `/models/resolve` | 解析候选 Agent 配置的生效设置 |
-| `GET` | `/sessions/{id}/permissions` | 列出 Session 各 Agent 的待审批请求 |
+| `GET` | `/sessions/{id}/permissions` | 列出各 Agent 的待审批请求 `request`、可选的 `job_id` 和表示该轮是否在等待这次决定的 `blocks_turn` |
 | `GET` / `PUT` | `/workspaces/permissions` | 读取或设定工作区权限模式 |
 | `GET` | `/workspaces` | 列出工作区 |
 | `GET` | `/workspaces/resolve`、`/workspaces/files`、`/workspaces/skills` | 解析服务端路径，或查找工作区文件与 Skill |
@@ -101,7 +101,7 @@
 
 `replace_queued` 在同一次提交中记录新回执，并将原输入标为已撤回。若原输入已经接纳或因其他原因离开队列，命令返回 `409` 和 `input_not_queued`。
 
-如果没有收到响应，带上 `workspace` 查询回执接口。缺失的回执返回 HTTP `404` 和 `receipt_not_found`。要重发时，保持原 Session、Agent、命令标识和请求内容。重放已提交命令会返回原回执。以相同的命令标识提交冲突内容会返回 HTTP `409`。`?replay_only=true` 用于校验重放请求，命令尚未提交时返回 `receipt_not_found`。
+如果没有收到响应，带上 `workspace` 查询回执接口。缺失的回执返回 HTTP `404` 和 `receipt_not_found`。重发时，保持原 Session、Agent、命令标识和请求内容。原请求带了 `channel`，重发时也要带上相同的值。重放已提交命令会返回原回执。以相同的命令标识提交冲突内容会返回 HTTP `409`。`?replay_only=true` 用于校验重放请求，命令尚未提交时返回 `receipt_not_found`。
 
 重发已保存的审批决定不会启动执行。如果服务端保存决定后就退出了，等有执行名额时用 `advance` 继续。Agent 仍处于停止状态时，重发停止前已排队的输入不会唤醒它。
 

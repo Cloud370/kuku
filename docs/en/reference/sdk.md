@@ -181,7 +181,7 @@ For a read followed by a write, the example declines **both** before preparation
 
 ## Resume an approval
 
-For a waiting input, inspect `session.pending_permissions()`. Match the original Agent (`conversation`), `turn` and the exact `id` chosen by the reviewer. Show `tool`, `arguments`, `workspace` and any `binding` before requesting the decision. Pass a fresh command ID for each decision and reuse it only to retry that same reply.
+For a waiting input, inspect `session.pending_approvals()`. Each entry includes the prepared `request`, an optional `job_id` and `blocks_turn`. An automatically promoted Job can still block its Turn. Use `blocks_turn` to distinguish it from independent background work. Match the original Agent (`conversation`), `turn` and the exact `id` chosen by the reviewer. Show `tool`, `arguments`, `workspace` and any `binding` before requesting the decision. Pass a fresh command ID for each decision and reuse it only to retry that same reply.
 
 ```rust
 async fn respond(
@@ -224,7 +224,7 @@ If the response was lost, check `reply_permission_receipt` first. Repeating a sa
 | `events(after, limit)` / `observe(after)` | Bounded pages and reconnectable observation |
 | `history_points(address, before, limit)` / `jump_history(command_id, address, target_event_id)` | List Turns and continue an Agent from a settled point, keeping the current files |
 | `read_output(output_id, &OutputRead)` | Read a byte range or continue at the previous page’s `next_offset` |
-| `pending_permissions()` / `reply_permission(command_id, address, request_id, allow)` | Inspect pending approvals or reply to one prepared action |
+| `pending_approvals()` / `reply_permission(command_id, address, request_id, allow)` | Inspect pending approvals or reply to one prepared action |
 | `reply_question(command_id, address, request_id, text)` | Exact question reply delivered as correlated input |
 | `question_deadlines()` | Read host timers as (Agent address, request ID, Unix deadline in milliseconds) |
 | `extend_question(command_id, address, request_id, now_ms)` | Extend a pending timed question once before its deadline |
@@ -245,7 +245,7 @@ Use `AgentSnapshot.questions` to find open requests. An embedded host schedules 
 
 A process can exit after a reply arrives but before the Agent resumes. After opening the Session, inspect `AgentView.pending_wakes` or call `pending_wakes()`. Reserve capacity and call `wake_input(&receipt)` for each ready Agent. This rechecks the receipt, wait and permissions. It cannot start a stopped or interrupted Agent, bypass Job review or deliver an input twice.
 
-By default, matching delegation replies and completed Jobs can wake an eligible Agent. If your host limits concurrent executions, set `SessionOptions.background_activation` to `Activation::Enqueue`. Reserve a slot before calling `wake_input`. The server uses this mode. An Agent blocked by its input limit does not hold up other Agents.
+By default, Agent messages that request a wake, matching delegation replies and completed Jobs can start an eligible Agent. If your host manages execution slots, set both `SessionOptions.message_activation` (Agent messages) and `SessionOptions.background_activation` (results) to `Activation::Enqueue`. Reserve a slot before calling `wake_input`. The server uses this mode. An active Agent can still pick up messages at the next Step. A message sent with `wake: false` stays queued until the Agent runs for another reason.
 
 Set `SessionOptions.allow_memory_writes = true` to make [`update_memory`](tools.md#update_memory) available to `main` when selected by its tool configuration. It defaults to `false`. Permission mode, host authorization and project policy apply to the tool. Read `AgentSnapshot.memory` for supplied documents, recent updates and project mode. Read `Session::read_memory_documents(data_dir, workspace, &agent)` for the current on-disk documents and `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` for the on-disk policy. For user-directed management through `manage_memory`, pass the workspace used to read the documents in both `Edit` and `SetMode`. Use `agent.config.workspace` from that snapshot or the canonical Session workspace when unset. Pass the document version in `Edit`. Use the stable change ID for `Accept`, `Reject` and `Undo`. [Wire fields](server-api.md#memory-actions)
 

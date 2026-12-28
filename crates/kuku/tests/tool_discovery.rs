@@ -755,15 +755,19 @@ async fn reopening_an_approval_cannot_redirect_it_to_a_different_account() {
         reopened.permission_mode = PermissionMode::Ask;
         let session = Session::open(reopened).await.unwrap();
         assert_eq!(
-            session.pending_permissions(),
-            std::slice::from_ref(&pending)
+            session.pending_approvals(),
+            [kuku::PendingApproval {
+                request: pending.clone(),
+                job_id: None,
+                blocks_turn: true
+            }]
         );
         let reply = session
             .reply_permission("grant", "main", &pending.id, true)
             .unwrap();
         done(&session).await;
         assert_eq!(session.receipt("grant").unwrap(), Some(reply));
-        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_approvals().is_empty());
         proposal.assert_async().await;
         finish.assert_async().await;
         let [first, after]: [Value; 2] = fixture.requests().try_into().unwrap();

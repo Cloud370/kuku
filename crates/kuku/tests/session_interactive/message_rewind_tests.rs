@@ -139,6 +139,82 @@ async fn rewind_after_resume_removes_the_retry_and_its_selected_skill() {
 }
 
 #[tokio::test]
+async fn history_jump_after_resume_retires_only_the_staged_retry() {
+    let (root, session, mut calls, _) = super::open_model().await;
+    session
+        .send(Input::new("base", "main", "keep this request"))
+        .unwrap();
+    next_call(&mut calls)
+        .await
+        .response
+        .send(Reply::Text("shared answer"))
+        .unwrap();
+    ready(&session, AgentStatus::Idle).await;
+    let base = session.history_points("main", u64::MAX, 1)[0].event_id;
+    let failed = session
+        .send(Input::new("failed", "main", "abandoned request"))
+        .unwrap();
+    let attempt = next_call(&mut calls).await;
+    let queued = session
+        .send(super::next_turn("queued", "genuinely queued"))
+        .unwrap();
+    attempt
+        .response
+        .send(Reply::TemporaryFailure(ProviderFailureKind::InvalidRequest))
+        .unwrap();
+    ready(&session, AgentStatus::Interrupted).await;
+    let failure = session.input_outcome(&failed).unwrap();
+    assert!(matches!(failure, kuku::InputOutcome::Interrupted { .. }));
+
+    // Simulate a crash after AgentResumed put the failed input back in
+    // the inbox but before the retry could accept it into another Turn.
+    let resume = session.advance_command("retry", "main").unwrap();
+    let retry = next_call(&mut calls).await;
+    let events = session.events(0, 128).unwrap();
+    let cut = events.iter().position(|e| e.id == resume.event_id).unwrap();
+    let (session, mut calls) = super::reopen_through(&root, session, cut + 1).await;
+    assert!(retry.response.is_closed());
+    assert_eq!(session.agent("main").unwrap().pending_inputs, 2);
+    session
+        .jump_history_command("jump", "main", base, None)
+        .await
+        .unwrap();
+    let view = session.agent_view("main").unwrap();
+    assert_eq!(view.snapshot.pending_inputs, 1);
+    assert_eq!(
+        view.snapshot.queued_task.as_deref(),
+        Some("genuinely queued")
+    );
+    assert_eq!(view.pending_inputs.len(), 1);
+    assert_eq!(view.pending_inputs[0].receipt, queued);
+    assert_eq!(
+        Session::read_agents(session.events_path()).unwrap()[0].pending_inputs,
+        1
+    );
+
+    let fresh = session
+        .send(super::next_turn("fresh", "fresh request"))
+        .unwrap();
+    let next = next_call(&mut calls).await;
+    let body = next.request.body.to_string();
+    assert!(body.contains("shared answer"), "{body}");
+    assert_eq!(body.matches("genuinely queued").count(), 1, "{body}");
+    assert_eq!(body.matches("fresh request").count(), 1, "{body}");
+    assert!(!body.contains("abandoned request"), "{body}");
+    next.response.send(Reply::Text("continued")).unwrap();
+    ready(&session, AgentStatus::Idle).await;
+    assert_eq!(session.input_outcome(&failed).unwrap(), failure);
+    for receipt in [queued, fresh] {
+        assert!(matches!(
+            session.input_outcome(&receipt).unwrap(),
+            kuku::InputOutcome::Completed { .. }
+        ));
+    }
+    assert!(calls.try_recv().is_err());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn rewinding_an_interrupted_turn_allows_sending_without_advance() {
     let root = tempfile::tempdir().unwrap();
     let (model, mut calls) = mpsc::unbounded_channel();

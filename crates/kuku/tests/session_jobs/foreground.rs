@@ -50,7 +50,7 @@ async fn resuming_an_independent_approval_preserves_the_foreground_workspace_wai
         wait_for_input(&session, &input).await,
         InputOutcome::Waiting { turn }
     );
-    let approval = session.pending_permissions().pop().unwrap();
+    let approval = session.pending_approvals().pop().unwrap().request;
     assert_eq!(approval.tool_call_id, "approval");
     session
         .reply_permission("approve", AGENT, &approval.id, true)
@@ -234,7 +234,10 @@ return (await tools.write_file({{path:"guarded.txt",content:"saved"}})).bytes_wr
                 && data["record"]["operation"] == "script_permission_waiting")
         })
         .await;
-        let approval = session.pending_permissions().pop().unwrap();
+        let pending = session.pending_approvals().pop().unwrap();
+        assert_eq!(pending.job_id.as_deref(), Some(job));
+        assert_eq!(pending.blocks_turn, blocked);
+        let approval = pending.request;
         assert_eq!(approval.tool_call_id, CALL);
         assert_eq!(approval.tool, "write_file");
         let outcome = session.input_outcome(&input).unwrap();

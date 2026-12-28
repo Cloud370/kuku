@@ -72,6 +72,14 @@ def prompt(request, session, text):
     if text in ("wait", "approve", "default"):
         permission("another-session")
         check_permission()
+        if text == "approve":
+            valid = {"name": "Allow once", "kind": "allow_once", "optionId": "once"}
+            for options in ([], [{"optionId": "once"}], [dict(valid, kind=None)],
+                            [dict(valid, name="")], [valid, dict(valid, kind="reject_once")]):
+                send(method="session/request_permission", id="permission", params={
+                    "sessionId": session, "toolCall": {"toolCallId": "invalid"}, "options": options,
+                })
+                check_permission()
         permission(session)
         if text == "wait":
             assert receive() == {"method": "session/cancel", "params": {"sessionId": session}}

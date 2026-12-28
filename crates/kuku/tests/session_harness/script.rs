@@ -38,7 +38,7 @@ async fn script_recovery_keeps_the_user_stop_recorded_before_cleanup() {
         wait(&session, &receipt).await,
         InputOutcome::Waiting { turn }
     );
-    let request = session.pending_permissions().pop().unwrap();
+    let request = session.pending_approvals().pop().unwrap().request;
     assert_eq!(request.tool, "write_file");
     let execution = session.agent("main").unwrap().execution_id.unwrap();
     let stop = session
@@ -49,7 +49,7 @@ async fn script_recovery_keeps_the_user_stop_recorded_before_cleanup() {
         .await;
 
     let restored = Session::open(options).await.unwrap();
-    assert!(restored.pending_permissions().is_empty());
+    assert!(restored.pending_approvals().is_empty());
     assert_eq!(
         restored.input_outcome(&receipt).unwrap(),
         InputOutcome::Stopped { turn }
@@ -470,7 +470,7 @@ async fn script_dispatch_checks_current_mode_and_requires_an_actual_approval() {
                 wait(&session, &receipt).await,
                 InputOutcome::Waiting { turn }
             );
-            let request = session.pending_permissions().pop().unwrap();
+            let request = session.pending_approvals().pop().unwrap().request;
             session
                 .reply_permission("approve", "main", &request.id, true)
                 .unwrap();
@@ -514,7 +514,7 @@ async fn steering_expires_a_foreground_script_approval_without_waiting_for_a_rep
         wait(&session, &receipt).await,
         InputOutcome::Waiting { turn }
     );
-    let request = session.pending_permissions().pop().unwrap();
+    let request = session.pending_approvals().pop().unwrap().request;
     session
         .send(Input::new("steer", "main", "Stop writing."))
         .unwrap();
@@ -529,7 +529,7 @@ async fn steering_expires_a_foreground_script_approval_without_waiting_for_a_rep
             .unwrap()
             .unwrap();
     }
-    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_approvals().is_empty());
     assert!(session.receipt("late").unwrap().is_none());
     assert!(!root.path().join("result.txt").try_exists().unwrap());
     finish.send(Reply::Text("Stopped.")).unwrap();
@@ -553,7 +553,7 @@ if (bad.reason?.status !== "error") throw new Error("expected an invalid output 
         wait(&session, &receipt).await,
         InputOutcome::Waiting { turn }
     );
-    let request = session.pending_permissions().pop().unwrap();
+    let request = session.pending_approvals().pop().unwrap().request;
     assert_eq!(request.tool, "write_file");
     let destination = tempfile::tempdir().unwrap();
     options.data_dir = destination.path().to_owned();
@@ -566,7 +566,7 @@ if (bad.reason?.status !== "error") throw new Error("expected an invalid output 
 
     for _ in 0..2 {
         let restored = Session::open(options.clone()).await.unwrap();
-        assert!(restored.pending_permissions().is_empty());
+        assert!(restored.pending_approvals().is_empty());
         assert!(matches!(
             restored.reply_permission("late", "main", &request.id, true),
             Err(kuku::Error::PermissionRequestNotPending(_))

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::future::pending;
 use std::io;
 use std::time::Duration;
@@ -191,8 +192,26 @@ impl Call {
 
 struct Permission {
     id: Value,
-    options: Vec<String>,
+    options: HashSet<String>,
     decision: Decision,
+}
+
+fn permission_options(params: &Value) -> Option<HashSet<String>> {
+    let mut ids = HashSet::new();
+    for option in params["options"].as_array()? {
+        let id = option["optionId"].as_str()?;
+        if id.trim().is_empty()
+            || option["name"].as_str()?.trim().is_empty()
+            || !matches!(
+                option["kind"].as_str()?,
+                "allow_once" | "allow_always" | "reject_once" | "reject_always"
+            )
+            || !ids.insert(id.to_owned())
+        {
+            return None;
+        }
+    }
+    (!ids.is_empty()).then_some(ids)
 }
 
 struct Driver {
@@ -433,13 +452,10 @@ impl Driver {
             && !call.stopping
             && let Some(session) = call.session()
             && params["sessionId"] == session
-            && params["toolCall"]["toolCallId"].is_string()
-            && let Some(options) = params["options"].as_array()
-            && !options.is_empty()
-            && let Some(options) = options
-                .iter()
-                .map(|option| option["optionId"].as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()
+            && params["toolCall"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+            && let Some(options) = permission_options(&params)
         {
             self.permission = Some(Permission {
                 id,
@@ -453,8 +469,7 @@ impl Driver {
 
     async fn decide(&mut self, choice: Option<String>) -> Result<()> {
         let permission = self.permission.take().expect("pending permission");
-        let selected = choice
-            .filter(|choice| permission.options.iter().filter(|id| *id == choice).count() == 1);
+        let selected = choice.filter(|choice| permission.options.contains(choice));
         self.answer(permission.id, selected).await
     }
 

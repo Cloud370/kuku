@@ -832,7 +832,7 @@ fn settled_approval_modal_cannot_change_mode_or_reply_from_a_lagging_list() {
     let waiting = snapshot(&app, "waiting", json!(null), permission.clone());
     load(&mut app, waiting);
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null}
+        {"request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list.clone())));
@@ -873,7 +873,7 @@ fn approval_reply_pending_and_acknowledged_are_not_reusable() {
     let waiting = snapshot(&app, "waiting", json!(null), permission.clone());
     load(&mut app, waiting);
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null}
+        {"request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -924,7 +924,7 @@ fn peer_commit_invalidates_approval_and_deferred_full_reply_before_refresh() {
     .unwrap();
     load(&mut app, waiting);
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null}
+        {"request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list)));

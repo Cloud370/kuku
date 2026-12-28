@@ -289,7 +289,8 @@ impl OutputStore {
         self.entries.iter().filter_map(move |(id, entry)| {
             let owner = entry.owner.as_deref()?;
             let origin = entry.origin.as_ref()?;
-            jobs.capture_active(owner, origin.turn, &origin.tool_call_id)
+            jobs.active_call(owner, origin.turn, &origin.tool_call_id)
+                .is_some()
                 .then(|| id.clone())
         })
     }

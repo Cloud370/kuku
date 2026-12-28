@@ -815,7 +815,7 @@ async fn approved_delegation_wakes_on_the_review_result_without_reopening() {
     let main = session.agent("main").unwrap();
     assert_eq!(main.pending_delegations[&request], "reviewer");
     assert!(main.permission.is_none());
-    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_approvals().is_empty());
     reply.send(Reply::Text(FINDING)).unwrap();
     session.wait_for_agent("reviewer").await.unwrap();
     assert_eq!(wait(&session, &receipt).await, completed(turn, FINDING));

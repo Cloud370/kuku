@@ -33,6 +33,7 @@ pub(crate) use jobs::{JobControl, JobRequest};
 pub(crate) use observe::ToolIoObserver;
 pub(crate) use questions::{AskUser, TextBoundary};
 pub(crate) use retention::OutputReservation;
+pub use script_permissions::PendingApproval;
 pub(crate) use script_permissions::ScriptOwner;
 pub(crate) use selection::resolve_agent_model;
 pub(crate) use values::OutputSelector;

@@ -30,4 +30,4 @@ let reviewer = client.new_session().await?;
 options.tools.push(reviewer.tool("ask_reviewer", "team-review")?);
 ```
 
-用一个可公开的名字标识账号和授权范围。模型只能向选定的会话发送文本，不能自行选择程序。本地批准不会传给对端。宿主也可以直接调用 `reviewer.prompt(text).await?`。如需观察进度或处理权限，在启动前注册 `on_update` 和 `on_permission`。无人处理的权限请求会取消。一个客户端串行处理请求。用完后调用 `client.close().await?`。
+用一个可公开的名字标识账号和授权范围。模型只能向选定的会话发送文本，不能自行选择程序。本地批准不会传给对端。宿主也可以直接调用 `reviewer.prompt(text).await?`。如需观察进度或处理权限，在启动前注册 `on_update` 和 `on_permission`。无人处理的权限请求会取消。选项缺少名称、类型或唯一标识时，客户端直接取消请求，不交给审批回调。一个客户端串行处理请求。用完后调用 `client.close().await?`。

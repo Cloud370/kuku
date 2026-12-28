@@ -913,7 +913,11 @@ impl State {
                 let turn = self.agent(&address)?.snapshot.turn;
                 self.values.release_turn(&address, turn);
                 let agent = self.agent_mut(&address)?;
+                // A history switch abandons the previous work even if AgentResumed
+                // staged it for re-admission. Keep deliveries that never had a Turn.
                 agent.accepted.clear();
+                agent.inbox.retain(|entry| entry.accepted_turn.is_none());
+                agent.update_inbox();
                 let snapshot = &mut agent.snapshot;
                 snapshot.questions.retain(|q| q.turn <= target_turn);
                 snapshot.turn = Some(target_turn);

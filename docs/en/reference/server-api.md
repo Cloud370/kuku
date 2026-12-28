@@ -37,7 +37,7 @@ Public `GET /health` returns `ok: true` and the server build in `version`. Clien
 | `PUT` | `/sessions/{id}/values/{name}` | Bind a named value or explicitly replace its source |
 | `GET` | `/models` | Configured model catalog |
 | `GET` | `/models/resolve` | Resolve effective settings for a proposed Agent configuration |
-| `GET` | `/sessions/{id}/permissions` | List approvals for the Session's Agents |
+| `GET` | `/sessions/{id}/permissions` | List pending approvals with `request`, optional `job_id` and `blocks_turn` indicating whether the Agent's Turn is waiting on this decision |
 | `GET` / `PUT` | `/workspaces/permissions` | Read or set the workspace permission mode |
 | `GET` | `/workspaces` | List workspaces |
 | `GET` | `/workspaces/resolve`, `/workspaces/files`, `/workspaces/skills` | Resolve a server path or discover workspace files and Skills |
@@ -101,7 +101,7 @@ Each replacement marker contains the original attachment's `label` and its new U
 
 `replace_queued` records a new receipt and marks the original input as withdrawn in the same commit. If the original input is already admitted or otherwise absent from the queue, the command returns `409` with `input_not_queued`.
 
-If a response is lost, query the receipt endpoint with `workspace`. A missing receipt returns `404` and `receipt_not_found`. If you resend, keep the original Session, Agent, command ID and payload. Replaying a committed command returns the original receipt. Reusing a command ID for a conflicting intent returns HTTP `409`. `?replay_only=true` validates a candidate replay and returns `receipt_not_found` if the command has yet to commit.
+If a response is lost, query the receipt endpoint with `workspace`. A missing receipt returns `404` and `receipt_not_found`. If you resend, keep the original Session, Agent, command ID and payload, including the original `channel` if supplied. Replaying a committed command returns the original receipt. Reusing a command ID for a conflicting intent returns HTTP `409`. `?replay_only=true` validates a candidate replay and returns `receipt_not_found` if the command has yet to commit.
 
 Replaying a saved approval does not start execution. If the server stopped between saving the decision and resuming work, use `advance` once capacity is available. While an Agent is stopped, resending an input queued before the stop leaves it queued.
 

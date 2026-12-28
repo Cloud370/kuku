@@ -29,10 +29,11 @@ pub use kuku::{
     AgentAssignment, AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, DelegationStatus,
     IfUnanswered, Input, InputSource, InputStatus, InputTiming, JobPage, JobResult, JobSnapshot,
     JobStatus, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, ModelPhase, NamedValue, NamedValueKind,
-    NamedValueSource, OutputChunk, OutputSegment, OutputStream, PendingInput as QueuedInput,
-    PermissionRequest, QuestionRequest, Receipt, StopRequester, StopSource, ToolIoPhase,
-    TurnSummary, UsageTotals, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus,
-    WorkspaceScriptFacts, WorkspaceScriptOperation, WorkspaceScriptResultKind,
+    NamedValueSource, OutputChunk, OutputSegment, OutputStream, PendingApproval,
+    PendingInput as QueuedInput, PermissionRequest, QuestionRequest, Receipt, StopRequester,
+    StopSource, ToolIoPhase, TurnSummary, UsageTotals, WorkspaceScriptActionFacts,
+    WorkspaceScriptActionStatus, WorkspaceScriptFacts, WorkspaceScriptOperation,
+    WorkspaceScriptResultKind,
 };
 pub use pending::PendingStore;
 pub use subscription::{InputDelivery, Observation, Subscription, SubscriptionUpdate};
@@ -45,15 +46,6 @@ pub use types::{
     Timing,
 };
 pub use workspace::{ConnectionSummary, ModelCatalog, ModelSummary, SkillSummary};
-
-/// An unresolved approval and its execution context.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct PendingApproval {
-    /// The exact request identity and action to approve or deny.
-    pub request: PermissionRequest,
-    /// Background Job waiting for the decision, when applicable.
-    pub job_id: Option<String>,
-}
 
 /// Which queued inputs a person may remove from an interactive client.
 /// Agent messages and delegated tasks require an explicit confirmation in the UI.

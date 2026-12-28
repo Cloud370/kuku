@@ -417,7 +417,7 @@ async fn a_durable_reply_rechecks_only_its_own_prepared_action_before_dispatch()
             .reply_permission("grant", "main", &first.id, true)
             .unwrap();
         assert!(session.agent("main").unwrap().permission.is_none());
-        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_approvals().is_empty());
         // The current-thread worker cannot run until we yield. Capture the real
         // reply and execution start, then inject the last pre-dispatch fact.
         let path = fixture.cut(session, "runtime.operation").await;
@@ -439,7 +439,7 @@ async fn a_durable_reply_rechecks_only_its_own_prepared_action_before_dispatch()
         );
         assert!(fixture.probe.executions.lock().unwrap().is_empty());
         assert_eq!(session.receipt("grant").unwrap(), Some(receipt));
-        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_approvals().is_empty());
         session.advance("main").unwrap();
         if decision == AuthorizationDecision::Defer {
             let next = settled(&session, "main").await.permission.unwrap();

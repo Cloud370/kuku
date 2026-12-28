@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use httpmock::prelude::{HttpMockRequest, MockServer};
+use httpmock::prelude::{HttpMockRequest, MockServer, POST};
 use serde_json::{Value, json};
 
 use super::messages;
@@ -140,6 +140,15 @@ fn question() -> Value {
     )
 }
 
+async fn ask_for_zone(client: &mut Peer, root: &Path) -> Value {
+    let session = new_session(client, root).await;
+    client.prompt(&session, "Choose the report time zone").await;
+    // Ask mode gates the session action separately from the user's answer.
+    let permission = client.permission(&session, "ask_user").await;
+    client.select(&permission, "allow_once").await;
+    session
+}
+
 #[tokio::test]
 async fn form_answer_continues_the_prompt_and_decline_cancels_it() {
     let (root, server) = fixture().await;
@@ -161,11 +170,7 @@ async fn form_answer_continues_the_prompt_and_decline_cancels_it() {
     let mut client =
         Peer::with_capabilities(root.path(), &[], json!({"elicitation":{"form":{}}})).await;
     for accept in [true, false] {
-        let session = new_session(&mut client, root.path()).await;
-        client.prompt(&session, "Choose the report time zone").await;
-        // Ask mode gates the session action separately from the user's answer.
-        let permission = client.permission(&session, "ask_user").await;
-        client.select(&permission, "allow_once").await;
+        let session = ask_for_zone(&mut client, root.path()).await;
         let form = client.receive().await;
         assert_eq!(form["method"], "elicitation/create", "{form}");
         let params = &form["params"];
@@ -193,6 +198,71 @@ async fn form_answer_continues_the_prompt_and_decline_cancels_it() {
         }
     }
     client.close().await;
+    assert_eq!(answered.hits_async().await, 1);
+}
+
+#[tokio::test]
+async fn retried_prompt_can_answer_decline_or_cancel_the_original_question() {
+    let (root, server) = fixture().await;
+    let asked = mock(&server, PATH, |r| results(r).is_empty(), question()).await;
+    let failed = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(PATH)
+                .matches(|r| result_contains(r, "pending") && !contains(r, "Resume the report"));
+            then.status(400)
+                .header("content-type", "application/json")
+                .json_body(
+                    json!({"error":{"type":"invalid_request_error","message":"fixture failure"}}),
+                );
+        })
+        .await;
+    let resumed = mock(
+        &server,
+        PATH,
+        |r| contains(r, "Resume the report") && !contains(r, "custom-zone"),
+        json!({"content":"Waiting for a choice"}),
+    )
+    .await;
+    let answered = mock(
+        &server,
+        PATH,
+        |r| contains(r, "custom-zone"),
+        json!({"content":"Choice recorded"}),
+    )
+    .await;
+
+    let mut client =
+        Peer::with_capabilities(root.path(), &[], json!({"elicitation":{"form":{}}})).await;
+    let cases = [
+        (
+            Some(json!({"action":"accept","content":{"answer":"custom-zone"}})),
+            "end_turn",
+        ),
+        (Some(json!({"action":"decline"})), "cancelled"),
+        (Some(json!({"action":"cancel"})), "cancelled"),
+        (None, "cancelled"),
+    ];
+    let count = cases.len();
+    for (reply, expected) in cases {
+        let session = ask_for_zone(&mut client, root.path()).await;
+        client.expect_error(-32603).await;
+        client.prompt(&session, "Resume the report").await;
+        let form = client.receive().await;
+        assert_eq!(form["method"], "elicitation/create", "{form}");
+        assert_eq!(form["params"]["sessionId"], session);
+        assert_eq!(form["params"]["message"], "Which zone?");
+        if let Some(reply) = reply {
+            client.reply(&form, reply).await;
+        } else {
+            client.cancel(&session).await;
+        }
+        assert_eq!(client.response().await["stopReason"], expected);
+    }
+    client.close().await;
+    assert_eq!(asked.hits_async().await, count);
+    assert_eq!(failed.hits_async().await, count);
+    assert_eq!(resumed.hits_async().await, count);
     assert_eq!(answered.hits_async().await, 1);
 }
 

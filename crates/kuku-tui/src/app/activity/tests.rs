@@ -1219,7 +1219,7 @@ fn script_wait_is_bound_to_active_call_and_individual_request() {
         );
     };
     let approval: kuku_client::PendingApproval = serde_json::from_value(json!({
-        "job_id":null,
+        "job_id":null, "blocks_turn":true,
         "request":{"id":"script:one","conversation":"main","turn":5,
             "tool_call_id":"foreground","tool":"run_js","risk":"write",
             "summary":"write file","candidate":"path","source":"script"}
@@ -1244,11 +1244,31 @@ fn script_wait_is_bound_to_active_call_and_individual_request() {
         app.pane().waiting_kind(std::slice::from_ref(&unobserved))
     );
     unobserved.job_id = Some("job-23".into());
-    assert_eq!(None, app.pane().waiting_kind(&[unobserved]));
+    unobserved.blocks_turn = false;
+    assert_eq!(
+        None,
+        app.pane().waiting_kind(std::slice::from_ref(&unobserved))
+    );
     permission(&mut app, 18, 5, "foreground", "script:three");
     assert_eq!(Some(WaitKind::Permission), app.pane().waiting_kind(&[]));
     tool_result(&mut app, 19, "foreground");
     assert_eq!(None, app.pane().waiting_kind(&[]));
     permission(&mut app, 20, 5, "foreground", "script:detached-now");
     assert_eq!(None, app.pane().waiting_kind(&[]));
+    let mut promoted = snapshot(&app, 21, "running", Some(5), 0, Value::Null, None);
+    promoted.progress = Some(kuku_client::AgentProgress::WaitingForJob {
+        job_id: "job-23".into(),
+    });
+    loaded(&mut app, promoted, vec![]);
+    assert_eq!(
+        None,
+        app.pane().waiting_kind(std::slice::from_ref(&unobserved))
+    );
+    unobserved.blocks_turn = true;
+    assert_eq!(
+        Some(WaitKind::Permission),
+        app.pane().waiting_kind(std::slice::from_ref(&unobserved))
+    );
+    unobserved.job_id = Some("job-24".into());
+    assert_eq!(None, app.pane().waiting_kind(&[unobserved]));
 }

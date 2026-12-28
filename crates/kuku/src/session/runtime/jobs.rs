@@ -1173,13 +1173,17 @@ impl JobIndex {
         jobs
     }
 
-    pub(super) fn capture_active(&self, agent: &str, turn: u64, tool_call_id: &str) -> bool {
-        self.agents.get(agent).is_some_and(|jobs| {
-            jobs.running.iter().any(|sequence| {
-                let job = &jobs.jobs[sequence];
-                job.turn == turn && job.tool_call_id == tool_call_id
-            })
-        })
+    pub(super) fn active_call(
+        &self,
+        agent: &str,
+        turn: u64,
+        tool_call_id: &str,
+    ) -> Option<&JobSnapshot> {
+        let jobs = self.agents.get(agent)?;
+        jobs.running
+            .iter()
+            .map(|seq| &jobs.jobs[seq])
+            .find(|job| job.turn == turn && job.tool_call_id == tool_call_id)
     }
 
     pub(super) fn has_active(&self) -> bool {

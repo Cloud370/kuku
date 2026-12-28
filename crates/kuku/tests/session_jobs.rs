@@ -1395,8 +1395,10 @@ await tools.write_file({{path:"later.txt",content:"resumed"}});
     fixture.release();
     let request = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(request) = session.pending_permissions().pop() {
-                break request;
+            if let Some(approval) = session.pending_approvals().pop() {
+                assert_eq!(approval.job_id.as_deref(), Some(id));
+                assert!(!approval.blocks_turn);
+                break approval.request;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1425,7 +1427,7 @@ await tools.write_file({{path:"later.txt",content:"resumed"}});
         assert_eq!(JobStatus::Cancelled, stop.await.unwrap().status);
         assert!(!fixture.workspace.join("guarded.txt").exists());
         assert!(!fixture.workspace.join("later.txt").exists());
-        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_approvals().is_empty());
         session.close().await.unwrap();
         return;
     }
@@ -1446,7 +1448,7 @@ await tools.write_file({{path:"later.txt",content:"resumed"}});
         "resumed",
         fs::read_to_string(fixture.workspace.join("later.txt")).unwrap()
     );
-    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_approvals().is_empty());
     let delivery = assert_one_completion(&session, id);
     assert!(delivery.contains("Completed"), "{delivery}");
     session.close().await.unwrap();

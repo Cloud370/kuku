@@ -103,8 +103,12 @@ async fn compacted_tool_history_allows_approval_in_place_and_after_reopen() {
 
     let reopened = Session::open(options).await.unwrap();
     assert_eq!(
-        reopened.pending_permissions(),
-        std::slice::from_ref(&approval)
+        reopened.pending_approvals(),
+        [kuku::PendingApproval {
+            request: approval.clone(),
+            job_id: None,
+            blocks_turn: true
+        }]
     );
     reopened
         .reply_permission("approve-second", "main", &approval.id, true)

@@ -53,8 +53,13 @@ pub enum InputOutcome {
 pub enum ForegroundWait {
     /// Review the precise tool action, including a foreground script's inner action.
     Permission(Box<crate::PermissionRequest>),
-    /// A required question for this Turn.
-    Question(super::QuestionRequest),
+    /// A required question blocking the current execution.
+    Question {
+        /// Reply to this request even when an earlier Turn asked it.
+        request: super::QuestionRequest,
+        /// Target this execution if the user declines and the host cancels the wait.
+        execution_id: u64,
+    },
     /// A matching delivery can start after the host reserves capacity.
     Wake(Receipt),
     /// Manual recovery or an unrelated assignment is blocking progress.
@@ -113,15 +118,16 @@ impl Session {
                     }
                 }
                 Some(InputWait::Question) => {
-                    return Ok(snapshot
-                        .questions
-                        .iter()
-                        .find(|q| {
-                            Some(q.turn) == snapshot.turn
-                                && q.if_unanswered != super::IfUnanswered::Skip
-                        })
-                        .cloned()
-                        .map(ForegroundWait::Question));
+                    let Some(request) = agent.required_question() else {
+                        return Ok(None);
+                    };
+                    let execution_id = snapshot.execution_id.ok_or_else(|| {
+                        Error::InvalidEventStream("question wait has no execution".into())
+                    })?;
+                    return Ok(Some(ForegroundWait::Question {
+                        request: request.clone(),
+                        execution_id,
+                    }));
                 }
                 None => return Ok(None),
             }
@@ -383,13 +389,7 @@ impl State {
         self.script_permissions.values().find(|request| {
             request.turn == turn
                 && request.conversation.as_str() == address
-                && (self
-                    .jobs
-                    .foreground(address, turn)
-                    .is_some_and(|job| job.tool_call_id == request.tool_call_id)
-                    || !self
-                        .jobs
-                        .capture_active(address, turn, &request.tool_call_id))
+                && self.approval_context(request).1
         })
     }
 

@@ -199,7 +199,7 @@ async fn approval_reopen_joins_steering_and_keeps_the_next_turn_separate() {
             InputOutcome::Queued
         );
     }
-    let permission = session.pending_permissions().pop().unwrap();
+    let permission = session.pending_approvals().pop().unwrap().request;
     assert_eq!(permission.turn, turn);
     let decision = session
         .reply_permission("deny", "main", &permission.id, false)
@@ -525,7 +525,7 @@ async fn a_delayed_waiter_follows_the_resumed_turn_after_the_old_worker_exits() 
         wait(&session, &receipt).await,
         InputOutcome::Waiting { turn: request.turn }
     );
-    let permission = session.pending_permissions().pop().unwrap();
+    let permission = session.pending_approvals().pop().unwrap().request;
     session
         .reply_permission("deny", "main", &permission.id, false)
         .unwrap();

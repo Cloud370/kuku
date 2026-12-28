@@ -1004,9 +1004,18 @@ async fn pending_pair(
     original.close().await.unwrap();
     drop(original);
     let direct = Session::open(direct).await.unwrap();
-    assert_eq!(direct.pending_permissions(), std::slice::from_ref(&first));
+    assert_eq!(
+        direct.pending_approvals(),
+        [kuku::PendingApproval {
+            request: first.clone(),
+            job_id: None,
+            blocks_turn: true
+        }]
+    );
     let script = start(script, &selected).await;
-    let nested = until(&script, || script.pending_permissions().pop()).await;
+    let nested = until(&script, || script.pending_approvals().pop())
+        .await
+        .request;
     assert_eq!(first.tool_call_id, "direct");
     assert_eq!(nested.tool_call_id, "script");
     assert!(nested.id.ends_with("script/action_1"));
@@ -1177,7 +1186,9 @@ async fn each_nested_approval_is_bound_to_one_call_and_a_changed_account_is_bloc
     );
     let session = start(options, &["run_js", REMOTE]).await;
     for i in 1..=3 {
-        let request = until(&session, || session.pending_permissions().pop()).await;
+        let request = until(&session, || session.pending_approvals().pop())
+            .await
+            .request;
         assert_eq!(request.tool_call_id, "script");
         assert!(request.id.ends_with(&format!("script/action_{i}")));
         assert_eq!(request.tool, REMOTE);
@@ -1269,19 +1280,24 @@ async fn job_cancellation_stops_running_queued_and_unapproved_actions() {
     let session = start(options, &["run_js", REMOTE]).await;
     let (id, mut approvals) = until(&session, || {
         let id = session.running_jobs().pop()?.1;
-        let pending = session.pending_permissions();
+        let pending = session.pending_approvals();
         (pending.len() == 3).then_some((id, pending))
     })
     .await;
-    approvals.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    assert!(
+        approvals
+            .iter()
+            .all(|approval| approval.job_id.as_ref() == Some(&id) && approval.blocks_turn)
+    );
+    approvals.sort_unstable_by(|left, right| left.request.id.cmp(&right.request.id));
     assert!(host.executed.lock().unwrap().is_empty());
     session
-        .reply_permission("allow", "main", &approvals[0].id, true)
+        .reply_permission("allow", "main", &approvals[0].request.id, true)
         .unwrap();
     timeout(WAIT, host.running.notified()).await.unwrap();
     // The only host permit belongs to the first call until cancellation.
     session
-        .reply_permission("queue", "main", &approvals[1].id, true)
+        .reply_permission("queue", "main", &approvals[1].request.id, true)
         .unwrap();
     let stopped = timeout(
         WAIT,
@@ -1305,9 +1321,9 @@ async fn job_cancellation_stops_running_queued_and_unapproved_actions() {
     let receipts = actions(&session);
     assert_eq!(receipts.len(), 2);
     assert_eq!(receipts[1].status, WorkspaceActionState::Cancelled);
-    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_approvals().is_empty());
     assert!(matches!(
-        session.reply_permission("late", "main", &approvals[2].id, true),
+        session.reply_permission("late", "main", &approvals[2].request.id, true),
         Err(kuku::Error::PermissionRequestNotPending(_))
     ));
     session.close().await.unwrap();
@@ -1327,7 +1343,9 @@ async fn interrupted_external_actions_and_old_approvals_are_never_replayed_on_re
     "#,
     );
     let session = start(options.clone(), &["run_js", REMOTE]).await;
-    let request = until(&session, || session.pending_permissions().pop()).await;
+    let request = until(&session, || session.pending_approvals().pop())
+        .await
+        .request;
     let events = session.events(0, 256).unwrap();
     let dispatched = events
         .iter()
@@ -1361,7 +1379,7 @@ async fn interrupted_external_actions_and_old_approvals_are_never_replayed_on_re
         fs::write(&path, &journal[..bytes]).unwrap();
         for _ in 0..2 {
             let reopened = Session::open(restored.clone()).await.unwrap();
-            assert!(reopened.pending_permissions().is_empty());
+            assert!(reopened.pending_approvals().is_empty());
             assert!(matches!(
                 reopened.reply_permission("late", "main", &request.id, true),
                 Err(kuku::Error::PermissionRequestNotPending(_))

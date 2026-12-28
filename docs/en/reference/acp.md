@@ -30,4 +30,4 @@ let reviewer = client.new_session().await?;
 options.tools.push(reviewer.tool("ask_reviewer", "team-review")?);
 ```
 
-Choose a public scope that identifies the account and its authority. The local model can send text to that Session. It cannot choose a program or inherit approval on the remote side. For direct calls use `reviewer.prompt(text).await?`. Register `on_update` and `on_permission` before spawning if needed. Unhandled permissions are cancelled. Requests on one client run serially. Call `client.close().await?` after the last use.
+Choose a public scope that identifies the account and its authority. The local model can send text to that Session. It cannot choose a program or inherit approval on the remote side. For direct calls use `reviewer.prompt(text).await?`. Register `on_update` and `on_permission` before spawning if needed. The client cancels unanswered requests and rejects malformed or ambiguous choices before calling the approval handler. Requests on one client run serially. Call `client.close().await?` after the last use.

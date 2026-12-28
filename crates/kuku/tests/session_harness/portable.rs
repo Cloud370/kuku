@@ -167,9 +167,9 @@ async fn events_jsonl_alone_restores_a_waiting_batch_and_an_independent_review()
     let assignment = session.agent("reviewer").unwrap().assignment.unwrap();
     let delegated = session.receipt(&assignment.request).unwrap().unwrap();
     assert_eq!(wait(&session, &work).await, InputOutcome::Waiting { turn });
-    let approvals = session.pending_permissions();
+    let approvals = session.pending_approvals();
     assert_eq!(approvals.len(), 1);
-    let approval = &approvals[0];
+    let approval = &approvals[0].request;
     assert_eq!(approval.tool_call_id, "publish");
     let (output, preview) = staged_report(&session);
 
@@ -215,7 +215,7 @@ async fn events_jsonl_alone_restores_a_waiting_batch_and_an_independent_review()
         restored.agent("main").unwrap().pending_delegations[&delegated.command_id],
         "reviewer"
     );
-    assert_eq!(restored.pending_permissions(), approvals);
+    assert_eq!(restored.pending_approvals(), approvals);
     assert_eq!(restored.pending_inputs("main").unwrap(), inbox);
     for receipt in [&work, &delegated, result] {
         assert_eq!(
@@ -301,7 +301,7 @@ async fn events_jsonl_alone_restores_a_waiting_batch_and_an_independent_review()
         completed(later.turn, "Done.")
     );
     assert_eq!(*reports.executed.lock().unwrap(), ["publish"]);
-    assert!(restored.pending_permissions().is_empty());
+    assert!(restored.pending_approvals().is_empty());
     assert!(restored.pending_inputs("main").unwrap().is_empty());
     let events = restored.events(0, 256).unwrap();
     let settlements: Vec<_> = events

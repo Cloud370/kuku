@@ -287,7 +287,7 @@ async fn script_approval_wait_is_outside_file_and_output_io_deadlines() {
     options.limits.workspace_io.output_timeout_ms = budget;
     let session = start(options).await;
     for tool in ["read_file", "read_output", "search_output"] {
-        let request = until(|| session.pending_permissions().pop()).await;
+        let request = until(|| session.pending_approvals().pop()).await.request;
         assert_eq!(tool, request.tool);
         tokio::time::sleep(Duration::from_millis(budget.get() + 30)).await;
         session
@@ -577,7 +577,7 @@ return {rejected, replacements:edit.replacement_count};
     let gate = Arc::new(ReviewMutations::default());
     options.authorizer = gate.clone();
     let session = start(options).await;
-    let request = until(|| session.pending_permissions().pop()).await;
+    let request = until(|| session.pending_approvals().pop()).await.request;
     let expected = json!({"path":"approval.txt","old_text":"before","new_text":"approved"});
     assert_eq!("edit_file", request.tool);
     assert_eq!(Some(&expected), request.arguments.as_ref());
@@ -683,7 +683,7 @@ return "continued";
         );
         let host = options.workspace_host.clone();
         let session = start(options).await;
-        let request = until(|| session.pending_permissions().pop()).await;
+        let request = until(|| session.pending_approvals().pop()).await.request;
         assert_eq!("edit_file", request.tool);
         assert_eq!(1, host.metrics().active_workers);
         assert!(!work.path().join("after-approval").exists());
@@ -728,10 +728,10 @@ await tools.edit_file({path:"approval.txt",old_text:"before",new_text:"changed"}
     );
     options.session_id = Some("cancelapproval".into());
     let session = start(options.clone()).await;
-    let request = until(|| session.pending_permissions().pop()).await;
+    let request = until(|| session.pending_approvals().pop()).await.request;
     session.close().await.unwrap();
     let reopened = Session::open(options).await.unwrap();
-    assert!(reopened.pending_permissions().is_empty());
+    assert!(reopened.pending_approvals().is_empty());
     assert!(matches!(
         reopened.reply_permission("stale", "main", &request.id, true),
         Err(kuku::Error::PermissionRequestNotPending(_))
@@ -774,7 +774,7 @@ await tools.edit_file({path:"approval.txt",old_text:"before",new_text:"changed"}
 "#,
     ))
     .await;
-    let request = until(|| session.pending_permissions().pop()).await;
+    let request = until(|| session.pending_approvals().pop()).await.request;
     let mut stop = std::pin::pin!(session.cancel("main"));
     poll_fn(|context| {
         assert!(stop.as_mut().poll(context).is_pending());
@@ -1030,7 +1030,7 @@ return {base, id:published.output_ref.id, denied};
         .into_iter()
         .enumerate()
     {
-        let request = until(|| session.pending_permissions().pop()).await;
+        let request = until(|| session.pending_approvals().pop()).await.request;
         assert_eq!(tool, request.tool);
         session
             .reply_permission(&format!("deny-{index}"), "main", &request.id, false)

@@ -22,7 +22,7 @@ Use `--allow` to approve that action once. A chat message, question reply or tim
 
 ## SDK and service
 
-To [resume an approval](../reference/sdk.md#resume-an-approval), find it in `session.pending_permissions()`, reply to its exact ID and follow the original input receipt. Top-level requests stay pending on reopen. [Script approvals](#run_js-and-background-jobs) require the live script.
+To [resume an approval](../reference/sdk.md#resume-an-approval), find it in `session.pending_approvals()`, reply to its exact ID and follow the original input receipt. Top-level requests stay pending on reopen. [Script approvals](#run_js-and-background-jobs) require the live script.
 
 - Set `SessionOptions.permission_mode` on open or `Session::set_permission_mode` while working. Switching to Read-only before dispatch blocks a write even if the host has already allowed it. Changing to Ask blocks a write that only had an automatic allow.
 - A Harness can [decline a whole plan](../reference/sdk.md#review-an-entire-tool-batch) before any call is prepared. Every call gets a blocked result. A review error also interrupts the Turn.

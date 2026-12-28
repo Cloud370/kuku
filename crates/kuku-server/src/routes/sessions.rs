@@ -222,35 +222,20 @@ pub(super) async fn permissions(
     let manager = manager(&state).await;
     journal_task(move || {
         let session = manager.open_session(&target.path);
-        let requests = match &session {
-            Some(session) => session.pending_permissions(),
+        let approvals = match &session {
+            Some(session) => session.pending_approvals(),
+            // Script approvals need a live worker. Only top-level decisions can
+            // still be answered in a cold Session.
             None => Session::read_agents(&target.path)?
                 .into_iter()
                 .filter_map(|agent| agent.permission)
+                .map(|request| kuku::PendingApproval {
+                    request,
+                    job_id: None,
+                    blocks_turn: true,
+                })
                 .collect(),
         };
-        let mut approvals = Vec::with_capacity(requests.len());
-        for request in requests {
-            let address = request.conversation.as_str();
-            let job = if let Some(session) = session
-                .as_ref()
-                .filter(|_| request.id.starts_with("script:"))
-            {
-                session
-                    .jobs(Some(address), None)?
-                    .jobs
-                    .into_iter()
-                    .find(|job| {
-                        job.turn == request.turn && job.tool_call_id == request.tool_call_id
-                    })
-            } else {
-                None
-            };
-            approvals.push(json!({
-                "request": request,
-                "job_id": job.map(|job| job.id),
-            }));
-        }
         Ok(Json(json!({"ok":true,"approvals":approvals})))
     })
     .await

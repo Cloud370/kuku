@@ -22,7 +22,7 @@ kuku reply SESSION_ID REQUEST_ID --agent reviewer --deny
 
 ## SDK 和服务
 
-要[恢复待审批操作](../reference/sdk.md#恢复待审批操作)，先在 `session.pending_permissions()` 找到该请求，按准确的 ID 回复，然后跟踪原输入的回执。重开 Session 后，顶层请求仍会等待审批。[脚本内的审批](#run_js-与后台-job)需要原脚本仍在运行。
+要[恢复待审批操作](../reference/sdk.md#恢复待审批操作)，先在 `session.pending_approvals()` 找到该请求，按准确的 ID 回复，然后跟踪原输入的回执。重开 Session 后，顶层请求仍会等待审批。[脚本内的审批](#run_js-与后台-job)需要原脚本仍在运行。
 
 - 打开时用 `SessionOptions.permission_mode` 设定权限，运行中用 `Session::set_permission_mode` 切换。即使宿主已经允许，派发前切到只读仍会拦截写入。切换到询问时，先前自动放行但未经审批的写入也会被拦截。
 - Harness 可以在准备任何调用之前[拒绝整批计划](../reference/sdk.md#审查整批工具调用)。每项调用都会得到被拦截的结果。审查出错还会中断 Turn。

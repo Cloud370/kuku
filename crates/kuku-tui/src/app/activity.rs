@@ -1147,7 +1147,7 @@ impl Pane {
             .values()
             .any(|(turn, call)| self.foreground_script_call(*turn, call))
             || approvals.iter().any(|approval| {
-                approval.job_id.is_none()
+                approval.blocks_turn
                     && approval.request.id.starts_with("script:")
                     && self.snapshot.as_ref().is_some_and(|snapshot| {
                         approval.request.conversation.as_str() == snapshot.agent.address.as_str()
@@ -1156,10 +1156,15 @@ impl Pane {
                         .progress
                         .settled_script_waits
                         .contains(&approval.request.id)
-                    && self.foreground_script_call(
-                        approval.request.turn,
-                        &approval.request.tool_call_id,
-                    )
+                    // A foreground script can become a blocking Job. Its original
+                    // tool call has already returned by the time the Job waits.
+                    && match approval.job_id.as_deref() {
+                        Some(id) => self.waiting_job() == Some(id),
+                        None => self.foreground_script_call(
+                            approval.request.turn,
+                            &approval.request.tool_call_id,
+                        ),
+                    }
             })
         {
             return Some(WaitKind::Permission);

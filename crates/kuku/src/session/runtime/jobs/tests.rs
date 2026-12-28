@@ -290,7 +290,7 @@ async fn reopening_settles_only_the_interrupted_script_before_its_first_approval
         assert_eq!(1, results.len());
         assert!(results["script"].contains("Restart the remaining script steps"));
         assert!(!results.contains_key("sibling"));
-        assert!(reopened.pending_permissions().is_empty());
+        assert!(reopened.pending_approvals().is_empty());
         reopened.close().await.unwrap();
         drop(reopened);
     }

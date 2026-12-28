@@ -299,13 +299,8 @@ impl<'a> InputObservation<'a> {
         let agent = &snapshot.agent;
         let queued = self.turn.is_none();
         let current = self.owns(agent.turn) && !self.later_agent_change;
-        let script = script_approval(approvals, &agent.address, agent.turn, !queued)
-            .filter(|_| queued || current);
         let mut result = match self.boundary.take() {
-            // A detached script can still need approval at the end of its Turn.
-            Some((_, mut result))
-                if result.agent_status != AgentStatus::Idle || script.is_none() =>
-            {
+            Some((_, mut result)) => {
                 if current {
                     result.questions.clone_from(&agent.questions);
                     if !self.config_changed {
@@ -334,7 +329,9 @@ impl<'a> InputObservation<'a> {
                     result.error = Some(format!(
                         "Input saved in the queue. Review the unconfirmed cleanup of {job_id} in /jobs."
                     ));
-                } else if let Some(permission) = script {
+                } else if let Some(permission) =
+                    blocking_script_approval(approvals, &agent.address, agent.turn)
+                {
                     result.permission = Some(permission.clone());
                 } else if matches!(
                     agent.status,
@@ -368,22 +365,42 @@ impl<'a> InputObservation<'a> {
     }
 }
 
-fn script_approval<'a>(
+// A promoted Job can still hold the foreground. Only an explicit reply to
+// that Job follows its approvals after it stops blocking the Turn.
+fn blocking_script_approval<'a>(
     approvals: &'a [PendingApproval],
     address: &str,
     turn: Option<u64>,
-    include_jobs: bool,
 ) -> Option<&'a PermissionRequest> {
     approvals
         .iter()
         .find(|approval| {
             let request = &approval.request;
-            request.conversation.as_str() == address
+            approval.blocks_turn
+                && request.conversation.as_str() == address
                 && request.id.starts_with("script:")
                 && Some(request.turn) == turn
-                && (include_jobs || approval.job_id.is_none())
         })
         .map(|approval| &approval.request)
+}
+
+fn approvals_changed(
+    operation: Option<&str>,
+    agent: Option<&str>,
+    approvals: &[PendingApproval],
+) -> bool {
+    match operation {
+        Some(
+            "script_permission_waiting" | "script_permission_replied" | "script_permission_ended",
+        ) => true,
+        // Steering can release a foreground Job without resolving its approval.
+        Some("inputs_accepted") => approvals.iter().any(|approval| {
+            approval.blocks_turn
+                && approval.request.id.starts_with("script:")
+                && agent == Some(approval.request.conversation.as_str())
+        }),
+        _ => false,
+    }
 }
 
 impl RunResult {
@@ -417,7 +434,7 @@ impl RunResult {
                 .permission
                 .as_ref()
                 .filter(|_| worker.status == AgentStatus::Waiting)
-                .or_else(|| script_approval(approvals, address, worker.turn, false));
+                .or_else(|| blocking_script_approval(approvals, address, worker.turn));
             // Optional questions can outlive the assignment that asked them.
             let questions = worker
                 .questions
@@ -491,6 +508,7 @@ pub(super) async fn observe_command(
     let mut observer = connection.client.subscribe(target, receipt.event_id);
     let mut snapshot = connection.client.snapshot(target).await?;
     let mut approvals = connection.client.pending_approvals(target).await?;
+    let mut approvals_through = snapshot.cursor;
     let script = replied_to.filter(|approval| approval.request.id.starts_with("script:"));
     let mut job = match script.and_then(|approval| approval.job_id.as_deref()) {
         Some(id) => Some(connection.client.job(target, id).await?),
@@ -676,15 +694,12 @@ pub(super) async fn observe_command(
                 {
                     *current = connection.client.job(target, &current.id).await?;
                 }
-                if matches!(
-                    operation,
-                    Some(
-                        "script_permission_waiting"
-                            | "script_permission_replied"
-                            | "script_permission_ended"
-                    )
-                ) {
+                // A permission read already covers the snapshot preceding it.
+                if *id > approvals_through
+                    && approvals_changed(operation, agent.as_deref(), &approvals)
+                {
                     approvals = connection.client.pending_approvals(target).await?;
+                    approvals_through = snapshot.cursor;
                 }
             }
             Observation::Lagged { skipped } => {
@@ -693,6 +708,7 @@ pub(super) async fn observe_command(
                 }
                 snapshot = connection.client.snapshot(target).await?;
                 approvals = connection.client.pending_approvals(target).await?;
+                approvals_through = snapshot.cursor;
                 if let Some(current) = &mut job {
                     *current = connection.client.job(target, &current.id).await?;
                 }
@@ -750,8 +766,16 @@ mod tests {
         observed: &mut InputObservation<'_>,
         snapshot: &Snapshot,
     ) -> Option<RunResult> {
+        result_with_approvals(observed, snapshot, &[]).await
+    }
+
+    async fn result_with_approvals(
+        observed: &mut InputObservation<'_>,
+        snapshot: &Snapshot,
+        approvals: &[PendingApproval],
+    ) -> Option<RunResult> {
         observed
-            .result(snapshot, &[], async |id| {
+            .result(snapshot, approvals, async |id| {
                 panic!("unexpected receipt lookup for {id}")
             })
             .await
@@ -928,6 +952,7 @@ mod tests {
         let first = PendingApproval {
             request: serde_json::from_value(permission("first")).unwrap(),
             job_id: None,
+            blocks_turn: true,
         };
         let mut observed = InputObservation::new(&receipt, Some(&first));
         let mut snapshot = snapshot(6, AgentStatus::Running);
@@ -1009,6 +1034,122 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    fn script_permission(agent: &str, turn: u64, job: &str, blocks_turn: bool) -> PendingApproval {
+        serde_json::from_value(json!({
+            "request":{
+                "id":format!("script:{agent}:{turn}:{job}/action_1"),
+                "conversation":agent,"turn":turn,"tool_call_id":job,
+                "tool":"write_file","risk":"write","summary":"write","candidate":"file","source":"ask"
+            },
+            "job_id":job,"blocks_turn":blocks_turn
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn delegated_script_approval_follows_the_foreground_job_only() {
+        let receipt = receipt("input", 4);
+        let mut observed = InputObservation::new(&receipt, None);
+        observed.observe(admission(6, 6, &["input"]), None).unwrap();
+        let mut snapshot = snapshot(6, AgentStatus::Waiting);
+        snapshot
+            .agent
+            .pending_delegations
+            .insert("review".into(), "worker".into());
+        snapshot.agents = serde_json::from_value(json!([{
+            "address":"worker","creation_event_id":7,"turn":9,"status":"running","pending_inputs":0,
+            "assignment":{"sender":"main","request":"review"}
+        }]))
+        .unwrap();
+        let mut approvals = vec![
+            script_permission("other", 9, "job-1", true),
+            script_permission("worker", 8, "job-2", true),
+            script_permission("worker", 9, "job-3", false),
+        ];
+        assert!(
+            result_with_approvals(&mut observed, &snapshot, &approvals)
+                .await
+                .is_none()
+        );
+        approvals.push(script_permission("worker", 9, "job-4", true));
+        let waiting = result_with_approvals(&mut observed, &snapshot, &approvals)
+            .await
+            .unwrap();
+        assert_eq!(3, waiting.outcome().exit_status());
+        assert_eq!(Some(InputStatus::Accepted), waiting.input_status);
+        assert_eq!(Some(&approvals[3].request), waiting.permission.as_ref());
+
+        // Steering can release the foreground wait without ending the Job.
+        approvals[3].blocks_turn = false;
+        assert!(
+            result_with_approvals(&mut observed, &snapshot, &approvals)
+                .await
+                .is_none()
+        );
+        approvals[3].blocks_turn = true;
+        snapshot.agents[0].assignment.as_mut().unwrap().request = "another".into();
+        assert!(
+            result_with_approvals(&mut observed, &snapshot, &approvals)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_and_admitted_inputs_ignore_detached_script_approvals() {
+        let receipt = receipt("input", 4);
+        let mut observed = InputObservation::new(&receipt, None);
+        let snapshot = snapshot(6, AgentStatus::Running);
+        let mut approvals = [script_permission("main", 6, "job-1", true)];
+        let waiting = result_with_approvals(&mut observed, &snapshot, &approvals)
+            .await
+            .unwrap();
+        assert_eq!(Some(InputStatus::Queued), waiting.input_status);
+        assert_eq!(3, waiting.outcome().exit_status());
+        let admission_event = Some("inputs_accepted");
+        assert!(!approvals_changed(
+            admission_event,
+            Some("other"),
+            &approvals
+        ));
+        assert!(approvals_changed(admission_event, Some("main"), &approvals));
+        approvals[0].blocks_turn = false;
+        assert!(!approvals_changed(
+            admission_event,
+            Some("main"),
+            &approvals
+        ));
+        assert!(
+            result_with_approvals(&mut observed, &snapshot, &approvals)
+                .await
+                .is_none()
+        );
+        observed
+            .observe(admission(10, 6, &["input"]), None)
+            .unwrap();
+        assert!(
+            result_with_approvals(&mut observed, &snapshot, &approvals)
+                .await
+                .is_none()
+        );
+        observed
+            .observe(
+                committed(
+                    11,
+                    json!({"settlement":{
+                        "turn":6,"status":"idle","output":"done"
+                    }}),
+                ),
+                None,
+            )
+            .unwrap();
+        let done = result_with_approvals(&mut observed, &snapshot, &approvals)
+            .await
+            .unwrap();
+        assert_eq!(RunOutcome::Completed, done.outcome());
+        assert!(done.permission.is_none());
+        assert_eq!(Some("done"), done.response.as_deref());
     }
 
     #[tokio::test]

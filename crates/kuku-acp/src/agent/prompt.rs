@@ -99,19 +99,27 @@ impl Prompt {
         if let InputOutcome::Accepted { turn } | InputOutcome::Waiting { turn } =
             self.session.input_outcome(receipt)?
             && snapshot.turn == Some(turn)
+            && let Some(execution_id) = snapshot.execution_id
         {
-            if let Some(epoch) = snapshot.execution_id {
-                match self
-                    .session
-                    .cancel_execution(&command_id(), MAIN, epoch, kuku::StopRequester::User)
-                    .await
-                {
-                    Ok(_) | Err(kuku::Error::ExecutionNotActive(_)) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            self.cancel_execution(MAIN, execution_id).await?;
         }
         Ok(())
+    }
+
+    async fn cancel_execution(&self, agent: &str, execution_id: u64) -> Result<(), Fault> {
+        match self
+            .session
+            .cancel_execution(
+                &command_id(),
+                agent,
+                execution_id,
+                kuku::StopRequester::User,
+            )
+            .await
+        {
+            Ok(_) | Err(kuku::Error::ExecutionNotActive(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     // Drain the durable tail before answering a completed or cancelled prompt.
@@ -191,8 +199,11 @@ impl Prompt {
                 self.permission(*request).await?;
                 Ok(true)
             }
-            Some(ForegroundWait::Question(question)) => {
-                self.question(question).await?;
+            Some(ForegroundWait::Question {
+                request,
+                execution_id,
+            }) => {
+                self.question(request, execution_id).await?;
                 Ok(true)
             }
             Some(ForegroundWait::Blocked) => Err(Fault(
@@ -253,7 +264,7 @@ impl Prompt {
         Ok(())
     }
 
-    async fn question(&mut self, q: QuestionRequest) -> Result<(), Fault> {
+    async fn question(&mut self, q: QuestionRequest, execution_id: u64) -> Result<(), Fault> {
         if !self.forms {
             return Err(Fault(
                 -32603,
@@ -287,19 +298,11 @@ impl Prompt {
             .as_str()
             .filter(|s| reply["action"] == "accept" && !s.trim().is_empty())
         else {
-            let owner = self.session.agent(&q.agent)?;
-            if owner.turn == Some(q.turn)
-                && owner.questions.iter().any(|pending| pending.id == q.id)
-                && let Some(execution) = owner.execution_id
+            // A late decline must never cancel an execution that replaced the one shown.
+            if matches!(self.session.foreground_wait(MAIN)?,
+                Some(ForegroundWait::Question { request, .. }) if request.id == q.id)
             {
-                self.session
-                    .cancel_execution(
-                        &command_id(),
-                        &q.agent,
-                        execution,
-                        kuku::StopRequester::User,
-                    )
-                    .await?;
+                self.cancel_execution(&q.agent, execution_id).await?;
             }
             return Ok(());
         };

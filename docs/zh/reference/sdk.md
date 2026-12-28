@@ -181,7 +181,7 @@ impl Harness for ReadOnly {
 
 ## 恢复待审批操作
 
-输入进入等待时，读取 `session.pending_permissions()`。核对原 Agent（`conversation`）、`turn` 和审批人选中的确切请求 `id`。先展示 `tool`、`arguments`、`workspace`，有 `binding` 时也一并展示，再请审批人决定。每次决定使用新的命令 ID，仅在重试同一答复时复用。
+输入进入等待时，读取 `session.pending_approvals()`。每项都包含具体的 `request`、可选的 `job_id` 和 `blocks_turn`。自动转为 Job 的工作仍可能阻塞当前轮次，用 `blocks_turn` 把它与独立的后台工作区分开。核对原 Agent（`conversation`）、`turn` 和审批人选中的确切请求 `id`。先展示 `tool`、`arguments`、`workspace`，有 `binding` 时也一并展示，再请审批人决定。每次决定使用新的命令 ID，仅在重试同一答复时复用。
 
 ```rust
 async fn respond(
@@ -224,7 +224,7 @@ async fn respond(
 | `events(after, limit)` / `observe(after)` | 有界分页与可续接观察 |
 | `history_points(address, before, limit)` / `jump_history(command_id, address, target_event_id)` | 列出轮次，从已结算的位置继续并保留当前文件 |
 | `read_output(output_id, &OutputRead)` | 按字节范围读取，或从上一页的 `next_offset` 续读 |
-| `pending_permissions()` / `reply_permission(command_id, address, request_id, allow)` | 查看待审批操作或回复其中一项 |
+| `pending_approvals()` / `reply_permission(command_id, address, request_id, allow)` | 查看待审批操作或回复其中一项 |
 | `reply_question(command_id, address, request_id, text)` | 以关联输入投递精确问题回复 |
 | `question_deadlines()` | 读取宿主计时信息，每项包括 Agent 地址、请求 ID 和 Unix 毫秒截止时间 |
 | `extend_question(command_id, address, request_id, now_ms)` | 到期前为计时问题延长一次 |
@@ -245,7 +245,7 @@ async fn respond(
 
 答复入箱后，进程可能在执行前退出。重开 Session 时，查看 `AgentView.pending_wakes` 或调用 `pending_wakes()`。为就绪的 Agent 取得执行名额后，调用 `wake_input(&receipt)`。它会复核回执、等待条件和权限，不会绕过 Job 审阅、重启已停止或已中断的工作，也不会重复投递。
 
-默认情况下，匹配的委派回信和 Job 完成通知可以唤醒符合条件的 Agent。宿主限制并发执行数时，设置 `SessionOptions.background_activation` 为 `Activation::Enqueue`，拿到执行名额后再调用 `wake_input`。服务端就是这样做的。某个 Agent 因输入超限无法推进时，其他 Agent 仍可正常唤醒。
+默认情况下，请求唤醒的 Agent 消息、匹配的委派回信和 Job 完成通知都能唤醒符合条件的 Agent。宿主自行管理并发名额时，把控制 Agent 消息的 `SessionOptions.message_activation` 和控制结果通知的 `SessionOptions.background_activation` 都设为 `Activation::Enqueue`，拿到名额后再调用 `wake_input`。服务端采用这种方式。正在运行的 Agent 仍能在下一步接收消息。指定 `wake: false` 的消息会留在队列中，等 Agent 因其他原因运行时再处理。
 
 设 `SessionOptions.allow_memory_writes = true` 后，`main` 的工具配置可以启用 [`update_memory`](tools.md#update_memory)。默认值为 `false`。该工具受权限模式、宿主授权和项目策略约束。用 `AgentSnapshot.memory` 读取已提供的文档、近期改动和项目模式。用 `Session::read_memory_documents(data_dir, workspace, &agent)` 读取磁盘上的当前文档，用 `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` 读取当前策略。用户通过 `manage_memory` 管理笔记时，`Edit` 与 `SetMode` 均须传入读取文档时的工作区。使用该快照的 `agent.config.workspace`，未设置时使用 Session 工作区的规范绝对路径。`Edit` 还需传入文档版本。`Accept`、`Reject` 和 `Undo` 使用稳定的变更 ID。[协议字段](server-api.md#memory-操作)
 
