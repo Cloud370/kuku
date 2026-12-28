@@ -807,20 +807,23 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn unrepresentable_file_names_leave_a_scan_gap_without_a_cursor() {
-        use std::os::unix::ffi::OsStrExt;
-
         let dir = tempfile::tempdir().unwrap();
-        let name = std::ffi::OsStr::from_bytes(b"\xff.txt");
-        fs::write(dir.path().join(name), "hit\n").unwrap();
         fs::write(dir.path().join("valid.txt"), "hit\nhit\n").unwrap();
-        let result = search_text(&serde_json::json!({"pattern":"hit","limit":1}), dir.path());
-        let facts = result.structured.unwrap();
-        assert_eq!(facts["scan_complete"], false);
-        assert_eq!(facts["unreadable_entry_count"], 1);
-        assert_eq!(facts["total_match_count"], 2);
-        assert_eq!(facts["matches"][0]["path"], "valid.txt");
-        assert_eq!(facts["page_truncated"], true);
-        assert_eq!(facts["next_offset"], Value::Null);
+        let args = serde_json::json!({"pattern":"hit","limit":1});
+        let page = search_text(&args, dir.path()).structured.unwrap();
+        assert_eq!(page["scan_complete"], true);
+        assert_eq!(page["unreadable_entry_count"], 0);
+        assert_eq!(page["next_offset"], 1);
+
+        if super::super::test_helpers::add_non_unicode_file(dir.path()) {
+            let facts = search_text(&args, dir.path()).structured.unwrap();
+            assert_eq!(facts["scan_complete"], false);
+            assert_eq!(facts["unreadable_entry_count"], 1);
+            assert_eq!(facts["total_match_count"], 2);
+            assert_eq!(facts["matches"][0]["path"], "valid.txt");
+            assert_eq!(facts["page_truncated"], true);
+            assert_eq!(facts["next_offset"], Value::Null);
+        }
     }
 
     #[test]

@@ -413,15 +413,19 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_lossy_filename_cannot_become_an_ambiguous_page_cursor() {
-        use std::os::unix::ffi::OsStrExt;
-
         let dir = tempfile::tempdir().unwrap();
-        for name in [b"\xff.txt", b"\xfe.txt"] {
-            fs::write(dir.path().join(std::ffi::OsStr::from_bytes(name)), "").unwrap();
+        let name = "\u{fffd}.txt";
+        fs::write(dir.path().join(name), "").unwrap();
+        let args = serde_json::json!({"limit":1});
+        let page = find_files(&args, dir.path()).structured.unwrap();
+        assert_eq!(page["paths"], serde_json::json!([name]));
+        assert_eq!(page["has_more"], false);
+
+        if super::super::test_helpers::add_non_unicode_file(dir.path()) {
+            let result = find_files(&args, dir.path());
+            assert_eq!(result.status, "error");
+            assert!(result.model_content.contains("non-Unicode"));
         }
-        let result = find_files(&serde_json::json!({"limit":1}), dir.path());
-        assert_eq!(result.status, "error");
-        assert!(result.model_content.contains("non-Unicode"));
     }
 
     #[test]

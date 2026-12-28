@@ -194,7 +194,7 @@ pub(super) fn resolve_path(
     workspace: &Path,
     path: &str,
 ) -> Result<ResolvedPath, ToolResultEnvelope> {
-    let (workspace, joined) = workspace_path(workspace, path)?;
+    let (workspace, joined) = workspace_path(workspace, path, false)?;
     let resolved = joined
         .canonicalize()
         .map_err(|error| path_error(path, error))?;
@@ -205,7 +205,7 @@ pub(super) fn resolve_stat_path(
     workspace: &Path,
     path: &str,
 ) -> Result<ResolvedPath, ToolResultEnvelope> {
-    let (workspace, joined) = workspace_path(workspace, path)?;
+    let (workspace, joined) = workspace_path(workspace, path, true)?;
     let resolved = resolve_with_missing_tail(&joined).map_err(|error| path_error(path, error))?;
     checked_resolved_path(workspace, resolved, path)
 }
@@ -214,7 +214,7 @@ pub(super) fn resolve_remove_path(
     workspace: &Path,
     path: &str,
 ) -> Result<ResolvedPath, ToolResultEnvelope> {
-    let (workspace, joined) = workspace_path(workspace, path)?;
+    let (workspace, joined) = workspace_path(workspace, path, false)?;
     let metadata = fs::symlink_metadata(&joined).map_err(|error| path_error(path, error))?;
     if metadata.is_symlink() {
         return Err(ToolResultEnvelope::blocked(
@@ -228,21 +228,57 @@ pub(super) fn resolve_remove_path(
     checked_resolved_path(workspace, resolved, path)
 }
 
-fn workspace_path(workspace: &Path, path: &str) -> Result<(PathBuf, PathBuf), ToolResultEnvelope> {
+fn workspace_path(
+    workspace: &Path,
+    path: &str,
+    allow_missing: bool,
+) -> Result<(PathBuf, PathBuf), ToolResultEnvelope> {
     let workspace = workspace.canonicalize().map_err(|_| {
         ToolResultEnvelope::error(
             "failed: workspace not found",
             "workspace path does not exist",
         )
     })?;
-    let joined = workspace.join(path);
+    let mut joined = workspace.join(path);
     let lexical = normalize_existing_components(joined.clone());
     if let Ok(relative) = lexical.strip_prefix(&workspace) {
         guard_relative(&relative.to_string_lossy())?;
     } else if Path::new(path).is_absolute() {
         guard_relative(path)?;
     }
+    let requested = Path::new(path);
+    if requested
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        joined = resolve_parents(&workspace, requested, allow_missing)
+            .map_err(|error| path_error(path, error))?;
+    }
     Ok((workspace, joined))
+}
+
+// Some platforms collapse "file/.." during canonicalization. Resolve each link
+// and verify the directory before stepping up, even after a missing component.
+fn resolve_parents(workspace: &Path, path: &Path, allow_missing: bool) -> io::Result<PathBuf> {
+    let mut target = workspace.to_owned();
+    for part in path.components() {
+        if part != Component::ParentDir {
+            target.push(part);
+            continue;
+        }
+        match canonical_if_present(&target)? {
+            Some(dir) => {
+                if !dir.metadata()?.is_dir() {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                target = dir;
+            }
+            None if !allow_missing => return Err(io::ErrorKind::NotFound.into()),
+            None => {}
+        }
+        target.pop();
+    }
+    Ok(target)
 }
 
 fn canonical_if_present(path: &Path) -> io::Result<Option<PathBuf>> {
@@ -261,39 +297,15 @@ fn canonical_if_present(path: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 fn resolve_with_missing_tail(path: &Path) -> io::Result<PathBuf> {
-    // Resolve existing links before interpreting '..', even when the leaf is missing.
     for ancestor in path.ancestors() {
         let Some(mut target) = canonical_if_present(ancestor)? else {
             continue;
         };
-        let mut tail = path
-            .strip_prefix(ancestor)
-            .expect("ancestor is a prefix")
-            .components();
-        let Some(first_missing) = tail.next() else {
-            return Ok(target);
-        };
-        target.push(first_missing);
-        let mut missing = 1usize;
-        for part in tail {
-            if part == Component::ParentDir {
-                if missing == 0 {
-                    target = target.join(part).canonicalize()?;
-                } else {
-                    target.pop();
-                    missing -= 1;
-                }
-                continue;
+        if ancestor != path {
+            if !target.metadata()?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
             }
-            target.push(part);
-            // After "missing/.." the next component can be a link again.
-            if missing == 0
-                && let Some(existing) = canonical_if_present(&target)?
-            {
-                target = existing;
-            } else {
-                missing += 1;
-            }
+            target.push(path.strip_prefix(ancestor).expect("ancestor is a prefix"));
         }
         return Ok(target);
     }
@@ -880,6 +892,21 @@ mod tests {
         assert!(visible_snapshot(&[read], &path, "alpha").is_none());
     }
 
+    #[test]
+    fn regular_files_cannot_be_traversed_as_directories() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        fs::write(root.join("file"), "regular file").unwrap();
+        fs::write(root.join("note"), "existing file").unwrap();
+        for tool in ["read_file", "remove_file", "stat_file", "write_file"] {
+            for path in ["file/../note", "file/../missing", "missing/../file/../note"] {
+                let args = serde_json::json!({"path":path});
+                let error = prepare_workspace_path(tool, &args, root).unwrap_err();
+                assert_eq!("error", error.status, "{tool}: {path}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn missing_path_resolves_links_after_cancelled_components_and_keeps_guards() {
@@ -895,6 +922,7 @@ mod tests {
         symlink(outside.path(), root.join("outside")).unwrap();
         symlink("gone", root.join("dangling")).unwrap();
         fs::write(root.join("file"), "regular file").unwrap();
+        symlink("file", root.join("file-link")).unwrap();
 
         for tool in ["stat_file", "write_file"] {
             let prepare =
@@ -909,7 +937,7 @@ mod tests {
                 "dangling",
                 "dangling/../note",
                 "missing/../dangling/note",
-                "missing/../file/../note",
+                "missing/../file-link/../note",
             ] {
                 assert_eq!("error", prepare(path).unwrap_err().status);
             }
