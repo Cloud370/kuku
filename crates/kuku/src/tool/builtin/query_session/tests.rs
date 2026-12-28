@@ -232,6 +232,106 @@ fn query_session_turn_filtering() {
 }
 
 #[test]
+fn relative_turns_include_the_active_turn_before_filtering_or_paging() {
+    let dir = tempdir().unwrap();
+    let mut follow_up = message_user(3, "current follow-up");
+    if let EventPayload::MessageUser { delivery, .. } = &mut follow_up {
+        delivery.command_id = "follow-up".into();
+        delivery.steering = true;
+    }
+    let path = write_events(
+        dir.path(),
+        &[
+            message_user(1, "old request"),
+            successful_settlement("main", 1, "old answer"),
+            EventPayload::TurnStarted {
+                ts: ts("t"),
+                conversation: "main".into(),
+                turn: 3,
+            },
+            message_user(3, "current request"),
+            message(5, "review", "peer request", crate::InputSource::User),
+            successful_settlement("review", 5, "peer answer"),
+            follow_up,
+            EventPayload::Unknown(json!({
+                "kind":"runtime.operation", "ts":"t", "record":{
+                    "operation":"job_finished", "agent":"main", "turn":1
+                }
+            })),
+        ],
+    );
+    let page = |args: Value| query_session(&args, &path).structured.unwrap();
+    let latest = page(json!({"conversation":"main","kind":"message.user","to_turn":0}));
+    assert_eq!(latest["events"].as_array().unwrap().len(), 2);
+    assert_eq!(latest["events"][0]["id"], 4);
+    assert_eq!(latest["events"][1]["id"], 7);
+    assert_eq!(latest["has_more"], false);
+    let previous = page(json!({
+        "conversation":"main","search":"old","from_turn":1,"to_turn":1,"before":4
+    }));
+    assert_eq!(previous["events"].as_array().unwrap().len(), 2);
+    assert_eq!(previous["events"][0]["id"], 1);
+    assert_eq!(previous["events"][1]["id"], 2);
+
+    // The peer finished between two messages of the newest visible Turn.
+    let mut args = json!({"kind":"message.user","to_turn":0,"limit":1});
+    let first = page(args.clone());
+    assert_eq!(first["events"][0]["id"], 7);
+    assert_eq!(first["next_before"], 5);
+    args["before"] = first["next_before"].clone();
+    let last = page(args);
+    assert_eq!(last["events"][0]["id"], 4);
+    assert_eq!(last["has_more"], false);
+    let peer = page(json!({"kind":"message.user","from_turn":1,"to_turn":1}));
+    assert_eq!(peer["events"].as_array().unwrap().len(), 1);
+    assert_eq!(peer["events"][0]["id"], 5);
+}
+
+#[test]
+fn relative_turns_respect_rewinds_and_charge_the_visible_head_on_later_pages() {
+    let dir = tempdir().unwrap();
+    let path = write_events(
+        dir.path(),
+        &[
+            message_user(1, "kept"),
+            successful_settlement("main", 1, "done"),
+            EventPayload::TurnStarted {
+                ts: ts("t"),
+                conversation: "main".into(),
+                turn: 3,
+            },
+            message_user(3, "removed"),
+            EventPayload::Unknown(json!({
+                "kind":"runtime.operation", "ts":"t", "record":{
+                    "operation":"message_rewind","address":"main","target_event_id":4,"target_turn":3
+                }
+            })),
+        ],
+    );
+    let mut args = json!({"conversation":"main","kind":"message.user","to_turn":0});
+    let visible = query_session(&args, &path).structured.unwrap();
+    assert_eq!(visible["events"][0]["id"], 1);
+    args["skip_rolled_back"] = json!(false);
+    let raw = query_session(&args, &path).structured.unwrap();
+    assert_eq!(raw["events"].as_array().unwrap().len(), 1);
+    assert_eq!(raw["events"][0]["id"], 4);
+    args["before"] = json!(4);
+    let limited = super::query_session(
+        &args,
+        &path,
+        WorkspaceIoLimits {
+            scan_entries: 2,
+            ..Default::default()
+        },
+        &|| false,
+    )
+    .structured
+    .unwrap();
+    assert_eq!(limited["scan_complete"], false);
+    assert_eq!(limited["events"], json!([]));
+}
+
+#[test]
 fn query_session_empty_events() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("events.jsonl");

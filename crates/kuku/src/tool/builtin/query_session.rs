@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::WorkspaceIoLimits;
 use crate::context::revert::{RewindVisibility, event_owner_with};
 use crate::conversation::address::ConversationAddress;
+use crate::event::history::event_turn;
 use crate::event::store::{HistoryMarks, SKILL_CATALOG_CHUNK};
 use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::tool::ToolResultEnvelope;
@@ -26,6 +27,7 @@ pub(crate) fn query_session_definition() -> crate::tool::ToolDefinition {
         description: "Find recent Session events in chronological order. When has_more, pass next_before as before for older events. Check scan_complete for scan limits.".to_string(),
         input_schema: json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
                 "search": { "type": "string", "description": "Text to search for in event content" },
                 "kind": { "type": "string", "description": "Filter by event kind" },
@@ -90,8 +92,7 @@ fn run_query(
     let relative_turns = filters.from_turn != 0 || filters.to_turn.is_some();
     let start = if relative_turns { None } else { filters.before };
     let mut last_scanned = None;
-    let mut turn = 0u64;
-    let mut seen_turn_end = false;
+    let mut turns = RelativeTurns::default();
 
     EventStore::visit_committed_before(events_path, start, |event| {
         if event.id <= filters.after {
@@ -123,30 +124,76 @@ fn run_query(
         if check_visibility && !visibility.includes(&event, owner) {
             return Ok(true);
         }
-        if relative_turns
-            && let Some((agent, _)) = event.payload.terminal_turn()
-            && filters
-                .conversation
-                .is_none_or(|selected| selected == agent)
-        {
-            turn += u64::from(seen_turn_end);
-            seen_turn_end = true;
+        if !filters.in_conversation(&event.payload, owner) {
+            return Ok(true);
         }
-        if filters.to_turn.is_some_and(|maximum| turn > maximum) {
-            return Ok(false);
+        if relative_turns {
+            // Rewinding the first admitted message leaves its preceding start
+            // visible. That marker alone must not displace the last visible Turn.
+            if check_visibility
+                && let EventPayload::TurnStarted {
+                    conversation, turn, ..
+                } = &event.payload
+                && !turns.open.contains_key(turn)
+                && visibility
+                    .hidden_start(conversation, event.id.saturating_add(1))
+                    .is_some()
+            {
+                return Ok(true);
+            }
+            turns.observe(&event.payload, filters.to_turn);
         }
         if in_range
-            && turn >= filters.from_turn
-            && filters.matches(&event.payload, owner)
+            && turns.current >= filters.from_turn
+            && filters
+                .to_turn
+                .is_none_or(|maximum| turns.current <= maximum)
+            && filters.matches(&event.payload)
             && (result.entries.len() == filters.limit || !result.push(&event))
         {
             // This match belongs to the next page. Skip only events already consumed.
             result.next_before = previous;
             return Ok(false);
         }
-        Ok(true)
+        Ok(!turns.finished(filters.to_turn))
     })?;
     Ok(result)
+}
+
+#[derive(Default)]
+struct RelativeTurns {
+    open: HashMap<u64, u64>,
+    next: u64,
+    current: u64,
+}
+
+impl RelativeTurns {
+    fn observe(&mut self, payload: &EventPayload, maximum: Option<u64>) {
+        // Only conversation events establish a Turn. Internal records can carry
+        // unrelated Turn IDs (for example, a Job's originating Turn).
+        let Some(id) = event_turn(payload) else {
+            return;
+        };
+        // Scanning backwards, the latest visible event ranks a Turn even if it
+        // hasn't settled. Other Agents' events can interleave before its start.
+        if let Some(&rank) = self.open.get(&id) {
+            self.current = rank;
+        } else {
+            self.current = self.next;
+            if maximum.is_some_and(|last| self.next > last) {
+                return;
+            }
+            self.open.insert(id, self.next);
+            self.next += 1;
+        }
+        if matches!(payload, EventPayload::TurnStarted { .. }) {
+            self.open.remove(&id);
+        }
+    }
+
+    fn finished(&self, maximum: Option<u64>) -> bool {
+        maximum.is_some_and(|last| self.next > last) && self.open.is_empty()
+    }
 }
 
 struct QueryFilters<'a> {
@@ -184,14 +231,8 @@ impl<'a> QueryFilters<'a> {
         })
     }
 
-    fn matches(&self, payload: &EventPayload, owner: Option<&str>) -> bool {
-        if payload.kind_name() == SKILL_CATALOG_CHUNK {
-            return false;
-        }
-        self.kind.map_or_else(
-            || !matches!(payload, EventPayload::ContextSkills { .. }),
-            |kind| payload.kind_name() == kind,
-        ) && self.conversation.is_none_or(|conversation| match payload {
+    fn in_conversation(&self, payload: &EventPayload, owner: Option<&str>) -> bool {
+        self.conversation.is_none_or(|conversation| match payload {
             EventPayload::SessionCreated { .. } => {
                 conversation == ConversationAddress::MAIN.as_str()
             }
@@ -201,7 +242,17 @@ impl<'a> QueryFilters<'a> {
                 .completed_turn()
                 .is_some_and(|(agent, _)| agent == conversation),
             _ => owner == Some(conversation),
-        }) && self.search.as_ref().is_none_or(|query| {
+        })
+    }
+
+    fn matches(&self, payload: &EventPayload) -> bool {
+        if payload.kind_name() == SKILL_CATALOG_CHUNK {
+            return false;
+        }
+        self.kind.map_or_else(
+            || !matches!(payload, EventPayload::ContextSkills { .. }),
+            |kind| payload.kind_name() == kind,
+        ) && self.search.as_ref().is_none_or(|query| {
             let mut encoded = serde_json::to_string(payload).unwrap_or_default();
             if encoded.is_ascii() {
                 encoded.make_ascii_lowercase();
