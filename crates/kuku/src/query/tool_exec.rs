@@ -2,14 +2,13 @@ use serde_json::json;
 
 use crate::error::{Error, Result};
 use crate::event::EventPayload;
-use crate::provider::types::ProviderToolCall;
 use crate::session::runtime::JobControl;
 use crate::skill::definition::{SkillDefinition, SkillSource};
 use crate::skill::registry::SkillRegistry;
 use crate::tool::ToolResultEnvelope;
 
 use super::helpers::now_timestamp;
-use super::types::{ExecSlot, TurnState};
+use super::types::{ExecSlot, ToolCall, TurnState};
 
 fn finalize_persisted_tool_result(
     envelope: &ToolResultEnvelope,
@@ -136,14 +135,14 @@ fn skill_load_result(
     ToolResultEnvelope::ok(summary, content, structured)
 }
 
-fn skill_name(tool_call: &ProviderToolCall) -> &str {
+fn skill_name(tool_call: &ToolCall) -> &str {
     tool_call.args["skill_name"].as_str().unwrap_or_default()
 }
 
 fn skill_tool_result(
     registry: &SkillRegistry,
     conversation: &str,
-    tool_call: &ProviderToolCall,
+    tool_call: &ToolCall,
     max_result_chars: usize,
     is_admitted: impl Fn(&str) -> bool,
 ) -> Result<ToolResultEnvelope> {
@@ -189,7 +188,7 @@ fn skill_tool_result(
 
 pub(super) async fn execute_skill(
     pending: &mut TurnState,
-    tool_call: &ProviderToolCall,
+    tool_call: &ToolCall,
 ) -> Result<ToolResultEnvelope> {
     let Some(definition) = super::run::find_tool_definition(pending, &tool_call.name) else {
         return Ok(ToolResultEnvelope::error(
@@ -257,7 +256,7 @@ mod tests {
             ("list_skills", json!({}), 30),
             ("search_skills", json!({"query":"review"}), 30),
         ] {
-            let call = ProviderToolCall {
+            let call = ToolCall {
                 id: format!("tool_{name}"),
                 name: name.into(),
                 args,

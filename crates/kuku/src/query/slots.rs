@@ -538,7 +538,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (event_tx, mut event_rx) = mpsc::channel(1);
         let call = QueuedToolCall::new(
-            crate::provider::types::ProviderToolCall {
+            crate::query::types::ToolCall {
                 name: "unregistered".into(),
                 id: "unknown".into(),
                 args: serde_json::json!({}),
@@ -588,7 +588,7 @@ mod tests {
         let spawn = |id: &str, prior_events| {
             spawn_workspace_slot(
                 &QueuedToolCall::new(
-                    crate::provider::types::ProviderToolCall {
+                    crate::query::types::ToolCall {
                         id: id.into(),
                         name: "edit_file".into(),
                         args: args.clone(),

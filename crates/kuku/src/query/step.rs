@@ -1,6 +1,6 @@
 use super::helpers::now_timestamp;
 use super::tool_response::{self, ToolResponseError, validate_tool_calls};
-use super::types::{ModelStreamState, StepOutcome, TurnState};
+use super::types::{ModelStreamState, StepOutcome, ToolCall, TurnState};
 use crate::error::Result;
 use crate::event::{EventPayload, ModelStopReason};
 use crate::log::{LogLevel, LogRecord, LogScope};
@@ -219,7 +219,7 @@ pub(super) async fn decide(
                     "delegation call ID already in use".into(),
                 ));
             }
-            let call = crate::provider::types::ProviderToolCall {
+            let call = ToolCall {
                 id: id.clone(),
                 index: 0,
                 name: "delegate".into(),

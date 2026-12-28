@@ -4,6 +4,7 @@ mod json;
 mod model_stop_reason;
 pub mod store;
 mod stored_event;
+pub(crate) mod tool;
 mod turn;
 pub mod types;
 

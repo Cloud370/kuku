@@ -3,10 +3,11 @@ use std::ops::Range;
 use std::path::Path;
 
 use crate::event::history::hidden_range;
+use crate::event::tool::{ToolFact, ToolPhase};
 use crate::event::{EventPayload, EventStore};
 use crate::{Error, Result};
 
-use super::jobs::await_job_cleanup;
+use super::jobs::{JobControl, JobIndex, JobReplay, await_job_cleanup};
 use super::receipts::{validate_address, validate_key};
 use super::record::{
     AgentState, Command, InterruptedExecution, Record, State, StopMode, fingerprint, timestamp,
@@ -49,21 +50,38 @@ impl CancelledTurn {
     }
 }
 
+pub(super) struct ReopenPreview<'a> {
+    pub(super) scripts: &'a BTreeSet<(u64, String, String)>,
+    pub(super) jobs: &'a JobIndex,
+    pub(super) replay: &'a JobReplay,
+}
+
+impl ReopenPreview<'_> {
+    fn settles(&self, address: &str, turn: u64, id: &str, tool: &str) -> bool {
+        match tool {
+            "update_memory" | "ask_user" => true,
+            "run_js" => self.scripts.contains(&(turn, address.into(), id.into())),
+            _ => {
+                JobControl::for_tool(tool).is_some()
+                    && self.replay.can_settle_control(self.jobs, address, turn, id)
+            }
+        }
+    }
+}
+
 pub(super) fn refresh_cancelled_turn_blocker(
     events_path: &Path,
     address: &str,
     agent: &mut AgentState,
     through: u64,
-    recovering_scripts: Option<&BTreeSet<(u64, String, String)>>,
+    preview: Option<ReopenPreview<'_>>,
 ) -> Result<()> {
     if agent.snapshot.status == AgentStatus::Interrupted {
         let turn = EventStore::latest_agent_turn(events_path, address)?;
         let blocker = match turn.filter(|turn| *turn <= through) {
-            Some(turn) => {
-                Session::cancelled_turn(events_path, address, turn, through, recovering_scripts)?
-                    .can_resume_batch(agent, address, turn)
-                    .err()
-            }
+            Some(turn) => Session::cancelled_turn(events_path, address, turn, through, preview)?
+                .can_resume_batch(agent, address, turn)
+                .err(),
             None => None,
         };
         if let Some(error) = blocker {
@@ -680,11 +698,10 @@ impl Session {
         address: &str,
         turn: u64,
         through: u64,
-        recovering_scripts: Option<&BTreeSet<(u64, String, String)>>,
+        preview: Option<ReopenPreview<'_>>,
     ) -> Result<CancelledTurn> {
         let mut cursor = turn;
         let mut open = BTreeMap::new();
-        let mut dispatched = BTreeMap::<String, String>::new();
         let mut started = false;
         let mut terminal = false;
         let mut stop_event_id = None;
@@ -719,16 +736,7 @@ impl Session {
                         tool,
                         ..
                     } if target == turn && conversation == address => {
-                        let reason = match tool.as_str() {
-                            "list_agents" => {
-                                Some("read-only agent listing cancelled after dispatch")
-                            }
-                            "read_output" | "search_output" => {
-                                Some("retained output lookup cancelled after dispatch")
-                            }
-                            _ => None,
-                        };
-                        open.insert(tool_call_id, (tool, reason));
+                        open.entry(tool_call_id).or_insert((tool, false));
                     }
                     EventPayload::ToolResult {
                         turn: target,
@@ -737,24 +745,24 @@ impl Session {
                         ..
                     } if target == turn && conversation == address => {
                         open.remove(&tool_call_id);
-                        dispatched.remove(&tool_call_id);
                     }
-                    EventPayload::Unknown(value)
-                        if value["kind"] == "runtime.tool_dispatched"
-                            && value["turn"] == turn
-                            && value["agent"] == address =>
+                    EventPayload::Unknown(ref value)
+                        if let Some(ToolFact {
+                            agent,
+                            turn: target,
+                            phase: ToolPhase::Dispatched { id, tool },
+                        }) = ToolFact::read(value)
+                            && target == turn
+                            && agent == address =>
                     {
-                        if let Some(id) = value["tool_call_id"].as_str() {
-                            let tool = value["tool"].as_str().unwrap_or_default();
-                            dispatched
-                                .entry(id.to_owned())
-                                .and_modify(|known| {
-                                    if known != tool {
-                                        known.clear();
-                                    }
-                                })
-                                .or_insert_with(|| tool.to_owned());
-                        }
+                        let Some((_, dispatched)) =
+                            open.get_mut(id).filter(|(name, _)| name == tool)
+                        else {
+                            return Err(Error::InvalidEventStream(format!(
+                                "dispatch does not match a pending tool call in turn {turn}: {id}"
+                            )));
+                        };
+                        *dispatched = true;
                     }
                     EventPayload::TurnStarted {
                         conversation,
@@ -767,24 +775,27 @@ impl Session {
         }
         let mut cancellable = Vec::new();
         let mut blocked = None;
-        for (id, (tool, harmless)) in open {
-            match dispatched.get(&id) {
-                None => cancellable.push((id, "pending action cancelled before dispatch")),
-                // Writable reopen settles these calls before advance checks the Turn again.
-                Some(dispatched)
-                    if dispatched == &tool
-                        && recovering_scripts.is_some_and(|scripts| {
-                            matches!(tool.as_str(), "update_memory" | "ask_user")
-                                || tool == "run_js"
-                                    && scripts.contains(&(turn, address.to_owned(), id.clone()))
-                        }) => {}
-                Some(dispatched) => {
-                    match harmless.filter(|_| stop_source.is_some() && dispatched == &tool) {
-                        Some(reason) => cancellable.push((id, reason)),
-                        None => {
-                            blocked.get_or_insert((id, tool));
-                        }
-                    }
+        for (id, (tool, dispatched)) in open {
+            if !dispatched {
+                cancellable.push((id, "pending action cancelled before dispatch"));
+                continue;
+            }
+            // Writable reopen settles these calls before advance checks the Turn again.
+            if preview
+                .as_ref()
+                .is_some_and(|view| view.settles(address, turn, &id, &tool))
+            {
+                continue;
+            }
+            match (stop_source.is_some(), tool.as_str()) {
+                (true, "list_agents") => {
+                    cancellable.push((id, "read-only agent listing cancelled after dispatch"))
+                }
+                (true, "read_output" | "search_output") => {
+                    cancellable.push((id, "retained output lookup cancelled after dispatch"));
+                }
+                _ => {
+                    blocked.get_or_insert((id, tool));
                 }
             }
         }

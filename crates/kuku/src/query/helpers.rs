@@ -6,10 +6,9 @@ use time::format_description::well_known::Rfc3339;
 use crate::context::{InstructionSource, MemorySource};
 use crate::error::Result;
 use crate::event::EventPayload;
-use crate::provider::types::ProviderToolCall;
 use crate::session::{global_memory_path, project_memory_path};
 
-use super::types::{PermissionRequest, TurnState};
+use super::types::{PermissionRequest, ToolCall, TurnState};
 
 pub(super) fn is_skill_tool(name: &str) -> bool {
     matches!(name, "list_skills" | "search_skills" | "use_skill")
@@ -125,7 +124,7 @@ pub(super) fn append_permission_request(
 
 pub(super) fn append_permission_decision(
     pending: &TurnState,
-    call: &ProviderToolCall,
+    call: &ToolCall,
     source: &str,
     rejection: Option<&str>,
 ) -> Result<()> {
@@ -322,7 +321,7 @@ fn load_context_text(path: &std::path::Path, max_bytes: usize) -> Result<Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{EventPayload, ProviderToolCall, append_permission_decision, display_summary};
+    use super::{EventPayload, ToolCall, append_permission_decision, display_summary};
 
     #[tokio::test]
     async fn permission_events_keep_the_tool_name_and_the_actual_denial_reason() {
@@ -350,7 +349,7 @@ mod tests {
             .await
             .unwrap()
             .work;
-        let call = |id: &str, name: &str| ProviderToolCall {
+        let call = |id: &str, name: &str| ToolCall {
             id: id.into(),
             name: name.into(),
             index: 0,

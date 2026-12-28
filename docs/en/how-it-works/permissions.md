@@ -37,7 +37,7 @@ To [resume an approval](../reference/sdk.md#resume-an-approval), find it in `ses
 | Proposal without submission or result | The unresolved batch blocks resumption. No call enters authorization. |
 | Submitted, no dispatch | Resume explicitly. Kuku rechecks the definition and current policy. A prepared action must still match its source, arguments and directory. |
 | Pending approval | Answer the live request. If the reply already committed, verify its receipt and advance eligible work. A new denial or a different approval requirement blocks the action. |
-| Dispatch without a confirmed result | Inspect the workspace or external system. Effects are unknown, so kuku blocks replay and dependent work. |
+| Dispatched action with unknown side effects | Inspect the workspace or external system. Effects are unknown, so kuku blocks replay and dependent work. |
 | Paired result | Reuse the result. A blocked call may have no dispatch. A [Job handle](sessions.md#background-jobs) means the work continued separately. |
 
 ## Memory

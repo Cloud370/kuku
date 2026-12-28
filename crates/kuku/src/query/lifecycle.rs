@@ -4,12 +4,12 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::conversation::address::ConversationAddress;
+use crate::event::tool::{ToolFact, ToolPhase};
 use crate::event::{EventPayload, EventStore, StoredEvent};
-use crate::provider::types::ProviderToolCall;
 use crate::{Error, Result};
 
 use super::helpers::display_summary;
-use super::types::{PermissionRequest, QueuedToolCall, ToolPreparation};
+use super::types::{PermissionRequest, QueuedToolCall, ToolCall, ToolPreparation};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage<'a> {
@@ -176,31 +176,36 @@ impl<'a> RecordedBatch<'a> {
                     call.stage = Stage::Completed { status, event_id };
                 }
             }
-            EventPayload::Unknown(value) if value["agent"] == agent && value["turn"] == turn => {
-                match value["kind"].as_str() {
-                    Some("runtime.tool_batch_submitted") => self.submit(value)?,
-                    Some("runtime.tool_prepared" | "runtime.tool_dispatched") => {
-                        let Some(call) = value["tool_call_id"].as_str().and_then(|id| self.get(id))
-                        else {
-                            return Err(Error::InvalidEventStream(
-                                "tool action has no matching proposal".into(),
-                            ));
-                        };
-                        if matches!(call.stage, Stage::Completed { .. }) {
-                            return Ok(());
-                        }
-                        if value["kind"] == "runtime.tool_dispatched" {
-                            call.stage = Stage::Dispatched;
-                        } else if call.stage != Stage::Submitted || call.preparation.is_some() {
-                            return Err(Error::InvalidEventStream(format!(
-                                "unexpected preparation for tool call {}",
-                                call.id
-                            )));
-                        } else {
-                            call.preparation = Some(value);
-                        }
+            EventPayload::Unknown(value) => {
+                let Some(fact) =
+                    ToolFact::read(value).filter(|fact| fact.agent == agent && fact.turn == turn)
+                else {
+                    return Ok(());
+                };
+                let Some(id) = fact.call_id() else {
+                    return self.submit(value);
+                };
+                let Some(call) = self.get(id) else {
+                    return Err(Error::InvalidEventStream(
+                        "tool action has no matching proposal".into(),
+                    ));
+                };
+                if matches!(call.stage, Stage::Completed { .. }) {
+                    return Ok(());
+                }
+                if let ToolPhase::Dispatched { tool, .. } = fact.phase {
+                    if call.tool != tool {
+                        return Err(Error::InvalidEventStream(format!(
+                            "dispatch does not match tool call {id}"
+                        )));
                     }
-                    _ => {}
+                    call.stage = Stage::Dispatched;
+                } else if call.stage != Stage::Submitted || call.preparation.is_some() {
+                    return Err(Error::InvalidEventStream(format!(
+                        "unexpected preparation for tool call {id}"
+                    )));
+                } else {
+                    call.preparation = Some(value);
                 }
             }
             EventPayload::PermissionRequested {
@@ -354,7 +359,7 @@ impl Call<'_> {
             origin: self.origin,
             reviewed_definition: self.reviewed_definition.map(str::to_owned),
             approval: None,
-            tool_call: ProviderToolCall {
+            tool_call: ToolCall {
                 id: self.id.into(),
                 name: self.tool.into(),
                 index: self.index,

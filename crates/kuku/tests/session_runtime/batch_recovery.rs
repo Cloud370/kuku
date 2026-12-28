@@ -152,6 +152,20 @@ impl Fixture {
         )
     }
 
+    async fn decide_first(&self, session: &Session, allowed: bool) -> String {
+        let first = session.agent("main").unwrap().permission.unwrap();
+        session
+            .reply_permission("first-decision", "main", &first.id, allowed)
+            .unwrap();
+        let next = settled(session, "main").await;
+        assert_eq!(next.permission.unwrap().tool_call_id, "second");
+        assert_eq!(
+            self.probe.executions.lock().unwrap().len(),
+            usize::from(allowed)
+        );
+        first.id
+    }
+
     // Keep an exact committed journal prefix, excluding any shutdown bookkeeping.
     // The probe counts executions across adapter replacements and reopens.
     async fn cut(&self, session: Session, kind: &str) -> PathBuf {
@@ -431,20 +445,60 @@ async fn a_durable_reply_rechecks_only_its_own_prepared_action_before_dispatch()
 }
 
 #[tokio::test]
+async fn incomplete_dispatch_is_rejected_on_read_and_reopen() {
+    let (fixture, session) = Fixture::waiting().await;
+    fixture.decide_first(&session, true).await;
+    let path = fixture.cut(session, "runtime.tool_dispatched").await;
+    let journal = fs::read_to_string(&path).unwrap();
+    fixture.probe.checks.lock().unwrap().clear();
+    let dispatch = "runtime.tool_dispatched";
+    // The second call has the same tool name as the first. Moving any one
+    // piece of the first call's evidence to its sibling must break the match.
+    for (kind, field, wrong) in [
+        (dispatch, "agent", json!("other")),
+        (dispatch, "turn", json!(fixture.turn + 1)),
+        (dispatch, "tool_call_id", json!("nonexistent")),
+        (dispatch, "tool_call_id", json!("second")),
+        (dispatch, "tool", json!("run_js")),
+        ("runtime.tool_prepared", "tool_call_id", json!("second")),
+        ("permission.allow", "tool_call_id", json!("second")),
+    ] {
+        let (line, original) = journal
+            .lines()
+            .map(|line| {
+                (
+                    line,
+                    serde_json::from_str::<serde_json::Value>(line).unwrap(),
+                )
+            })
+            .find(|(_, event)| event["kind"] == kind && event["tool_call_id"] == "first")
+            .unwrap();
+        let mut missing = original.clone();
+        missing.as_object_mut().unwrap().remove(field).unwrap();
+        let mut mismatched = original;
+        mismatched[field] = wrong;
+        for record in [missing, mismatched] {
+            fs::write(&path, journal.replacen(line, &record.to_string(), 1)).unwrap();
+            let view = Session::read_view(&path, "main").err();
+            let open = Session::open(fixture.options.clone()).await.err();
+            assert!(
+                matches!(view, Some(Error::InvalidEventStream(_)))
+                    && matches!(open, Some(Error::InvalidEventStream(_))),
+                "{kind} {field} = {:?}, read_view = {view:?}, open = {open:?}",
+                record.get(field)
+            );
+            assert!(fixture.probe.checks.lock().unwrap().is_empty());
+            assert_eq!(*fixture.probe.executions.lock().unwrap(), ["first"]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn dispatched_call_is_never_replayed_and_only_confirmed_results_release_its_sibling() {
     for boundary in ["runtime.tool_dispatched", "tool.result", "permission.deny"] {
         let (fixture, session) = Fixture::waiting().await;
-        let first = session.agent("main").unwrap().permission.unwrap();
         let allowed = boundary != "permission.deny";
-        session
-            .reply_permission("first-decision", "main", &first.id, allowed)
-            .unwrap();
-        let next = settled(&session, "main").await;
-        assert_eq!(next.permission.unwrap().tool_call_id, "second");
-        assert_eq!(
-            fixture.probe.executions.lock().unwrap().len(),
-            usize::from(allowed)
-        );
+        let first_id = fixture.decide_first(&session, allowed).await;
         let path = fixture.cut(session, boundary).await;
         let unknown = boundary == "runtime.tool_dispatched";
         assert_eq!(
@@ -458,7 +512,7 @@ async fn dispatched_call_is_never_replayed_and_only_confirmed_results_release_it
         assert!(session.agent("main").unwrap().permission.is_none());
         assert!(
             session
-                .reply_permission("late", "main", &first.id, true)
+                .reply_permission("late", "main", &first_id, true)
                 .is_err()
         );
         if unknown {

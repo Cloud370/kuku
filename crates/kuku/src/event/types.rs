@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::json::{bool_field, optional_string_field, optional_u64_field, string_field, u64_field};
+use super::tool;
 use super::turn::PartialReply;
 
 pub use super::model_stop_reason::ModelStopReason;
@@ -291,6 +292,12 @@ impl EventPayload {
                     .get("partial_reply")
                     .and_then(|value| serde_json::from_value(value.clone()).ok()),
             }),
+            // Validate before any per-Agent filter can skip a damaged dispatch
+            // and make the corresponding call appear safe to reissue.
+            tool::SUBMITTED | tool::PREPARED | tool::DISPATCHED => {
+                tool::ToolFact::read(&value)?;
+                Some(Self::Unknown(value))
+            }
             _ => Some(Self::Unknown(value)),
         }
     }

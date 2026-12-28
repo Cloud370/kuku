@@ -2,6 +2,7 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::query::types::ToolCall;
 use crate::session::runtime::{OutputSelector, ToolIoObserver};
 use crate::tool::builtin::run_command::output::search::{
     DEFAULT_MATCHES, MAX_LITERAL_BYTES, MAX_MATCHES, OutputSearch,
@@ -71,7 +72,7 @@ fn definition_with_bounds(bounds: PageBounds) -> ToolDefinition {
 pub(super) async fn execute_tool(
     session: Session,
     agent: &str,
-    call: &crate::provider::types::ProviderToolCall,
+    call: &ToolCall,
     observer: Option<Arc<ToolIoObserver>>,
     timeout: Duration,
 ) -> Result<ToolResultEnvelope> {
@@ -406,6 +407,7 @@ mod tests {
         DEFAULT_LOCAL_READ_BYTES, DEFAULT_READ_BYTES, LOCAL_BOUNDS, MAX_LOCAL_READ_BYTES,
         MAX_READ_BYTES, MAX_READ_RESULT_BYTES, MODEL_BOUNDS, definition, definition_local, request,
     };
+    use crate::query::types::ToolCall;
     use crate::session::runtime::OutputSelector;
 
     #[tokio::test]
@@ -421,7 +423,7 @@ mod tests {
         session
             .create_agent("create", "main", Default::default())
             .unwrap();
-        let call = crate::provider::types::ProviderToolCall {
+        let call = ToolCall {
             id: "lookup".into(),
             name: "read_output".into(),
             args: json!({"id":"absent_fixture_output"}),
@@ -458,7 +460,7 @@ mod tests {
         let _reader = host.output_reads().acquire_owned().await.unwrap();
         options.workspace_host = host;
         let session = crate::Session::open(options).await.unwrap();
-        let call = crate::provider::types::ProviderToolCall {
+        let call = ToolCall {
             id: "lookup".into(),
             name: "read_output".into(),
             args: json!({"id":"absent_fixture_output"}),

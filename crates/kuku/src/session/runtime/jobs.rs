@@ -8,6 +8,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::event::tool::{ToolFact, ToolPhase};
 use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::tool::builtin::run_command::output::OutputActivity;
 use crate::tool::{ToolFaults, ToolResultEnvelope};
@@ -134,6 +135,26 @@ enum JobCall {
     },
 }
 
+impl JobCall {
+    fn interruption_reason(&self, jobs: &JobIndex, agent: &str) -> Option<&'static str> {
+        let Self::Control {
+            control,
+            job_id,
+            dispatched: true,
+        } = self
+        else {
+            return None;
+        };
+        match control {
+            JobControl::Wait => Some("Job observation ended when the service stopped"),
+            JobControl::Cancel => {
+                jobs.get(agent, job_id.as_deref()?).ok()?.finished_at?;
+                Some("Job cancellation response was interrupted; inspect the Job's durable result")
+            }
+        }
+    }
+}
+
 pub(super) struct JobCompletion<'a> {
     pub(super) event_id: u64,
     pub(super) agent: &'a str,
@@ -173,12 +194,26 @@ impl JobReplay {
                     .insert((agent.clone(), *turn, tool_call_id.clone()), call);
             }
             EventPayload::Unknown(data)
-                if matches!(
-                    data["kind"].as_str(),
-                    Some("runtime.tool_prepared" | "runtime.tool_dispatched")
-                ) =>
+                if !self.calls.is_empty()
+                    && let Some(fact) = ToolFact::read(data)
+                    && let Some(id) = fact.call_id() =>
             {
-                self.observe_dispatch(data);
+                let Some(call) = self
+                    .calls
+                    .get_mut(&(fact.agent.into(), fact.turn, id.into()))
+                else {
+                    return Ok(());
+                };
+                if matches!(fact.phase, ToolPhase::Dispatched { .. }) {
+                    match call {
+                        JobCall::Execution { dispatched, .. }
+                        | JobCall::Control { dispatched, .. } => {
+                            *dispatched = true;
+                        }
+                    }
+                } else if let JobCall::Control { job_id, .. } = call {
+                    *job_id = data["args"]["job_id"].as_str().map(str::to_owned);
+                }
             }
             EventPayload::ToolResult {
                 turn,
@@ -207,32 +242,26 @@ impl JobReplay {
         Ok(())
     }
 
+    pub(super) fn can_settle_control(
+        &self,
+        jobs: &JobIndex,
+        agent: &str,
+        turn: u64,
+        id: &str,
+    ) -> bool {
+        self.calls
+            .get(&(agent.into(), turn, id.into()))
+            .and_then(|call| call.interruption_reason(jobs, agent))
+            .is_some()
+    }
+
     pub(super) fn settle_unanswered_controls(self, session: &Session) -> Result<()> {
         let mut state = session.inner.state.lock().unwrap();
         let mut calls = self.calls.into_iter().collect::<Vec<_>>();
         calls.sort_unstable_by(|(key, _), (other, _)| key.cmp(other));
         for ((agent, turn, id), call) in calls {
-            let JobCall::Control {
-                control,
-                job_id,
-                dispatched: true,
-            } = call
-            else {
+            let Some(reason) = call.interruption_reason(&state.jobs, &agent) else {
                 continue;
-            };
-            let reason = match control {
-                JobControl::Wait => "Job observation ended when the service stopped",
-                JobControl::Cancel
-                    if job_id.as_deref().is_some_and(|id| {
-                        state
-                            .jobs
-                            .get(&agent, id)
-                            .is_ok_and(|job| job.finished_at.is_some())
-                    }) =>
-                {
-                    "Job cancellation response was interrupted; inspect the Job's durable result"
-                }
-                JobControl::Cancel => continue,
             };
             session.append_execution_fact(
                 &mut state,
@@ -246,28 +275,6 @@ impl JobReplay {
             )?;
         }
         Ok(())
-    }
-
-    fn observe_dispatch(&mut self, data: &serde_json::Value) {
-        let (Some(agent), Some(turn), Some(id)) = (
-            data["agent"].as_str(),
-            data["turn"].as_u64(),
-            data["tool_call_id"].as_str(),
-        ) else {
-            return;
-        };
-        let Some(call) = self.calls.get_mut(&(agent.into(), turn, id.into())) else {
-            return;
-        };
-        if data["kind"] == "runtime.tool_dispatched" {
-            match call {
-                JobCall::Execution { dispatched, .. } | JobCall::Control { dispatched, .. } => {
-                    *dispatched = true;
-                }
-            }
-        } else if let JobCall::Control { job_id, .. } = call {
-            *job_id = data["args"]["job_id"].as_str().map(str::to_owned);
-        }
     }
 
     fn observe_result(

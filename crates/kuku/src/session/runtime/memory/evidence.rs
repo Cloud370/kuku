@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::Result;
+use crate::event::tool::{ToolFact, ToolPhase};
 use crate::event::{EventPayload, EventStore};
 use crate::memory::{
     MemoryChange, MemoryEdit, MemoryMode, MemoryOrigin, MemoryReference, MemoryRequest,
@@ -230,13 +231,17 @@ fn file_evidence(
             EventPayload::Unknown(value) => {
                 // An adapter can return arbitrary structured fields. Bind
                 // the result to its actual, SDK-reserved native dispatch.
-                if let Some((id, evidence)) = &candidate
-                    && value["kind"] == "runtime.tool_dispatched"
-                    && value["tool_call_id"] == *id
-                    && value["turn"] == evidence.turn
-                    && value["agent"] == evidence.agent
+                if let Some((expected, evidence)) = &candidate
+                    && let Some(ToolFact {
+                        agent,
+                        turn,
+                        phase: ToolPhase::Dispatched { id, tool },
+                    }) = ToolFact::read(&value)
+                    && id == expected
+                    && turn == evidence.turn
+                    && agent == evidence.agent
                 {
-                    if value["tool"] == "read_file" {
+                    if tool == "read_file" {
                         found = candidate.take().map(|(_, evidence)| evidence);
                     } else {
                         candidate = None;

@@ -3,12 +3,11 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::event::EventPayload;
-use crate::provider::types::ProviderToolCall;
 use crate::{BatchDecision, ProposedCall, Result, Turn};
 use tokio::sync::mpsc;
 
 use super::helpers::{display_summary, now_timestamp};
-use super::types::{ExecSlot, QueuedToolCall, SlotEvent, TurnState};
+use super::types::{ExecSlot, QueuedToolCall, SlotEvent, ToolCall, TurnState};
 
 /// Only submitted calls enter this queue. A promoted job stops belonging to the batch.
 #[derive(Debug)]
@@ -56,7 +55,7 @@ impl Origin {
 pub(super) fn propose(
     pending: &mut TurnState,
     request_id: &str,
-    calls: Vec<ProviderToolCall>,
+    calls: Vec<ToolCall>,
     origin: Origin,
     response: impl IntoIterator<Item = EventPayload>,
 ) -> Result<VecDeque<QueuedToolCall>> {
@@ -126,7 +125,7 @@ pub(super) fn propose(
         }
     }
     let submitted = EventPayload::Unknown(serde_json::json!({
-        "kind": "runtime.tool_batch_submitted", "ts": now_timestamp()?, "turn": turn,
+        "kind": crate::event::tool::SUBMITTED, "ts": now_timestamp()?, "turn": turn,
         "agent": address, "request_id": request_id, "origin": origin,
         "definitions": definitions,
         "tool_call_ids": calls.iter().map(|call| &call.id).collect::<Vec<_>>(),
@@ -144,7 +143,7 @@ pub(super) fn propose(
         .collect())
 }
 
-fn decline(pending: &mut TurnState, calls: &[ProviderToolCall], reason: &str) -> Result<()> {
+fn decline(pending: &mut TurnState, calls: &[ToolCall], reason: &str) -> Result<()> {
     let address = pending.conversation.as_str();
     let ts = now_timestamp()?;
     // Bound the preview once, before the same explanation is attached to every call.

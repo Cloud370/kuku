@@ -23,7 +23,7 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 2. Match `record.address` and the Turn on `turn_settled`. Read `status`, `output`, `error` and `usage`. A successful settlement has status `idle`. The delivered answer can differ from the last `model.response`. For a stopped execution also check `agent_stopped` and `record.interruption.turn`.
 3. For an open Turn, inspect `delegation_waiting`, `question_waiting`, `permission_waiting` or `script_permission_waiting` and the corresponding replies. Use the [SDK receipt API](sdk.md#follow-an-input) to resolve the current outcome.
 
-To check a command, match `tool_call_id` within the Agent's Turn. If you find `runtime.tool_dispatched` without a `tool.result`, [check for side effects before retrying](../how-it-works/permissions.md#recovery-and-side-effects).
+Match each dispatch to its original call by Agent, Turn, `tool_call_id` and tool name. The same call must have a preparation record followed by permission to run. If the records disagree, opening the Session fails. If it matches but has no `tool.result`, [check for side effects before retrying](../how-it-works/permissions.md#recovery-and-side-effects).
 
 ## Record kinds
 

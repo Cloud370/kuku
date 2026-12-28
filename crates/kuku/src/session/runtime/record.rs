@@ -524,7 +524,7 @@ pub(super) struct State {
     #[serde(default)]
     pub(super) recoverable_scripts: BTreeSet<(u64, String, String)>,
     #[serde(with = "crate::event::checkpoint_map")]
-    pub(super) inline_calls: BTreeMap<(u64, String), super::recovery::InlineCall>,
+    pub(super) pending_calls: BTreeMap<(u64, String), super::recovery::PendingCall>,
 }
 
 impl State {
@@ -1453,31 +1453,6 @@ impl State {
         self.turns.time_snapshot(&mut snapshot);
         snapshot.running_jobs = self.jobs.running_count(&snapshot.address);
         snapshot
-    }
-
-    pub(super) fn observe_script_dispatch(&mut self, payload: &EventPayload) {
-        if let EventPayload::ToolResult {
-            turn,
-            conversation,
-            tool_call_id,
-            ..
-        } = payload
-            && !self.recoverable_scripts.is_empty()
-        {
-            self.recoverable_scripts
-                .remove(&(*turn, conversation.clone(), tool_call_id.clone()));
-        } else if let EventPayload::Unknown(data) = payload
-            && data["kind"] == "runtime.tool_dispatched"
-            && data["tool"] == "run_js"
-            && let (Some(turn), Some(agent), Some(id)) = (
-                data["turn"].as_u64(),
-                data["agent"].as_str(),
-                data["tool_call_id"].as_str(),
-            )
-        {
-            self.recoverable_scripts
-                .insert((turn, agent.into(), id.into()));
-        }
     }
 
     pub(super) fn mark_interrupted(&mut self) {

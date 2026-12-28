@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::event::history::event_turn;
+use crate::event::tool;
 use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::{Error, Result};
 
@@ -71,9 +72,9 @@ impl StartupCache {
                         return;
                     }
                     Some(
-                        "runtime.tool_batch_submitted"
-                        | "runtime.tool_prepared"
-                        | "runtime.tool_dispatched"
+                        tool::SUBMITTED
+                        | tool::PREPARED
+                        | tool::DISPATCHED
                         | "runtime.model_rejected"
                         | "runtime.compaction_started",
                     ) => agent,
@@ -233,13 +234,8 @@ impl AgentStartup {
         let action = match &event.payload {
             EventPayload::PermissionRequested { tool_call_id, .. }
             | EventPayload::PermissionAllow { tool_call_id, .. } => Some(tool_call_id.as_str()),
-            EventPayload::Unknown(value)
-                if matches!(
-                    value["kind"].as_str(),
-                    Some("runtime.tool_prepared" | "runtime.tool_dispatched")
-                ) =>
-            {
-                value["tool_call_id"].as_str()
+            EventPayload::Unknown(value) => {
+                tool::ToolFact::read(value).and_then(|fact| fact.call_id())
             }
             _ => None,
         };
@@ -474,7 +470,8 @@ mod tests {
         }
         writer
             .append(EventPayload::Unknown(json!({
-                "kind":"runtime.tool_dispatched", "agent":"main", "turn":1, "tool_call_id":"large"
+                "kind":"runtime.tool_dispatched", "agent":"main", "turn":1, "tool_call_id":"large",
+                "tool":"write_file"
             })))
             .unwrap();
         assert!(cache.read(&path, "main").is_err());

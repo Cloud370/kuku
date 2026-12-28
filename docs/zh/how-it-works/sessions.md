@@ -46,6 +46,7 @@ kuku show SESSION_ID --agent reviewer
 句柄就是本次工具调用的结果。最终执行结果会另行送到所属 Agent 的收件箱，或由 `wait_job`、`cancel_job` 接收，无需轮询。Turn 结束或客户端断开后，Job 仍沿用原来的截止时间。
 
 - 停止单次执行会保留已转入后台的 Job。`Session::cancel(agent)` 还会取消该 Agent 的 Job。关闭 Session 会取消全部活跃 Job。
+- 服务在 `wait_job` 期间退出时，重开会话会结束这次等待。任务本身是否完成，要看 Job 的记录。如果中断的是 `cancel_job`，只有日志确认对应的 Job 已结束，才能补记这次调用的结果。
 - 进程崩溃后，重试前先核查标为 `interrupted` 的 Job。仅凭停止请求或进程信号无法判断哪些工作已经完成。
 - 清理未确认时，先查看并明确复核 Job，Agent 才能处理普通排队任务或执行可能改变外部状态的操作。复核会保留原清理记录。捕获失败影响对应 Job，日志提交失败则会阻止整个 Session 启动新工作。
 

@@ -1,14 +1,13 @@
 use std::collections::HashSet;
 
 use crate::event::{EventPayload, ModelStopReason};
-use crate::provider::types::ProviderToolCall;
 
-use super::types::TurnState;
+use super::types::{ToolCall, TurnState};
 
 const MAX_TOOL_ARGUMENT_RETRIES: u8 = 5;
 
 pub(super) fn validate_tool_calls(
-    tool_calls: &mut [ProviderToolCall],
+    tool_calls: &mut [ToolCall],
     argument_buffers: Vec<(u64, String)>,
     completions: Vec<u64>,
     stream_invalid: bool,

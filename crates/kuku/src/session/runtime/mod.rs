@@ -1241,11 +1241,7 @@ fn ensure_open(state: &State) -> Result<()> {
 }
 
 fn load_state(events_path: &Path) -> Result<(State, u64)> {
-    replay_state(events_path, State::default())
-}
-
-fn replay_state(events_path: &Path, state: State) -> Result<(State, u64)> {
-    recovery::read_state(events_path, state)
+    recovery::read_state(events_path, State::default()).map(|(state, cursor, _)| (state, cursor))
 }
 
 fn reduce_event(

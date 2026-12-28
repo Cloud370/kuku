@@ -23,7 +23,7 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 2. 在 `turn_settled` 中匹配 `record.address` 和 Turn，读取 `status`、`output`、`error` 和 `usage`。成功结算时状态为 `idle`。最终交付的答复可能与最后一条 `model.response` 不同。执行被停止时，还要看 `agent_stopped` 和 `record.interruption.turn`。
 3. 如果 Turn 尚未结束，查看 `delegation_waiting`、`question_waiting`、`permission_waiting` 或 `script_permission_waiting` 和对应的回复。也可用 [SDK 回执接口](sdk.md#跟踪一次输入)查询当前结果。
 
-检查命令时，在同一 Agent 和 Turn 内匹配 `tool_call_id`。如果有 `runtime.tool_dispatched` 却没有 `tool.result`，请[先核对副作用再重试](../how-it-works/permissions.md#恢复与副作用)。
+核对派发记录时，Agent、Turn、`tool_call_id` 和工具名都应与原调用一致。同一次调用还要先有准备记录，再有允许执行的记录。记录对不上时，Session 会拒绝打开。如果派发记录匹配却没有 `tool.result`，请[先核对副作用再重试](../how-it-works/permissions.md#恢复与副作用)。
 
 ## 记录类型
 

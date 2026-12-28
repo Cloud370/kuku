@@ -347,14 +347,6 @@ impl ProviderUsage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ProviderToolCall {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) args: serde_json::Value,
-    pub(crate) index: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderFailureKind {
     Authentication,

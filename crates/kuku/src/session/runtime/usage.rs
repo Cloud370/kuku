@@ -459,8 +459,7 @@ impl State {
 }
 
 pub(super) fn reduce_execution_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
-    state.observe_inline(&event.payload);
-    state.observe_script_dispatch(&event.payload);
+    state.observe_tool(&event.payload)?;
     reduce_model_fact(state, event)
 }
 
@@ -792,7 +791,7 @@ mod tests {
             model_fact(&mut store, "main", turn, "req_1", fact.clone());
             model_fact(&mut store, "main", turn, "req_1", fact);
         }
-        let (state, _) =
+        let (state, _, _) =
             crate::session::runtime::recovery::read_state(&path, State::default()).unwrap();
         assert_eq!(state.agents["main"].model_usage.thinking_duration_ms, 41);
         let before = Session::read_view(&path, "main").unwrap().snapshot.usage;

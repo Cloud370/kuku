@@ -12,8 +12,9 @@ use crate::tool::builtin::run_command::output::{
 use crate::{Error, Result};
 
 use super::record::Record;
+use super::recovery::read_state;
 use super::retention::{OutputStore, open_retained_output, output_dir};
-use super::{OutputStream, Session, ensure_open, replay_state};
+use super::{OutputStream, Session, ensure_open};
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct RetainedModelImage {
@@ -104,7 +105,7 @@ impl Session {
         images: &[InputImage],
     ) -> Result<Vec<Vec<u8>>> {
         let dir = output_dir(events_path)?;
-        let (state, _) = replay_state(
+        let (state, _, _) = read_state(
             events_path,
             super::record::State {
                 outputs: OutputStore::read_index(&dir)?,

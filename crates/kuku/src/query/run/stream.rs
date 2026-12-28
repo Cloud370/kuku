@@ -4,9 +4,8 @@ use crate::provider::types::ProviderFailure;
 
 use super::super::helpers::now_timestamp;
 use super::super::provider::{RetryEvent, RetryPhase, RetryStopReason, record_retry_event};
-use super::super::types::{ModelPhase, ModelStreamState, TurnState, TurnWorker, UiEvent};
+use super::super::types::{ModelPhase, ModelStreamState, ToolCall, TurnState, TurnWorker, UiEvent};
 use crate::provider::chunk::ProviderChunk;
-use crate::provider::types::ProviderToolCall;
 use tokio_stream::StreamExt;
 
 use super::DriveFailure;
@@ -91,7 +90,7 @@ impl TurnWorker {
                     {
                         streaming.tool_stream_invalid = true;
                     }
-                    streaming.tool_calls.push(ProviderToolCall {
+                    streaming.tool_calls.push(ToolCall {
                         id,
                         name,
                         args: serde_json::json!({}),

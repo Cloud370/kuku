@@ -10,7 +10,6 @@ use std::path::Path;
 use crate::context::ToolSchema;
 use crate::event::EventPayload;
 use crate::permission::{ActionAuthorization, DispatchAccess, ToolAuthorization, authorize_action};
-use crate::provider::types::ProviderToolCall;
 use crate::session::runtime::JobControl;
 use crate::tool::builtin::common::{changed_file_target, prepare_file_target};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
@@ -24,7 +23,7 @@ use super::job_slots::ForegroundJob;
 use super::run::find_tool_definition;
 use super::tool_exec::{append_tool_result, execute_skill};
 use super::types::{
-    PermissionRequest, QueuedToolCall, ToolKind, ToolPreparation, TurnState, UiEvent,
+    PermissionRequest, QueuedToolCall, ToolCall, ToolKind, ToolPreparation, TurnState, UiEvent,
     WorkspaceAccess,
 };
 
@@ -372,7 +371,7 @@ fn denied_result(reason: &str) -> ToolResultEnvelope {
     ToolResultEnvelope::blocked(reason, format!("The action was not dispatched. {reason}."))
 }
 
-fn action_workspace<'a>(workspace: &'a Path, call: &'a ProviderToolCall) -> &'a Path {
+fn action_workspace<'a>(workspace: &'a Path, call: &'a ToolCall) -> &'a Path {
     if call.name == "run_command"
         && let Some(cwd) = call.args["cwd"].as_str()
     {
@@ -415,7 +414,7 @@ fn authorize_prepared(
 
 fn preparation_rejection(
     prepared: &ToolPreparation,
-    call: &ProviderToolCall,
+    call: &ToolCall,
     source: &crate::InputSource,
     workspace: &Path,
 ) -> Option<&'static str> {
@@ -532,10 +531,7 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-async fn execute_inline(
-    pending: &mut TurnState,
-    call: &ProviderToolCall,
-) -> Result<ToolResultEnvelope> {
+async fn execute_inline(pending: &mut TurnState, call: &ToolCall) -> Result<ToolResultEnvelope> {
     if is_skill_tool(&call.name) {
         return execute_skill(pending, call).await;
     }
@@ -699,7 +695,7 @@ async fn prepare(
 
 fn record_preparation(
     pending: &TurnState,
-    call: &ProviderToolCall,
+    call: &ToolCall,
     preparation: &ToolPreparation,
 ) -> Result<()> {
     let workspace = serde_json::to_value(&preparation.workspace)?;
@@ -709,7 +705,7 @@ fn record_preparation(
         pending.execution,
         pending.turn,
         [EventPayload::Unknown(serde_json::json!({
-            "kind":"runtime.tool_prepared", "ts":now_timestamp()?, "agent":agent,
+            "kind":crate::event::tool::PREPARED, "ts":now_timestamp()?, "agent":agent,
             "turn":pending.turn, "tool_call_id":call.id,
             "source":preparation.source, "workspace":workspace,
             "args":preparation.args,
@@ -817,7 +813,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
         let definition = definition("write_file", "write", json!({}));
-        let call = ProviderToolCall {
+        let call = ToolCall {
             name: definition.name.clone(),
             id: "write".into(),
             args: json!({"path":"notes.txt","content":"original"}),
@@ -859,7 +855,7 @@ mod tests {
         let cwd = workspace.path().canonicalize().unwrap().join("work");
         std::fs::create_dir(&cwd).unwrap();
         let definition = definition("run_command", "command", json!({}));
-        let call = ProviderToolCall {
+        let call = ToolCall {
             name: definition.name.clone(),
             id: "command".into(),
             args: json!({"cwd":cwd,"program":"example"}),

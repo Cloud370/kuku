@@ -276,6 +276,7 @@ fn nested_event_and_incomplete_scan_keep_valid_json_and_identifiers() {
             message_user(1, "older input"),
             EventPayload::Unknown(json!({
                 "kind": "runtime.tool_prepared",
+                "agent": "main",
                 "turn": 2,
                 "tool_call_id": "tool_2",
                 "definition": {"schema": "文".repeat(1000)}

@@ -7,6 +7,7 @@ use serde_json::value::RawValue;
 use crate::Result;
 use crate::context::runtime::StartupCache;
 use crate::event::store::{JournalSummary, Replay};
+use crate::event::tool::{ToolFact, ToolPhase};
 use crate::event::{EventPayload, EventStore};
 use crate::tool::ToolResultEnvelope;
 
@@ -124,15 +125,15 @@ struct StateCheckpoint {
     jobs: JobReplay,
 }
 
-pub(super) fn read_state(events: &Path, state: State) -> Result<(State, u64)> {
-    recover_state(events, state, false).map(|(state, cursor, _)| (state, cursor))
+pub(super) fn read_state(events: &Path, state: State) -> Result<(State, u64, JobReplay)> {
+    recover_state(events, state, false).map(|(state, cursor, jobs, _)| (state, cursor, jobs))
 }
 
 pub(super) fn read_listing(events: &Path) -> Result<(State, JournalSummary)> {
     if let Some(listing) = EventStore::read_sealed_summary(events, decode_listing)? {
         return Ok(listing);
     }
-    recover_state(events, State::default(), true).map(|(state, _, summary)| (state, summary))
+    recover_state(events, State::default(), true).map(|(state, _, _, summary)| (state, summary))
 }
 
 fn decode_listing(summary: JournalSummary, runtime: &RawValue) -> Option<(State, JournalSummary)> {
@@ -161,7 +162,7 @@ fn recover_state(
     events: &Path,
     mut state: State,
     with_summary: bool,
-) -> Result<(State, u64, JournalSummary)> {
+) -> Result<(State, u64, JobReplay, JournalSummary)> {
     let mut job_replay = JobReplay::default();
     let visit = |item: Replay<'_>| {
         match item {
@@ -192,24 +193,32 @@ fn recover_state(
     };
     state.restore_memory_views(events)?;
     state.mark_interrupted();
-    Ok((state, cursor, summary))
+    Ok((state, cursor, job_replay, summary))
 }
 
-// A denial or an inline receipt can outlive the worker that normally writes
-// its ToolResult. Turn IDs are Session-wide, including for permission events
-// that carry no Agent address. Retain no argument or output copies here.
+// Keep the dispatch proof for each call, including siblings with the same tool
+// name. After dispatch only inline receipts need this entry. Turn IDs are
+// Session-wide, including on permission events without an Agent address.
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct InlineCall {
+pub(super) struct PendingCall {
     agent: String,
     tool: String,
-    state: InlineState,
+    state: CallState,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-enum InlineState {
+enum CallState {
     Proposed,
+    Prepared,
+    Allowed,
     Denied(String),
     Dispatched(Option<u64>),
+}
+
+impl CallState {
+    fn awaiting_dispatch(&self) -> bool {
+        matches!(self, Self::Proposed | Self::Prepared | Self::Allowed)
+    }
 }
 
 impl AgentState {
@@ -227,7 +236,35 @@ impl AgentState {
 }
 
 impl State {
-    pub(super) fn observe_inline(&mut self, payload: &EventPayload) {
+    fn observe_dispatch(&mut self, agent: &str, turn: u64, id: &str, tool: &str) -> Result<()> {
+        // A stray marker must not leave the original call available for redispatch.
+        let key = (turn, id.to_owned());
+        let call = self
+            .pending_calls
+            .get_mut(&key)
+            .filter(|call| {
+                call.agent == agent && call.tool == tool && matches!(call.state, CallState::Allowed)
+            })
+            .ok_or_else(|| {
+                crate::Error::InvalidEventStream(format!(
+                    "dispatch has no matching prepared and allowed tool call in turn {turn}: {id}"
+                ))
+            })?;
+        if let Some(owner) = self.agents.get_mut(agent) {
+            owner.consume_permission(turn, id);
+        }
+        if matches!(tool, "ask_user" | "update_memory") {
+            call.state = CallState::Dispatched(None);
+        } else {
+            self.pending_calls.remove(&key);
+            if tool == "run_js" {
+                self.recoverable_scripts.insert((turn, agent.into(), key.1));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe_tool(&mut self, payload: &EventPayload) -> Result<()> {
         match payload {
             EventPayload::ToolCall {
                 turn,
@@ -236,23 +273,50 @@ impl State {
                 tool,
                 ..
             } => {
-                self.inline_calls
+                self.pending_calls
                     .entry((*turn, tool_call_id.clone()))
-                    .or_insert_with(|| InlineCall {
+                    .or_insert_with(|| PendingCall {
                         agent: agent.clone(),
                         tool: tool.clone(),
-                        state: InlineState::Proposed,
+                        state: CallState::Proposed,
                     });
             }
-            EventPayload::Unknown(data) if data["kind"] == "runtime.tool_batch_submitted" => {
-                if let (Some(address), Some(turn)) = (data["agent"].as_str(), data["turn"].as_u64())
-                    && let Some(agent) = self.agents.get_mut(address)
-                    && agent.snapshot.turn == Some(turn)
-                    && agent.stopped_at.is_none()
+            EventPayload::Unknown(data) if let Some(fact) = ToolFact::read(data) => {
+                let ToolFact { agent, turn, phase } = fact;
+                match phase {
+                    ToolPhase::Submitted => {
+                        if let Some(owner) = self.agents.get_mut(agent)
+                            && owner.snapshot.turn == Some(turn)
+                            && owner.stopped_at.is_none()
+                        {
+                            // Recovery verifies all members before admitting any of them.
+                            owner.submitted_batch_turn = Some(turn);
+                        }
+                    }
+                    ToolPhase::Prepared { id } => {
+                        if let Some(call) = self.pending_calls.get_mut(&(turn, id.to_owned()))
+                            && call.agent == agent
+                            && matches!(call.state, CallState::Proposed)
+                        {
+                            call.state = CallState::Prepared;
+                        }
+                    }
+                    ToolPhase::Dispatched { id, tool } => {
+                        self.observe_dispatch(agent, turn, id, tool)?;
+                    }
+                }
+            }
+            EventPayload::PermissionAllow {
+                turn,
+                tool_call_id,
+                tool,
+                ..
+            } => {
+                if let Some(call) = self.pending_calls.get_mut(&(*turn, tool_call_id.clone()))
+                    && call.tool == *tool
+                    && matches!(call.state, CallState::Prepared)
                 {
-                    // Keep the Turn here. Recovery verifies the submitted calls
-                    // before admitting any of them.
-                    agent.submitted_batch_turn = Some(turn);
+                    call.state = CallState::Allowed;
                 }
             }
             EventPayload::PermissionDeny {
@@ -262,40 +326,13 @@ impl State {
                 reason,
                 ..
             } => {
-                if let Some(call) = self.inline_calls.get_mut(&(*turn, tool_call_id.clone()))
+                if let Some(call) = self.pending_calls.get_mut(&(*turn, tool_call_id.clone()))
                     && call.tool == *tool
-                    && matches!(call.state, InlineState::Proposed)
+                    && call.state.awaiting_dispatch()
                 {
-                    call.state = InlineState::Denied(reason.clone());
+                    call.state = CallState::Denied(reason.clone());
                     if let Some(agent) = self.agents.get_mut(&call.agent) {
                         agent.consume_permission(*turn, tool_call_id);
-                    }
-                }
-            }
-            EventPayload::Unknown(data) if data["kind"] == "runtime.tool_dispatched" => {
-                let (Some(address), Some(turn), Some(id)) = (
-                    data["agent"].as_str(),
-                    data["turn"].as_u64(),
-                    data["tool_call_id"].as_str(),
-                ) else {
-                    return;
-                };
-                if let Some(agent) = self.agents.get_mut(address) {
-                    agent.consume_permission(turn, id);
-                }
-                let key = (turn, id.to_owned());
-                if let Some(call) = self.inline_calls.get_mut(&key)
-                    && call.agent == address
-                {
-                    if matches!(call.tool.as_str(), "ask_user" | "update_memory")
-                        && data["tool"] == call.tool
-                    {
-                        if !matches!(call.state, InlineState::Dispatched(_)) {
-                            call.state = InlineState::Dispatched(None);
-                        }
-                    } else {
-                        // A generic dispatch has no recoverable inline receipt.
-                        self.inline_calls.remove(&key);
                     }
                 }
             }
@@ -308,13 +345,20 @@ impl State {
                 if let Some(agent) = self.agents.get_mut(address) {
                     agent.consume_permission(*turn, tool_call_id);
                 }
+                if !self.recoverable_scripts.is_empty() {
+                    self.recoverable_scripts.remove(&(
+                        *turn,
+                        address.clone(),
+                        tool_call_id.clone(),
+                    ));
+                }
                 let key = (*turn, tool_call_id.clone());
                 if self
-                    .inline_calls
+                    .pending_calls
                     .get(&key)
                     .is_some_and(|call| call.agent == *address)
                 {
-                    self.inline_calls.remove(&key);
+                    self.pending_calls.remove(&key);
                 }
             }
             EventPayload::ModelResponse {
@@ -328,21 +372,21 @@ impl State {
             }
             _ => {
                 if let Some((agent, turn)) = payload.terminal_turn() {
-                    self.finish_inline(agent, turn);
+                    self.finish_tool_calls(agent, turn);
                 }
             }
         }
+        Ok(())
     }
 
-    fn finish_inline(&mut self, address: &str, turn: u64) {
+    fn finish_tool_calls(&mut self, address: &str, turn: u64) {
         if let Some(agent) = self.agents.get_mut(address)
             && agent.submitted_batch_turn == Some(turn)
         {
             agent.submitted_batch_turn = None;
         }
-        self.inline_calls.retain(|(owner, _), call| {
-            *owner != turn || !matches!(call.state, InlineState::Proposed)
-        });
+        self.pending_calls
+            .retain(|(owner, _), call| *owner != turn || !call.state.awaiting_dispatch());
     }
 
     pub(super) fn inline_receipt(
@@ -353,10 +397,10 @@ impl State {
         turn: u64,
         id: &str,
     ) {
-        if let Some(call) = self.inline_calls.get_mut(&(turn, id.to_owned()))
+        if let Some(call) = self.pending_calls.get_mut(&(turn, id.to_owned()))
             && call.agent == agent
             && call.tool == tool
-            && let InlineState::Dispatched(receipt) = &mut call.state
+            && let CallState::Dispatched(receipt) = &mut call.state
         {
             *receipt = Some(event);
         }
@@ -398,10 +442,10 @@ impl Session {
 
     pub(super) fn recover_inline_results(&self) -> Result<()> {
         let mut state = self.inner.state.lock().unwrap();
-        let calls = std::mem::take(&mut state.inline_calls);
+        let calls = std::mem::take(&mut state.pending_calls);
         for ((turn, tool_call_id), call) in calls {
             let result = match call.state {
-                InlineState::Proposed => {
+                CallState::Proposed | CallState::Prepared | CallState::Allowed => {
                     // Replay already retired terminal proposals. Keep the current
                     // batch so a denial after reopening consumes its exact request.
                     if state
@@ -409,15 +453,15 @@ impl Session {
                         .get(&call.agent)
                         .is_some_and(|agent| agent.snapshot.turn == Some(turn))
                     {
-                        state.inline_calls.insert((turn, tool_call_id), call);
+                        state.pending_calls.insert((turn, tool_call_id), call);
                     }
                     continue;
                 }
-                InlineState::Denied(reason) => ToolResultEnvelope::blocked(
+                CallState::Denied(reason) => ToolResultEnvelope::blocked(
                     &reason,
                     format!("The action was not dispatched. {reason}."),
                 ),
-                InlineState::Dispatched(Some(id)) => {
+                CallState::Dispatched(Some(id)) => {
                     let page = EventStore::read_page(self.events_path(), id - 1, 1)?;
                     let receipt = page
                         .first()
@@ -443,7 +487,7 @@ impl Session {
                         }
                     }
                 }
-                InlineState::Dispatched(None) => {
+                CallState::Dispatched(None) => {
                     // No question or publication intent was journaled before the
                     // crash. Neither tool can have taken effect without that record.
                     let reason = format!("{} interrupted before taking effect", call.tool);

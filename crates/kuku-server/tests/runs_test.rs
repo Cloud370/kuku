@@ -1491,6 +1491,45 @@ async fn interrupt_wakes_the_queued_input_under_its_original_receipt_and_replays
     );
 }
 
+// Stop at dispatch so the tests need neither a real side effect nor a cancellation race.
+fn record_unconfirmed_command(server: &TestServer, session: &str, turn: u64, id: &str) {
+    let ts = "2026-11-25T00:00:00Z";
+    let mut writer = EventStore::open(server.events_path(session)).unwrap();
+    for fact in [
+        EventPayload::ToolCall {
+            ts: ts.into(),
+            conversation: "main".into(),
+            turn,
+            tool_call_id: id.into(),
+            request_id: "held".into(),
+            index: 0,
+            tool: "run_command".into(),
+            args: json!({}),
+        },
+        EventPayload::Unknown(json!({
+            "kind":"runtime.tool_batch_submitted","ts":ts,"agent":"main","turn":turn,
+            "request_id":"held","origin":"model","tool_call_ids":[id],"definitions":{"run_command":"reviewed"},
+        })),
+        EventPayload::Unknown(json!({
+            "kind":"runtime.tool_prepared","ts":ts,"agent":"main","turn":turn,"tool_call_id":id,
+            "args":{},"source":kuku::InputSource::User,"workspace":server.workspace.path(),
+        })),
+        EventPayload::PermissionAllow {
+            ts: ts.into(),
+            turn,
+            tool_call_id: id.into(),
+            tool: "run_command".into(),
+            source: "host".into(),
+        },
+        EventPayload::Unknown(json!({
+            "kind":"runtime.tool_dispatched","ts":ts,"agent":"main","turn":turn,
+            "tool_call_id":id,"tool":"run_command",
+        })),
+    ] {
+        writer.append(fact).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn interrupt_receipt_stays_acknowledged_when_a_dispatched_tool_blocks_cleanup() {
     let mut provider = ControlledProvider::start().await;
@@ -1511,29 +1550,7 @@ async fn interrupt_receipt_stays_acknowledged_when_a_dispatched_tool_blocks_clea
     let original = server.submit(id, queued.clone()).await;
     assert_eq!("queued", original["status"]);
 
-    // Inject the durable prefix of a dispatched side-effecting call with no
-    // result. Do not execute a real command or rely on its cancellation race.
-    let ts = "2026-11-25T00:00:00Z";
-    let mut writer = EventStore::open(server.events_path(id)).unwrap();
-    writer
-        .append(EventPayload::ToolCall {
-            ts: ts.into(),
-            conversation: "main".into(),
-            turn,
-            tool_call_id: "unresolved".into(),
-            request_id: "held".into(),
-            index: 0,
-            tool: "run_command".into(),
-            args: json!({}),
-        })
-        .unwrap();
-    writer
-        .append(EventPayload::Unknown(json!({
-            "kind":"runtime.tool_dispatched","ts":ts,"agent":"main",
-            "turn":turn,"tool_call_id":"unresolved","tool":"run_command",
-        })))
-        .unwrap();
-    drop(writer);
+    record_unconfirmed_command(&server, id, turn, "unresolved");
 
     let interrupt = json!({"type":"interrupt","command_id":"escape","execution_id":execution});
     let acknowledged = server.submit(id, interrupt.clone()).await;
@@ -1610,27 +1627,7 @@ async fn history_switch_with_unknown_tool(before_message: bool) {
         )
         .await;
     assert_eq!("queued", queued["status"]);
-    let ts = "2026-11-25T00:00:00Z";
-    let mut writer = EventStore::open(server.events_path(id)).unwrap();
-    writer
-        .append(EventPayload::ToolCall {
-            ts: ts.into(),
-            conversation: "main".into(),
-            turn,
-            tool_call_id: "unconfirmed-effect".into(),
-            request_id: "held".into(),
-            index: 0,
-            tool: "run_command".into(),
-            args: json!({}),
-        })
-        .unwrap();
-    writer
-        .append(EventPayload::Unknown(json!({
-            "kind":"runtime.tool_dispatched","ts":ts,"agent":"main","turn":turn,
-            "tool_call_id":"unconfirmed-effect","tool":"run_command",
-        })))
-        .unwrap();
-    drop(writer);
+    record_unconfirmed_command(&server, id, turn, "unconfirmed-effect");
 
     let (operation, switch) = if before_message {
         let message = EventStore::replay(server.events_path(id))

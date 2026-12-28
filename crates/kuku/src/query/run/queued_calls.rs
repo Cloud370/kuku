@@ -54,9 +54,8 @@ impl TurnWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::types::ProviderToolCall;
     use crate::query::run::tests::Fixture;
-    use crate::query::types::{PermissionRequest, QueuedToolCall};
+    use crate::query::types::{PermissionRequest, QueuedToolCall, ToolCall};
 
     #[tokio::test]
     async fn active_ordered_slot_does_not_bypass_to_later_resumed_permission() {
@@ -65,7 +64,7 @@ mod tests {
         let queue = &mut fixture.run.batch.queue;
         queue.push_back(QueuedToolCall {
             origin: Default::default(),
-            tool_call: ProviderToolCall {
+            tool_call: ToolCall {
                 id: "tool_ordered_read".to_string(),
                 name: "read_file".to_string(),
                 args: serde_json::json!({"path": "visible.txt"}),
@@ -78,7 +77,7 @@ mod tests {
         });
         queue.push_back(QueuedToolCall {
             origin: Default::default(),
-            tool_call: ProviderToolCall {
+            tool_call: ToolCall {
                 id: "tool_resumed_find".to_string(),
                 name: "find_files".to_string(),
                 args: serde_json::json!({}),

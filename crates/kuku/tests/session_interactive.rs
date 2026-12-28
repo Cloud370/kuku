@@ -1173,6 +1173,19 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
             })
             .unwrap();
         writer
+            .append(EventPayload::Unknown(serde_json::json!({
+                "kind":"runtime.tool_batch_submitted","ts":ts,"agent":"main","turn":turn,
+                "request_id":"old-request","origin":"model","tool_call_ids":["old-tool"],
+                "definitions":{(tool):"reviewed"},
+            })))
+            .unwrap();
+        writer
+            .append(EventPayload::Unknown(serde_json::json!({
+                "kind":"runtime.tool_prepared","ts":ts,"agent":"main","turn":turn,
+                "tool_call_id":"old-tool","source":InputSource::User,"workspace":root.path(),"args":{},
+            })))
+            .unwrap();
+        writer
             .append(EventPayload::PermissionRequested {
                 turn,
                 ts: ts.into(),
@@ -1186,6 +1199,15 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
             })
             .unwrap();
         if let Some(tool) = dispatch {
+            writer
+                .append(EventPayload::PermissionAllow {
+                    turn,
+                    ts: ts.into(),
+                    tool_call_id: "old-tool".into(),
+                    tool: tool.into(),
+                    source: "host".into(),
+                })
+                .unwrap();
             writer
                 .append(EventPayload::Unknown(serde_json::json!({
                     "kind":"runtime.tool_dispatched","ts":ts,"agent":"main",

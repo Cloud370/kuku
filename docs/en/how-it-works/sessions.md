@@ -46,6 +46,7 @@ A long command or script can return a [Job handle](../reference/tools.md#session
 The handle is the tool result. The owner gets the outcome separately, through its inbox, `wait_job` or `cancel_job`. No polling is needed. A Job keeps its original deadline across Turn completion and client disconnects.
 
 - Stopping one execution leaves detached Jobs running. `Session::cancel(agent)` also cancels that Agent's Jobs. Closing the Session cancels all live Jobs.
+- If the service stops during `wait_job`, reopening ends the wait. Check the Job separately for its outcome. An interrupted `cancel_job` can be settled only when the journal confirms that Job ended.
 - After a process crash, check any Job marked `interrupted` before retrying. A stop request or process signal alone cannot tell you what completed.
 - If cleanup is unconfirmed, inspect the Job and review it explicitly before the Agent takes ordinary queued work or starts new side effects. Review preserves the cleanup record. A capture failure affects that Job. A failed journal commit stops new work across the Session.
 

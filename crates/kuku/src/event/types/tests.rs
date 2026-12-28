@@ -102,6 +102,10 @@ fn malformed_known_facts_cannot_hide_as_unknown_events() {
             "tool_call_id":"read", "request_id":"req_1", "index":0, "tool":"read_file", "args":{}}),
         serde_json::json!({"id":3, "kind":"message.user", "turn":7, "ts":"t", "conversation":"main",
             "text":"hello", "source":crate::InputSource::User}),
+        serde_json::json!({"id":4, "kind":"runtime.tool_batch_submitted", "turn":7, "agent":""}),
+        serde_json::json!({"id":5, "kind":"runtime.tool_prepared", "turn":7, "agent":"main"}),
+        serde_json::json!({"id":6, "kind":"runtime.tool_dispatched", "turn":0, "agent":"main",
+            "tool_call_id":"read", "tool":"read_file"}),
     ] {
         assert!(serde_json::from_value::<StoredEvent>(invalid).is_err());
     }

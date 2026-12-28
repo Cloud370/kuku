@@ -8,7 +8,7 @@ use crate::conversation::address::ConversationAddress;
 use crate::error::Result;
 use crate::log::LogRecord;
 use crate::provider::chunk::ProviderChunk;
-use crate::provider::types::{ProviderToolCall, ResolvedProvider};
+use crate::provider::types::ResolvedProvider;
 use crate::tool::ToolDefinition;
 
 /// The Session selects one route and tool registry for the admitted work.
@@ -350,10 +350,18 @@ pub(crate) struct ResolvedRuntime {
     pub(crate) registry: Vec<ToolDefinition>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ToolCall {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) args: serde_json::Value,
+    pub(super) index: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct QueuedToolCall {
     pub(super) origin: super::batch::Origin,
-    pub(super) tool_call: ProviderToolCall,
+    pub(super) tool_call: ToolCall,
     pub(super) display_summary: String,
     pub(super) reviewed_definition: Option<String>,
     pub(super) preparation: Option<ToolPreparation>,
@@ -361,7 +369,7 @@ pub(super) struct QueuedToolCall {
 }
 
 impl QueuedToolCall {
-    pub(super) fn new(tool_call: ProviderToolCall, display_summary: String) -> Self {
+    pub(super) fn new(tool_call: ToolCall, display_summary: String) -> Self {
         Self {
             origin: super::batch::Origin::Model,
             tool_call,
@@ -416,7 +424,7 @@ pub(super) struct ModelStreamState {
     pub(super) model_phase: Option<(ModelPhase, bool)>,
     pub(super) provider_replay: Vec<crate::event::EventPayload>,
     pub(super) stop_reason: Option<crate::event::ModelStopReason>,
-    pub(super) tool_calls: Vec<ProviderToolCall>,
+    pub(super) tool_calls: Vec<ToolCall>,
     pub(super) tool_arg_buffers: Vec<(u64, String)>,
     pub(super) tool_call_completions: Vec<u64>,
     pub(super) tool_stream_invalid: bool,

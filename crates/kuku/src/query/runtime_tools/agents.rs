@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::provider::types::ProviderToolCall;
+use crate::query::types::ToolCall;
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{
     Activation, AgentConfig, AgentSnapshot, AgentStatus, Error, Input, InputSource, InputTiming,
@@ -164,7 +164,7 @@ pub(super) fn delegate(
     session: &Session,
     agent: &str,
     turn: u64,
-    call: &ProviderToolCall,
+    call: &ToolCall,
 ) -> Result<ToolResultEnvelope> {
     let input = Delegation::parse(&call.args)?;
     let digest = Sha256::digest(format!("tool:{agent}:{turn}:{}", call.id));
@@ -272,7 +272,7 @@ pub(super) fn send_message(
     session: &Session,
     agent: &str,
     turn: u64,
-    call: &ProviderToolCall,
+    call: &ToolCall,
 ) -> Result<Value> {
     let args = Message::deserialize(&call.args)?;
     let (activation, timing) = if args.wake == Some(false) {
@@ -362,7 +362,7 @@ mod tests {
         session
             .create_agent("claimed", "agent-9-2", AgentConfig::default())
             .unwrap();
-        let call = ProviderToolCall {
+        let call = ToolCall {
             id: "delayed".into(),
             name: "delegate".into(),
             args,

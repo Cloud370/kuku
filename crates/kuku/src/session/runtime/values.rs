@@ -16,10 +16,9 @@ use crate::tool::builtin::run_command::output::{
 use crate::{Error, Result};
 
 use super::record::{Record, State};
+use super::recovery::read_state;
 use super::retention::{OutputStore, open_retained_output, output_dir};
-use super::{
-    Input, OutputChunk, OutputRead, OutputStream, Session, ensure_open, load_state, replay_state,
-};
+use super::{Input, OutputChunk, OutputRead, OutputStream, Session, ensure_open, load_state};
 
 /// Maximum number of exact output references on a single input.
 pub const MAX_INPUT_VALUES: usize = 8;
@@ -182,7 +181,7 @@ impl Session {
         request: &OutputRead,
     ) -> Result<OutputChunk> {
         let file = open_retained_output(&output_dir(events_path)?, output_id)?;
-        let (state, _) = replay_state(
+        let (state, _, _) = read_state(
             events_path,
             State {
                 outputs: OutputStore::one(output_id, file.metadata()?),

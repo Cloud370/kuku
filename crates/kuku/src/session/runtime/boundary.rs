@@ -234,7 +234,7 @@ impl Session {
         self.append_execution_fact(
             &mut state,
             EventPayload::Unknown(serde_json::json!({
-                "kind": "runtime.tool_dispatched", "ts": timestamp()?, "agent": address,
+                "kind": crate::event::tool::DISPATCHED, "ts": timestamp()?, "agent": address,
                 "turn": turn, "tool_call_id": tool_call_id, "tool": tool,
             })),
         )?;

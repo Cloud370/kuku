@@ -17,20 +17,42 @@ use crate::config::{
 use super::super::{AgentConfig, ScriptOwner, SessionOptions};
 use super::{JobRequest, Record, timestamp};
 
-fn dispatch_recorded_call(path: &Path, tool: &str, id: &str, turn: u64) -> EventStore {
-    let mut store = EventStore::open(path).unwrap();
-    store
-        .append(EventPayload::ToolCall {
+fn allowed_call(agent: &str, turn: u64, id: &str, tool: &str) -> [EventPayload; 3] {
+    let args = match tool {
+        "wait_job" | "cancel_job" => json!({"job_id":"job-1"}),
+        _ => json!({}),
+    };
+    let ts = timestamp().unwrap();
+    [
+        EventPayload::ToolCall {
             turn,
-            ts: timestamp().unwrap(),
-            conversation: "main".into(),
+            ts: ts.clone(),
+            conversation: agent.into(),
             tool_call_id: id.into(),
             request_id: "req_1".into(),
             index: 0,
             tool: tool.into(),
-            args: json!({}),
-        })
-        .unwrap();
+            args: args.clone(),
+        },
+        EventPayload::Unknown(json!({
+            "kind":"runtime.tool_prepared", "ts":ts, "agent":agent,
+            "turn":turn, "tool_call_id":id, "args":args,
+        })),
+        EventPayload::PermissionAllow {
+            turn,
+            ts,
+            tool_call_id: id.into(),
+            tool: tool.into(),
+            source: "host".into(),
+        },
+    ]
+}
+
+fn dispatch_recorded_call(path: &Path, tool: &str, id: &str, turn: u64) -> EventStore {
+    let mut store = EventStore::open(path).unwrap();
+    for fact in allowed_call("main", turn, id, tool) {
+        store.append(fact).unwrap();
+    }
     store
         .append(EventPayload::Unknown(json!({
             "kind": "runtime.tool_dispatched", "ts": timestamp().unwrap(), "agent": "main",
@@ -275,6 +297,102 @@ async fn reopening_settles_only_the_interrupted_script_before_its_first_approval
 }
 
 #[tokio::test]
+async fn read_view_previews_only_job_controls_that_reopen_can_settle() {
+    for (control, with_write, terminal) in [
+        ("wait_job", false, false),
+        ("wait_job", true, false),
+        ("wait_job", false, true),
+        ("cancel_job", false, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, owner) = active_script(dir.path()).await;
+        let mut options = session_options(dir.path());
+        options.session_id = Some(session.id().into());
+        let path = session.events_path().to_owned();
+        let turn = owner.turn;
+        session
+            .commit_tool_facts(
+                "main",
+                turn,
+                turn,
+                [EventPayload::TurnStarted {
+                    ts: timestamp().unwrap(),
+                    conversation: "main".into(),
+                    turn,
+                }],
+            )
+            .unwrap();
+        dispatch_recorded_call(&path, "run_command", "command", turn);
+        session
+            .register_job(
+                &mut session.inner.state.lock().unwrap(),
+                &job_request(turn, "command"),
+            )
+            .unwrap();
+        let mut store = dispatch_recorded_call(&path, control, "control", turn);
+        let preview = |blocked| {
+            let head = EventStore::read_head(&path).unwrap();
+            let view = Session::read_view(&path, "main").unwrap();
+            assert_eq!(crate::AgentStatus::Interrupted, view.snapshot.status);
+            assert_eq!(blocked, view.snapshot.resume_blocked, "{control}");
+            assert_eq!(head, view.cursor);
+            assert_eq!(head, EventStore::read_head(&path).unwrap());
+        };
+        if control == "cancel_job" {
+            preview(true);
+            session
+                .finish_job(
+                    "main",
+                    "job-1",
+                    crate::tool::ToolResultEnvelope::cancelled("stopped"),
+                    1,
+                    &Default::default(),
+                )
+                .unwrap();
+        }
+        if with_write {
+            dispatch_recorded_call(&path, "write_file", "write", turn);
+        }
+        if terminal {
+            // A terminal Turn retires the outstanding control from Job replay.
+            store
+                .append(EventPayload::TurnInterrupted {
+                    ts: timestamp().unwrap(),
+                    conversation: "main".into(),
+                    turn,
+                    reason: "interrupted".into(),
+                    partial_reply: None,
+                })
+                .unwrap();
+        }
+        drop(store);
+        drop(session);
+        let blocked = with_write || terminal;
+        preview(blocked);
+        let reopened = Session::open(options).await.unwrap();
+        assert_eq!(blocked, reopened.agent("main").unwrap().resume_blocked);
+        let events = reopened.events(0, 128).unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::ToolResult {
+                    tool_call_id,
+                    status,
+                    ..
+                } if tool_call_id != "command" => Some((tool_call_id.as_str(), status.as_str())),
+                _ => None,
+            })
+            .collect();
+        if terminal {
+            assert!(results.is_empty());
+        } else {
+            assert_eq!(results, [("control", "cancelled")]);
+        }
+        reopened.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
     let dir = tempfile::tempdir().unwrap();
     let mut options = session_options(dir.path());
@@ -354,14 +472,7 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
     drop(session);
 
     // The service lost an in-flight cancel response before the Job settled.
-    let mut store = dispatch_recorded_call(&path, "cancel_job", "cancel-in-flight", 3);
-    store
-        .append(EventPayload::Unknown(json!({
-            "kind":"runtime.tool_prepared", "ts":timestamp().unwrap(), "agent":"main",
-            "turn":3, "tool_call_id":"cancel-in-flight", "args":{"job_id":"job-1"},
-        })))
-        .unwrap();
-    drop(store);
+    dispatch_recorded_call(&path, "cancel_job", "cancel-in-flight", 3);
     let offline = Session::read_job(&path, "main", "job-1").unwrap();
     assert_eq!(JobStatus::Interrupted, offline.status);
     assert_eq!(None, offline.finished_at);
@@ -535,26 +646,36 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
         session.mark_tool_dispatch("main", main_execution, main_execution, "blocked", "write_file", DispatchAccess::Write),
         Err(Error::JobCleanupReviewRequired(job)) if job == "job-1"
     ));
-    session
-        .mark_tool_dispatch(
+    for (agent, execution, id, tool, access) in [
+        (
             "main",
-            main_execution,
             main_execution,
             "read",
             "read_file",
             DispatchAccess::Read,
-        )
-        .unwrap();
-    session
-        .mark_tool_dispatch(
+        ),
+        (
             "other",
-            other_execution,
             other_execution,
             "other-write",
             "write_file",
             DispatchAccess::Write,
-        )
-        .unwrap();
+        ),
+    ] {
+        session
+            .commit_tool_facts(
+                agent,
+                execution,
+                execution,
+                allowed_call(agent, execution, id, tool),
+            )
+            .unwrap();
+        assert!(
+            session
+                .mark_tool_dispatch(agent, execution, execution, id, tool, access)
+                .unwrap()
+        );
+    }
 
     session.close().await.unwrap();
     drop(session);

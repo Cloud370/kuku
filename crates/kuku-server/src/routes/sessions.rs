@@ -893,18 +893,38 @@ mod retry_progress_tests {
     fn snapshot_route_does_not_restore_old_tool_progress_for_interrupted_agent() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let cursor = EventStore::open(&path)
-            .unwrap()
+        let mut events = EventStore::open(&path).unwrap();
+        let ts = "2025-01-01T00:00:00Z";
+        events
+            .append(EventPayload::ToolCall {
+                ts: ts.into(),
+                conversation: "main".into(),
+                turn: 1,
+                tool_call_id: "old-tool".into(),
+                request_id: "request".into(),
+                index: 0,
+                tool: "read_file".into(),
+                args: json!({"path":"file.txt"}),
+            })
+            .unwrap();
+        let cursor = events
             .append(EventPayload::Unknown(json!({
-                "kind":"runtime.tool_dispatched","agent":"main","tool_call_id":"old-tool"
+                "kind":"runtime.tool_dispatched", "ts":ts, "agent":"main", "turn":1,
+                "tool_call_id":"old-tool", "tool":"read_file"
             })))
             .unwrap()
             .id;
-        let agents = [interrupted_agent()];
-
+        let mut agents = [interrupted_agent()];
+        agents[0].turn = Some(1);
+        assert!(
+            !execution_progress(&path, &agents, cursor)
+                .unwrap()
+                .contains_key("main")
+        );
+        agents[0].status = AgentStatus::Running;
+        agents[0].execution_id = Some(1);
         let progress = execution_progress(&path, &agents, cursor).unwrap();
-
-        assert!(!progress.contains_key("main"));
+        assert_eq!(progress["main"]["tool_call_ids"], json!(["old-tool"]));
     }
 
     #[test]
