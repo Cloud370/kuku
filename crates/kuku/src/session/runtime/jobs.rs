@@ -698,18 +698,24 @@ impl Session {
 
     pub(super) fn cancel_owned_jobs(
         &self,
+        jobs: &JobIndex,
         agent: &str,
         source: crate::StopSource,
-    ) -> Vec<watch::Receiver<CleanupOutcome>> {
+    ) -> BTreeMap<String, watch::Receiver<CleanupOutcome>> {
         self.inner
             .job_workers
             .lock()
             .unwrap()
-            .values()
-            .filter(|worker| worker.agent == agent && !worker.join.is_finished())
-            .map(|worker| {
+            .iter()
+            .filter(|(id, worker)| {
+                worker.agent == agent
+                    && jobs
+                        .get(agent, id)
+                        .is_ok_and(|job| job.status == JobStatus::Running)
+            })
+            .map(|(id, worker)| {
                 worker.cancel(source);
-                worker.done.clone()
+                (id.clone(), worker.done.clone())
             })
             .collect()
     }

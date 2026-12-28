@@ -264,6 +264,8 @@ Set `SessionOptions.model_adapter` to an `Arc<dyn ModelAdapter>` to supply a mod
 
 A `ModelAdapter` receives the frozen `ModelRequest`: selected connection, protocol, endpoint, model, native settings, correlation and the exact prepared body, without authentication headers. It returns a `ModelStream` of `ModelEvent` values. Configuration selection and `agent_selection` do not resolve environment credentials; the built-in HTTP transport resolves them immediately before sending. Custom transports own authentication. The SDK retains the same preparation barrier, request quota, model capacity, response validation, usage and journal path. Dropping the adapter's pending future or returned stream must release its transport resources.
 
+Finish a text response with `StopReason { reason: ModelStopReason::EndTurn }` and then `StreamEnd`. For a tool request, finish every call before `StopReason { reason: ModelStopReason::ToolUse }`. Usage can follow the stop reason. Send `StreamEnd` last, then close the stream. An early disconnect leaves the response incomplete and no proposed actions run. A compaction request needs a nonempty text response ending in `EndTurn`.
+
 Tool call IDs must be unique across all model steps within one Agent Turn, including after resumption. A separate Agent or Turn may reuse an ID.
 
 ### Register a tool

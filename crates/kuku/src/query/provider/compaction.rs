@@ -461,13 +461,29 @@ struct Summary {
 
 impl Summary {
     async fn read(&mut self, mut stream: ProviderChunkStream) {
-        while let Some(chunk) = stream.next().await {
-            match chunk.map(|received| {
-                self.generation
-                    .observe(&received.chunk, received.received_at);
-                received.chunk
-            }) {
-                Ok(ProviderChunk::TextDelta { text }) => {
+        let mut started = false;
+        while let Some(item) = stream.next().await {
+            let received = match item {
+                Ok(received) => received,
+                Err(error) => {
+                    self.provider_failure(error.kind);
+                    break;
+                }
+            };
+            if !crate::query::step::valid_stream_order(
+                &received.chunk,
+                started,
+                self.stop.is_some(),
+                self.end,
+            ) {
+                self.problem = Some("The provider sent summary events out of order".into());
+                break;
+            }
+            self.generation
+                .observe(&received.chunk, received.received_at);
+            match received.chunk {
+                ProviderChunk::StreamStart { .. } => started = true,
+                ProviderChunk::TextDelta { text } => {
                     if text.len() > MAX_RECORD_BYTES.saturating_sub(self.text.len()) {
                         self.problem =
                             Some("The checkpoint exceeds the Session journal record limit".into());
@@ -477,12 +493,12 @@ impl Summary {
                         self.text.push_str(&text);
                     }
                 }
-                Ok(ProviderChunk::StreamUsage {
+                ProviderChunk::StreamUsage {
                     input_tokens,
                     output_tokens,
                     cache_read_input_tokens,
                     cache_creation_input_tokens,
-                }) => {
+                } => {
                     self.usage = Some(ProviderUsage {
                         input_tokens,
                         output_tokens,
@@ -490,29 +506,20 @@ impl Summary {
                         cache_creation_input_tokens,
                     });
                 }
-                Ok(ProviderChunk::Report { report }) => self.report = Some(report),
-                Ok(ProviderChunk::StopReason { reason }) => self.stop = Some(reason),
-                Ok(ProviderChunk::StreamEnd) => {
-                    self.end = true;
-                    break;
-                }
-                Ok(
-                    ProviderChunk::ToolCallStart { .. }
-                    | ProviderChunk::ToolCallArgDelta { .. }
-                    | ProviderChunk::ToolCallStop { .. }
-                    | ProviderChunk::InvalidToolStream,
-                ) => {
+                ProviderChunk::Report { report } => self.report = Some(report),
+                ProviderChunk::StopReason { reason } => self.stop = Some(reason),
+                ProviderChunk::StreamEnd => self.end = true,
+                ProviderChunk::ToolCallStart { .. }
+                | ProviderChunk::ToolCallArgDelta { .. }
+                | ProviderChunk::ToolCallStop { .. }
+                | ProviderChunk::InvalidToolStream => {
                     self.problem = Some("The summary response attempted a tool call".into());
                 }
-                Err(error) => {
-                    self.provider_failure(error.kind);
-                    break;
-                }
-                Ok(ProviderChunk::ServerError { .. }) => {
+                ProviderChunk::ServerError { .. } => {
                     self.problem = Some("The provider stopped the summary with an error".into());
                     break;
                 }
-                Ok(_) => {}
+                _ => {}
             }
         }
     }
@@ -540,6 +547,76 @@ impl Summary {
             "The model reached its output limit before completing the checkpoint".into()
         } else {
             "The model did not finish a usable checkpoint".into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::chunk::ReceivedChunk;
+
+    async fn read_summary(tail: Vec<ProviderChunk>) -> Summary {
+        let chunks = std::iter::once(ProviderChunk::TextDelta {
+            text: "checkpoint".into(),
+        })
+        .chain(tail)
+        .map(|chunk| {
+            Ok(ReceivedChunk {
+                chunk,
+                received_at: Instant::now(),
+            })
+        });
+        let mut summary = Summary::default();
+        summary.read(Box::pin(tokio_stream::iter(chunks))).await;
+        summary
+    }
+
+    #[tokio::test]
+    async fn summary_requires_one_successful_stop_and_a_clean_stream_end() {
+        use ProviderChunk::{StopReason, StreamEnd, StreamUsage, TextDelta};
+
+        let done = StopReason {
+            reason: ModelStopReason::EndTurn,
+        };
+        let usage = StreamUsage {
+            input_tokens: None,
+            output_tokens: Some(7),
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        };
+        let valid = read_summary(vec![done.clone(), usage.clone(), StreamEnd]).await;
+        assert!(valid.usable());
+        assert_eq!(valid.usage.unwrap().output_tokens, Some(7));
+        for tail in [
+            vec![done.clone()],
+            vec![done.clone(), done.clone(), StreamEnd],
+            vec![
+                StopReason {
+                    reason: ModelStopReason::Length,
+                },
+                done.clone(),
+                StreamEnd,
+            ],
+            vec![
+                done.clone(),
+                TextDelta {
+                    text: "late".into(),
+                },
+                StreamEnd,
+            ],
+            vec![done.clone(), StreamEnd, StreamEnd],
+            vec![
+                done.clone(),
+                StreamEnd,
+                ProviderChunk::ServerError {
+                    code: "failed".into(),
+                    message: "late failure".into(),
+                },
+            ],
+            vec![done, StreamEnd, usage],
+        ] {
+            assert!(!read_summary(tail).await.usable());
         }
     }
 }

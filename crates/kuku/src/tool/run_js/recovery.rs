@@ -4,12 +4,40 @@ use serde_json::{Value, json};
 use crate::execution::{CommandTermination, OutputReference, WorkspaceActionDetails};
 use crate::tool::builtin::run_command::output::validate_output_id;
 
-use super::host::{bounded_json, cap_str};
-use super::{ScriptOperation, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus};
+use super::host::{bound_action_facts, bounded_json, cap_str};
+use super::{
+    MAX_SCRIPT_ACTIONS, ScriptOperation, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus,
+    WorkspaceScriptFacts, WorkspaceScriptResultKind,
+};
 
 const MAX_RECOVERY_ROWS: usize = 4;
 const MAX_RECOVERY_ROW_BYTES: usize = 1024;
 const MAX_PROGRAM_LABEL_BYTES: usize = 128;
+
+impl WorkspaceScriptFacts {
+    pub(crate) fn recovered(mut actions: Vec<WorkspaceScriptActionFacts>) -> crate::Result<Self> {
+        if actions.len() > MAX_SCRIPT_ACTIONS {
+            return Err(crate::Error::InvalidEventStream(
+                "too many actions for one script".into(),
+            ));
+        }
+        let cleanup_incomplete = actions
+            .iter()
+            .any(|action| action.result["cleanup_incomplete"] == true);
+        bound_action_facts(&mut actions);
+        Ok(Self {
+            kind: WorkspaceScriptResultKind::WorkspaceScriptResult,
+            value: Value::Null,
+            output_ref: None,
+            console_output_ref: None,
+            console_capture_truncated: false,
+            actions,
+            timed_out: false,
+            cleanup_incomplete,
+            not_dispatched: 0,
+        })
+    }
+}
 
 pub(crate) fn append_recovery_evidence(
     content: &mut String,
@@ -98,6 +126,14 @@ fn recovery_row(
             }
             if facts["cleanup_incomplete"] == true {
                 row["cleanup_incomplete"] = true.into();
+            }
+        }
+        _ if status == WorkspaceScriptActionStatus::Unknown => {
+            row["status"] = json!(status);
+            for key in ["path", "name", "id"] {
+                if let Some(target) = facts[key].as_str() {
+                    row[key] = target.into();
+                }
             }
         }
         Op::RunCommand => add_command(&mut row, facts)?,
@@ -193,6 +229,22 @@ mod tests {
     use crate::{
         WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptOperation,
     };
+
+    #[test]
+    fn projected_unknown_actions_need_no_exit_or_commit_facts() {
+        let mut actions = [
+            json!({"id":"action_1","tool":"run_command","status":"unknown","result":{}}),
+            json!({"id":"action_2","tool":"write_file","status":"unknown","result":{"path":"check.txt"}}),
+        ];
+        let rows = super::project_recovery_evidence(&mut actions).unwrap();
+        assert_eq!(
+            rows,
+            [
+                json!({"action":"action_1","tool":"run_command","status":"unknown"}),
+                json!({"action":"action_2","tool":"write_file","status":"unknown","path":"check.txt"}),
+            ]
+        );
+    }
 
     #[test]
     fn recovery_preserves_observed_paths_and_bounds_the_preview() {

@@ -264,6 +264,8 @@ async fn respond(
 
 `ModelAdapter` 接收冻结的 `ModelRequest`，包含选定连接、协议、端点、模型、原生设置、关联和精确请求正文，不包含认证请求头；返回由 `ModelEvent` 组成的 `ModelStream`。配置选择和 `agent_selection` 不读取环境凭据，内置 HTTP 传输只在发送前解析凭据；自定义传输自行负责认证。SDK 继续负责准备屏障、请求额度、模型并发、响应校验、用量与持久日志。丢弃适配器尚未完成的 future 或返回的流时，适配器必须释放其传输资源。
 
+文本回答结束时，先发 `StopReason { reason: ModelStopReason::EndTurn }`，再发 `StreamEnd`。请求调用工具时，先结束每个调用，再发 `StopReason { reason: ModelStopReason::ToolUse }`。停止原因之后还可以报告用量。最后发 `StreamEnd` 并关闭流。提前断开连接时，本次回答不完整，提议的工具不会执行。压缩请求需要返回非空摘要，并以 `EndTurn` 结束。
+
 同一个 Agent Turn 内，所有模型 Step 的工具调用 ID 都必须唯一，恢复后也一样。不同 Agent 或 Turn 可以复用 ID。
 
 ### 注册工具

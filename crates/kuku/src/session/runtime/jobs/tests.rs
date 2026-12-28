@@ -526,6 +526,78 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
 }
 
 #[tokio::test]
+async fn cancelling_an_agent_reports_only_the_jobs_it_stopped_and_keeps_their_receipts() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (session, owner) = active_script(dir.path()).await;
+    for (call, incomplete) in [("clean", false), ("uncertain", true)] {
+        dispatch_recorded_call(session.events_path(), "run_command", call, owner.turn);
+        let cancel = Arc::new(Notify::new());
+        session
+            .detach_job(
+                job_request(owner.turn, call),
+                cancel.clone(),
+                &[],
+                |_| async move {
+                    cancel.notified().await;
+                    if incomplete {
+                        super::unconfirmed_result("fixture pipe still open".into())
+                    } else {
+                        crate::tool::ToolResultEnvelope::cancelled("stopped")
+                    }
+                },
+            )
+            .unwrap();
+    }
+    // This Job has already finished. Its older review must not mask job-2.
+    dispatch_recorded_call(session.events_path(), "run_command", "prior", owner.turn);
+    session
+        .detach_job(
+            job_request(owner.turn, "prior"),
+            Default::default(),
+            &[],
+            |_| async { super::unconfirmed_result("previous cleanup".into()) },
+        )
+        .unwrap();
+    session.wait_job("main", "job-3").await.unwrap();
+    assert_eq!(
+        session.agent("main").unwrap().job_needing_review(),
+        Some("job-3")
+    );
+
+    let stopped = tokio::time::timeout(Duration::from_secs(5), session.cancel("main"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&stopped, Err(Error::JobCleanupReviewRequired(id)) if id == "job-2"),
+        "{stopped:?}"
+    );
+    assert_eq!(
+        session.job("main", "job-1").unwrap().status,
+        JobStatus::Cancelled
+    );
+    let job = session.job("main", "job-2").unwrap();
+    assert_eq!(job.status, JobStatus::Interrupted);
+    let result = job.result.as_ref().unwrap();
+    assert!(result.cleanup_incomplete);
+    assert_eq!(result.stop_source, Some(crate::StopSource::Host));
+
+    // A later stop owns no finished Jobs. Both reviews must remain pending.
+    session.cancel("main").await.unwrap();
+    assert_eq!(
+        session.agent("main").unwrap().job_cleanup_reviews,
+        ["job-3", "job-2"]
+    );
+    session.close().await.unwrap();
+    assert_eq!(
+        Session::read_job(session.events_path(), "main", "job-2").unwrap(),
+        job
+    );
+}
+
+#[tokio::test]
 async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
     use crate::tool::ToolResultEnvelope;
     use crate::{Activation, Input, InputStatus};

@@ -28,6 +28,126 @@ const WRITE_SCRIPT: &str =
     "return (await tools.write_file({path:'result.txt',content:'saved'})).status;";
 
 #[tokio::test]
+async fn recovered_script_keeps_confirmed_effects_and_requires_verification_of_dispatched_writes() {
+    use kuku::WorkspaceScriptActionStatus::{Ok as Confirmed, Unknown};
+
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.permission_mode = PermissionMode::Full;
+    options.limits.job_foreground_wait_ms = 60_000;
+    options.config.handoff.enabled = true;
+    let session = Session::open(options.clone()).await.unwrap();
+    let code = format!(
+        r#"await tools.save_value({{name:"note",value:"retained evidence"}});
+await tools.write_file({{path:"confirmed.txt",content:"{}"}});
+await tools.write_file({{path:"uncertain.txt",content:"second"}});"#,
+        "first".repeat(512)
+    );
+    let (receipt, turn) = propose_script(&session, &mut calls, &code).await;
+    let (_, finish) = next(&mut calls, "main").await;
+    finish.send(Reply::Text("Done.")).unwrap();
+    assert_eq!(wait(&session, &receipt).await, completed(turn, "Done."));
+    let saved = session.named_value("main", "note").unwrap().reference;
+    super::settlement::cut_before_settlement(session, turn, |event| {
+        WorkspaceActionReceipt::from_event(event)
+            .unwrap()
+            .is_some_and(|receipt| {
+                receipt.status == WorkspaceActionState::Dispatched
+                    && receipt.target.as_deref() == Some("uncertain.txt")
+            })
+    })
+    .await;
+
+    // Both files exist on disk. Only one publication was acknowledged in the journal.
+    let uncertain = root.path().join("uncertain.txt");
+    assert_eq!(fs::read_to_string(&uncertain).unwrap(), "second");
+    fs::write(&uncertain, "subsequent work").unwrap();
+    let recovered = Session::open(options.clone()).await.unwrap();
+    recovered.close().await.unwrap();
+    drop(recovered);
+    let resumed = Session::open(options).await.unwrap();
+    assert!(calls.try_recv().is_err());
+    let events = resumed.events(0, 128).unwrap();
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::ToolResult {
+                tool_call_id,
+                status,
+                structured: Some(facts),
+                ..
+            } if tool_call_id == "script" => {
+                assert_eq!(status, "cancelled");
+                Some(kuku::WorkspaceScriptFacts::from_structured(facts).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 1);
+    let actions = &results[0].actions;
+    assert_eq!(actions.len(), 3);
+    assert_eq!(actions[0].status, Confirmed);
+    assert_eq!(actions[0].result["reference"], json!(saved));
+    assert_eq!(actions[1].status, Confirmed);
+    assert_eq!(actions[1].result["path"], "confirmed.txt");
+    assert_eq!(actions[1].result["commit_state"], "committed");
+    assert_eq!(actions[2].id, "action_3");
+    assert_eq!(actions[2].status, Unknown);
+    assert_eq!(actions[2].result["path"], "uncertain.txt");
+    assert!(actions[2].result.get("commit_state").is_none());
+
+    resumed.advance("main").unwrap();
+    let (request, finish) = next(&mut calls, "main").await;
+    let content = request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["tool_call_id"] == "script")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    for evidence in [
+        "Verify host effects first",
+        "confirmed.txt",
+        "uncertain.txt",
+        r#""status":"unknown""#,
+        &saved.id,
+    ] {
+        assert!(content.contains(evidence), "{content}");
+    }
+    finish.send(Reply::Text("Checked.")).unwrap();
+    timeout(WAIT, resumed.wait_for_agent("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read_to_string(uncertain).unwrap(), "subsequent work");
+
+    resumed.compact_command("compact", "main").unwrap();
+    let (_, summarize) = next(&mut calls, "main").await;
+    summarize.send(Reply::Text("Checked.")).unwrap();
+    timeout(WAIT, resumed.wait_for_agent("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    let history = resumed.events(0, 256).unwrap();
+    let summary = history
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::Unknown(value) if value["kind"] == "runtime.compaction_finished" => {
+                value["summary"].as_str()
+            }
+            _ => None,
+        })
+        .expect("completed checkpoint");
+    assert!(
+        summary.contains("confirmed.txt") && summary.contains(&saved.id),
+        "{summary}"
+    );
+    assert!(!summary.contains("uncertain.txt"), "{summary}");
+    resumed.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn script_recovery_never_settles_another_call_in_the_batch() {
     let root = tempfile::tempdir().unwrap();
     let (mut options, mut calls) = options(&root);

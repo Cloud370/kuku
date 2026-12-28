@@ -19,10 +19,21 @@ impl TurnWorker {
             let received = match streaming.stream.next().await {
                 Some(Ok(chunk)) => chunk,
                 Some(Err(failure)) => return Err(stream_failure(pending, streaming, failure)),
-                None => return Ok(None),
+                None if streaming.stream_ended => return Ok(None),
+                None => {
+                    let failure = crate::provider::prepare::invalid_response(
+                        "The provider stream closed before StreamEnd.",
+                    );
+                    return Err(stream_failure(pending, streaming, failure));
+                }
             };
 
-            if streaming.stream_ended {
+            if !crate::query::step::valid_stream_order(
+                &received.chunk,
+                streaming.provider_request_id.is_some(),
+                streaming.stop_reason.is_some(),
+                streaming.stream_ended,
+            ) {
                 streaming.terminal_stream_invalid = true;
                 continue;
             }
@@ -34,15 +45,9 @@ impl TurnWorker {
             }
             match received.chunk {
                 ProviderChunk::StreamStart { request_id: rid } => {
-                    if streaming.stop_reason.is_some() || streaming.provider_request_id.is_some() {
-                        streaming.terminal_stream_invalid = true;
-                    }
                     streaming.provider_request_id = Some(rid);
                 }
                 ProviderChunk::TextDelta { text } => {
-                    if streaming.stop_reason.is_some() {
-                        streaming.terminal_stream_invalid = true;
-                    }
                     if let Some(start) = streaming.thinking_start.take() {
                         streaming.thinking_duration_ms += start.elapsed().as_millis() as u64;
                     }
@@ -53,9 +58,6 @@ impl TurnWorker {
                     return Ok(Some(UiEvent::TextDelta { text }));
                 }
                 ProviderChunk::Reasoning => {
-                    if streaming.stop_reason.is_some() {
-                        streaming.terminal_stream_invalid = true;
-                    }
                     streaming
                         .thinking_start
                         .get_or_insert_with(std::time::Instant::now);
@@ -64,9 +66,6 @@ impl TurnWorker {
                     }
                 }
                 ProviderChunk::ThinkingDelta { text } => {
-                    if streaming.stop_reason.is_some() {
-                        streaming.terminal_stream_invalid = true;
-                    }
                     if !text.is_empty() {
                         streaming
                             .thinking_start
@@ -77,9 +76,6 @@ impl TurnWorker {
                     return Ok(Some(UiEvent::ThinkingDelta { text }));
                 }
                 ProviderChunk::ToolCallStart { index, id, name } => {
-                    if streaming.stop_reason.is_some() {
-                        streaming.terminal_stream_invalid = true;
-                    }
                     if let Some(start) = streaming.thinking_start.take() {
                         streaming.thinking_duration_ms += start.elapsed().as_millis() as u64;
                     }
@@ -104,9 +100,6 @@ impl TurnWorker {
                     }
                 }
                 ProviderChunk::ToolCallArgDelta { index, fragment } => {
-                    if streaming.stop_reason.is_some() {
-                        streaming.terminal_stream_invalid = true;
-                    }
                     let has_single_start = streaming
                         .tool_calls
                         .iter()
@@ -136,9 +129,6 @@ impl TurnWorker {
                     }
                 }
                 ProviderChunk::ToolCallStop { index } => {
-                    if streaming.stop_reason.is_some() {
-                        streaming.terminal_stream_invalid = true;
-                    }
                     let has_single_start = streaming
                         .tool_calls
                         .iter()
@@ -152,26 +142,16 @@ impl TurnWorker {
                     }
                 }
                 ProviderChunk::ContentBlockStop { index } => {
-                    if streaming.stop_reason.is_some() {
-                        streaming.terminal_stream_invalid = true;
-                    }
                     let _ = index;
                 }
                 ProviderChunk::InvalidToolStream => {
                     streaming.tool_stream_invalid = true;
-                    if streaming.stop_reason.is_some() {
-                        streaming.terminal_stream_invalid = true;
-                    }
                 }
                 ProviderChunk::StopReason { reason } => {
                     if let Some(start) = streaming.thinking_start.take() {
                         streaming.thinking_duration_ms += start.elapsed().as_millis() as u64;
                     }
-                    if streaming.stop_reason.is_some() {
-                        streaming.terminal_stream_invalid = true;
-                    } else {
-                        streaming.stop_reason = Some(reason);
-                    }
+                    streaming.stop_reason = Some(reason);
                 }
                 ProviderChunk::StreamUsage {
                     input_tokens,

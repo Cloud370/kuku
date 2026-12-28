@@ -910,9 +910,9 @@ impl Session {
             });
             let failure = stopped.or(failed_cleanup);
             let jobs = if stop_jobs {
-                self.cancel_owned_jobs(address, stop_source)
+                self.cancel_owned_jobs(&state.jobs, address, stop_source)
             } else {
-                Vec::new()
+                BTreeMap::new()
             };
             let workers = self.inner.workers.lock().unwrap();
             let done = epoch.and_then(|epoch| workers.get(&epoch)).map(|worker| {
@@ -925,13 +925,27 @@ impl Session {
             (done, jobs, failure, receipt)
         };
         let mut cleanup = self.await_cleanup(address, done).await;
-        for job in jobs {
-            cleanup = cleanup.and(await_job_cleanup(job).await);
+        for job in jobs.values() {
+            cleanup = cleanup.and(await_job_cleanup(job.clone()).await);
         }
         if let Some(error) = failure {
             return Err(error);
         }
         cleanup?;
+        // A successful worker notification confirms the journal write. The
+        // committed result can still require review of this stop's cleanup.
+        if !jobs.is_empty() {
+            let state = self.inner.state.lock().unwrap();
+            if let Some(id) = state
+                .agent(address)?
+                .snapshot
+                .job_cleanup_reviews
+                .iter()
+                .find(|id| jobs.contains_key(*id))
+            {
+                return Err(Error::JobCleanupReviewRequired(id.clone()));
+            }
+        }
         Ok(receipt)
     }
 

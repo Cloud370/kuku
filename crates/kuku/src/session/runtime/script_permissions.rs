@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,14 +14,16 @@ use crate::query::PermissionRequest;
 use crate::tool::ToolResultEnvelope;
 use crate::tool::run_js::append_recovery_evidence;
 use crate::{Error, Result};
-use crate::{WorkspaceScriptActionFacts, WorkspaceScriptActionStatus};
+use crate::{
+    WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptFacts,
+    WorkspaceScriptOperation,
+};
 
 use super::record::{AgentState, Record, State};
 use super::{AgentStatus, Receipt, Session, ensure_open};
 
 const MAX_PENDING_SCRIPT_APPROVALS: usize = 64;
-pub(super) const RESTARTED_SCRIPT: &str =
-    "The service restarted before the script settled. Restart the remaining script steps.";
+pub(super) const RESTARTED_SCRIPT: &str = "The service restarted before the script settled. Verify host effects first. Restart the remaining script steps only if needed.";
 
 pub(crate) struct ScriptOwner {
     pub(crate) agent: ConversationAddress,
@@ -148,26 +151,39 @@ impl Session {
     // and result evidence for the normal interrupted-Turn check.
     fn recover_paused_script(&self, turn: u64, agent: &str, id: &str) -> Result<()> {
         let mut actions = BTreeMap::new();
+        let mut workspace = None;
         EventStore::visit_after_path(self.events_path(), turn.saturating_sub(1), |event| {
-            if let Some(action) = WorkspaceActionReceipt::from_event(&event)?
+            let EventPayload::Unknown(value) = &event.payload else {
+                return Ok(());
+            };
+            if value["kind"] == crate::event::tool::PREPARED
+                && value["agent"] == agent
+                && value["turn"] == turn
+                && value["tool_call_id"] == id
+            {
+                workspace = value["workspace"].as_str().map(PathBuf::from);
+            }
+            if let Some(mut action) = WorkspaceActionReceipt::from_event(&event)?
                 && action.agent == agent
                 && action.turn == turn
                 && action.tool_call_id == id
             {
                 let ordinal = action
                     .action_id
-                    .rsplit('/')
-                    .next()
-                    .and_then(|value| value.strip_prefix("action_"))
-                    .and_then(|value| value.parse::<usize>().ok());
-                actions.insert((ordinal, action.action_id.clone()), action);
+                    .strip_prefix(id)
+                    .and_then(|suffix| suffix.strip_prefix("/action_"))
+                    .and_then(|number| number.parse::<usize>().ok())
+                    .ok_or_else(|| Error::InvalidEventStream("invalid script action ID".into()))?;
+                action.action_id = format!("action_{ordinal}");
+                let truncated = value["facts"]["truncated"] == true;
+                actions.insert(ordinal, (action, truncated));
             }
             Ok(())
         })?;
         let mut outcome = ToolResultEnvelope::cancelled("run_js interrupted before settlement");
         let actions: Vec<_> = actions
             .into_values()
-            .map(recovered_action)
+            .map(|(receipt, truncated)| recovered_action(receipt, truncated, workspace.as_deref()))
             .collect::<Result<_>>()?;
         outcome.model_content = RESTARTED_SCRIPT.into();
         if actions
@@ -179,6 +195,9 @@ impl Session {
             );
         }
         append_recovery_evidence(&mut outcome.model_content, &actions, false);
+        let facts = WorkspaceScriptFacts::recovered(actions)?;
+        outcome.faults.cleanup_incomplete = facts.cleanup_incomplete;
+        outcome.structured = Some(serde_json::to_value(facts)?);
         let result = super::controls::cancelled_tool_result(agent, turn, id, outcome, None)?;
         let mut state = self.inner.state.lock().unwrap();
         self.ensure_journal_healthy()?;
@@ -357,7 +376,13 @@ impl Session {
     }
 }
 
-fn recovered_action(receipt: WorkspaceActionReceipt) -> Result<WorkspaceScriptActionFacts> {
+fn recovered_action(
+    receipt: WorkspaceActionReceipt,
+    truncated: bool,
+    workspace: Option<&Path>,
+) -> Result<WorkspaceScriptActionFacts> {
+    use WorkspaceScriptOperation as Op;
+
     let status = match receipt.status {
         _ if receipt.facts.outcome_unknown == Some(true) => WorkspaceScriptActionStatus::Unknown,
         WorkspaceActionState::Dispatched => WorkspaceScriptActionStatus::Unknown,
@@ -367,20 +392,56 @@ fn recovered_action(receipt: WorkspaceActionReceipt) -> Result<WorkspaceScriptAc
         WorkspaceActionState::Cancelled => WorkspaceScriptActionStatus::Cancelled,
     };
     let mut result = serde_json::to_value(receipt.facts)?;
-    if let Some(target) = receipt.target {
-        if receipt.tool == crate::WorkspaceScriptOperation::SaveValue {
-            result["name"] = json!(target);
-            result["reference"] = result["output_ref"].clone();
-        } else {
-            result["path"] = json!(target);
+    let fields = result
+        .as_object_mut()
+        .expect("action details are an object");
+    fields.retain(|_, value| !value.is_null());
+    if status == WorkspaceScriptActionStatus::Unknown {
+        fields.insert("outcome_unknown".into(), true.into());
+    }
+    // Rebuild the SDK fields consumed by Context from the prepared target and
+    // durable receipts. The current filesystem cannot establish a past outcome.
+    match (&receipt.tool, receipt.target) {
+        (Op::SaveValue, Some(name)) => {
+            fields.insert("name".into(), name.into());
+            if let Some(reference) = fields.remove("output_ref") {
+                fields.insert("reference".into(), reference);
+            }
         }
+        (Op::AppendOutput | Op::FinishOutput, Some(id)) => {
+            fields.insert("id".into(), id.into());
+        }
+        (Op::External(name), _) => {
+            if let Some(reference) = fields.get("output_ref") {
+                let id = reference["id"].clone();
+                fields.insert("kind".into(), "host_tool_result".into());
+                fields.insert("tool".into(), json!(name));
+                fields.insert("output_id".into(), id);
+            }
+        }
+        (Op::WriteFile | Op::EditFile | Op::RemoveFile, Some(path)) => {
+            if let Some(kind) = fields.remove("mutation") {
+                let workspace = workspace.ok_or_else(|| {
+                    Error::InvalidEventStream(
+                        "missing prepared workspace for script mutation".into(),
+                    )
+                })?;
+                fields.insert("kind".into(), kind);
+                fields.insert(
+                    "canonical_path".into(),
+                    serde_json::to_value(workspace.join(&path))?,
+                );
+            }
+            fields.insert("path".into(), path.into());
+        }
+        _ => {}
     }
     Ok(WorkspaceScriptActionFacts {
         id: receipt.action_id,
         tool: receipt.tool,
         status,
         summary: String::new(),
-        truncated: false,
+        truncated,
         result,
     })
 }

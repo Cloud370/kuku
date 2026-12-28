@@ -4,6 +4,25 @@ use super::types::{ModelStreamState, StepOutcome, ToolCall, TurnState};
 use crate::error::Result;
 use crate::event::{EventPayload, ModelStopReason};
 use crate::log::{LogLevel, LogRecord, LogScope};
+use crate::provider::chunk::ProviderChunk;
+
+pub(super) fn valid_stream_order(
+    chunk: &ProviderChunk,
+    started: bool,
+    stopped: bool,
+    ended: bool,
+) -> bool {
+    !ended
+        && match chunk {
+            ProviderChunk::StreamStart { .. } => !started && !stopped,
+            ProviderChunk::StreamUsage { .. }
+            | ProviderChunk::Report { .. }
+            | ProviderChunk::Replay { .. }
+            | ProviderChunk::ServerError { .. }
+            | ProviderChunk::StreamEnd => true,
+            _ => !stopped,
+        }
+}
 
 pub(super) async fn finish_streaming(
     pending: &mut TurnState,
@@ -49,6 +68,7 @@ pub(super) async fn finish_streaming(
             &pending.admitted_tool_call_ids,
         )
     });
+    let valid_terminal = stream_ended && !terminal_stream_invalid;
     let declared_tool_use = matches!(stop_reason, Some(ModelStopReason::ToolUse));
     let tool_error = match (&validated_tool_calls, declared_tool_use) {
         (Some(Err(error)), _) => Some(*error),
@@ -57,7 +77,7 @@ pub(super) async fn finish_streaming(
     };
     let argument_rejection = match tool_error {
         Some(ToolResponseError::InvalidArguments { index, problem })
-            if stream_ended && !terminal_stream_invalid && declared_tool_use =>
+            if valid_terminal && declared_tool_use =>
         {
             let tool = tool_calls
                 .iter()
@@ -80,17 +100,13 @@ pub(super) async fn finish_streaming(
     };
     let retry_step = retry_step
         .filter(|_| argument_rejection.is_some() && tool_response::can_regenerate(pending));
-    let final_stop_reason = tool_response::stop_reason(
-        stop_reason,
-        terminal_stream_invalid,
-        validated_tool_calls.as_ref(),
-    );
+    let final_stop_reason =
+        tool_response::stop_reason(stop_reason, !valid_terminal, validated_tool_calls.as_ref());
     let is_success = matches!(
         final_stop_reason,
         ModelStopReason::EndTurn | ModelStopReason::ToolUse
     );
-    let terminal_measured = stream_ended && !terminal_stream_invalid;
-    if !terminal_measured {
+    if !valid_terminal {
         if let Some(usage) = &mut usage {
             usage.output_tokens = None;
         }
@@ -108,10 +124,10 @@ pub(super) async fn finish_streaming(
     };
     let execution = pending.execution;
     let session = pending.session.clone();
-    let timing = request_timing.filter(|_| terminal_measured);
+    let timing = request_timing.filter(|_| valid_terminal);
     let elapsed_us = timing.as_ref().and_then(|timing| timing.elapsed_us);
     let generation_us = timing.and_then(|timing| timing.generation.elapsed_us());
-    let cost = accounting.cost(usage.as_ref().filter(|_| terminal_measured));
+    let cost = accounting.cost(usage.as_ref().filter(|_| valid_terminal));
     let measurement = EventPayload::Unknown(serde_json::json!({
         "kind": "runtime.model_usage", "ts": now_timestamp()?,
         "agent": pending.conversation.as_str(), "turn": pending.turn,

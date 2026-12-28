@@ -2,7 +2,7 @@ use super::*;
 use kuku::InputTiming;
 
 // Lose the worker's settlement at a chosen point in the real journal.
-async fn cut_before_settlement(
+pub(super) async fn cut_before_settlement(
     session: Session,
     turn: u64,
     at: impl Fn(&kuku::event::StoredEvent) -> bool,
@@ -44,6 +44,74 @@ fn assert_one_settlement(session: &Session, turn: u64, status: &str) {
         })
         .collect::<Vec<_>>();
     assert_eq!(settlements, [status]);
+}
+
+#[derive(Debug)]
+struct UnfinishedModel(Vec<ModelEvent>);
+
+impl ModelAdapter for UnfinishedModel {
+    fn stream(&self, _: ModelRequest) -> AdapterFuture<'_, ModelStream> {
+        Box::pin(async move {
+            Ok(Box::pin(tokio_stream::iter(self.0.clone().into_iter().map(Ok))) as ModelStream)
+        })
+    }
+}
+
+#[tokio::test]
+async fn eof_without_stream_end_interrupts_text_and_never_proposes_a_complete_write() {
+    let text = ModelEvent::TextDelta {
+        text: "partial".into(),
+    };
+    for chunks in [
+        vec![text.clone()],
+        vec![
+            text.clone(),
+            ModelEvent::StopReason {
+                reason: ModelStopReason::EndTurn,
+            },
+        ],
+        vec![
+            text,
+            ModelEvent::ToolCallStart {
+                index: 0,
+                id: "write".into(),
+                name: "write_file".into(),
+            },
+            ModelEvent::ToolCallArgDelta {
+                index: 0,
+                fragment: json!({"path":"unexpected.txt","content":"x"}).to_string(),
+            },
+            ModelEvent::ToolCallStop { index: 0 },
+        ],
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut options, _) = options(&root);
+        options.permission_mode = kuku::permission::PermissionMode::Full;
+        options.model_adapter = Some(Arc::new(UnfinishedModel(chunks)));
+        let session = Session::open(options).await.unwrap();
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        let receipt = session.send(Input::new("input", "main", TASK)).unwrap();
+        let InputOutcome::Interrupted { turn, .. } = wait(&session, &receipt).await else {
+            panic!("premature EOF must interrupt the turn");
+        };
+        assert_one_settlement(&session, turn, "interrupted");
+        let events = session.events(0, 128).unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.payload, EventPayload::ModelError { kind, .. } if kind == "invalid_response"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            &event.payload, EventPayload::TurnInterrupted { partial_reply: Some(reply), .. }
+                if reply.text == "partial"
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event.payload,
+            EventPayload::ModelResponse { .. } | EventPayload::ToolCall { .. }
+        )));
+        assert!(!root.path().join("unexpected.txt").try_exists().unwrap());
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

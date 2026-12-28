@@ -32,7 +32,9 @@ pub use crate::provider::subscription::{
 /// An asynchronous host operation which retains its borrowed adapter until completion.
 pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
-/// Normalized model events consumed by the existing execution state machine.
+/// Normalized model events. Finish all content and calls before the stop reason.
+/// Emit `ModelEvent::StreamEnd` last and then close the stream. A premature
+/// close leaves an incomplete response and does not dispatch proposed calls.
 pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ModelEvent>> + Send>>;
 
 /// Frozen, credential-free wire request selected by the SDK before transport dispatch.
