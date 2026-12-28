@@ -350,8 +350,6 @@ fn selected_facts(structured: &Value) -> Value {
         "kind",
         "exit_code",
         "termination",
-        "started",
-        "signal",
         "capture_complete",
         "cleanup_incomplete",
         "outcome_unknown",
@@ -408,9 +406,7 @@ fn selected_facts(structured: &Value) -> Value {
         }
     }
     if structured["termination"].as_str().is_some() {
-        if let Some(program) = super::recovery::command_program(structured) {
-            facts["program"] = json!(program);
-        }
+        super::recovery::add_process_observations(&mut facts, structured);
     }
     facts
 }

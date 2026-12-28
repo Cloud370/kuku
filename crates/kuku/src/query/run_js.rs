@@ -645,6 +645,9 @@ impl WorkspaceHost {
         if receipt.needs_record() {
             let mut facts = json!({"truncated":result.truncated,"cleanup_incomplete":result.faults.cleanup_incomplete});
             if let Some(detail) = &result.structured {
+                if *operation == ScriptOperation::RunCommand {
+                    run_js::add_process_observations(&mut facts, detail);
+                }
                 if *operation == ScriptOperation::SaveValue {
                     if let Some(reference) = detail.get("reference") {
                         facts["output_ref"] = reference.clone();

@@ -176,7 +176,7 @@ fn add_command(row: &mut Value, facts: &Value) -> Option<()> {
         | CommandTermination::ProgramMissing
         | CommandTermination::StartFailed => {}
         CommandTermination::TimedOut | CommandTermination::Cancelled
-            if facts["started"] == true => {}
+            if details.started == Some(true) => {}
         CommandTermination::TimedOut | CommandTermination::Cancelled => return None,
     }
     row["termination"] = json!(termination);
@@ -193,7 +193,7 @@ fn add_command(row: &mut Value, facts: &Value) -> Option<()> {
     if let Some(code) = details.exit_code {
         row["exit_code"] = json!(code);
     }
-    if let Some(signal) = facts["signal"].as_i64() {
+    if let Some(signal) = details.signal {
         row["signal"] = json!(signal);
     }
     if let Some(reference) = details
@@ -211,8 +211,25 @@ fn add_command(row: &mut Value, facts: &Value) -> Option<()> {
 pub(super) fn command_program(facts: &Value) -> Option<&str> {
     let program = facts["program"]
         .as_str()
-        .or_else(|| facts["invocation"]["program"].as_str())?;
+        .or_else(|| facts["invocation"]["program"].as_str())
+        .or_else(|| facts["invocation"]["shell"].as_str())?;
     Some(cap_str(program, MAX_PROGRAM_LABEL_BYTES)).filter(|program| !program.is_empty())
+}
+
+/// Keep the same bounded process observations in compact actions and durable receipts.
+pub(crate) fn add_process_observations(facts: &mut Value, command: &Value) {
+    if let Some(program) = command_program(command) {
+        facts["program"] = program.into();
+    }
+    if let Some(started) = command["started"].as_bool() {
+        facts["started"] = started.into();
+    }
+    if let Some(signal) = command["signal"]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+    {
+        facts["signal"] = signal.into();
+    }
 }
 
 fn output_reference(value: &Value) -> Option<OutputReference> {
@@ -229,6 +246,43 @@ mod tests {
     use crate::{
         WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptOperation,
     };
+
+    #[test]
+    fn command_receipts_bound_process_fields_and_only_report_started_timeouts() {
+        let mut facts = json!({"termination":"timed_out"});
+        super::add_process_observations(
+            &mut facts,
+            &json!({
+                "invocation":{"program":"长".repeat(500), "args":["private"]},
+                "started":true, "signal":15
+            }),
+        );
+        assert_eq!(
+            facts,
+            json!({
+                "termination":"timed_out","program":"长".repeat(42),"started":true,"signal":15
+            })
+        );
+        let row = |result: &Value| {
+            let mut actions = [json!({
+                "id":"action_1","tool":"run_command","status":"error","result":result
+            })];
+            super::project_recovery_evidence(&mut actions)
+        };
+        assert_eq!(row(&facts).unwrap()[0]["signal"], 15);
+        facts["started"] = false.into();
+        assert!(row(&facts).is_none());
+        let mut cancelled = json!({"termination":"cancelled"});
+        super::add_process_observations(
+            &mut cancelled,
+            &json!({
+                "invocation":{"shell":"sh","command":"private"},
+                "started":"yes","signal":u64::MAX
+            }),
+        );
+        assert_eq!(cancelled, json!({"termination":"cancelled","program":"sh"}));
+        assert!(row(&cancelled).is_none());
+    }
 
     #[test]
     fn projected_unknown_actions_need_no_exit_or_commit_facts() {

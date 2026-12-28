@@ -29,6 +29,9 @@ use super::{ScriptExecution, ScriptOperation};
 const MAX_EXCEPTION_BYTES: usize = 2048;
 const MAX_METHOD_HINT_NAME_BYTES: usize = 80;
 const MAX_OUTPUT_LINE_BYTES: usize = 128 * 1024;
+// serde_json rejects the 128th container. Leave room for the event, Job record,
+// tool result, script facts and a response wrapper even before Job promotion.
+const MAX_INLINE_RETURN_DEPTH: usize = 122;
 // NOTE: QuickJS's AsyncFunction constructor adds two lines before the strict-mode directive.
 const SCRIPT_WRAPPER_LINES: usize = 3;
 const SCRIPT_LINE_ENDS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
@@ -56,7 +59,7 @@ pub(super) struct BufferedResponse {
 #[derive(Debug)]
 pub(super) enum Failure {
     Error(String),
-    OversizedReturn(String),
+    RetainReturn(String),
     TimedOut,
     Stopped,
 }
@@ -434,12 +437,16 @@ impl<'js> Worker<'js> {
         }
         let json =
             json_bytes(&self.ctx, value).map_err(|error| self.describe_at(error, Some(script)))?;
-        let max_bytes = self.execution.limits.result_bytes;
-        if json.len() > max_bytes {
-            return Err(Failure::OversizedReturn(json.to_string()));
+        if json.len() <= self.execution.limits.result_bytes
+            && let Ok(value) = serde_json::from_str(json.as_str())
+            && (json.len() <= 2 * MAX_INLINE_RETURN_DEPTH
+                || fits_inline_depth(&value, MAX_INLINE_RETURN_DEPTH))
+        {
+            return Ok(value);
         }
-        serde_json::from_str(json.as_str())
-            .map_err(|_| Failure::Error("script result cannot be represented as JSON".into()))
+        // QuickJS already serialized the complete return. Keep those bytes even
+        // when the JSON reader cannot materialize it as an inline Value.
+        Err(Failure::RetainReturn(json.to_string()))
     }
 
     fn check_running(&self) -> Result<(), Failure> {
@@ -713,6 +720,24 @@ fn json_bytes<'js>(ctx: &Ctx<'js>, value: JsValue<'js>) -> rquickjs::Result<JsCS
     ctx.json_stringify(value)?
         .ok_or_else(|| Exception::throw_type(ctx, "run_js return value is not JSON-serializable"))?
         .to_cstring()
+}
+
+fn fits_inline_depth(value: &Value, remaining: usize) -> bool {
+    match value {
+        Value::Array(values) => {
+            remaining > 0
+                && values
+                    .iter()
+                    .all(|value| fits_inline_depth(value, remaining - 1))
+        }
+        Value::Object(fields) => {
+            remaining > 0
+                && fields
+                    .values()
+                    .all(|value| fits_inline_depth(value, remaining - 1))
+        }
+        _ => true,
+    }
 }
 
 fn runtime_error(error: Error) -> Failure {

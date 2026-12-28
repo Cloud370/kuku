@@ -196,6 +196,80 @@ await tools.write_file({{path:"uncertain.txt",content:"second"}});"#,
 }
 
 #[tokio::test]
+async fn recovered_script_keeps_the_timed_out_command_and_its_capture() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.permission_mode = PermissionMode::Full;
+    options.limits.job_foreground_wait_ms = 60_000;
+    let session = Session::open(options.clone()).await.unwrap();
+    let mut command = common::shell_args(if cfg!(windows) {
+        "echo captured& powershell -NoProfile -NonInteractive -Command Start-Sleep -Seconds 10"
+    } else {
+        "printf captured; exec sleep 10"
+    });
+    command["timeout"] = json!(1);
+    let code = format!("await tools.run_command({command});");
+    let (receipt, turn) = propose_script(&session, &mut calls, &code).await;
+    let evidence = |request: &ModelRequest| {
+        let content = request.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["tool_call_id"] == "script")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        content
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|row| row["tool"] == "run_command")
+            .unwrap_or_else(|| panic!("missing command evidence in {content}"))
+    };
+    let (request, finish) = next(&mut calls, "main").await;
+    let live = evidence(&request);
+    assert_eq!(live["termination"], "timed_out");
+    assert_eq!(live["program"], command["program"]);
+    finish.send(Reply::Text("Done.")).unwrap();
+    assert_eq!(wait(&session, &receipt).await, completed(turn, "Done."));
+    super::settlement::cut_before_settlement(session, turn, |event| {
+        let Some(action) = WorkspaceActionReceipt::from_event(event).unwrap() else {
+            return false;
+        };
+        if action.facts.termination != Some(kuku::execution::CommandTermination::TimedOut) {
+            return false;
+        }
+        assert_eq!(action.facts.started, Some(true));
+        assert_eq!(action.facts.program.as_deref(), command["program"].as_str());
+        assert_eq!(json!(action.facts.signal), live["signal"]);
+        assert_eq!(json!(action.facts.output_ref), live["output_ref"]);
+        let EventPayload::Unknown(value) = &event.payload else {
+            unreachable!()
+        };
+        assert!(value["facts"].get("invocation").is_none());
+        assert!(value["facts"].get("args").is_none());
+        true
+    })
+    .await;
+
+    let resumed = Session::open(options).await.unwrap();
+    assert!(calls.try_recv().is_err());
+    resumed.advance("main").unwrap();
+    let (request, finish) = next(&mut calls, "main").await;
+    assert_eq!(evidence(&request), live);
+    let id = live["output_ref"]["id"].as_str().unwrap();
+    let output = resumed
+        .read_agent_output("main", id, &kuku::OutputRead::default())
+        .unwrap();
+    assert!(output.segments[0].text.starts_with("captured"));
+    finish.send(Reply::Text("Checked.")).unwrap();
+    timeout(WAIT, resumed.wait_for_agent("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    resumed.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn script_recovery_never_settles_another_call_in_the_batch() {
     let root = tempfile::tempdir().unwrap();
     let (mut options, mut calls) = options(&root);

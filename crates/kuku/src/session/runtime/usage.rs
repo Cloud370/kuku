@@ -300,6 +300,51 @@ impl Session {
             .map(drop)
     }
 
+    fn require_tool_result_owner(
+        &self,
+        state: &State,
+        address: &str,
+        execution: u64,
+        turn: u64,
+    ) -> Result<()> {
+        let agent = state.agent(address)?;
+        // Stop and close prevent new dispatches. The worker still owns its
+        // outstanding results until it releases the Turn or a successor takes it.
+        if state.closed
+            || agent.active_epoch.is_none()
+            || agent.snapshot.execution_id != Some(execution)
+            || agent.snapshot.turn != Some(turn)
+            || !matches!(
+                agent.snapshot.status,
+                AgentStatus::Running | AgentStatus::Stopped
+            )
+        {
+            return Err(Error::ExecutionNotActive(execution));
+        }
+        self.ensure_journal_healthy()
+    }
+
+    pub(crate) fn cancel_queued_tools<'a>(
+        &self,
+        address: &str,
+        execution: u64,
+        turn: u64,
+        source: crate::StopSource,
+        calls: impl Iterator<Item = (&'a str, &'static str)>,
+    ) -> Result<()> {
+        let mut state = self.inner.state.lock().unwrap();
+        self.require_tool_result_owner(&state, address, execution, turn)?;
+        self.append_execution_facts(&mut state, |_| {
+            calls
+                .map(|(id, reason)| {
+                    let result = crate::tool::ToolResultEnvelope::cancelled(reason);
+                    super::controls::cancelled_tool_result(address, turn, id, result, Some(source))
+                })
+                .collect()
+        })
+        .map(drop)
+    }
+
     pub(crate) fn commit_tool_result(
         &self,
         execution: u64,
@@ -315,21 +360,7 @@ impl Session {
             return Err(Error::InvalidEventStream("tool result has no owner".into()));
         };
         let mut state = self.inner.state.lock().unwrap();
-        let agent = state.agent(address)?;
-        // Stop and close prevent new dispatches. The worker still owns its
-        // outstanding results until it releases the Turn or a successor takes it.
-        if state.closed
-            || agent.active_epoch.is_none()
-            || agent.snapshot.execution_id != Some(execution)
-            || agent.snapshot.turn != Some(*turn)
-            || !matches!(
-                agent.snapshot.status,
-                AgentStatus::Running | AgentStatus::Stopped
-            )
-        {
-            return Err(Error::ExecutionNotActive(execution));
-        }
-        self.ensure_journal_healthy()?;
+        self.require_tool_result_owner(&state, address, execution, *turn)?;
         let control = job_control
             .then(|| state.validate_job_control_result(&payload))
             .transpose()?;

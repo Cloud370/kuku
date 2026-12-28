@@ -49,6 +49,11 @@ async fn stale_execution_or_turn_cannot_decide_dispatch_or_record_cleanup() {
             fixture.run.slot_event("late".into(), SlotEvent::Done(result)),
             Err(Error::ExecutionNotActive(id)) if id == execution
         ));
+        assert!(matches!(
+            fixture.run.cleanup(StopSource::Host).await,
+            Err(Error::ExecutionNotActive(id)) if id == execution
+        ));
+        assert_eq!(fixture.run.batch.queue.len(), 1);
         assert_eq!(fixture.events(), before);
     }
 }

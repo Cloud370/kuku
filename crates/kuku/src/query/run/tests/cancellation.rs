@@ -298,6 +298,30 @@ async fn execution_error_stops_active_tools_and_reports_late_cleanup_faults() {
 }
 
 #[tokio::test]
+async fn a_failure_during_drain_still_settles_the_queued_call_once() {
+    let mut fixture = Fixture::new().await;
+    fixture.queue_command().await;
+    fixture.add_slot("capture", WorkspaceAccess::Exclusive);
+    fixture.finish_slot(
+        "capture",
+        ToolResultEnvelope::output_failure("capture failed", "missing output", "error", false),
+    );
+    let error = fixture.run.cleanup(StopSource::User).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("tool output could not be durably captured")
+    );
+    fixture.run.cleanup(StopSource::User).await.unwrap();
+    let events = fixture.events();
+    let cancelled = events.iter().filter(|event| matches!(
+        &event.payload, EventPayload::ToolResult { tool_call_id, status, structured: Some(value), .. }
+            if tool_call_id == "tool_queued" && status == "cancelled" && value["stop_source"] == "user"
+    )).count();
+    assert_eq!(cancelled, 1);
+}
+
+#[tokio::test]
 async fn output_failure_stops_dispatch_and_drains_peers_before_returning() {
     let mut fixture = Fixture::with_limits(|limits| limits.max_tools_per_agent = 2).await;
     fixture.queue_command().await;
@@ -326,16 +350,29 @@ async fn output_failure_stops_dispatch_and_drains_peers_before_returning() {
     assert!(matches!(result, Err(DriveFailure::Cleanup(error))
         if error.to_string().contains("tool output could not be durably captured")));
     assert!(fixture.run.batch.slots.is_empty());
+    assert!(fixture.run.batch.queue.is_empty());
     let events = fixture.events();
     assert!(!events.iter().any(|event| matches!(
         &event.payload, EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched"
     )));
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::ToolResult {
+                tool_call_id,
+                status,
+                ..
+            } => Some((tool_call_id.as_str(), status.as_str())),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        2,
-        events
-            .iter()
-            .filter(|event| matches!(event.payload, EventPayload::ToolResult { .. }))
-            .count()
+        results,
+        [
+            ("capture", "error"),
+            ("peer", "cancelled"),
+            ("tool_queued", "cancelled"),
+        ]
     );
     assert!(events.iter().any(|event| matches!(
         &event.payload, EventPayload::ToolResult { tool_call_id, status, structured: Some(value), .. }

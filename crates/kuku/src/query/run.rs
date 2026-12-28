@@ -5,7 +5,7 @@ use tokio::sync::watch;
 use crate::StopSource;
 use crate::error::{Error, Result};
 use crate::event::PartialReply;
-use crate::tool::{ToolFaults, ToolResultEnvelope};
+use crate::tool::ToolFaults;
 
 use super::job_slots::SlotProgress;
 use super::types::{
@@ -257,15 +257,16 @@ impl TurnWorker {
         // finish under its current owner and cannot be promoted while draining.
         self.work.flush_runtime_logs();
         self.phase = WorkerPhase::Finished;
-        let result = self.cancel_permission(source);
-        if self.batch.slots.is_empty() {
-            return result;
-        }
-        let drained = self
-            .drive_slots(SlotWait::Drain)
-            .await
-            .map_err(DriveFailure::into_error);
-        result.and(drained)
+        let drained = if self.batch.slots.is_empty() {
+            Ok(())
+        } else {
+            self.drive_slots(SlotWait::Drain)
+                .await
+                .map_err(DriveFailure::into_error)
+        };
+        // A failed slot still leaves undispatched siblings to settle. Only
+        // queue membership proves we can cancel without guessing an outcome.
+        self.cancel_queued(source).and(drained)
     }
 
     pub(crate) async fn reply_permission(&mut self, request_id: &str, allow: bool) -> Result<()> {
@@ -315,22 +316,27 @@ impl TurnWorker {
         Ok(Some((call, request)))
     }
 
-    fn cancel_permission(&mut self, source: StopSource) -> Result<()> {
-        let Some((queued, _)) = self.pending_approval()? else {
+    fn cancel_queued(&mut self, source: StopSource) -> Result<()> {
+        if self.batch.queue.is_empty() {
             return Ok(());
-        };
-        let mut result = ToolResultEnvelope::cancelled("permission request cancelled");
-        result.record_stop(Some(source));
-        super::tool_exec::append_tool_result(
-            &self.work.session,
+        }
+        let permission = self.pending_approval()?.map(|(call, _)| &call.tool_call.id);
+        let calls = self.batch.queue.iter().map(|call| {
+            let reason = if Some(&call.tool_call.id) == permission {
+                "permission request cancelled"
+            } else {
+                "pending action cancelled before dispatch"
+            };
+            (call.tool_call.id.as_str(), reason)
+        });
+        self.work.session.cancel_queued_tools(
             self.work.conversation.as_str(),
             self.work.execution,
             self.work.turn,
-            &queued.tool_call.id,
-            &result,
-            false,
+            source,
+            calls,
         )?;
-        self.batch.queue.pop_front();
+        self.batch.queue.clear();
         Ok(())
     }
 }

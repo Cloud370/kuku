@@ -10,6 +10,7 @@ use crate::Session;
 use crate::event::{EventPayload, ModelStopReason, StoredEvent};
 use crate::provider::chunk::{ProviderChunk, ReceivedChunk};
 use crate::query::types::{ExecSlot, ModelStreamState, ToolKind, WorkspaceAccess};
+use crate::tool::ToolResultEnvelope;
 
 pub(super) struct Fixture {
     pub(super) run: TurnWorker,

@@ -80,9 +80,13 @@ pub(crate) async fn execute(
     let finish = worker
         .drive(host.clone(), execution.clone(), cancelling.as_mut())
         .await;
-    let finish = if let Finish::OversizedReturn(json) = finish {
+    let finish = if let Finish::RetainReturn(json) = finish {
         let max_bytes = execution.limits.result_bytes;
-        let error = format!("script result exceeds {max_bytes} bytes");
+        let error = if json.len() > max_bytes {
+            format!("script result exceeds {max_bytes} bytes")
+        } else {
+            "script result cannot be represented as inline JSON".into()
+        };
         let retained = tokio::select! {
             biased;
             _ = &mut cancelling => return result(Finish::Cancelled, &execution, can_read_output),
@@ -208,7 +212,7 @@ struct HostReply<'a> {
 
 enum Finish {
     Returned(Value),
-    OversizedReturn(String),
+    RetainReturn(String),
     RetainedReturn(OutputReference),
     Failed(String),
     Blocked(String),
@@ -392,7 +396,7 @@ fn vm_finish(result: Result<Result<Value, vm::Failure>, oneshot::error::RecvErro
     match result {
         Ok(Ok(value)) => Finish::Returned(value),
         Ok(Err(vm::Failure::Error(error))) => Finish::Failed(error),
-        Ok(Err(vm::Failure::OversizedReturn(json))) => Finish::OversizedReturn(json),
+        Ok(Err(vm::Failure::RetainReturn(json))) => Finish::RetainReturn(json),
         Ok(Err(vm::Failure::TimedOut)) => Finish::TimedOut,
         Ok(Err(vm::Failure::Stopped)) => Finish::HostStopped,
         Err(_) => Finish::Failed("run_js worker exited before returning a result".into()),
@@ -456,8 +460,8 @@ fn result(
                 Value::Null,
             )
         }
-        Finish::OversizedReturn(_) => {
-            unreachable!("oversized returns are settled before the result")
+        Finish::RetainReturn(_) => {
+            unreachable!("retention is settled before the result")
         }
         Finish::Failed(error) => ToolResultEnvelope::error("run_js failed", error),
         Finish::Blocked(error) => ToolResultEnvelope::blocked("run_js capacity unavailable", error),

@@ -654,9 +654,9 @@ async fn command_output_failure_after_a_side_effect_stops_model_dispatch() {
         let server = MockServer::start_async().await;
         let workspace = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let session = Session::open(options(&server, workspace.path(), data.path()))
-            .await
-            .unwrap();
+        let mut reopen = options(&server, workspace.path(), data.path());
+        let session = Session::open(reopen.clone()).await.unwrap();
+        reopen.session_id = Some(session.id().into());
         std::os::unix::fs::symlink(
             session.events_path().parent().unwrap(),
             workspace.path().join("capture"),
@@ -665,15 +665,19 @@ async fn command_output_failure_after_a_side_effect_stops_model_dispatch() {
         let first = fixture(
             &server,
             |r| tool_count(r) == 0,
-            json!({"tool_calls":[tool("command","run_command",common::shell_args(&format!(
-                "printf ran > ran.txt && {rename} && printf captured"
-            )))]}),
+            json!({"tool_calls":[
+                tool("command","run_command",common::shell_args(&format!(
+                    "printf ran >> ran.txt && {rename} && printf captured"
+                ))),
+                tool("second", "write_file", json!({"path":"second.txt","content":"never"})),
+                tool("third", "write_file", json!({"path":"third.txt","content":"never"}))
+            ]}),
             "tool_calls",
         )
         .await;
         let next = fixture(
             &server,
-            |r| tool_count(r) > 0,
+            |r| tool_count(r) == 3,
             json!({"content":"continued"}),
             "stop",
         )
@@ -709,12 +713,56 @@ async fn command_output_failure_after_a_side_effect_stops_model_dispatch() {
         );
         first.assert_hits_async(1).await;
         next.assert_hits_async(0).await;
-        assert!(session.events(0, 256).unwrap().iter().any(|event| matches!(&event.payload,
+        let events = session.events(0, 256).unwrap();
+        assert!(events.iter().any(|event| matches!(&event.payload,
             EventPayload::ToolResult { tool_call_id, status, summary, structured: Some(value), .. }
                 if tool_call_id == "command" && status == "error" && summary.starts_with(&format!("failed: output {operation}:"))
                     && value["output_persistence_failed"] == true && value["cleanup_incomplete"] == false
                     && value.get("output_id").is_none() && value.get("output_ref").is_none()
         )), "{operation} failure must leave a durable result without an output reference");
+
+        let cancelled: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::ToolResult {
+                    tool_call_id,
+                    status,
+                    model_content,
+                    ..
+                } if status == "cancelled" && model_content.contains("before dispatch") => {
+                    Some(tool_call_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cancelled, ["second", "third"]);
+        drop(session);
+
+        let resumed = Session::open(reopen).await.unwrap();
+        assert!(!resumed.agent("main").unwrap().resume_blocked);
+        resumed.advance("main").unwrap();
+        let done = settled_with_output(&resumed, "main", "continued").await;
+        assert_eq!(done.status, AgentStatus::Idle, "{done:?}");
+        let events = resumed.events(0, 256).unwrap();
+        let dispatched: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched" => {
+                    value["tool_call_id"].as_str()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dispatched, ["command"]);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("ran.txt")).unwrap(),
+            "ran"
+        );
+        assert!(!workspace.path().join("second.txt").exists());
+        assert!(!workspace.path().join("third.txt").exists());
+        first.assert_hits_async(1).await;
+        next.assert_hits_async(1).await;
+        resumed.close().await.unwrap();
     }
 }
 

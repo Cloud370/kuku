@@ -21,7 +21,9 @@ pub use facts::{
     WorkspaceScriptOperation, WorkspaceScriptResultKind,
 };
 pub(crate) use host::{ScriptCall, ScriptExecution, ScriptFuture, ScriptHost};
-pub(crate) use recovery::{append_recovery_evidence, project_recovery_evidence};
+pub(crate) use recovery::{
+    add_process_observations, append_recovery_evidence, project_recovery_evidence,
+};
 pub(crate) use runtime::execute;
 
 const MAX_SCRIPT_ACTIONS: usize = 2048;
@@ -42,7 +44,7 @@ pub struct WorkspaceScriptLimits {
     pub timeout_ms: u64,
     /// Maximum UTF-8 bytes in one script function body.
     pub source_bytes: usize,
-    /// Maximum serialized bytes returned inline. Larger JSON can be retained by the Session.
+    /// Maximum serialized bytes returned inline. The Session can retain larger or deeply nested JSON.
     pub result_bytes: usize,
     /// Maximum serialized bytes in one host request or response.
     pub host_bytes: usize,

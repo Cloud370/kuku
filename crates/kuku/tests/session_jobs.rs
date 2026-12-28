@@ -729,6 +729,54 @@ fn wire_requests(route: &str) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn deep_script_return_survives_job_promotion_and_reopen() {
+    let server = MockServer::start_async().await;
+    let route = "/deep-script-return";
+    let fixture = Fixture::new(&server, route, 80);
+    let command = command_args(false);
+    let code = format!(
+        "await tools.run_command({command}); let v = 1; for (let i = 0; i < 125; i++) v = [v]; return v;"
+    );
+    let (_start, _end) = model_fixture(&server, route, "run_js", json!({"code":code})).await;
+    let session = fixture.open().await;
+    let mut observer = session.observe(0);
+    submit(&session);
+    let (_, receipt) = first_result(&mut observer).await;
+    let id = job_id(&receipt);
+    fixture.release();
+    let job = tokio::time::timeout(TEST_WAIT, session.wait_job(AGENT, id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.status, JobStatus::Completed);
+    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    let mut options = fixture.options.clone();
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    let reopened = Session::open(options).await.unwrap();
+    let job = reopened.job(AGENT, id).unwrap();
+    assert_eq!(job.status, JobStatus::Completed);
+    let facts =
+        WorkspaceScriptFacts::from_structured(&job.result.unwrap().structured.unwrap()).unwrap();
+    assert!(facts.value.is_null());
+    assert_eq!(facts.actions.len(), 1);
+    let output = facts.output_ref.unwrap();
+    assert!(assert_one_completion(&reopened, id).contains(&output.id));
+    let page = reopened
+        .read_agent_output(AGENT, &output.id, &OutputRead::default())
+        .unwrap();
+    let text: String = page
+        .segments
+        .iter()
+        .map(|part| part.text.as_str())
+        .collect();
+    assert_eq!(text, format!("{}1{}", "[".repeat(125), "]".repeat(125)));
+    fixture.assert_launch();
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn same_script_keeps_one_command_capture_across_foreground_and_automatic_job() {
     assert_eq!(10_000, RuntimeLimits::default().job_foreground_wait_ms);
     let server = MockServer::start_async().await;
