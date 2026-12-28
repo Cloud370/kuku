@@ -9,11 +9,12 @@ use crate::tool::ToolResultEnvelope;
 
 use super::common::{
     FileCancellation, FileScope, ScanDeadline, bounded_lines, charge_entry, ensure_active,
-    file_read_error, glob_match, is_default_excluded_dir, is_io_limit, relative_path, resolve_path,
-    verify_directory, workspace_path_blocked,
+    file_read_error, glob_match, is_default_excluded_dir, is_io_limit, optional_positive_usize,
+    plural, relative_path, resolve_path, verify_directory, workspace_path_blocked,
 };
 
 const FIND_FILES_MAX_BYTES: usize = 8_000;
+const LISTING_NOTICE_BYTES: usize = 384;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum EntryKind {
@@ -21,9 +22,21 @@ enum EntryKind {
     File,
 }
 
+fn entry_key(kind: EntryKind, path: &str) -> (EntryKind, usize, &str) {
+    (
+        kind,
+        path.bytes().filter(|byte| *byte == b'/').count(),
+        path,
+    )
+}
+
 #[derive(Default)]
-struct Listing {
+struct Listing<'a> {
+    after: Option<(EntryKind, usize, &'a str)>,
+    limit: usize,
     count: usize,
+    directories: usize,
+    remaining: usize,
     entries_left: usize,
     absolute_paths: bool,
     deadline: ScanDeadline,
@@ -31,25 +44,31 @@ struct Listing {
     first: BinaryHeap<(EntryKind, usize, String)>,
 }
 
-impl Listing {
+impl Listing<'_> {
     fn push(&mut self, path: String, kind: EntryKind) {
-        let depth = path.bytes().filter(|byte| *byte == b'/').count();
         self.count += 1;
-        if self.first_bytes > FIND_FILES_MAX_BYTES
+        self.directories += usize::from(kind == EntryKind::Directory);
+        // Apply the same ordering as the heap without retaining earlier pages.
+        let key = entry_key(kind, &path);
+        if self.after.is_some_and(|after| key <= after) {
+            return;
+        }
+        self.remaining += 1;
+        if (self.first.len() == self.limit || self.first_bytes > FIND_FILES_MAX_BYTES)
             && self
                 .first
                 .peek()
                 .is_some_and(|(tail_kind, tail_depth, tail_path)| {
-                    (kind, depth, path.as_str()) >= (*tail_kind, *tail_depth, tail_path.as_str())
+                    key >= (*tail_kind, *tail_depth, tail_path.as_str())
                 })
         {
             return;
         }
         self.first_bytes += path.len() + 1;
-        self.first.push((kind, depth, path));
+        self.first.push((kind, key.1, path));
         while let Some((_, _, last)) = self.first.peek() {
             let shorter = self.first_bytes - last.len() - 1;
-            if shorter <= FIND_FILES_MAX_BYTES {
+            if self.first.len() <= self.limit && shorter <= FIND_FILES_MAX_BYTES {
                 break;
             }
             self.first_bytes = shorter;
@@ -66,6 +85,27 @@ pub(crate) fn find_files(
 ) -> ToolResultEnvelope {
     let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
     let pattern = args.get("pattern").and_then(Value::as_str);
+    let limit = match optional_positive_usize(args, "limit") {
+        Ok(limit) => limit.unwrap_or(100),
+        Err(result) => return result,
+    };
+    let after = match args.get("after") {
+        None => None,
+        Some(Value::String(path)) if !path.is_empty() => {
+            let kind = if path.ends_with('/') || path.ends_with(std::path::MAIN_SEPARATOR) {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            };
+            Some(entry_key(kind, path))
+        }
+        Some(_) => {
+            return ToolResultEnvelope::error(
+                "failed: invalid after",
+                "after must be a non-empty path from the listing",
+            );
+        }
+    };
     let max_depth = args
         .get("max_depth")
         .and_then(Value::as_u64)
@@ -77,6 +117,8 @@ pub(crate) fn find_files(
     };
 
     let mut listing = Listing {
+        after,
+        limit,
         entries_left: limits.scan_entries,
         absolute_paths: root.external,
         deadline: ScanDeadline::new(limits.scan_timeout_ms),
@@ -103,51 +145,75 @@ pub(crate) fn find_files(
         .into_iter()
         .map(|(_, _, path)| path)
         .collect();
-    let mut visible = bounded_lines(&entries, FIND_FILES_MAX_BYTES);
-    let truncated = visible.len() < entry_count || !scan_complete;
-    let model_content = if truncated {
-        let scope = if max_depth == 0 {
-            "direct entries"
+    let directory_count = listing.directories;
+    let file_count = entry_count - directory_count;
+    let overview = !scan_complete
+        || after.is_some()
+        || limit == 1
+        || entry_count == 0
+        || entries.len() < entry_count
+        || listing.first_bytes > FIND_FILES_MAX_BYTES + 1;
+    let visible = if overview {
+        bounded_lines(&entries, FIND_FILES_MAX_BYTES - LISTING_NOTICE_BYTES)
+    } else {
+        &entries[..]
+    };
+    let page_count = visible.len();
+    let page_truncated = page_count < listing.remaining;
+    let next_after = visible.last().filter(|_| scan_complete && page_truncated);
+    let noun = if entry_count == 1 { "entry" } else { "entries" };
+    let totals = format!(
+        "{entry_count} {noun} ({directory_count} folder{}, {file_count} file{})",
+        plural(directory_count),
+        plural(file_count),
+    );
+    let summary = match budget_reason.as_deref() {
+        Some(reason) => format!("Directory scan incomplete ({reason}). Found {totals} so far."),
+        None => format!("Found {totals}."),
+    };
+    let model_content = if overview {
+        let hint = if !scan_complete {
+            " List a smaller folder with path.".to_owned()
+        } else if let Some(last) = next_after {
+            let cursor = serde_json::to_string(last).expect("serialize a path string");
+            if cursor.len() <= 128 {
+                format!(" Use after={cursor} to continue, or narrow path or pattern.")
+            } else {
+                " Pass the last listed path as after to continue, or narrow path or pattern."
+                    .to_owned()
+            }
+        } else if page_truncated {
+            " Next path exceeds the preview limit. Narrow path or pattern.".to_owned()
         } else {
-            "entries in the search"
+            String::new()
         };
-        let hint = match &budget_reason {
-            None => format!(
-                "Found {entry_count} {scope}. Listing shortened. Narrow the path or pattern."
-            ),
-            Some(reason) => format!(
-                "Directory scan incomplete ({reason}). Found {entry_count} {scope} so far. List a smaller folder with path."
-            ),
-        };
-        visible = bounded_lines(&entries, FIND_FILES_MAX_BYTES - hint.len() - 1);
-        if visible.is_empty() {
-            hint
-        } else if !scan_complete {
-            format!("{hint}\n{}", visible.join("\n"))
-        } else {
-            format!("{}\n{hint}", visible.join("\n"))
+        let mut text = format!("{summary} Showing {page_count}.{hint}");
+        for path in visible {
+            text.push('\n');
+            text.push_str(path);
         }
+        text
     } else {
         visible.join("\n")
-    };
-    let summary = if !scan_complete {
-        format!("Incomplete directory scan with {entry_count} entries found so far")
-    } else if truncated {
-        format!("found {entry_count} entries under {path}, results truncated")
-    } else {
-        format!("found {entry_count} entries under {path}")
     };
     let structured = serde_json::json!({
         "kind": "file_list",
         "path": path,
         "pattern": pattern,
         "entry_count": entry_count,
+        "directory_count": directory_count,
+        "file_count": file_count,
+        "page_count": page_count,
+        "limit": limit,
+        "page_truncated": page_truncated,
+        "has_more": next_after.is_some(),
+        "next_after": next_after,
         "scan_complete": scan_complete,
         "scan_limit": budget_reason,
         "entries": visible,
     });
 
-    if truncated {
+    if !scan_complete || page_truncated {
         ToolResultEnvelope::ok_truncated(summary, model_content, structured)
     } else {
         ToolResultEnvelope::ok(summary, model_content, structured)
@@ -160,7 +226,7 @@ fn collect_entries(
     pattern: Option<&str>,
     max_depth: u32,
     depth: u32,
-    listing: &mut Listing,
+    listing: &mut Listing<'_>,
     cancelled: &FileCancellation<'_>,
 ) -> std::io::Result<()> {
     ensure_active(cancelled)?;
@@ -245,7 +311,7 @@ fn dir_should_traverse(pattern: &str, dir: &str) -> bool {
     wildcard_prefix.starts_with(&dir)
 }
 
-fn push_entry(path: &Path, workspace: &Path, pattern: Option<&str>, listing: &mut Listing) {
+fn push_entry(path: &Path, workspace: &Path, pattern: Option<&str>, listing: &mut Listing<'_>) {
     let Ok(relative) = path.strip_prefix(workspace) else {
         return;
     };
@@ -320,7 +386,11 @@ mod tests {
                 .model_content
                 .contains("List a smaller folder with path")
         );
-        assert_eq!(result.structured.unwrap()["scan_complete"], false);
+        let facts = result.structured.unwrap();
+        assert_eq!(facts["scan_complete"], false);
+        assert_eq!(facts["entry_count"], 1);
+        assert_eq!(facts["page_truncated"], false);
+        assert_eq!(facts["next_after"], Value::Null);
     }
 
     #[test]
@@ -439,24 +509,92 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..180 {
             fs::write(
-                dir.path().join(format!("{i:03}-{}.txt", "a".repeat(64))),
+                dir.path().join(format!("{i:03}-{}.txt", "字".repeat(24))),
                 "",
             )
             .unwrap();
         }
-        let result = find_files(&serde_json::json!({}), dir.path());
+        let result = find_files(&serde_json::json!({"limit":1000}), dir.path());
         assert!(result.truncated);
         assert!(result.model_content.len() <= FIND_FILES_MAX_BYTES);
-        assert!(
-            result.model_content.ends_with(
-                "Found 180 direct entries. Listing shortened. Narrow the path or pattern."
-            )
-        );
+        assert!(result.model_content.starts_with("Found 180 entries"));
+        assert!(result.model_content.contains("narrow path or pattern"));
         let data = result.structured.unwrap();
         assert_eq!(data["entry_count"], 180);
+        assert_eq!(data["scan_complete"], true);
+        assert_eq!(data["page_truncated"], true);
+        assert_eq!(
+            data["next_after"],
+            *data["entries"].as_array().unwrap().last().unwrap()
+        );
         assert_eq!(
             data["entries"].as_array().unwrap().len() + 1,
             result.model_content.lines().count()
         );
+        let next = find_files(
+            &serde_json::json!({"limit":1000,"after":data["next_after"]}),
+            dir.path(),
+        );
+        let facts = next.structured.unwrap();
+        assert_eq!(facts["entry_count"], 180);
+        assert_eq!(facts["next_after"], Value::Null);
+        let first_page = data["page_count"].as_u64().unwrap();
+        assert_eq!(first_page + facts["page_count"].as_u64().unwrap(), 180);
+        assert!(
+            facts["entries"][0]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{first_page:03}-"))
+        );
+    }
+
+    #[test]
+    fn listing_pages_resume_across_directory_depth_and_file_boundaries() {
+        let dir = workspace();
+        fs::create_dir(dir.path().join("docs/nested")).unwrap();
+        let expected = [
+            "docs/",
+            "src/",
+            "docs/nested/",
+            "README.md",
+            "docs/tools.md",
+            "src/main.rs",
+        ];
+        let mut args = serde_json::json!({"max_depth": 2, "limit": 1});
+        for (index, path) in expected.iter().enumerate() {
+            let result = find_files(&args, dir.path());
+            let data = result.structured.unwrap();
+            let more = index + 1 < expected.len();
+            assert_eq!(data["entry_count"], expected.len());
+            assert_eq!(data["directory_count"], 3);
+            assert_eq!(data["file_count"], 3);
+            assert_eq!(data["page_count"], 1);
+            assert_eq!(data["entries"], serde_json::json!([path]));
+            assert_eq!(data["has_more"], more);
+            assert_eq!(result.truncated, more);
+            if more {
+                assert_eq!(data["next_after"], *path);
+                assert!(result.model_content.contains(&format!("after={path:?}")));
+            } else {
+                assert_eq!(data["next_after"], Value::Null);
+            }
+            args["after"] = Value::from(*path);
+        }
+        let end = find_files(&args, dir.path()).structured.unwrap();
+        assert_eq!(end["entry_count"], expected.len());
+        assert_eq!(end["page_count"], 0);
+        assert_eq!(end["next_after"], Value::Null);
+    }
+
+    #[test]
+    fn listing_validates_page_parameters() {
+        let dir = workspace();
+        for args in [
+            serde_json::json!({"limit":0}),
+            serde_json::json!({"after":""}),
+            serde_json::json!({"after":4}),
+        ] {
+            assert_eq!(find_files(&args, dir.path()).status, "error");
+        }
     }
 }

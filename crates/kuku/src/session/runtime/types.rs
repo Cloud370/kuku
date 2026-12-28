@@ -393,6 +393,10 @@ pub struct RuntimeLimits {
     pub max_read_file_bytes: usize,
     /// Maximum bytes in a search page or first retained-output preview.
     pub max_preview_bytes: usize,
+    /// Shared UTF-8 text budget for new tool, Job and delegation results at first admission.
+    /// Required receipts and references may exceed this target. Request limits still apply.
+    #[serde(default = "default_batch_evidence_bytes")]
+    pub max_batch_evidence_bytes: usize,
     /// Maximum transient observations retained for slow subscribers.
     pub observation_capacity: usize,
 }
@@ -429,6 +433,11 @@ impl RuntimeLimits {
         if !(1024..=65_536).contains(&self.max_read_file_bytes) {
             return Err(Error::InvalidArgument(
                 "direct file read byte limit must be 1024..=65536".into(),
+            ));
+        }
+        if !(1024..=16 * 1024 * 1024).contains(&self.max_batch_evidence_bytes) {
+            return Err(Error::InvalidArgument(
+                "batch evidence byte limit must be 1024..=16777216".into(),
             ));
         }
         if self.max_agents == 0
@@ -487,6 +496,7 @@ impl Default for RuntimeLimits {
             max_named_values: default_named_values(),
             max_read_file_bytes: default_read_file_bytes(),
             max_preview_bytes: 8 * 1024,
+            max_batch_evidence_bytes: default_batch_evidence_bytes(),
             observation_capacity: 128,
         }
     }
@@ -494,6 +504,10 @@ impl Default for RuntimeLimits {
 
 fn default_read_file_bytes() -> usize {
     32 * 1024
+}
+
+fn default_batch_evidence_bytes() -> usize {
+    64 * 1024
 }
 
 fn default_provider_retry() -> bool {

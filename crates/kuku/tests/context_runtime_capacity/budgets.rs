@@ -9,7 +9,9 @@ use super::{
 use kuku::context::{CanonicalMessage, MessageBlock};
 use kuku::event::{EventPayload, EventStore};
 use kuku::permission::{AuthorizationDecision, ToolAuthorization, ToolAuthorizer};
-use kuku::{Activation, AgentStatus, Input, InputStatus, NamedValueSource, OutputRead, Session};
+use kuku::{
+    Activation, AgentConfig, AgentStatus, Input, InputStatus, NamedValueSource, OutputRead, Session,
+};
 use serde_json::{Value, json};
 
 const PAGE_BYTES: usize = 8192;
@@ -133,7 +135,17 @@ async fn checkpoint_with_output_ceiling(context_window: u32) {
         })
         .await;
     let session = Session::open(config).await.unwrap();
-    session.create_agent("create", "main", agent()).unwrap();
+    // Keep this generation-ceiling fixture independent of the catalog size.
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                tools: Some(vec![]),
+                ..agent()
+            },
+        )
+        .unwrap();
     session
         .send(Input::new("old", "main", "Retain this fact. ".repeat(3200)))
         .unwrap();
@@ -302,12 +314,14 @@ async fn byte_limit_shortens_only_pending_result_views_and_keeps_their_receipts(
         .unwrap()
         .context_window = Some(100_000);
     config.limits.max_request_bytes = Some(WIRE_LIMIT);
+    // Exercise the transport bound with two intact 32 KiB pages and their metadata.
+    config.limits.max_batch_evidence_bytes = 128 * 1024;
     let session = Session::open(config).await.unwrap();
     let mut agent = agent();
     agent.tools = Some(vec!["read_output".into()]);
     session.create_agent("create", "main", agent).unwrap();
     let original = (0..8).map(page_data).collect::<String>();
-    session
+    let saved = session
         .save_named_value("main", "capture", NamedValueSource::Text(original), false)
         .await
         .unwrap();
@@ -332,6 +346,7 @@ async fn byte_limit_shortens_only_pending_result_views_and_keeps_their_receipts(
                 last_user(&request_body(request))
                     .is_some_and(|text| text.starts_with("Write a checkpoint"))
                     && request.body.as_deref().unwrap().len() <= WIRE_LIMIT
+                    && common::capture_http_request(request)
             });
             then.status(200)
                 .body(response(json!({"content":CHECKPOINT}), "stop"));
@@ -359,9 +374,12 @@ async fn byte_limit_shortens_only_pending_result_views_and_keeps_their_receipts(
     let start = &facts(&events, "runtime.compaction_started", "main")[0];
     assert_eq!("request_byte_budget", start["trigger"]);
     let bodies = common::take_http_requests(&path);
-    let [body] = bodies.as_slice() else {
-        panic!("expected one replacement")
+    let [summary, body] = bodies.as_slice() else {
+        panic!("expected a summary and one replacement")
     };
+    let evidence = checkpoint_evidence(summary);
+    let summary_results = &evidence.last().unwrap().blocks;
+    assert_eq!(summary_results.len(), calls.len());
     assert!(serde_json::to_vec(body).unwrap().len() <= WIRE_LIMIT);
     let [.., assistant, _, _] = body["messages"].as_array().unwrap().as_slice() else {
         panic!("expected a native pair for each result");
@@ -376,25 +394,45 @@ async fn byte_limit_shortens_only_pending_result_views_and_keeps_their_receipts(
             serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(index * 4 * PAGE_BYTES, args["offset"]);
         let marker = format!("middle-page-{:02}", index * 4 + 1);
-        let original = events
+        let (turn, original) = events
             .iter()
             .find_map(|event| match &event.payload {
                 EventPayload::ToolResult {
+                    turn,
                     tool_call_id,
                     model_content,
                     ..
-                } if tool_call_id == id => Some(model_content),
+                } if tool_call_id == id => Some((turn, model_content)),
                 _ => None,
             })
             .unwrap();
         assert!(original.contains(&marker));
         assert!(!preview.contains(&marker));
-        assert!(preview.contains("Middle omitted") && preview.contains(id));
         assert!(preview.contains("read_output") && preview.contains("query_session"));
-        assert!(
-            preview.starts_with(&original[..64])
-                && preview.ends_with(&original[original.len() - 64..])
+        let MessageBlock::ToolResult(summary_result) = &summary_results[index] else {
+            panic!("expected the paired result in the checkpoint evidence");
+        };
+        assert!(summary_result.truncated);
+        assert_eq!(id, summary_result.tool_call_id);
+        assert_eq!(preview, summary_result.model_content);
+        let receipt: Value = serde_json::from_str(preview).unwrap();
+        assert_eq!(receipt["batch_truncated"], true);
+        assert_eq!(receipt["status"], "ok");
+        assert_eq!(
+            receipt["source"],
+            json!({"kind":"tool.result","turn":turn,"tool_call_id":id})
         );
+        let fields = &receipt["fields"];
+        assert_eq!(fields["output_id"], saved.reference.id);
+        assert_eq!(fields["offset"], args["offset"]);
+        assert_eq!(fields["next_offset"], (index + 1) * 4 * PAGE_BYTES);
+        assert_eq!(fields["total_bytes"], 8 * PAGE_BYTES);
+        assert_eq!(fields["has_more"], index == 0);
+        assert_eq!(fields["complete"], true);
+        assert_eq!(fields["capture_truncated"], false);
+        assert_eq!(fields["cleanup_incomplete"], false);
+        assert_eq!(fields["filtered"], false);
+        assert_eq!(fields["lossy_utf8"], false);
     }
 }
 
@@ -646,7 +684,7 @@ async fn overflow_summary_bounds_large_assistant_evidence_and_keeps_the_latest_b
     assert_eq!(2, follow.to_string().matches(TIMING).count());
 }
 
-fn assert_checkpoint_batch(summary: &Value, result: &Value) {
+fn checkpoint_evidence(summary: &Value) -> Vec<CanonicalMessage> {
     let transcript = summary["messages"]
         .as_array()
         .unwrap()
@@ -655,7 +693,11 @@ fn assert_checkpoint_batch(summary: &Value, result: &Value) {
         .find_map(|text| text.split_once("<checkpoint_source>"))
         .and_then(|(_, source)| source.strip_suffix("</checkpoint_source>"))
         .unwrap();
-    let evidence: Vec<CanonicalMessage> = serde_json::from_str(transcript).unwrap();
+    serde_json::from_str(transcript).unwrap()
+}
+
+fn assert_checkpoint_batch(summary: &Value, result: &Value) {
+    let evidence = checkpoint_evidence(summary);
     let [.., assistant, reply] = evidence.as_slice() else {
         panic!("checkpoint source omitted the latest tool batch");
     };
@@ -900,7 +942,10 @@ async fn compaction_summarizes_settled_batches_and_rewind_restores_the_predecess
     for (started, finished) in starts.iter().zip(&completions) {
         assert_eq!(started["request_id"], finished["request_id"]);
         assert_eq!(finished["status"], "completed");
-        assert_eq!(finished["summary"], CHECKPOINT);
+        let summary = finished["summary"].as_str().unwrap();
+        let references = summary.strip_prefix(CHECKPOINT).unwrap();
+        assert!(references.contains(&saved.reference.id));
+        assert!(references.contains(&format!(r#""offset":{}"#, (read_steps - 1) * PAGE_BYTES)));
         assert!(
             finished["before_bytes"].as_u64().unwrap() > finished["after_bytes"].as_u64().unwrap()
         );

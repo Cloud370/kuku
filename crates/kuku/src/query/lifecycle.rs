@@ -24,6 +24,7 @@ enum Stage<'a> {
 // Borrow the bounded startup projection. Only unresolved calls copy arguments
 // or definitions, and no individual approval requires another journal scan.
 struct Call<'a> {
+    wrapped: bool,
     origin: super::batch::Origin,
     id: &'a str,
     request_id: &'a str,
@@ -143,8 +144,14 @@ impl<'a> RecordedBatch<'a> {
                 args,
                 ..
             } if *current == turn && owner == agent => {
+                let (target, args) = crate::tool::registry::action(tool, args);
+                let wrapped = target != tool;
                 if let Some(call) = self.get(tool_call_id) {
-                    if call.request_id != request_id || call.tool != tool || call.args != args {
+                    if call.request_id != request_id
+                        || call.wrapped != wrapped
+                        || call.tool != target
+                        || call.args != args
+                    {
                         return Err(Error::InvalidEventStream(format!(
                             "conflicting tool call {tool_call_id} in turn {turn}"
                         )));
@@ -157,7 +164,8 @@ impl<'a> RecordedBatch<'a> {
                     id: tool_call_id,
                     request_id,
                     index: *index,
-                    tool,
+                    wrapped,
+                    tool: target,
                     args,
                     reviewed_definition: None,
                     preparation: None,
@@ -356,6 +364,7 @@ impl Call<'_> {
             .as_ref()
             .map_or(self.args, |prepared| &prepared.args);
         Ok(QueuedToolCall {
+            wrapped: self.wrapped,
             origin: self.origin,
             reviewed_definition: self.reviewed_definition.map(str::to_owned),
             approval: None,
@@ -399,6 +408,12 @@ impl Call<'_> {
             turn,
             tool_call_id: self.id.into(),
             tool: self.tool.into(),
+            binding: self
+                .preparation
+                .and_then(|data| data.get("binding"))
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?
+                .flatten(),
             risk: risk.clone(),
             summary: summary.clone(),
             candidate: candidate.clone(),

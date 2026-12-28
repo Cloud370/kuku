@@ -63,6 +63,7 @@ mod tests {
         let turn = fixture.run.work.turn;
         let queue = &mut fixture.run.batch.queue;
         queue.push_back(QueuedToolCall {
+            wrapped: false,
             origin: Default::default(),
             tool_call: ToolCall {
                 id: "tool_ordered_read".to_string(),
@@ -76,6 +77,7 @@ mod tests {
             approval: None,
         });
         queue.push_back(QueuedToolCall {
+            wrapped: false,
             origin: Default::default(),
             tool_call: ToolCall {
                 id: "tool_resumed_find".to_string(),
@@ -89,6 +91,7 @@ mod tests {
             approval: None,
         });
         queue[1].approval = Some(Box::new(PermissionRequest {
+            binding: None,
             id: "request_resumed_find".to_string(),
             conversation: crate::conversation::address::ConversationAddress::MAIN,
             turn,

@@ -36,6 +36,8 @@ async fn large_result_group_keeps_native_pairs_and_prefix_across_steps_and_reope
     common::set_test_model(&mut options.config, "openai", "fixture").context_window =
         Some(1_048_576);
     options.limits.max_preview_bytes = 65_536;
+    // Keep all 20 results so this group must span multiple journal records.
+    options.limits.max_batch_evidence_bytes = 2 * 1024 * 1024;
     options.tools.push(Arc::new(LargeResult));
     options.authorizer = Arc::new(Host::default());
     let session = Session::open(options.clone()).await.unwrap();
@@ -61,6 +63,17 @@ async fn large_result_group_keeps_native_pairs_and_prefix_across_steps_and_reope
         .send(Reply::Batch(IDS.map(|id| (id, "report", json!({}))).into()))
         .unwrap();
     let (batch, more) = next(&mut calls, "main").await;
+    assert!(
+        EventStore::replay(session.events_path())
+            .unwrap()
+            .iter()
+            .any(|event| {
+                matches!(&event.payload, EventPayload::Unknown(value)
+            if value["kind"] == "runtime.context_admitted"
+                && value["block_count"] == IDS.len()
+                && value["block_offset"].as_u64().is_some_and(|offset| offset > 0))
+            })
+    );
     let messages = batch.body["messages"].as_array().unwrap();
     let assistant = messages
         .iter()

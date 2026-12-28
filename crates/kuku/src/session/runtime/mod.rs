@@ -202,6 +202,35 @@ impl std::fmt::Debug for Session {
     }
 }
 
+fn page_after<V, T>(
+    map: &BTreeMap<String, V>,
+    after: &str,
+    prefix: &str,
+    limit: usize,
+    row: impl Fn(&V) -> T,
+) -> (Vec<T>, Option<String>) {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let start = if after < prefix {
+        Included(prefix)
+    } else {
+        Excluded(after)
+    };
+    let mut entries = map
+        .range::<str, _>((start, Unbounded))
+        .take_while(|(key, _)| key.starts_with(prefix));
+    let mut last = None;
+    let page = entries
+        .by_ref()
+        .take(limit)
+        .map(|(key, value)| {
+            last = Some(key);
+            row(value)
+        })
+        .collect();
+    let next = entries.next().and(last).cloned();
+    (page, next)
+}
+
 impl Session {
     /// Acquire the session writer and reconstruct committed facts without automatically running agents.
     pub async fn open(options: SessionOptions) -> Result<Self> {
@@ -331,6 +360,18 @@ impl Session {
             .lock()
             .unwrap()
             .read(self.events_path(), address)
+    }
+
+    pub(crate) fn read_workspace_events(
+        &self,
+        agent: &str,
+        cursor: &ContextCursor,
+    ) -> Result<Vec<StoredEvent>> {
+        self.inner
+            .startup
+            .lock()
+            .unwrap()
+            .read_for_workspace(self.events_path(), agent, cursor)
     }
 
     pub(crate) fn persist_skill_catalog(
@@ -855,6 +896,22 @@ impl Session {
     /// Return all retained agents in stable address order.
     pub fn agents(&self) -> Vec<AgentSnapshot> {
         self.inner.state.lock().unwrap().snapshots()
+    }
+
+    // A page of status rows should never clone every Agent's outputs or configuration.
+    pub(crate) fn agent_page<T>(
+        &self,
+        after: &str,
+        limit: usize,
+        row: impl Fn(&AgentSnapshot) -> T,
+    ) -> (Vec<T>, Option<String>) {
+        page_after(
+            &self.inner.state.lock().unwrap().agents,
+            after,
+            "",
+            limit,
+            |agent| row(&agent.snapshot),
+        )
     }
 
     /// Reconstruct retained agent snapshots without opening model or runtime resources.

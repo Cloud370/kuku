@@ -715,7 +715,7 @@ fn executor_edit_targets_observed_occurrence_and_reports_committed_versions() {
     let original = "same\nhidden\nsame\n";
     std::fs::write(dir.path().join("README.md"), original).unwrap();
     let (_, read) = crate::tool::builtin::read_file_for_executor(
-        &serde_json::json!({"path":"README.md","offset":3,"limit":1}),
+        &serde_json::json!({"path":"README.md","start_line":3,"limit":1}),
         FileScope::Unprepared(dir.path()),
         80,
         u64::MAX,

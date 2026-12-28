@@ -144,6 +144,14 @@ async fn output_session(
     session
 }
 
+fn capture_args() -> Value {
+    if cfg!(windows) {
+        common::shell_args("type captured.bin")
+    } else {
+        json!({"program":"cat","args":["captured.bin"]})
+    }
+}
+
 async fn captured(
     server: &MockServer,
     workspace: &Path,
@@ -152,15 +160,10 @@ async fn captured(
     policy: Arc<ReadPolicy>,
 ) -> (Session, String) {
     std::fs::write(workspace.join("captured.bin"), payload).unwrap();
-    let args = if cfg!(windows) {
-        common::shell_args("type captured.bin")
-    } else {
-        json!({"program":"cat","args":["captured.bin"]})
-    };
     let first = fixture(
         server,
         |request| producing(request) && results(request).is_empty(),
-        json!({"tool_calls":[tool("command", "run_command", args)]}),
+        json!({"tool_calls":[tool("command", "run_command", capture_args())]}),
         "tool_calls",
     )
     .await;
@@ -423,10 +426,12 @@ async fn saved_json_hint_uses_the_actual_output_id_within_the_text_limit() {
         let (status, content, _) = stored_result(&session, "command");
         assert_eq!("ok", status);
         assert!(content.contains("likely JSON object"));
-        let selector = json!({"id":id, "stream":"stdout"});
+        let selector = json!({"id":id});
         assert_eq!(
             size < 1024 * 1024,
-            content.contains(&format!("JSON.parse(await tools.output_text({selector}))")),
+            content.contains(&format!(
+                "await (await tools.read_output({selector})).json()"
+            )),
             "{content}"
         );
         assert!(!content.contains("tools.output_lines"));
@@ -465,10 +470,10 @@ async fn model_receives_short_output_and_an_extraction_hint_for_large_output() {
             );
             assert!(content.contains(r#"["id","name"]"#), "{content}");
             assert!(content.contains(&format!("const id = {id:?}")));
-            assert!(content.contains("JSON.parse(line.text)"));
-            assert!(!content.contains("tools.output_text"));
+            assert!(content.contains("JSON.parse(line)"));
+            assert!(!content.contains(".json()"));
             assert!(
-                content.contains(r#"tools.output_lines({id, stream:"stdout"})"#),
+                content.contains("(await tools.read_output({id})).lines()"),
                 "{content}"
             );
             assert!(
@@ -515,8 +520,8 @@ async fn large_delimited_output_gives_an_extraction_hint_and_keeps_the_original_
             "3 {shape} fields in each of the first three nonblank lines"
         )));
         assert!(content.contains(&format!("record-1{separator}active{separator}50")));
-        assert!(content.contains(r#"tools.output_lines({id, stream:"stdout"})"#));
-        assert!(content.contains(&format!("line.text.split({})", json!(separator))));
+        assert!(content.contains("(await tools.read_output({id})).lines()"));
+        assert!(content.contains(&format!("line.split({})", json!(separator))));
         let page = chunk(&session, &id, 0, 8192, None);
         let raw = page
             .segments
@@ -530,7 +535,7 @@ async fn large_delimited_output_gives_an_extraction_hint_and_keeps_the_original_
 }
 
 #[tokio::test]
-async fn direct_and_script_search_share_the_read_output_permission() {
+async fn direct_and_script_search_share_authorization_and_selection() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -649,10 +654,14 @@ async fn direct_and_script_search_share_the_read_output_permission() {
 
     session
         .configure_agent(
-            "select-script-only",
+            "select-read-without-search",
             "main",
             AgentConfig {
-                tools: Some(vec!["run_js".into()]),
+                tools: Some(vec![
+                    "run_js".into(),
+                    "read_output".into(),
+                    "run_command".into(),
+                ]),
                 no_agents: true,
                 ..Default::default()
             },
@@ -660,15 +669,26 @@ async fn direct_and_script_search_share_the_read_output_permission() {
         .unwrap();
     let unavailable = fixture(
         &server,
-        |request| latest_input_contains(request, "check deselected method") && results(request).len() == 5,
-        json!({"tool_calls":[tool("unavailable-search", "search_output", json!({"name":"log","text":"needle"}))]}),
+        |request| {
+            latest_input_contains(request, "check deselected method")
+                && results(request).len() == 5
+                && !body(request)["tools"].to_string().contains("search_output")
+        },
+        json!({"tool_calls":[
+            tool("unavailable-search", "search_output", json!({"name":"log","text":"needle"})),
+            tool("read-only", "run_js", json!({"code":r#"
+                return [typeof tools.read_output, typeof tools.search_output,
+                    tools.methods.some(m => m.name === "search_output")];
+            "#})),
+            tool("without-search", "run_command", capture_args())
+        ]}),
         "tool_calls",
     )
     .await;
     let unavailable_done = fixture(
         &server,
         |request| {
-            latest_input_contains(request, "check deselected method") && results(request).len() == 6
+            latest_input_contains(request, "check deselected method") && results(request).len() == 8
         },
         json!({"content":"search unavailable"}),
         "stop",
@@ -681,12 +701,68 @@ async fn direct_and_script_search_share_the_read_output_permission() {
     let (status, content, _) = stored_result(&session, "unavailable-search");
     assert_eq!("error", status);
     assert_eq!("unknown tool: search_output", content);
+    let (status, content, facts) = stored_result(&session, "read-only");
+    assert_eq!("ok", status, "{content}");
+    assert_eq!(
+        facts.unwrap()["value"],
+        json!(["function", "undefined", false])
+    );
+    let (status, content, _) = stored_result(&session, "without-search");
+    assert_eq!("ok", status, "{content}");
+    assert!(content.contains("read_output"), "{content}");
+    assert!(!content.contains("search_output"), "{content}");
+
+    session
+        .configure_agent(
+            "select-search-without-read",
+            "main",
+            AgentConfig {
+                tools: Some(vec!["run_js".into(), "search_output".into()]),
+                no_agents: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let search_only = fixture(
+        &server,
+        |request| {
+            latest_input_contains(request, "search without reading") && results(request).len() == 8
+        },
+        json!({"tool_calls":[tool("search-only", "run_js", json!({"code":r#"
+            const found = await tools.search_output({name:"log",text:"needle"});
+            return [typeof tools.read_output, found.result.matches];
+        "#}))]}),
+        "tool_calls",
+    )
+    .await;
+    let search_only_done = fixture(
+        &server,
+        |request| {
+            latest_input_contains(request, "search without reading") && results(request).len() == 9
+        },
+        json!({"content":"found both"}),
+        "stop",
+    )
+    .await;
+    session
+        .send(Input::new(
+            "search-reenabled",
+            "main",
+            "search without reading",
+        ))
+        .unwrap();
+    idle(&session).await;
+    let (status, content, facts) = stored_result(&session, "search-only");
+    assert_eq!("ok", status, "{content}");
+    assert_eq!(facts.unwrap()["value"], json!(["undefined", matches]));
     session.close().await.unwrap();
     direct.assert_hits_async(1).await;
     requested.assert_hits_async(1).await;
     done.assert_hits_async(1).await;
     unavailable.assert_hits_async(1).await;
     unavailable_done.assert_hits_async(1).await;
+    search_only.assert_hits_async(1).await;
+    search_only_done.assert_hits_async(1).await;
 }
 
 #[tokio::test]

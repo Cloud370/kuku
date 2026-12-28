@@ -3,13 +3,15 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{ReadBy, ReadRequest};
+use super::{PAGE_NOTICE_BYTES, PREVIEW_BYTES, PREVIEW_LINES, ReadBy, ReadRequest};
 use crate::tool::builtin::common::{
     FILE_BUFFER_BYTES, FILE_SCAN_BYTES, FileCancellation, LimitedReader, StableFile, Utf8Reader,
     format_content_hash, invalid_utf8, valid_utf8_prefix,
 };
 
 const LINE_SAMPLE_BYTES: usize = 256;
+const END_SAMPLE_BYTES: usize = 512;
+const END_SAMPLE_LINES: usize = 4;
 const TAIL_BLOCK_BYTES: usize = 8192;
 
 pub(super) struct Tail {
@@ -75,9 +77,11 @@ pub(super) fn tail(
 }
 
 pub(super) struct ReadView {
+    pub(super) content_limit: usize,
     pub(super) content_hash: String,
     pub(super) raw_text: String,
     pub(super) model_content: String,
+    pub(super) end_sample: String,
     pub(super) start_byte: usize,
     pub(super) size_bytes: usize,
     pub(super) line_count: usize,
@@ -95,6 +99,20 @@ pub(super) fn scan(
 ) -> io::Result<ReadView> {
     let mut file = StableFile::open(path, cancelled)?;
     file.check_size(scan_bytes, FILE_SCAN_BYTES)?;
+    let size = file.size_bytes();
+    let mut suffix = Vec::new();
+    let page_bytes = if request.preview {
+        max_bytes.min(PREVIEW_BYTES - PAGE_NOTICE_BYTES)
+    } else {
+        max_bytes
+    };
+    // Reserve space for a separate end sample only if the input is already
+    // too large to fit. A small file still gets the entire preview budget.
+    let head_bytes = if request.preview && size > PREVIEW_BYTES as u64 {
+        page_bytes.min(PREVIEW_BYTES - PAGE_NOTICE_BYTES - END_SAMPLE_BYTES)
+    } else {
+        page_bytes
+    };
     let mut reader = Utf8Reader::new(LimitedReader::new(
         &mut file,
         &mut scan_bytes,
@@ -102,7 +120,7 @@ pub(super) fn scan(
     ));
     let mut buffer = [0; FILE_BUFFER_BYTES];
     let mut hash = Sha256::new();
-    let mut view = ViewBuilder::new(request, read_by, max_bytes);
+    let mut builder = ViewBuilder::new(request, read_by, head_bytes);
     loop {
         let read = match reader.read(&mut buffer) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -112,17 +130,53 @@ pub(super) fn scan(
             break;
         }
         hash.update(&buffer[..read]);
-        view.push(&buffer[..read])?;
+        builder.push(&buffer[..read])?;
+        if request.preview && (builder.view.truncated || builder.view.total_lines > PREVIEW_LINES) {
+            // Reuse the versioned scan, even across a buffer boundary.
+            let remaining = size.saturating_sub(builder.view.size_bytes as u64);
+            if remaining < END_SAMPLE_BYTES as u64 {
+                let keep = END_SAMPLE_BYTES - remaining as usize - suffix.len();
+                suffix.extend_from_slice(&buffer[read.saturating_sub(keep)..read]);
+            }
+        }
     }
     file.verify(path)?;
-    view.finish(format_content_hash(hash))
+    let mut view = builder.finish(format_content_hash(hash))?;
+    if request.preview && view.total_lines > view.line_count.max(1) + 1 {
+        let available = (page_bytes - view.model_content.len()).min(END_SAMPLE_BYTES);
+        view.end_sample = end_sample(&suffix, &view, available)?;
+    }
+    Ok(view)
+}
+
+// A sample is for orientation only. Keep the numbered page contiguous for
+// next_start_line and edit evidence. Skip the potentially partial first line.
+fn end_sample(bytes: &[u8], view: &ReadView, available: usize) -> io::Result<String> {
+    const HEADER: &str = "\n[End sample. Use start_line to read these lines before editing.]";
+    let Some(first) = memchr::memchr(b'\n', bytes) else {
+        return Ok(String::new());
+    };
+    let text = std::str::from_utf8(&bytes[first + 1..]).map_err(|_| invalid_utf8())?;
+    let max_lines = END_SAMPLE_LINES.min(view.total_lines - view.line_count - 1);
+    let mut sample = String::new();
+    for (index, line) in text.lines().rev().take(max_lines).enumerate() {
+        let number = view.total_lines - index;
+        let row = format!("\n{number}\t{line}");
+        if HEADER.len() + row.len() + sample.len() > available {
+            break;
+        }
+        sample.insert_str(0, &row);
+    }
+    if !sample.is_empty() {
+        sample.insert_str(0, HEADER);
+    }
+    Ok(sample)
 }
 
 struct ViewBuilder {
     read_by: ReadBy,
-    offset: usize,
+    start_line: usize,
     limit: usize,
-    max_bytes: usize,
     line_start: usize,
     line: Vec<u8>,
     view: ReadView,
@@ -132,15 +186,20 @@ impl ViewBuilder {
     fn new(request: &ReadRequest<'_>, read_by: ReadBy, max_bytes: usize) -> Self {
         Self {
             read_by,
-            offset: request.offset,
-            limit: request.limit.unwrap_or(usize::MAX),
-            max_bytes,
+            start_line: request.start_line,
+            limit: if request.preview {
+                PREVIEW_LINES
+            } else {
+                request.limit.unwrap_or(usize::MAX)
+            },
             line_start: 0,
             line: Vec::new(),
             view: ReadView {
+                content_limit: max_bytes,
                 content_hash: String::new(),
                 raw_text: String::new(),
                 model_content: String::new(),
+                end_sample: String::new(),
                 start_byte: 0,
                 size_bytes: 0,
                 line_count: 0,
@@ -162,13 +221,13 @@ impl ViewBuilder {
             let part = &bytes[start..end];
             start = end;
             if self.selects_current_line() && !self.view.truncated {
-                let buffer_limit = self.max_bytes.saturating_add(2);
+                let buffer_limit = self.view.content_limit.saturating_add(2);
                 if self.line.len().saturating_add(part.len()) > buffer_limit {
                     self.view.truncated = true;
                     if matches!(self.read_by, ReadBy::Model)
-                        && self.view.total_lines + 1 == self.offset
+                        && self.view.total_lines + 1 == self.start_line
                     {
-                        let sample_bytes = self.max_bytes.min(LINE_SAMPLE_BYTES);
+                        let sample_bytes = self.view.content_limit.min(LINE_SAMPLE_BYTES);
                         self.line.truncate(sample_bytes);
                         let remaining = sample_bytes - self.line.len();
                         self.line
@@ -188,20 +247,20 @@ impl ViewBuilder {
 
     fn selects_current_line(&self) -> bool {
         (self.view.total_lines + 1)
-            .checked_sub(self.offset)
+            .checked_sub(self.start_line)
             .is_some_and(|index| index < self.limit)
     }
 
     fn finish_line(&mut self) -> io::Result<()> {
         if self.selects_current_line() {
-            if self.view.total_lines + 1 == self.offset {
+            if self.view.total_lines + 1 == self.start_line {
                 self.view.start_byte = self.line_start;
             }
             if !self.view.truncated {
                 self.append_line()?;
             }
             if self.view.truncated
-                && self.view.total_lines + 1 == self.offset
+                && self.view.total_lines + 1 == self.start_line
                 && matches!(self.read_by, ReadBy::Model)
             {
                 self.sample_line()?;
@@ -216,8 +275,8 @@ impl ViewBuilder {
     fn sample_line(&mut self) -> io::Result<()> {
         use std::fmt::Write;
 
-        let number = self.offset.to_string();
-        let max_prefix = (self.max_bytes - number.len() - 1).min(LINE_SAMPLE_BYTES);
+        let number = self.start_line.to_string();
+        let max_prefix = (self.view.content_limit - number.len() - 1).min(LINE_SAMPLE_BYTES);
         let bytes = &self.line[..self.line.len().min(max_prefix)];
         let prefix = &bytes[..valid_utf8_prefix(bytes)?];
         let line = std::str::from_utf8(prefix).map_err(|_| invalid_utf8())?;
@@ -233,7 +292,7 @@ impl ViewBuilder {
             .unwrap_or(raw);
         match self.read_by {
             ReadBy::Executor
-                if self.view.raw_text.len().saturating_add(raw.len()) > self.max_bytes =>
+                if self.view.raw_text.len().saturating_add(raw.len()) > self.view.content_limit =>
             {
                 self.view.truncated = true;
                 return Ok(());
@@ -243,7 +302,9 @@ impl ViewBuilder {
                 let number = (self.view.total_lines + 1).to_string();
                 let content = &mut self.view.model_content;
                 let separator = usize::from(!content.is_empty());
-                if content.len() + separator + number.len() + 1 + line.len() > self.max_bytes {
+                if content.len() + separator + number.len() + 1 + line.len()
+                    > self.view.content_limit
+                {
                     self.view.truncated = true;
                     return Ok(());
                 }
@@ -264,7 +325,7 @@ impl ViewBuilder {
         if self.line_start < self.view.size_bytes {
             self.finish_line()?;
         }
-        if self.offset > self.view.total_lines {
+        if self.start_line > self.view.total_lines {
             self.view.start_byte = self.view.size_bytes;
         }
         self.view.content_hash = hash;

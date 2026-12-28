@@ -46,6 +46,9 @@ pub struct PermissionRequest {
     pub turn: u64,
     pub tool_call_id: String,
     pub tool: String,
+    /// Destination of a remote action requiring approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::McpBinding>,
     pub risk: String,
     pub summary: String,
     pub candidate: String,
@@ -346,7 +349,8 @@ impl TurnState {
 #[derive(Debug)]
 pub(crate) struct ResolvedRuntime {
     pub(crate) config: ResolvedProvider,
-    pub(crate) registry: Vec<ToolDefinition>,
+    pub(crate) registry: Arc<[ToolDefinition]>,
+    pub(crate) directory: Option<crate::context::CanonicalMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -359,6 +363,7 @@ pub(super) struct ToolCall {
 
 #[derive(Debug, Clone)]
 pub(super) struct QueuedToolCall {
+    pub(super) wrapped: bool,
     pub(super) origin: super::batch::Origin,
     pub(super) tool_call: ToolCall,
     pub(super) display_summary: String,
@@ -370,6 +375,7 @@ pub(super) struct QueuedToolCall {
 impl QueuedToolCall {
     pub(super) fn new(tool_call: ToolCall, display_summary: String) -> Self {
         Self {
+            wrapped: false,
             origin: super::batch::Origin::Model,
             tool_call,
             display_summary,

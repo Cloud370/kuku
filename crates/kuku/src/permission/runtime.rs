@@ -32,6 +32,8 @@ pub struct ToolAuthorization {
     pub tool_call_id: String,
     /// Actual tool definition bound to the prepared step.
     pub tool: ToolSchema,
+    /// Exact remote destination for an MCP action, including the account scope.
+    pub binding: Option<crate::McpBinding>,
     /// Final arguments after any approved preprocessing.
     pub args: serde_json::Value,
     /// Actual directory used to perform the action.

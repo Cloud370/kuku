@@ -208,6 +208,30 @@ mod tests {
     use super::{PromptCatalog, builtin_prompt_catalog};
 
     #[test]
+    fn built_in_prompt_prose_and_examples_use_english() {
+        let catalog = builtin_prompt_catalog();
+        let assets = std::iter::once(&catalog.system)
+            .chain(catalog.blocks.values())
+            .chain(catalog.agents.values())
+            .chain(catalog.memory.values())
+            .chain(catalog.runtime.values())
+            .chain(catalog.tools.values());
+        // Check shipped templates only. Rendered values and host overrides can use any language.
+        for asset in assets {
+            if let Some(letter) = asset
+                .text
+                .chars()
+                .find(|c| c.is_alphabetic() && !c.is_ascii())
+            {
+                panic!(
+                    "{} contains {letter:?}; write built-in prompts in English",
+                    asset.path
+                );
+            }
+        }
+    }
+
+    #[test]
     fn loads_required_sdk_core_prompt_assets() {
         let catalog = builtin_prompt_catalog();
 

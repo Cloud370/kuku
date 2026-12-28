@@ -29,18 +29,7 @@ pub(super) fn register_tools(options: &SessionOptions) -> Result<BTreeMap<String
     let mut tools = BTreeMap::new();
     for adapter in &options.tools {
         let spec = adapter.definition();
-        if spec.name.is_empty()
-            || spec.name.len() > 128
-            || !spec
-                .name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-            || spec.description.len() > 16_384
-            || !spec.input_schema.is_object()
-            || crate::util::json::write_bounded_json(&spec.input_schema, 65_536, std::io::sink())
-                .is_err()
-            || !(1024..=65_536).contains(&spec.max_result_bytes)
-        {
+        if !spec.valid() {
             return Err(Error::InvalidArgument(format!(
                 "invalid host tool definition '{}'",
                 spec.name
@@ -55,6 +44,7 @@ pub(super) fn register_tools(options: &SessionOptions) -> Result<BTreeMap<String
         tools.insert(
             spec.name.clone(),
             RegisteredTool {
+                fingerprint: crate::util::json::fingerprint(&spec)?,
                 spec,
                 adapter: adapter.clone(),
             },
@@ -190,6 +180,13 @@ impl Session {
                 self.inner
                     .tool_adapters
                     .values()
+                    // Skip unselected external schemas before cloning their JSON trees.
+                    .filter(|tool| {
+                        config
+                            .tools
+                            .as_ref()
+                            .is_none_or(|names| names.contains(&tool.spec.name))
+                    })
                     .map(|tool| tool.spec.definition()),
             )
             .filter(|tool| !disabled_collaboration_tool(tool.name.as_str()))
@@ -226,6 +223,7 @@ impl Session {
         if address != "main" || !self.inner.options.allow_memory_writes {
             selected_tools.retain(|tool| tool.name != "update_memory");
         }
+        crate::query::discovery::install(self, &mut selected_tools);
         crate::tool::run_js::describe_selected_tools(
             &mut selected_tools,
             self.inner.options.managed_cli.as_deref(),
@@ -271,7 +269,7 @@ impl Session {
             ));
         }
         if config.tools.as_ref().is_some_and(|tools| {
-            tools.len() > 128 || tools.iter().any(|name| name.is_empty() || name.len() > 128)
+            tools.len() > 128 || tools.iter().any(|name| name.is_empty() || name.len() > 200)
         }) {
             return Err(Error::InvalidArgument(
                 "tool selection exceeds its supported bounds".into(),

@@ -1,4 +1,6 @@
 mod command_output;
+mod js_file_stream;
+mod js_readers;
 mod timers;
 
 use std::future::Future;
@@ -32,14 +34,13 @@ where
         self.operations
             .iter()
             .map(|operation| ToolDefinition {
-                name: operation.name().into(),
+                name: operation.tool_name().into(),
                 description: "test operation".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {"limit": {"default": 65536}},
                 }),
                 read_only: true,
-                max_result_chars: 4096,
                 risk: "read".into(),
             })
             .collect()
@@ -180,18 +181,23 @@ async fn script_runtime_errors_locate_submitted_code_and_preserve_awaited_action
             None,
         ),
         (
-            "const selector = {id:'capture',stream:'other'};\nreturn await tools.output_text(selector);",
-            "output_text requires id or name and an optional stdout or stderr stream",
+            "const out = await tools.read_output({id:'capture'});\nreturn await out.text('other');",
+            "expected stdout or stderr",
             "script line 2, column ",
-            0,
+            1,
             None,
         ),
     ] {
         let host = TestHost {
             operations: vec![ScriptOperation::ReadFile, ScriptOperation::ReadOutput],
             callback: |call: ScriptCall, _| async move {
-                assert_eq!(ScriptOperation::ReadFile, call.op);
-                ToolResultEnvelope::ok("read", "read", json!({"raw_text":"hello"}))
+                match call.op {
+                    ScriptOperation::ReadFile => {
+                        ToolResultEnvelope::ok("read", "read", json!({"raw_text":"hello"}))
+                    }
+                    ScriptOperation::ReadOutput => command_output::output_page(0, 0, &[]),
+                    _ => panic!("unexpected host call"),
+                }
             },
         };
         let output = run(code, host, WorkspaceScriptLimits::default()).await;
@@ -338,7 +344,7 @@ async fn named_value_methods_forward_direct_tool_arguments() {
         TestHost {
             operations: vec![ScriptOperation::SaveValue, ScriptOperation::ListValues],
             callback: |call: ScriptCall, _| async move {
-                ToolResultEnvelope::ok(call.op.name(), "", call.args)
+                ToolResultEnvelope::ok(call.op.tool_name(), "", call.args)
             },
         },
         WorkspaceScriptLimits::default(),
@@ -369,7 +375,7 @@ async fn named_value_methods_forward_direct_tool_arguments() {
         facts
             .actions
             .iter()
-            .map(|action| action.tool)
+            .map(|action| action.tool.clone())
             .collect::<Vec<_>>()
             .as_slice()
     );

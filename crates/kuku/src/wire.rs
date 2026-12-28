@@ -76,16 +76,22 @@ pub fn to_wire(event: &UiEvent) -> Option<serde_json::Value> {
             }
             Some(val)
         }
-        UiEvent::PermissionRequested { request } => Some(json!({
-            "type": "permission",
-            "id": request.id,
-            "tool_call_id": request.tool_call_id,
-            "tool": request.tool,
-            "risk": request.risk,
-            "summary": request.summary,
-            "candidate": request.candidate,
-            "source": request.source,
-        })),
+        UiEvent::PermissionRequested { request } => {
+            let mut wire = json!({
+                "type": "permission",
+                "id": request.id,
+                "tool_call_id": request.tool_call_id,
+                "tool": request.tool,
+                "risk": request.risk,
+                "summary": request.summary,
+                "candidate": request.candidate,
+                "source": request.source,
+            });
+            if let Some(binding) = &request.binding {
+                wire["binding"] = json!(binding);
+            }
+            Some(wire)
+        }
         UiEvent::Done { output } => Some(json!({
             "type": "done",
             "session_id": output.session_id,
@@ -230,6 +236,7 @@ mod tests {
     fn permission_wire_format() {
         let event = UiEvent::PermissionRequested {
             request: PermissionRequest {
+                binding: None,
                 id: "req_1".to_string(),
                 conversation: crate::conversation::address::ConversationAddress::MAIN,
                 turn: 1,

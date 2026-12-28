@@ -416,7 +416,7 @@ async fn cargo_rule_retains_assertions_and_the_original_output() {
             &outputs,
             "cargo-test",
             OutputLimits::default(),
-            ModelOutputAccess::Script,
+            ModelOutputAccess::Script { search: true },
         ),
     )
     .await;

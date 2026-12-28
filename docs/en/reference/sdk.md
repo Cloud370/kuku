@@ -162,11 +162,13 @@ impl Harness for ReadOnly {
 }
 ```
 
-Each proposal exposes `id`, `name`, original `arguments` and the selected tool definition's `read_only` flag. Unknown tools count as false. A read followed by a write declines **both** before preparation, authorization or dispatch. Each proposal remains inspectable with its own `blocked` result. An all-read batch proceeds to [per-action authorization](../how-it-works/permissions.md), where the host can still deny a read. The default `review` submits the batch. [Public Harness tests](../../../crates/kuku/tests/session_harness.rs)
+Each `ProposedCall` exposes `id`, `name`, `arguments` and `read_only` (false for unknown tools). For a valid `call_tool`, review sees the target name, inner arguments and target access under the original ID. The [journal](events.md#trace-a-tool-call) preserves the model’s proposal.
+
+For a read followed by a write, the example declines **both** before preparation, authorization or dispatch. Each proposal remains inspectable with its own `blocked` result. An all-read batch proceeds to [per-action authorization](../how-it-works/permissions.md), where the host can still deny a read. The default `review` submits the batch. [Public Harness tests](../../../crates/kuku/tests/session_harness.rs)
 
 ## Resume an approval
 
-For a waiting input, inspect `session.pending_permissions()`. Match the original Agent (`conversation`), `turn` and the exact `id` chosen by the reviewer. Show the prepared action before requesting the decision. Pass a fresh command ID for each decision and reuse it only to retry that same reply.
+For a waiting input, inspect `session.pending_permissions()`. Match the original Agent (`conversation`), `turn` and the exact `id` chosen by the reviewer. Show `tool`, `arguments`, `workspace` and any `binding` before requesting the decision. Pass a fresh command ID for each decision and reuse it only to retry that same reply.
 
 ```rust
 async fn respond(
@@ -181,7 +183,7 @@ async fn respond(
 }
 ```
 
-Use this example for a pending approval, including one restored after reopening. The same Turn may ask about another call later.
+This works for a top-level request restored after reopening. For [actions inside a script](../how-it-works/permissions.md#run_js-and-background-jobs), check pending requests while the script or Job is running. The same Turn can ask more than once.
 
 If the response was lost, check `reply_permission_receipt` first. Repeating a saved decision returns its receipt without starting a worker. If execution never resumed, check [recovery and side effects](../how-it-works/permissions.md#recovery-and-side-effects) and call `advance` when the Agent can continue.
 
@@ -264,9 +266,71 @@ A `ModelAdapter` receives the frozen `ModelRequest`: selected connection, protoc
 
 Tool call IDs must be unique across all model steps within one Agent Turn, including after resumption. A separate Agent or Turn may reuse an ID.
 
-A `ToolAdapter` supplies an immutable `ToolSpec` at open and executes the final `ToolAuthorization` with a `ToolCancellation` signal. Built-in names cannot be replaced. Presets and `AgentConfig.tools` select from the combined available definitions. Every invocation passes the existing host authorizer and durable preparation/dispatch boundary. Declared writes and external actions join the Agent’s ordered workspace action group; declared reads stay outside that group and may overlap other tools. The tool must clean up owned work before returning, including after cancellation; the SDK waits for that return. A known incomplete cleanup is returned as `ToolOutput.cleanup_incomplete` and makes `cancel` or `close` fail.
+### Register a tool
 
-Tool content uses the command output format and public `read_output` fallback. The first model view includes a complete reference and truncation flags and is bounded by `ToolSpec.max_result_bytes` and the runtime preview limit. Oversized structured data is retained in that output instead of the journal. Returned buffers are allocated by the host adapter; the SDK's retained capture and model view have separate limits.
+To try this in the [first program](#first-request), run `cargo add serde_json` and add this adapter at module scope.
+
+```rust
+use kuku::{AdapterFuture, ToolAccess, ToolAdapter, ToolCancellation, ToolOutput, ToolSpec};
+use kuku::permission::ToolAuthorization;
+
+#[derive(Debug)]
+struct AppVersion;
+
+impl ToolAdapter for AppVersion {
+    fn definition(&self) -> ToolSpec {
+        ToolSpec::new(
+            "app_version", "Read the host application version",
+            serde_json::json!({"type":"object","additionalProperties":false}),
+            ToolAccess::Read,
+        ).deferred(true).scriptable(true)
+    }
+
+    fn execute(&self, _: ToolAuthorization, _: ToolCancellation) -> AdapterFuture<'_, ToolOutput> {
+        Box::pin(async { Ok(ToolOutput::success(env!("CARGO_PKG_VERSION"))) })
+    }
+}
+```
+
+Make `options` mutable and insert `options.tools.push(std::sync::Arc::new(AppVersion));` before `Session::open`. In `run`, set `tools: Some(vec!["app_version".into(), "run_js".into()])` and ask “What version of the host app is running?”
+
+- `deferred(true)` lets the model look up the schema and call the tool without JavaScript. Names containing a dot or longer than 64 bytes always use discovery.
+- `scriptable(true)` also lets a selected `run_js` call the tool. Both options default to false on `ToolSpec::new`. Select the target by exact name. Kuku adds `tool_search` for either option and `call_tool` for deferred tools. Leave those helpers out of `AgentConfig.tools`. Inspect `session.agent_selection("main")?.tools` for the full selection, including deferred definitions. [Model calls and script syntax](tools.md#find-and-call-a-tool)
+- Keep `definition()` local and stable. Kuku checks it again before execution. Validate business rules and the full schema in your adapter. Kuku checks object arguments and common constraints, with limits of 32 nesting levels and 65,536 checks. It leaves references, patterns and composite schemas to the adapter.
+- Declare actual effects. Top-level `ToolAccess::Read` calls can overlap other tools. `Write` and `Execute` run in order with the Agent’s workspace changes. For long operations, listen for `cancellation.cancelled()`, clean up owned work before returning and set `ToolOutput.cleanup_incomplete` if cleanup failed. Set `ToolOutput.outcome_unknown` separately if the effect could not be confirmed.
+
+**Registration limits.** Supply up to 128 adapters per Session and up to 128 names in an explicit Agent selection. Names are case-sensitive. Host names use 1–128 ASCII letters, digits, underscores, hyphens or dots. Kuku rejects duplicates, built-in names, the `mcp__` prefix and the following reserved names.
+
+```text
+tool_search call_tool methods output_chunks output_lines create_output append_output finish_output
+__proto__ then constructor prototype
+```
+
+Descriptions allow 16 KiB and the JSON schema object allows 64 KiB. `ToolSpec.max_result_bytes` defaults to 16 KiB and accepts 1–64 KiB. The smaller of this and `max_preview_bytes` bounds the initial tool preview. Large structured results go into retained output. Select `read_output` to let the Agent follow the reference.
+
+### Connect an MCP stdio server
+
+Use a [trusted local server](../how-it-works/permissions.md#mcp-servers) that supports MCP tools over stdio (protocol `2025-11-25`). To try the [offline test server](../../../crates/kuku/tests/mcp_stdio/server.py), install Python 3 and replace the checkout path below. In the first program, make `options` mutable and insert this before `Session::open`.
+
+```rust
+let script = "/path/to/kuku/crates/kuku/tests/mcp_stdio/server.py";
+let python = if cfg!(windows) { "python" } else { "python3" };
+let server = kuku::mcp::StdioServer::new(
+    "repo", "team-a", python, ["-I", "-u", script, "normal", "demo"], &options.workspace,
+).env("MCP_FIXTURE", "test-env-secret");
+options.tools.extend(server.tools().await?);
+```
+
+In `run`, set `tools: Some(vec!["mcp__repo__Second.echo".into()])` and ask “Call Second.echo with operation structured.” The [test fixture](../../../crates/kuku/tests/mcp_stdio.rs) expects the literal value above and writes marker files in the working directory.
+
+For your own server, substitute its key, account label, executable, arguments and environment. Inspect `tool.definition().name` on each returned adapter for the exact name to select. All discovered tools default to deferred and scriptable. Add `run_js` to use them in scripts.
+
+- `tools().await` starts the process and lists its tools. The working directory must match the Agent’s workspace. The child inherits only `PATH`, `HOME`, `USERPROFILE`, `SYSTEMROOT`, `TEMP`, `TMP`, `TMPDIR` and `LANG` when set. Add server-specific variables with `.env(key, value)`.
+- One connection runs calls serially. Discovery allows 64 pages and 128 tools, with a 1 MiB limit per message. Invalid, duplicate or incomplete catalogs fail discovery. `.timeout(duration)` sets the discovery deadline and each call’s deadline including queue time. The default is 30 seconds. Choose a positive duration up to one day. Cleanup has a separate grace period.
+- Text blocks become `ToolOutput.content`. Object-valued `structuredContent` becomes `ToolOutput.data`. Non-text blocks are marked as omitted. Tool errors and JSON-RPC errors return error status.
+- Dropping all adapters closes the connection. After a disconnect, a catalog change notice or an interrupted in-flight call, discover again and supply fresh adapters on reopen. Kuku never automatically replays the call.
+
+For your own transport, `spec.mcp(server, tool, scope)` sets the public name to `mcp__<server>__<tool>`, stores a `kuku::McpBinding` and enables both options. Your adapter still implements execution. The server key allows 1–64 ASCII letters, digits, hyphens or underscores, with no `__` or trailing underscore. The original tool name allows 1–128 of those characters plus dots. Use distinct server keys for accounts exposing the same tool. The [account scope](../how-it-works/permissions.md#mcp-servers) must be nonblank, at most 256 bytes and free of control characters.
 
 ## Workspace execution
 
@@ -282,7 +346,7 @@ Use `RuntimeLimits.max_command_memory_bytes` to set an OS memory ceiling for dir
 
 A `run_js` result has `kind: "workspace_script_result"`. Decode it with `kuku::WorkspaceScriptFacts::from_structured`. The result contains the script's inline return `value` and its observed host `actions`. When the complete JSON is retained separately, `value` is null and `output_ref` locates it. Each action records its ID, tool, status, summary, truncation, and bounded result. An `unknown` action status means the host could not confirm its final outcome. At the script level, `timed_out`, `cleanup_incomplete`, and `not_dispatched` help reconcile partial work, including after a script fails. See [script methods](tools.md#javascript-tool-composition).
 
-For the journal's nested dispatch and outcome facts, decode `workspace.action` events with `kuku::execution::WorkspaceActionReceipt::from_event`. Correlate by `action_id` within the parent `tool_call_id`. A dispatch record without a matching outcome leaves the effect unknown.
+Decode [nested dispatch and outcome records](events.md#trace-a-tool-call) with `kuku::execution::WorkspaceActionReceipt::from_event`. Match `kuku::WorkspaceScriptOperation::External(name)` for host and MCP calls or `ToolSearch` for discovery in the script’s action list. Use `action.tool.tool_name()` for the exact spelling. The display label `action.tool.name()` groups all external actions under `external`.
 
 `kuku::execution::FileMutationFacts` describes a write, exact edit, or removal. The facts include the path, observed before and after hashes where available, byte counts, and `commit_state`. A `published_unconfirmed` state means the file change occurred and final persistence could not be confirmed. Inspect the file before retrying.
 
@@ -290,9 +354,22 @@ For the journal's nested dispatch and outcome facts, decode `workspace.action` e
 
 ## Named values
 
-Call `Session::save_named_value(agent, name, source, replace).await` with a `kuku::session::NamedValueSource` of `Text`, `Json`, `Bytes`, or `Output`. `Output` binds an existing capture by ID without copying it. `Session::named_value` resolves one name. `Session::named_values` lists its Agent's bindings without reading payloads. For a closed Session, `Session::read_named_values(events_path, agent)` returns the same metadata without opening a writer.
+Keep instructions in `Input.text`. A direct input over `RuntimeLimits.max_input_bytes` fails. For a large file, pass an authorized, readable `std::fs::File` to `Session::save_named_file` and send the snapshot by reference. In the first program, create `main` with `tools: Some(vec!["read_output".into()])` and replace the greeting submission with the following.
 
-Use `Session::read_agent_output(agent, output_id, &OutputRead)` to enforce the Agent's output access, and `Session::read_saved_agent_output` for the equivalent read from a closed Session. Submit resolved `OutputReference` values with `Session::send_with_values` or `Session::send_configured_with_values` to bind them to the input. [Naming and sharing semantics](tools.md#named-session-values)
+```rust
+let file = std::fs::File::open("build.log")?;
+let saved = session.save_named_file("main", "build_log", file, false).await?;
+let input = Input::new("inspect-log", "main", "Find the first error in the attached log.");
+let receipt = session.send_with_values(input, &[saved.reference])?;
+```
+
+`save_named_file` streams a regular file from byte zero, regardless of the handle’s current position. Keep it stable until the call returns. The snapshot and its framing must fit both `max_output_bytes` and the remaining `max_retained_output_bytes`. A failed read or reservation leaves the old binding intact. The Agent receives a reference without the source path or inline file contents.
+
+For a long paste, use `session.save_named_value("main", "paste", kuku::NamedValueSource::Text(text), false).await?` and send its `reference` the same way. Other sources are `Json`, `Bytes` and `Output(id)`. The last binds an existing capture without copying it. Pass `true` as the last argument to replace a binding. [Naming and sharing](tools.md#named-session-values)
+
+- Pass up to eight distinct, whole `OutputReference` values. Kuku checks the sending Agent’s access for `InputSource::Agent(address)`, otherwise the recipient’s. A recipient gets access by ID. Replacing the binding later cannot redirect the delivery.
+- Use `send_configured_with_values(input, config, &values)` with a nonempty input correlation to commit configuration too. Verify a retry with `input_receipt_with_values(&input, &values)`.
+- Use `named_value`, `named_values` or offline `Session::read_named_values(events_path, agent)` for metadata. Use `read_agent_output(agent, output_id, &OutputRead)` or offline `Session::read_saved_agent_output` for the bytes. [What survives a journal-only restore](events.md#input-sources)
 
 Use `Session::send_edited(input, values, event_id)` to rewind to a visible user message and submit its replacement in one durable operation. Reusing the same command ID with the same replacement and original event returns the original receipt.
 
@@ -330,9 +407,11 @@ Native file I/O has a 30-second deadline to start. A started file operation has 
 | `text_bytes` | 8 MiB | Edit source and replacement text or a full write payload |
 | `context_file_bytes` | 256 KiB | Each memory or project instruction file |
 
-The default limits allow 64 Agents, 128 pending inputs per Agent, 65,536 input bytes, four simultaneous model streams, eight tools per Agent, 8 MiB per retained output, an 8 KiB first preview, and 128 transient observations. Set `RuntimeLimits::max_request_bytes` to cap serialized requests when the host needs a transport limit. Output previews require at least 1 KiB for a complete reference and flags.
+The default limits allow 64 Agents, 128 pending inputs per Agent, 65,536 input bytes, four simultaneous model streams, eight simultaneous tool calls per Agent Step, 8 MiB per retained output, an 8 KiB first preview, and 128 transient observations. Set `RuntimeLimits::max_request_bytes` to cap serialized requests when the host needs a transport limit. Output previews require at least 1 KiB for a complete reference and flags.
 
-`RuntimeLimits.max_read_file_bytes` sets the byte budget for [direct model-facing file reads](tools.md#notes-by-tool), independently of `max_preview_bytes`, which still governs search pages and retained-output previews.
+`RuntimeLimits.max_read_file_bytes` sets the byte budget for [direct model-facing file reads](tools.md#files-and-skills), independently of `max_preview_bytes`, which still governs search pages and retained-output previews.
+
+`RuntimeLimits.max_batch_evidence_bytes` sets a shared UTF-8 text budget for new tool results, Job deliveries and delegation replies entering model context together. It defaults to 64 KiB and accepts 1 KiB–16 MiB. Kuku reserves receipts and references first, then shares space among previews regardless of completion order. Required details can exceed the target. Explicit user instructions stay intact. The [admitted view](events.md#counting-large-tool-results) stays fixed across retries and reopen. Request limits still apply.
 
 `RuntimeLimits.max_requests_per_open` optionally caps total attempts across all Agent Turns and resets on reopen. `RuntimeLimits.max_output_tokens_per_request` optionally sets a host-wide ceiling on each response. Both default to `None`. An explicit Agent output setting overrides the configured model setting. The host ceiling applies to every Agent. In Rust, `ModelConfig.max_output_tokens`, `AgentSelection.max_output_tokens`, and `ModelSelection.max_output_tokens` are `Option<u32>`. An absent effective value delegates to the provider on protocols that allow it. The preparation record contains the value used for that request. `session_task --max-output-tokens N` sets both the host ceiling and the primary Agent's setting. [Model settings](config.md#model-settings)
 

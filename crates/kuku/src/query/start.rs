@@ -282,10 +282,11 @@ fn resumed_tools(
                 request_id,
                 tool_call_id,
                 tool,
+                args,
                 ..
             } if *event_turn == turn && owner == conversation.as_str() => {
                 if tool_call_ids.insert(tool_call_id.clone()) {
-                    calls.push((tool_call_id, tool));
+                    calls.push((tool_call_id, crate::tool::registry::action(tool, args).0));
                     request_ids.insert(request_id.as_str());
                 }
             }
@@ -319,8 +320,8 @@ fn resumed_tools(
             summary.total_calls += 1;
             summary.errors += u64::from(*status == "error");
             summary.denied += u64::from(denied.contains(id));
-            if !summary.names.contains(name) {
-                summary.names.push(name.clone());
+            if !summary.names.iter().any(|seen| seen == name) {
+                summary.names.push(name.to_owned());
             }
         }
     }

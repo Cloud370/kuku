@@ -228,7 +228,7 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 
 The CLI enables [Agent Memory writes](../how-it-works/memory.md) for `main` by default. File and stdin prompts are passed as text, including newlines. Use a positional prompt for explicit [Skill invocation](../guides/use-skills.md#use-skills-during-a-run).
 
-With `--stream-json`, match `tool_call` and `tool_result` lines by `conversation` and `tool_call_id` within a Turn. The result's `output` carries the [journal's `model_content`](tools.md#tool-result-envelope) when available. Tool-specific details appear in `structured`.
+With `--stream-json`, match `tool_call` and `tool_result` lines by `conversation` and `tool_call_id` within a Turn. The result's `output` carries the [journal's `model_content`](tools.md#reading-a-tool-result) when available. Tool-specific details appear in `structured`.
 
 The final JSON object has `type: "session"`, a `status` and `event` describing the outcome, and the `session_id` and `agent` when available. A completed run includes its final `response`, a failed run includes its `error`, and available route and usage information appears in `connection`, `model`, and `usage`. Read `questions[]` and `permission` for request IDs. A completed result can still include optional questions. Diagnostics go to stderr. Argument errors can exit before there is a Session result.
 

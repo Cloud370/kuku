@@ -17,6 +17,7 @@ Each module should have one clear job. Dependency rules keep the ledger model un
 | `agent/` | Agent preset definitions, loading and registry | `config/`, `prompt/`, discovery | schedule delegated work |
 | `context/` | message replay, provenance, rollback planning | `event/`, `conversation/`, `prompt/`, `config/` | provider calls, permission decisions |
 | `provider/` | protocol conversion for model APIs | canonical messages, tool schemas, config | session state, event store, permissions |
+| `mcp` | opt-in stdio connection, discovery and calls | SDK tool adapters and process cleanup | select tools for an Agent, approve actions or replay them |
 | `tool/` | definitions, registry, dispatch, built-ins | `event/`, `conversation/`, shared context types | provider protocol, slot scheduling policy |
 | `permission/` | runtime gate decisions | `event/`, `conversation/` | tool execution, provider logic, session ownership |
 | `session/` | Session files, listings and public runtime access | `session/runtime/`, `event/`, `config/` | provider logic, Prompt wording |

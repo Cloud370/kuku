@@ -182,7 +182,7 @@ def release_review(client):
         ], "我先核对导出样本和计算函数，再跑现有测试确认预期。")
         call = client.provider.next("read-sample").expect_tool_output("read-sample", "refunded")
         stage(call, [
-            (f"read-day-{day:02}", "read_file", {"path": f"exports/2026-11-{day:02}.csv", "offset": 1, "limit": 4})
+            (f"read-day-{day:02}", "read_file", {"path": f"exports/2026-11-{day:02}.csv", "start_line": 1, "limit": 4})
             for day in range(2, 17)
         ])
         call = client.provider.next("read-day-16").expect_tool_output("read-day-16", "pending")

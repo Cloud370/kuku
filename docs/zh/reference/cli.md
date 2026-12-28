@@ -227,7 +227,7 @@ kuku run [OPTIONS] --prompt-file <PATH|->
 
 CLI 默认为 `main` 开启 [Agent 记忆写入](../how-it-works/memory.md)。从文件或标准输入读取的内容会按文本传入，包括其中的换行。若要[显式调用 Skill](../guides/use-skills.md#运行时使用-skill)，请使用位置参数传入提示词。
 
-使用 `--stream-json` 时，在同一 Turn 内按 `conversation` 和 `tool_call_id` 关联 `tool_call` 与 `tool_result` 行。结果中的 `output` 对应[日志里的 `model_content`](tools.md#tool-result-envelope)（若有）。工具特有的细节见 `structured`。
+使用 `--stream-json` 时，在同一 Turn 内按 `conversation` 和 `tool_call_id` 关联 `tool_call` 与 `tool_result` 行。结果中的 `output` 对应[日志里的 `model_content`](tools.md#看懂工具结果)（若有）。工具特有的细节见 `structured`。
 
 最终 JSON 对象包含 `type: "session"`、表示结果的 `status` 和 `event`，以及可用的 `session_id` 和 `agent`。运行完成后返回最终 `response`，运行失败时返回 `error`。已知的实际连接、模型和用量分别见 `connection`、`model` 和 `usage`。从 `questions[]` 和 `permission` 读取请求 ID。已完成的结果仍可能包含可选问题。诊断写往 stderr。参数无效时可能在生成 Session 结果前退出。
 

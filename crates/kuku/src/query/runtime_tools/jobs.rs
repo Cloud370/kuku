@@ -16,7 +16,7 @@ pub(super) fn list_definition() -> ToolDefinition {
     let mut tool = super::definition(
         "list_jobs",
         "List your Session Jobs, newest first. Returns id, tool, status, summary and output_id. For an older page pass the returned next_before.",
-        json!({"type":"object","properties":{"before":{"type":"integer","minimum":1}},"additionalProperties":false}),
+        json!({"type":"object","properties":{"before":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":25,"default":25}},"additionalProperties":false}),
     );
     tool.read_only = true;
     tool
@@ -41,20 +41,26 @@ pub(super) fn cancel_definition() -> ToolDefinition {
 }
 
 pub(super) fn list(session: &Session, agent: &str, args: &Value) -> Result<ToolResultEnvelope> {
-    let before = args
-        .get("before")
-        .map(|value| {
-            value.as_u64().filter(|cursor| *cursor > 0).ok_or_else(|| {
-                Error::InvalidArgument("before must be a positive Job cursor".into())
-            })
-        })
-        .transpose()?;
-    const PAGE_SIZE: usize = 25;
-    let mut jobs = session.jobs_before(agent, before, PAGE_SIZE + 1)?;
-    let has_more = jobs.len() > PAGE_SIZE;
-    jobs.truncate(PAGE_SIZE);
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Page {
+        before: Option<std::num::NonZeroU64>,
+        limit: Option<usize>,
+    }
+    let page = <Page as serde::Deserialize>::deserialize(args)
+        .map_err(|error| Error::InvalidArgument(format!("list_jobs: {error}")))?;
+    let limit = page.limit.unwrap_or(25);
+    if !(1..=25).contains(&limit) {
+        return Err(Error::InvalidArgument(
+            "list_jobs limit must be 1-25".into(),
+        ));
+    }
+    let mut jobs =
+        session.jobs_before(agent, page.before.map(std::num::NonZeroU64::get), limit + 1)?;
+    let has_more = jobs.len() > limit;
+    jobs.truncate(limit);
     let next_before = jobs.last().filter(|_| has_more).map(|job| job.started_at);
-    let value = json!({"jobs":jobs, "next_before":next_before});
+    let value = json!({"jobs":jobs, "has_more":has_more, "next_before":next_before});
     Ok(ToolResultEnvelope::ok(
         "Session Jobs",
         value.to_string(),

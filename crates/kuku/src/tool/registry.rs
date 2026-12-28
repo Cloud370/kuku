@@ -12,42 +12,61 @@ pub(crate) struct ToolDefinition {
     pub description: String,
     pub input_schema: Value,
     pub read_only: bool,
-    pub max_result_chars: usize,
     pub risk: String,
+}
+
+/// Keep the provider's call intact in the journal. Review, authorization and
+/// recovery all resolve the same single level of indirection. A projected
+/// completed call retains its name and a null argument marker.
+pub(crate) fn action<'a>(tool: &'a str, args: &'a Value) -> (&'a str, &'a Value) {
+    if tool == "call_tool"
+        && let Some(fields) = args.as_object().filter(|fields| fields.len() == 2)
+        && let Some(name) = fields.get("name").and_then(Value::as_str)
+        && !name.is_empty()
+        && name.len() <= 200
+        && name != "call_tool"
+        && let Some(arguments) = fields.get("arguments")
+        && arguments.is_object()
+    {
+        return (name, arguments);
+    }
+    (tool, args)
 }
 
 pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
     let mut tools = vec![
         tool(
             "find_files",
-            "Find files by name using a glob, or omit the pattern to see the immediate files and folders. Directories end in /. Common build and dependency directories are skipped.",
+            "Find files by glob or list immediate entries. Directories come first and end in /. Common build and dependency directories are skipped.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Absolute or workspace-relative search root. Defaults to the workspace root."},
                     "pattern": {"type": "string", "description": "File glob pattern, e.g. *.md or docs/**/*.md."},
-                    "max_depth": {"type": "integer", "minimum": 0, "description": "How many levels below the selected directory to look. Defaults to 0 for a listing. With a pattern, the default searches recursively."}
+                    "max_depth": {"type": "integer", "minimum": 0, "description": "Levels below the directory. Defaults to 0 for a listing, recursive with a pattern."},
+                    "after": {"type": "string", "minLength": 1, "description": "Continue after the last listed path (next_after). Keep the same search and trailing slash."},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum entries shown (default 100). Use 1 for a compact overview with counts."}
                 }
             }),
             true,
-            8_000,
             "read",
         ),
         tool(
             "read_file",
-            "Read file lines, including Skill references. Use offset and limit for a range or tail for the last lines of a log.",
+            "Read file lines, including Skill references. Path alone previews large files. Set start_line or limit for a larger page.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Absolute or workspace-relative file path."},
-                    "offset": {"type": "integer", "minimum": 1, "description": "Starting line, counted from 1. Defaults to 1."},
+                    "start_line": {"type": "integer", "minimum": 1, "description": "Starting line, counted from 1. Use start_line=1 for the first full page."},
                     "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return."},
-                    "tail": {"type": "integer", "minimum": 1, "description": "Preview the last N lines without line numbers or a version. Omit offset and limit."}
+                    "tail": {"type": "integer", "minimum": 1, "description": "Preview the last N lines without line numbers or a version. Omit start_line and limit."},
+                    "reread": {"type": "boolean", "description": "Show unchanged lines again even when still in context."}
                 },
-                "required": ["path"]
+                "required": ["path"],
+                "additionalProperties": false
             }),
             true,
-            65_536,
             "read",
         ),
         tool(
@@ -59,15 +78,14 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
                     "pattern": {"type": "string", "description": "Regular expression pattern to search for."},
                     "path": {"type": "string", "description": "Folder or file to search. Defaults to the workspace root."},
                     "include": {"type": "string", "description": "Only search files matching this glob, such as **/*.rs."},
-                    "view": {"type": "string", "enum": ["files", "lines", "count"], "description": "Defaults to lines with paths, line numbers and excerpts. Use files for paths alone, or count for per-file counts."},
-                    "offset": {"type": "integer", "description": "Skip the first N matches (default: 0)."},
-                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum matches shown on the page (default: 100)."},
+                    "view": {"type": "string", "enum": ["files", "lines", "count"], "description": "lines (default) shows numbered excerpts. files shows paths. count totals matching lines across verified files and shows per-file counts. Check scan_complete for gaps."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Skip N lines for lines view, N matching files for files or count (default 0)."},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum matching lines or files for the selected view (default 100). Does not limit the scan."},
                     "context": {"type": "integer", "description": "Nearby lines before and after each match, as space allows (view=lines only, default: 0)."}
                 },
                 "required": ["pattern"]
             }),
             true,
-            65_536,
             "read",
         ),
         tool(
@@ -82,7 +100,6 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
                 "required": ["path"]
             }),
             true,
-            1_000,
             "read",
         ),
         tool(
@@ -101,7 +118,6 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
                 "required": ["path", "old_text", "new_text"]
             }),
             false,
-            20_000,
             "edit",
         ),
         tool(
@@ -118,23 +134,21 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
                 "required": ["path", "content"]
             }),
             false,
-            20_000,
             "edit",
         ),
         tool(
             "remove_file",
-            "Remove one regular workspace file using an expected version or a full prior read of its current version. Use the file's own path.",
+            "Remove one regular workspace file using an expected version or a full prior read or write of its current version. Use the file's own path.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Path of the regular file inside the workspace."},
-                    "expected_version": {"type": "string", "description": "Pass content_hash from stat_file({path, version: true}) or read_file. May be omitted after a full read of the current version."},
+                    "expected_version": {"type": "string", "description": "Pass content_hash from stat_file({path, version: true}) or read_file. Optional after a full read or write of this version."},
                     "brief": {"type": "string", "description": "Why this file is being removed, in 3-5 words."}
                 },
                 "required": ["path"]
             }),
             false,
-            1_000,
             "edit",
         ),
         run_command_definition(&[], true),
@@ -149,7 +163,6 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
                 "required": ["url"]
             }),
             true,
-            80_000,
             "read",
         ),
         builtin::list_models::definition(),
@@ -197,7 +210,6 @@ pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> 
             r#"Run a program directly, e.g. {"program":"git","args":["status"]}. The default deadline is 300 seconds including admission. Check the exit code and reuse the output ID for more data."#,
             schema,
             false,
-            80_000,
             "command",
         );
     }
@@ -243,14 +255,7 @@ pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> 
         ]);
     }
     description.push_str(r#" For literal arguments use {"program":"git","args":["status"]}. Prefix a workspace-relative program with './'. Reports exit status, elapsed time and the retained output ID."#);
-    tool(
-        "run_command",
-        &description,
-        schema,
-        false,
-        80_000,
-        "command",
-    )
+    tool("run_command", &description, schema, false, "command")
 }
 
 pub(crate) fn action_title_schema() -> Value {
@@ -266,7 +271,6 @@ fn tool(
     description: &str,
     input_schema: Value,
     read_only: bool,
-    max_result_chars: usize,
     risk: &str,
 ) -> ToolDefinition {
     ToolDefinition {
@@ -274,7 +278,6 @@ fn tool(
         description: description.to_string(),
         input_schema,
         read_only,
-        max_result_chars,
         risk: risk.to_string(),
     }
 }
@@ -402,7 +405,6 @@ mod tests {
         );
         assert_eq!(registry[0].risk, "read");
         assert!(registry[0].read_only);
-        assert_eq!(registry[0].max_result_chars, 8_000);
         assert_eq!(registry, session_registry(false));
     }
 

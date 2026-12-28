@@ -151,6 +151,9 @@ impl ToolAdapter for HoldTool {
             input_schema: serde_json::json!({"type":"object"}),
             access: ToolAccess::Read,
             max_result_bytes: 2048,
+            deferred: false,
+            scriptable: false,
+            binding: None,
         }
     }
 
@@ -173,6 +176,7 @@ impl ToolAdapter for HoldTool {
                         summary: "held tool cancelled".into(),
                         content: "held tool cleaned up".into(),
                         data: None,
+                        outcome_unknown: false,
                         cleanup_incomplete: false,
                     })
                 },

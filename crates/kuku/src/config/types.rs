@@ -478,8 +478,13 @@ impl Config {
 
     /// Inspect all registered models and their configured settings.
     pub fn model_infos(&self) -> Vec<ModelInfo> {
+        self.model_infos_from(0).collect()
+    }
+
+    pub(crate) fn model_infos_from(&self, offset: usize) -> impl Iterator<Item = ModelInfo> + '_ {
         self.models
             .iter()
+            .skip(offset)
             .map(|(selection, config)| ModelInfo {
                 connection: selection.connection.clone(),
                 purpose: config.purpose.clone(),
@@ -493,7 +498,6 @@ impl Config {
                 image_input: super::ImageInputSupport::Unconfirmed,
                 output: config.output,
             })
-            .collect()
     }
 
     /// Redacted display suitable for `kuku config show`.

@@ -11,7 +11,7 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 #[cfg(unix)]
-pub(super) struct ProcessTree {
+pub(crate) struct ProcessTree {
     group: Option<i32>,
     #[cfg(target_os = "macos")]
     exited: Signal,
@@ -19,7 +19,7 @@ pub(super) struct ProcessTree {
 
 #[cfg(unix)]
 impl ProcessTree {
-    pub(super) fn spawn(
+    pub(crate) fn spawn(
         command: &mut Command,
         _memory_bytes: Option<std::num::NonZeroU64>,
     ) -> io::Result<(Child, Self)> {
@@ -38,7 +38,7 @@ impl ProcessTree {
         ))
     }
 
-    pub(super) fn request_stop(&mut self, child: &mut Child) -> io::Result<()> {
+    pub(crate) fn request_stop(&mut self, child: &mut Child) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         {
             if let Some(pid) = child.id() {
@@ -60,7 +60,7 @@ impl ProcessTree {
         }
     }
 
-    pub(super) async fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+    pub(crate) async fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
         #[cfg(target_os = "macos")]
         while self.group.is_some() {
             if let Some(status) = self.reap_after_group_sweep(child)? {
@@ -413,7 +413,7 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub(super) use windows::ProcessTree;
+pub(crate) use windows::ProcessTree;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {

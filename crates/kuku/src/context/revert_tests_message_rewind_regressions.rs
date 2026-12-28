@@ -38,6 +38,22 @@ fn never_cancelled() -> bool {
     false
 }
 
+// Only the workspace projection carries visibility, never the rewind journal.
+fn visible_reads(events: &[StoredEvent]) -> Vec<StoredEvent> {
+    let mut projected = events.to_vec();
+    for event in &mut projected {
+        if let EventPayload::ToolResult {
+            structured: Some(facts),
+            ..
+        } = &mut event.payload
+            && facts["kind"] == "file_content"
+        {
+            facts["context_visible"] = true.into();
+        }
+    }
+    projected
+}
+
 fn assert_real_tool_rewind(workspace_alias: &Path, session_dir: &Path) {
     let conversation = ConversationAddress::MAIN;
     let file_alias = workspace_alias.join("rewind.txt");
@@ -75,7 +91,7 @@ fn assert_real_tool_rewind(workspace_alias: &Path, session_dir: &Path) {
         &json!({"path": "rewind.txt", "content": "after write\n"}),
         FileScope::Unprepared(workspace_alias),
         &conversation,
-        &events,
+        &visible_reads(&events),
         crate::WorkspaceIoLimits::default(),
         &never_cancelled,
     );
@@ -188,7 +204,7 @@ fn assert_real_mutation_backed_rewind(workspace_alias: &Path, session_dir: &Path
         &json!({"path": "mutation-rewind.txt", "content": "after write\n"}),
         FileScope::Unprepared(workspace_alias),
         &conversation,
-        &events,
+        &visible_reads(&events),
         crate::WorkspaceIoLimits::default(),
         &never_cancelled,
     );
@@ -269,7 +285,7 @@ fn assert_real_mutation_backed_rewind(workspace_alias: &Path, session_dir: &Path
         &json!({"path": "mutation-rewind.txt", "content": "after target\n"}),
         FileScope::Unprepared(workspace_alias),
         &conversation,
-        &events,
+        &visible_reads(&events),
         crate::WorkspaceIoLimits::default(),
         &never_cancelled,
     );

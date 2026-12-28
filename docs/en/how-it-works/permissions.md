@@ -22,22 +22,32 @@ Use `--allow` to approve that action once. A chat message, question reply or tim
 
 ## SDK and service
 
-To [resume an approval](../reference/sdk.md#resume-an-approval), find it in `session.pending_permissions()`, reply to its exact ID and follow the original input receipt. Opening the Session leaves the request pending.
+To [resume an approval](../reference/sdk.md#resume-an-approval), find it in `session.pending_permissions()`, reply to its exact ID and follow the original input receipt. Top-level requests stay pending on reopen. [Script approvals](#run_js-and-background-jobs) require the live script.
 
 - Set `SessionOptions.permission_mode` on open or `Session::set_permission_mode` while working. Switching to Read-only before dispatch blocks a write even if the host has already allowed it. Changing to Ask blocks a write that only had an automatic allow.
 - A Harness can [decline a whole plan](../reference/sdk.md#review-an-entire-tool-batch) before any call is prepared. Every call gets a blocked result. A review error also interrupts the Turn.
 - Submitting the plan binds each tool definition. Changing a read to a write requires a new proposal even if the name and schema match. The host's `SessionOptions.authorizer` can allow, deny or defer each prepared action based on its Session, Agent, trusted source, call ID, definition, final arguments and working directory.
 
+## MCP servers
+
+**Only launch a server you trust.** [Stdio discovery](../reference/sdk.md#connect-an-mcp-stdio-server) starts the executable before Session approval checks. It can use its OS permissions and any credentials you give it. Treat server descriptions and results as data. The stdio adapter classifies every tool as `Execute`, even with a read-only hint. Ask requires approval and Read-only blocks the call.
+
+Check `ToolAuthorization.binding` and the pending request’s `binding` for the server key, original tool name and account `scope`. Choose a non-secret scope and change it whenever the account, deployment or authority changes. Stdio adds a digest covering the scope, launch settings, working directory and reported server name and version. The host still has to identify the account behind a credential.
+
+On reopen, register the adapters again. An old request can still appear and its reply can have a receipt. A changed definition or destination blocks dispatch under that approval. Submit a new proposal for the new account.
+
 ## Recovery and side effects
 
-**An approval does not tell you whether the command ran.** Before retrying, check the [last record for the call](../reference/events.md#record-kinds). Cancellation cannot undo completed writes.
+**Check the [action records](../reference/events.md#trace-a-tool-call) before retrying.** Approval permits an attempt. Cancellation cannot undo completed work.
+
+Cancelling a queued stdio call leaves the active call alone. After a request is sent, a disconnect, cancellation or timeout can leave the remote effect unknown even if the local process was cleaned up. Check the service before you repeat the operation. If a script receives an unconfirmed adapter outcome, it marks the action `unknown` and stops issuing new actions.
 
 | What you find | How to continue |
 |---|---|
 | Proposal without submission or result | The unresolved batch blocks resumption. No call enters authorization. |
 | Submitted, no dispatch | Resume explicitly. Kuku rechecks the definition and current policy. A prepared action must still match its source, arguments and directory. |
 | Pending approval | Answer the live request. If the reply already committed, verify its receipt and advance eligible work. A new denial or a different approval requirement blocks the action. |
-| Dispatched action with unknown side effects | Inspect the workspace or external system. Effects are unknown, so kuku blocks replay and dependent work. |
+| Dispatch without a result | Inspect the workspace or external system. Kuku cannot safely replay the action. |
 | Paired result | Reuse the result. A blocked call may have no dispatch. A [Job handle](sessions.md#background-jobs) means the work continued separately. |
 
 ## Memory
@@ -48,6 +58,6 @@ You can still edit notes yourself. File tools protect managed notes, metadata, p
 
 ## `run_js` and background Jobs
 
-Approving a script gives it no blanket permission. The host checks `run_js` and each operation it requests. A deferred operation pauses at `await`. Approval lets the same script continue if the policy still permits it and the execution or Job still owns it. Denial returns a blocked result. The host provides any OS-level isolation for processes.
+Approving a script gives it no blanket permission. The host checks `run_js` and each operation it requests. A deferred operation pauses at `await`. Multiple actions can share the script’s `tool_call_id`. Use each request’s own `id` when replying. Approval lets the same script continue if the policy still permits it and the execution or Job still owns it. Denial returns a blocked result. The host provides any OS-level isolation for processes.
 
 If you disconnect, reconnect to the running service and answer the request. The panel identifies the Job when applicable. A process restart loses the script's live state and expires its approvals. Inspect the [action records](../reference/sdk.md#workspace-execution) before running only the remaining work.

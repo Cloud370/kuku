@@ -398,7 +398,12 @@ impl Session {
             self.inner.options.limits.max_output_tokens_per_request,
         )?;
         let registry = self.selected_tools(address, selection, &config)?;
-        Ok(ResolvedRuntime { config, registry })
+        let directory = crate::query::discovery::directory(self, &registry);
+        Ok(ResolvedRuntime {
+            config,
+            registry: registry.into(),
+            directory,
+        })
     }
 
     fn settle_cancelled(&self, address: &str, epoch: u64) -> Result<()> {

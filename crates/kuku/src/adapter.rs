@@ -80,6 +80,44 @@ pub enum ToolAccess {
     Execute,
 }
 
+/// The exact destination of an MCP action. These identifiers appear in receipts.
+/// Use a non-secret account or deployment identifier that changes with the authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpBinding {
+    /// Stable local server key.
+    pub server: String,
+    /// Original, case-sensitive name sent to the server.
+    pub tool: String,
+    /// Account and service scope, without credentials.
+    pub scope: String,
+}
+
+fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+impl McpBinding {
+    pub(crate) fn valid_server(key: &str) -> bool {
+        valid_tool_name(key)
+            && key.len() <= 64
+            && !key.contains('.')
+            && !key.contains("__")
+            && !key.ends_with('_')
+    }
+
+    pub(crate) fn valid_scope(scope: &str) -> bool {
+        !scope.trim().is_empty() && scope.len() <= 256 && !scope.chars().any(char::is_control)
+    }
+
+    pub(crate) fn name(&self) -> String {
+        format!("mcp__{}__{}", self.server, self.tool)
+    }
+}
+
 /// Immutable tool definition captured when the Session opens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSpec {
@@ -93,6 +131,12 @@ pub struct ToolSpec {
     pub access: ToolAccess,
     /// Maximum bytes in the first model-visible result, including its output reference.
     pub max_result_bytes: usize,
+    /// Offer the tool by name through discovery instead of declaring its entire schema.
+    pub deferred: bool,
+    /// Allow the Agent to compose this action in QuickJS when run_js is selected.
+    pub scriptable: bool,
+    /// Exact remote destination for MCP tools.
+    pub binding: Option<McpBinding>,
 }
 
 impl ToolSpec {
@@ -109,7 +153,84 @@ impl ToolSpec {
             input_schema,
             access,
             max_result_bytes: 16 * 1024,
+            deferred: false,
+            scriptable: false,
+            binding: None,
         }
+    }
+
+    /// Bind this adapter to a remote action and derive its public name.
+    /// MCP tools support scripts and are offered through discovery by default.
+    #[must_use]
+    pub fn mcp(
+        mut self,
+        server: impl Into<String>,
+        tool: impl Into<String>,
+        scope: impl Into<String>,
+    ) -> Self {
+        let binding = McpBinding {
+            server: server.into(),
+            tool: tool.into(),
+            scope: scope.into(),
+        };
+        self.name = binding.name();
+        self.binding = Some(binding);
+        self.deferred(true).scriptable(true)
+    }
+
+    /// Request deferred exposure. Names unsupported by the wire format always use discovery.
+    #[must_use]
+    pub fn deferred(mut self, deferred: bool) -> Self {
+        self.deferred = deferred;
+        self
+    }
+
+    /// Opt into the same authorized operations from QuickJS.
+    #[must_use]
+    pub fn scriptable(mut self, scriptable: bool) -> Self {
+        self.scriptable = scriptable;
+        self
+    }
+
+    /// The Session checks the same limits for discovered and host-supplied tools.
+    pub(crate) fn valid(&self) -> bool {
+        let name_valid = match &self.binding {
+            Some(binding) => {
+                McpBinding::valid_server(&binding.server)
+                    && McpBinding::valid_scope(&binding.scope)
+                    && valid_tool_name(&binding.tool)
+                    && self.name == binding.name()
+            }
+            None => {
+                valid_tool_name(&self.name)
+                    && !self.name.starts_with("mcp__")
+                    && !matches!(
+                        self.name.as_str(),
+                        "tool_search"
+                            | "call_tool"
+                            | "methods"
+                            | "output_chunks"
+                            | "output_lines"
+                            | "create_output"
+                            | "append_output"
+                            | "finish_output"
+                            | "__proto__"
+                            | "then"
+                            | "constructor"
+                            | "prototype"
+                    )
+            }
+        };
+        name_valid
+            && self.description.len() <= 16_384
+            && self.input_schema.is_object()
+            && (1024..=65_536).contains(&self.max_result_bytes)
+            && crate::util::json::write_bounded_json(&self.input_schema, 65_536, std::io::sink())
+                .is_ok()
+    }
+
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.deferred || self.name.len() > 64 || self.name.contains('.')
     }
 
     pub(crate) fn definition(&self) -> crate::tool::ToolDefinition {
@@ -118,7 +239,6 @@ impl ToolSpec {
             description: self.description.clone(),
             input_schema: self.input_schema.clone(),
             read_only: self.access == ToolAccess::Read,
-            max_result_chars: self.max_result_bytes,
             risk: match self.access {
                 ToolAccess::Read => "read",
                 ToolAccess::Write => "edit",
@@ -182,6 +302,8 @@ pub struct ToolOutput {
     pub content: String,
     /// Optional structured result; oversized values are retained in the output instead of the journal.
     pub data: Option<Value>,
+    /// The tool may have run, but no terminal outcome was confirmed. Check before retrying.
+    pub outcome_unknown: bool,
     /// True only when known resources could not be cleaned up; makes cancel/close fail.
     pub cleanup_incomplete: bool,
 }
@@ -194,6 +316,7 @@ impl ToolOutput {
             summary: "completed".into(),
             content: content.into(),
             data: None,
+            outcome_unknown: false,
             cleanup_incomplete: false,
         }
     }
@@ -201,7 +324,8 @@ impl ToolOutput {
 
 /// A host tool executed through the same authorization, persistence, ordering and cleanup slots.
 pub trait ToolAdapter: std::fmt::Debug + Send + Sync {
-    /// Supply a definition once when the runtime opens.
+    /// Supply a stable definition when the runtime opens and for pre-dispatch checks.
+    /// A change invalidates the existing binding. Keep this operation local and cheap.
     fn definition(&self) -> ToolSpec;
 
     /// Execute final authorized arguments. On cancellation, finish cleanup before returning.
@@ -402,6 +526,7 @@ pub fn validate_model_config(
 
 #[derive(Debug, Clone)]
 pub(crate) struct RegisteredTool {
+    pub(crate) fingerprint: String,
     pub(crate) spec: ToolSpec,
     pub(crate) adapter: Arc<dyn ToolAdapter>,
 }

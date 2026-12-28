@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rquickjs::function::{Opt, Rest};
+use rquickjs::object::Accessor;
 use rquickjs::{
-    CString as JsCString, Context, Ctx, Error, Exception, Function, Object, Promise, Runtime,
-    String as JsString, TypedArray, Value as JsValue,
+    Array, CString as JsCString, Context, Ctx, Error, Exception, Function, Object, Promise,
+    Runtime, String as JsString, TypedArray, Value as JsValue,
 };
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
@@ -22,12 +23,11 @@ use crate::tool::ToolDefinition;
 use crate::tool::builtin::common::ExecutorObservation;
 use crate::tool::builtin::run_command::encoding::display_text;
 
-use super::host::{bounded_json, cap_str};
+use super::host::cap_str;
 use super::{ScriptExecution, ScriptOperation};
 
 const MAX_EXCEPTION_BYTES: usize = 2048;
 const MAX_METHOD_HINT_NAME_BYTES: usize = 80;
-const MAX_METHOD_DEFINITION_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_LINE_BYTES: usize = 128 * 1024;
 // NOTE: QuickJS's AsyncFunction constructor adds two lines before the strict-mode directive.
 const SCRIPT_WRAPPER_LINES: usize = 3;
@@ -279,38 +279,52 @@ impl<'js> Worker<'js> {
     fn tools(&self, definitions: Vec<ToolDefinition>) -> rquickjs::Result<Object<'js>> {
         let tools = Object::new(self.ctx.clone())?;
         tools.set_prototype(None)?;
-        let mut available = Vec::new();
-        for op in ScriptOperation::ALL {
-            let Some(definition) = definitions
-                .iter()
-                .find(|definition| definition.name == op.name())
-            else {
-                continue;
-            };
+        let methods = Array::new(self.ctx.clone())?;
+        let native = definitions.into_iter().map(|definition| {
+            (
+                ScriptOperation::from(definition.name),
+                Some(definition.input_schema),
+            )
+        });
+        let external = self
+            .host
+            .external_method_names()
+            .into_iter()
+            .map(|name| (ScriptOperation::External(name.to_owned()), None));
+        for (index, (op, schema)) in native.chain(external).enumerate() {
+            if tools.contains_key(op.tool_name())? {
+                return Err(Exception::throw_type(&self.ctx, "duplicate script method"));
+            }
+            let method = Object::new(self.ctx.clone())?;
+            method.set("name", op.tool_name())?;
+            if let Some(schema) = schema {
+                // Only materialize a built-in schema when the script or an
+                // installed reader actually inspects it.
+                method.prop(
+                    "input_schema",
+                    Accessor::from(move |ctx: Ctx<'js>| {
+                        ctx.json_parse(serde_json::to_vec(&schema).expect("JSON schema"))
+                    })
+                    .enumerable(),
+                )?;
+            }
+            methods.set(index, method)?;
             let bridge = Bridge {
-                op,
+                op: op.clone(),
                 execution: self.execution.clone(),
                 budget: self.budget.clone(),
                 pending: Rc::downgrade(&self.pending),
                 requests: self.requests.clone(),
             };
             let call = Function::new(self.ctx.clone(), move |ctx, args| bridge.send(ctx, args))?;
-            tools.set(op.name(), call)?;
-            available.push(definition);
+            tools.set(op.tool_name(), call)?;
         }
-        let definitions = bounded_json(&available, MAX_METHOD_DEFINITION_BYTES).map_err(|_| {
-            Exception::throw_range(
-                &self.ctx,
-                "tools method definitions exceed their byte limit",
-            )
-        })?;
-        let definitions = self.ctx.json_parse(definitions)?;
         let encode = Function::new(self.ctx.clone(), encode_text)?;
         let decode = Function::new(self.ctx.clone(), decode_line)?;
         let install: Function = self.ctx.eval(TOOLS_INSTALLER)?;
         install.call((
             tools,
-            definitions,
+            methods,
             encode,
             decode,
             MAX_OUTPUT_LINE_BYTES,
@@ -649,7 +663,7 @@ impl<'js> Bridge<'js> {
         self.execution.accepted.store(ordinal, Ordering::Release);
         permit.send(Request {
             ordinal,
-            op: self.op,
+            op: self.op.clone(),
             json: json.as_str().as_bytes().to_vec(),
         });
         Ok(promise)

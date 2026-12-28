@@ -1601,7 +1601,7 @@ async fn current_images_can_trigger_compaction_before_inference() {
     config.handoff.enabled = true;
     config.handoff.threshold = 0.45;
     let mut options = SessionOptions::new(work.path(), data.path(), config);
-    options.limits.max_request_bytes = Some(99_000);
+    options.limits.max_request_bytes = Some(104_000);
     let session = Session::open(options).await.unwrap();
     session
         .create_agent("create", "main", AgentConfig::default())

@@ -162,11 +162,13 @@ impl Harness for ReadOnly {
 }
 ```
 
-每个提议提供 `id`、`name`、原始 `arguments` 和所选工具定义声明的 `read_only`。未知工具按 false 处理。若先读后写，**两项都被拒绝**，不会进入准备、授权或派发。每项提议及其配对的 `blocked` 结果都可查询。全部只读时，整批进入[逐项授权](../how-it-works/permissions.md)，宿主仍可拒绝某项读取。默认的 `review` 会提交整批提议。[公开 Harness 接口测试](../../../crates/kuku/tests/session_harness.rs)
+每个 `ProposedCall` 提供 `id`、`name`、`arguments` 和 `read_only`（未知工具为 false）。对于格式正确的 `call_tool`，审查时看到的是原调用 ID、目标工具名、内层参数和目标的读写属性。[日志](events.md#跟踪一次工具调用)保留模型的原始提议。
+
+在这个例子里，若先读后写，**两项都被拒绝**，不会进入准备、授权或派发。每项提议及其配对的 `blocked` 结果都可查询。全部只读时，整批进入[逐项授权](../how-it-works/permissions.md)，宿主仍可拒绝某项读取。默认的 `review` 会提交整批提议。[公开 Harness 接口测试](../../../crates/kuku/tests/session_harness.rs)
 
 ## 恢复待审批操作
 
-输入进入等待时，读取 `session.pending_permissions()`。核对原 Agent（`conversation`）、`turn` 和审批人选中的确切请求 `id`。先展示准备好的操作，再请审批人决定。每次决定使用新的命令 ID，仅在重试同一答复时复用。
+输入进入等待时，读取 `session.pending_permissions()`。核对原 Agent（`conversation`）、`turn` 和审批人选中的确切请求 `id`。先展示 `tool`、`arguments`、`workspace`，有 `binding` 时也一并展示，再请审批人决定。每次决定使用新的命令 ID，仅在重试同一答复时复用。
 
 ```rust
 async fn respond(
@@ -181,7 +183,7 @@ async fn respond(
 }
 ```
 
-上面的示例也适用于重开后仍待审批的调用。同一 Turn 稍后可能还有其他调用需要审批。
+这个示例也适用于重开后仍待审批的顶层调用。对于[脚本内的操作](../how-it-works/permissions.md#run_js-与后台-job)，请在脚本或 Job 运行期间查看待审批请求。同一 Turn 可以多次请求审批。
 
 如果没收到响应，先用 `reply_permission_receipt` 核对。重复提交已保存的审批决定只会返回原回执。如果工作一直没有恢复，先检查[恢复与副作用](../how-it-works/permissions.md#恢复与副作用)，确认可以继续后调用 `advance`。
 
@@ -264,9 +266,71 @@ async fn respond(
 
 同一个 Agent Turn 内，所有模型 Step 的工具调用 ID 都必须唯一，恢复后也一样。不同 Agent 或 Turn 可以复用 ID。
 
-`ToolAdapter` 在打开时提供不可变的 `ToolSpec`，并接收最终的 `ToolAuthorization` 和 `ToolCancellation` 信号。内置名称不可覆盖。Preset 和 `AgentConfig.tools` 从合并后的可用定义中选择工具。每次调用仍通过宿主授权和持久准备／派发边界。声明的写入与外部动作加入同一 Agent 的工作目录有序动作组；声明的读取不加入该组，可与其他工具重叠执行。工具必须在返回前清理所属工作，取消后也一样；SDK 会等待返回。已知清理不完整通过 `ToolOutput.cleanup_incomplete` 返回，使 `cancel` 或 `close` 失败。
+### 注册工具
 
-工具正文复用命令输出格式和公开 `read_output` 回退；首次模型视图包含完整引用与截断标志，同时受 `ToolSpec.max_result_bytes` 和运行时预览限额约束。过大的结构化数据保存在输出中，不写进日志。宿主适配器负责返回缓冲区的分配，SDK 的保留输出与模型视图分别有界。
+在[首个程序](#发送首个请求)的项目里运行 `cargo add serde_json`，把下面的适配器放在函数外。
+
+```rust
+use kuku::{AdapterFuture, ToolAccess, ToolAdapter, ToolCancellation, ToolOutput, ToolSpec};
+use kuku::permission::ToolAuthorization;
+
+#[derive(Debug)]
+struct AppVersion;
+
+impl ToolAdapter for AppVersion {
+    fn definition(&self) -> ToolSpec {
+        ToolSpec::new(
+            "app_version", "Read the host application version",
+            serde_json::json!({"type":"object","additionalProperties":false}),
+            ToolAccess::Read,
+        ).deferred(true).scriptable(true)
+    }
+
+    fn execute(&self, _: ToolAuthorization, _: ToolCancellation) -> AdapterFuture<'_, ToolOutput> {
+        Box::pin(async { Ok(ToolOutput::success(env!("CARGO_PKG_VERSION"))) })
+    }
+}
+```
+
+把 `options` 声明为可变，在 `Session::open` 前加入 `options.tools.push(std::sync::Arc::new(AppVersion));`。在 `run` 中设置 `tools: Some(vec!["app_version".into(), "run_js".into()])`，然后问“宿主应用正在运行哪个版本？”
+
+- `deferred(true)` 让模型按需查询参数定义，无需写 JavaScript 就能调用。名称里有点号或超过 64 字节时，工具总是按需发现。
+- `scriptable(true)` 让选用了 `run_js` 的 Agent 也能在脚本中调用该工具。`ToolSpec::new` 默认关闭这两个选项。按精确名称选择目标工具。开启任一选项时，kuku 会添加 `tool_search`，有延迟工具时还会添加 `call_tool`。不要把这两个入口写进 `AgentConfig.tools`。用 `session.agent_selection("main")?.tools` 查看完整选择，包括延迟工具的定义。[模型调用与脚本写法](tools.md#查找和调用工具)
+- 保持 `definition()` 的返回值稳定，直接从本地读取。kuku 在执行前会再次核对定义。参数必须是对象，kuku 会检查常见约束，最多嵌套 32 层、检查 65,536 次。适配器负责业务规则和完整的 schema 校验，包括引用、模式匹配和组合条件。
+- 按真实影响声明权限。顶层 `ToolAccess::Read` 调用可以与其他工具并发。`Write` 和 `Execute` 与该 Agent 的工作区变更按序执行。长操作应监听 `cancellation.cancelled()`，返回前清理自己启动的工作。清理失败时设置 `ToolOutput.cleanup_incomplete`。无法确认操作结果时，单独设置 `ToolOutput.outcome_unknown`。
+
+**注册限制。** 每个 Session 最多注册 128 个适配器，给 Agent 显式选择工具时最多填 128 个名称。名称区分大小写。普通宿主工具名由 1–128 个 ASCII 字母、数字、下划线、连字符或点号组成。不可重名、占用内置名称、使用 `mcp__` 前缀或以下保留名。
+
+```text
+tool_search call_tool methods output_chunks output_lines create_output append_output finish_output
+__proto__ then constructor prototype
+```
+
+描述最多 16 KiB，JSON schema 对象最多 64 KiB。`ToolSpec.max_result_bytes` 默认 16 KiB，可设为 1–64 KiB。它与 `max_preview_bytes` 中较小的值限制首次工具预览。较大的结构化结果存入保留输出。为 Agent 选用 `read_output`，即可按引用继续读取。
+
+### 接入 MCP stdio 服务
+
+使用支持 MCP 工具和 stdio 传输的[可信本地服务](../how-it-works/permissions.md#mcp-服务)，协议版本为 `2025-11-25`。要试用仓库里的[离线测试服务](../../../crates/kuku/tests/mcp_stdio/server.py)，请安装 Python 3 并替换下方的仓库路径。在首个程序里把 `options` 声明为可变，在 `Session::open` 前插入以下代码。
+
+```rust
+let script = "/path/to/kuku/crates/kuku/tests/mcp_stdio/server.py";
+let python = if cfg!(windows) { "python" } else { "python3" };
+let server = kuku::mcp::StdioServer::new(
+    "repo", "team-a", python, ["-I", "-u", script, "normal", "demo"], &options.workspace,
+).env("MCP_FIXTURE", "test-env-secret");
+options.tools.extend(server.tools().await?);
+```
+
+在 `run` 中设置 `tools: Some(vec!["mcp__repo__Second.echo".into()])`，然后问“请调用 Second.echo，operation 传 structured”。[测试服务](../../../crates/kuku/tests/mcp_stdio.rs)要求环境变量的值与示例一致，并会在工作目录写入标记文件。
+
+接入自己的服务时，换成对应的服务标识、账号标识、可执行文件、参数和环境变量。用各适配器的 `tool.definition().name` 取得要选择的精确名称。发现的工具默认都延迟提供定义，且可在脚本中使用。需要脚本时加上 `run_js`。
+
+- `tools().await` 启动进程并获取工具清单。工作目录必须与 Agent 的工作区一致。子进程只继承已设置的 `PATH`、`HOME`、`USERPROFILE`、`SYSTEMROOT`、`TEMP`、`TMP`、`TMPDIR` 和 `LANG`。用 `.env(key, value)` 补充服务专用变量。
+- 同一连接串行执行调用。发现时最多读取 64 页、128 个工具，每条消息最多 1 MiB。清单无效、有重名或不完整时，发现失败。`.timeout(duration)` 分别限制整个发现过程和每次调用，包含排队时间。默认 30 秒，必须大于零且不超过一天。清理另有宽限期。
+- 文本块写入 `ToolOutput.content`，对象形式的 `structuredContent` 写入 `ToolOutput.data`。非文本块会标明已省略。工具报错和 JSON-RPC 错误都会返回错误状态。
+- 所有适配器释放后连接关闭。断线、收到清单变更通知或在途调用被中断后，请重新发现工具，在重开时提供新的适配器。kuku 不会自动重放调用。
+
+自行实现传输时，用 `spec.mcp(server, tool, scope)` 将公开名称设为 `mcp__<server>__<tool>`，保存 `kuku::McpBinding` 并开启两个选项。适配器仍需实现执行逻辑。服务标识由 1–64 个 ASCII 字母、数字、连字符或下划线组成，不能含 `__` 或以下划线结尾。远端工具原名允许上述字符和点号，长度为 1–128 个字符。不同账号提供同名工具时，请用不同的服务标识。[账号范围](../how-it-works/permissions.md#mcp-服务)不能全为空白、超过 256 字节或含控制字符。
 
 ## 工作区执行
 
@@ -274,7 +338,7 @@ async fn respond(
 
 停止执行或取消 Job 时，直接的用户操作传入 `StopRequester::User`，宿主自动操作传入 `StopRequester::Host`。用 `JobResult.stop_source` 查看停止来源。即使收到了停止请求，原操作也可能已经成功完成。
 
-工具返回 [Session Job](tools.md#session-job) 时，用 `Session::jobs(agent)` 列出最近及正在运行的 Job，或用 `Session::job(agent, job_id)` 查询单个 Job。调用 `Session::wait_job(agent, job_id).await` 等待最终结果，或调用 `Session::cancel_job(agent, job_id, requester).await` 请求取消并等待清理。Job 状态包括 `running`、`completed`、`failed`、`timed_out`、`cancelled` 和 `interrupted`。终态的 `JobSnapshot.result` 包含该动作的结构化结果。命令捕获完成后，可将其 `output_id` 传给同一个输出读取器，`output_ref` 提供所捕获的字节范围。
+工具返回 [Session Job](tools.md#后台任务) 时，用 `Session::jobs(agent)` 列出最近及正在运行的 Job，或用 `Session::job(agent, job_id)` 查询单个 Job。调用 `Session::wait_job(agent, job_id).await` 等待最终结果，或调用 `Session::cancel_job(agent, job_id, requester).await` 请求取消并等待清理。Job 状态包括 `running`、`completed`、`failed`、`timed_out`、`cancelled` 和 `interrupted`。终态的 `JobSnapshot.result` 包含该动作的结构化结果。命令捕获完成后，可将其 `output_id` 传给同一个输出读取器，`output_ref` 提供所捕获的字节范围。
 
 `RuntimeLimits.job_admission_timeout_ms` 限制进程或脚本 worker 的启动等待，默认 30 秒。`RuntimeLimits.job_foreground_wait_ms` 从启动开始计算前台观察窗口。顶层工具默认总期限 300 秒，包含排队，所请求的期限由默认 3600 秒的 `RuntimeLimits.max_job_seconds` 限制。`RuntimeLimits.max_command_seconds` 可单独限制每个命令进程，包括脚本内的命令。
 
@@ -282,7 +346,7 @@ async fn respond(
 
 `run_js` 的结果类型为 `kind: "workspace_script_result"`，可以用 `kuku::WorkspaceScriptFacts::from_structured` 解码。结果包含脚本内联返回的 `value` 及已观察到的宿主 `actions`。完整 JSON 单独保留时，`value` 为空，`output_ref` 提供读取位置。每个动作记录 ID、工具、状态、摘要、截断情况及有界结果。动作状态 `unknown` 表示宿主未能确认最终结果。即使脚本失败，也可以结合整次调用的 `timed_out`、`cleanup_incomplete` 和 `not_dispatched` 核对部分完成的工作。见[脚本方法](tools.md#javascript-组合工具)。
 
-用 `kuku::execution::WorkspaceActionReceipt::from_event` 解码 `workspace.action` 事件，读取日志中脚本内动作的派发和结果事实。在父 `tool_call_id` 内按 `action_id` 关联记录。派发记录缺少对应结果时，副作用仍然未知。
+用 `kuku::execution::WorkspaceActionReceipt::from_event` 解码[脚本内的派发和结果记录](events.md#跟踪一次工具调用)。在脚本的动作列表中，`kuku::WorkspaceScriptOperation::External(name)` 表示宿主或 MCP 调用，`ToolSearch` 表示工具发现。要取实际调用的完整名称，用 `action.tool.tool_name()`。`action.tool.name()` 是显示用的类别，外部调用统一显示为 `external`。
 
 `kuku::execution::FileMutationFacts` 描述写入、精确编辑或移除操作，提供路径、可用的变更前后哈希、字节计数和 `commit_state`。`published_unconfirmed` 表示文件变更已经发生，最终持久化尚未得到确认。重试前应检查文件。
 
@@ -290,9 +354,22 @@ async fn respond(
 
 ## 命名值
 
-调用 `Session::save_named_value(agent, name, source, replace).await` 时，`kuku::session::NamedValueSource` 可选 `Text`、`Json`、`Bytes` 或 `Output`。`Output` 按 ID 绑定已有捕获，无需复制。`Session::named_value` 解析单个名称，`Session::named_values` 列出 Agent 的绑定，无需读取正文。对于已关闭的 Session，`Session::read_named_values(events_path, agent)` 无需打开 writer 即可返回同样的元信息。
+把指令留在 `Input.text`。直接输入超过 `RuntimeLimits.max_input_bytes` 会失败。要发送大文件，请把已授权、可读的 `std::fs::File` 交给 `Session::save_named_file`，再按引用发送快照。在首个程序中为 `main` 设置 `tools: Some(vec!["read_output".into()])`，把发送问候的语句换成以下代码。
 
-用 `Session::read_agent_output(agent, output_id, &OutputRead)` 在 Agent 的权限内读取输出，或用 `Session::read_saved_agent_output` 读取已关闭 Session 的输出。通过 `Session::send_with_values` 或 `Session::send_configured_with_values` 提交已解析的 `OutputReference` 值，将这些引用绑定到输入。见[命名与分享语义](tools.md#命名会话值)。
+```rust
+let file = std::fs::File::open("build.log")?;
+let saved = session.save_named_file("main", "build_log", file, false).await?;
+let input = Input::new("inspect-log", "main", "Find the first error in the attached log.");
+let receipt = session.send_with_values(input, &[saved.reference])?;
+```
+
+`save_named_file` 从普通文件的第零字节开始流式读取，忽略句柄当前的位置。调用返回前请保持文件稳定。快照连同存储开销必须同时满足 `max_output_bytes` 和 `max_retained_output_bytes` 的剩余额度。读取或预留空间失败时，原绑定保持不变。Agent 收到引用，输入里不会附上原路径或文件正文。
+
+对于大段粘贴，调用 `session.save_named_value("main", "paste", kuku::NamedValueSource::Text(text), false).await?`，再按同样的方式发送返回值的 `reference`。其他来源有 `Json`、`Bytes` 和 `Output(id)`。最后一种直接绑定已有捕获，无需复制。要替换绑定，将最后一个参数设为 `true`。[命名与分享](tools.md#命名会话值)
+
+- 每次最多传八个互不重复的完整 `OutputReference`。来源为 `InputSource::Agent(address)` 时校验发送 Agent 的访问权，否则校验接收方的访问权。接收方按 ID 读取。以后替换绑定也不会改变这次投递的内容。
+- 需要同时提交配置时，用 `send_configured_with_values(input, config, &values)`，并设置非空的输入关联标识。用 `input_receipt_with_values(&input, &values)` 核对重试。
+- 用 `named_value`、`named_values` 或离线的 `Session::read_named_values(events_path, agent)` 查看元数据。用 `read_agent_output(agent, output_id, &OutputRead)` 或离线的 `Session::read_saved_agent_output` 读取正文。[仅凭日志能恢复哪些内容](events.md#输入来源)
 
 用 `Session::send_edited(input, values, event_id)` 从一条可见用户消息之前回退，并在同一次持久化操作中提交替代消息。用相同的命令 ID、替代消息和原事件重试，返回原接收回执。
 
@@ -330,9 +407,11 @@ cargo run -p kuku --example session_task -- \
 | `text_bytes` | 8 MiB | 一次编辑的源文本和替换结果，或一次完整写入的内容 |
 | `context_file_bytes` | 256 KiB | 单份记忆或项目指引文件 |
 
-默认限额允许 64 个 Agent、每 Agent 128 条待处理输入、65,536 输入字节、四个模型流、每 Agent 八个工具、每份保留输出 8 MiB、首次预览 8 KiB 和 128 条临时观察。宿主需要限制传输大小时，可通过 `RuntimeLimits::max_request_bytes` 设置序列化请求上限。预览至少 1 KiB，以保留完整引用和标志。
+默认限额允许 64 个 Agent、每 Agent 128 条待处理输入、65,536 输入字节、四个模型流、每个 Agent 在一个 Step 内并发调用八个工具、每份保留输出 8 MiB、首次预览 8 KiB 和 128 条临时观察。宿主需要限制传输大小时，可通过 `RuntimeLimits::max_request_bytes` 设置序列化请求上限。预览至少 1 KiB，以保留完整引用和标志。
 
-`RuntimeLimits.max_read_file_bytes` 设置[模型直读文件](tools.md#notes-by-tool)的字节预算，独立于仍用于搜索分页和保留输出预览的 `max_preview_bytes`。
+`RuntimeLimits.max_read_file_bytes` 设置[模型直读文件](tools.md#文件与-skill)的字节预算，独立于仍用于搜索分页和保留输出预览的 `max_preview_bytes`。
+
+同一次进入模型上下文的工具结果、Job 投递和委派答复，共享 `RuntimeLimits.max_batch_evidence_bytes` 设定的 UTF-8 文本额度。默认 64 KiB，可设为 1 KiB–16 MiB。kuku 先给回执和引用留出空间，再分配预览额度，分配与完成顺序无关。必要信息可能超过这个目标。用户明确输入的指令保留原文。重试和重开沿用[已经接纳的内容](events.md#大批工具结果算几条消息)。请求本身的上限仍然生效。
 
 `RuntimeLimits.max_requests_per_open` 可限制所有 Agent Turn 的总尝试数，重开后重置。`RuntimeLimits.max_output_tokens_per_request` 可为宿主上的每次响应设置生成上限。两者默认都是 `None`。Agent 显式设置的输出上限优先于模型配置，宿主上限适用于每个 Agent。Rust 的 `ModelConfig.max_output_tokens`、`AgentSelection.max_output_tokens` 和 `ModelSelection.max_output_tokens` 类型均为 `Option<u32>`。协议允许时，省略有效值就由供应商选择默认行为。请求准备记录给出本次请求采用的值。`session_task --max-output-tokens N` 同时设置宿主和主 Agent 的上限。[模型设置](config.md#模型设置)
 

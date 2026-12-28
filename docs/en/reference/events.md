@@ -23,7 +23,19 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 2. Match `record.address` and the Turn on `turn_settled`. Read `status`, `output`, `error` and `usage`. A successful settlement has status `idle`. The delivered answer can differ from the last `model.response`. For a stopped execution also check `agent_stopped` and `record.interruption.turn`.
 3. For an open Turn, inspect `delegation_waiting`, `question_waiting`, `permission_waiting` or `script_permission_waiting` and the corresponding replies. Use the [SDK receipt API](sdk.md#follow-an-input) to resolve the current outcome.
 
-Match each dispatch to its original call by Agent, Turn, `tool_call_id` and tool name. The same call must have a preparation record followed by permission to run. If the records disagree, opening the Session fails. If it matches but has no `tool.result`, [check for side effects before retrying](../how-it-works/permissions.md#recovery-and-side-effects).
+## Trace a tool call
+
+Match records by Agent, Turn and `tool_call_id`. For example, a deferred call can start with the following `tool.call` fields.
+
+```json
+{"tool":"call_tool","args":{"name":"mcp__repo__Second.echo","arguments":{"operation":"structured"}}}
+```
+
+The model history keeps that proposal. Look up `mcp__repo__Second.echo` in the submitted batch’s `definitions`. The prepared `args` are `{"operation":"structured"}`. Permission and dispatch records name the target. The original call ID pairs it with one `tool.result`. Dispatch requires matching preparation and permission. Inconsistent records prevent reopening.
+
+For a captured host result, inspect `structured.tool`, `structured.binding` for MCP and `structured.output_ref` for the stored bytes. Inside `run_js`, follow each `workspace.action` by its parent call ID and `action_id`. External actions record the exact tool name, including for declared reads. Look for `facts.args_sha256` at dispatch and `facts.binding` for MCP. [SDK decoding](sdk.md#workspace-execution)
+
+Check `outcome_unknown`, `cleanup_incomplete` and `output_persistence_failed` separately under `structured` or the nested action’s `facts`. They flag an unconfirmed effect, unfinished cleanup and a failure to save output, respectively. If dispatch has no matching outcome or the effect is unknown, [check before retrying](../how-it-works/permissions.md#recovery-and-side-effects).
 
 ## Record kinds
 
@@ -41,19 +53,25 @@ Match each dispatch to its original call by Agent, Turn, `tool_call_id` and tool
 | `runtime.model_rejected` | Provider rejection for context size before a [compaction attempt](../how-it-works/sessions.md#model-context-and-compaction). |
 | `runtime.compaction_started`, `runtime.compaction_finished`, `runtime.checkpoint_file_changes` | Trigger and outcome. A successful finish includes the new `segment`, `summary` and estimated input tokens before and after compaction. File changes link to the segment. After failure, check `continues_with_previous_context`. |
 | `tool.call` | A proposal with `tool`, original `args`, `request_id`, `index` and `tool_call_id`. |
-| `runtime.tool_batch_submitted` | `origin` (`model` or `harness`), `request_id`, ordered `tool_call_ids` and `definitions` mapping each tool name to a fingerprint or `null` for an unknown tool. |
-| `runtime.tool_prepared` | Final `args`, input `source` and target `workspace` for the call. |
+| `runtime.tool_batch_submitted` | `origin` (`model` or `harness`), `request_id`, ordered `tool_call_ids` and `definitions` mapping each target name to a fingerprint or `null` for an unknown tool. |
+| `runtime.tool_prepared` | Final `args`, input `source` and target `workspace`, plus `binding` for MCP. |
 | `permission.requested`, `permission.allow`, `permission.deny` | Request or decision for a tool and call ID. Decisions include `source`. Denials include `reason`. |
-| `runtime.tool_dispatched`, `tool.result` | Pre-execution dispatch marker and [paired result](tools.md#tool-result-envelope). A Harness decline produces one `blocked` result per call with `structured.kind` set to `not_dispatched` and `structured.source` set to `harness`. |
+| `runtime.tool_dispatched`, `tool.result` | Pre-execution dispatch marker and [paired result](tools.md#reading-a-tool-result). A Harness decline produces one `blocked` result per call with `structured.kind` set to `not_dispatched` and `structured.source` set to `harness`. |
 | `workspace.action` | An operation inside `run_js`. Match `action_id` within `tool_call_id` and inspect `tool`, `target`, `status` and `facts`. |
 
 ### Counting large tool results
+
+A `tool_directory` message lists deferred tools or groups them by source. A changed directory is appended to the active context.
+
+To see what the model received, read the confirmed `runtime.context_admitted` message with `origin: "tool_results"`. The [batch budget](sdk.md#limits-and-accounting) can shorten previews even when `tool.result.truncated` is false. The original `tool.result` stays intact. Shortened JSON previews carry `batch_truncated: true`.
 
 A Step can return more tool results than fit on one journal line. Read the `block_offset` parts in order for the same Agent, `segment` and `ordinal`. Together they contain `block_count` blocks and count as one message in `context_head`. A new part at offset zero restarts that message. Only a matching `runtime.step_prepared` or successful `runtime.compaction_finished` confirms it. The SDK handles this when you reopen a Session.
 
 ## Input sources
 
 On `message.user`, `conversation` is the recipient. `delivery.command_id` links to the input and `delivery.steering` marks admission into an existing Turn. `delivery.values` carries granted output references separately from `text`. Pasting a reference into text grants no access. The queue and [server history](server-api.md#snapshot-history-and-observation) use the same source structure.
+
+Restoring `events.jsonl` alone recovers receipts, [named value](sdk.md#named-values) metadata, grants and admitted messages. Keep the Session’s `outputs/` files to read the original bytes. If a capture is missing, the SDK can still verify its delivery receipt. Reading it or attaching it to a new input fails with `Error::OutputUnavailable`.
 
 | `source.kind` | `source.identity` |
 |---|---|

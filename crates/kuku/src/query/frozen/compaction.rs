@@ -2,12 +2,19 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use serde::Deserialize;
+use serde_json::Value;
+
 use super::{ContextCommit, MessageOrigin, OwnedRequestBase, model_history};
-use crate::context::runtime::{AdmittedMessage, read_indexed_event};
+use crate::context::runtime::{
+    AdmittedMessage, CheckpointFileChanges, ToolCalls, read_indexed_event,
+};
 use crate::context::{CanonicalMessage, MessageBlock};
 use crate::event::{EventPayload, EventStore};
+use crate::execution::OutputReference;
 use crate::query::request::estimated_message_tokens;
 use crate::query::types::{FailedCompaction, TurnState};
+use crate::tool::builtin::run_command::output::validate_output_id;
 use crate::{InputSource, Result};
 
 impl ContextCommit {
@@ -76,6 +83,7 @@ impl ContextCommit {
         retained: &HashSet<usize>,
         preview_bytes: Option<usize>,
     ) -> Vec<CanonicalMessage> {
+        let mut calls = ToolCalls::default();
         self.messages[..source_end]
             .iter()
             .enumerate()
@@ -86,15 +94,19 @@ impl ContextCommit {
                         MessageOrigin::Response | MessageOrigin::ToolResults
                     )
             })
-            .map(|(_, entry)| &entry.message)
-            .filter_map(|message| {
-                let mut message = message.clone();
+            .filter_map(|(_, entry)| {
+                if entry.origin == MessageOrigin::Response {
+                    calls = ToolCalls::new(&entry.message.blocks);
+                }
+                let mut message = entry.message.clone();
                 message.blocks.retain_mut(|block| match block {
                     MessageBlock::Thinking(_) | MessageBlock::ProviderReplay { .. } => false,
                     MessageBlock::ToolResult(result) => {
                         result.structured = None;
                         if let Some(limit) = preview_bytes {
-                            result.truncated |= excerpt(&mut result.model_content, limit);
+                            calls.limit_result(entry.turn, result, limit, |text, limit, _| {
+                                excerpt(text, limit)
+                            });
                             excerpt(&mut result.summary, limit);
                         }
                         true
@@ -164,10 +176,19 @@ impl ContextCommit {
         input_turns: Option<&HashSet<u64>>,
         manual: bool,
     ) -> Result<(HashSet<usize>, usize)> {
-        let mut retained: HashSet<usize> = [self.runtime_date_index, self.permission_mode_index]
-            .into_iter()
-            .flatten()
-            .collect();
+        let latest = |origin| {
+            self.messages
+                .iter()
+                .rposition(|entry| entry.origin == origin)
+        };
+        let mut retained: HashSet<usize> = [
+            self.runtime_date_index,
+            latest(MessageOrigin::PermissionMode),
+            latest(MessageOrigin::ToolDirectory),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let Some(input_turns) = input_turns else {
             return Ok((retained, self.messages.len()));
         };
@@ -195,6 +216,8 @@ impl ContextCommit {
         pending: &TurnState,
         source_end: usize,
     ) -> Result<()> {
+        use crate::event::tool::{ToolFact, ToolPhase};
+
         // A pending native result may remain visible after its confirmed file
         // changes have already been counted in the preceding checkpoint.
         let source = &self.messages[..source_end];
@@ -205,7 +228,7 @@ impl ContextCommit {
         let mut response = 0;
         let mut first = u64::MAX;
         let mut last = 0;
-        let mut sources = HashMap::<_, Vec<_>>::new();
+        let mut sources = HashMap::<_, HashMap<_, Vec<_>>>::new();
         for entry in source {
             if entry.origin == MessageOrigin::Response {
                 response = entry.admitted_at;
@@ -216,9 +239,11 @@ impl ContextCommit {
             for block in &entry.message.blocks {
                 if let MessageBlock::ToolResult(result) = block {
                     sources
-                        .entry((entry.turn, result.tool_call_id.as_str()))
+                        .entry(entry.turn)
                         .or_default()
-                        .push(response..=entry.admitted_at);
+                        .entry(result.tool_call_id.as_str())
+                        .or_default()
+                        .push((response..=entry.admitted_at, None));
                     first = first.min(response);
                     last = last.max(entry.admitted_at);
                 }
@@ -234,6 +259,22 @@ impl ContextCommit {
             if event.id > last {
                 return Ok(false);
             }
+            // The dispatch identifies the actual tool, including call_tool.
+            // Resolve it only inside the selected call's own response range.
+            if let EventPayload::Unknown(value) = &event.payload
+                && let Some(ToolFact {
+                    agent: owner,
+                    turn,
+                    phase: ToolPhase::Dispatched { id, tool },
+                }) = ToolFact::read(value)
+                && owner == agent
+                && let Some(ranges) = sources.get_mut(&turn).and_then(|calls| calls.get_mut(id))
+                && let Some((_, name)) = ranges
+                    .iter_mut()
+                    .find(|(range, _)| range.contains(&event.id))
+            {
+                *name = Some(tool.to_owned());
+            }
             if let EventPayload::ToolResult {
                 turn,
                 conversation,
@@ -244,11 +285,17 @@ impl ContextCommit {
             } = &event.payload
             {
                 if conversation.as_str() == agent
-                    && sources
-                        .get(&(*turn, tool_call_id.as_str()))
-                        .is_some_and(|ranges| ranges.iter().any(|range| range.contains(&event.id)))
+                    && let Some(ranges) = sources
+                        .get_mut(turn)
+                        .and_then(|calls| calls.get_mut(tool_call_id.as_str()))
+                    && let Some((_, name)) = ranges
+                        .iter_mut()
+                        .find(|(range, _)| range.contains(&event.id))
                 {
                     files.record_result(status, facts);
+                    if let Some(tool) = name.take() {
+                        record_output_references(files, event.id, &tool, status, facts);
+                    }
                 }
             }
             Ok(true)
@@ -363,7 +410,12 @@ impl ContextCommit {
         limit: usize,
     ) -> bool {
         let mut changed = false;
+        let mut calls = ToolCalls::default();
         for entry in Arc::make_mut(&mut self.messages) {
+            if entry.origin == MessageOrigin::Response {
+                calls = ToolCalls::new(&entry.message.blocks);
+                continue;
+            }
             if entry.origin != MessageOrigin::ToolResults {
                 continue;
             }
@@ -371,19 +423,15 @@ impl ContextCommit {
                 let MessageBlock::ToolResult(result) = block else {
                     continue;
                 };
-                if result.model_content.len() <= limit {
-                    continue;
-                }
-                let notice = format!(
-                    "\n[Middle omitted. Session journal tool.result in Turn {}, tool_call_id {:?}. \
-                     If available, search query_session for that ID to locate the receipt. \
-                     Use read_output by ID or name for saved output.]\n",
-                    entry.turn, result.tool_call_id
-                );
-                if shorten(&mut result.model_content, limit, &notice) {
-                    result.truncated = true;
-                    changed = true;
-                }
+                changed |= calls.limit_result(entry.turn, result, limit, |text, limit, id| {
+                    let notice = format!(
+                        "\n[Middle omitted. Session journal tool.result in Turn {}, tool_call_id {id:?}. \
+                         If available, search query_session for that ID to locate the receipt. \
+                         Use read_output by ID or name for saved output.]\n",
+                        entry.turn
+                    );
+                    shorten(text, limit, &notice)
+                });
             }
         }
         if changed {
@@ -393,6 +441,79 @@ impl ContextCommit {
             );
         }
         changed
+    }
+}
+
+// Take locators only from the same visible receipts as file changes. Script
+// return values and arbitrary text are never a source of output identities.
+fn record_output_references(
+    files: &mut CheckpointFileChanges,
+    event: u64,
+    tool: &str,
+    status: &str,
+    facts: &Value,
+) {
+    let mut record = |reference: OutputReference| {
+        if reference.bytes != 0
+            && reference.offset.checked_add(reference.bytes).is_some()
+            && validate_output_id(&reference.id).is_ok()
+        {
+            files.record_output(event, reference);
+        }
+    };
+    let script = tool == "run_js" && facts["kind"] == "workspace_script_result";
+    let actions = facts["actions"]
+        .as_array()
+        .filter(|_| script)
+        .into_iter()
+        .flatten()
+        .filter_map(|action| {
+            Some((
+                action["tool"].as_str()?,
+                action["status"].as_str()?,
+                &action["result"],
+            ))
+        });
+    for (name, status, result) in actions.chain(std::iter::once((tool, status, facts))) {
+        let reference = match name {
+            "save_value" if status == "ok" => &result["reference"],
+            "run_command" | "fetch_url" => &result["output_ref"],
+            "finish_output" if script && status == "ok" => &result["output_ref"],
+            "run_js" if script => {
+                if let Ok(reference) = OutputReference::deserialize(&result["console_output_ref"]) {
+                    record(reference);
+                }
+                &result["output_ref"]
+            }
+            // A later read of the same output provides a more useful byte range.
+            "read_output" | "search_output" if status == "ok" => {
+                if let (Some(id), Some(offset), Some(end)) = (
+                    result["output_id"].as_str(),
+                    result["offset"].as_u64(),
+                    result["next_offset"].as_u64(),
+                ) && end > offset
+                {
+                    record(OutputReference {
+                        id: id.into(),
+                        offset,
+                        bytes: end - offset,
+                    });
+                }
+                continue;
+            }
+            // Only the SDK's own capture is authoritative. Adapter data can
+            // contain arbitrary output-shaped objects.
+            _ if result["kind"] == "host_tool_result"
+                && result["tool"] == name
+                && result["output_id"] == result["output_ref"]["id"] =>
+            {
+                &result["output_ref"]
+            }
+            _ => continue,
+        };
+        if let Ok(reference) = OutputReference::deserialize(reference) {
+            record(reference);
+        }
     }
 }
 
@@ -494,6 +615,100 @@ fn shorten(text: &mut String, limit: usize, notice: &str) -> bool {
     let tail = text.ceil_char_boundary(text.len() - half);
     text.replace_range(head..tail, notice);
     true
+}
+
+#[test]
+fn checkpoints_keep_recent_output_locations_across_successors_without_copying_bodies() {
+    use serde_json::json;
+
+    let mut first = CheckpointFileChanges::default();
+    for event in 1..=6 {
+        record_output_references(
+            &mut first,
+            event,
+            "run_command",
+            "ok",
+            &json!({
+                "kind":"command_result", "output_ref":{"id":format!("out_{event}"),"offset":0,"bytes":500},
+            }),
+        );
+    }
+    let mut preview = CheckpointFileChanges::default();
+    preview.update_preview(&first).unwrap();
+    let mut restored: CheckpointFileChanges =
+        serde_json::from_slice(&serde_json::to_vec(&preview).unwrap()).unwrap();
+    let mut delta = CheckpointFileChanges::default();
+    record_output_references(
+        &mut delta,
+        7,
+        "run_js",
+        "ok",
+        &json!({
+            "kind":"workspace_script_result",
+            "value":{"output_ref":{"id":"untrusted","offset":0,"bytes":99}},
+            "actions":[{"tool":"finish_output","status":"ok","result":{"output_ref":{"id":"script","offset":0,"bytes":120}}}],
+            "console_output_ref":{"id":"empty","offset":0,"bytes":0}
+        }),
+    );
+    record_output_references(
+        &mut delta,
+        8,
+        "read_output",
+        "ok",
+        &json!({
+            "output_id":"out_6", "offset":20, "next_offset":50, "segments":[{"text":"raw evidence"}]
+        }),
+    );
+    restored.update_preview(&delta).unwrap();
+    let summary = restored.append_to("Work still pending.", false);
+    assert!(summary.starts_with("Work still pending."));
+    assert_eq!(4, summary.matches("tool.result").count());
+    assert_eq!(1, summary.matches("out_6").count());
+    assert!(summary.contains(r#"tool.result 8 {"id":"out_6","offset":20,"bytes":30}"#));
+    assert!(summary.contains("script") && summary.contains("out_4"));
+    for omitted in ["out_3", "untrusted", "empty", "raw evidence"] {
+        assert!(!summary.contains(omitted));
+    }
+}
+
+#[test]
+fn checkpoint_uses_saved_value_receipts_but_never_adapter_data_or_script_returns() {
+    use serde_json::json;
+
+    let saved =
+        |id| json!({"kind":"text","name":"note","reference":{"id":id,"offset":0,"bytes":5}});
+    let mut files = CheckpointFileChanges::default();
+    record_output_references(&mut files, 1, "save_value", "ok", &saved("direct"));
+    record_output_references(&mut files, 2, "save_value", "error", &saved("failed_save"));
+    let script = json!({
+        "kind":"workspace_script_result",
+        "value":saved("returned"),
+        "actions":[
+            {"tool":"save_value","status":"ok","result":saved("nested")},
+            {"tool":"save_value","status":"unknown","result":saved("unconfirmed")},
+            {"tool":"read_file","status":"ok","result":saved("other_tool")},
+            {"tool":"helper","status":"ok","result":{"output_ref":{"id":"unverified","offset":0,"bytes":1}}}
+        ]
+    });
+    // A save may have succeeded before a later part of the script failed.
+    record_output_references(&mut files, 3, "run_js", "error", &script);
+    record_output_references(
+        &mut files,
+        4,
+        "helper",
+        "ok",
+        &json!({
+            "kind":"host_tool_result","tool":"helper","output_id":"captured",
+            "output_ref":{"id":"captured","offset":0,"bytes":200},
+            "data":{"output_ref":{"id":"forged","offset":0,"bytes":99},"actions":script["actions"]},
+        }),
+    );
+    record_output_references(&mut files, 5, "helper", "ok", &script);
+    let summary = files.append_to("", false);
+    assert_eq!(3, summary.matches("tool.result").count());
+    assert!(summary.contains(r#"tool.result 1 {"id":"direct","offset":0,"bytes":5}"#));
+    assert!(summary.contains(r#"tool.result 3 {"id":"nested","offset":0,"bytes":5}"#));
+    assert!(summary.contains(r#"tool.result 4 {"id":"captured","offset":0,"bytes":200}"#));
 }
 
 #[test]

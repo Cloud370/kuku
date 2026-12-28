@@ -23,7 +23,19 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 2. 在 `turn_settled` 中匹配 `record.address` 和 Turn，读取 `status`、`output`、`error` 和 `usage`。成功结算时状态为 `idle`。最终交付的答复可能与最后一条 `model.response` 不同。执行被停止时，还要看 `agent_stopped` 和 `record.interruption.turn`。
 3. 如果 Turn 尚未结束，查看 `delegation_waiting`、`question_waiting`、`permission_waiting` 或 `script_permission_waiting` 和对应的回复。也可用 [SDK 回执接口](sdk.md#跟踪一次输入)查询当前结果。
 
-核对派发记录时，Agent、Turn、`tool_call_id` 和工具名都应与原调用一致。同一次调用还要先有准备记录，再有允许执行的记录。记录对不上时，Session 会拒绝打开。如果派发记录匹配却没有 `tool.result`，请[先核对副作用再重试](../how-it-works/permissions.md#恢复与副作用)。
+## 跟踪一次工具调用
+
+用 Agent、Turn 和 `tool_call_id` 关联各条记录。例如，延迟工具的 `tool.call` 可能包含以下字段。
+
+```json
+{"tool":"call_tool","args":{"name":"mcp__repo__Second.echo","arguments":{"operation":"structured"}}}
+```
+
+模型历史保留这条原始提议。在已提交批次的 `definitions` 中查找 `mcp__repo__Second.echo`。准备后的 `args` 为 `{"operation":"structured"}`，授权和派发记录也使用目标工具名。用原调用 ID 找到唯一配对的 `tool.result`。派发前必须有匹配的准备和授权记录。记录不一致时，Session 会拒绝打开。
+
+宿主工具的捕获结果中，`structured.tool` 是工具名，MCP 的 `structured.binding` 是实际目标，`structured.output_ref` 指向保存的内容。对于 `run_js`，按外层调用 ID 和 `action_id` 跟踪每项 `workspace.action`。即使外部工具声明为只读，也会记录精确名称。派发时查看 `facts.args_sha256`，MCP 调用还可查看 `facts.binding`。[SDK 解码方法](sdk.md#工作区执行)
+
+分别检查 `structured` 或内层动作 `facts` 中的 `outcome_unknown`、`cleanup_incomplete` 和 `output_persistence_failed`。它们依次表示效果未确认、清理未完成和输出保存失败。派发后缺少对应结果，或无法确认实际影响时，请[先核实再重试](../how-it-works/permissions.md#恢复与副作用)。
 
 ## 记录类型
 
@@ -41,19 +53,25 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 | `runtime.model_rejected` | Provider 因上下文超限拒绝请求，随后[尝试压缩](../how-it-works/sessions.md#模型上下文与压缩)。 |
 | `runtime.compaction_started`、`runtime.compaction_finished`、`runtime.checkpoint_file_changes` | 压缩的触发原因和结果。成功时包含新上下文段 `segment`、摘要 `summary` 和压缩前后的输入 token 估算值。文件变更与该上下文段关联。压缩失败时查看 `continues_with_previous_context`。 |
 | `tool.call` | 调用提议，含 `tool`、原始 `args`、`request_id`、`index` 和 `tool_call_id`。 |
-| `runtime.tool_batch_submitted` | `origin`（`model` 或 `harness`）、`request_id`、按顺序排列的 `tool_call_ids`，以及从工具名称映射到定义指纹的 `definitions`。未知工具的指纹为 `null`。 |
-| `runtime.tool_prepared` | 调用的最终参数 `args`、输入来源 `source` 和目标工作目录 `workspace`。 |
+| `runtime.tool_batch_submitted` | `origin`（`model` 或 `harness`）、`request_id`、按顺序排列的 `tool_call_ids`，以及从目标工具名映射到定义指纹的 `definitions`。未知工具的指纹为 `null`。 |
+| `runtime.tool_prepared` | 调用的最终参数 `args`、输入来源 `source` 和目标工作目录 `workspace`。MCP 调用还带有 `binding`。 |
 | `permission.requested`、`permission.allow`、`permission.deny` | 与工具和调用 ID 对应的请求或决定。决定含 `source`，拒绝时还有 `reason`。 |
-| `runtime.tool_dispatched`、`tool.result` | 执行前的派发标记与[配对结果](tools.md#tool-result-envelope)。Harness 拒绝整批时，每项调用都有一条 `blocked` 结果，`structured.kind` 为 `not_dispatched`，`structured.source` 为 `harness`。 |
+| `runtime.tool_dispatched`、`tool.result` | 执行前的派发标记与[配对结果](tools.md#看懂工具结果)。Harness 拒绝整批时，每项调用都有一条 `blocked` 结果，`structured.kind` 为 `not_dispatched`，`structured.source` 为 `harness`。 |
 | `workspace.action` | `run_js` 内的操作。在 `tool_call_id` 内匹配 `action_id`，查看 `tool`、`target`、`status` 和 `facts`。 |
 
 ### 大批工具结果算几条消息
+
+`tool_directory` 消息列出延迟工具，数量多时按来源分组。目录变动时，在当前上下文末尾追加新目录。
+
+要核实模型实际看到了什么，查看已确认的 `runtime.context_admitted` 消息，找出 `origin: "tool_results"` 的记录。即使 `tool.result.truncated` 为 false，[整批额度](sdk.md#限额与用量)也可能缩短预览。原始 `tool.result` 保持不变。缩短后的 JSON 预览带有 `batch_truncated: true`。
 
 同一批工具结果有时一行写不下。按 Agent、`segment` 和 `ordinal` 找到同一条消息的各部分，再按 `block_offset` 拼起来。凑齐 `block_count` 个内容块后，`context_head` 只算一条消息。如果再次看到偏移为零，从那里重新拼。只有后面匹配的 `runtime.step_prepared` 或成功的 `runtime.compaction_finished` 才能确认这条消息。用 SDK 重开 Session 时，kuku 会自动处理这些细节。
 
 ## 输入来源
 
 在 `message.user` 中，`conversation` 是接收方。`delivery.command_id` 关联原输入，`delivery.steering` 表示消息是否加入已有 Turn。已授权的输出引用存入 `delivery.values`，与正文 `text` 分开。在正文里粘贴引用不能授予访问权。队列与[服务端历史](server-api.md#快照历史与观察)共用相同的来源结构。
+
+只用 `events.jsonl` 可以恢复回执、[命名值](sdk.md#命名值)元数据、已授予的访问权和已接纳的消息。要读取原始字节，请保留 Session 的 `outputs/` 文件。捕获文件丢失时，SDK 仍可核对原投递的回执。读取该内容或把它附到新输入时会返回 `Error::OutputUnavailable`。
 
 | `source.kind` | `source.identity` |
 |---|---|

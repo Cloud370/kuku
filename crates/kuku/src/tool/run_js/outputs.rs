@@ -187,8 +187,10 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         ("append_output", "Append UTF-8 text to an open script output.", json!({"id":{"type":"string"},"text":{"type":"string"}}), json!(["id","text"])),
         ("finish_output", "Finish a derived output and return its immutable output reference and capture status.", json!({"id":{"type":"string"}}), json!(["id"])),
     ].into_iter().map(|(name, description, properties, required)| ToolDefinition {
-        name:name.into(), description:description.into(),
-        input_schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
-        read_only:false, max_result_chars:1024,risk:"session".into(),
+        name: name.into(),
+        description: description.into(),
+        input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+        read_only: false,
+        risk: "session".into(),
     }).collect()
 }

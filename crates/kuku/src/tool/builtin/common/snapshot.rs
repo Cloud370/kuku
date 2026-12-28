@@ -8,13 +8,6 @@ use crate::conversation::address::ConversationAddress;
 use crate::event::{EventPayload, StoredEvent};
 use crate::tool::{ToolErrorReason, ToolResultEnvelope};
 
-pub(crate) struct ReadSnapshot {
-    pub(crate) event_id: u64,
-    start_line: usize,
-    line_count: usize,
-    is_full_file_snapshot: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExecutorObservation {
     pub(crate) canonical_path: PathBuf,
@@ -128,25 +121,6 @@ impl WriteEvidence<'_> {
         required_text: Option<&str>,
         current_hash: &str,
     ) -> WriteSnapshotLookup {
-        self.find_snapshot(path, require_full, required_text, current_hash, true)
-    }
-
-    pub(crate) fn find_full_read(&self, path: &Path, current_hash: &str) -> WriteSnapshotLookup {
-        self.find_snapshot(path, true, None, current_hash, false)
-    }
-
-    pub(crate) fn is_model(&self) -> bool {
-        matches!(self, Self::Model { .. })
-    }
-
-    fn find_snapshot(
-        &self,
-        path: &Path,
-        require_full: bool,
-        required_text: Option<&str>,
-        current_hash: &str,
-        allow_written: bool,
-    ) -> WriteSnapshotLookup {
         match self {
             Self::Model {
                 conversation,
@@ -158,16 +132,25 @@ impl WriteEvidence<'_> {
                 require_full,
                 required_text,
                 Some(current_hash),
-                allow_written,
             ),
-            Self::Executor(observations) => find_executor_snapshot(
-                observations,
-                path,
-                require_full,
-                current_hash,
-                allow_written,
-            ),
+            Self::Executor(observations) => {
+                find_executor_snapshot(observations, path, require_full, current_hash, true)
+            }
         }
+    }
+
+    pub(crate) fn find_for_removal(&self, path: &Path, current_hash: &str) -> WriteSnapshotLookup {
+        match self {
+            Self::Model { .. } => self.find(path, true, None, current_hash),
+            // A script must read the file in this execution or pin its version.
+            Self::Executor(observations) => {
+                find_executor_snapshot(observations, path, true, current_hash, false)
+            }
+        }
+    }
+
+    pub(crate) fn is_model(&self) -> bool {
+        matches!(self, Self::Model { .. })
     }
 }
 
@@ -231,58 +214,38 @@ pub(crate) fn snapshot_stale_error(relative: &str, event_id: u64) -> ToolResultE
 
 pub(crate) fn find_covering_read(
     events: &[StoredEvent],
-    conversation: &crate::conversation::address::ConversationAddress,
+    conversation: &ConversationAddress,
     canonical_path: &Path,
     content_hash: &str,
     start_line: usize,
     line_count: usize,
-) -> Option<ReadSnapshot> {
-    let canonical_path = canonical_path.to_string_lossy();
+    rendered: &str,
+) -> Option<u64> {
+    let canonical_path = canonical_path.to_str()?;
     crate::context::replay::effective_snapshot_events(events, conversation)
         .into_iter()
         .rev()
         .find_map(|event| {
             let EventPayload::ToolResult {
-                status,
+                model_content,
                 structured: Some(structured),
                 ..
             } = &event.payload
             else {
                 return None;
             };
-            if status != "ok"
-                || structured["kind"] != "file_content"
-                || structured["cached"] == true
-                || structured["read_by"] == "executor"
-            {
-                return None;
-            }
-            if structured["canonical_path"].as_str()? != canonical_path
-                || structured["content_hash"].as_str()? != content_hash
-            {
-                return None;
-            }
-            let snapshot = ReadSnapshot {
-                event_id: structured["read_event_id"].as_u64().unwrap_or(event.id),
-                start_line: structured["start_line"].as_u64()? as usize,
-                line_count: structured["line_count"].as_u64()? as usize,
-                is_full_file_snapshot: structured["is_full_file_snapshot"]
-                    .as_bool()
-                    .unwrap_or(false),
-            };
-            if snapshot.covers(start_line, line_count) {
-                Some(snapshot)
-            } else {
-                None
-            }
+            // Only Context can attest that this exact result is still in the
+            // Agent's request. A stored read alone is never proof of visibility.
+            (structured["kind"] == "file_content"
+                && structured["read_by"] == "model"
+                && structured["context_visible"] == true
+                && structured["canonical_path"] == canonical_path
+                && structured["content_hash"] == content_hash
+                && structured["start_line"] == start_line
+                && structured["line_count"] == line_count
+                && model_content == rendered)
+                .then_some(event.id)
         })
-}
-
-impl ReadSnapshot {
-    fn covers(&self, start_line: usize, line_count: usize) -> bool {
-        self.is_full_file_snapshot
-            || (self.start_line == start_line && self.line_count == line_count)
-    }
 }
 
 pub(crate) fn find_write_snapshot(
@@ -292,7 +255,6 @@ pub(crate) fn find_write_snapshot(
     require_full_file: bool,
     required_text: Option<&str>,
     current_content_hash: Option<&str>,
-    allow_written: bool,
 ) -> WriteSnapshotLookup {
     let canonical_path = canonical_path.to_string_lossy();
     let mut saw_path_snapshot = false;
@@ -315,11 +277,16 @@ pub(crate) fn find_write_snapshot(
         {
             continue;
         }
+        // A native read in the current batch can locate an exact edit. Until
+        // Context confirms visibility it cannot supply a whole file, even by
+        // filling the final gap between previously admitted pages.
+        let locate_edit =
+            !require_full_file && required_text.is_some() && structured["kind"] == "file_content";
+        if !locate_edit && structured["context_visible"] != true {
+            continue;
+        }
         let (content_hash, coverage, event_id) =
             if let Some((_, hash)) = crate::context::replay::supplied_file_version(structured) {
-                if !allow_written {
-                    continue;
-                }
                 (hash, ReadCoverage::Full, event.id)
             } else {
                 let Some(hash) = structured["content_hash"].as_str() else {

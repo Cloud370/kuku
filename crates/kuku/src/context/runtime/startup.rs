@@ -6,7 +6,7 @@ use crate::event::tool;
 use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::{Error, Result};
 
-use super::{MAX_SELECTION_BYTES_FACTOR, SnapshotCache, read_indexed_event};
+use super::{ContextCursor, MAX_SELECTION_BYTES_FACTOR, SnapshotCache, read_indexed_event};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct StartupCache {
@@ -67,10 +67,6 @@ impl StartupCache {
                     return;
                 };
                 match value["kind"].as_str() {
-                    Some("runtime.context_admitted" | "runtime.step_prepared") => {
-                        self.agent(agent).snapshots.observe_context(value);
-                        return;
-                    }
                     Some(
                         tool::SUBMITTED
                         | tool::PREPARED
@@ -122,7 +118,24 @@ impl StartupCache {
 
     pub(crate) fn read(&mut self, path: &Path, agent: &str) -> Result<Vec<StoredEvent>> {
         match self.refresh(path, agent)? {
-            Some(startup) => startup.events(path),
+            Some(startup) => startup.events(path, None),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) fn read_for_workspace(
+        &mut self,
+        path: &Path,
+        agent: &str,
+        cursor: &ContextCursor,
+    ) -> Result<Vec<StoredEvent>> {
+        if cursor.agent != agent {
+            return Err(Error::InvalidEventStream(
+                "file evidence belongs to another Agent".into(),
+            ));
+        }
+        match self.refresh(path, agent)? {
+            Some(startup) => startup.events(path, Some(cursor)),
             None => Ok(Vec::new()),
         }
     }
@@ -146,6 +159,8 @@ struct AgentStartup {
 // and batch validation. Only unpaired calls need the action and its authority.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PendingTool {
+    wrapped: bool,
+    native_read: bool,
     arguments: Vec<(u64, serde_json::Value)>,
     actions: Vec<StoredEvent>,
     deferred: Vec<u64>,
@@ -212,7 +227,13 @@ impl AgentStartup {
             return Ok(());
         }
         let mut event = event.clone();
-        let changed = self.snapshots.observe_result(&mut event, agent)?;
+        let native_read = current
+            && matches!(
+                &event.payload,
+                EventPayload::ToolResult { tool_call_id, conversation, .. }
+                    if conversation == agent && self.pending.get(tool_call_id).is_some_and(|call| call.native_read)
+            );
+        let changed = self.snapshots.observe_result(&mut event, native_read)?;
         if current {
             self.record_current(event)?;
         } else if !changed {
@@ -240,6 +261,12 @@ impl AgentStartup {
             _ => None,
         };
         if let Some(pending) = action.and_then(|id| self.pending.get_mut(id)) {
+            // Record the actual dispatch before a large action is deferred.
+            if let EventPayload::Unknown(value) = &event.payload
+                && value["kind"] == tool::DISPATCHED
+            {
+                pending.native_read = value["tool"] == "read_file";
+            }
             if pending.reserve(
                 event.id,
                 serde_json::to_vec(&event)?.len() + 1,
@@ -259,11 +286,20 @@ impl AgentStartup {
                 *message = String::new();
             }
             EventPayload::ToolCall {
-                tool_call_id, args, ..
+                tool_call_id,
+                tool,
+                args,
+                ..
             } => {
                 let pending = self.pending.entry(tool_call_id.clone()).or_default();
                 let body = args.take();
-                // Account for the null argument marker in the permanent projection.
+                // A completed deferred call still needs its exact dispatch
+                // identity. Only an open call can recover the original body.
+                let (target, _) = crate::tool::registry::action(tool, &body);
+                if target != tool {
+                    pending.wrapped = true;
+                    *tool = target.to_owned();
+                }
                 let bytes = serde_json::to_vec(&body)?
                     .len()
                     .saturating_sub(b"null".len());
@@ -297,7 +333,7 @@ impl AgentStartup {
         Ok(())
     }
 
-    fn events(&mut self, path: &Path) -> Result<Vec<StoredEvent>> {
+    fn events(&mut self, path: &Path, cursor: Option<&ContextCursor>) -> Result<Vec<StoredEvent>> {
         trim_snapshot_cache(
             self.current_bytes + self.skills_bytes + self.pending_bytes,
             &mut self.snapshots,
@@ -311,25 +347,33 @@ impl AgentStartup {
             .iter()
             .chain(self.pending.values().flat_map(|pending| &pending.actions))
             .chain(&self.skills)
-            .chain(
-                self.snapshots
-                    .entries
-                    .iter()
-                    .filter(|(key, snapshot)| {
-                        matches!(key, super::SnapshotKey::Read(..))
-                            || self.snapshots.visible_writes.contains(&snapshot.event.id)
-                    })
-                    .map(|(_, snapshot)| &snapshot.event),
-            )
             .map(|event| (event.id, event.clone()))
             .collect::<BTreeMap<_, _>>();
+        if let Some(cursor) = cursor {
+            let batch_start = if self.pending.is_empty() {
+                None
+            } else {
+                self.current.iter().rev().find_map(|event| {
+                    matches!(&event.payload, EventPayload::Unknown(value) if value["kind"] == tool::SUBMITTED)
+                        .then_some(event.id)
+                })
+            };
+            for snapshot in self.snapshots.entries.values() {
+                if let Some(event) = snapshot.for_workspace(cursor, batch_start) {
+                    selected.insert(event.id, event);
+                }
+            }
+        }
         for pending in self.pending.values() {
             for (id, body) in &pending.arguments {
                 if let Some(StoredEvent {
-                    payload: EventPayload::ToolCall { args, .. },
+                    payload: EventPayload::ToolCall { tool, args, .. },
                     ..
                 }) = selected.get_mut(id)
                 {
+                    if pending.wrapped {
+                        *tool = "call_tool".into();
+                    }
                     *args = body.clone();
                 }
             }
@@ -421,7 +465,7 @@ mod tests {
     use super::{
         EventPayload, EventStore, SnapshotCache, StartupCache, StoredEvent, trim_snapshot_cache,
     };
-    use crate::context::runtime::{FileSnapshot, SnapshotKey};
+    use crate::context::runtime::FileSnapshot;
 
     fn start(turn: u64) -> EventPayload {
         EventPayload::TurnStarted {
@@ -429,6 +473,56 @@ mod tests {
             conversation: "main".into(),
             turn,
         }
+    }
+
+    #[test]
+    fn deferred_call_retains_its_target_but_only_open_calls_restore_arguments() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let mut writer = EventStore::open(&path).unwrap();
+        writer.append(start(1)).unwrap();
+        let original = json!({"name":"remote_lookup","arguments":{"query":"private".repeat(128)}});
+        let proposal = writer
+            .append(EventPayload::ToolCall {
+                ts: String::new(),
+                conversation: "main".into(),
+                turn: 1,
+                index: 0,
+                request_id: "req_1".into(),
+                tool_call_id: "remote".into(),
+                tool: "call_tool".into(),
+                args: original,
+            })
+            .unwrap();
+        let mut cache = StartupCache::new(4096);
+        assert_eq!(proposal, cache.read(&path, "main").unwrap()[1]);
+        let mut restored: StartupCache =
+            serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
+        assert_eq!(proposal, restored.read(&path, "main").unwrap()[1]);
+        writer
+            .append(EventPayload::ToolResult {
+                ts: String::new(),
+                conversation: "main".into(),
+                turn: 1,
+                tool_call_id: "remote".into(),
+                status: "ok".into(),
+                summary: String::new(),
+                model_content: "done".into(),
+                truncated: false,
+                structured: None,
+            })
+            .unwrap();
+        let events = restored.read(&path, "main").unwrap();
+        assert!(
+            matches!(&events[1].payload, EventPayload::ToolCall { tool,args, .. }
+            if tool == "remote_lookup" && args.is_null())
+        );
+        assert!(
+            !serde_json::to_string(&restored)
+                .unwrap()
+                .contains("private")
+        );
+        assert_eq!(events, StartupCache::new(4096).read(&path, "main").unwrap());
     }
 
     #[test]
@@ -564,7 +658,7 @@ mod tests {
             + serde_json::to_vec(&skills).unwrap().len();
         let mut snapshots = SnapshotCache::default();
         snapshots.entries.insert(
-            SnapshotKey::Read("fixture".into(), 1),
+            event.id,
             FileSnapshot {
                 accessed,
                 event_bytes: serde_json::to_vec(&event).unwrap().len(),

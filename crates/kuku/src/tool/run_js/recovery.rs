@@ -61,7 +61,20 @@ fn recovery_row(action: &WorkspaceScriptActionFacts) -> Option<Value> {
     let ok = action.status == WorkspaceScriptActionStatus::Ok;
     let mut row = json!({"action":action.id, "tool":action.tool});
     let facts = &action.result;
-    match action.tool {
+    match &action.tool {
+        Op::External(_) => {
+            row["status"] = json!(action.status);
+            if let Some(reference) = output_reference(&facts["output_ref"]) {
+                row["output_ref"] = json!(reference);
+                row["capture_complete"] = facts["capture_complete"].clone();
+            }
+            if let Some(binding) = facts.get("binding").filter(|binding| binding.is_object()) {
+                row["binding"] = binding.clone();
+            }
+            if facts["cleanup_incomplete"] == true {
+                row["cleanup_incomplete"] = true.into();
+            }
+        }
         Op::RunCommand => add_command(&mut row, facts)?,
         Op::WriteFile | Op::EditFile | Op::RemoveFile => {
             let details = WorkspaceActionDetails::deserialize(facts).ok()?;
@@ -85,6 +98,7 @@ fn recovery_row(action: &WorkspaceScriptActionFacts) -> Option<Value> {
         | Op::ReadOutput
         | Op::SearchOutput
         | Op::ListValues
+        | Op::ToolSearch
         | Op::CreateOutput
         | Op::AppendOutput => return None,
     }

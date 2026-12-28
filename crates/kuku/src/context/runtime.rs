@@ -13,8 +13,10 @@ use crate::prompt::PromptCatalog;
 use crate::provider::types::ProviderCapabilities;
 use crate::{Error, Result};
 
+mod evidence;
 mod file_changes;
 mod startup;
+pub(crate) use evidence::{ToolCalls, budget_new_evidence};
 pub(crate) use file_changes::CheckpointFileChanges;
 pub(crate) use startup::StartupCache;
 #[cfg(test)]
@@ -73,6 +75,7 @@ pub(crate) enum MessageOrigin {
     ToolResults,
     Memory,
     Runtime,
+    ToolDirectory,
     PermissionMode,
     Checkpoint,
 }
@@ -138,11 +141,17 @@ pub(crate) struct ContextCursor {
     pub(crate) after: u64,
     pub(crate) segment: Option<Arc<FrozenSegment>>,
     pub(crate) admitted: Arc<Vec<AdmittedMessage>>,
+    agent: String,
+    prepared_head: usize,
+    // Ordinals of result batches in the current Step prefix, ordered by the
+    // last result event of each batch. No duplicate bodies or call IDs.
+    prepared_results: Vec<usize>,
     configurations: HashMap<RouteSelectors, u64>,
     pub(crate) measured_input: Option<(usize, u32)>,
     pub(crate) events_read: u64,
     latest_turn: Option<u64>,
     tail: Vec<StoredEvent>,
+    selection_receipts: Option<Box<evidence::SelectionReceipts>>,
     pending_admissions: Vec<StoredEvent>,
     pending_source_head: Option<u64>,
     admitted_encoding: PrefixEncoding,
@@ -157,6 +166,7 @@ impl ContextCursor {
         let bytes = self
             .retained_bytes()
             .saturating_add(self.admitted.capacity() * size_of::<AdmittedMessage>())
+            .saturating_add(self.prepared_results.capacity() * size_of::<usize>())
             .saturating_add(segment.endpoint_hash.len());
         if self.latest_turn != Some(turn)
             || self.latest_segment != Some(segment.id)
@@ -219,6 +229,7 @@ impl ContextCursor {
         let mut hidden = Vec::new();
         let mut hidden_corrections = Vec::new();
         if self.after == 0 {
+            agent.clone_into(&mut self.agent);
             let marks = EventStore::context_marks(path, agent)?;
             self.latest_segment = marks.latest_segment;
             self.configurations = marks.configurations;
@@ -309,9 +320,7 @@ impl ContextCursor {
                 }
                 // A hidden tool result no longer informs its own Agent, so
                 // recover the committed change for that Agent as well.
-                let event = read_indexed_event(path, id)?;
-                self.tail_bytes += self.charge_event(&event, max_bytes)?;
-                self.tail.push(event);
+                self.push_source(read_indexed_event(path, id)?, max_bytes)?;
                 self.events_read += 1;
             }
             self.tail.sort_unstable_by_key(|event| event.id);
@@ -415,15 +424,21 @@ impl ContextCursor {
                 project_source(event, agent)
             };
         if let Some(event) = source {
-            self.tail_bytes += self.charge_event(&event, max_bytes)?;
-            self.tail.push(event);
+            self.push_source(event, max_bytes)?;
         }
+        Ok(())
+    }
+
+    fn push_source(&mut self, mut event: StoredEvent, max_bytes: usize) -> Result<()> {
+        let bytes = self.charge_event(&mut event, max_bytes)?;
+        self.tail_bytes += bytes;
+        self.tail.push(event);
         Ok(())
     }
 
     fn observe_batch(
         &mut self,
-        event: StoredEvent,
+        mut event: StoredEvent,
         max_bytes: usize,
         mut rewind: Option<(u64, &mut BTreeSet<usize>)>,
     ) -> Result<()> {
@@ -435,6 +450,7 @@ impl ContextCursor {
                 Error::InvalidEventStream("prepared context has no source boundary".into())
             })?;
             self.confirm_admissions(value, source_head, rewind.map(|(_, skipped)| &*skipped))?;
+            self.index_prepared_results(value["kind"] == "runtime.step_prepared");
             return self.drop_consumed_tail(source_head);
         }
         if value["kind"] != "runtime.context_admitted" {
@@ -485,7 +501,8 @@ impl ContextCursor {
             skipped.insert(ordinal);
             return Ok(());
         }
-        self.pending_bytes += self.charge_event(&event, max_bytes)?;
+        let bytes = self.charge_event(&mut event, max_bytes)?;
+        self.pending_bytes += bytes;
         self.pending_admissions.push(event);
         Ok(())
     }
@@ -505,6 +522,13 @@ impl ContextCursor {
                 .flatten()
                 .map(move |update| (event.id, update))
         })
+    }
+
+    pub(crate) fn pending_source(&self, id: u64) -> Option<&EventPayload> {
+        self.tail
+            .binary_search_by_key(&id, |event| event.id)
+            .ok()
+            .map(|i| &self.tail[i].payload)
     }
 
     pub(crate) fn history(&self, conversation: &ConversationAddress) -> Vec<AdmittedMessage> {
@@ -620,6 +644,7 @@ impl ContextCursor {
         admitted: Arc<Vec<AdmittedMessage>>,
         source_head: u64,
         encoding: PrefixEncoding,
+        step: bool,
     ) -> Result<()> {
         if self
             .segment
@@ -627,15 +652,57 @@ impl ContextCursor {
             .is_none_or(|active| active.id != segment.id)
         {
             self.measured_input = None;
+            self.prepared_head = 0;
         }
         self.admitted_encoding = encoding;
         self.latest_segment = Some(segment.id);
         self.segment = Some(segment);
         self.admitted = admitted;
+        self.index_prepared_results(step);
         self.pending_admissions.clear();
         self.pending_bytes = 0;
         self.pending_source_head = None;
         self.drop_consumed_tail(source_head)
+    }
+
+    // A checkpoint commits the successor's history, but no task Step has
+    // consumed it yet. Its first Step may have no new admissions at all.
+    fn index_prepared_results(&mut self, step: bool) {
+        if !step || self.prepared_head == 0 {
+            self.prepared_results.clear();
+        }
+        if !step {
+            self.prepared_head = 0;
+            return;
+        }
+        self.prepared_results.extend(
+            (self.prepared_head..self.admitted.len())
+                .filter(|&index| self.admitted[index].origin == MessageOrigin::ToolResults),
+        );
+        self.prepared_head = self.admitted.len();
+    }
+
+    fn prepared_result(
+        &self,
+        event_id: u64,
+        turn: u64,
+        call: &str,
+    ) -> Option<&crate::context::ToolResult> {
+        let batch = self
+            .prepared_results
+            .partition_point(|&index| self.admitted[index].admitted_at < event_id);
+        let entry = &self.admitted[*self.prepared_results.get(batch)?];
+        if entry.turn != turn {
+            return None;
+        }
+        entry.message.blocks.iter().find_map(|block| match block {
+            MessageBlock::ToolResult(result)
+                if result.tool_call_id == call && result.status == "ok" =>
+            {
+                Some(result)
+            }
+            _ => None,
+        })
     }
 
     pub(crate) fn history_prefix_hash(&self, head: usize) -> String {
@@ -653,11 +720,28 @@ impl ContextCursor {
             .saturating_add(self.pending_bytes)
     }
 
-    fn charge_event(&self, event: &StoredEvent, max_bytes: usize) -> Result<usize> {
-        let bytes = serde_json::to_vec(event)?.len();
-        if self.retained_bytes().saturating_add(bytes)
-            > max_bytes.saturating_mul(MAX_SELECTION_BYTES_FACTOR)
+    fn charge_event(&mut self, event: &mut StoredEvent, max_bytes: usize) -> Result<usize> {
+        let limit = max_bytes.saturating_mul(MAX_SELECTION_BYTES_FACTOR);
+        if let Some(receipts) = &mut self.selection_receipts {
+            receipts.project(event, max_bytes);
+        }
+        let mut bytes = serde_json::to_vec(event)?.len();
+        if self.retained_bytes().saturating_add(bytes) > limit && self.selection_receipts.is_none()
         {
+            // A first batch can exceed selection before admission. During
+            // replay the same sources also coexist with unconfirmed records.
+            // Reduce only the bounded raw tail, once per source boundary.
+            // Confirmation always installs the exact journaled views.
+            let mut receipts = Box::<evidence::SelectionReceipts>::default();
+            for source in &mut self.tail {
+                receipts.project(source, max_bytes);
+            }
+            self.tail_bytes = encoded_events_size(&self.tail)?;
+            receipts.project(event, max_bytes);
+            bytes = serde_json::to_vec(event)?.len();
+            self.selection_receipts = Some(receipts);
+        }
+        if self.retained_bytes().saturating_add(bytes) > limit {
             return Err(Error::InvalidArgument(
                 "active context selection exceeds its request-byte budget".into(),
             ));
@@ -668,10 +752,15 @@ impl ContextCursor {
     fn drop_consumed_tail(&mut self, source_head: u64) -> Result<()> {
         self.tail.retain(|event| event.id > source_head);
         self.tail_bytes = encoded_events_size(&self.tail)?;
+        self.selection_receipts = None;
         Ok(())
     }
 
     fn recount_after_rewind(&mut self) -> Result<()> {
+        self.selection_receipts = None;
+        let step = self.segment.is_some() && self.prepared_head != 0;
+        self.prepared_head = 0;
+        self.index_prepared_results(step);
         self.admitted_encoding = PrefixEncoding::default();
         for admitted in self.admitted.iter() {
             self.admitted_encoding.append(&admitted.message)?;
@@ -821,19 +910,11 @@ pub(crate) fn read_frozen_catalog(path: &Path, agent: &str) -> Result<Option<Pro
         .transpose()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-enum SnapshotKey {
-    Read(String, u64),
-    Write(u64, String),
-}
-
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct SnapshotCache {
-    #[serde(with = "crate::event::checkpoint_map")]
-    entries: BTreeMap<SnapshotKey, FileSnapshot>,
-    visible_writes: BTreeSet<u64>,
-    segment: Option<u64>,
-    pending: Option<WriteAdmissions>,
+    // Separate observations may start at the same line but cover different
+    // ranges or belong to different branches. The journal ID identifies both.
+    entries: BTreeMap<u64, FileSnapshot>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -843,108 +924,50 @@ struct FileSnapshot {
     event_bytes: usize,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct WriteAdmissions {
-    segment: u64,
-    source_head: u64,
-    next_ordinal: u64,
-    next_block: u64,
-    receipts: BTreeSet<u64>,
+impl FileSnapshot {
+    fn for_workspace(
+        &self,
+        cursor: &ContextCursor,
+        batch_start: Option<u64>,
+    ) -> Option<StoredEvent> {
+        let EventPayload::ToolResult {
+            turn,
+            tool_call_id,
+            model_content,
+            truncated,
+            structured: Some(facts),
+            ..
+        } = &self.event.payload
+        else {
+            return None;
+        };
+        let result = cursor.prepared_result(self.event.id, *turn, tool_call_id);
+        // An acknowledged full write supplied its contents in the call.
+        // A read needs its exact result, except for an ordered edit in the
+        // same native batch, which must not suppress a fresh model read.
+        let write = facts["kind"] == "file_write";
+        let visible = result.is_some_and(|result| {
+            write || (result.model_content == *model_content && result.truncated == *truncated)
+        });
+        if !visible && (write || batch_start.is_none_or(|start| self.event.id <= start)) {
+            return None;
+        }
+        let mut event = self.event.clone();
+        if visible
+            && let EventPayload::ToolResult {
+                structured: Some(facts),
+                ..
+            } = &mut event.payload
+        {
+            facts["context_visible"] = true.into();
+        }
+        Some(event)
+    }
 }
 
 impl SnapshotCache {
-    fn observe_context(&mut self, value: &serde_json::Value) {
-        let (Some(segment), Some(source_head)) =
-            (value["segment"].as_u64(), value["source_head"].as_u64())
-        else {
-            return;
-        };
-        match value["kind"].as_str() {
-            Some("runtime.context_admitted") => self.admit(value, segment, source_head),
-            Some("runtime.step_prepared") => {
-                if self.segment != Some(segment) {
-                    self.visible_writes.clear();
-                    self.segment = Some(segment);
-                }
-                if let Some(batch) = self.pending.take().filter(|batch| {
-                    batch.segment == segment
-                        && batch.source_head == source_head
-                        && batch.next_block == 0
-                        && Some(batch.next_ordinal) == value["context_head"].as_u64()
-                }) {
-                    self.visible_writes.extend(batch.receipts);
-                }
-                self.entries.retain(|key, snapshot| {
-                    matches!(key, SnapshotKey::Read(..))
-                        || snapshot.event.id > source_head
-                        || self.visible_writes.contains(&snapshot.event.id)
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn admit(&mut self, value: &serde_json::Value, segment: u64, source_head: u64) {
-        let (Some(ordinal), Some(turn), Some(blocks)) = (
-            value["ordinal"].as_u64(),
-            value["turn"].as_u64(),
-            value["message"]["blocks"].as_array(),
-        ) else {
-            return;
-        };
-        let offset = value["block_offset"].as_u64().unwrap_or(0);
-        if self.pending.as_ref().is_none_or(|batch| {
-            batch.segment != segment
-                || batch.source_head != source_head
-                || batch.next_ordinal != ordinal
-                || batch.next_block != offset
-        }) {
-            if offset != 0 {
-                self.pending = None;
-                return;
-            }
-            self.pending = Some(WriteAdmissions {
-                segment,
-                source_head,
-                next_ordinal: ordinal,
-                next_block: 0,
-                receipts: BTreeSet::new(),
-            });
-        }
-        let batch = self.pending.as_mut().expect("matching admission batch");
-        let end = offset.saturating_add(blocks.len() as u64);
-        if value["block_count"]
-            .as_u64()
-            .is_some_and(|total| total > end)
-        {
-            batch.next_block = end;
-        } else {
-            batch.next_ordinal = ordinal.saturating_add(1);
-            batch.next_block = 0;
-        }
-        for block in blocks {
-            let result = &block["ToolResult"];
-            let Some(call) = result["tool_call_id"]
-                .as_str()
-                .filter(|_| result["status"] == "ok")
-            else {
-                continue;
-            };
-            if let Some(snapshot) = self
-                .entries
-                .get(&SnapshotKey::Write(turn, call.into()))
-                .filter(|snapshot| snapshot.event.id <= source_head)
-            {
-                batch.receipts.insert(snapshot.event.id);
-            }
-        }
-    }
-
-    fn observe_result(&mut self, event: &mut StoredEvent, agent: &str) -> Result<bool> {
+    fn observe_result(&mut self, event: &mut StoredEvent, native_read: bool) -> Result<bool> {
         let EventPayload::ToolResult {
-            conversation,
-            turn,
-            tool_call_id,
             status,
             summary,
             model_content,
@@ -954,21 +977,25 @@ impl SnapshotCache {
         else {
             return Ok(false);
         };
-        if status != "ok" || conversation != agent {
+        if status != "ok" {
             return Ok(false);
         }
-        let key = if value["kind"] == "file_content" {
-            let Some(path) = value["canonical_path"].as_str() else {
-                return Ok(false);
-            };
-            let key = SnapshotKey::Read(path.into(), value["start_line"].as_u64().unwrap_or(1));
+        if native_read && value["kind"] == "file_content" && value["read_by"] == "model" {
             if value["cached"] == true {
-                if let Some(snapshot) = self.entries.get_mut(&key) {
+                if let Some(snapshot) = value["prior_read_event_id"]
+                    .as_u64()
+                    .and_then(|id| self.entries.get_mut(&id))
+                {
                     snapshot.accessed = event.id;
                 }
                 return Ok(true);
             }
-            key
+            if !value["canonical_path"].is_string() || !value["raw_text"].is_string() {
+                return Ok(false);
+            }
+            // Only the private copy handed to a workspace tool may attest
+            // visibility. Never trust this field on an incoming result.
+            value.as_object_mut().unwrap().remove("context_visible");
         } else if let Some((path, hash)) = super::replay::supplied_file_version(value) {
             *value = serde_json::json!({
                 "kind": "file_write", "canonical_path": path, "content_hash_after": hash,
@@ -976,15 +1003,15 @@ impl SnapshotCache {
             });
             summary.clear();
             model_content.clear();
-            SnapshotKey::Write(*turn, tool_call_id.clone())
         } else {
             return Ok(false);
-        };
+        }
+        let marker_bytes = r#","context_visible":true"#.len();
         self.entries.insert(
-            key,
+            event.id,
             FileSnapshot {
                 accessed: event.id,
-                event_bytes: serde_json::to_vec(event)?.len(),
+                event_bytes: serde_json::to_vec(event)?.len() + marker_bytes,
                 event: event.clone(),
             },
         );
@@ -995,19 +1022,14 @@ impl SnapshotCache {
     }
 
     fn remove_oldest(&mut self) -> bool {
-        let Some(key) = self
+        let Some((&key, _)) = self
             .entries
             .iter()
             .min_by_key(|(_, snapshot)| snapshot.accessed)
-            .map(|(key, _)| key.clone())
         else {
             return false;
         };
-        let snapshot = self.entries.remove(&key).expect("oldest snapshot exists");
-        self.visible_writes.remove(&snapshot.event.id);
-        if let Some(batch) = self.pending.as_mut() {
-            batch.receipts.remove(&snapshot.event.id);
-        }
+        self.entries.remove(&key);
         true
     }
 }

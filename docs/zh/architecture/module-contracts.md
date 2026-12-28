@@ -17,6 +17,7 @@
 | `agent/` | Agent 预设的定义、加载与注册 | `config/`、`prompt/`、发现机制 | 调度委派工作 |
 | `context/` | message replay、provenance、rollback 规划 | `event/`, `conversation/`, `prompt/`, `config/` | provider 调用、权限决策 |
 | `provider/` | 模型 API 协议转换 | canonical messages、tool schemas、config | session 状态、event store、permissions |
+| `mcp` | 按需建立 stdio 连接、发现和调用工具 | SDK 工具适配器与进程清理 | 为 Agent 选工具、批准或重放动作 |
 | `tool/` | 定义、registry、dispatch、built-ins | `event/`, `conversation/`, 共享 context 类型 | provider 协议、slot 调度策略 |
 | `permission/` | 运行时 gate 决策 | `event/`, `conversation/` | tool 执行、provider 逻辑、session 归属 |
 | `session/` | Session 文件、列表和公开运行时入口 | `session/runtime/`、`event/`、`config/` | provider 逻辑、Prompt 措辞 |

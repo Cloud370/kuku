@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A named host action available to workspace JavaScript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "String")]
 pub enum WorkspaceScriptOperation {
     /// List matching workspace paths.
     FindFiles,
@@ -35,11 +35,16 @@ pub enum WorkspaceScriptOperation {
     AppendOutput,
     /// Finalize a derived output and obtain its reference.
     FinishOutput,
+    /// Find tools within this Agent's selected registry.
+    ToolSearch,
+    /// An exact host tool name, including any punctuation.
+    External(String),
 }
 
 impl WorkspaceScriptOperation {
-    /// The method name used by the script and the authorization boundary.
-    pub fn name(self) -> &'static str {
+    /// Stable operation label for display. External actions share the label
+    /// `external`. Use [Self::tool_name] for the actual target.
+    pub const fn name(&self) -> &'static str {
         match self {
             Self::FindFiles => "find_files",
             Self::ReadFile => "read_file",
@@ -56,10 +61,20 @@ impl WorkspaceScriptOperation {
             Self::CreateOutput => "create_output",
             Self::AppendOutput => "append_output",
             Self::FinishOutput => "finish_output",
+            Self::ToolSearch => "tool_search",
+            Self::External(_) => "external",
         }
     }
 
-    pub(crate) const ALL: [Self; 15] = [
+    /// Exact name used by JavaScript, authorization, dispatch and the journal.
+    pub fn tool_name(&self) -> &str {
+        match self {
+            Self::External(name) => name,
+            _ => self.name(),
+        }
+    }
+
+    pub(crate) const ALL: &'static [Self] = &[
         Self::FindFiles,
         Self::ReadFile,
         Self::SearchText,
@@ -75,7 +90,25 @@ impl WorkspaceScriptOperation {
         Self::CreateOutput,
         Self::AppendOutput,
         Self::FinishOutput,
+        Self::ToolSearch,
     ];
+}
+
+// Receipts are durable even when the adapter isn't installed on reopen.
+impl From<String> for WorkspaceScriptOperation {
+    fn from(name: String) -> Self {
+        Self::ALL
+            .iter()
+            .find(|op| op.name() == name)
+            .cloned()
+            .unwrap_or(Self::External(name))
+    }
+}
+
+impl Serialize for WorkspaceScriptOperation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.tool_name())
+    }
 }
 
 /// A host operation's observed outcome within a workspace script.

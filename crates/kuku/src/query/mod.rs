@@ -1,6 +1,7 @@
 mod adapters;
 mod batch;
 mod budget;
+pub(crate) mod discovery;
 mod frozen;
 mod helpers;
 mod job_slots;

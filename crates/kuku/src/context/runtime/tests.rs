@@ -138,6 +138,88 @@ fn tool_result_projection_keeps_the_wire_view_in_every_protocol() {
 }
 
 #[test]
+fn selection_pressure_keeps_the_same_receipts_regardless_of_completion_order() {
+    let select = |order: [usize; 3]| {
+        let mut cursor = ContextCursor::default();
+        let tools = ["read_file", "read_output", "run_command"];
+        for (index, name) in tools.iter().enumerate() {
+            cursor
+                .observe(
+                    StoredEvent {
+                        id: index as u64 + 1,
+                        payload: EventPayload::ToolCall {
+                            turn: 1,
+                            ts: String::new(),
+                            conversation: "main".into(),
+                            request_id: "request".into(),
+                            index: index as u64,
+                            tool_call_id: format!("call-{index}"),
+                            tool: (*name).into(),
+                            args: json!({}),
+                        },
+                    },
+                    "main",
+                    4096,
+                )
+                .unwrap();
+        }
+        for (position, index) in order.into_iter().enumerate() {
+            let body = "x".repeat(10_000);
+            let model_content = match index {
+                0 => body,
+                1 => {
+                    json!({"output_id":"page","offset":7,"next_offset":107,"text":body}).to_string()
+                }
+                _ => format!("Command failed\n{body}\nOutput: out_id"),
+            };
+            cursor
+                .observe(
+                    StoredEvent {
+                        id: position as u64 + 4,
+                        payload: EventPayload::ToolResult {
+                            turn: 1,
+                            ts: String::new(),
+                            conversation: "main".into(),
+                            tool_call_id: format!("call-{index}"),
+                            status: if index == 2 { "error" } else { "ok" }.into(),
+                            summary: tools[index].into(),
+                            structured: None,
+                            truncated: false,
+                            model_content,
+                        },
+                    },
+                    "main",
+                    4096,
+                )
+                .unwrap();
+            assert_cursor_accounting(&cursor);
+            assert!(cursor.retained_bytes() <= 4096 * MAX_SELECTION_BYTES_FACTOR);
+        }
+        let history = cursor.history(&ConversationAddress::MAIN);
+        assert_eq!(2, history.len());
+        history[1]
+            .message
+            .blocks
+            .iter()
+            .map(|block| {
+                let MessageBlock::ToolResult(result) = block else {
+                    panic!("missing result")
+                };
+                assert!(result.truncated && result.model_content.contains(&result.tool_call_id));
+                result.model_content.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let forward = select([0, 1, 2]);
+    assert_eq!(forward, select([2, 0, 1]));
+    assert!(forward[0].contains("read_file"));
+    let receipt: serde_json::Value = serde_json::from_str(&forward[1]).unwrap();
+    assert_eq!(receipt["fields"]["output_id"], "page");
+    assert_eq!(receipt["fields"]["next_offset"], 107);
+    assert!(forward[2].starts_with("Command failed") && forward[2].ends_with("Output: out_id"));
+}
+
+#[test]
 fn rewind_prunes_persisted_admissions_by_canonical_replay_provenance_after_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.jsonl");
@@ -759,7 +841,7 @@ fn an_orphan_segment_does_not_hide_a_later_prepared_head_of_the_active_segment()
         cursor.history(&ConversationAddress::MAIN)[1].message
     );
 }
-fn append_read(writer: &mut EventStore, turn: u64, file: u64, cached: bool) {
+fn append_read(writer: &mut EventStore, turn: u64, file: u64, prior: Option<u64>) -> u64 {
     writer
         .append(EventPayload::TurnStarted {
             ts: "ts".into(),
@@ -767,8 +849,122 @@ fn append_read(writer: &mut EventStore, turn: u64, file: u64, cached: bool) {
             turn,
         })
         .unwrap();
-    writer.append(EventPayload::ToolResult { ts: "ts".into(), conversation: "main".into(), turn, tool_call_id: format!("read-{turn}"), status: "ok".into(), summary: "read".into(), model_content: "model view".into(), truncated: false,
-        structured: Some(json!({"kind":"file_content","canonical_path":format!("/fixture/{file}.txt"),"start_line":1,"raw_text":"x".repeat(4096),"cached":cached})) }).unwrap();
+    let id = format!("read-{turn}");
+    writer
+        .append(EventPayload::ToolCall {
+            ts: String::new(),
+            conversation: "main".into(),
+            turn,
+            tool_call_id: id.clone(),
+            request_id: "req_1".into(),
+            index: 0,
+            tool: "read_file".into(),
+            args: json!({}),
+        })
+        .unwrap();
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.tool_dispatched", "agent":"main", "turn":turn,
+            "tool_call_id":id, "tool":"read_file",
+        })))
+        .unwrap();
+    writer.append(EventPayload::ToolResult {
+        ts: "ts".into(), conversation: "main".into(), turn, tool_call_id: id,
+        status: "ok".into(), summary: "read".into(), model_content: "model view".into(), truncated: false,
+        structured: Some(json!({"kind":"file_content","read_by":"model","canonical_path":format!("/fixture/{file}.txt"),
+            "start_line":1,"raw_text":"x".repeat(4096),"cached":prior.is_some(),"prior_read_event_id":prior}))
+    }).unwrap().id
+}
+
+fn admit_read(writer: &mut EventStore, segment: u64, turn: u64, source: u64, content: &str) {
+    let result = MessageBlock::ToolResult(ToolResult {
+        tool_call_id: format!("read-{turn}"),
+        status: "ok".into(),
+        summary: "read".into(),
+        model_content: content.into(),
+        structured: None,
+        truncated: false,
+    });
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.context_admitted", "agent":"main", "segment":segment, "turn":turn,
+            "ordinal":turn - 1, "origin":"tool_results", "source_head":source, "admitted_at":source,
+            "message":CanonicalMessage::user(vec![result]),
+        })))
+        .unwrap();
+}
+
+fn prepare_step(writer: &mut EventStore, segment: u64, head: u64, source: u64) {
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.step_prepared", "agent":"main", "segment":segment,
+            "context_head":head, "source_head":source,
+        })))
+        .unwrap();
+}
+
+fn workspace_events(path: &std::path::Path, startup: &mut StartupCache) -> Vec<StoredEvent> {
+    let mut cursor = ContextCursor::default();
+    cursor.refresh(path, "main", 1024 * 1024).unwrap();
+    startup.read_for_workspace(path, "main", &cursor).unwrap()
+}
+
+#[test]
+fn file_evidence_requires_an_exact_task_step_on_the_selected_segment() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut writer = EventStore::open(&path).unwrap();
+    let first = writer.append(segment("main", "first")).unwrap().id;
+    prepare_step(&mut writer, first, 0, 0);
+    let source = append_read(&mut writer, 1, 0, None);
+    let mut startup = StartupCache::new(16 * 1024);
+    let selected = |startup: &mut StartupCache| {
+        let events = workspace_events(&path, startup);
+        assert_eq!(
+            events,
+            workspace_events(&path, &mut StartupCache::new(16 * 1024))
+        );
+        events.iter().any(|event| {
+            matches!(&event.payload,
+                EventPayload::ToolResult { structured: Some(value), .. }
+                    if event.id == source && value["context_visible"] == true
+            )
+        })
+    };
+    admit_read(&mut writer, first, 1, source, "model view");
+    assert!(!selected(&mut startup));
+    // Same call and provenance, but the retry admitted a different view.
+    admit_read(&mut writer, first, 1, source, "shorter");
+    prepare_step(&mut writer, first, 1, source);
+    assert!(!selected(&mut startup));
+    let successor = writer.append(segment("main", "successor")).unwrap().id;
+    admit_read(&mut writer, successor, 1, source, "model view");
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.compaction_finished", "agent":"main", "segment":successor,
+            "status":"completed", "context_head":1, "source_head":source,
+        })))
+        .unwrap();
+    assert!(!selected(&mut startup));
+    prepare_step(&mut writer, successor, 1, source);
+    assert!(selected(&mut startup));
+    assert!(
+        !serde_json::to_string(&startup)
+            .unwrap()
+            .contains("context_visible")
+    );
+    assert!(
+        matches!(super::read_indexed_event(&path, source).unwrap().payload,
+            EventPayload::ToolResult { structured: Some(value), .. } if value.get("context_visible").is_none()
+        )
+    );
+    writer
+        .append(EventPayload::Unknown(json!({
+            "kind":"runtime.operation",
+            "record":{"operation":"compaction_reverted", "address":"main", "segment":successor},
+        })))
+        .unwrap();
+    assert!(!selected(&mut startup));
 }
 
 #[test]
@@ -923,10 +1119,21 @@ fn startup_read_snapshots_follow_both_byte_and_recent_access_limits() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.jsonl");
     let mut writer = EventStore::open(&path).unwrap();
+    let segment = writer.append(segment("main", "system")).unwrap().id;
+    let read = |writer: &mut EventStore, turn, file, prior| {
+        let source = append_read(writer, turn, file, prior);
+        admit_read(writer, segment, turn, source, "model view");
+        prepare_step(writer, segment, turn, source);
+        source
+    };
+    let mut prior = None;
     for file in 0..130 {
-        append_read(&mut writer, file + 1, file, false);
+        let source = read(&mut writer, file + 1, file, None);
+        if file == 127 {
+            prior = Some(source);
+        }
     }
-    let generous = read_agent_events(&path, "main", 1024 * 1024).unwrap();
+    let generous = workspace_events(&path, &mut StartupCache::new(1024 * 1024));
     let snapshots = |events: &[StoredEvent]| {
         events
             .iter()
@@ -935,6 +1142,7 @@ fn startup_read_snapshots_follow_both_byte_and_recent_access_limits() {
                     structured: Some(value),
                     ..
                 } if value["kind"] == "file_content" => {
+                    assert_eq!(true, value["context_visible"]);
                     value["canonical_path"].as_str().map(str::to_string)
                 }
                 _ => None,
@@ -942,9 +1150,9 @@ fn startup_read_snapshots_follow_both_byte_and_recent_access_limits() {
             .collect::<Vec<_>>()
     };
     assert_eq!(MAX_CACHED_FILE_SNAPSHOTS, snapshots(&generous).len());
-    append_read(&mut writer, 131, 127, true);
-    append_read(&mut writer, 132, 130, false);
-    let bounded = read_agent_events(&path, "main", 4096).unwrap();
+    read(&mut writer, 131, 127, prior);
+    read(&mut writer, 132, 130, None);
+    let bounded = workspace_events(&path, &mut StartupCache::new(4096));
     assert!(serde_json::to_vec(&bounded).unwrap().len() <= 4096 * MAX_SELECTION_BYTES_FACTOR);
     let paths = snapshots(&bounded);
     assert!(paths.contains(&"/fixture/127.txt".into()));
@@ -957,8 +1165,14 @@ fn startup_keeps_only_write_confirmations_in_the_prepared_context() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.jsonl");
     let mut writer = EventStore::open(&path).unwrap();
-    append_read(&mut writer, 1, 0, false);
     let turn = 1;
+    writer
+        .append(EventPayload::TurnStarted {
+            ts: String::new(),
+            conversation: "main".into(),
+            turn,
+        })
+        .unwrap();
     let mut source_head = 0;
     for file in ["forgotten", "retained", "unconfirmed"] {
         source_head = writer.append(EventPayload::ToolResult {
@@ -968,14 +1182,8 @@ fn startup_keeps_only_write_confirmations_in_the_prepared_context() {
                 "supplied_full_write":true,"content_hash_after":"written","raw_text_after":"x".repeat(16_384)})),
         }).unwrap().id;
     }
-    let start_segment = |writer: &mut EventStore| {
-        writer
-            .append(EventPayload::Unknown(json!({
-                "kind":"runtime.context_segment", "agent":"main"
-            })))
-            .unwrap()
-            .id
-    };
+    let start_segment =
+        |writer: &mut EventStore| writer.append(segment("main", "system")).unwrap().id;
     let admit = |writer: &mut EventStore, segment: u64, files: &[&str], offset: Option<usize>| {
         let blocks = files
             .iter()
@@ -1011,15 +1219,18 @@ fn startup_keeps_only_write_confirmations_in_the_prepared_context() {
             .unwrap();
     };
     let paths = || -> Vec<String> {
-        let events = read_agent_events(&path, "main", 4096).unwrap();
+        let mut startup = StartupCache::new(4096);
+        let events = workspace_events(&path, &mut startup);
+        assert!(
+            !serde_json::to_string(&startup)
+                .unwrap()
+                .contains("context_visible")
+        );
         assert!(
             !events
                 .iter()
                 .any(|event| event.payload.kind_name() == "runtime.step_prepared")
         );
-        assert!(events.iter().any(|event| matches!(&event.payload,
-            EventPayload::ToolResult { structured: Some(value), .. } if value["kind"] == "file_content"
-        )));
         events
             .into_iter()
             .filter_map(|event| {
@@ -1031,6 +1242,7 @@ fn startup_keeps_only_write_confirmations_in_the_prepared_context() {
                     return None;
                 };
                 let (path, _) = super::super::replay::supplied_file_version(&value)?;
+                assert_eq!(true, value["context_visible"]);
                 assert!(value.get("raw_text_after").is_none());
                 Some(path.to_owned())
             })

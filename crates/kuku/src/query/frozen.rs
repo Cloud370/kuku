@@ -9,6 +9,7 @@ use crate::config::MediaAdapterSupport;
 use crate::context::assembly::assemble_segment_context;
 use crate::context::runtime::{
     AdmittedMessage, CheckpointFileChanges, FrozenSegment, MessageOrigin, RouteSelectors,
+    budget_new_evidence,
 };
 use crate::context::{CanonicalMessage, ContextInput, EnvironmentSource, MessageBlock};
 use crate::event::EventPayload;
@@ -46,7 +47,6 @@ pub(super) struct ContextCommit {
     source_head: u64,
     current_input: usize,
     runtime_date_index: Option<usize>,
-    permission_mode_index: Option<usize>,
     prefix_context_head: usize,
     new_segment: bool,
     memory_reused: bool,
@@ -65,7 +65,7 @@ pub(super) async fn prepare(
     compact_only: bool,
 ) -> Result<PreparedContext> {
     let started = Instant::now();
-    let mut tools = crate::tool::to_tool_schemas(&pending.resolved.registry);
+    let mut tools = super::discovery::declarations(&pending.session, &pending.resolved.registry);
     let mut cursor = pending.context_cursor.take().unwrap_or_default();
     let read_before = cursor.events_read;
     cursor.refresh(
@@ -132,6 +132,16 @@ pub(super) async fn prepare(
     // original prelude remains authoritative until a route or scope rebuild.
     let memory_reused = previous.is_some() && !rebuild;
     let mut messages = cursor.history(&pending.conversation);
+    budget_new_evidence(
+        &mut messages[cursor.admitted.len()..],
+        &cursor,
+        pending
+            .session
+            .inner
+            .options
+            .limits
+            .max_batch_evidence_bytes,
+    );
     let mut segment = match previous {
         Some(segment) if !rebuild => Arc::clone(segment),
         _ => {
@@ -148,11 +158,13 @@ pub(super) async fn prepare(
         }
     };
     if rebuild {
-        // Corrections and Skill notices only apply to the prelude they amend.
+        // Corrections, tool directories and Skill notices belong to this selection.
         messages.retain(|entry| {
-            entry.origin != MessageOrigin::Memory
-                && (entry.origin != MessageOrigin::Runtime
-                    || crate::skill::model_catalog::anchor(&entry.message).is_none())
+            !matches!(
+                entry.origin,
+                MessageOrigin::Memory | MessageOrigin::ToolDirectory
+            ) && (entry.origin != MessageOrigin::Runtime
+                || crate::skill::model_catalog::anchor(&entry.message).is_none())
         });
     }
     let handoff = route_changed || workspace_changed;
@@ -233,6 +245,15 @@ pub(super) async fn prepare(
         &segment.catalog,
         frozen_head,
     )?;
+    if let Some(directory) = &pending.resolved.directory {
+        append_changed_notice(
+            &mut messages,
+            pending.turn,
+            directory,
+            MessageOrigin::ToolDirectory,
+            frozen_head,
+        );
+    }
     // Admission repairs torn deliveries. Only the visible projection knows
     // which inputs survived rewinds and compaction.
     let mut current_input = messages
@@ -277,9 +298,6 @@ pub(super) async fn prepare(
         runtime_date_index: messages.iter().rposition(|entry| {
             entry.origin == MessageOrigin::Runtime && entry.message == date_message
         }),
-        permission_mode_index: messages
-            .iter()
-            .rposition(|entry| entry.origin == MessageOrigin::PermissionMode),
         messages: Arc::new(messages),
         source_head: cursor.after,
         current_input,
@@ -723,24 +741,29 @@ fn append_permission_mode(
         tools => minijinja::value::Serde(&tools),
         mode,
     })?;
-    let message = CanonicalMessage::user_text(text);
-    // Prompt text is configurable. Its origin, not its markup, identifies the last notice.
-    let last = messages
-        .iter()
-        .rev()
-        .find(|entry| entry.origin == MessageOrigin::PermissionMode);
-    if last.is_none_or(|entry| entry.message != message) {
-        let admitted_at = messages.last().map_or(0, |entry| entry.admitted_at);
-        insert_runtime_notice(
-            messages,
-            pending.turn,
-            &message,
-            MessageOrigin::PermissionMode,
-            frozen_head,
-            admitted_at,
-        );
-    }
+    append_changed_notice(
+        messages,
+        pending.turn,
+        &CanonicalMessage::user_text(text),
+        MessageOrigin::PermissionMode,
+        frozen_head,
+    );
     Ok(())
+}
+
+// Use the journal origin rather than matching configurable text or external descriptions.
+fn append_changed_notice(
+    messages: &mut Vec<AdmittedMessage>,
+    turn: u64,
+    message: &CanonicalMessage,
+    origin: MessageOrigin,
+    frozen_head: usize,
+) {
+    let last = messages.iter().rev().find(|entry| entry.origin == origin);
+    if last.is_none_or(|entry| entry.message != *message) {
+        let admitted_at = messages.last().map_or(0, |entry| entry.admitted_at);
+        insert_runtime_notice(messages, turn, message, origin, frozen_head, admitted_at);
+    }
 }
 
 fn insert_runtime_notice(

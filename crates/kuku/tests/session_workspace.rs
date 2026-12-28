@@ -157,6 +157,108 @@ async fn script_search_obeys_the_sessions_native_scan_budget() {
     session.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn script_streams_large_files_without_retaining_text_or_granting_edit_evidence() {
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let row = format!("3\t{}\r\n", "private-stream-row".repeat(1024));
+    let source = row.repeat(256) + "5\tlast";
+    assert!(source.len() > 4 * 1024 * 1024);
+    std::fs::write(work.path().join("large.txt"), source).unwrap();
+    std::fs::write(work.path().join("small.txt"), "old").unwrap();
+    let code = r#"
+        const file = await tools.read_file({path:"large.txt",stream:true});
+        let count = 0, sum = 0;
+        for await (const line of file.lines()) {
+            count++;
+            sum += parseInt(line, 10);
+        }
+        const small = await tools.read_file({path:"small.txt",stream:true});
+        await small.text();
+        const write = await tools.write_file({path:"small.txt",content:"new"});
+        return [count, sum, write.result.reason_code];
+    "#;
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let mut options = SessionOptions::new(work.path(), data.path(), common::test_config());
+    options.model_adapter = Some(Arc::new(FileToolModel {
+        requests: Some(requests),
+        ..FileToolModel::new([vec![("script", "run_js", json!({"code":code}))], vec![]])
+    }));
+    let session = start(options).await;
+    completed_turns(&session, 1).await;
+    let facts = script_facts(&session).unwrap();
+    assert_eq!(json!([257, 773, "snapshot_required"]), facts.value);
+    assert!(facts.output_ref.is_none());
+    assert!(
+        !serde_json::to_string(&facts)
+            .unwrap()
+            .contains("private-stream-row")
+    );
+    let _first = received.try_recv().unwrap();
+    let next = received.try_recv().unwrap();
+    assert!(!next.body.to_string().contains("private-stream-row"));
+    assert_eq!(
+        "old",
+        std::fs::read_to_string(work.path().join("small.txt")).unwrap()
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn script_streams_reauthorize_the_prepared_path_and_stop_on_denied_pages() {
+    #[derive(Debug, Default)]
+    struct FirstPageOnly(Mutex<Vec<Value>>);
+
+    impl ToolAuthorizer for FirstPageOnly {
+        fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+            if action.tool.name == "read_file" {
+                self.0.lock().unwrap().push(action.args.clone());
+                if action.args.get("byte_offset").is_some() {
+                    return Ok(AuthorizationDecision::Deny);
+                }
+            }
+            Ok(AuthorizationDecision::Allow)
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join(".env"), "protected").unwrap();
+    std::fs::write(work.path().join("data.txt"), "first\nsecond").unwrap();
+    let mut options = options(
+        &work,
+        &data,
+        r#"
+        const blocked = await tools.read_file({path:".env",stream:true});
+        const file = await tools.read_file({path:"./data.txt",stream:true});
+        const lines = [];
+        try {
+            for await (const line of file.lines()) lines.push(line);
+        } catch {
+            return [blocked.status, lines];
+        }
+        throw new Error("reader did not reject the missing page");
+        "#,
+    );
+    let gate = Arc::new(FirstPageOnly::default());
+    options.authorizer = gate.clone();
+    options.limits.workspace_script.file_bytes = 6;
+    let session = start(options).await;
+    let facts = until(|| script_facts(&session)).await;
+    assert_eq!(json!(["blocked", ["first"]]), facts.value);
+    let reads = gate.0.lock().unwrap().clone();
+    assert_eq!(2, reads.len());
+    assert_eq!(json!({"path":"data.txt","stream":true}), reads[0]);
+    assert_eq!("data.txt", reads[1]["path"]);
+    assert_eq!(6, reads[1]["byte_offset"]);
+    assert!(reads[1]["stream_version"].is_string());
+    assert_eq!(
+        WorkspaceScriptActionStatus::Blocked,
+        facts.actions.last().unwrap().status
+    );
+    session.close().await.unwrap();
+}
+
 fn script_facts(session: &Session) -> Option<WorkspaceScriptFacts> {
     session
         .events(0, 256)
@@ -828,6 +930,19 @@ fn result_for(session: &Session, id: &str) -> (String, Value) {
         .expect("tool result")
 }
 
+fn admitted_output<'a>(request: &'a ModelRequest, id: &str) -> &'a str {
+    let block = request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == id)
+        .expect("tool output sent to the model");
+    assert_eq!(false, block["is_error"]);
+    block["content"].as_str().unwrap()
+}
+
 #[tokio::test]
 async fn direct_file_read_uses_a_larger_model_page_without_expanding_search() {
     let work = tempfile::tempdir().unwrap();
@@ -864,29 +979,73 @@ async fn direct_file_read_uses_a_larger_model_page_without_expanding_search() {
     completed_turns(&session, 1).await;
     let _first = received.try_recv().unwrap();
     let next = received.try_recv().unwrap();
-    let output = |id: &str| {
-        next.body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|message| message["content"].as_array())
-            .flatten()
-            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == id)
-            .map(|block| {
-                assert_eq!(false, block["is_error"]);
-                block["content"].as_str().unwrap()
-            })
-            .expect("tool output sent to the model")
-    };
-    let read = output("read");
+    let read = admitted_output(&next, "read");
     assert!((8 * 1024 + 1..=32 * 1024).contains(&read.len()));
     assert_eq!(300, read.lines().count());
     assert!(read.ends_with(&format!("300\tneedle-300: {text}")));
-    assert_eq!(301, result_for(&session, "read").1["next_offset"]);
+    let (_, page) = result_for(&session, "read");
+    assert_eq!(1, page["start_line"]);
+    assert_eq!(300, page["end_line"]);
+    assert_eq!(true, page["has_more"]);
+    assert_eq!(301, page["next_start_line"]);
 
-    let search = output("search");
+    let search = admitted_output(&next, "search");
     assert!(!search.is_empty() && search.len() <= 8 * 1024);
     assert!(!search.contains("needle-400"));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_file_preview_reuses_only_the_visible_page_and_allows_rereading() {
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    // The end sample crosses the 64 KiB scan buffer boundary.
+    let row = format!("{}\r\n", "a".repeat(62));
+    let source = format!("{}last line\r\n", row.repeat(1024));
+    std::fs::write(work.path().join("large.txt"), source).unwrap();
+
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let mut options = SessionOptions::new(work.path(), data.path(), common::test_config());
+    let args = json!({"path":"large.txt"});
+    options.model_adapter = Some(Arc::new(FileToolModel {
+        requests: Some(requests),
+        ..FileToolModel::new([
+            vec![("first", "read_file", args.clone())],
+            vec![("repeat", "read_file", args)],
+            vec![(
+                "again",
+                "read_file",
+                json!({"path":"large.txt","reread":true}),
+            )],
+            vec![],
+        ])
+    }));
+    let session = start(options).await;
+    completed_turns(&session, 1).await;
+    let last = std::iter::from_fn(|| received.try_recv().ok())
+        .last()
+        .unwrap();
+    let output = |id: &str| admitted_output(&last, id);
+    let first = output("first");
+    assert!(first.len() <= 4096);
+    assert!(first.starts_with("1\taaaaa"));
+    assert!(first.ends_with("1025\tlast line"));
+    assert!(first.contains("1024\taaaaa"));
+    assert_eq!(first, output("again"));
+    assert!(output("repeat").contains("reread=true"));
+    assert!(!output("repeat").contains("last line"));
+
+    let (_, page) = result_for(&session, "first");
+    assert!(page.get("context_visible").is_none());
+    assert_eq!(
+        page["next_start_line"],
+        page["line_count"].as_u64().unwrap() + 1
+    );
+    assert!(!page["raw_text"].as_str().unwrap().contains("last line"));
+    let (_, cached) = result_for(&session, "repeat");
+    assert_eq!(cached["prior_read_event_id"], page["read_event_id"]);
+    assert_eq!(cached["cached"], true);
+    assert_eq!(result_for(&session, "again").1["cached"], false);
     session.close().await.unwrap();
 }
 
@@ -919,7 +1078,7 @@ async fn native_writer_can_overwrite_after_reopen_and_edit_its_new_version() {
             vec![(
                 "read",
                 "read_file",
-                json!({"path":"owned.txt", "offset":prefix_lines + 1}),
+                json!({"path":"owned.txt", "start_line":prefix_lines + 1}),
             )],
             vec![],
         ],
@@ -992,6 +1151,107 @@ async fn native_writer_evidence_checks_the_actor_and_current_digest() {
         "external",
         std::fs::read_to_string(work.path().join("owned.txt")).unwrap()
     );
+    session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_batch_read_can_locate_an_edit_but_cannot_authorize_whole_file_changes() {
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let original = "x".repeat(2048);
+    let path = work.path().join("owned.txt");
+    let duplicates = work.path().join("duplicates.txt");
+    std::fs::write(&path, &original).unwrap();
+    std::fs::write(&duplicates, "same\nsame\n").unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let mut options = SessionOptions::new(work.path(), data.path(), common::test_config());
+    options.limits.max_batch_evidence_bytes = 1024;
+    options.model_adapter = Some(Arc::new(FileToolModel {
+        requests: Some(requests),
+        ..FileToolModel::new([
+            vec![
+                ("whole", "read_file", json!({"path":"owned.txt"})),
+                write_owned("overwrite", "unexpected"),
+                (
+                    "replace",
+                    "edit_file",
+                    json!({"path":"owned.txt","old_text":"x","new_text":"y","replace_all":true}),
+                ),
+                ("delete", "remove_file", json!({"path":"owned.txt"})),
+                (
+                    "range",
+                    "read_file",
+                    json!({"path":"duplicates.txt","start_line":2,"limit":1}),
+                ),
+                (
+                    "local",
+                    "edit_file",
+                    json!({"path":"duplicates.txt","old_text":"same","new_text":"second"}),
+                ),
+            ],
+            vec![write_owned("after-clipping", "still unexpected")],
+            vec![],
+        ])
+    }));
+    let session = start(options).await;
+    completed_turns(&session, 1).await;
+    let (_, read) = result_for(&session, "whole");
+    assert_eq!(true, read["is_full_file_snapshot"]);
+    assert_eq!(original, read["raw_text"]);
+    let _first = received.try_recv().unwrap();
+    let next = received.try_recv().unwrap();
+    let shown = admitted_output(&next, "whole");
+    assert!(shown.len() < original.len());
+    for id in ["overwrite", "replace", "delete", "after-clipping"] {
+        let (status, facts) = result_for(&session, id);
+        assert_eq!("error", status, "{id}: {facts}");
+        assert_eq!("full_snapshot_required", facts["reason_code"], "{id}");
+    }
+    assert_eq!(original, std::fs::read_to_string(path).unwrap());
+    assert_eq!("ok", result_for(&session, "local").0);
+    assert_eq!(
+        "same\nsecond\n",
+        std::fs::read_to_string(duplicates).unwrap()
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_mutations_wait_for_visible_reads_and_confirmed_full_writes() {
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let path = work.path().join("owned.txt");
+    std::fs::write(&path, "before").unwrap();
+    let remove = |id| (id, "remove_file", json!({"path":"owned.txt"}));
+    let session = start(file_tool_options(
+        &work,
+        &data,
+        vec![
+            vec![
+                ("read", "read_file", json!({"path":"owned.txt"})),
+                write_owned("before-display", "unexpected"),
+            ],
+            vec![
+                write_owned("after-display", "after"),
+                remove("before-confirmation"),
+            ],
+            vec![remove("after-confirmation")],
+            vec![],
+        ],
+    ))
+    .await;
+    completed_turns(&session, 1).await;
+    assert_eq!(
+        "full_snapshot_required",
+        result_for(&session, "before-display").1["reason_code"]
+    );
+    assert_eq!("ok", result_for(&session, "after-display").0);
+    assert_eq!(
+        "snapshot_stale",
+        result_for(&session, "before-confirmation").1["reason_code"]
+    );
+    assert_eq!("ok", result_for(&session, "after-confirmation").0);
+    assert!(!path.exists());
     session.close().await.unwrap();
 }
 

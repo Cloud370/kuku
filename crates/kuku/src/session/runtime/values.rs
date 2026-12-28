@@ -10,15 +10,17 @@ use crate::tool::builtin::run_command::output::search::{
     OutputSearch, SearchPage, search_open_output,
 };
 use crate::tool::builtin::run_command::output::{
-    MAX_FRAME_BYTES, OutputLimits, OutputWriter, capture_metadata, framed_bytes, read_open_output,
-    validate_output_id,
+    capture_metadata, read_open_output, validate_output_id,
 };
 use crate::{Error, Result};
 
 use super::record::{Record, State};
 use super::recovery::read_state;
 use super::retention::{OutputStore, open_retained_output, output_dir};
-use super::{Input, OutputChunk, OutputRead, OutputStream, Session, ensure_open, load_state};
+use super::{Input, OutputChunk, OutputRead, Session, ensure_open, load_state};
+use capture::Material;
+
+mod capture;
 
 /// Maximum number of exact output references on a single input.
 pub const MAX_INPUT_VALUES: usize = 8;
@@ -91,6 +93,9 @@ impl Session {
     }
 
     /// Save a named value once, or explicitly replace a different binding after durable capture.
+    ///
+    /// For a long paste, pass [`NamedValueSource::Text`] and attach the returned reference
+    /// with [`Session::send_with_values`]. For an open file, use [`Session::save_named_file`].
     pub async fn save_named_value(
         &self,
         agent: &str,
@@ -106,7 +111,7 @@ impl Session {
             NamedValueSource::Json(json) => (NamedValueKind::Json, serde_json::to_vec(&json)?),
             NamedValueSource::Bytes(bytes) => (NamedValueKind::Bytes, bytes),
         };
-        Box::pin(self.save_value_bytes(agent, name, kind, &bytes, replace)).await
+        Box::pin(self.save_material(agent, name, kind, Material::Bytes(&bytes), replace)).await
     }
 
     /// Resolve the selected agent's current exact binding without loading its payload.
@@ -120,6 +125,25 @@ impl Session {
     /// List the selected agent's current names and references in name order.
     pub fn named_values(&self, agent: &str) -> Result<Vec<NamedValue>> {
         list_named_values(&self.inner.state.lock().unwrap(), agent)
+    }
+
+    pub(crate) fn named_values_after(
+        &self,
+        agent: &str,
+        after: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<(Vec<NamedValue>, Option<String>)> {
+        let state = self.inner.state.lock().unwrap();
+        state.agent(agent)?;
+        Ok(state
+            .values
+            .names
+            .get(agent)
+            .map(|names| {
+                super::page_after(names, after, prefix, limit, |binding| binding.value.clone())
+            })
+            .unwrap_or_default())
     }
 
     /// Read named value metadata from a journal without opening a runtime writer.
@@ -299,28 +323,42 @@ impl Session {
         )
     }
 
-    async fn save_value_bytes(
+    async fn save_material(
         &self,
         agent: &str,
         name: &str,
         kind: NamedValueKind,
-        bytes: &[u8],
+        mut material: Material<'_>,
         replace: bool,
     ) -> Result<NamedValue> {
-        let digest = format!("{:x}", Sha256::digest(bytes));
-        {
+        // The value writer serializes binding changes. Release the state lock before streaming.
+        let previous = {
             let state = self.inner.state.lock().unwrap();
             ensure_open(&state)?;
             state.agent(agent)?;
-            if let Some(binding) = state.values.find_binding(agent, name) {
-                if binding.value.kind == kind && binding.digest.as_deref() == Some(&digest) {
-                    self.output_reference(&state, agent, &binding.value.reference.id)?;
-                    return Ok(binding.value.clone());
-                }
+            state.values.find_binding(agent, name).cloned()
+        };
+        if let Some(binding) = previous
+            && binding.value.kind == kind
+            && binding.value.reference.bytes == material.len()
+            && let Some(digest) = binding.digest
+            && material.digest().await? == digest
+        {
+            let state = self.inner.state.lock().unwrap();
+            ensure_open(&state)?;
+            let reference = &binding.value.reference;
+            if self.output_reference(&state, agent, &reference.id)? != *reference {
+                return Err(Error::OutputUnavailable(reference.id.clone()));
             }
+            return Ok(binding.value);
+        }
+        {
+            let state = self.inner.state.lock().unwrap();
             self.require_binding_slot(&state, agent, name, replace)?;
         }
-        let (mut reservation, reference) = self.capture_value_bytes(agent, bytes).await?;
+        let mut digest = Sha256::new();
+        let (mut reservation, reference) = material.capture(self, agent, Some(&mut digest)).await?;
+        let digest = format!("{:x}", digest.finalize());
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         let value = self.commit_binding(&mut state, agent, kind, name, reference, Some(digest))?;
@@ -333,28 +371,7 @@ impl Session {
         agent: &str,
         bytes: &[u8],
     ) -> Result<(super::OutputReservation, OutputReference)> {
-        let size = framed_bytes(bytes.len() as u64);
-        let reservation = self.reserve_retained_output(agent, size..=size, None)?;
-        let id = reservation.id().to_owned();
-        let mut writer = OutputWriter::create(
-            &output_dir(self.events_path())?,
-            &id,
-            OutputLimits {
-                max_output_bytes: reservation.max_bytes(),
-                max_preview_bytes: self.inner.options.limits.max_preview_bytes,
-            },
-        )
-        .await?;
-        for chunk in bytes.chunks(MAX_FRAME_BYTES) {
-            writer.write(OutputStream::Stdout, chunk).await?;
-        }
-        let metadata = writer.finish(false).await?;
-        let reference = OutputReference {
-            id,
-            offset: 0,
-            bytes: metadata.stored_bytes,
-        };
-        Ok((reservation, reference))
+        Material::Bytes(bytes).capture(self, agent, None).await
     }
 
     fn output_reference(&self, state: &State, agent: &str, id: &str) -> Result<OutputReference> {

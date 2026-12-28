@@ -382,7 +382,7 @@ fn model_definition_advertises_only_selected_script_methods() {
     assert!(
         script
             .description
-            .contains("read_file({path,offset?,limit?}) returns result.raw_text")
+            .contains("read_file({path,start_line?,limit?}) returns result.raw_text")
     );
     assert!(
         script
@@ -397,7 +397,7 @@ fn model_definition_advertises_only_selected_script_methods() {
     );
     assert!(!script.description.contains("run_command"));
     assert!(!script.description.contains("output_lines"));
-    assert!(!script.description.contains("output_text"));
+    assert!(script.description.contains("await f.text()"));
     assert!(!script.description.contains("search_output"));
     assert!(!script.description.contains("write_file"));
     assert_eq!(
@@ -488,7 +488,7 @@ async fn complete_retained_text_rejects_growing_lossy_and_oversized_captures() {
         ("oversized", "text exceeds 1048576 bytes"),
     ] {
         let result = run(
-            r#"return await tools.output_text({id:"capture"});"#,
+            r#"return await (await tools.read_output({id:"capture"})).text();"#,
             TestHost {
                 operations: vec![ScriptOperation::ReadOutput],
                 callback: move |_, _| async move {
@@ -504,7 +504,7 @@ async fn complete_retained_text_rejects_growing_lossy_and_oversized_captures() {
                             ToolResultEnvelope::ok("read retained output", "", json!({
                                 "output_id":"capture", "offset":0,"next_offset":bytes,"total_bytes":bytes,
                                 "complete":true,"has_more":false,
-                                "segments":[{"stream":"stdout","offset":0,"text":"x".repeat(bytes)}],
+                                "segments":[{"stream":"stdout","offset":0,"bytes":bytes,"text":"x".repeat(bytes)}],
                             }))
                         }
                     }
@@ -534,7 +534,7 @@ fn command(stdout: u64, stderr: u64, complete: bool, inline: Value) -> ToolResul
     )
 }
 
-fn output_page(offset: u64, total: u64, parts: &[(&str, &[u8])]) -> ToolResultEnvelope {
+pub(super) fn output_page(offset: u64, total: u64, parts: &[(&str, &[u8])]) -> ToolResultEnvelope {
     let mut next_offset = offset;
     let segments = parts.iter().map(|(stream, bytes)| {
         let raw = json!({"stream":stream, "offset":next_offset, "bytes":bytes.len(), "raw_bytes":bytes});

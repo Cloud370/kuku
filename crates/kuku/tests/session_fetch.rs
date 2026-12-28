@@ -198,10 +198,12 @@ async fn download_hint_supports_local_json_extraction_under_read_output_authorit
     let (_, receipt, facts) = tool_result(&session, "download");
     let output_id = &facts["output_ref"]["id"];
     let selector = json!({"id":output_id});
-    assert!(receipt.contains(&format!("JSON.parse(await tools.output_text({selector}))")));
+    assert!(receipt.contains(&format!(
+        "await (await tools.read_output({selector})).json()"
+    )));
     assert!(!script_step.request.body.to_string().contains(TEXT_MARKER));
     let code = format!(
-        "const body = JSON.parse(await tools.output_text({selector})); return {{ count: body.count, suffix: body.padding.slice(-{}) === '中{TEXT_MARKER}' }};",
+        "const body = await (await tools.read_output({selector})).json(); return {{ count: body.count, suffix: body.padding.slice(-{}) === '中{TEXT_MARKER}' }};",
         TEXT_MARKER.len() + 1
     );
     script_step.tools(&[("extract", "run_js", json!({"code":code}))]);
@@ -256,7 +258,7 @@ async fn download_hint_supports_local_json_extraction_under_read_output_authorit
     let (status, metadata, _) = tool_result(&session, "metadata");
     assert_eq!("ok", status);
     assert!(metadata.contains("retained with output ID"));
-    assert!(!metadata.contains("tools.output_text") && !metadata.contains("read_output"));
+    assert!(!metadata.contains("read_output"));
     final_step.done();
     idle(&session).await;
     session.close().await.unwrap();

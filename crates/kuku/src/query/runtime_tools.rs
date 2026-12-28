@@ -51,14 +51,34 @@ pub(super) async fn advance(
         }
         let name = &queued.tool_call.name;
         let mut message = format!("unknown tool: {name}");
-        if let Some(hint) = super::run_js::method_hint(pending, name) {
+        if let Some(hint) = super::run_js::method_hint(pending, name)
+            .or_else(|| super::discovery::name_hint(&pending.resolved.registry, name))
+        {
             message.push_str(". ");
             message.push_str(&hint);
         }
         let result = ToolResultEnvelope::error("unknown tool", message);
         return finish_inline(pending, queued, result);
     };
-    if !queued.matches_definition(&definition)? {
+    if definition.name == "call_tool"
+        || queued.wrapped != super::discovery::deferred(&pending.session, &definition.name)
+    {
+        let result = ToolResultEnvelope::error(
+            "invalid call route",
+            "Call declared tools directly. For deferred tools use call_tool with an exact name and an arguments object from tool_search.",
+        );
+        return finish_inline(pending, queued, result);
+    }
+    let digest =
+        super::discovery::fingerprint(&pending.session, &pending.resolved.registry, &definition)?;
+    if queued.reviewed_definition.as_ref() != Some(&digest)
+        || pending
+            .session
+            .inner
+            .tool_adapters
+            .get(&definition.name)
+            .is_some_and(|registered| !super::adapters::binding_matches(registered))
+    {
         return deny(
             pending,
             queued,
@@ -101,6 +121,14 @@ pub(super) async fn advance(
         queued.preparation = Some(prepared);
     }
     let action = prepared_authorization(pending, &queued, &definition);
+    if grant.is_some_and(|approved| approved.binding != action.binding) {
+        return deny(
+            pending,
+            queued,
+            "active_policy",
+            "the approved destination has changed",
+        );
+    }
     let decision = match authorize_prepared(pending, &definition, &action) {
         Ok(decision) => decision,
         Err(error) => {
@@ -138,6 +166,7 @@ pub(super) async fn advance(
                 turn: pending.turn,
                 tool_call_id: queued.tool_call.id.clone(),
                 tool: queued.tool_call.name.clone(),
+                binding: action.binding,
                 risk: definition.risk,
                 summary: queued.display_summary.clone(),
                 candidate: permission_candidate(&action.tool.name, &action.args),
@@ -152,6 +181,20 @@ pub(super) async fn advance(
         }
         ActionAuthorization::Deny { source, reason } => deny(pending, queued, source, reason),
         ActionAuthorization::Allow => {
+            if pending
+                .session
+                .inner
+                .tool_adapters
+                .get(&definition.name)
+                .is_some_and(|registered| !super::adapters::binding_matches(registered))
+            {
+                return deny(
+                    pending,
+                    queued,
+                    "active_policy",
+                    "the tool changed during authorization",
+                );
+            }
             append_permission_decision(pending, &queued.tool_call, "host", None)?;
             let access = if definition.name == "run_js" || definition.read_only {
                 // A script authorizes each operation separately.
@@ -216,7 +259,9 @@ async fn dispatch(
     }
 
     // A resumed Skill call needs the admissions from earlier Steps.
-    if pending.context_cursor.is_none() && is_skill_tool(name) {
+    if pending.context_cursor.is_none()
+        && (is_skill_tool(name) || crate::tool::dispatch::uses_prior_events(name))
+    {
         let mut cursor = Box::new(crate::context::runtime::ContextCursor::default());
         cursor.refresh(&pending.events_path, agent, limits.context_replay_bytes())?;
         pending.context_cursor = Some(cursor);
@@ -249,7 +294,13 @@ async fn dispatch(
             "fetch_url" => output_spec(pending, &call.id).map(Target::Fetch),
             name if name == "query_session" || crate::tool::dispatch::is_workspace_file(name) => {
                 let prior = if crate::tool::dispatch::uses_prior_events(name) {
-                    session.read_agent_events(agent)?
+                    session.read_workspace_events(
+                        agent,
+                        pending
+                            .context_cursor
+                            .as_deref()
+                            .expect("file tools load the active context"),
+                    )?
                 } else {
                     Vec::new()
                 };
@@ -373,7 +424,8 @@ pub(super) fn workspace_access(pending: &TurnState, name: &str) -> WorkspaceAcce
 fn is_inline(name: &str) -> bool {
     matches!(
         name,
-        "delegate"
+        "tool_search"
+            | "delegate"
             | "send_message"
             | "list_agents"
             | "list_models"
@@ -421,6 +473,12 @@ fn prepared_authorization(
         source: pending.input_source.clone(),
         tool_call_id: queued.tool_call.id.clone(),
         tool: schema(definition),
+        binding: pending
+            .session
+            .inner
+            .tool_adapters
+            .get(&definition.name)
+            .and_then(|registered| registered.spec.binding.clone()),
         args: queued.tool_call.args.clone(),
         workspace: action_workspace(&pending.workspace, &queued.tool_call).to_owned(),
     }
@@ -469,36 +527,23 @@ fn preparation_rejection(
 fn output_spec(pending: &TurnState, id: &str) -> Result<super::slots::RetainedOutputSpec> {
     use crate::tool::builtin::run_command::ModelOutputAccess;
 
-    let agent = pending.conversation.as_str();
-    let retention = pending.session.reserve_output(agent, pending.turn, id)?;
-    Ok(super::slots::RetainedOutputSpec {
-        dir: pending
-            .events_path
-            .parent()
-            .expect("session events has a parent")
-            .join("outputs"),
-        id: retention.id().into(),
-        limits: crate::tool::builtin::run_command::output::OutputLimits {
-            max_output_bytes: retention.max_bytes(),
-            max_preview_bytes: pending.session.inner.options.limits.max_preview_bytes,
+    let access = match (
+        find_tool_definition(pending, "read_output"),
+        find_tool_definition(pending, "run_js"),
+    ) {
+        (Some(_), Some(_)) => ModelOutputAccess::Script {
+            search: find_tool_definition(pending, "search_output").is_some(),
         },
-        access: match (
-            find_tool_definition(pending, "read_output"),
-            find_tool_definition(pending, "run_js"),
-        ) {
-            (Some(_), Some(_)) => ModelOutputAccess::Script,
-            (Some(_), None) => ModelOutputAccess::Read,
-            (None, _) => ModelOutputAccess::Unavailable,
-        },
-        max_command_seconds: pending.session.inner.options.limits.max_command_seconds,
-        max_command_memory_bytes: pending
-            .session
-            .inner
-            .options
-            .limits
-            .max_command_memory_bytes,
-        retention,
-    })
+        (Some(_), None) => ModelOutputAccess::Read,
+        (None, _) => ModelOutputAccess::Unavailable,
+    };
+    super::adapters::reserve_output(
+        &pending.session,
+        pending.conversation.as_str(),
+        pending.turn,
+        id,
+        access,
+    )
 }
 
 fn output_admission_failed(
@@ -593,6 +638,13 @@ async fn execute_inline(pending: &mut TurnState, call: &ToolCall) -> Result<Tool
     let session = pending.session.clone();
     let agent = pending.conversation.as_str();
     let value = match call.name.as_str() {
+        "tool_search" => {
+            return Ok(super::discovery::search(
+                &session,
+                &pending.resolved.registry,
+                &call.args,
+            ));
+        }
         "list_models" => {
             return Ok(crate::tool::builtin::list_models::list_models(
                 &call.args,
@@ -665,6 +717,9 @@ async fn prepare(
     queued: &mut QueuedToolCall,
     definition: &ToolDefinition,
 ) -> Result<ToolPreparation> {
+    if let Some(registered) = pending.session.inner.tool_adapters.get(&definition.name) {
+        super::discovery::validate(&registered.spec, &queued.tool_call.args)?;
+    }
     prepare_file_target(
         &queued.tool_call.name,
         &mut queued.tool_call.args,
@@ -737,16 +792,25 @@ fn record_preparation(
 ) -> Result<()> {
     let workspace = serde_json::to_value(&preparation.workspace)?;
     let agent = pending.conversation.as_str();
+    let mut record = serde_json::json!({
+        "kind":crate::event::tool::PREPARED, "ts":now_timestamp()?, "agent":agent,
+        "turn":pending.turn, "tool_call_id":call.id,
+        "source":preparation.source, "workspace":workspace, "args":preparation.args,
+    });
+    if let Some(binding) = pending
+        .session
+        .inner
+        .tool_adapters
+        .get(&call.name)
+        .and_then(|registered| registered.spec.binding.as_ref())
+    {
+        record["binding"] = serde_json::to_value(binding)?;
+    }
     pending.session.commit_tool_facts(
         agent,
         pending.execution,
         pending.turn,
-        [EventPayload::Unknown(serde_json::json!({
-            "kind":crate::event::tool::PREPARED, "ts":now_timestamp()?, "agent":agent,
-            "turn":pending.turn, "tool_call_id":call.id,
-            "source":preparation.source, "workspace":workspace,
-            "args":preparation.args,
-        }))],
+        [EventPayload::Unknown(record)],
     )
 }
 
@@ -816,12 +880,6 @@ pub(super) fn schema(definition: &ToolDefinition) -> ToolSchema {
         input_schema: definition.input_schema.clone(),
     }
 }
-impl QueuedToolCall {
-    fn matches_definition(&self, definition: &ToolDefinition) -> Result<bool> {
-        Ok(self.reviewed_definition.as_deref()
-            == Some(crate::util::json::fingerprint(definition)?.as_str()))
-    }
-}
 
 fn definition(name: &str, description: &str, input_schema: serde_json::Value) -> ToolDefinition {
     ToolDefinition {
@@ -829,7 +887,6 @@ fn definition(name: &str, description: &str, input_schema: serde_json::Value) ->
         description: description.into(),
         input_schema,
         read_only: name == "list_agents",
-        max_result_chars: 16_384,
         risk: "session".into(),
     }
 }
@@ -846,12 +903,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn prepared_action_is_bound_to_its_source_workspace_arguments_and_definition() {
+    fn prepared_action_is_bound_to_its_source_workspace_and_arguments() {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
-        let definition = definition("write_file", "write", json!({}));
         let call = ToolCall {
-            name: definition.name.clone(),
+            name: "write_file".into(),
             id: "write".into(),
             args: json!({"path":"notes.txt","content":"original"}),
             index: 0,
@@ -878,12 +934,6 @@ mod tests {
         assert!(
             preparation_rejection(&prepared, &changed_call, &InputSource::User, root).is_some()
         );
-        let mut queued = QueuedToolCall::new(call, String::new());
-        queued.reviewed_definition = Some(crate::util::json::fingerprint(&definition).unwrap());
-        assert!(queued.matches_definition(&definition).unwrap());
-        let mut changed_definition = definition;
-        changed_definition.read_only = true;
-        assert!(!queued.matches_definition(&changed_definition).unwrap());
     }
 
     #[test]

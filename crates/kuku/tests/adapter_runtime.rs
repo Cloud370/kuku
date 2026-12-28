@@ -110,6 +110,9 @@ impl ToolAdapter for FileTool {
             input_schema: json!({"type":"object","properties":{"name":{"type":"string"},"wait":{"type":"boolean"}},"required":["name"]}),
             access: ToolAccess::Write,
             max_result_bytes: 2048,
+            deferred: false,
+            scriptable: false,
+            binding: None,
         }
     }
 
@@ -139,6 +142,7 @@ impl ToolAdapter for FileTool {
                         .into(),
                         content: format!("file written\n{}", "x".repeat(4096)),
                         data: Some(json!({"written":true})),
+                        outcome_unknown: false,
                         cleanup_incomplete: false,
                     });
                 }
@@ -150,6 +154,7 @@ impl ToolAdapter for FileTool {
                     summary: "cleaned".into(),
                     content: "cancelled after cleanup".into(),
                     data: None,
+                    outcome_unknown: false,
                     cleanup_incomplete: self.incomplete,
                 });
             }

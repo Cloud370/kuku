@@ -114,7 +114,7 @@ def drive_mock(provider, turn, evidence):
         source = f"""
 let records = 0, errors = 0, first = null, last = null;
 const codes = {{}};
-for await (const {{text}} of tools.output_lines({{id:{output_id}, stream:"stdout"}})) {{
+for await (const text of (await tools.read_output({{id:{output_id}}})).lines()) {{
     const row = JSON.parse(text);
     records++;
     if (row.level !== "ERROR") continue;

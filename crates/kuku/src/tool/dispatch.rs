@@ -261,7 +261,9 @@ mod tests {
         let snapshot = |id| {
             let read = workspace_file(dir.path(), "read_file", json!({"path":"a.txt"}), &[], id);
             assert_eq!(read.status, "ok");
-            stored_read_event(id, &read.model_content, read.structured.unwrap())
+            let mut facts = read.structured.unwrap();
+            facts["context_visible"] = true.into();
+            stored_read_event(id, &read.model_content, facts)
         };
 
         let edited = workspace_file(

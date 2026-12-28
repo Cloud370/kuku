@@ -64,7 +64,6 @@ fn definition_with_bounds(bounds: PageBounds) -> ToolDefinition {
             "additionalProperties":false
         }),
         read_only: true,
-        max_result_chars: bounds.result,
         risk: "read".into(),
     }
 }
@@ -485,7 +484,7 @@ mod tests {
         assert_eq!("read_output", definition.name);
         assert!(definition.read_only);
         assert_eq!("read", definition.risk);
-        assert_eq!(MAX_READ_RESULT_BYTES, definition.max_result_chars);
+        assert_eq!(MAX_READ_RESULT_BYTES, MODEL_BOUNDS.result);
         assert_eq!(
             json!([{"required":["id"]},{"required":["name"]}]),
             definition.input_schema["oneOf"]

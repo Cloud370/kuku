@@ -82,10 +82,29 @@ pub(super) fn propose(
         .admitted_tool_call_ids
         .extend(calls.iter().map(|call| call.id.clone()));
 
+    // Preserve the exact wire proposal above. From here on the Harness and
+    // runtime operate on the same action, including its real workspace access.
+    let calls: VecDeque<_> = calls
+        .into_iter()
+        .map(|mut call| {
+            let (target, _) = crate::tool::registry::action(&call.name, &call.args);
+            let wrapped = target != call.name;
+            if wrapped {
+                call.name = target.to_owned();
+                call.args = call.args["arguments"].take();
+            }
+            let display = display_summary(&call.name, &call.args, None);
+            let mut queued = QueuedToolCall::new(call, display);
+            queued.origin = origin;
+            queued.wrapped = wrapped;
+            queued
+        })
+        .collect();
     if origin == Origin::Model {
         let view = Turn::new(&session, address, execution, turn, None);
         let batch: Vec<_> = calls
             .iter()
+            .map(|queued| &queued.tool_call)
             .map(|call| ProposedCall {
                 id: &call.id,
                 name: &call.name,
@@ -114,12 +133,14 @@ pub(super) fn propose(
     // Bind the definitions the Harness reviewed, including the absence of an
     // unknown tool. Store one digest per name even when the batch repeats it.
     let mut definitions = BTreeMap::new();
-    for call in &calls {
+    for call in calls.iter().map(|queued| &queued.tool_call) {
         if let std::collections::btree_map::Entry::Vacant(entry) =
             definitions.entry(call.name.clone())
         {
             let digest = super::run::find_tool_definition(pending, &call.name)
-                .map(crate::util::json::fingerprint)
+                .map(|tool| {
+                    super::discovery::fingerprint(&session, &pending.resolved.registry, tool)
+                })
                 .transpose()?;
             entry.insert(digest);
         }
@@ -128,22 +149,19 @@ pub(super) fn propose(
         "kind": crate::event::tool::SUBMITTED, "ts": now_timestamp()?, "turn": turn,
         "agent": address, "request_id": request_id, "origin": origin,
         "definitions": definitions,
-        "tool_call_ids": calls.iter().map(|call| &call.id).collect::<Vec<_>>(),
+        "tool_call_ids": calls.iter().map(|queued| &queued.tool_call.id).collect::<Vec<_>>(),
     }));
     session.commit_tool_facts(address, execution, turn, [submitted])?;
     Ok(calls
         .into_iter()
-        .map(|call| {
-            let display = display_summary(&call.name, &call.args, None);
-            let mut queued = QueuedToolCall::new(call, display);
-            queued.origin = origin;
+        .map(|mut queued| {
             queued.reviewed_definition = definitions[&queued.tool_call.name].clone();
             queued
         })
         .collect())
 }
 
-fn decline(pending: &mut TurnState, calls: &[ToolCall], reason: &str) -> Result<()> {
+fn decline(pending: &mut TurnState, calls: &VecDeque<QueuedToolCall>, reason: &str) -> Result<()> {
     let address = pending.conversation.as_str();
     let ts = now_timestamp()?;
     // Bound the preview once, before the same explanation is attached to every call.
@@ -151,22 +169,26 @@ fn decline(pending: &mut TurnState, calls: &[ToolCall], reason: &str) -> Result<
     let limit = pending.session.inner.options.limits.max_preview_bytes;
     let end = reason.floor_char_boundary(reason.len().min(limit.saturating_sub(prefix.len())));
     let content = format!("{prefix}{}", &reason[..end]);
-    let blocked = calls.iter().map(|call| EventPayload::ToolResult {
-        turn: pending.turn,
-        ts: ts.clone(),
-        conversation: address.to_owned(),
-        tool_call_id: call.id.clone(),
-        status: "blocked".into(),
-        summary: "Harness declined this batch before dispatch".into(),
-        model_content: content.clone(),
-        truncated: end < reason.len(),
-        structured: Some(serde_json::json!({"kind":"not_dispatched", "source":"harness"})),
-    });
+    let blocked =
+        calls
+            .iter()
+            .map(|queued| &queued.tool_call)
+            .map(|call| EventPayload::ToolResult {
+                turn: pending.turn,
+                ts: ts.clone(),
+                conversation: address.to_owned(),
+                tool_call_id: call.id.clone(),
+                status: "blocked".into(),
+                summary: "Harness declined this batch before dispatch".into(),
+                model_content: content.clone(),
+                truncated: end < reason.len(),
+                structured: Some(serde_json::json!({"kind":"not_dispatched", "source":"harness"})),
+            });
     pending
         .session
         .commit_tool_facts(address, pending.execution, pending.turn, blocked)?;
     for call in calls {
-        pending.record_inline_tool(&call.name, "blocked");
+        pending.record_inline_tool(&call.tool_call.name, "blocked");
     }
     Ok(())
 }

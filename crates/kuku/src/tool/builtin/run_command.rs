@@ -16,7 +16,7 @@ use crate::tool::ToolResultEnvelope;
 
 use crate::util::bound_directory::BoundDirectory;
 use output::{OutputLimits, OutputRead, OutputStream, OutputWriter, read_output};
-use process::ProcessTree;
+pub(crate) use process::ProcessTree;
 use render::render_command_result;
 use request::{CommandRequest, command_directory_changed, run_command_request};
 
@@ -72,7 +72,7 @@ struct CommandOutcome {
 pub(crate) enum ModelOutputAccess {
     Unavailable,
     Read,
-    Script,
+    Script { search: bool },
 }
 
 enum CommandView {
@@ -262,7 +262,7 @@ pub(crate) async fn run_command_to(
     }
     let started = Instant::now();
     let collector = match output.view {
-        CommandView::Model(ModelOutputAccess::Read | ModelOutputAccess::Script) => {
+        CommandView::Model(ModelOutputAccess::Read | ModelOutputAccess::Script { .. }) => {
             summary::Collector::new(&request.invocation)
         }
         _ => None,

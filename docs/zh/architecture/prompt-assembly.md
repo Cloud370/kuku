@@ -38,6 +38,8 @@ MiniJinja 支持从字符串加载模板，并且可以限制一次渲染的工�
 
 ### 编写模板
 
+内置 Prompt 的说明和示例全部使用英文，包括示例文件名。用户输入、项目指引、记忆、自定义模板和工具数据保留原文。
+
 变量用 `{{ value }}` 插值，分支和列表采用标准的 `if`、`elif`、`else` 和 `for`。条件可组合布尔值、成员判断和有类型的比较。排版可用 `join` 等过滤器，共用措辞可用宏或引用目录内的模板。需要展示模板语法本身时，用 raw 块保留原文。
 
 模板文件名用短横线分词，事实字段用下划线分词。多行分支的控制标记独占一行。插值写成 `{{ value }}`，文字段落之间留一行空行。只做格式整理时保留原有措辞和 `<kuku_delegation>` 等运行时标签。
@@ -46,13 +48,13 @@ MiniJinja 支持从字符串加载模板，并且可以限制一次渲染的工�
 
 ```jinja
 {% if agent.image_input.supported %}
-你可以在 kuku 里看到图片附件。
+You can see image attachments in kuku.
 {% if "view_image" in tools %}
-任务依赖工作区图片的视觉内容时，用 view_image 查看这张图。
+When the task depends on the visual contents of a workspace image, inspect it with view_image.
 {% endif %}
 {% else %}
-你在 kuku 里看不到任何图片。将文件名和元数据只作为文件信息。
-不要猜测画面内容。引用此前的观察时，注明来源。
+You cannot see any images in kuku. Treat filenames and metadata as file information.
+Never guess what the image contains. Attribute any prior observation that you relay.
 {% endif %}
 ```
 

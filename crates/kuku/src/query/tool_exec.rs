@@ -80,13 +80,7 @@ pub(super) fn append_tool_result(
     Ok(structured)
 }
 
-fn json_result(summary: String, payload: serde_json::Value) -> Result<ToolResultEnvelope> {
-    Ok(ToolResultEnvelope::ok(
-        summary,
-        serde_json::to_string_pretty(&payload)?,
-        payload,
-    ))
-}
+const MAX_SKILL_BODY_CHARS: usize = 80_000;
 
 fn skill_is_admitted(pending: &TurnState, body: &str) -> bool {
     pending.context_cursor.as_ref().is_some_and(|cursor| {
@@ -109,17 +103,20 @@ fn skill_load_result(
     let body =
         crate::skill::session::admission_body(registry, &def.name).expect("Skill is registered");
     let reused = is_admitted(&body);
-    let mut structured = json!({
-        "kind": "skill_load",
-        "conversation": conversation,
-        "name": def.name,
-        "description": def.description,
-        "skill_directory": def.source_path,
-        "source": def.source.as_str(),
-        "revision": def.hash,
-        "loaded": true,
-        "reused": reused,
-    });
+    if !reused && body.chars().nth(MAX_SKILL_BODY_CHARS).is_some() {
+        return ToolResultEnvelope::error(
+            "Skill too large to load",
+            format!(
+                "Skill '{}' was not loaded. Its full instructions and revision header exceed {MAX_SKILL_BODY_CHARS} characters. Shorten SKILL.md or read it in sections with read_file.",
+                def.name
+            ),
+        );
+    }
+    let (mut structured, _) = crate::skill::search::skill_item(def, true);
+    structured["kind"] = json!("skill_load");
+    structured["conversation"] = json!(conversation);
+    structured["revision"] = json!(def.hash);
+    structured["reused"] = json!(reused);
     if def.source == SkillSource::Builtin {
         structured["version"] = json!(registry.docs_bundle());
     }
@@ -135,73 +132,76 @@ fn skill_load_result(
     ToolResultEnvelope::ok(summary, content, structured)
 }
 
-fn skill_name(tool_call: &ToolCall) -> &str {
-    tool_call.args["skill_name"].as_str().unwrap_or_default()
+fn skill_name(tool_call: &ToolCall) -> Option<&str> {
+    let fields = tool_call.args.as_object()?;
+    fields
+        .get("skill_name")?
+        .as_str()
+        .filter(|name| fields.len() == 1 && crate::skill::loader::is_valid_skill_name(name))
 }
 
 fn skill_tool_result(
     registry: &SkillRegistry,
     conversation: &str,
     tool_call: &ToolCall,
-    max_result_chars: usize,
     is_admitted: impl Fn(&str) -> bool,
-) -> Result<ToolResultEnvelope> {
+) -> ToolResultEnvelope {
     let loaded = |name: &str| {
         crate::skill::session::admission_body(registry, name).is_some_and(|body| is_admitted(&body))
     };
-    let mut result = match tool_call.name.as_str() {
+    let page = match tool_call.name.as_str() {
         "use_skill" => {
-            let name = skill_name(tool_call);
+            let Some(name) = skill_name(tool_call) else {
+                return ToolResultEnvelope::error(
+                    "invalid use_skill arguments",
+                    "Pass only skill_name, using the exact name from the Skill catalog.",
+                );
+            };
             let Some(def) = registry.get(name) else {
-                return Ok(ToolResultEnvelope::error(
+                return ToolResultEnvelope::error(
                     format!("skill '{name}' not found"),
                     format!("no skill named '{name}' in the registry"),
-                ));
+                );
             };
-            skill_load_result(registry, conversation, def, is_admitted)
+            return skill_load_result(registry, conversation, def, is_admitted);
         }
         "list_skills" => {
-            let payload =
-                crate::skill::search::list_skills_result(registry, &tool_call.args, loaded);
-            let count = payload["skills"].as_array().map_or(0, Vec::len);
-            json_result(format!("{count} skills returned"), payload)?
+            crate::skill::search::list_skills_result(registry, &tool_call.args, loaded)
         }
         "search_skills" => {
-            let payload =
-                crate::skill::search::search_skills_result(registry, &tool_call.args, loaded);
-            let count = payload["skills"].as_array().map_or(0, Vec::len);
-            json_result(format!("{count} skill matches returned"), payload)?
+            crate::skill::search::search_skills_result(registry, &tool_call.args, loaded)
         }
-        name => {
-            return Ok(ToolResultEnvelope::error(
-                "unknown tool",
-                format!("unknown tool: {name}"),
-            ));
-        }
+        name => return ToolResultEnvelope::error("unknown tool", format!("unknown tool: {name}")),
     };
-    if let Some((end, _)) = result.model_content.char_indices().nth(max_result_chars) {
-        result.model_content.truncate(end);
-        result.truncated = true;
+    match page {
+        Ok(payload) => ToolResultEnvelope::ok(
+            format!(
+                "{} of {} skills returned",
+                payload["count"], payload["total"]
+            ),
+            payload.to_string(),
+            payload,
+        ),
+        Err(message) => ToolResultEnvelope::error(format!("{} failed", tool_call.name), message),
     }
-    Ok(result)
 }
 
 pub(super) async fn execute_skill(
     pending: &mut TurnState,
     tool_call: &ToolCall,
 ) -> Result<ToolResultEnvelope> {
-    let Some(definition) = super::run::find_tool_definition(pending, &tool_call.name) else {
+    if super::run::find_tool_definition(pending, &tool_call.name).is_none() {
         return Ok(ToolResultEnvelope::error(
             "unknown tool",
             format!("unknown tool: {}", tool_call.name),
         ));
-    };
-    let max_result_chars = definition.max_result_chars;
+    }
     if tool_call.name == "use_skill"
+        && let Some(name) = skill_name(tool_call)
         && pending
             .skill_registry
             .as_ref()
-            .and_then(|registry| registry.get(skill_name(tool_call)))
+            .and_then(|registry| registry.get(name))
             .is_some_and(|def| def.source == SkillSource::Builtin)
         && let Err(error) = pending.verify_bundled_skill().await
     {
@@ -216,13 +216,12 @@ pub(super) async fn execute_skill(
             "No Skill catalog is available for this Turn.",
         ));
     };
-    skill_tool_result(
+    Ok(skill_tool_result(
         registry,
         pending.conversation.as_str(),
         tool_call,
-        max_result_chars,
         |body| skill_is_admitted(pending, body),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -232,40 +231,131 @@ mod tests {
     use super::*;
     use crate::query::types::WorkspaceAccess;
 
-    fn skill_registry() -> SkillRegistry {
+    fn skill(name: &str, description: &str, instructions: &str) -> SkillDefinition {
         let mut definition = SkillDefinition {
-            name: "review".to_string(),
-            description: "D".repeat(200),
-            instructions: "I".repeat(500),
+            name: name.into(),
+            description: description.into(),
+            instructions: instructions.into(),
             source: SkillSource::Project,
             hash: String::new(),
-            source_path: Some("/skills/review".to_string()),
+            source_path: Some(format!("/skills/{name}")),
             license: None,
             compatibility: None,
             metadata: serde_json::json!({"title": "Very Long Review Skill"}),
         };
         definition.hash = definition.compute_hash();
-        SkillRegistry::builder().with_definition(definition).build()
+        definition
+    }
+
+    fn call(name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: format!("tool_{name}"),
+            name: name.into(),
+            args,
+            index: 0,
+        }
     }
 
     #[test]
-    fn skill_results_obey_the_selected_tool_limit() {
-        let registry = skill_registry();
-        for (name, args, limit) in [
-            ("use_skill", json!({"skill_name":"review"}), 40),
-            ("list_skills", json!({}), 30),
-            ("search_skills", json!({"query":"review"}), 30),
+    fn skill_pages_preserve_complete_rows_and_resume_after_the_actual_count() {
+        // Escaped JSON exceeds the page budget with two rows, even though
+        // their raw UTF-8 descriptions together would fit.
+        let description = "\n".repeat(6_000);
+        let registry = SkillRegistry::builder()
+            .with_definition(skill("review-a", &description, "first"))
+            .with_definition(skill("review-b", &description, "second"))
+            .build();
+        for (name, mut args) in [
+            ("list_skills", json!({})),
+            ("search_skills", json!({"query":"review"})),
         ] {
-            let call = ToolCall {
-                id: format!("tool_{name}"),
-                name: name.into(),
-                args,
-                index: 0,
-            };
-            let result = skill_tool_result(&registry, "main", &call, limit, |_| false).unwrap();
-            assert_eq!(result.status, "ok");
-            assert!(result.truncated, "{name} should be truncated");
-            assert_eq!(result.model_content.chars().count(), limit);
+            for (index, expected) in ["review-a", "review-b"].into_iter().enumerate() {
+                let result =
+                    skill_tool_result(&registry, "main", &call(name, args.clone()), |_| false);
+                assert_eq!(result.status, "ok");
+                assert!(!result.truncated);
+                assert!(result.model_content.len() <= crate::skill::search::PAGE_BYTES);
+                let page: serde_json::Value = serde_json::from_str(&result.model_content).unwrap();
+                assert_eq!(result.structured.as_ref(), Some(&page));
+                assert_eq!(page["offset"], index);
+                assert_eq!(page["count"], 1);
+                assert_eq!(page["total"], 2);
+                assert_eq!(page["skills"][0]["name"], expected);
+                assert_eq!(page["skills"][0]["description"], description);
+                assert_eq!(page["has_more"], index == 0);
+                if index == 0 {
+                    assert_eq!(page["next_offset"], 1);
+                    args["offset"] = page["next_offset"].clone();
+                } else {
+                    assert!(page.get("next_offset").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_skill_descriptions_are_marked_without_breaking_json() {
+        let description = "说明\u{0}😀".repeat(10_000);
+        let registry = SkillRegistry::builder()
+            .with_definition(skill("review", &description, "instructions"))
+            .build();
+        let result = skill_tool_result(&registry, "main", &call("list_skills", json!({})), |_| {
+            false
+        });
+        assert!(result.model_content.len() <= crate::skill::search::PAGE_BYTES);
+        let page: serde_json::Value = serde_json::from_str(&result.model_content).unwrap();
+        let item = &page["skills"][0];
+        assert_eq!(item["name"], "review");
+        assert_eq!(item["description_truncated"], true);
+        let prefix = item["description"].as_str().unwrap();
+        assert!(!prefix.is_empty() && description.starts_with(prefix));
+        assert_eq!(page["has_more"], false);
+    }
+
+    #[test]
+    fn use_skill_admits_exactly_one_full_revision_or_reports_a_size_error() {
+        let registry = |instructions: &str| {
+            SkillRegistry::builder()
+                .with_definition(skill("review", "Review", instructions))
+                .build()
+        };
+        let call = call("use_skill", json!({"skill_name":"review"}));
+        let header = crate::skill::session::admission_body(&registry(""), "review").unwrap();
+        let text = "读".repeat(MAX_SKILL_BODY_CHARS - header.chars().count());
+        let exact = registry(&text);
+        let body = crate::skill::session::admission_body(&exact, "review").unwrap();
+        let loaded = skill_tool_result(&exact, "main", &call, |_| false);
+        assert_eq!(loaded.status, "ok");
+        assert!(!loaded.truncated);
+        assert_eq!(loaded.model_content, body);
+        assert_eq!(loaded.structured.unwrap()["reused"], false);
+        let reused = skill_tool_result(&exact, "main", &call, |candidate| candidate == body);
+        assert_eq!(reused.structured.unwrap()["reused"], true);
+        assert!(!reused.model_content.contains(&text));
+        let oversized = registry(&format!("{text}!"));
+        let result = skill_tool_result(&oversized, "main", &call, |_| false);
+        assert_eq!(result.status, "error");
+        assert!(result.model_content.contains("not loaded"));
+        assert!(!result.model_content.contains(&text));
+        assert!(result.structured.unwrap().get("loaded").is_none());
+    }
+
+    #[test]
+    fn invalid_skill_arguments_are_tool_errors() {
+        let registry = SkillRegistry::builder().build();
+        for (name, args, field) in [
+            ("list_skills", json!({"offset":-1}), "offset"),
+            (
+                "search_skills",
+                json!({"query":"review","limit":0}),
+                "limit",
+            ),
+            ("search_skills", json!({"query":" "}), "query"),
+            ("use_skill", json!({"skill_name":42}), "skill_name"),
+        ] {
+            let result = skill_tool_result(&registry, "main", &call(name, args), |_| false);
+            assert_eq!(result.status, "error");
+            assert!(result.model_content.contains(field));
         }
     }
 

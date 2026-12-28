@@ -233,6 +233,7 @@ impl WorkspaceScan<'_, '_> {
                 }
                 continue;
             }
+            page.finish_file(&file.relative, previous_progress.total);
             stats.searched += 1;
             if let (Some(context), ScanBytes::Local(bytes_left)) = (&mut context, &mut bytes) {
                 let mut allowance = context.bytes_left.min(*bytes_left);
@@ -458,6 +459,12 @@ mod tests {
             );
             assert_eq!((expected.unverified, actual.unverified), (1, 1));
             assert_eq!(serial.progress.total, parallel.progress.total);
+            assert_eq!(serial.progress.files, 10);
+            assert_eq!(serial.progress.files, parallel.progress.files);
+            assert_eq!(
+                serde_json::to_value(serial.counts).unwrap(),
+                serde_json::to_value(parallel.counts).unwrap()
+            );
             assert_eq!(serial.progress.full, parallel.progress.full);
             assert_eq!(
                 serde_json::to_value(serial.matches).unwrap(),

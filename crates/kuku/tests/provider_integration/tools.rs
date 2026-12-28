@@ -378,7 +378,7 @@ async fn read_file_range_disambiguates_a_following_edit() {
                 "role": "assistant",
                 "content": [
                     {"type": "text", "text": "I will read the file first."},
-                    {"type": "tool_use", "id": "toolu_read", "name": "read_file", "input": {"path": "README.md", "offset": 2, "limit": 1}}
+                    {"type": "tool_use", "id": "toolu_read", "name": "read_file", "input": {"path": "README.md", "start_line": 2, "limit": 1}}
                 ],
                 "stop_reason": "tool_use",
                 "usage": {"input_tokens": 5, "output_tokens": 6}
@@ -483,7 +483,7 @@ async fn same_batch_read_file_range_disambiguates_edit() {
                 "role": "assistant",
                 "content": [
                     {"type": "text", "text": "I will read and then edit the file."},
-                    {"type": "tool_use", "id": "toolu_read", "name": "read_file", "input": {"path": "README.md", "offset": 3, "limit": 1}},
+                    {"type": "tool_use", "id": "toolu_read", "name": "read_file", "input": {"path": "README.md", "start_line": 3, "limit": 1}},
                     {"type": "tool_use", "id": "toolu_edit", "name": "edit_file", "input": {"path": "README.md", "old_text": "beta", "new_text": "gamma", "brief": "rename beta"}}
                 ],
                 "stop_reason": "tool_use",

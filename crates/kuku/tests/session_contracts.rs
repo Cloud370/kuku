@@ -425,7 +425,7 @@ async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() 
                 && properties["service_tier"]["type"] == "string"
                 && properties["tools"]["description"].as_str()
                     .is_some_and(|text| text.contains("exactly those tools"))
-                && definition("list_agents")["function"]["parameters"]["properties"] == json!({})
+                && definition("list_agents")["function"]["parameters"]["properties"]["after"]["type"] == "string"
                 && !context.contains("<kuku_models>")
                 && context.contains("Omit both connection and model to use the preset or Session default")
                 && context.contains("For ordinary delegation, leave `tools` unset")
@@ -662,12 +662,12 @@ async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() 
         ("denied", "not dispatched"),
         ("duplicate", "already retained"),
         ("bad-values", "more than once"),
-        ("bad-list", "takes no arguments"),
+        ("bad-list", "unknown field"),
     ] {
         assert!(results[id].1.contains(reason), "{id}: {:?}", results[id]);
     }
     assert_eq!("error", results["missing"].0);
-    assert_eq!(6, parsed("overview").as_array().unwrap().len());
+    assert_eq!(6, parsed("overview")["agents"].as_array().unwrap().len());
     assert!(session.agent("missing-reviewer").is_err());
     assert!(session.agent("bad-values").is_err());
     assert_eq!(state.last_output.as_deref(), Some("Reviewers configured."));

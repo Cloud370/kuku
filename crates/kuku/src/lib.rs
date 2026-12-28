@@ -10,6 +10,7 @@ pub mod error;
 pub mod event;
 pub mod execution;
 pub mod log;
+pub mod mcp;
 pub mod memory;
 pub mod permission;
 pub mod prompt;
@@ -36,8 +37,8 @@ pub use tool::run_js::{
 };
 
 pub use adapter::{
-    AdapterFuture, AgentSelection, ModelAdapter, ModelEvent, ModelRequest, ModelStream, ToolAccess,
-    ToolAdapter, ToolCancellation, ToolOutput, ToolSpec, ToolStatus,
+    AdapterFuture, AgentSelection, McpBinding, ModelAdapter, ModelEvent, ModelRequest, ModelStream,
+    ToolAccess, ToolAdapter, ToolCancellation, ToolOutput, ToolSpec, ToolStatus,
 };
 pub use config::ModelRef;
 pub use context::ToolResult;

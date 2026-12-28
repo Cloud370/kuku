@@ -1215,7 +1215,7 @@ fn check_first_request(body: &Value) {
         ),
         (
             "read_file",
-            &["path", "offset", "limit"],
+            &["path", "start_line", "limit"],
             &["raw_text", "content_hash"],
         ),
         (

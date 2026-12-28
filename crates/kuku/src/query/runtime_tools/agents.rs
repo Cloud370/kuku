@@ -57,8 +57,11 @@ pub(super) fn message_definition() -> ToolDefinition {
 pub(super) fn list_definition() -> ToolDefinition {
     definition(
         "list_agents",
-        "Show Agent addresses and current states. Takes no arguments.",
-        json!({"type":"object","properties":{},"additionalProperties":false}),
+        "List Agent addresses and current states in address order. Continue with after=next_after.",
+        json!({"type":"object","properties":{
+            "after":{"type":"string","minLength":1},
+            "limit":{"type":"integer","minimum":1,"maximum":32,"default":32}
+        },"additionalProperties":false}),
     )
 }
 
@@ -297,17 +300,28 @@ pub(super) fn send_message(
 }
 
 pub(super) fn list(session: &Session, args: &Value) -> Result<Value> {
-    if args.as_object().is_none_or(|args| !args.is_empty()) {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Page {
+        after: Option<String>,
+        limit: Option<usize>,
+    }
+    let page = Page::deserialize(args)
+        .map_err(|error| Error::InvalidArgument(format!("list_agents: {error}")))?;
+    if let Some(after) = &page.after {
+        crate::conversation::address::validate_address(after).map_err(Error::InvalidArgument)?;
+    }
+    let limit = page.limit.unwrap_or(32);
+    if !(1..=32).contains(&limit) {
         return Err(Error::InvalidArgument(
-            "list_agents takes no arguments".into(),
+            "list_agents limit must be 1-32".into(),
         ));
     }
-    Ok(Value::Array(
-        session.agents().into_iter().map(listing).collect(),
-    ))
+    let (agents, next) = session.agent_page(page.after.as_deref().unwrap_or(""), limit, listing);
+    Ok(json!({"agents":agents,"has_more":next.is_some(),"next_after":next}))
 }
 
-fn listing(agent: AgentSnapshot) -> Value {
+fn listing(agent: &AgentSnapshot) -> Value {
     let mut item = json!({"address": agent.address, "status": agent.status});
     if agent.pending_inputs > 0 {
         item["pending_inputs"] = agent.pending_inputs.into();
@@ -322,8 +336,12 @@ fn listing(agent: AgentSnapshot) -> Value {
     {
         item["needs_reply"] = true.into();
     }
-    if let Some(error) = agent.last_error {
-        item["last_error"] = error.into();
+    if let Some(error) = &agent.last_error {
+        let end = error.floor_char_boundary(256);
+        item["last_error"] = error[..end].into();
+        if end < error.len() {
+            item["error_truncated"] = true.into();
+        }
     } else if agent.status == AgentStatus::Idle && agent.last_output.is_some() {
         item["reply_available"] = true.into();
     }
@@ -333,6 +351,32 @@ fn listing(agent: AgentSnapshot) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn agents_continue_after_the_last_visible_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::open(crate::SessionOptions::new(
+            dir.path(),
+            dir.path().join("data"),
+            crate::config::test_config(),
+        ))
+        .await
+        .unwrap();
+        for name in ["main", "amy", "will"] {
+            session
+                .create_agent(name, name, AgentConfig::default())
+                .unwrap();
+        }
+        let page = list(&session, &json!({"limit":2})).unwrap();
+        assert_eq!(page["agents"][0]["address"], "amy");
+        assert_eq!(page["next_after"], "main");
+        assert_eq!(page["has_more"], true);
+        let last = list(&session, &json!({"after":page["next_after"]})).unwrap();
+        assert_eq!(last["agents"][0]["address"], "will");
+        assert_eq!(last["has_more"], false);
+        assert!(list(&session, &json!({"limit":0})).is_err());
+        session.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn preparation_binds_a_free_address_and_preserves_tool_choices() {

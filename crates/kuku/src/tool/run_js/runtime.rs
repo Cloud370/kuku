@@ -203,6 +203,10 @@ struct HostReply<'a> {
     truncated: bool,
     result: Option<&'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    output_ref: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture_complete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
 }
 
@@ -236,7 +240,7 @@ async fn dispatch(
     let response = match args {
         Ok(args) if args.is_object() => {
             let result = execution
-                .call(host.as_ref(), request.ordinal, request.op, args)
+                .call(host.as_ref(), request.ordinal, request.op.clone(), args)
                 .await;
             let observation = execution.take_observation(request.ordinal);
             buffer_response(
@@ -299,6 +303,9 @@ async fn buffer_response(
         }
     }
     let observation = observation.filter(|_| envelope.status == "ok");
+    let adapter = envelope.structured.as_ref().filter(|facts| {
+        matches!(op, ScriptOperation::External(_)) && facts["kind"] == "host_tool_result"
+    });
     let error = (envelope.status != "ok").then_some({
         if envelope.model_content.is_empty() {
             envelope.summary.as_str()
@@ -309,14 +316,21 @@ async fn buffer_response(
     let mut response = HostReply {
         status: &envelope.status,
         truncated: envelope.truncated,
-        result: envelope.structured.as_ref(),
+        result: adapter
+            .and_then(|facts| facts.get("data"))
+            .or(envelope.structured.as_ref()),
+        output_ref: adapter.and_then(|facts| facts.get("output_ref")),
+        capture_complete: adapter.and_then(|facts| facts["capture_complete"].as_bool()),
         error,
     };
     let limit = execution.limits.host_bytes;
     let json = match bounded_json(&response, limit) {
         Ok(json) => json,
         Err(_) => {
-            response.error = error.map(|message| cap_str(message, MAX_HOST_MESSAGE_BYTES));
+            // Leave room for the result and reference even if every error
+            // byte needs a six-byte JSON escape.
+            let message_bytes = MAX_HOST_MESSAGE_BYTES.min(limit / 24);
+            response.error = error.map(|message| cap_str(message, message_bytes));
             bounded_json(&response, limit).map_err(
                 |_| "workspace host response exceeds its byte limit; read a smaller range or page",
             )?
@@ -387,7 +401,7 @@ fn result(
         Finish::RetainedReturn(output) => {
             let hint = if can_read_output {
                 if output.bytes <= super::MAX_OUTPUT_TEXT_BYTES as u64 {
-                    "In run_js, parse await tools.output_text({id}) with JSON.parse and return only the fields you need. For a byte range, use read_output({id, offset, limit})."
+                    "In run_js, use await (await tools.read_output({id})).json() and return only the fields you need. For a byte range, use read_output({id, offset, limit})."
                 } else {
                     "Use read_output({id, offset, limit}) for a range, or iterate tools.output_chunks({id}) in run_js."
                 }
@@ -416,6 +430,16 @@ fn result(
                 counts.completed, counts.cancelled
             );
             result
+        }
+        Finish::HostStopped
+            if actions
+                .iter()
+                .any(|action| action.status == WorkspaceScriptActionStatus::Unknown) =>
+        {
+            ToolResultEnvelope::error(
+                "run_js stopped after an unconfirmed host action",
+                "Inspect the action's outcome before retrying. The script stopped without dispatching further work.",
+            )
         }
         Finish::Cancelled | Finish::HostStopped => ToolResultEnvelope::cancelled("run_js stopped"),
         Finish::TimedOut => ToolResultEnvelope::error(

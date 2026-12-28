@@ -275,7 +275,7 @@ fn retained_body_hint(
     let raw = format!(
         "Read the body with read_output({selector}). Use next_offset while has_more. Optional search filters text by a literal. Segments include raw_bytes when display text differs."
     );
-    if access != ModelOutputAccess::Script
+    if !matches!(access, ModelOutputAccess::Script { .. })
         || headers.content_type_truncated
         || bytes > crate::tool::run_js::MAX_OUTPUT_TEXT_BYTES as u64
     {
@@ -292,12 +292,12 @@ fn retained_body_hint(
         || (media_type.starts_with("application/") && media_type.ends_with("+json"))
     {
         return format!(
-            "To extract fields in run_js, use JSON.parse(await tools.output_text({selector})) and return the needed values. {raw}"
+            "To extract fields in run_js, use await (await tools.read_output({selector})).json() and return the needed values. {raw}"
         );
     }
     if media_type.starts_with("text/") && bytes > MAX_FRAME_BYTES as u64 {
         return format!(
-            "To process the text in run_js, use await tools.output_text({selector}) and return the needed excerpt. {raw}"
+            "To process the text in run_js, use await (await tools.read_output({selector})).text() and return the needed excerpt. {raw}"
         );
     }
     raw

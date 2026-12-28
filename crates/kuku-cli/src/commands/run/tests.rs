@@ -65,6 +65,7 @@ fn script_connection_flags_remain_available_on_the_run_command() {
 #[test]
 fn stream_json_permission_lines_include_request_conversation() {
     let request = PermissionRequest {
+        binding: None,
         id: "perm_review".into(),
         conversation: ConversationAddress::parse("review").unwrap(),
         turn: 1,

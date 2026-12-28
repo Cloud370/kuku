@@ -163,6 +163,7 @@ pub(super) fn commit_context(
         context.messages.clone(),
         context.source_head,
         encoding,
+        !optional,
     )?;
     // commit installs the confirmed segment, admissions
     // and source watermark. Never skip an intervening write from another task.

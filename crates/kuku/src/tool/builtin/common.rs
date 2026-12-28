@@ -450,14 +450,14 @@ pub(super) fn optional_positive_usize(
 }
 
 pub(super) fn requested_line_count(
-    offset: usize,
+    start_line: usize,
     limit: Option<usize>,
     total_lines: usize,
 ) -> usize {
-    if offset > total_lines {
+    if start_line > total_lines {
         return 0;
     }
-    let available = total_lines - offset + 1;
+    let available = total_lines - start_line + 1;
     limit.map_or(available, |limit| limit.min(available))
 }
 
@@ -482,7 +482,6 @@ mod tests {
             require_full_file,
             required_text,
             None,
-            true,
         ) {
             WriteSnapshotLookup::Found(snapshot) => Some(snapshot),
             WriteSnapshotLookup::Rejected(_) => None,
@@ -618,6 +617,42 @@ mod tests {
     }
 
     #[test]
+    fn raw_read_and_write_records_do_not_establish_whole_file_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        let hash = content_hash(b"alpha\n");
+        let read = snapshot_event(1, 1, "main", &path);
+        let write = stored_read_event(
+            2,
+            "written",
+            serde_json::json!({
+                "kind": "file_write",
+                "canonical_path": path,
+                "content_hash_after": hash,
+                "commit_state": "committed",
+                "supplied_full_write": true,
+            }),
+        );
+        for event in [read, write] {
+            let evidence = WriteEvidence::Model {
+                conversation: &ConversationAddress::MAIN,
+                events: std::slice::from_ref(&event),
+            };
+            for result in [
+                evidence.find(&path, true, None, &hash),
+                evidence.find_for_removal(&path, &hash),
+            ] {
+                assert!(matches!(
+                    result,
+                    WriteSnapshotLookup::Rejected(
+                        crate::tool::ToolErrorReason::FullSnapshotRequired
+                    )
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn write_snapshot_prefers_matching_hash_over_newer_stale_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("visible.txt");
@@ -641,7 +676,6 @@ mod tests {
             false,
             Some("alpha"),
             Some(&current_hash),
-            true,
         );
 
         let WriteSnapshotLookup::Found(snapshot) = result else {
@@ -659,7 +693,7 @@ mod tests {
         let path = path.canonicalize().unwrap();
         let snapshot = stored_read_event(
             17,
-            "1\talpha\n(Results are truncated. Use offset and limit to read a smaller range.)",
+            "1\talpha\n(Results are truncated. Use start_line and limit to read a smaller range.)",
             serde_json::json!({
                 "kind": "file_content",
                 "canonical_path": path.to_string_lossy(),

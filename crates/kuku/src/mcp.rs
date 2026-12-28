@@ -1,0 +1,431 @@
+//! Opt-in [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+//! tools for the `tools` field of [`SessionOptions`](crate::SessionOptions).
+//!
+//! The host chooses a trusted executable and account. Discovery starts that process
+//! immediately. Each returned adapter uses the Session's normal authorization and
+//! output path. No Session starts a server implicitly.
+
+mod stdio;
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::process::Command;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::time::{Instant, timeout_at};
+
+use crate::permission::ToolAuthorization;
+use crate::util::json::{fingerprint, write_bounded_json};
+use crate::{
+    AdapterFuture, Error, McpBinding, Result, ToolAccess, ToolAdapter, ToolCancellation,
+    ToolOutput, ToolSpec, ToolStatus,
+};
+
+const VERSION: &str = "2025-11-25";
+const MAX_PAGES: usize = 64;
+const MAX_TOOLS: usize = 128;
+
+/// A host-selected MCP tools server using the 2025-11-25 initialization handshake.
+///
+/// ```no_run
+/// # async fn configure(options: &mut kuku::SessionOptions) -> kuku::Result<()> {
+/// let server = kuku::mcp::StdioServer::new(
+///     "projects", "work-account", "project-server", ["--stdio"], &options.workspace,
+/// );
+/// options.tools.extend(server.tools().await?);
+/// # Ok(())
+/// # }
+/// ```
+pub struct StdioServer {
+    server: String,
+    scope: String,
+    command: Command,
+    cwd: PathBuf,
+    timeout: Duration,
+}
+
+impl StdioServer {
+    /// Select a stable server key, non-secret account scope, executable, literal
+    /// arguments and working directory. The directory must match the Agent workspace.
+    /// Change the scope whenever the authority behind a credential changes.
+    /// The key allows up to 64 ASCII letters, digits, hyphens or underscores
+    /// without a double or trailing underscore. The scope allows up to 256 bytes.
+    ///
+    /// The server inherits only basic path, home, locale and temporary-directory
+    /// settings. Use [`Self::env`] for server-specific variables.
+    pub fn new(
+        server: impl Into<String>,
+        scope: impl Into<String>,
+        program: impl AsRef<OsStr>,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        cwd: impl Into<PathBuf>,
+    ) -> Self {
+        let mut command = Command::new(program);
+        command.args(args).env_clear();
+        for name in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "LANG",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        Self {
+            server: server.into(),
+            scope: scope.into(),
+            command,
+            cwd: cwd.into(),
+            timeout: Duration::from_secs(30),
+        }
+    }
+
+    /// Supply one child environment variable without changing the host environment.
+    #[must_use]
+    pub fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
+        self.command.env(key, value);
+        self
+    }
+
+    /// Set the total discovery deadline and each call's deadline, including queue
+    /// time. Must be positive and at most one day. Defaults to 30 seconds.
+    /// Cleanup has a separate bounded grace period.
+    #[must_use]
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Start the server and retrieve its complete, immutable tool catalog.
+    ///
+    /// Tools share one connection and run serially. Dropping all adapters closes
+    /// the connection. A disconnect, changed catalog or interrupted in-flight call
+    /// retires the connection. The host must explicitly discover a new catalog.
+    /// Calls are never replayed.
+    ///
+    /// Returns an error for invalid settings, failed negotiation or an incomplete,
+    /// duplicate or oversized catalog. Messages are limited to 1 MiB, discovery to
+    /// 64 pages and 128 tools. Launch parameters enter the binding as a digest.
+    pub async fn tools(mut self) -> Result<Vec<Arc<dyn ToolAdapter>>> {
+        if !McpBinding::valid_server(&self.server) {
+            return Err(Error::InvalidArgument("invalid MCP server key".into()));
+        }
+        if !McpBinding::valid_scope(&self.scope) {
+            return Err(Error::InvalidArgument("invalid MCP account scope".into()));
+        }
+        if self.command.as_std().get_program().is_empty() || self.cwd.as_os_str().is_empty() {
+            return Err(Error::InvalidArgument(
+                "MCP requires a program and working directory".into(),
+            ));
+        }
+        if self.timeout.is_zero() || self.timeout > Duration::from_secs(86_400) {
+            return Err(Error::InvalidArgument(
+                "MCP timeout must be positive and at most one day".into(),
+            ));
+        }
+        let deadline = Instant::now() + self.timeout;
+        let cwd = timeout_at(deadline, tokio::fs::canonicalize(self.cwd))
+            .await
+            .map_err(|_| discovery_timeout())??;
+        self.command.current_dir(&cwd);
+        let command = self.command.as_std();
+        let target = fingerprint(&(
+            &self.scope,
+            command.get_program(),
+            command.get_args().collect::<Vec<_>>(),
+            command.get_envs().collect::<Vec<_>>(),
+            cwd.as_os_str(),
+        ))?;
+        let mut connection = stdio::Connection::spawn(&mut self.command)?;
+        let discovery = timeout_at(
+            deadline,
+            discover(&mut connection, &self.server, &self.scope, target),
+        )
+        .await;
+        let specs = match discovery.unwrap_or_else(|_| Err(discovery_timeout())) {
+            Ok(specs) if !specs.is_empty() => specs,
+            other => {
+                if !connection.close().await {
+                    return Err(io::Error::other(
+                        "MCP discovery ended with unconfirmed process cleanup",
+                    )
+                    .into());
+                }
+                return other.map(|_| Vec::new());
+            }
+        };
+        let (ready, slots) = mpsc::channel(1);
+        let client = Arc::new(Client {
+            cwd,
+            timeout: self.timeout,
+            slots: Mutex::new(slots),
+        });
+        tokio::spawn(connection.serve(ready));
+        Ok(specs
+            .into_iter()
+            .map(|(name, spec)| {
+                Arc::new(Tool {
+                    client: client.clone(),
+                    name,
+                    spec,
+                }) as Arc<dyn ToolAdapter>
+            })
+            .collect())
+    }
+}
+
+fn discovery_timeout() -> Error {
+    io::Error::new(io::ErrorKind::TimedOut, "MCP discovery timed out").into()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteTool {
+    name: String,
+    #[serde(default)]
+    description: String,
+    input_schema: Value,
+}
+
+async fn discover(
+    connection: &mut stdio::Connection,
+    server: &str,
+    scope: &str,
+    target: String,
+) -> Result<Vec<(String, ToolSpec)>> {
+    let init = connection
+        .request(
+            "initialize",
+            &json!({
+                "protocolVersion": VERSION, "capabilities": {},
+                "clientInfo": {"name": "kuku", "version": crate::BUILD_VERSION}
+            }),
+        )
+        .await?
+        .result()?;
+    if init["protocolVersion"] != VERSION
+        || !init["capabilities"]["tools"].is_object()
+        || !init["serverInfo"]["name"].is_string()
+        || !init["serverInfo"]["version"].is_string()
+    {
+        return Err(
+            io::Error::other("MCP server must support tools and protocol 2025-11-25").into(),
+        );
+    }
+    let digest = fingerprint(&(
+        target,
+        &init["serverInfo"]["name"],
+        &init["serverInfo"]["version"],
+    ))?;
+    // Keep the human-readable account label within the shared 256-byte scope limit.
+    // The digest includes the complete scope, including any omitted suffix.
+    let scope = format!("{}#{digest}", &scope[..scope.floor_char_boundary(191)]);
+    connection
+        .send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .await?;
+
+    let mut params = json!({});
+    let mut seen = BTreeSet::new();
+    let mut cursors = BTreeSet::new();
+    let mut specs = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let page = connection.request("tools/list", &params).await?.result()?;
+        let tools = page["tools"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("invalid MCP tools/list"))?;
+        if tools.len() + specs.len() > MAX_TOOLS {
+            return Err(io::Error::other("too many MCP tools").into());
+        }
+        for item in tools {
+            let RemoteTool {
+                name,
+                description,
+                input_schema,
+            } = RemoteTool::deserialize(item)
+                .map_err(|_| io::Error::other("malformed MCP tool definition"))?;
+            let spec = ToolSpec::new(&name, description, input_schema, ToolAccess::Execute)
+                .mcp(server, &name, &scope);
+            if !spec.valid() || spec.input_schema["type"] != "object" || !seen.insert(name.clone())
+            {
+                return Err(io::Error::other("invalid or duplicate MCP tool definition").into());
+            }
+            specs.push((name, spec));
+        }
+        let Some(cursor) = page.get("nextCursor") else {
+            return Ok(specs);
+        };
+        let cursor = cursor
+            .as_str()
+            .ok_or_else(|| io::Error::other("invalid MCP pagination cursor"))?;
+        if cursor.len() > 4096 || !cursors.insert(cursor.to_owned()) {
+            return Err(io::Error::other("excessive or repeated MCP pagination cursor").into());
+        }
+        params = json!({"cursor":cursor});
+    }
+    Err(io::Error::other("MCP tools/list page limit exceeded").into())
+}
+
+// The driver offers a single slot only while idle. Waiting for it can be
+// cancelled without dispatching a call or disturbing the active request.
+struct Client {
+    cwd: PathBuf,
+    timeout: Duration,
+    slots: Mutex<mpsc::Receiver<oneshot::Sender<Call>>>,
+}
+
+struct Call {
+    name: String,
+    arguments: Value,
+    deadline: Instant,
+    cancellation: ToolCancellation,
+    reply: oneshot::Sender<ToolOutput>,
+}
+
+struct Tool {
+    client: Arc<Client>,
+    name: String,
+    spec: ToolSpec,
+}
+
+impl fmt::Debug for Tool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("McpTool").field(&self.spec.name).finish()
+    }
+}
+
+impl ToolAdapter for Tool {
+    fn definition(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+
+    fn execute(
+        &self,
+        action: ToolAuthorization,
+        cancellation: ToolCancellation,
+    ) -> AdapterFuture<'_, ToolOutput> {
+        Box::pin(async move {
+            if action.workspace != self.client.cwd
+                || action.binding != self.spec.binding
+                || action.tool.name != self.spec.name
+                || action.tool.input_schema != self.spec.input_schema
+                || action.tool.description != self.spec.description
+                || !action.args.is_object()
+            {
+                return Ok(failure(
+                    ToolStatus::Blocked,
+                    "MCP authorization does not match the tool, arguments or workspace",
+                ));
+            }
+            let deadline = Instant::now() + self.client.timeout;
+            let slot = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Ok(failure(ToolStatus::Cancelled, "MCP call cancelled before dispatch")),
+                result = timeout_at(deadline, async { self.client.slots.lock().await.recv().await }) => result,
+            };
+            let slot = match slot {
+                Ok(Some(slot)) => slot,
+                Ok(None) => return Ok(disconnected()),
+                Err(_) => {
+                    return Ok(failure(
+                        ToolStatus::Error,
+                        "MCP call timed out before dispatch",
+                    ));
+                }
+            };
+            let (reply, response) = oneshot::channel();
+            if slot
+                .send(Call {
+                    name: self.name.clone(),
+                    arguments: action.args,
+                    deadline,
+                    cancellation,
+                    reply,
+                })
+                .is_err()
+            {
+                return Ok(disconnected());
+            }
+            // Even an unresponsive driver must not hold a Session permit forever.
+            // Allow the driver's cancellation, stdin close and process-tree reap to finish.
+            Ok(
+                match timeout_at(deadline + Duration::from_secs(2), response).await {
+                    Ok(Ok(output)) => output,
+                    _ => ToolOutput {
+                        outcome_unknown: true,
+                        cleanup_incomplete: true,
+                        ..failure(
+                            ToolStatus::Error,
+                            "MCP connection lost. External outcome and cleanup unknown.",
+                        )
+                    },
+                },
+            )
+        })
+    }
+}
+
+fn disconnected() -> ToolOutput {
+    failure(
+        ToolStatus::Blocked,
+        "MCP connection closed. Discover the tools again before use.",
+    )
+}
+
+fn failure(status: ToolStatus, message: &str) -> ToolOutput {
+    ToolOutput {
+        status,
+        summary: message.into(),
+        ..ToolOutput::success(message)
+    }
+}
+
+fn output(mut result: Value) -> io::Result<ToolOutput> {
+    let invalid = || io::Error::other("invalid MCP tools/call result");
+    let is_error = result
+        .get("isError")
+        .map_or(Some(false), Value::as_bool)
+        .ok_or_else(invalid)?;
+    let data = result.get_mut("structuredContent").map(Value::take);
+    if data.as_ref().is_some_and(|value| !value.is_object()) {
+        return Err(invalid());
+    }
+    let blocks = match result.get("content") {
+        Some(Value::Array(blocks)) if blocks.len() <= 1024 => blocks.as_slice(),
+        None if data.is_some() => &[],
+        _ => return Err(invalid()),
+    };
+    let mut text = String::new();
+    let mut omitted = false;
+    for block in blocks {
+        if block["type"].as_str().ok_or_else(invalid)? == "text" {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(block["text"].as_str().ok_or_else(invalid)?);
+        } else {
+            omitted = true;
+        }
+    }
+    if omitted {
+        text.push_str("\n[MCP non-text content omitted]");
+    }
+    let mut output = ToolOutput::success(text);
+    output.data = data;
+    if is_error {
+        output.status = ToolStatus::Error;
+        output.summary = "MCP tool reported an error".into();
+    }
+    Ok(output)
+}

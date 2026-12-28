@@ -344,8 +344,9 @@ async fn run_example(root: &Path, output: &str, extra_args: &[&str], passed: boo
     ]);
     args.extend(extra_args.iter().map(|value| (*value).to_owned()));
     let args = example::arguments(args.into_iter()).unwrap();
-    assert_eq!(passed, example::execute(args).await.unwrap());
+    let completed = example::execute(args).await.unwrap();
     let report: Value = serde_json::from_slice(&fs::read(root.join(output)).unwrap()).unwrap();
+    assert_eq!(passed, completed, "{output} error: {}", report["error"]);
     assert_eq!(passed, report["runtime_completed"]);
     assert_eq!(true, report["cleanup"]["closed"]);
     report

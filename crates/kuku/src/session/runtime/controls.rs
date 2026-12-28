@@ -734,9 +734,12 @@ impl Session {
                         conversation,
                         tool_call_id,
                         tool,
+                        args,
                         ..
                     } if target == turn && conversation == address => {
-                        open.entry(tool_call_id).or_insert((tool, false));
+                        let (action, _) = crate::tool::registry::action(&tool, &args);
+                        open.entry(tool_call_id)
+                            .or_insert_with(|| (action.to_owned(), false));
                     }
                     EventPayload::ToolResult {
                         turn: target,

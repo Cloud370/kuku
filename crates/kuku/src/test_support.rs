@@ -32,7 +32,7 @@ pub fn workspace_tool_schemas() -> std::collections::BTreeMap<String, Value> {
 /// Workspace methods available to run_js independently of the model-facing tool list.
 pub fn workspace_script_operations() -> impl Iterator<Item = &'static str> {
     crate::WorkspaceScriptOperation::ALL
-        .into_iter()
+        .iter()
         .map(crate::WorkspaceScriptOperation::name)
 }
 

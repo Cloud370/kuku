@@ -100,7 +100,9 @@ impl Session {
             return Ok(false);
         }
         let read_only = access == DispatchAccess::Read;
-        if !read_only
+        // Adapter reads carry a receipt and observe the same Job review
+        // barrier as direct host tools. Native reads remain available.
+        if (!read_only || payload.is_some())
             && let Some(job_id) = state
                 .agent(owner.agent.as_str())?
                 .snapshot
@@ -111,11 +113,12 @@ impl Session {
         if !access.allowed(state.permission_mode) {
             return Err(Error::InvalidArgument(DispatchAccess::REVOKED.into()));
         }
-        if !read_only {
-            let payload = payload.ok_or_else(|| {
-                Error::InvalidEventStream("script mutation has no dispatch receipt".into())
-            })?;
+        if let Some(payload) = payload {
             self.append_execution_fact(&mut state, payload)?;
+        } else if !read_only {
+            return Err(Error::InvalidEventStream(
+                "script mutation has no dispatch receipt".into(),
+            ));
         }
         Ok(true)
     }
@@ -172,7 +175,7 @@ impl Session {
             .any(|action| action.status == WorkspaceScriptActionStatus::Unknown)
         {
             outcome.model_content.push_str(
-                "\nInspect the workspace before retrying host actions with an unknown outcome.",
+                "\nInspect the workspace or external service before retrying host actions with an unknown outcome.",
             );
         }
         append_recovery_evidence(&mut outcome.model_content, &actions, false);
@@ -356,6 +359,7 @@ impl Session {
 
 fn recovered_action(receipt: WorkspaceActionReceipt) -> Result<WorkspaceScriptActionFacts> {
     let status = match receipt.status {
+        _ if receipt.facts.outcome_unknown == Some(true) => WorkspaceScriptActionStatus::Unknown,
         WorkspaceActionState::Dispatched => WorkspaceScriptActionStatus::Unknown,
         WorkspaceActionState::Ok => WorkspaceScriptActionStatus::Ok,
         WorkspaceActionState::Error => WorkspaceScriptActionStatus::Error,

@@ -12,9 +12,10 @@ use crate::tool::ToolResultEnvelope;
 
 use super::common::{
     FileCancellation, ScanDeadline, charge_entry, ensure_active, file_read_error, is_io_limit,
+    optional_positive_usize,
 };
 
-const MAX_RESULT_CHARS: usize = 8_000;
+const MAX_RESULT_BYTES: usize = 8_000;
 const MAX_EVENT_BYTES: usize = 600;
 const RESULT_METADATA_BYTES: usize = 512;
 const DEFAULT_LIMIT: usize = 20;
@@ -22,22 +23,22 @@ const DEFAULT_LIMIT: usize = 20;
 pub(crate) fn query_session_definition() -> crate::tool::ToolDefinition {
     crate::tool::ToolDefinition {
         name: "query_session".to_string(),
-        description: "Look up earlier Session events. Returns JSON with events, omitted_events, and scan_complete.".to_string(),
+        description: "Find recent Session events in chronological order. When has_more, pass next_before as before for older events. Check scan_complete for scan limits.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "search": { "type": "string", "description": "Text to search for in event content" },
                 "kind": { "type": "string", "description": "Filter by event kind" },
                 "conversation": { "type": "string", "description": "Filter by Agent address" },
-                "after": { "type": "integer", "description": "Return events with id greater than this value" },
-                "from_turn": { "type": "integer", "description": "Start from N turns ago (0 = most recent)" },
-                "to_turn": { "type": "integer", "description": "Up to N turns ago (inclusive)" },
-                "limit": { "type": "integer", "description": "Max events to return (default 20)" },
+                "before": { "type": "integer", "minimum": 0, "description": "Only events with ID below this value (exclusive)" },
+                "after": { "type": "integer", "minimum": 0, "description": "Only events with ID above this value (exclusive)" },
+                "from_turn": { "type": "integer", "minimum": 0, "description": "Start from N turns ago (0 = most recent)" },
+                "to_turn": { "type": "integer", "minimum": 0, "description": "Up to N turns ago (inclusive)" },
+                "limit": { "type": "integer", "minimum": 1, "description": "Max events to return (default 20)" },
                 "skip_rolled_back": { "type": "boolean", "description": "Skip events in rolled-back turns (default: true)", "default": true }
             }
         }),
         read_only: true,
-        max_result_chars: MAX_RESULT_CHARS,
         risk: "read".to_string(),
     }
 }
@@ -48,7 +49,11 @@ pub(crate) fn query_session(
     limits: WorkspaceIoLimits,
     cancelled: &FileCancellation<'_>,
 ) -> ToolResultEnvelope {
-    match run_query(args, events_path, limits, cancelled) {
+    let filters = match QueryFilters::new(args) {
+        Ok(filters) => filters,
+        Err(error) => return error,
+    };
+    match run_query(filters, events_path, limits, cancelled) {
         Ok(matches) => matches.render(),
         Err(crate::Error::Io(error)) => file_read_error(Path::new("Session journal"), error),
         Err(e) => ToolResultEnvelope::error(
@@ -59,12 +64,18 @@ pub(crate) fn query_session(
 }
 
 fn run_query(
-    args: &Value,
+    filters: QueryFilters<'_>,
     events_path: &Path,
     limits: WorkspaceIoLimits,
     cancelled: &FileCancellation<'_>,
 ) -> Result<Matches, crate::error::Error> {
-    let filters = QueryFilters::new(args);
+    ensure_active(cancelled)?;
+    if filters
+        .before
+        .is_some_and(|id| id <= filters.after.saturating_add(1))
+    {
+        return Ok(Matches::default());
+    }
     let deadline = ScanDeadline::new(limits.scan_timeout_ms);
     let mut entries_left = limits.scan_entries;
     let history = if filters.skip_rolled_back || filters.conversation.is_some() {
@@ -75,57 +86,66 @@ fn run_query(
     let visibility = RewindVisibility::new(&history.controls);
     let check_visibility = filters.skip_rolled_back && !history.controls.is_empty();
     let mut result = Matches::default();
-    let mut position = None;
-    let mut turn = 0usize;
+    // Relative Turn numbers count from the visible head, even on later pages.
+    let relative_turns = filters.from_turn != 0 || filters.to_turn.is_some();
+    let start = if relative_turns { None } else { filters.before };
+    let mut last_scanned = None;
+    let mut turn = 0u64;
     let mut seen_turn_end = false;
 
-    'history: loop {
-        ensure_active(cancelled)?;
-        let page = EventStore::read_page_before(events_path, position, 256)?;
-        let Some(first) = page.first() else {
-            break;
-        };
-        position = Some(first.id);
-        for event in page.iter().rev() {
-            if event.id <= filters.after || result.count >= filters.limit {
-                break 'history;
-            }
-            if let Err(error) = deadline
-                .check()
-                .and_then(|()| charge_entry(&mut entries_left, cancelled))
-            {
-                if !is_io_limit(&error) {
-                    return Err(error.into());
-                }
-                result.scan_limit = Some(error.to_string());
-                break 'history;
-            }
-            let owner = if check_visibility || filters.conversation.is_some() {
-                event_owner_with(event, |turn| {
-                    history.turn_owners.get(&turn).map(String::as_str)
-                })
-            } else {
-                None
-            };
-            if check_visibility && !visibility.includes(event, owner) {
-                continue;
-            }
-            if let Some((agent, _)) = event.payload.terminal_turn()
-                && filters
-                    .conversation
-                    .is_none_or(|selected| selected == agent)
-            {
-                turn += usize::from(seen_turn_end);
-                seen_turn_end = true;
-            }
-            if filters.to_turn.is_some_and(|maximum| turn > maximum) {
-                break 'history;
-            }
-            if turn >= filters.from_turn && filters.matches(&event.payload, owner) {
-                result.push(event);
-            }
+    EventStore::visit_committed_before(events_path, start, |event| {
+        if event.id <= filters.after {
+            return Ok(false);
         }
-    }
+        if let Err(error) = deadline
+            .check()
+            .and_then(|()| charge_entry(&mut entries_left, cancelled))
+        {
+            if !is_io_limit(&error) {
+                return Err(error.into());
+            }
+            result.scan_limit = Some(error.to_string());
+            result.next_before = last_scanned;
+            return Ok(false);
+        }
+        let in_range = filters.before.is_none_or(|id| event.id < id);
+        let previous = last_scanned;
+        if in_range {
+            last_scanned = Some(event.id);
+        }
+        let owner = if check_visibility || filters.conversation.is_some() {
+            event_owner_with(&event, |turn| {
+                history.turn_owners.get(&turn).map(String::as_str)
+            })
+        } else {
+            None
+        };
+        if check_visibility && !visibility.includes(&event, owner) {
+            return Ok(true);
+        }
+        if relative_turns
+            && let Some((agent, _)) = event.payload.terminal_turn()
+            && filters
+                .conversation
+                .is_none_or(|selected| selected == agent)
+        {
+            turn += u64::from(seen_turn_end);
+            seen_turn_end = true;
+        }
+        if filters.to_turn.is_some_and(|maximum| turn > maximum) {
+            return Ok(false);
+        }
+        if in_range
+            && turn >= filters.from_turn
+            && filters.matches(&event.payload, owner)
+            && (result.entries.len() == filters.limit || !result.push(&event))
+        {
+            // This match belongs to the next page. Skip only events already consumed.
+            result.next_before = previous;
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
     Ok(result)
 }
 
@@ -134,24 +154,34 @@ struct QueryFilters<'a> {
     conversation: Option<&'a str>,
     search: Option<String>,
     skip_rolled_back: bool,
+    before: Option<u64>,
     after: u64,
-    from_turn: usize,
-    to_turn: Option<usize>,
+    from_turn: u64,
+    to_turn: Option<u64>,
     limit: usize,
 }
 
 impl<'a> QueryFilters<'a> {
-    fn new(args: &'a Value) -> Self {
-        Self {
+    fn new(args: &'a Value) -> Result<Self, ToolResultEnvelope> {
+        for field in ["before", "after", "from_turn", "to_turn"] {
+            if args.get(field).is_some_and(|value| !value.is_u64()) {
+                return Err(ToolResultEnvelope::error(
+                    "invalid session query bound",
+                    format!("{field} must be a non-negative integer"),
+                ));
+            }
+        }
+        Ok(Self {
             kind: args["kind"].as_str(),
             conversation: args["conversation"].as_str(),
             search: args["search"].as_str().map(str::to_lowercase),
             skip_rolled_back: args["skip_rolled_back"].as_bool().unwrap_or(true),
+            before: args["before"].as_u64(),
             after: args["after"].as_u64().unwrap_or_default(),
-            from_turn: args["from_turn"].as_u64().unwrap_or_default() as usize,
-            to_turn: args["to_turn"].as_u64().map(|turn| turn as usize),
-            limit: args["limit"].as_u64().unwrap_or(DEFAULT_LIMIT as u64) as usize,
-        }
+            from_turn: args["from_turn"].as_u64().unwrap_or_default(),
+            to_turn: args["to_turn"].as_u64(),
+            limit: optional_positive_usize(args, "limit")?.unwrap_or(DEFAULT_LIMIT),
+        })
     }
 
     fn matches(&self, payload: &EventPayload, owner: Option<&str>) -> bool {
@@ -187,33 +217,30 @@ impl<'a> QueryFilters<'a> {
 struct Matches {
     entries: VecDeque<Value>,
     size: usize,
-    count: usize,
+    next_before: Option<u64>,
     abbreviated: bool,
     scan_limit: Option<String>,
 }
 
 impl Matches {
-    fn push(&mut self, event: &StoredEvent) {
-        self.count += 1;
-        if self.entries.len() + 1 < self.count {
-            return;
-        }
+    fn push(&mut self, event: &StoredEvent) -> bool {
         let (event, bytes) = format_event(event);
-        if self.size + bytes + 1 > MAX_RESULT_CHARS - RESULT_METADATA_BYTES {
-            return;
+        if self.size + bytes + 1 > MAX_RESULT_BYTES - RESULT_METADATA_BYTES {
+            return false;
         }
         self.abbreviated |= event["abbreviated"] == true;
         self.entries.push_front(event);
         self.size += bytes + 1;
+        true
     }
 
     fn render(self) -> ToolResultEnvelope {
         let returned = self.entries.len();
-        let omitted_events = self.count - returned;
-        let truncated = omitted_events != 0 || self.abbreviated || self.scan_limit.is_some();
+        let truncated = self.next_before.is_some() || self.abbreviated || self.scan_limit.is_some();
         let output = json!({
             "events": self.entries,
-            "omitted_events": omitted_events,
+            "has_more": self.next_before.is_some(),
+            "next_before": self.next_before,
             "scan_complete": self.scan_limit.is_none(),
             "scan_limit": self.scan_limit,
         });

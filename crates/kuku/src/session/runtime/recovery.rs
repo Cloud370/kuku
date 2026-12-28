@@ -271,13 +271,14 @@ impl State {
                 conversation: agent,
                 tool_call_id,
                 tool,
+                args,
                 ..
             } => {
                 self.pending_calls
                     .entry((*turn, tool_call_id.clone()))
                     .or_insert_with(|| PendingCall {
                         agent: agent.clone(),
-                        tool: tool.clone(),
+                        tool: crate::tool::registry::action(tool, args).0.to_owned(),
                         state: CallState::Proposed,
                     });
             }

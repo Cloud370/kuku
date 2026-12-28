@@ -1,5 +1,6 @@
 mod actions;
 mod facts;
+mod file_stream;
 mod host;
 mod outputs;
 mod recovery;
@@ -123,7 +124,6 @@ pub(crate) fn definition() -> ToolDefinition {
             "additionalProperties":false
         }),
         read_only: false,
-        max_result_chars: 16 * 1024,
         risk: "execute".into(),
     }
 }
@@ -133,22 +133,24 @@ pub(crate) fn method_definitions(
 ) -> Vec<ToolDefinition> {
     let derived = outputs::definitions();
     let mut methods: Vec<_> = ScriptOperation::ALL
-        .into_iter()
-        .filter(|op| *op != ScriptOperation::SearchOutput)
+        .iter()
         .filter(|op| !derived.iter().any(|method| method.name == op.name()))
+        .cloned()
         .filter_map(&mut lookup)
         .collect();
     methods.extend(derived);
-    let read = methods.iter().find(|method| method.name == "read_output");
-    let can_read = read.is_some();
-    if let Some(read) = read {
-        methods.push(crate::tool::builtin::run_command::output::search::definition(read));
-    }
+    let can_read = methods.iter().any(|method| method.name == "read_output");
     if let Some(command) = methods
         .iter_mut()
         .find(|method| method.name == "run_command")
     {
         outputs::describe_script_command(command, can_read);
+    }
+    if let Some(file) = methods.iter_mut().find(|method| method.name == "read_file") {
+        file.input_schema["properties"]["stream"] = json!({
+            "type":"boolean",
+            "description":"Set true to read a large file incrementally with the JavaScript readers."
+        });
     }
     methods
 }
@@ -184,18 +186,20 @@ pub(crate) fn describe_selected_tools(
     tools[index].description = description;
 }
 
-fn method_result(operation: ScriptOperation) -> &'static str {
+fn method_result(operation: &ScriptOperation) -> &'static str {
     use ScriptOperation as Op;
     match operation {
         Op::FindFiles => {
-            "find_files({path?,pattern?,max_depth?}) returns result.entries, entry_count and scan_complete. "
+            "find_files({path?,pattern?,max_depth?,after?,limit?}) returns result.entries, entry_count, scan_complete, has_more and next_after. "
         }
-        Op::ReadFile => {
-            "read_file({path,offset?,limit?}) returns result.raw_text, content_hash, start_byte, end_byte, is_full_file_snapshot. For log previews use {path,tail:N} (no hash). "
-        }
-        Op::SearchText => {
-            "search_text({pattern,path?,include?,view?,offset?,limit?,context?}) returns result.matches (path,line_number,line,line_truncated), scan_complete, unchecked_file?, has_more and next_offset. "
-        }
+        Op::ReadFile => concat!(
+            "read_file({path,start_line?,limit?}) returns result.raw_text, content_hash, start_byte, end_byte, next_start_line, is_full_file_snapshot. For log previews use {path,tail:N} (no hash). ",
+            "Use const f = await tools.read_file({path}) for a whole file, or pass {path,stream:true} for large files. Use await f.text(), await f.json() (1 MiB) or for await (const line of f.lines()) for strings (128 KiB per line). Readers throw on incomplete data. ",
+        ),
+        Op::SearchText => concat!(
+            "search_text({pattern,path?,include?,view?,offset?,limit?,context?}) returns result.matches (path,line_number,line,line_truncated), scan_complete, unchecked_file?, has_more and next_offset. ",
+            "With view:'files' or 'count', offset counts files and matches contains {path,match_count}. total_match_count counts matching lines across all verified files. Check scan_complete. ",
+        ),
         Op::EditFile => {
             "edit_file({path,old_text,new_text,replace_all?,expected_version?,brief?}) returns result.replacement_count and content_hash_after. "
         }
@@ -208,11 +212,14 @@ fn method_result(operation: ScriptOperation) -> &'static str {
         Op::RemoveFile => {
             "remove_file({path,expected_version?,brief?}) returns result.bytes_removed. Needs expected_version or a full read here. "
         }
-        Op::RunCommand => "",
+        Op::RunCommand | Op::External(_) => "",
+        Op::ToolSearch => {
+            "tool_search({names:[exactName]}) or tools.tool_search({query,source?,limit?}) returns result.tools (name, description, input_schema, scriptable, deferred) and has_more. "
+        }
         Op::ReadOutput => concat!(
             "read_output({id or name,offset?,limit?,search?}) returns result.segments, next_offset and has_more. ",
             "tools.output_chunks({id}) yields pages. tools.output_lines({id or name,stream?,offset?,limit?}) yields line records. ",
-            "tools.output_text({id or name,stream?}) returns complete UTF-8 up to 1 MiB (default stdout). Helpers throw on errors. ",
+            "With const out = await tools.read_output({id}), use await out.text(), await out.json() (1 MiB) or for await (const line of out.lines()) for strings (128 KiB per line). Each defaults to stdout, accepts 'stderr' and throws on incomplete or lossy data. ",
         ),
         Op::SearchOutput => {
             "search_output({id or name,text,stream?,offset?,limit?}) returns result.matches with stream, offset, end_offset in bytes. Follow result.next_offset while result.has_more, even on empty pages. "

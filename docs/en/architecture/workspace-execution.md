@@ -18,7 +18,21 @@ Embed a pinned QuickJS engine in the distributed kuku binary and activate a work
 | Run a shell script or use shell syntax | Launch the required interpreter explicitly with literal arguments. Embedding hosts can choose a typed shell invocation. Authorize and record the actual invocation, including its interpreter and working directory. |
 | Delegate, ask a user or wait for a reply | Session owns durable receipts, identities and waits. A child Agent may run scripts within its granted tools. A no-tools child can only reply. Keep the task separate from standing instructions. The runtime [returns results by request](../how-it-works/sessions.md#delegated-work). |
 
-Keep other tools directly discoverable. Expose an extension to JS when a real task benefits from composing its operations. A general string-based tool dispatcher and duplicate descriptions of every host tool would increase the model's search space. Let reusable, verified procedures graduate to ordinary project scripts.
+## Tool discovery and execution
+
+An Agent has one effective set of tools. Selection limits discovery, direct calls and scripts alike. Common tools keep their full declarations. Give deferred tools a short directory entry, grouping large collections by service. `tool_search` returns exact names, argument schemas and available ways to call them. Append discoveries to the conversation. Keep existing declarations and admitted messages unchanged. A model without native discovery can use a stable `call_tool({name, arguments})` for deferred tools without writing JavaScript.
+
+Use `tools.read_file(args)` and `tools.mcp__github__search_issues(args)` in QuickJS. `tools[name](args)` also handles names with punctuation. Scripts use the same property regardless of which schemas the model saw. Install lightweight handles for eligible actions and keep large definitions out of the VM's startup data. Use ordinary JavaScript for computation. Provide consistent text, JSON and line readers for files and retained output. Full reads must report gaps instead of parsing incomplete data.
+
+Keep the original tool name and an unambiguous server key. Exact lookup resolves a name to a specific action. Reject collisions, missing bindings and stale approvals. A name unsuitable for a provider's function declarations can still travel as a string. Review and authorize the resolved action with its service, account scope, definition, arguments and workspace. Preserve the original model call and result pairing through retries and reopens. Changing an account or service must never redirect an outstanding action.
+
+## First views and further reading
+
+Show small files in full. Start large files with a bounded view and offer explicit ranges. Reuse an unchanged range only while this Agent still has its exact contents. Let the caller request the original again. A native read in the same batch can disambiguate a targeted edit. An explicit `expected_version` also allows deletion of a matching file, including binary content. Otherwise overwriting or deleting a file requires full contents already shown to the Agent or a confirmed full write of that version. Report whether a search actually finished and distinguish a page count from a total. Keep execution, capture, scan coverage and preview limits separate.
+
+Line numbers start at 1. Use `start_line` for the first line to read. Use `offset` only for how many items or bytes to skip, starting at 0. Ordered listings can continue `after` a stable key. Keep `limit` in the same units as the page. Return `has_more` and a matching `next_start_line`, `next_offset` or `next_after` when another page is available. For newest-first histories, use an exclusive `before` cursor and return `next_before` for older records. Explain incomplete scans separately. Size pages at record boundaries so the caller always receives valid JSON.
+
+Bound the combined evidence from a burst of results before first admission. Preserve each call's identity, failures, confirmed effects and a way to inspect omissions. Completion order must not decide which evidence survives. A local script's observations stay scoped to that script. Keep accepted history stable until a capacity handoff. Carry unfinished work, confirmed file changes and useful references across that boundary. Explicitly supplied instructions stay intact. Large task materials can travel as authorized Session output references.
 
 ## Host facts and model evidence
 

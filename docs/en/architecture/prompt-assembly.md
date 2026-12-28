@@ -38,6 +38,8 @@ MiniJinja supports loading templates as strings and limiting rendering work. Ter
 
 ### Authoring
 
+Write all built-in Prompt instructions and examples in English, including sample filenames. Preserve the original language of user input, project instructions, memory, custom templates and tool data.
+
 Use `{{ value }}` for interpolation and standard `if`, `elif`, `else`, and `for` blocks. Conditions can combine booleans, membership and comparisons over typed values. Use filters such as `join` for presentation, and macros or catalog includes for reused text. Use raw blocks for literal template syntax.
 
 Keep template filenames in kebab-case and fact names in snake_case. Put control tags on their own lines for multiline branches. Write interpolation as `{{ value }}` and separate prose sections with one blank line. A format-only change preserves the wording and the runtime tags such as `<kuku_delegation>`.

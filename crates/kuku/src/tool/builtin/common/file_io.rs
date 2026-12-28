@@ -202,6 +202,10 @@ impl<'a> StableFile<'a> {
         self.opened.len()
     }
 
+    pub(crate) fn opened_metadata(&self) -> &Metadata {
+        &self.opened
+    }
+
     pub(crate) fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         ensure_active(self.cancelled)?;
         self.file.seek(io::SeekFrom::Start(offset))?;

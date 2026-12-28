@@ -406,17 +406,17 @@ mod tests {
         ));
     }
 
+    fn guidance(tools: &[&str], platform: &str) -> String {
+        crate::prompt::builtin_prompt_catalog()
+            .render(
+                "blocks/tool-guidance.md",
+                minijinja::context! { tools => minijinja::value::Serde(tools), platform },
+            )
+            .unwrap()
+    }
+
     #[test]
-    fn tool_guidance_distinguishes_direct_file_calls_commands_and_scripts() {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let render = |tools: &[&str], platform: &str| {
-            catalog
-                .render(
-                    "blocks/tool-guidance.md",
-                    minijinja::context! { tools => minijinja::value::Serde(tools), platform },
-                )
-                .unwrap()
-        };
+    fn file_guidance_distinguishes_counts_previews_and_original_evidence() {
         let files = [
             "find_files",
             "read_file",
@@ -424,42 +424,92 @@ mod tests {
             "edit_file",
             "write_file",
         ];
-        let guidance = render(&files, "linux");
+        let direct = guidance(&files, "linux");
         for name in files {
-            assert!(guidance.contains(&format!("Use `{name}` directly")));
+            assert!(direct.contains(&format!("Use `{name}` directly")));
         }
-        assert!(guidance.contains("tail:20"));
-        assert!(guidance.contains("several known replacements"));
-        assert!(!guidance.contains("run_js"));
+        for phrase in [
+            r#"view:"count""#,
+            "total_match_count",
+            "scan_complete",
+            "next_after",
+            "`after`",
+            "short preview",
+            "start_line:41,limit:20",
+            "next_start_line",
+            "tail:20",
+            "reread:true",
+            "several known replacements",
+            "quote the relevant original lines with a path and line number",
+        ] {
+            assert!(direct.contains(phrase), "{phrase}");
+        }
+        assert!(!direct.contains("run_js"));
+        assert!(!direct.contains("await tools."));
+    }
+
+    #[test]
+    fn command_guidance_matches_platform_and_output_access() {
         let shell_guidance = "only for shell-specific features or an explicit request";
         let tools = ["run_command", "run_js", "read_output"];
-        let linux = render(&tools, "linux (x86_64)");
+        let linux = guidance(&tools, "linux (x86_64)");
         assert!(linux.contains("call `run_command` directly"));
         assert!(linux.contains("each literal argument separately in `args`"));
-        assert!(linux.contains("Reuse the output ID"));
+        assert!(linux.contains("for await (const text of run.stdout.lines())"));
+        assert!(linux.contains("run.capture_complete"));
+        assert!(linux.contains("run.output_ref.id"));
         assert!(linux.contains(shell_guidance));
+        assert!(linux.contains("On Linux"));
         assert!(!linux.contains("PowerShell"));
-        let windows = render(&tools, "windows (x86_64)");
+        assert!(!linux.contains("tools.read_file"));
+        let windows = guidance(&tools, "windows (x86_64)");
         assert!(windows.contains("Reserve PowerShell"));
         assert!(windows.contains("npm.cmd"));
         assert!(windows.contains(r#"program:"node""#));
-        assert!(render(&["run_command"], "windows").contains(shell_guidance));
-        let read_only = render(&["read_file"], "windows");
-        let script_only = render(&["run_js"], "windows");
+        assert!(!windows.contains("On Linux"));
+        let command = guidance(&["run_command"], "windows");
+        assert!(command.contains(shell_guidance));
+        assert!(!command.contains("run_js"));
+        let limited = guidance(&["run_command", "run_js"], "macos");
+        assert!(!limited.contains("run.stdout"));
+        assert!(!limited.contains("On Linux"));
+        assert!(!limited.contains("PowerShell"));
+    }
+
+    #[test]
+    fn script_examples_require_the_corresponding_reader() {
+        let read_only = guidance(&["read_file"], "windows");
+        let script_only = guidance(&["run_js"], "windows");
         assert!(read_only.contains("Use `read_file` directly"));
+        assert!(!read_only.contains("offset"));
         assert!(script_only.contains("Use `run_js` for computation"));
         assert!(!script_only.contains("tools.output_"));
-        assert!(!linux.contains("tools.read_file"));
-        assert!(linux.contains("JSON.parse(await tools.output_text({id}))"));
-        assert!(linux.contains("for await (const line of tools.output_lines"));
-        assert!(linux.contains("for await (const text of r.stdout.lines())"));
-        let saved_only = render(&["read_output", "run_js"], "linux");
+        let saved_only = guidance(&["read_output", "run_js"], "linux");
+        let file_script = guidance(&["read_file", "run_js"], "linux");
+        for method in ["json", "text", "lines"] {
+            assert!(saved_only.contains(&format!("(await tools.read_output({{id}})).{method}()")));
+            assert!(file_script.contains(&format!("(await tools.read_file({{path}})).{method}()")));
+        }
+        assert!(saved_only.contains("Reuse the output ID"));
+        assert!(saved_only.contains("for await (const line of tools.output_lines"));
         assert!(saved_only.contains("line.text"));
-        assert!(!saved_only.contains("r.stdout"));
-        let file_script = render(&["read_file", "run_js"], "linux");
-        assert!(file_script.contains("JSON.parse(f.result.raw_text)"));
+        assert!(saved_only.contains("line.offset"));
+        assert!(!saved_only.contains("tools.search_output"));
+        assert!(
+            guidance(&["read_output", "search_output", "run_js"], "linux")
+                .contains("tools.search_output")
+        );
+        assert!(!saved_only.contains("run.stdout"));
+        assert!(!saved_only.contains("tools.read_file"));
+        assert!(file_script.contains("start with one `run_js`"));
+        let stream =
+            "for await (const line of (await tools.read_file({path,stream:true})).lines())";
+        assert!(file_script.contains(stream));
+        assert!(file_script.contains("return {count}"));
+        assert!(!file_script.contains("tools.read_output"));
         assert!(!file_script.contains("tools.output_"));
         assert!(!read_only.contains("run_js"));
+        assert!(!read_only.contains("stream:true"));
         assert!(!script_only.contains("read_file"));
         for name in [
             "find_files",
@@ -472,6 +522,52 @@ mod tests {
         ] {
             assert!(!read_only.contains(name));
             assert!(!script_only.contains(name));
+        }
+    }
+
+    #[test]
+    fn script_description_explains_the_runtime_without_assuming_host_tools() {
+        let description = crate::prompt::builtin_prompt_catalog()
+            .render(
+                "tools/run-js.md",
+                minijinja::context! { tools => vec!["run_js"] },
+            )
+            .unwrap();
+        assert!(description.contains("standard JavaScript async function body"));
+        assert!(description.contains("No import, require, Node.js globals or browser APIs"));
+        assert!(description.contains("await tools[name](args)"));
+        for name in [
+            "tools.read_",
+            "run_command",
+            "tool_search",
+            "call_tool",
+            "mcp__",
+        ] {
+            assert!(!description.contains(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn deferred_guidance_separates_discovery_top_level_calls_and_script_methods() {
+        let direct = guidance(&["tool_search", "call_tool"], "linux");
+        assert!(direct.contains(r#"tool_search({query:"issues",source:"github",limit:6})"#));
+        assert!(direct.contains(r#"tool_search({names:["mcp__github__search_issues"]})"#));
+        assert!(direct.contains("input_schema"));
+        assert!(direct.contains("call_tool({name,arguments})"));
+        assert!(!direct.contains("tools.tool_search"));
+        assert!(!direct.contains("run_js"));
+        let script = guidance(&["tool_search", "run_js"], "linux");
+        assert!(script.contains("await tools.tool_search({query})"));
+        assert!(script.contains("found.result.tools"));
+        assert!(script.contains("scriptable:true"));
+        assert!(script.contains("await tools[name](args)"));
+        assert!(script.contains("await tools.mcp__github__search_issues(args)"));
+        assert!(!script.contains("call_tool"));
+        let all = guidance(&["tool_search", "call_tool", "run_js"], "linux");
+        assert!(!all.contains("tools.call_tool"));
+        let ordinary = guidance(&["run_js", "read_file", "read_output"], "linux");
+        for name in ["tool_search", "call_tool", "mcp__", "github", "deferred"] {
+            assert!(!ordinary.contains(name), "{name}");
         }
     }
 }

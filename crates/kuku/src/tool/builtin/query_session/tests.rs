@@ -139,10 +139,58 @@ fn query_session_respects_limit() {
         payloads.push(message_user(i + 1, &format!("msg {i}")));
     }
     let path = write_events(dir.path(), &payloads);
-    let result = query_session(&json!({"limit": 5}), &path);
+    let result = super::query_session(
+        &json!({"limit": 5}),
+        &path,
+        WorkspaceIoLimits {
+            scan_entries: 6,
+            ..Default::default()
+        },
+        &|| false,
+    );
     assert_eq!(result.status, "ok");
     let count = result.model_content.matches("\"id\":").count();
     assert_eq!(count, 5);
+    let page = result.structured.unwrap();
+    assert_eq!(page["scan_complete"], true);
+    assert_eq!(page["next_before"], 26);
+    assert_eq!(page["has_more"], true);
+}
+
+#[test]
+fn older_pages_respect_both_exclusive_bounds_and_skip_nonmatches() {
+    let dir = tempdir().unwrap();
+    let path = write_events(
+        dir.path(),
+        &[
+            message_user(1, "hit"),
+            message_user(2, "miss"),
+            message_user(3, "hit"),
+            message_user(4, "miss"),
+            message_user(5, "hit"),
+            message_user(6, "hit"),
+            message_user(7, "hit"),
+        ],
+    );
+    let mut args = json!({"search":"hit", "before":7, "after":1, "limit":2});
+    let page = query_session(&args, &path).structured.unwrap();
+    assert_eq!(page["events"][0]["id"], 5);
+    assert_eq!(page["events"][1]["id"], 6);
+    assert_eq!(page["has_more"], true);
+    args["before"] = page["next_before"].clone();
+    args["limit"] = json!(1);
+    let last = query_session(&args, &path).structured.unwrap();
+    assert_eq!(last["events"].as_array().unwrap().len(), 1);
+    assert_eq!(last["events"][0]["id"], 3);
+    assert_eq!(last["has_more"], false);
+    assert!(last["next_before"].is_null());
+    for invalid in [
+        json!({"before":-1}),
+        json!({"after":"2"}),
+        json!({"limit":0}),
+    ] {
+        assert_eq!(query_session(&invalid, &path).status, "error");
+    }
 }
 
 #[test]
@@ -174,6 +222,13 @@ fn query_session_turn_filtering() {
     );
     assert!(previous.model_content.contains("first answer"));
     assert!(!previous.model_content.contains("second answer"));
+    let mut args = json!({"conversation":"main", "from_turn":1, "to_turn":1, "limit":1});
+    let page = query_session(&args, &path).structured.unwrap();
+    assert_eq!(page["events"][0]["id"], 2);
+    args["before"] = page["next_before"].clone();
+    let last = query_session(&args, &path).structured.unwrap();
+    assert_eq!(last["events"][0]["id"], 1);
+    assert_eq!(last["has_more"], false);
 }
 
 #[test]
@@ -248,7 +303,7 @@ fn long_input_previews_keep_the_author_recipient_and_request() {
 }
 
 #[test]
-fn query_session_output_cap_drops_earliest_events() {
+fn query_session_output_cap_defers_earliest_events_to_the_next_page() {
     let dir = tempdir().unwrap();
     let big_text = "y".repeat(3000);
     let mut payloads = Vec::new();
@@ -258,13 +313,19 @@ fn query_session_output_cap_drops_earliest_events() {
     let path = write_events(dir.path(), &payloads);
     let result = query_session(&json!({}), &path);
     assert_eq!(result.status, "ok");
-    assert!(result.model_content.len() <= MAX_RESULT_CHARS);
+    assert!(result.model_content.len() <= MAX_RESULT_BYTES);
     let parsed: Value = serde_json::from_str(&result.model_content).unwrap();
     let events = parsed["events"].as_array().unwrap();
-    assert_eq!(parsed["omitted_events"], 20 - events.len());
+    assert_eq!(parsed["has_more"], true);
+    assert_eq!(parsed["next_before"], events[0]["id"]);
     assert!(events.first().unwrap()["id"].as_u64().unwrap() > 1);
     assert_eq!(events.last().unwrap()["id"], 20);
     assert!(result.truncated);
+    let next = query_session(&json!({"before":parsed["next_before"]}), &path);
+    let next: Value = serde_json::from_str(&next.model_content).unwrap();
+    assert_eq!(next["events"].as_array().unwrap().len(), 20 - events.len());
+    assert_eq!(next["events"][0]["id"], 1);
+    assert_eq!(next["has_more"], false);
 }
 
 #[test]
@@ -302,6 +363,39 @@ fn nested_event_and_incomplete_scan_keep_valid_json_and_identifiers() {
     );
     assert_eq!(parsed["scan_complete"], false);
     assert!(parsed["scan_limit"].is_string());
+    assert_eq!(parsed["next_before"], 2);
+}
+
+#[test]
+fn limited_scan_advances_even_when_no_match_was_returned() {
+    let dir = tempdir().unwrap();
+    let path = write_events(
+        dir.path(),
+        &[message_user(1, "older"), message_user(2, "newer")],
+    );
+    let scan = |args: &Value| {
+        super::query_session(
+            args,
+            &path,
+            WorkspaceIoLimits {
+                scan_entries: 1,
+                ..Default::default()
+            },
+            &|| false,
+        )
+        .structured
+        .unwrap()
+    };
+    let mut args = json!({"search":"older"});
+    let first = scan(&args);
+    assert_eq!(first["events"], json!([]));
+    assert_eq!(first["scan_complete"], false);
+    assert_eq!(first["has_more"], true);
+    args["before"] = first["next_before"].clone();
+    let last = scan(&args);
+    assert_eq!(last["events"][0]["id"], 1);
+    assert_eq!(last["scan_complete"], true);
+    assert_eq!(last["has_more"], false);
 }
 
 #[test]
@@ -434,6 +528,7 @@ fn permission_queries_follow_the_admitted_agent_across_rewind_and_jump() {
             .collect::<Vec<_>>()
     };
     assert_eq!(permissions(json!({})), [4]);
+    assert!(permissions(json!({"before":8})).is_empty());
     assert_eq!(permissions(json!({"conversation":"review"})), [4]);
     assert!(permissions(json!({"conversation":"main"})).is_empty());
     assert_eq!(
@@ -443,6 +538,7 @@ fn permission_queries_follow_the_admitted_agent_across_rewind_and_jump() {
 
     let mut store = EventStore::open(&path).unwrap();
     store.append(change("history_jump", 9)).unwrap();
+    assert_eq!(permissions(json!({"before":8})), [1]);
     assert_eq!(permissions(json!({"conversation":"main"})), [1]);
     assert_eq!(permissions(json!({"conversation":"review"})), [4]);
 }

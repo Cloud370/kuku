@@ -61,6 +61,8 @@ pub(crate) fn read_snapshot_event(
         model_content,
         serde_json::json!({
             "kind": "file_content",
+            "read_by": "model",
+            "context_visible": true,
             "path": path,
             "canonical_path": canonical.to_string_lossy(),
             "content_hash": content_hash(content),

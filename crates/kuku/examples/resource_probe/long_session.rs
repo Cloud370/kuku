@@ -88,7 +88,7 @@ impl ModelAdapter for FixtureModel {
                     } else {
                         (
                             "read_file",
-                            json!({"path":"report.log","offset":1,"limit":4}),
+                            json!({"path":"report.log","start_line":1,"limit":4,"reread":true}),
                         )
                     };
                     call(&mut events, request.turn, step, 0, tool, arguments);
@@ -196,7 +196,7 @@ fn history_call(events: &mut Vec<ModelEvent>, turn: u64, step: u64, index: u64, 
             ),
             1 => (
                 "read_file",
-                json!({"path":"report.log","offset":sample % 256 + 1,"limit":14}),
+                json!({"path":"report.log","start_line":sample % 256 + 1,"limit":14}),
             ),
             _ => {
                 let rows = match sample % 17 {
@@ -424,7 +424,15 @@ fn shape(path: &Path, rewind_event: u64) -> Result<(JournalShape, u64), AnyError
                 "turn_settled"
             }
             Some("tool.call") => "tool_call",
-            Some("tool.result") => "tool_result",
+            Some("tool.result") => {
+                // A failed call can fill the journal without exercising the intended workload.
+                assert_eq!(
+                    value["status"], "ok",
+                    "fixture call {} failed: {}",
+                    value["tool_call_id"], value["summary"]
+                );
+                "tool_result"
+            }
             Some("model.response") if value["thinking"].is_string() => "response_with_reasoning",
             Some("model.response") => "model_response",
             Some("runtime.context_admitted") => "context_admission",

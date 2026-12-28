@@ -364,7 +364,7 @@ fn failure_tail_limits(metadata: &CaptureMetadata, budget: usize) -> (usize, usi
 }
 
 fn append_read_guidance(body: &mut String, access: ModelOutputAccess) {
-    if access == ModelOutputAccess::Script {
+    if matches!(access, ModelOutputAccess::Script { search: true }) {
         body.push_str("\nFor a literal use one run_js call. Await tools.search_output({id, text}), then tools.read_output({id, offset, limit}) around each result.matches byte offset. Extract fields from result.segments[].text. Continue at next_offset while has_more if needed.");
     } else {
         body.push_str("\nRead the relevant range with read_output({id, offset, limit}) using the Output ID below.");
@@ -400,9 +400,11 @@ fn render_rule(
     let mut content = format!(
         "{outcome}, summarized output\n\n{preview}\n\nFor the first selected range, call read_output({{id:{id:?}, offset:{start}, limit:{bytes}}})."
     );
-    if access == ModelOutputAccess::Script {
+    if let ModelOutputAccess::Script {search} = access
+        && let Some(hint) = summary.script_hint.or_else(||search.then_some("To locate a literal in the full capture, call tools.search_output({id, text}) in run_js."))
+    {
         content.push(' ');
-        content.push_str(summary.script_hint.unwrap_or("To locate a literal in the full capture, call tools.search_output({id, text}) in run_js."));
+        content.push_str(hint);
     }
     content.push_str(&render_reference(id, capture, false, false));
     (content.len() <= limit && (content.len() as u64) < capture.stored_bytes)
@@ -428,26 +430,31 @@ fn append_output_shape(
         {
             body.push_str(". ");
             body.push_str(&description);
-            if let (ModelOutputAccess::Script, Some(format)) = (access, format) {
+            if let (ModelOutputAccess::Script { .. }, Some(format)) = (access, format) {
+                let argument = if stream == OutputStream::Stderr {
+                    r#""stderr""#
+                } else {
+                    ""
+                };
                 let parse = match format {
                     OutputFormat::JsonDocument => {
                         if facts.capture_complete
                             && bytes <= crate::tool::run_js::MAX_OUTPUT_TEXT_BYTES as u64
                         {
-                            let selector = json!({"id": facts.output_id, "stream": label});
+                            let selector = json!({"id": facts.output_id});
                             body.push_str(&format!(
-                                "\nFor one JSON document, use `const data = JSON.parse(await tools.output_text({selector}))` in run_js. Compute the result from data without rerunning the command."
+                                "\nFor one JSON document, use `const data = await (await tools.read_output({selector})).json({argument})` in run_js. Compute the result from data without rerunning the command."
                             ));
                         }
                         continue;
                     }
-                    OutputFormat::JsonLines => "JSON.parse(line.text)".to_owned(),
+                    OutputFormat::JsonLines => "JSON.parse(line)".to_owned(),
                     OutputFormat::Delimited(separator) => {
-                        format!("line.text.split({})", json!(separator))
+                        format!("line.split({})", json!(separator))
                     }
                 };
                 body.push_str(&format!(
-                    "\nFor totals in run_js, adapt `const id = {id}; for await (const line of tools.output_lines({{id, stream:{label:?}}})) {{ if (!line.complete || line.capture_truncated || line.truncated || line.lossy_utf8) throw Error('partial'); const row = {parse}; /* aggregate here */ }}`", id = json!(facts.output_id)
+                    "\nFor totals in run_js, adapt `const id = {id}; for await (const line of (await tools.read_output({{id}})).lines({argument})) {{ const row = {parse}; /* aggregate here */ }}`", id = json!(facts.output_id)
                 ));
             }
         }

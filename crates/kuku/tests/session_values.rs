@@ -1,5 +1,7 @@
 mod common;
 
+use std::fs::{self, File};
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +37,246 @@ fn text(session: &Session, agent: &str, reference: &OutputReference) -> String {
         .into_iter()
         .map(|segment| segment.text)
         .collect()
+}
+
+#[tokio::test]
+async fn direct_input_keeps_the_default_byte_limit_and_never_becomes_an_attachment() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let session = Session::open(options(workspace.path(), data.path()))
+        .await
+        .unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    let mut input = Input::new("direct", "main", "标".repeat(21_845) + "!");
+    input.activation = Activation::Enqueue;
+    assert_eq!(64 * 1024, input.text.len());
+    let mut too_long = input.clone();
+    too_long.text.push('!');
+    assert!(matches!(
+        session.send(too_long),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(session.receipt("direct").unwrap().is_none());
+    assert!(session.named_values("main").unwrap().is_empty());
+    let receipt = session.send(input.clone()).unwrap();
+    assert_eq!(Some(receipt), session.input_receipt(&input).unwrap());
+    assert_eq!(input, session.pending_inputs("main").unwrap()[0].input);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_snapshot_is_shared_by_exact_reference_and_read_on_demand_after_reopen() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut options = options(workspace.path(), data.path());
+    options.limits.output_retention_secs = 0;
+    options.limits.max_retained_output_bytes = 100 * 1024;
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    session
+        .create_agent(
+            "review",
+            "reviewer",
+            AgentConfig {
+                tools: Some(vec!["read_output".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let path = workspace.path().join("private-source.bin");
+    let mut bytes = ORIGINAL.as_bytes().to_vec();
+    bytes.resize(90_000, b'a');
+    let tail = b"\x00\xffend";
+    bytes.extend_from_slice(tail);
+    fs::write(&path, &bytes).unwrap();
+    let mut file = File::open(&path).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    let saved = session
+        .save_named_file("main", "evidence", file, false)
+        .await
+        .unwrap();
+    assert_eq!(NamedValueKind::Bytes, saved.kind);
+    assert_eq!(bytes.len() as u64, saved.reference.bytes);
+    let retry = session
+        .save_named_file("main", "evidence", File::open(&path).unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(saved, retry);
+    bytes[0] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        session
+            .save_named_file("main", "evidence", File::open(&path).unwrap(), false)
+            .await,
+        Err(Error::InvalidArgument(_))
+    ));
+    fs::remove_file(&path).unwrap();
+    let journal = session.events_path().to_owned();
+    let outputs = journal.parent().unwrap().join("outputs");
+    assert_eq!(1, fs::read_dir(outputs).unwrap().count());
+
+    let values = std::slice::from_ref(&saved.reference);
+    let mut input = Input::new("share", "reviewer", READ_TASK);
+    input.activation = Activation::Enqueue;
+    assert!(matches!(
+        session.send_with_values(input.clone(), values),
+        Err(Error::OutputUnavailable(_))
+    ));
+    input.source = InputSource::Agent("main".into());
+    let mut partial = saved.reference.clone();
+    partial.bytes -= 1;
+    assert!(matches!(
+        session.send_with_values(input.clone(), &[partial]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(session.receipt("share").unwrap().is_none());
+    assert!(matches!(
+        session.read_agent_output("reviewer", &saved.reference.id, &OutputRead::default()),
+        Err(Error::OutputUnavailable(_))
+    ));
+    let receipt = session.send_with_values(input.clone(), values).unwrap();
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let log = fs::read_to_string(&journal).unwrap();
+    assert!(!log.contains(ORIGINAL));
+    assert!(!log.contains("private-source.bin"));
+
+    options.model_adapter = Some(Arc::new(ReferenceReader {
+        agent: "reviewer",
+        reference: saved.reference.clone(),
+        name: None,
+    }));
+    let reopened = Session::open(options).await.unwrap();
+    assert_eq!(saved, reopened.named_value("main", "evidence").unwrap());
+    assert!(reopened.named_values("reviewer").unwrap().is_empty());
+    assert_eq!(input, reopened.pending_inputs("reviewer").unwrap()[0].input);
+    assert_eq!(
+        Some(receipt),
+        reopened.input_receipt_with_values(&input, values).unwrap()
+    );
+    let request = OutputRead {
+        offset: saved.reference.bytes - tail.len() as u64,
+        limit: tail.len(),
+        search: None,
+    };
+    let chunk = reopened
+        .read_agent_output("reviewer", &saved.reference.id, &request)
+        .unwrap();
+    assert!(chunk.complete && !chunk.capture_truncated && !chunk.has_more);
+    assert_eq!(tail, chunk.segments[0].as_bytes());
+    reopened.advance("reviewer").unwrap();
+    let settled = runtime_record(&reopened, "reviewer", "turn_settled").await;
+    assert_eq!("verified original reference", settled["output"]);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn journal_alone_recovers_receipts_and_names_without_inventing_missing_bytes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut options = options(workspace.path(), data.path());
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    let paste = || NamedValueSource::Text(ORIGINAL.repeat(4096));
+    let saved = session
+        .save_named_value("main", "paste", paste(), false)
+        .await
+        .unwrap();
+    assert!(saved.reference.bytes > 64 * 1024);
+    let mut input = Input::new("ask", "main", READ_TASK);
+    input.activation = Activation::Enqueue;
+    let values = std::slice::from_ref(&saved.reference);
+    let receipt = session.send_with_values(input.clone(), values).unwrap();
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    let destination = tempfile::tempdir().unwrap();
+    options.data_dir = destination.path().to_owned();
+    let journal =
+        kuku::session::session_events_path(&options.data_dir, workspace.path(), session.id())
+            .unwrap();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::copy(session.events_path(), journal).unwrap();
+    let restored = Session::open(options).await.unwrap();
+    assert_eq!(saved, restored.named_value("main", "paste").unwrap());
+    assert_eq!(
+        Some(receipt),
+        restored.input_receipt_with_values(&input, values).unwrap()
+    );
+    assert!(matches!(
+        restored.read_agent_output("main", &saved.reference.id, &OutputRead::default()),
+        Err(Error::OutputUnavailable(_))
+    ));
+    input.command_id = "again".into();
+    assert!(matches!(
+        restored.send_with_values(input, values),
+        Err(Error::OutputUnavailable(_))
+    ));
+    assert!(restored.receipt("again").unwrap().is_none());
+    assert!(matches!(
+        restored
+            .save_named_value("main", "paste", paste(), false)
+            .await,
+        Err(Error::OutputUnavailable(_))
+    ));
+    restored.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_read_and_framing_quota_failures_leave_no_capture_or_replacement() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut options = options(workspace.path(), data.path());
+    options.limits.max_output_bytes = 8192;
+    options.limits.max_retained_output_bytes = 13_000;
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    let saved = session
+        .save_named_value(
+            "main",
+            "data",
+            NamedValueSource::Text(ORIGINAL.into()),
+            false,
+        )
+        .await
+        .unwrap();
+    let outputs = session.events_path().parent().unwrap().join("outputs");
+    let path = workspace.path().join("input");
+    let write_only = File::create(&path).unwrap();
+    write_only.set_len(4000).unwrap();
+    assert!(matches!(
+        session
+            .save_named_file("main", "data", write_only, true)
+            .await,
+        Err(Error::Io(_))
+    ));
+    assert_eq!(1, fs::read_dir(&outputs).unwrap().count());
+    fs::write(&path, [0; 4096]).unwrap();
+    assert!(matches!(
+        session
+            .save_named_file("main", "data", File::open(&path).unwrap(), true)
+            .await,
+        Err(Error::OutputQuotaExceeded { .. })
+    ));
+    assert_eq!(1, fs::read_dir(&outputs).unwrap().count());
+    assert_eq!(saved, session.named_value("main", "data").unwrap());
+    assert_eq!(ORIGINAL, text(&session, "main", &saved.reference));
+    fs::write(&path, [0; 4000]).unwrap();
+    let replacement = session
+        .save_named_file("main", "data", File::open(&path).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(4000, replacement.reference.bytes);
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

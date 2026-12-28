@@ -114,15 +114,20 @@ impl WorkspaceActions {
                 Ok(result)
             }
             Op::CreateOutput | Op::AppendOutput | Op::FinishOutput => {
-                let value = execution.outputs.apply(op, self, &args).await?;
+                let value = execution.outputs.apply(op.clone(), self, &args).await?;
                 Ok(ToolResultEnvelope::ok(
-                    op.name(),
+                    op.tool_name(),
                     serde_json::to_string(&value)?,
                     value,
                 ))
             }
-            Op::ReadOutput | Op::SearchOutput | Op::ListValues | Op::SaveValue => {
-                unreachable!("the Session handles output reads and named values")
+            Op::ReadOutput
+            | Op::SearchOutput
+            | Op::ListValues
+            | Op::SaveValue
+            | Op::ToolSearch
+            | Op::External(_) => {
+                unreachable!("the Session handles this script operation")
             }
             _ => {
                 let workspace = self.workspace.clone();
@@ -143,6 +148,15 @@ impl WorkspaceActions {
                         }
                         Op::StatFile => {
                             builtin::stat_file(&args, scope, limits.scan_bytes, &cancelled)
+                        }
+                        Op::ReadFile if super::file_stream::requested(&args) => {
+                            super::file_stream::read(
+                                &args,
+                                &workspace,
+                                &execution.limits,
+                                limits.scan_bytes,
+                                &cancelled,
+                            )
                         }
                         Op::ReadFile => {
                             let (result, read) = builtin::read_file_for_executor(

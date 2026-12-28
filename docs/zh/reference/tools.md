@@ -4,9 +4,10 @@
 
 | 要做什么 | 选哪个工具 |
 |---|---|
-| [找文件或定位代码](#notes-by-tool) | `find_files` 按名称查找，`search_text` 用正则表达式搜索文件内容，`read_file` 读取指定行。 |
+| [找文件或定位代码](#文件与-skill) | `find_files` 按名称查找，`search_text` 用正则表达式搜索文件内容，`read_file` 读取指定行。 |
+| [查找外部工具](#查找和调用工具) | `tool_search` 查名称和参数，`call_tool` 调用延迟工具。 |
 | [改文件](#修改文件) | `edit_file` 替换指定原文，`write_file` 写入整个文件，`remove_file` 删除单个文件。 |
-| [运行程序](#运行本机程序)或[批量处理](#javascript-组合工具) | `run_command` 运行一个程序，`run_js` 组合多次调用并计算结果。两者都可能返回 [Job](#session-job)。 |
+| [运行程序](#运行本机程序)或[批量处理](#javascript-组合工具) | `run_command` 运行一个程序，`run_js` 组合多次调用并计算结果。两者都可能返回 [Job](#后台任务)。 |
 | [查看大段输出](#保留的工具输出) | `search_output` 查找原文，`read_output` 读取命中的字节范围，`save_value` [保存引用](#命名会话值)供后续使用。 |
 | [请人帮忙](#session-协作工具) | 需要用户做决定用 `ask_user`，需要其他 Agent 交付结果用 `delegate`，只想补充信息用 `send_message`。 |
 | 回顾或记住信息 | `query_session` 查询[当前 Session 的历史](#查询会话历史)。`update_memory` 记录[长期要求或项目经验](#update_memory)。 |
@@ -19,9 +20,9 @@
 
 | 工具 | 必填参数 | 可选参数 | 风险类别 |
 |---|---|---|---|
-| `find_files` | — | `path`、`pattern`、`max_depth` | `read` |
+| `find_files` | — | `path`、`pattern`、`max_depth`、`after`、`limit` | `read` |
 | `search_text` | `pattern` | `path`、`include`、`view`、`offset`、`limit`、`context` | `read` |
-| `read_file` | `path` | `offset`、`limit`、`tail` | `read` |
+| `read_file` | `path` | `start_line`、`limit`、`tail`、`reread` | `read` |
 | `stat_file` | `path` | `version` | `read` |
 | `view_image` | `path` | — | `read` |
 | `edit_file` | `path`、`old_text`、`new_text` | `replace_all`、`expected_version`、`brief` | `edit` |
@@ -29,7 +30,9 @@
 | `remove_file` | `path` | `expected_version`、`brief` | `edit` |
 | `run_command` | `program` | `args`、`cwd`、`background`、`timeout`、`title` | `command` |
 | `run_js` | `code` | `background`、`timeout`、`title` | `execute` |
-| `list_jobs` | — | `before` | `session` |
+| [`tool_search`](#查找和调用工具) | `query`、`names` 或 `source` | `source` 筛选、`offset`、`limit` | `read` |
+| [`call_tool`](#查找和调用工具) | `name`、`arguments` | — | `execute`（按目标工具核验权限） |
+| `list_jobs` | — | `before`、`limit` | `session` |
 | `wait_job` | `job_id` | — | `session` |
 | `cancel_job` | `job_id` | — | `session` |
 | `fetch_url` | `url` | — | `read` |
@@ -40,13 +43,40 @@
 | `ask_user` | `question`、`options`、`if_unanswered` | — | `session` |
 | `delegate` | `task` | `to`、`values`、[创建选项](#新建-agent-时的选项) | `session` |
 | `send_message` | `to`、`message` | `wake`、`values` | `session` |
-| `list_agents` | — | — | `session` |
-| `list_models` | — | — | `read` |
+| `list_agents` | — | `after`、`limit` | `session` |
+| `list_models` | — | `offset`、`limit` | `read` |
 | `list_skills` | — | `offset`、`limit` | `read` |
 | `search_skills` | `query` | `offset`、`limit` | `read` |
 | `use_skill` | `skill_name` | — | `read` |
-| `query_session` | — | `search`、`kind`、`conversation`、`after`、`from_turn`、`to_turn`、`limit`、`skip_rolled_back` | `read` |
+| `query_session` | — | `search`、`kind`、`conversation`、`before`、`after`、`from_turn`、`to_turn`、`limit`、`skip_rolled_back` | `read` |
 | `update_memory` | `text`，另选 `quote` 或 `source` | `before`、`scope`、`heading`、`suggest` | `session` |
+
+### 查找和调用工具
+
+直接调用、工具搜索和脚本都使用当前 Agent 选定的工具。常用工具直接列出参数。**延迟工具**先列名称和简短用途，数量多时按来源列出各有多少个。查询定义不会改写已有工具声明和消息。
+
+选中了延迟工具或可在脚本中使用的外部工具时，就能用 `tool_search`。可以按关键词查找，例如 `tool_search({query: "echo", source: "repo"})`，也可以用 `names` 指定 1 到 16 个精确名称。可选的 `source` 是服务器标识、`host` 或 `builtin`。要浏览某个来源的工具，只传 `source` 和分页参数即可。每页默认返回 6 个定义，最多 16 个。
+
+如果结果只列出名称，没给出参数定义，可以单独调用一次，传入 `names: [name], limit: 1`。单个定义允许超过整批预览的目标大小，仍需满足模型请求上限。拼错名称时，kuku 可以给出建议，执行前仍须传入准确名称。
+
+原样复制返回的 `name`，保留大小写和标点，按 `input_schema` 填参数。已声明的工具直接调用。脚本外只有标有 `deferred: true` 的工具才用 `call_tool` 调用。下面用注册为 `repo` 的 [MCP 测试服务器](../../../crates/kuku/tests/mcp_stdio/server.py)举例。它提供的 `Second.echo` 要求传入字符串 `operation`。[接入服务器](sdk.md#接入-mcp-stdio-服务)
+
+```js
+tool_search({names: ["mcp__repo__Second.echo"]})
+call_tool({name: "mcp__repo__Second.echo", arguments: {operation: "structured"}})
+```
+
+在 [QuickJS](#javascript-组合工具) 里，标有 `scriptable: true` 的工具都用同一个精确名称调用，延迟工具也一样。名称中有标点时用方括号。下面的脚本与上面的直接调用二选一，可整段复制到 `run_js` 的 `code` 中。
+
+```javascript
+const name = "mcp__repo__Second.echo";
+const found = await tools.tool_search({names: [name]});
+if (found.status !== "ok") return found;
+const tool = found.result.tools.find(t => t.name === name);
+if (!tool?.scriptable) return {name, error: "Unavailable in this script"};
+const reply = await tools[name]({operation: "structured"});
+return reply.status === "ok" && !reply.truncated ? reply.result : reply;
+```
 
 ### 哪些操作需要审批
 
@@ -54,24 +84,52 @@
 
 - **全开放**模式允许执行符合宿主策略和内置保护规则的操作。**询问**模式要求对非只读操作逐项审批，包括写文件、执行命令和委派。**只读**模式会阻止这些操作。
 - 宿主在任何模式下都可以拒绝操作或要求审批。在 TUI 中按 `F2` [查看审批请求](../how-it-works/permissions.md#审批一次操作)，核对 Agent、目录和最终参数。回答 `ask_user` 不能批准操作。
+- 查到工具不会自动获得权限。通过 `call_tool` 或脚本调用时，审批针对实际工具、最终参数、工作目录，以及适用的服务器和账户范围。绑定改变后，原审批失效。
 - 宿主会检查 `run_js` 本身和它发起的每项操作。权限模式逐项生效，因此脚本可以先读文件，到写入时再暂停等候审批。后续操作失败或你中途停止脚本时，已经完成的写入仍然保留。
 
-## Notes By Tool
+互不依赖的调用可以一起提交。文件读取可以并发，同一批中排在工作区修改之后的读取会等到修改完成。逐项检查结果。其他 Agent 和程序仍可能修改共享文件，需要核对版本时请传入 `expected_version`。
+
+### 继续翻页
+
+第一次调用省略翻页参数。只要 `has_more` 为真，就保持筛选条件和视图不变，把返回的值原样传入下一次调用。实际返回的数量可能少于 `limit`。
+
+| 工具 | 下一次怎么传 | 单位 |
+|---|---|---|
+| `read_file` | 把 `next_start_line` 传给 `start_line` | 要读的第一行，行号从 1 开始 |
+| `find_files`、`list_agents`、`list_values` | 把 `next_after` 传给 `after` | 指定路径、Agent 地址或名称之后的条目 |
+| `list_jobs`、`query_session` | 把 `next_before` 传给 `before` | 更早的 Job 或事件 |
+| `list_models`、`list_skills`、`search_skills`、`tool_search` | 把 `next_offset` 传给 `offset` | 跳过的条目数，从 0 开始 |
+| `search_text` | 把 `next_offset` 传给 `offset` | `lines` 按命中行数计，`files` 和 `count` 按命中文件数计 |
+| `read_output`、`search_output` | 把 `next_offset` 传给 `offset` | 跳过的字节数。搜索时 `limit` 按匹配条数计。 |
+
+## 文件与 Skill
 
 ### 查找和读取文件
 
-相对路径从 Agent 的工作区算起。例如，要找某个设置及其附近的代码，可以先用 `search_text({pattern: "timeout_ms", include: "**/*.rs"})` 搜索，再根据返回的路径和行号读取文件，如 `read_file({path: "src/config.rs", offset: 40, limit: 20})`。
+相对路径从 Agent 的工作区算起。知道文件路径就直接打开。不知道时，先按名称或内容搜索，再用返回的路径读取。
 
-| 工具 | 如何缩小范围 |
-|---|---|
-| `find_files` | 省略 `pattern` 时列出直接子项。传入 `"docs/**/*.md"` 这样的 glob 通配模式时递归搜索。`max_depth: 0` 只看直接子项，`1` 再深入一层。目录以 `/` 结尾。扫描会跳过常见的构建和依赖目录。 |
-| `search_text` | `path` 可指定文件或目录。默认的 `view: "lines"` 显示路径、行号和摘录，`context` 指定前后各附带几行，空间不足时优先显示命中行。`"files"` 只列路径，`"count"` 按文件统计本页命中数。 |
-| `read_file` | `offset` 是从 **1** 开始的行号，`limit` 限制行数。看日志时可用 `tail: 20` 预览末尾 20 行，不带行号或版本。使用 `tail` 时只需另传 `path`，不能同时指定范围。 |
-| `stat_file` | 检查路径是否存在、可用的大小和类型（`file`、`directory`、`other` 或 `missing`）。加上 `version: true` 可以获取普通文件的 SHA-256 `content_hash`，无需返回文件内容。 |
+- `find_files({path: "docs", limit: 10})` 列出直接子项。用 `find_files({pattern: "docs/**/*.md"})` 这样的 glob 通配模式递归查找。`max_depth: 0` 只看直接子项，`1` 再深入一层。扫描会跳过常见的构建和依赖目录。把 `next_after` 传给 `after` 时，保留目录末尾的 `/`。`page_count` 是本页条目数，`entry_count` 是扫描得到的条目数。
+- `stat_file({path: "README.md", version: true})` 检查路径是否存在、可用的大小和类型（`file`、`directory`、`other` 或 `missing`）。需要普通文件的 SHA-256 `content_hash` 时才加 `version: true`。
 
-**搜索翻页。** `search_text` 的 `offset` 表示跳过多少个命中行，从 **0** 开始。默认每页最多 100 条，预览上限为 8 KiB。继续搜索时传入 `next_offset`。列目录或搜索返回 `scan_complete: false` 时，计数或空结果只反映已检查的部分，请缩小路径或通配范围后再判断。文本搜索跳过无效 UTF-8 文件。若有文件无法读取或核验，`unchecked_file` 可给出一个例子。
+**按内容搜索。** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` 用正则表达式搜索。可以用 `path` 指定文件或目录。同一行命中多次也只计一次。
 
-**文件翻页。** 带行号的读取默认每页 32 KiB，包含行号和续读提示。按提示给出的行号继续读取。同一版本的各页无遗漏地覆盖了全文，就算完整读取。过长的行若只显示了开头，该行仍算未读完。`tail` 预览不能作为后续修改文件的依据。
+| `view` | 返回内容 | `offset` 和 `limit` 的单位 |
+|---|---|---|
+| `"lines"`（默认） | 路径、行号和摘录。空间允许时，`context` 指定前后各附带几行。 | 命中行 |
+| `"files"` | 每个命中文件只列一次路径 | 命中文件 |
+| `"count"` | 每个命中文件一条 `{path, match_count}`，给出该文件的完整计数 | 命中文件 |
+
+例如，`search_text({path: "app.log", pattern: "ERROR", view: "count"})` 可以直接查看总数，无需逐页累加。`match_count` 和 `file_count` 表示本页的命中行数和文件数，`total_match_count` 和 `total_file_count` 覆盖扫描中已核验的全部文件。
+
+`find_files` 和 `search_text` 默认每页最多 100 条。`limit` 控制页大小，扫描会继续检查后面的条目。如果 `scan_complete: false`，即使结果为空，也只能说明已检查的部分。缩小路径或通配范围，查看返回的 `scan_limit` 或 `unchecked_file`。文本搜索跳过无效 UTF-8 文件。报告覆盖范围时，留意跳过和被阻止的文件数。
+
+**按行读取。** `read_file({path: "app.log"})` 直接显示小文件全文。大文件默认用约 4 KiB 预览开头最多 80 行，有时还会另附末尾片段。
+
+- `read_file({path: "app.log", start_line: 41, limit: 20})` 读取第 41 至 60 行。指定其中任一参数即可使用较大的分页预算，默认 32 KiB，包含行号和提示。用 `next_start_line` 续读。如果首屏只能显示一行的开头，下一页会用更大的预算重读这一行。如果仍然放不下，结果会标明缺口，有后续行时从下一行继续。
+- `read_file({path: "app.log", tail: 20})` 预览最后 20 行，不带行号或版本。省略 `start_line` 和 `limit`。
+- 如果当前 Agent 仍能看到同一版本中所需的原文，kuku 可以直接指出上次的读取记录（`cached: true`）。要再次显示原文，加上 `reread: true`。
+
+带行号的各页无遗漏地覆盖当前版本，就算[修改文件](#修改文件)所需的完整读取。末尾附带的片段、过长行的开头、`tail` 预览和模型未看到的省略内容均不计入。批量计算时，可以[在脚本中流式读取](#javascript-组合工具)。
 
 ### 修改文件
 
@@ -80,13 +138,13 @@
 | 只替换一处 | `old_text` 在当前文件中只出现一次时，`edit_file` 可以直接替换。若原文重复，可多提供一些上下文，或先读取能在当前版本中唯一定位目标的范围。 |
 | 替换全部匹配 | `edit_file` 使用 `replace_all: true` 时，Agent 必须完整读过当前版本，或曾自行写入这个完整版本且写入已确认。 |
 | 新建或覆盖 | `write_file` 新建文件时会在工作区内补齐缺失的父目录。覆盖已有文件的条件与 `replace_all` 相同。只做过局部修改还不够。 |
-| 删除普通文件 | 提供 `expected_version`，或先完整读取当前版本。对于二进制文件，用 `stat_file({path, version: true})` 获取并传入 `content_hash`。末级路径为符号链接时会拒绝删除。 |
+| 删除普通文件 | 提供 `expected_version`，或确保 Agent 已经看过或写入过这一版本的全文。对于二进制文件，用 `stat_file({path, version: true})` 获取并传入 `content_hash`。末级路径为符号链接时会拒绝删除。 |
 
 例如，`edit_file({path: "settings.toml", old_text: "retries = 2", new_text: "retries = 3"})` 会保留文件其他部分的改动。若文件任何位置发生变化都应停止修改，就把之前读取或确认写入时得到的版本传给 `expected_version`。可以使用返回的 `sha256:` 版本串或完整的 64 位十六进制摘要。编辑和覆盖时，这项附加检查不能代替上表的要求。
 
 kuku 会在写入时再次校验版本。在 CRLF 文件中用 LF 文本匹配和替换时，会保留 CRLF 换行风格。`brief` 用于显示改动说明。编辑成功后会显示变更预览或首个变更行号。
 
-查看[结果](#tool-result-envelope)中的 `structured.reason_code`。遇到 `snapshot_required` 或 `full_snapshot_required` 时，补读缺失的内容。遇到 `snapshot_stale` 或 `old_text_not_visible` 时，重新读取当前文件并核对要修改的位置。编辑超出[资源限额](sdk.md#限额与用量)时，会在改动文件前返回 `resource_limit`。
+查看[结果](#看懂工具结果)中的 `structured.reason_code`。遇到 `snapshot_required` 或 `full_snapshot_required` 时，补读缺失的内容。遇到 `snapshot_stale` 或 `old_text_not_visible` 时，重新读取当前文件并核对要修改的位置。编辑超出[资源限额](sdk.md#限额与用量)时，会在改动文件前返回 `resource_limit`。
 
 ### 图片、下载和 Skill
 
@@ -110,7 +168,7 @@ Agent 有 `read_output` 时，超过 2 KiB 或 40 行的命令输出会以预览
 
 kuku 能从识别出的 Cargo 和 pytest 报告中挑出诊断和失败用例，也能汇总纯文本 `tsc`、`go test`、`node --test` 的 spec 报告，以及 Git 短格式或 porcelain v1 状态。`output_summary` 标出摘要依据的输出流和字节范围。其他格式会给出预览，可能包含示例行或 JSON 字段。命令失败且长输出保留完整时，通用预览会显示 stderr 末尾，若为空则显示 stdout 末尾。可以直接[读回相关范围](#保留的工具输出)，无需重跑命令。
 
-## Session Job
+## 后台任务
 
 顶层 `run_command` 或 `run_js` 可能直接返回执行结果，也可能返回 **Job 句柄**。可用简短的 `title`（最多 80 个字符）标明用途，方便稍后辨认。
 
@@ -122,7 +180,7 @@ kuku 能从识别出的 Cargo 和 pytest 报告中挑出诊断和失败用例，
 
 当 `structured.kind` 为 `"job"` 时，记下 `job_id`。句柄会记录原有时限 `timeout_ms`，也可能带有可用于查看进度的 `output_id`。Agent 可以继续做其他事。即使发起调用的 Turn 已经结束，kuku 也会自动投递结果。
 
-- `list_jobs({})` 从新到旧列出当前 Agent 的 Job，每页最多 25 条。把 `next_before` 作为 `before` 传入可查看更早的记录。
+- `list_jobs({limit: 5})` 列出当前 Agent 最新的五个 Job。每页默认列出 25 个，也是上限。
 - 下一步依赖某个 Job 时，用 `wait_job({job_id: "job-7"})` 等待。新消息或另一个 Job 的结果可能使等待提前返回 `wait_yielded`。若用户的追问还需要回复，第一次等待尚未结束的 Job 时可能返回 `wait_snapshot`。先查看目标状态并回复，必要时再继续等待。
 - `cancel_job({job_id: "job-7"})` 请求取消并等待清理。目标结束时，等待和取消工具都会返回完成回执，包含状态、已知耗时和可用的结果详情。
 
@@ -130,7 +188,7 @@ kuku 能从识别出的 Cargo 和 pytest 报告中挑出诊断和失败用例，
 
 ## 保留的工具输出
 
-命令、下载、脚本和较长的委派答复都可以在 Session 中保留完整结果。读取时从输出 ID（如 `out_42`）和当前 Agent [保存的名称](#命名会话值)中选择一种，`id` 与 `name` 必须二选一。Agent 必须拥有该输出或收到共享引用。每次搜索和读取都由宿主单独授权。
+命令、下载、脚本、外部工具和较长的委派答复都可以在 Session 中保留输出，无需重复执行就能查看。读取时传入 `id`（如 `out_42`）或[保存的名称 `name`](#命名会话值)，两者选其一。Agent 必须拥有该输出或收到共享引用。每次搜索和读取都由宿主单独授权。
 
 | 直接调用 | 起点和限制 |
 |---|---|
@@ -161,47 +219,62 @@ delegate({task: "找出构建中第一个失败点", values: ["build_log"]})
 
 ## JavaScript 组合工具
 
-单个操作直接调用对应工具即可。要批量重复操作，或先把大段结果汇总后再交给模型，可以用 `run_js`。每次调用都把 `code` 当作全新的异步函数体执行。`tools.methods` 列出可用的宿主方法及参数。脚本支持顶层 `await` 和标准 JavaScript 内置对象。脚本中没有 `import`、`require`、Node.js 全局对象或 `fetch` 等浏览器 API。运行项目脚本时，用 `run_command` 调用已安装的解释器。
+需要先计算、合并或筛选数据，再把结果交给模型时，用 `run_js`。QuickJS 把每次调用的 `code` 当作全新的异步函数体执行。可用标准 JavaScript 和顶层 `await`。要运行 Node.js 或项目脚本，用 `run_command` 调用已安装的解释器。QuickJS 没有 `import`、`require`、Node.js 全局对象或 `fetch` 等浏览器 API。
 
-例如，下面的脚本在 `run_js` 中使用 `run_command` 和 `read_output`，分别统计两个目录里受 Git 跟踪的文件数，无需把文件清单放进对话。
+例如，统计文件里 `TODO` 出现的次数，同一行出现多次也逐个计数。在有 `README.md` 的工作区，把下面的代码复制到 `code` 即可。
 
 ```javascript
-const rows = [];
-for (const path of ["crates", "docs"]) {
-  const run = await tools.run_command({program: "git", args: ["ls-files", "--", path]});
-  const {exit_code, capture_complete, output_ref} = run;
-  if (exit_code !== 0 || !capture_complete) {
-    rows.push({path, exit_code, capture_complete, output_ref});
-    continue;
-  }
-  let tracked = 0;
-  for await (const line of run.stdout.lines()) {
-    if (line) tracked++;
-  }
-  rows.push({path, tracked, output_ref});
+const path = "README.md";
+const file = await tools.read_file({path, stream: true});
+let count = 0;
+for await (const line of file.lines()) {
+  count += (line.match(/TODO/g) || []).length;
 }
-return rows;
+return {path, count};
+```
+
+要分析新命令的输出，只需运行一次程序。下面统计 Git 仓库中受跟踪的路径数，并保留输出引用供后续查看。
+
+```javascript
+const run = await tools.run_command({program: "git", args: ["ls-files"]});
+const {exit_code, capture_complete, output_ref} = run;
+if (exit_code !== 0 || !capture_complete) return {exit_code, capture_complete, output_ref};
+let tracked = 0;
+for await (const line of run.stdout.lines()) tracked++;
+return {tracked, output_ref};
 ```
 
 ### 逐项检查结果
 
-大多数方法返回 `{status, result, truncated}`。`status` 为 `"ok"` 时使用 `result`，失败时查看 `error`。把一页内容当作完整结果前先确认 `truncated`。即使脚本后来报错，先前已获批并完成的写入仍会保留。根据错误行列号、命令结果、文件改动和输出引用，只继续未完成的部分。
+`tools.methods` 列出内置方法和参数。若有 `tools.tool_search`，可用它[查找外部工具](#查找和调用工具)。少量独立读取可以用 `Promise.all` 并发执行。有依赖时，先等待并检查上一步的结果。
 
-- `tools.read_file({path})` 返回 `result.raw_text`、`content_hash` 和从 `start_byte` 到 `end_byte` 的左闭右开字节范围。脚本可以编辑已经读过的原文，也能在同一次调用里继续修改自己已确认完整写入的版本。[文件修改条件](#修改文件)仍然适用。
+大多数调用返回 `{status, result, truncated}`。先确认 `status === "ok"`，再看本页内容和翻页提示。失败时查看 `error`。结合已记录的操作、文件改动和输出引用，只继续未完成的部分。
+
+- `await tools.read_file({path})` 在脚本限额内读取整个文件。普通读取只可作为本次脚本内[修改文件](#修改文件)的依据。大文件尤其是超过 4 MiB 的文件，可用 `{path, stream: true}`。**只有 JavaScript 支持这种读法**，请省略 `start_line`、`limit`、`tail` 和 `reread`。每页都要授权。流式读取不能作为修改依据。
 - `await tools.run_command({program, args, cwd, timeout})` 会等到程序退出。只有 `program` 必填。把 `background` 和 `title` 放在外层 `run_js` 上。只要程序有整数退出码，即使非零，也会返回 `exit_code`、`duration_ms`、`capture_complete`、`output_ref`、`stdout` 和 `stderr`。调用被拒绝、启动失败、超时或取消时会抛出异常。查看错误中的 `status` 以及可能附带的 `program`、`termination`、`signal` 或 `output_ref`。
 - 短暂延时可用 `await new Promise(r => setTimeout(r, 250))`，单位为毫秒。`clearTimeout(id)` 可取消计时器。脚本结束时会清理计时器。单纯等待计时器的时间计入 JavaScript 时间预算（默认 30 秒）。等待宿主操作的时间计入总时限，不占用这份 JavaScript 时间预算。要等待 Job，请在脚本外用 `wait_job`。
 
 ### 读取和返回大结果
 
-| `run_js` 中的写法 | 用途 |
-|---|---|
-| `await run.stdout.text()` 或 `await run.stdout.json()` | 读取最多 1 MiB 的完整无损文本，或将其解析为 JSON。两条输出流都支持这些方法。 |
-| `run.stderr.lines()` | 用 `for await` 逐行取字符串，去掉 LF 或 CRLF。每行最多 128 KiB。和 `.text()` 一样，遇到不完整或有损解码的输出会报错。 |
-| `await tools.output_text({id})` | 读取一条完整的保留流，最多 1 MiB。`stream` 默认为 `stdout`，下载正文和保存的值也在这条流中。 |
-| `tools.output_lines({id, stream, offset, limit})` | 逐行读取，附带流标识、字节偏移和完整性标记。省略 `stream` 时读取两条流。只接受未过滤的页。 |
-| `tools.output_chunks({id, offset, limit, search})` | 逐页读取原始片段，适合查看不完整的输出或原始字节。脚本读取器每次默认扫描 65,536 字节，最多 80,000 字节。 |
+**读取完整数据**时，用 `await` 调用 `.text()` 或 `.json()`，或用 `for await` 遍历 `.lines()`。前两种最多读取 1 MiB。逐行读取时，每行最多 128 KiB，包含行尾的 LF 或 CRLF，返回的字符串会去掉它们。
 
-选用 `read_output` 后，脚本可以使用三个 `tools.output_*` 辅助方法和 `tools.search_output`。这些方法都能用 `name` 代替 `id`。处理 JSON 时可以用 `JSON.parse(await tools.output_text({id}))`。迭代器会一直使用第一次解析得到的 ID。调用 `await tools.search_output({id, text})` 后，先检查 `status` 再读取 `result.matches`。
+| 来源 | 示例 |
+|---|---|
+| 文件 | `const file = await tools.read_file({path})`，再用 `await file.text()`、`await file.json()` 或 `file.lines()` |
+| [保留的输出](#保留的工具输出) | `const out = await tools.read_output({id})`，再用 `await out.text()`、`await out.json()` 或 `out.lines("stderr")`。三种方法都默认读取 `stdout`，下载正文和保存的值也在这条流中。 |
+| 命令 | `await run.stdout.text()`、`await run.stdout.json()` 或 `run.stderr.lines()`。两条流都支持三种方法。读取未随命令直接返回的数据需要 `read_output`。 |
+
+从头读取，不加过滤条件。如果数据有缺口、捕获不完整、解码有损，或流式读取时检测到文件已变动，这些方法会抛出异常。让错误直接显示，或交代缺了什么。只读了一部分时，不能把统计结果当作总数。
+
+**只看一段或需要原始字节**时，保留调用回执，查看 `result`。选用 `read_output` 后，脚本还能使用 `tools.output_chunks` 和 `tools.output_lines`。两者都可用 `name` 代替 `id`，后续各页沿用第一次解析得到的输出 ID。
+
+| `run_js` 中的写法 | 返回内容 |
+|---|---|
+| `await tools.read_file({path, start_line: 41, limit: 20})` | `result.raw_text`、`content_hash` 和从 `start_byte` 到 `end_byte` 的左闭右开字节范围。指定 `tail` 时取 `result.raw_text`，没有哈希。 |
+| `await tools.read_output({id, offset, limit})` | 一页数据，原始片段在 `result.segments` 里。脚本每页默认读取 65,536 字节，最多 80,000 字节。 |
+| `tools.output_chunks({id})` | 用 `for await` 逐页读取，可查看部分捕获结果和原始字节。可选 `offset`、`limit`、`search`。 |
+| `tools.output_lines({id, stream: "stderr"})` | 逐行取得 `text`、`stream`、字节偏移和截断标记。可选 `offset`、`limit`。省略 `stream` 时读取两条流。只接受未过滤的页。 |
+| `await tools.search_output({id, text})` | 需要选中 `search_output`。先检查 `status` 再看 `result.matches`，按[字节偏移翻页](#保留的工具输出)。 |
 
 尽量返回小段 JSON。直接返回输出流时，只有完整空流或命令回执里已包含的完整无损文本会转成字符串。其他情况返回 `{stream, bytes, capture_complete, output_ref}`。JSON 超过内联上限（默认 16 KiB）且配额足够时，kuku 会保存完整值并返回 `output_ref`。脚本没有返回值时，使用 `console.log` 的限长文本。显式返回 `null` 也会优先采用返回值。脚本 Job 运行期间即可读取已写出的控制台日志，结果中包含 `console_output_ref`。
 
@@ -228,7 +301,7 @@ delegate({to: "reviewer", task: "复核修复结果"})
 ```
 
 - **新建 Agent。** 省略 `to`。接收方有独立上下文，请用 `task` 和 `values` 提供目标、限制和相关材料。省略 `name` 时自动分配地址。若重名，调用会失败，已有 Agent 不会收到任务。
-- **继续委派。** 用 `list_agents()` 查看地址和状态。指定 `to` 时，只能另传 `task` 和可选的 `values`。接收方在新 Turn 中沿用自己的上下文和设置。
+- **继续委派。** `list_agents({})` 按地址顺序列出 Agent 及其状态，每页最多 32 项。指定 `to` 时，只能另传 `task` 和可选的 `values`。接收方在新 Turn 中沿用自己的上下文和设置。
 - **单向通知。** `send_message` 返回投递回执，默认唤醒可运行的空闲接收方。`wake: false` 只把消息排到后续 Turn。需要回复时用 `delegate`。
 
 委派回执给出接收方和请求 ID。即使设置了 `tools: []`，接收方也能正常回答。[对应的结果](../how-it-works/sessions.md#委派的工作)会自动送达。需要等待时，Agent 可以简短说明进度，不再调用工具。`wait_job` 只接受 Job ID。较长的回答会提供预览，连同提示在内的上限取 `max_preview_bytes` 和 `max_input_bytes` 中较小的值，默认为 8 KiB。用附带的 ID 调用 `read_output` 查看其余部分。若无法获取全文，提示中也会说明。
@@ -242,15 +315,15 @@ delegate({to: "reviewer", task: "复核修复结果"})
 | `connection`、`model` | 同时指定连接和精确的模型 ID，或都省略以使用预设或 Session 默认值。创建时会校验选择。 |
 | `reasoning_effort`、`service_tier` | 分别选择支持的思考等级和服务档位。仅在用户明确要求时设置服务档位。 |
 
-`list_models()` 无需参数。它读取当前配置，不访问供应商，也不会改动默认值。可以核对连接、模型 ID、思考选项、服务档位、声明的模态和实际图像输入能力。若目录太长而省略了部分条目，用 `kuku config models` 查看。委派回执会显示已知的模型选择和 `view_image` 可用性。结构化详情包含 `event_id`、`workspace` 及可用的 `effective_tools` 和模态信息。
+`list_models({})` 读取当前配置，不访问供应商，也不会改动默认值。用 `offset` 和 `limit` 翻页，核对连接、模型 ID、思考选项、服务档位、声明的模态和实际图像输入能力。若某条配置过长而无法显示，可用 `kuku config models` 查看。委派回执会显示已知的模型选择和 `view_image` 可用性。结构化详情包含 `event_id`、`workspace` 及可用的 `effective_tools` 和模态信息。
 
 ## 查询会话历史
 
 `query_session` 可查找早先的 [Session 事件](events.md)，包括上下文压缩时已汇总的工作。例如，`query_session({conversation: "reviewer", kind: "tool.result", limit: 5})` 查找该 Agent 最近五条工具结果。
 
 - `search` 按文本搜索，不区分大小写。`kind` 指定事件类型。Skill 目录记录默认隐藏，指定 `"context.skills"` 即可查看。
-- `after` 只选择 ID 大于指定值的事件。`from_turn` 和 `to_turn` 从最近一轮 `0` 开始倒数，包含两端。`skip_rolled_back` 默认为 `true`。
-- `limit` 默认为 20。优先保留最近的匹配结果，返回的 `events` 按 ID 升序排列。查看 `omitted_events`、`scan_complete` 和 `scan_limit` 判断有无遗漏。标记为 `abbreviated` 的事件保留 ID、类型和可用的 Turn 与工具调用标识。
+- 要看更早的记录，把 `next_before` 传给 `before`，不含边界事件。`after` 只选择 ID 大于指定值的事件。`from_turn` 和 `to_turn` 从最近一轮 `0` 开始倒数，包含两端。`skip_rolled_back` 默认为 `true`。
+- `limit` 默认为 20。优先保留最近的匹配结果，返回的 `events` 按 ID 升序排列。即使 `has_more` 为假，也要检查 `scan_complete` 和 `scan_limit` 判断有无遗漏。标记为 `abbreviated` 的事件保留 ID、类型和可用的 Turn 与工具调用标识。
 
 ## `update_memory`
 
@@ -265,7 +338,7 @@ delegate({to: "reviewer", task: "复核修复结果"})
 
 设为 `suggest: true` 可提交建议供审阅。[策略](../how-it-works/permissions.md#memory)也可能要求先审阅。用 `structured.status` 区分 `saved`、`suggested` 和 `unchanged`。保存和提交建议还会返回 `id`、`scope`、`before` 和 `text`。
 
-## Tool Result Envelope
+## 看懂工具结果
 
 在同一 Agent 的 Turn 内，用 `tool_call_id` 把 [`tool.result` 记录](events.md#记录类型)和工具调用关联起来。被拒绝的调用仍有结果，但不会执行。Job 句柄就是原调用的结果，最终执行结果会另行送达。
 
@@ -273,8 +346,8 @@ delegate({to: "reviewer", task: "复核修复结果"})
 |---|---|
 | `status` | `ok`、`error`、`blocked` 或 `cancelled` |
 | `summary` | 简短的结果说明 |
-| `model_content` | 下一步模型看到的内容 |
+| `model_content` | 应用批次总量限制前的工具文本 |
 | `truncated` | 结果是否缩短，或命令输出是否未能完整保留 |
 | `structured` | 可选详情，例如退出码、输出引用或文件错误的 `reason_code` |
 
-同一批次里的独立文件读取可以并发。排在文件修改之后的读取会等到该修改完成。其他 Agent 和外部程序仍可能修改共享文件。要发现其间的变化，请传入 `expected_version`。
+同一批结果进入模型时共用一份预算。结果缩短后仍能识别对应的调用和执行结果。要核对省略的细节，可以缩小文件读取范围，或通过输出 ID 读取原文。重试或重开时保留模型已看到的内容。

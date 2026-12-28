@@ -1,3 +1,3 @@
-Compute or transform data in an async JavaScript function body. If a single action has a matching direct tool, use it directly. Keep ordinary file edits and path lookups outside run_js.
-Use built-ins and await tools.<name>(args). tools.methods lists available methods and inputs. Each call starts fresh. No import, require, Node.js globals or browser APIs. For short waits use await new Promise(r => setTimeout(r, 250)) in milliseconds. clearTimeout(id) cancels a timer. Timers end with the script.
-Check results before dependent work. Return small JSON including any errors or gaps. Calls can pause for approval. Slow scripts may return a Job.
+Compute, join or transform data in one call. Put a standard JavaScript async function body in code and return a small JSON result, including any errors or gaps. If a single action has a matching direct tool, use it directly. Keep ordinary edits and path lookups outside run_js.
+Each call starts fresh. No import, require, Node.js globals or browser APIs. Use await tools[name](args) with the exact scriptable name. tools.methods lists built-in methods and inputs. Check results before dependent work. Calls can pause for approval. Slow scripts may return a Job.
+For short waits use await new Promise(r => setTimeout(r, 250)) in milliseconds. clearTimeout(id) cancels a timer. Timers end with the script.
