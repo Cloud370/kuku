@@ -513,7 +513,7 @@ def targeted_delegation(client):
         call = client.provider.next(prompt)
         schemas = {tool["name"]: tool["input_schema"] for tool in call.request["tools"]}
         assert set(schemas["delegate"]["properties"]) == {
-            "task", "name", "to", "instructions", "tools", "connection", "model", "preset", "workspace",
+            "task", "name", "title", "to", "instructions", "tools", "connection", "model", "preset", "workspace",
             "reasoning_effort", "service_tier", "values",
         }
         assert schemas["delegate"]["required"] == ["task"]

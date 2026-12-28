@@ -36,7 +36,7 @@ kuku 是**附带可用默认 Harness、可嵌入、文件原生的 Rust Agent SD
 | ToolCall | 模型提出的工具调用，与结果配对。可以对应零个、一个或多个分别授权的动作 |
 | Job | 已有后台执行及其输出的句柄，不是另一套执行器或结果副本 |
 
-Session 和 Agent 是核心持久对象。使用 **Session 内唯一且不转交给其他 Agent 的扁平、可读地址**，例如 `main`、`reviewer`、`agent-3`。标题可变；挂起、重开和后续工作保持同一身份。人类、模型工具和运行时共用此地址；跨 Session 引用增加 Session 身份。不增加平行的隐藏 Agent UUID／别名体系。示例拼写不是冻结的 API 名称。
+Session 和 Agent 是核心持久对象。使用 **Session 内唯一且不转交给其他 Agent 的扁平、可读地址**，例如 `main`、`reviewer`、`agent-3`。Agent 可以有一个用用户语言书写的对话标题，方便在续派和重开后找到同一段对话。标题与地址、长期指令和当前任务分开。人类、模型工具和运行时共用此地址；跨 Session 引用增加 Session 身份。不增加平行的隐藏 Agent UUID／别名体系。示例拼写不是冻结的 API 名称。
 
 创建关系单独记录。默认主 Agent 不天然拥有其他 Agent 的全部管理权；创建祖先关系不等于任务归属、通信权限或资源生命周期。子 Agent 通常留在同一个 Session。独立 Agent 可在获准时互通；父 Turn 结束不取消后代。任务板、Team 成员／角色和长期助理身份属于 Harness。工作可以跨 Agent／Session；支持外部关联，不要求普通 SDK 调用先创建 Task 对象。
 

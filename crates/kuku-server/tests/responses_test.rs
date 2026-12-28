@@ -673,7 +673,7 @@ async fn start_delegation(
     provider.next().await.reply(tool_response(
         "delegate",
         "delegate-worker",
-        json!({"name":"worker","task":"verify the change"}),
+        json!({"name":"worker","title":"Change review","task":"verify the change"}),
     ));
     next_parent_and_worker(provider).await
 }
@@ -885,6 +885,16 @@ async fn delegated_question_with_one_permit(policy: &str) -> DelegatedQuestion {
     let worker = &waiting["agent"];
     assert_eq!(policy, worker["questions"][0]["if_unanswered"]);
     assert_eq!("main", worker["assignment"]["sender"]);
+    assert_eq!("verify the change", worker["assignment_task"]);
+    let peer = main["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["address"] == "worker")
+        .unwrap();
+    assert_eq!("Change review", peer["title"]);
+    assert_eq!(worker["assignment_task"], peer["assignment_task"]);
+    assert_eq!(worker["config"]["model"], peer["model"]);
     assert_eq!(
         "worker",
         main["agent"]["pending_delegations"][worker["assignment"]["request"].as_str().unwrap()]

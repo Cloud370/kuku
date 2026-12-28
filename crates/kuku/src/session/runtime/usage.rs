@@ -756,6 +756,7 @@ mod tests {
                 Record::AgentCreated {
                     external_harness: false,
                     task: None,
+                    title: None,
                     command_id: format!("create-{address}"),
                     fingerprint: String::new(),
                     address: address.into(),

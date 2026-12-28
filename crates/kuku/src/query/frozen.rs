@@ -62,6 +62,7 @@ pub(super) struct ContextCommit {
 pub(super) async fn prepare(
     pending: &mut TurnState,
     resolved: &ResolvedProvider,
+    title: Option<&str>,
     compact_only: bool,
 ) -> Result<PreparedContext> {
     let started = Instant::now();
@@ -234,6 +235,7 @@ pub(super) async fn prepare(
     // Resolve settings for this request, independent of the frozen system and tool prefix.
     let settings = json!({
         "agent": pending.conversation.as_str(),
+        "title": title,
         "model": resolved.model,
         "reasoning_effort": resolved.settings.reasoning_effort,
         "service_tier": resolved.settings.service_tier,
@@ -241,7 +243,7 @@ pub(super) async fn prepare(
     });
     let text = segment.catalog.render(
         "runtime/settings.md",
-        minijinja::context! { settings => settings.to_string().replace('<', r"\u003c") },
+        minijinja::context! { settings => super::helpers::model_json(&settings) },
     )?;
     append_changed_notice(
         &mut messages,
@@ -424,14 +426,6 @@ async fn initial_segment(
         pending.session.inner.options.model_adapter.is_none(),
     );
     let (mut assembly, slot, policy_date) = assemble_segment_context(input, &catalog, agent)?;
-    if !pending.conversation.is_main() {
-        assembly
-            .prelude_messages
-            .push(CanonicalMessage::user_text(format!(
-                "<kuku_agent_identity>\nYour Session Agent address is {}.\n</kuku_agent_identity>",
-                pending.conversation.as_str()
-            )));
-    }
     if let Some(text) = crate::skill::catalog::render_skill_discovery_hint(tools) {
         assembly
             .prelude_messages

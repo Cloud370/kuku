@@ -42,7 +42,7 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 | 类型 | 记录内容 |
 |---|---|
 | `session.created` | Session 标识、创建时间和初始默认模型。 |
-| `runtime.operation` | `record.operation` 指明 Session 的状态变更。例如，`agent_created` 或 `execution_started` 可以带有 `external_harness: true`。见 [Session 记录定义](../../../crates/kuku/src/session/runtime/record.rs)。 |
+| `runtime.operation` | `record.operation` 指明 Session 的状态变更。`agent_created` 可以包含对话标题 `title`。`agent_renamed` 记录地址和新标题。`agent_created` 或 `execution_started` 可以带有 `external_harness: true`。见 [Session 记录定义](../../../crates/kuku/src/session/runtime/record.rs)。 |
 | `turn.started`、`message.user` | 新 Turn 和逐条接纳的消息，含[可信来源](#输入来源)。没有请求模型的 Turn 也有这些记录。 |
 | `turn.interrupted`、`turn.cancelled` | 中断原因和可选的限长 `partial_reply`，或取消时的 `stop_source` 和可选的 `stop_event_id`。 |
 | `runtime.skill_catalog`、`context.skills` | 每份新 [Skill 快照](skill-format.md#运行时快照)按 `part` 从零开始分块，内容存入 `data`。接下来的 `context.skills` 把 `catalog_id` 与 Turn 关联。后续 Turn 可直接引用，无需重写分块。 |

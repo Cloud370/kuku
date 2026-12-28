@@ -10,6 +10,16 @@ use crate::session::{global_memory_path, project_memory_path};
 
 use super::types::{PermissionRequest, ToolCall, TurnState};
 
+/// Keep data in runtime notices and Agent tool results from introducing markup.
+pub(super) fn model_json(value: &serde_json::Value) -> String {
+    let text = value.to_string();
+    if text.contains('<') {
+        text.replace('<', r"\u003c")
+    } else {
+        text
+    }
+}
+
 pub(super) fn is_skill_tool(name: &str) -> bool {
     matches!(name, "list_skills" | "search_skills" | "use_skill")
 }

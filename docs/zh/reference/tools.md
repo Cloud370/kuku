@@ -88,7 +88,7 @@ return "data" in reply ? reply.data : reply;
 风险类别说明工具的用途，具体能否执行由[权限](../how-it-works/permissions.md)决定。例如，`list_jobs` 和 `cancel_job` 都属于 `session`，但只有前者是只读操作。
 
 - **全开放**模式允许执行符合宿主策略和内置保护规则的操作。**询问**模式要求对非只读操作逐项审批，包括写文件、执行命令和委派。**只读**模式会阻止这些操作。
-- 宿主在任何模式下都可以拒绝操作或要求审批。在 TUI 中按 `F2` [查看审批请求](../how-it-works/permissions.md#审批一次操作)，核对 Agent、目录和最终参数。回答 `ask_user` 不能批准操作。
+- 宿主在任何模式下都可以拒绝操作或要求审批。在 TUI 输入框按 `Tab` [查看审批请求](../how-it-works/permissions.md#审批一次操作)，核对 Agent、目录和最终参数。回答 `ask_user` 不能批准操作。
 - 查到工具不会自动获得权限。通过 `call_tool` 或脚本调用时，审批针对实际工具、最终参数、工作目录，以及适用的服务器和账户范围。绑定改变后，原审批失效。
 - 宿主会检查 `run_js` 本身和它发起的每项操作。权限模式逐项生效，因此脚本可以先读文件，到写入时再暂停等候审批。后续操作失败或你中途停止脚本时，已经完成的写入仍然保留。
 
@@ -304,21 +304,24 @@ return {tracked, output_ref};
 ### 委派任务或补充信息
 
 ```js
-delegate({name: "reviewer", task: "检查启动器在 Windows 上如何查找程序"})
+delegate({name: "reviewer", title: "Windows 启动器", task: "检查启动器在 Windows 上如何查找程序"})
 send_message({to: "reviewer", message: "也要考虑 Windows 10"})
 delegate({to: "reviewer", task: "复核修复结果"})
 ```
 
 - **新建 Agent。** 省略 `to`。接收方有独立上下文，请用 `task` 和 `values` 提供目标、限制和相关材料。省略 `name` 时自动分配地址。若重名，调用会失败，已有 Agent 不会收到任务。
-- **继续委派。** `list_agents({})` 按地址顺序列出 Agent 及其状态，每页最多 32 项。指定 `to` 时，只能另传 `task` 和可选的 `values`。接收方在新 Turn 中沿用自己的上下文和设置。
+- **继续委派。** `to` 填返回的地址，只能另传 `task` 和可选的 `values`。省略 `title` 和其他创建选项。接收方在新 Turn 中沿用自己的上下文和设置。
 - **单向通知。** `send_message` 返回投递回执，默认唤醒可运行的空闲接收方。`wake: false` 只把消息排到后续 Turn。需要回复时用 `delegate`。
 
-委派回执给出接收方和请求 ID。即使设置了 `tools: []`，接收方也能正常回答。[对应的结果](../how-it-works/sessions.md#委派的工作)会自动送达。需要等待时，Agent 可以简短说明进度，不再调用工具。`wait_job` 只接受 Job ID。较长的回答会提供预览，连同提示在内的上限取 `max_preview_bytes` 和 `max_input_bytes` 中较小的值，默认为 8 KiB。用附带的 ID 调用 `read_output` 查看其余部分。若无法获取全文，提示中也会说明。
+`list_agents({})` 按地址顺序列出 Agent，每页最多 32 项。除 `status` 外，有标题时显示 `title`，有当前委派时显示 `assignment` 和任务摘录 `assignment_task`。委派回执包含接收方的状态、地址、请求 ID 以及刚投递的任务摘录 `task_preview`。此时接收方可能还在处理上一次委派。
+
+即使设置了 `tools: []`，接收方也能正常回答。[对应的结果](../how-it-works/sessions.md#委派的工作)会自动送达。需要等待时，Agent 可以简短说明进度，不再调用工具。`wait_job` 只接受 Job ID。较长的回答会提供预览，连同提示在内的上限取 `max_preview_bytes` 和 `max_input_bytes` 中较小的值，默认为 8 KiB。用附带的 ID 调用 `read_output` 查看其余部分。若无法获取全文，提示中也会说明。
 
 ### 新建 Agent 时的选项
 
 | 选项 | 作用 |
 |---|---|
+| `title` | 可选的显示标题。用用户的语言概括主题，方便后续继续使用。[标题限制](sdk.md#操作) |
 | `name`、`instructions`、`workspace` | 指定地址、长期指令和工作目录。目录默认为 Session 工作区。 |
 | `preset`、`tools` | 省略 `tools` 时使用预设的工具列表，未指定预设时使用全部可用工具。 |
 | `connection`、`model` | 同时指定连接和精确的模型 ID，或都省略以使用预设或 Session 默认值。创建时会校验选择。 |

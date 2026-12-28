@@ -78,7 +78,14 @@ pub(super) enum Record {
         command_id: String,
         fingerprint: String,
         address: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
         config: AgentConfig,
+    },
+    AgentRenamed {
+        command: Command,
+        address: String,
+        title: String,
     },
     AgentConfigured {
         command_id: String,
@@ -673,6 +680,7 @@ impl State {
                 command_id,
                 fingerprint,
                 address,
+                title,
                 config,
             } => {
                 self.agents.insert(
@@ -686,12 +694,14 @@ impl State {
                         pending_memory: None,
                         snapshot: AgentSnapshot {
                             address: address.clone(),
+                            title,
                             creation_event_id: event_id,
                             config,
                             active_config: None,
                             status: AgentStatus::Idle,
                             pending_inputs: 0,
                             assignment: None,
+                            assignment_task: None,
                             pending_delegations: BTreeMap::new(),
                             running_jobs: 0,
                             admitted_task: None,
@@ -733,6 +743,14 @@ impl State {
                 } else {
                     self.remember(command_id, fingerprint, event_id, address);
                 }
+            }
+            Record::AgentRenamed {
+                command,
+                address,
+                title,
+            } => {
+                self.agent_mut(&address)?.snapshot.title = Some(title);
+                self.remember_command(command, event_id, address);
             }
             Record::AgentConfigured {
                 command_id,
@@ -1015,7 +1033,20 @@ impl State {
                         input.accepted_turn.get_or_insert(admitted_turn);
                     }
                     if !input.input.source.is_outcome() {
-                        if let Some(preview) = task_preview(&input.input.text) {
+                        let preview = task_preview(&input.input.text);
+                        if let InputSource::Delegation {
+                            agent: sender,
+                            request,
+                        } = &input.input.source
+                            && first_admission
+                        {
+                            agent.snapshot.assignment = Some(super::AgentAssignment {
+                                sender: sender.clone(),
+                                request: request.clone(),
+                            });
+                            agent.snapshot.assignment_task = preview.clone();
+                        }
+                        if let Some(preview) = preview {
                             if turn_preview.is_none() {
                                 turn_preview = Some(preview.clone());
                             }
@@ -1024,17 +1055,6 @@ impl State {
                     }
                     if let InputSource::Result { request, .. } = &input.input.source {
                         agent.snapshot.pending_delegations.remove(request);
-                    }
-                    if let InputSource::Delegation {
-                        agent: sender,
-                        request,
-                    } = &input.input.source
-                        && first_admission
-                    {
-                        agent.snapshot.assignment = Some(super::AgentAssignment {
-                            sender: sender.clone(),
-                            request: request.clone(),
-                        });
                     }
                     let image_keys: Vec<_> = input
                         .input
@@ -1602,7 +1622,7 @@ impl State {
     }
 }
 
-fn task_preview(text: &str) -> Option<String> {
+pub(crate) fn task_preview(text: &str) -> Option<String> {
     const TASK_PREVIEW_BYTES: usize = 240;
     let text = text.trim();
     (!text.is_empty())

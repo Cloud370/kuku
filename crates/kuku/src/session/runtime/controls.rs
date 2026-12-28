@@ -1110,6 +1110,7 @@ mod rewind_guard_tests {
                 Record::AgentCreated {
                     external_harness: false,
                     task: None,
+                    title: None,
                     command_id: "create".into(),
                     fingerprint: "fingerprint".into(),
                     address: "main".into(),

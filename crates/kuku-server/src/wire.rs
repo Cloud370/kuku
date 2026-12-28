@@ -48,6 +48,10 @@ pub(crate) enum Command {
     CreateAgent {
         #[serde(default)]
         config: Box<AgentConfig>,
+        title: Option<String>,
+    },
+    RenameAgent {
+        title: String,
     },
     Configure {
         config: Box<AgentConfig>,
@@ -246,12 +250,17 @@ pub(crate) fn event_agent(payload: &EventPayload) -> Option<&str> {
 }
 
 pub(crate) fn agent_summary(agent: &AgentSnapshot) -> Value {
+    // The SDK binds preset and Session defaults when committing each configuration.
+    let effective = agent.active_config.as_ref().unwrap_or(&agent.config);
     json!({
         "address": agent.address,
+        "title": agent.title,
+        "model": effective.model.as_deref().filter(|model| !model.trim().is_empty()),
         "creation_event_id": agent.creation_event_id,
         "status": agent.status,
         "pending_inputs": agent.pending_inputs,
         "assignment": agent.assignment,
+        "assignment_task": agent.assignment_task,
         "pending_delegations": agent.pending_delegations,
         "admitted_task": agent.admitted_task,
         "queued_task": agent.queued_task,

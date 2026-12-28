@@ -84,6 +84,7 @@ fn snapshot(selection: AgentSelection, pending_selection: Option<AgentSelection>
     let config = AgentConfig::default();
     let agent = AgentSnapshot {
         address: "main".into(),
+        title: None,
         creation_event_id: 1,
         config: config.clone(),
         active_config: Some(config),
@@ -91,6 +92,7 @@ fn snapshot(selection: AgentSelection, pending_selection: Option<AgentSelection>
         pending_inputs: 0,
         running_jobs: 0,
         assignment: None,
+        assignment_task: None,
         pending_delegations: Default::default(),
         admitted_task: Some("unchanged task".into()),
         queued_task: None,

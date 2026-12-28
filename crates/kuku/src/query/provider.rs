@@ -20,7 +20,7 @@ use super::types::{StepOutcome, TurnState, UiEvent};
 
 pub(super) async fn call_provider_step(pending: &mut TurnState) -> Result<StepOutcome> {
     pending.request_num += 1;
-    let resolved = apply_runtime_boundary(pending)?;
+    let (resolved, title) = apply_runtime_boundary(pending)?;
     if pending
         .input_skills
         .iter()
@@ -28,7 +28,7 @@ pub(super) async fn call_provider_step(pending: &mut TurnState) -> Result<StepOu
     {
         pending.verify_bundled_skill().await?;
     }
-    let context = super::frozen::prepare(pending, &resolved, false).await?;
+    let context = super::frozen::prepare(pending, &resolved, title.as_deref(), false).await?;
     dispatch_provider_step(pending, resolved, context).await
 }
 
@@ -57,7 +57,8 @@ pub(super) async fn compact_context(pending: &mut TurnState, closed_turn: bool) 
     else {
         return Ok(());
     };
-    let mut context = super::frozen::prepare(pending, &resolved, true).await?;
+    let title = pending.session.agent(pending.conversation.as_str())?.title;
+    let mut context = super::frozen::prepare(pending, &resolved, title.as_deref(), true).await?;
     let correlation = request_correlation(pending, &resolved);
     let before_bytes =
         match dispatch::prepare_request(pending, &resolved, &correlation, &context.request) {
@@ -97,7 +98,7 @@ fn commit_model_fact(pending: &TurnState, payload: EventPayload) -> Result<()> {
     session.commit_model_facts(pending.conversation.as_str(), execution, [payload])
 }
 
-fn apply_runtime_boundary(pending: &mut TurnState) -> Result<ResolvedProvider> {
+fn apply_runtime_boundary(pending: &mut TurnState) -> Result<(ResolvedProvider, Option<String>)> {
     let (session, execution) = (pending.session.clone(), pending.execution);
     let boundary = session.prepare_step_boundary(
         pending.conversation.as_str(),
@@ -126,7 +127,7 @@ fn apply_runtime_boundary(pending: &mut TurnState) -> Result<ResolvedProvider> {
     }
     #[cfg(feature = "test_support")]
     crate::test_support::wait_after_runtime_boundary(&pending.events_path);
-    Ok(resolved)
+    Ok((resolved, boundary.title))
 }
 
 pub(super) fn emit_runtime_log(

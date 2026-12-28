@@ -419,6 +419,8 @@ async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() 
                     .as_str()
                     .is_some_and(|text| text.contains("list_models"))
                 && properties["to"]["type"] == "string"
+                && properties["title"]["type"] == "string"
+                && properties["title"]["maxLength"] == 120
                 && properties["name"]["type"] == "string"
                 && properties["values"]["type"] == "array"
                 && properties["reasoning_effort"]["type"] == "string"
@@ -433,12 +435,14 @@ async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() 
                 && context.contains("Image input is unsupported by the model. The view_image tool is unavailable.")
                 && context.contains("only when the user explicitly asks for that tier")
                 && context.contains("The result returns automatically")
+                && context.contains("short, stable topic in the user's language")
+                && context.contains("Omit `name` for an automatic address")
                 && delegate["description"].as_str().is_some_and(|text| text.contains("one call"))
         },
         response(
             json!({"tool_calls":[
                 tool("default", "delegate", json!({
-                    "name":"reviewer","task":"Review the changes.","instructions":"Review code for defects.",
+                    "name":"reviewer","title":"变更复核","task":"Review the changes.","instructions":"Review code for defects.",
                     "preset":"","workspace":"","tools":[],"values":["patch"]
                 })),
                 tool("wrong-route", "delegate", json!({"name":"second-reviewer","task":"wrong route","connection":"invalid","model":"session-contract"})),
@@ -450,7 +454,7 @@ async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() 
                 tool("unknown-preset", "delegate", json!({"name":"no-preset","task":"bad preset","preset":"unknown"})),
                 tool("correct-route", "delegate", json!({"name":"second-reviewer","task":"Review B.","connection":"openai","model":"session-contract","reasoning_effort":"high","service_tier":"flex"})),
                 tool("review-preset", "delegate", json!({"name":"preset-reviewer","task":"Review C.","preset":"review"})),
-                tool("first-auto", "delegate", json!({"task":"Review D."})),
+                tool("first-auto", "delegate", json!({"title":"Review D","task":"Review D."})),
                 tool("second-auto", "delegate", json!({"task":"Review E."})),
                 tool("duplicate", "delegate", json!({"name":"reviewer","task":"Do not deliver this."})),
                 tool("reuse", "delegate", json!({"to":"reviewer","task":"Review F."})),
@@ -599,9 +603,20 @@ async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() 
         let info = structured.unwrap();
         if info.get("request").is_some() {
             let summary: Value = serde_json::from_str(content).unwrap();
-            for key in ["agent", "request", "created", "result_delivery"] {
+            for key in [
+                "agent",
+                "request",
+                "created",
+                "result_delivery",
+                "title",
+                "task_preview",
+                "status",
+                "assignment",
+                "assignment_task",
+            ] {
                 assert_eq!(info[key], summary[key]);
             }
+            assert!(summary["status"].is_string());
             assert_eq!(
                 info["model_selection"]["model"],
                 summary["model_selection"]["model"]
@@ -612,6 +627,8 @@ async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() 
     };
     let created = parsed("default");
     assert_eq!("reviewer", created["agent"]);
+    assert_eq!("变更复核", created["title"]);
+    assert_eq!("Review the changes.", created["task_preview"]);
     assert_eq!(true, created["created"]);
     assert_eq!("automatic", created["result_delivery"]);
     assert!(created["workspace"].is_string());
@@ -631,10 +648,14 @@ async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() 
     assert_eq!("supported", created["model_selection"]["image_input"]);
     let reused = parsed("reuse");
     assert_eq!("reviewer", reused["agent"]);
+    assert_eq!("变更复核", reused["title"]);
+    assert_eq!("Review F.", reused["task_preview"]);
     assert_eq!(false, reused["created"]);
     assert_ne!(created["request"], reused["request"]);
     let auto = parsed("first-auto");
     assert!(auto["agent"].as_str().unwrap().starts_with("agent-"));
+    assert_eq!("Review D", auto["title"]);
+    assert!(parsed("second-auto").get("title").is_none());
     assert_ne!(auto["agent"], parsed("second-auto")["agent"]);
     let receipt = session
         .receipt(auto["request"].as_str().unwrap())
@@ -667,7 +688,11 @@ async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() 
         assert!(results[id].1.contains(reason), "{id}: {:?}", results[id]);
     }
     assert_eq!("error", results["missing"].0);
-    assert_eq!(6, parsed("overview")["agents"].as_array().unwrap().len());
+    let agents = parsed("overview")["agents"].as_array().unwrap();
+    assert_eq!(6, agents.len());
+    let reviewer = agents.iter().find(|a| a["address"] == "reviewer").unwrap();
+    assert_eq!("变更复核", reviewer["title"]);
+    assert!(reviewer["status"].is_string());
     assert!(session.agent("missing-reviewer").is_err());
     assert!(session.agent("bad-values").is_err());
     assert_eq!(state.last_output.as_deref(), Some("Reviewers configured."));

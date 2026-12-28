@@ -103,8 +103,11 @@ impl RunManager {
                     .await
                 }
             }
-            Command::CreateAgent { config } => {
-                open.session.create_agent(command_id, address, *config)
+            Command::CreateAgent { config, title } => open
+                .session
+                .create_agent_with_title(command_id, address, *config, title),
+            Command::RenameAgent { title } => {
+                open.session.rename_agent(command_id, address, &title)
             }
             Command::Configure { config } => {
                 open.session.configure_agent(command_id, address, *config)
@@ -286,6 +289,7 @@ fn activating(command: &Command, session: &Session, address: &str) -> bool {
                 && agent.pending_inputs == 0
         }),
         Command::CreateAgent { .. }
+        | Command::RenameAgent { .. }
         | Command::Configure { .. }
         | Command::SetContextLimit { .. }
         | Command::Memory { .. }

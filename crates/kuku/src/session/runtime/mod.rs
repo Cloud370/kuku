@@ -32,6 +32,8 @@ pub(crate) use boundary::{Admission, StepWait};
 pub(crate) use jobs::{JobControl, JobRequest};
 pub(crate) use observe::ToolIoObserver;
 pub(crate) use questions::{AskUser, TextBoundary};
+pub(crate) use receipts::validate_agent_title;
+pub(crate) use record::task_preview;
 pub(crate) use retention::OutputReservation;
 pub use script_permissions::PendingApproval;
 pub(crate) use script_permissions::ScriptOwner;
@@ -80,6 +82,8 @@ pub use values::{
 
 use receipts::{validate_address, validate_key};
 use record::{Command, Record, State, fingerprint};
+
+pub(crate) const MAX_AGENT_TITLE_CHARS: usize = 120;
 
 type WorkerOutcome = std::result::Result<(), String>;
 type CleanupOutcome = Option<WorkerOutcome>;
@@ -458,9 +462,21 @@ impl Session {
         address: &str,
         config: AgentConfig,
     ) -> Result<Receipt> {
-        validate_key(command_id)?;
-        validate_address(address)?;
-        let digest = fingerprint(&("create_agent", address, &config))?;
+        self.create_agent_with_title(command_id, address, config, None)
+    }
+
+    /// Create an Agent with an optional conversation title. A title must be a nonblank
+    /// single line of at most 120 Unicode scalar values without control characters.
+    /// Retrying creation verifies the original title even after a rename.
+    pub fn create_agent_with_title(
+        &self,
+        command_id: &str,
+        address: &str,
+        config: AgentConfig,
+        title: Option<String>,
+    ) -> Result<Receipt> {
+        let digest =
+            receipts::create_agent_fingerprint(command_id, address, &config, title.as_deref())?;
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(command_id, &digest)? {
@@ -475,7 +491,36 @@ impl Session {
                 command_id: command_id.into(),
                 fingerprint: digest,
                 address: address.into(),
+                title,
                 config,
+            },
+        )?;
+        Ok(state.commands[command_id].1.clone())
+    }
+
+    /// Change only the conversation title, without activating the Agent or changing its context.
+    /// Titles follow [`Self::create_agent_with_title`]. Retrying returns the original receipt
+    /// and leaves subsequent renames intact.
+    pub fn rename_agent(&self, command_id: &str, address: &str, title: &str) -> Result<Receipt> {
+        validate_key(command_id)?;
+        validate_address(address)?;
+        validate_agent_title(title)?;
+        let digest = fingerprint(&("rename_agent", address, title))?;
+        let mut state = self.inner.state.lock().unwrap();
+        ensure_open(&state)?;
+        if let Some(receipt) = state.retry(command_id, &digest)? {
+            return Ok(receipt);
+        }
+        state.agent(address)?;
+        self.commit(
+            &mut state,
+            Record::AgentRenamed {
+                command: Command {
+                    command_id: command_id.into(),
+                    fingerprint: digest,
+                },
+                address: address.into(),
+                title: title.into(),
             },
         )?;
         Ok(state.commands[command_id].1.clone())
@@ -639,10 +684,10 @@ impl Session {
         config: Option<AgentConfig>,
         values: &[OutputReference],
         original_message: Option<u64>,
-        delegation_turn: Option<u64>,
+        delegation: Option<(u64, Option<String>)>,
     ) -> Result<Receipt> {
         if input.source.is_outcome()
-            || matches!(input.source, InputSource::Delegation { .. }) != delegation_turn.is_some()
+            || matches!(input.source, InputSource::Delegation { .. }) != delegation.is_some()
         {
             return Err(Error::InvalidArgument(
                 "this message source is reserved for runtime delivery".into(),
@@ -652,8 +697,8 @@ impl Session {
             Some(event_id) => receipts::edited_input_fingerprint(&input, values, event_id)?,
             None => receipts::input_fingerprint_with_values(&input, values)?,
         };
-        let digest = if delegation_turn.is_some() {
-            fingerprint(&("delegate", &digest, &config))?
+        let digest = if let Some((_, title)) = &delegation {
+            fingerprint(&("delegate", &digest, &config, title))?
         } else {
             digest
         };
@@ -669,7 +714,7 @@ impl Session {
             return Ok(receipt);
         }
         size_check?;
-        if let Some(turn) = delegation_turn {
+        if let Some((turn, title)) = delegation {
             self.validate_delegation(&state, &input, turn, config.is_some())?;
             if let Some(config) = config {
                 self.validate_input_values(&state, &input, values)?;
@@ -690,6 +735,7 @@ impl Session {
                         command_id: command_id.clone(),
                         fingerprint: digest,
                         address: target.clone(),
+                        title,
                         config,
                         task: Some(Box::new(record::InputWithValues {
                             input,

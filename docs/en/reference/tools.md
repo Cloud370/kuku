@@ -88,7 +88,7 @@ Keep large record IDs as strings when the tool accepts them. JavaScript can roun
 The risk label describes the tool. [Permissions](../how-it-works/permissions.md) decide whether an action can run. For example, `list_jobs` and `cancel_job` both have the `session` label, but only the first is read-only.
 
 - **Full access** allows actions subject to host policy and built-in safeguards. **Ask** requires approval for actions that are not read-only, including writes, commands and delegation. **Read-only** blocks those actions.
-- The host can also deny an action or ask for approval in any mode. In the TUI, press `F2` to [review the request](../how-it-works/permissions.md#review-a-request). Check the Agent, directory and final arguments. Answering `ask_user` cannot approve an action.
+- The host can also deny an action or ask for approval in any mode. In the TUI, press `Tab` from the composer to [review the request](../how-it-works/permissions.md#review-a-request). Check the Agent, directory and final arguments. Answering `ask_user` cannot approve an action.
 - Discovery grants no permission. For `call_tool` and scripts, approval covers the actual tool, server and account scope where applicable, final arguments and working directory. A changed binding cannot reuse an old approval.
 - The host checks `run_js` and each operation it calls. The permission mode applies to each operation, so a script can read files and then pause for approval at a write. Earlier writes remain if a later action fails or you stop the script.
 
@@ -304,21 +304,24 @@ Choose `wait` when the answer is required, `use_first` when the first choice is 
 ### Request a result or send an update
 
 ```js
-delegate({name: "reviewer", task: "Check how the launcher finds programs on Windows"})
+delegate({name: "reviewer", title: "Windows launcher", task: "Check how the launcher finds programs on Windows"})
 send_message({to: "reviewer", message: "Include Windows 10"})
 delegate({to: "reviewer", task: "Review the fix"})
 ```
 
 - **New Agent.** Omit `to`. The recipient starts with independent context, so include the goal, constraints and relevant material in `task` or `values`. Omit `name` for an automatic address. A name collision fails without assigning the task to the existing Agent.
-- **Follow-up.** `list_agents({})` lists addresses and statuses in address order, up to 32 per page. With `to`, supply only `task` and optional `values`. The recipient uses its own context and settings in a new Turn.
+- **Follow-up.** Set `to` to the returned address. Supply only `task` and optional `values` alongside it. Omit `title` and all other creation options. The recipient uses its own context and settings in a new Turn.
 - **One-way update.** `send_message` returns a delivery receipt and normally wakes an eligible idle recipient. Set `wake: false` to queue for a later Turn. Use `delegate` when you need a reply.
 
-A delegation receipt gives the recipient and request ID. The recipient can reply normally, even with `tools: []`. The [matching result](../how-it-works/sessions.md#delegated-work) arrives automatically. To wait, the Agent can give a short progress reply without calling tools. `wait_job` accepts only a Job ID. Long answers have a preview capped at the smaller of `max_preview_bytes` and `max_input_bytes` (8 KiB by default), including the notice. Use the attached ID with `read_output` for the rest. The notice says if the full answer is unavailable.
+`list_agents({})` returns up to 32 Agents per page in address order. It shows `status` and, when available, `title`, the active `assignment` and its `assignment_task` excerpt. A delegation receipt includes the recipient's state, address, request ID and a `task_preview` of the work just delivered. The recipient may still be working on an earlier assignment.
+
+The recipient can reply normally, even with `tools: []`. The [matching result](../how-it-works/sessions.md#delegated-work) arrives automatically. To wait, the Agent can give a short progress reply without calling tools. `wait_job` accepts only a Job ID. Long answers have a preview capped at the smaller of `max_preview_bytes` and `max_input_bytes` (8 KiB by default), including the notice. Use the attached ID with `read_output` for the rest. The notice says if the full answer is unavailable.
 
 ### Options for a new Agent
 
 | Option | Effect |
 |---|---|
+| `title` | Optional display title in the user's language. Choose a topic that remains useful across follow-ups. [Title limits](sdk.md#operations) |
 | `name`, `instructions`, `workspace` | Choose an address, standing instructions and a working directory. The directory defaults to the Session workspace. |
 | `preset`, `tools` | Omit `tools` to use the preset's list or, without a preset, all available tools. |
 | `connection`, `model` | Supply both the connection and exact model ID, or omit both for the preset or Session default. Creation validates the selection. |

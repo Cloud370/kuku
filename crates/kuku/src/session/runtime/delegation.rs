@@ -91,8 +91,17 @@ impl Session {
         values: &[OutputReference],
         turn: u64,
         create: Option<super::AgentConfig>,
+        title: Option<String>,
     ) -> Result<Receipt> {
-        self.send_input(input, create, values, None, Some(turn))
+        if let Some(title) = &title {
+            if create.is_none() {
+                return Err(Error::InvalidArgument(
+                    "a delegation can only title a new Agent".into(),
+                ));
+            }
+            super::validate_agent_title(title)?;
+        }
+        self.send_input(input, create, values, None, Some((turn, title)))
     }
 
     pub(super) fn validate_delegation(
@@ -359,6 +368,7 @@ impl State {
             owner.update_inbox();
         }
         let assignment = owner.snapshot.assignment.take();
+        owner.snapshot.assignment_task = None;
         let mut cancelled = Vec::new();
         if cancel_queue {
             owner.inbox.retain(|entry| {
@@ -432,5 +442,89 @@ impl AgentAssignment {
         };
         input.timing = InputTiming::NextStep;
         input
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{Action, AgentConfig, Harness, SessionOptions, Turn};
+
+    #[tokio::test]
+    async fn delegation_only_titles_a_new_agent_and_binds_the_title_to_its_receipt() {
+        #[derive(Debug)]
+        struct Answer;
+
+        impl Harness for Answer {
+            fn next(&self, _: &Turn<'_>) -> Result<Action> {
+                Ok(Action::Deliver("done".into()))
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut options =
+            SessionOptions::new(root.path(), root.path(), crate::config::test_config())
+                .with_harness("worker", Arc::new(Answer));
+        let session = Session::open(options.clone()).await.unwrap();
+        options.session_id = Some(session.id().into());
+        let (_, turn) = session.begin_test_turn("sender");
+        let task = |id: &str, text: &str| Input {
+            source: InputSource::Delegation {
+                agent: "sender".into(),
+                request: id.into(),
+            },
+            timing: InputTiming::NextTurn,
+            ..Input::new(id, "worker", text)
+        };
+        let create = |session: &Session, title: &str| {
+            session.delegate_from_tool(
+                task("first", "find the cause"),
+                &[],
+                turn,
+                Some(AgentConfig::default()),
+                Some(title.into()),
+            )
+        };
+        assert!(matches!(
+            create(&session, " "),
+            Err(Error::InvalidArgument(_))
+        ));
+        let receipt = create(&session, "故障排查").unwrap();
+        let first = session.wait_for_agent("worker").await.unwrap();
+        assert_eq!(first.status, AgentStatus::Idle);
+        assert_eq!(first.creation_event_id, receipt.event_id);
+        assert_eq!(first.title.as_deref(), Some("故障排查"));
+        assert_eq!(first.assignment_task, None);
+
+        let next = task("next", "verify the fix");
+        assert!(matches!(
+            session.delegate_from_tool(next.clone(), &[], turn, None, Some("other".into())),
+            Err(Error::InvalidArgument(_))
+        ));
+        session
+            .delegate_from_tool(next, &[], turn, None, None)
+            .unwrap();
+        let second = session.wait_for_agent("worker").await.unwrap();
+        assert_eq!(second.status, AgentStatus::Idle);
+        assert_eq!(second.title, first.title);
+        assert_eq!(second.admitted_task.as_deref(), Some("verify the fix"));
+        assert_eq!(second.assignment_task, None);
+        session.close().await.unwrap();
+
+        let session = Session::open(options).await.unwrap();
+        assert_eq!(session.agent("worker").unwrap().title, first.title);
+        session
+            .rename_agent("rename", "worker", "检查修复")
+            .unwrap();
+        let before = session.agent_with_cursor("worker").unwrap();
+        assert_eq!(create(&session, "故障排查").unwrap(), receipt);
+        assert!(matches!(
+            create(&session, "检查修复"),
+            Err(Error::CommandConflict(_))
+        ));
+        assert_eq!(before, session.agent_with_cursor("worker").unwrap());
+        session.close().await.unwrap();
     }
 }

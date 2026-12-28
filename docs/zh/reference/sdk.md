@@ -208,6 +208,8 @@ async fn respond(
 | `SessionOptions::with_harness(address, harness)` / `session.needs_harness(address)` | 打开时提供 Harness，或检查某个 Agent 是否缺少所需实现 |
 | `Session::open_for_creation(options, &input, &config).await` | 为首次发送意图认领显式指定的 Session，或在创建中断后重开同一认领 |
 | `create_agent(command_id, address, AgentConfig)` | 持久幂等创建回执 |
+| `create_agent_with_title(command_id, address, config, title: Option<String>)` | 新建 Agent 时可设置对话标题 |
+| `rename_agent(command_id, address, title: &str)` | 只修改标题并返回持久回执，不唤醒 Agent |
 | `configure_agent(command_id, address, AgentConfig)` | 下一安全边界的 Agent 局部默认值 |
 | `send(Input)` / `advance(address)` | 持久投递与明确激活 |
 | `send_configured(Input, AgentConfig)` | 一并提交投递和配置，用关联标识配置意图 |
@@ -240,6 +242,10 @@ async fn respond(
 | `interrupt_execution(command_id, address, execution_id, requester).await` | 打断所观察到的执行，成功清理后继续已有符合条件的排队输入，不重试被打断的 Turn |
 | `Session::read_agents(events_path)` | 不创建运行资源的离线恢复快照 |
 | `Session::read_view(events_path, address)` / `Session::read_receipt(events_path, command_id)` | 从关闭的 Session 读取 Agent 视图或命令回执 |
+
+从 `AgentSnapshot.title` 读取对话标题。标题须为非空白的单行文本，最多 120 个 Unicode 字符，不能含控制字符。标题属于 Agent，修改配置或重开会话后仍会保留。改名后要验证创建回执，用创建时的配置和标题调用 `create_agent_receipt_with_title(command_id, address, &config, title.as_deref())`。重试已提交的命令会返回原回执，保留后续改名。
+
+`AgentSnapshot.assignment_task` 显示当前委派的任务摘录，委派结束时清空。后续输入可以单独更新 `admitted_task` 或 `queued_task`。执行控制操作时，用地址和对应的请求 ID 或执行 ID 定位目标。
 
 通过 `AgentSnapshot.questions` 查找待答请求。嵌入式宿主负责安排[问题计时](../how-it-works/sessions.md#等待与回复)，包括重开后的计时。延期后重新读取截止时间，使用宿主时钟传入 Unix 毫秒值。答复使用原 Agent 和请求 ID。
 

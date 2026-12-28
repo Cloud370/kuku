@@ -5,7 +5,8 @@ use crate::{Error, Result};
 use super::jobs::JOB_DELIVERY_PREFIX;
 use super::record::{InputWait, Record, State, fingerprint};
 use super::{
-    AgentConfig, AgentStatus, Input, InputSource, InputStatus, MAX_INPUT_VALUES, Receipt, Session,
+    AgentConfig, AgentStatus, Input, InputSource, InputStatus, MAX_AGENT_TITLE_CHARS,
+    MAX_INPUT_VALUES, Receipt, Session,
 };
 
 /// Progress and result of the Turn that first accepted an input.
@@ -283,16 +284,25 @@ impl Session {
             .map(|(_, receipt)| receipt.clone()))
     }
 
-    /// Verify an agent creation receipt against the original requested configuration.
+    /// Verify a [`Self::create_agent`] receipt against the original requested configuration.
     pub fn create_agent_receipt(
         &self,
         command_id: &str,
         address: &str,
         config: &AgentConfig,
     ) -> Result<Option<Receipt>> {
-        validate_key(command_id)?;
-        validate_address(address)?;
-        let digest = fingerprint(&("create_agent", address, config))?;
+        self.create_agent_receipt_with_title(command_id, address, config, None)
+    }
+
+    /// Verify creation against the original configuration and title, independent of later changes.
+    pub fn create_agent_receipt_with_title(
+        &self,
+        command_id: &str,
+        address: &str,
+        config: &AgentConfig,
+        title: Option<&str>,
+    ) -> Result<Option<Receipt>> {
+        let digest = create_agent_fingerprint(command_id, address, config, title)?;
         self.inner.state.lock().unwrap().retry(command_id, &digest)
     }
 
@@ -419,6 +429,20 @@ impl State {
         };
         Ok((outcome, epoch))
     }
+}
+
+pub(super) fn create_agent_fingerprint(
+    command_id: &str,
+    address: &str,
+    config: &AgentConfig,
+    title: Option<&str>,
+) -> Result<String> {
+    validate_key(command_id)?;
+    validate_address(address)?;
+    if let Some(title) = title {
+        validate_agent_title(title)?;
+    }
+    fingerprint(&("create_agent", address, config, title))
 }
 
 pub(super) fn input_fingerprint(input: &Input) -> Result<String> {
@@ -580,4 +604,116 @@ pub(super) fn validate_key(key: &str) -> Result<()> {
 
 pub(super) fn validate_address(address: &str) -> Result<()> {
     crate::conversation::address::validate_address(address).map_err(Error::InvalidArgument)
+}
+
+pub(crate) fn validate_agent_title(title: &str) -> Result<()> {
+    if title.chars().nth(MAX_AGENT_TITLE_CHARS).is_some()
+        || title.trim().is_empty()
+        || title
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(Error::InvalidArgument(format!(
+            "Agent title must be a nonblank single line of at most {MAX_AGENT_TITLE_CHARS} characters without control characters"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SessionOptions;
+
+    #[tokio::test]
+    async fn agent_titles_are_validated_and_bound_to_the_original_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let mut options = SessionOptions::new(
+            root.path(),
+            root.path().join("data"),
+            crate::config::test_config(),
+        );
+        let session = Session::open(options.clone()).await.unwrap();
+        options.session_id = Some(session.id().into());
+        let config = AgentConfig::default();
+        session
+            .create_agent("plain", "main", config.clone())
+            .unwrap();
+        assert_eq!(session.agent("main").unwrap().title, None);
+        let create = |session: &Session, title: &str| {
+            session.create_agent_with_title("new", "review", config.clone(), Some(title.into()))
+        };
+        let limit = "审".repeat(MAX_AGENT_TITLE_CHARS);
+        for invalid in [
+            "",
+            " \u{3000}",
+            "\nheading",
+            "line\u{2028}break",
+            "trailing\t",
+            "escape\u{1b}",
+            &format!("{limit}查"),
+        ] {
+            assert!(matches!(
+                create(&session, invalid),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                session.rename_agent("invalid", "main", invalid),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        assert!(session.receipt("invalid").unwrap().is_none());
+        assert!(session.receipt("new").unwrap().is_none());
+
+        let created = create(&session, &limit).unwrap();
+        let mut expected = session.agent("review").unwrap();
+        assert_eq!(expected.title.as_deref(), Some(limit.as_str()));
+        let renamed = session
+            .rename_agent("rename", "review", "代码审查")
+            .unwrap();
+        let latest = session
+            .rename_agent("latest", "review", "审查 SDK")
+            .unwrap();
+        expected.title = Some("审查 SDK".into());
+        assert_eq!(
+            session.agent_with_cursor("review").unwrap(),
+            (expected, latest.event_id)
+        );
+        drop(session);
+
+        let session = Session::open(options).await.unwrap();
+        let before = session.agent_with_cursor("review").unwrap();
+        assert_eq!(before.0.title.as_deref(), Some("审查 SDK"));
+        assert_eq!(create(&session, &limit).unwrap(), created);
+        assert_eq!(
+            session
+                .create_agent_receipt_with_title("new", "review", &config, Some(&limit))
+                .unwrap(),
+            Some(created)
+        );
+        assert_eq!(
+            session
+                .rename_agent("rename", "review", "代码审查")
+                .unwrap(),
+            renamed
+        );
+        assert!(matches!(
+            session.create_agent_receipt("new", "review", &config),
+            Err(Error::CommandConflict(_))
+        ));
+        assert!(matches!(
+            create(&session, "审查 SDK"),
+            Err(Error::CommandConflict(_))
+        ));
+        assert!(matches!(
+            session.rename_agent("rename", "review", "审查 SDK"),
+            Err(Error::CommandConflict(_))
+        ));
+        assert!(matches!(
+            session.rename_agent("rename", "main", "代码审查"),
+            Err(Error::CommandConflict(_))
+        ));
+        assert_eq!(before, session.agent_with_cursor("review").unwrap());
+        session.close().await.unwrap();
+    }
 }

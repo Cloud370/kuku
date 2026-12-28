@@ -32,6 +32,7 @@ pub(crate) struct Admission {
 
 pub(crate) struct StepBoundary {
     pub(crate) admission: Option<Admission>,
+    pub(crate) title: Option<String>,
     pub(crate) config: Option<AgentConfig>,
     pub(crate) context_limit: Option<u32>,
     pub(crate) route_config: Option<std::sync::Arc<crate::config::Config>>,
@@ -211,6 +212,7 @@ impl Session {
             .as_ref()
             .map(|updates| updates.load_full());
         let agent = self.executing_turn(&state, address, execution, turn)?;
+        let title = agent.snapshot.title.clone();
         // Give the Turn's first image delivery its own request before admitting steering.
         if first_step
             && agent
@@ -220,6 +222,7 @@ impl Session {
         {
             return Ok(StepBoundary {
                 admission: None,
+                title,
                 config: None,
                 context_limit,
                 route_config,
@@ -244,6 +247,7 @@ impl Session {
             self.admit_step_input(&mut state, address, turn, Some(skill_names), None)?;
         Ok(StepBoundary {
             admission,
+            title,
             config,
             context_limit,
             route_config,
@@ -962,6 +966,58 @@ mod tests {
             .unwrap();
         state.agent_mut("main").unwrap().active_epoch = Some(epoch);
         epoch
+    }
+
+    #[tokio::test]
+    async fn assignment_task_survives_steering_queued_work_and_reopen_until_cancelled() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, options) = open_session(root.path()).await;
+        let (_, sender_turn) = session.begin_test_turn("sender");
+        let epoch = begin_execution(&session);
+        let delegate = |id: &str, text: &str| {
+            let task = Input {
+                source: InputSource::Delegation {
+                    agent: "sender".into(),
+                    request: id.into(),
+                },
+                timing: InputTiming::NextTurn,
+                ..Input::new(id, "main", text)
+            };
+            session
+                .delegate_from_tool(task, &[], sender_turn, None, None)
+                .unwrap();
+        };
+        let excerpt = "a".repeat(239);
+        delegate("first", &format!("{excerpt}界"));
+        assert_eq!(session.agent("main").unwrap().assignment_task, None);
+        let work = session.accept_turn("main", epoch).unwrap().unwrap();
+        delegate("next", "next task");
+        enqueue(&session, "steer", InputSource::User);
+        session.rename_agent("rename", "main", "审查 Rust").unwrap();
+        let boundary = session
+            .prepare_step_boundary("main", epoch, work.turn, true, None)
+            .unwrap();
+        assert_eq!(boundary.title.as_deref(), Some("审查 Rust"));
+        assert!(boundary.config.is_none());
+        let check = |session: &Session| {
+            let snapshot = session.agent("main").unwrap();
+            assert_eq!(snapshot.assignment.unwrap().request, "first");
+            assert_eq!(snapshot.assignment_task.as_deref(), Some(excerpt.as_str()));
+            assert_eq!(snapshot.admitted_task.as_deref(), Some("same text"));
+            assert_eq!(snapshot.queued_task.as_deref(), Some("next task"));
+            assert_eq!(snapshot.title.as_deref(), Some("审查 Rust"));
+        };
+        check(&session);
+        drop(session);
+
+        let session = Session::open(options).await.unwrap();
+        check(&session);
+        session.cancel("main").await.unwrap();
+        let stopped = session.agent("main").unwrap();
+        assert_eq!(stopped.assignment, None);
+        assert_eq!(stopped.assignment_task, None);
+        assert_eq!(stopped.title.as_deref(), Some("审查 Rust"));
+        session.close().await.unwrap();
     }
 
     #[tokio::test]

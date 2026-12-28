@@ -1052,7 +1052,10 @@ async fn provider_context_reflects_each_agents_tools_and_keeps_main_frozen() {
         let messages = body["messages"].to_string();
         assert!(messages.contains("PROJECT_POLICY_MARKER"));
         assert!(messages.contains(&format!("ROLE_{address}")));
-        assert!(messages.contains(&format!("Your Session Agent address is {address}.")));
+        let settings = channels::settings(body["messages"].as_array().unwrap());
+        assert_eq!(settings.len(), 1);
+        assert_eq!(settings[0]["agent"], address);
+        assert_eq!(settings[0].get("title"), Some(&Value::Null));
         assert!(messages.contains("<kuku_memory_guidance>"), "{address}");
         assert!(body["messages"].as_array().unwrap().iter().any(|message| {
             message["content"]

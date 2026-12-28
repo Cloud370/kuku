@@ -1160,6 +1160,9 @@ pub struct AgentAssignment {
 pub struct AgentSnapshot {
     /// Stable session-local address.
     pub address: String,
+    /// Optional conversation title, independent of the address and Agent configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// Durable journal event identity of the Agent's creation.
     pub creation_event_id: u64,
     /// The agent's current local configuration.
@@ -1174,6 +1177,9 @@ pub struct AgentSnapshot {
     /// Incoming delegation being handled, including waits for a decision.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignment: Option<AgentAssignment>,
+    /// Bounded excerpt of the current assignment's original task, unchanged by steering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment_task: Option<String>,
     /// Outstanding request IDs and their recipients, until each result is admitted.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_delegations: std::collections::BTreeMap<String, String>,

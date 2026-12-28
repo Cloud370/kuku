@@ -102,6 +102,7 @@ async fn active_script(root: &Path) -> (Session, ScriptOwner) {
             Record::AgentCreated {
                 external_harness: false,
                 task: None,
+                title: None,
                 command_id: "create".into(),
                 fingerprint: String::new(),
                 address: "main".into(),
@@ -257,6 +258,7 @@ async fn reopening_settles_only_the_interrupted_script_before_its_first_approval
                 Record::AgentCreated {
                     external_harness: false,
                     task: None,
+                    title: None,
                     command_id: "fixture-agent".into(),
                     fingerprint: String::new(),
                     address: "main".into(),
@@ -413,6 +415,7 @@ async fn reopening_settles_an_unconfirmed_job_once_without_dispatch() {
                 Record::AgentCreated {
                     external_harness: false,
                     task: None,
+                    title: None,
                     command_id: "fixture-agent".into(),
                     fingerprint: String::new(),
                     address: "main".into(),
@@ -623,6 +626,7 @@ async fn unconfirmed_job_is_local_to_its_owner_and_review_survives_reopen() {
                     Record::AgentCreated {
                         external_harness: false,
                         task: None,
+                        title: None,
                         command_id: format!("create-{address}"),
                         fingerprint: String::new(),
                         address: address.into(),

@@ -633,6 +633,7 @@ mod retry_progress_tests {
     fn interrupted_agent() -> AgentSnapshot {
         AgentSnapshot {
             address: "main".into(),
+            title: None,
             creation_event_id: 1,
             config: AgentConfig::default(),
             active_config: None,
@@ -640,6 +641,7 @@ mod retry_progress_tests {
             pending_inputs: 0,
             running_jobs: 0,
             assignment: None,
+            assignment_task: None,
             pending_delegations: Default::default(),
             admitted_task: None,
             queued_task: None,
@@ -661,9 +663,34 @@ mod retry_progress_tests {
     }
 
     #[test]
+    fn agent_summary_uses_the_bound_model_until_configuration_takes_effect() {
+        let mut agent = interrupted_agent();
+        agent.admitted_task = Some("Latest user input".into());
+        agent.queued_task = Some("Next turn".into());
+        let summary = crate::wire::agent_summary(&agent);
+        for field in ["model", "title", "assignment_task"] {
+            assert_eq!(Some(&Value::Null), summary.get(field));
+        }
+
+        agent.config.model = Some("next".into());
+        agent.active_config = Some(AgentConfig {
+            model: Some("current".into()),
+            ..Default::default()
+        });
+        assert_eq!("current", crate::wire::agent_summary(&agent)["model"]);
+        agent.active_config = Some(AgentConfig::default());
+        assert!(crate::wire::agent_summary(&agent)["model"].is_null());
+        agent.active_config = None;
+        assert_eq!("next", crate::wire::agent_summary(&agent)["model"]);
+    }
+
+    #[test]
     fn agent_summaries_keep_distinct_requests_to_the_same_recipient() {
         let mut agent = interrupted_agent();
         agent.status = AgentStatus::Running;
+        agent.title = Some("Release review".into());
+        agent.assignment_task = Some("Review the plan".into());
+        agent.admitted_task = Some("Include tests".into());
         agent.assignment = Some(kuku::AgentAssignment {
             sender: "main".into(),
             request: "plan".into(),
@@ -676,7 +703,10 @@ mod retry_progress_tests {
             .insert("review-2".into(), "reviewer".into());
         let summary: kuku_client::AgentSummary =
             serde_json::from_value(crate::wire::agent_summary(&agent)).unwrap();
+        assert_eq!(summary.title, agent.title);
         assert_eq!(summary.assignment, agent.assignment);
+        assert_eq!(summary.assignment_task, agent.assignment_task);
+        assert_eq!(summary.admitted_task, agent.admitted_task);
         assert_eq!(summary.pending_delegations, agent.pending_delegations);
     }
 

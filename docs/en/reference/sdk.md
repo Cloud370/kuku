@@ -208,6 +208,8 @@ If the response was lost, check `reply_permission_receipt` first. Repeating a sa
 | `SessionOptions::with_harness(address, harness)` / `session.needs_harness(address)` | Supply a Harness at open or detect a missing one |
 | `Session::open_for_creation(options, &input, &config).await` | Claim an explicitly named Session for a first-send intent, or reopen that same claim after interrupted creation |
 | `create_agent(command_id, address, AgentConfig)` | Durable idempotent creation receipt |
+| `create_agent_with_title(command_id, address, config, title: Option<String>)` | Create an Agent with an optional conversation title |
+| `rename_agent(command_id, address, title: &str)` | Change only the title and return a durable receipt without waking the Agent |
 | `configure_agent(command_id, address, AgentConfig)` | Agent-local defaults for the next safe boundary |
 | `send(Input)` / `advance(address)` | Durable delivery and explicit activation |
 | `send_configured(Input, AgentConfig)` | Commit delivery and configuration together with a correlation that identifies the configuration intent |
@@ -240,6 +242,10 @@ If the response was lost, check `reply_permission_receipt` first. Repeating a sa
 | `interrupt_execution(command_id, address, execution_id, requester).await` | Interrupt the observed execution, then continue existing eligible queued inputs after successful cleanup; do not retry the interrupted Turn |
 | `Session::read_agents(events_path)` | Offline recovery snapshots without runtime resources |
 | `Session::read_view(events_path, address)` / `Session::read_receipt(events_path, command_id)` | Read the selected Agent view or command receipt from a closed Session |
+
+Read the conversation title from `AgentSnapshot.title`. Supply a nonblank single line of at most 120 Unicode characters without control characters. The title belongs to the Agent and survives configuration changes and reopens. To verify a creation receipt after a rename, call `create_agent_receipt_with_title(command_id, address, &config, title.as_deref())` with the original configuration and title. Retrying a committed command returns its receipt and leaves later renames intact.
+
+`AgentSnapshot.assignment_task` previews the active delegation until it ends. Later inputs can change `admitted_task` or `queued_task` independently. Use the address and the matching request or execution ID for control actions.
 
 Use `AgentSnapshot.questions` to find open requests. An embedded host schedules [question timers](../how-it-works/sessions.md#waiting-and-replies), including after reopen. Read deadlines again after extensions and pass Unix milliseconds from the host clock. A reply uses the original Agent and request ID.
 

@@ -710,7 +710,7 @@ async fn execute_inline(pending: &mut TurnState, call: &ToolCall) -> Result<Tool
     };
     Ok(ToolResultEnvelope::ok(
         "session operation committed",
-        serde_json::to_string(&value)?,
+        super::helpers::model_json(&value),
         value,
     ))
 }

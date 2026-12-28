@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::query::types::ToolCall;
+use crate::session::runtime::{MAX_AGENT_TITLE_CHARS, task_preview, validate_agent_title};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{
     Activation, AgentConfig, AgentSnapshot, AgentStatus, Error, Input, InputSource, InputTiming,
@@ -16,7 +17,7 @@ use super::{definition, values};
 pub(super) fn delegate_definition() -> ToolDefinition {
     definition(
         "delegate",
-        "Assign a task in one call. Omit `to` for a new Agent. Use `to` for follow-ups. Results resume you automatically. To wait, reply in plain text without calling tools.",
+        "Assign a task in one call. Omit `to` for a new Agent. Use the returned address in `to` for follow-ups. Results resume you automatically. To wait, reply in plain text without calling tools.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -24,6 +25,7 @@ pub(super) fn delegate_definition() -> ToolDefinition {
                 "task": {"type": "string", "minLength": 1, "description": "Goal, necessary context and constraints for the recipient."},
                 "to": {"type": "string", "minLength": 1, "description": "Existing Agent address. With to, supply only task and optional values."},
                 "values": values::handoff_schema(),
+                "title": {"type": "string", "minLength": 1, "maxLength": MAX_AGENT_TITLE_CHARS, "description": "Optional short, single-line conversation topic for a new Agent. Use the user's language and keep it useful across follow-ups."},
                 "name": {"type": "string", "minLength": 1, "description": "Optional new Agent address. Omit for an automatic name. An occupied name fails."},
                 "instructions": {"type": "string", "description": "Standing role or constraints for a new Agent."},
                 "tools": {"type": "array", "items": {"type":"string"}, "description":"Omit for the preset's tools or all available tools by default. An explicit list grants exactly those tools. [] allows a plain reply without tools."},
@@ -59,7 +61,7 @@ pub(super) fn message_definition() -> ToolDefinition {
 pub(super) fn list_definition() -> ToolDefinition {
     definition(
         "list_agents",
-        "List Agent addresses and current states in address order. Continue with after=next_after.",
+        "List Agent addresses, conversation titles, active delegation excerpts and current states in address order. Continue with after=next_after.",
         json!({"type":"object","properties":{
             "after":{"type":"string","minLength":1},
             "limit":{"type":"integer","minimum":1,"maximum":32,"default":32}
@@ -74,6 +76,7 @@ struct Delegation {
     to: Option<String>,
     #[serde(default)]
     values: Vec<OutputReference>,
+    title: Option<String>,
     name: Option<String>,
     instructions: Option<String>,
     tools: Option<Vec<String>>,
@@ -107,10 +110,14 @@ impl Delegation {
                 .any(|key| !matches!(key.as_str(), "task" | "to" | "values"))
             {
                 return Err(Error::InvalidArgument(
-                    "to reuses an existing Agent. Omit name and all creation settings.".into(),
+                    "to reuses an existing Agent. Omit title, name and all creation settings."
+                        .into(),
                 ));
             }
         } else {
+            if let Some(title) = &input.title {
+                validate_agent_title(title)?;
+            }
             if input
                 .name
                 .as_deref()
@@ -220,6 +227,7 @@ pub(super) fn delegate(
         (name, Some(config))
     };
     let created = create.is_some();
+    let delivered_task = task_preview(&input.task);
     let delivery = Input {
         source: InputSource::Delegation {
             agent: agent.into(),
@@ -229,19 +237,21 @@ pub(super) fn delegate(
         activation: Activation::Wake,
         ..Input::new(key, address, input.task)
     };
-    let receipt = session.delegate_from_tool(delivery, &input.values, turn, create)?;
-    let config = session.agent(&receipt.agent)?.config;
+    let receipt = session.delegate_from_tool(delivery, &input.values, turn, create, input.title)?;
+    let recipient = session.agent(&receipt.agent)?;
+    let mut summary = json!({
+        "agent": receipt.agent, "request": receipt.command_id,
+        "created": created, "result_delivery": "automatic", "task_preview": delivered_task,
+        "next": "Delivered. Do independent work or reply with a short progress sentence and no tools. Each result resumes you. Do not reassign, poll, sleep or use wait_job.",
+    });
+    add_state(&mut summary, &recipient);
+    let config = recipient.config;
     let workspace = session
         .workspace_for(&config)
         .to_string_lossy()
         .into_owned();
     let preset = config.preset.clone();
     let selection = session.selection_for_config(&receipt.agent, config).ok();
-    let mut summary = json!({
-        "agent": receipt.agent, "request": receipt.command_id,
-        "created": created, "result_delivery": "automatic",
-        "next": "Already assigned. Do independent work or reply with a short progress sentence and no tools. Each result resumes you. Do not reassign, poll, sleep or use wait_job.",
-    });
     let mut result = summary.clone();
     result["event_id"] = receipt.event_id.into();
     result["workspace"] = workspace.into();
@@ -283,7 +293,7 @@ pub(super) fn delegate(
     }
     Ok(ToolResultEnvelope::ok(
         "task delivered",
-        summary.to_string(),
+        crate::query::helpers::model_json(&summary),
         result,
     ))
 }
@@ -349,7 +359,22 @@ pub(super) fn list(session: &Session, args: &Value) -> Result<Value> {
 }
 
 fn listing(agent: &AgentSnapshot) -> Value {
-    let mut item = json!({"address": agent.address, "status": agent.status});
+    let mut item = json!({"address": agent.address});
+    add_state(&mut item, agent);
+    item
+}
+
+fn add_state(item: &mut Value, agent: &AgentSnapshot) {
+    item["status"] = json!(agent.status);
+    if let Some(title) = &agent.title {
+        item["title"] = json!(title);
+    }
+    if let Some(assignment) = &agent.assignment {
+        item["assignment"] = json!(assignment);
+        if let Some(task) = &agent.assignment_task {
+            item["assignment_task"] = json!(task);
+        }
+    }
     if agent.pending_inputs > 0 {
         item["pending_inputs"] = agent.pending_inputs.into();
     }
@@ -372,7 +397,6 @@ fn listing(agent: &AgentSnapshot) -> Value {
     } else if agent.status == AgentStatus::Idle && agent.last_output.is_some() {
         item["reply_available"] = true.into();
     }
-    item
 }
 
 #[cfg(test)]
@@ -419,11 +443,13 @@ mod tests {
         session
             .create_agent("reserved", "agent-9", AgentConfig::default())
             .unwrap();
-        let mut args =
-            json!({"task":"Review", "instructions":"", "tools":[], "preset":" ", "workspace":""});
+        let mut args = json!({
+            "task":"Review", "title":"模块复核", "instructions":"", "tools":[], "preset":" ", "workspace":""
+        });
         prepare_delegation(&session, "main", 9, workspace.path(), &mut args).unwrap();
         let prepared = Delegation::parse(&args).unwrap();
         assert_eq!(prepared.name.as_deref(), Some("agent-9-2"));
+        assert_eq!(prepared.title.as_deref(), Some("模块复核"));
         assert_eq!(prepared.instructions.as_deref(), Some(""));
         assert_eq!(prepared.tools, Some(Vec::new()));
         assert_eq!(prepared.preset, None);
@@ -479,6 +505,11 @@ mod tests {
                 .unwrap();
         assert_eq!(input.to.as_deref(), Some("reviewer"));
         for invalid in [
+            json!({"to":"reviewer","task":"Review","title":"A new topic"}),
+            json!({"to":"reviewer","task":"Review","title":null}),
+            json!({"name":"reviewer","task":"Review","title":" "}),
+            json!({"name":"reviewer","task":"Review","title":"one\ntwo"}),
+            json!({"name":"reviewer","task":"Review","title":"查".repeat(MAX_AGENT_TITLE_CHARS + 1)}),
             json!({"name":"worker","to":"reviewer","task":"Review"}),
             json!({"to":"reviewer","task":"Review","tools":[]}),
             json!({"to":"reviewer","task":"Review","preset":""}),

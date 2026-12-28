@@ -1446,6 +1446,25 @@ async fn queue_second_review(
         .unwrap();
     let other = next_call(calls).await;
     let other_turn = other.request.turn;
+    // Delivery can queue behind an older assignment. Report both requests separately.
+    let events = session.events(0, 512).unwrap();
+    let receipt = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::ToolResult {
+                turn,
+                structured: Some(data),
+                ..
+            } if *turn == other_turn => Some(data),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(receipt["task_preview"], "second independent review");
+    assert_eq!(receipt["status"], "waiting");
+    assert_eq!(receipt["needs_reply"], true);
+    assert_eq!(receipt["assignment_task"], "read the report");
+    assert_eq!(receipt["assignment"]["sender"], "worker");
+    assert_ne!(receipt["assignment"]["request"], receipt["request"]);
     other
         .response
         .send(Reply::Text("waiting for second report"))

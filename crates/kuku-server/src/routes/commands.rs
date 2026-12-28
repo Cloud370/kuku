@@ -133,7 +133,7 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
                 return super::workspaces::resolve_workspace(prompts_dir).map(Some);
             }
         }
-        Command::Configure { config } | Command::CreateAgent { config } => {
+        Command::Configure { config } | Command::CreateAgent { config, .. } => {
             validate_agent_workspace(workspace, config)?;
         }
         Command::ReplaceQueued {
@@ -153,7 +153,8 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
                 ));
             }
         }
-        Command::ReplyQuestion { .. }
+        Command::RenameAgent { .. }
+        | Command::ReplyQuestion { .. }
         | Command::ExtendQuestion { .. }
         | Command::ReplyPermission { .. }
         | Command::Withdraw { .. }

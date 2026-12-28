@@ -42,7 +42,7 @@ Check `outcome_unknown`, `cleanup_incomplete` and `output_persistence_failed` se
 | Kind | What it records |
 |---|---|
 | `session.created` | Session identity, creation time and initial default model. |
-| `runtime.operation` | `record.operation` names a Session state change. For example, `agent_created` or `execution_started` can carry `external_harness: true`. See [Session records](../../../crates/kuku/src/session/runtime/record.rs). |
+| `runtime.operation` | `record.operation` names a Session state change. `agent_created` can include a conversation `title`. `agent_renamed` records the address and new title. `agent_created` or `execution_started` can carry `external_harness: true`. See [Session records](../../../crates/kuku/src/session/runtime/record.rs). |
 | `turn.started`, `message.user` | A new Turn and individual admitted messages with [trusted sources](#input-sources). These also exist for Turns without a model request. |
 | `turn.interrupted`, `turn.cancelled` | Interruption reason and optional bounded `partial_reply`, or cancellation with `stop_source` and an optional `stop_event_id`. |
 | `runtime.skill_catalog`, `context.skills` | Each new [Skill snapshot](skill-format.md#runtime-snapshotting) is split into `data` chunks numbered by `part` from zero. The following `context.skills` associates `catalog_id` with a Turn. Later Turns can reference it without repeating the chunks. |
