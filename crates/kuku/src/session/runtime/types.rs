@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, ProviderFormat};
-use crate::execution::{CommandExecutionFacts, CommandTermination};
+use crate::execution::{CommandExecutionFacts, CommandTermination, OutputReference};
 use crate::permission::{PermissionMode, ToolAuthorizer, TrustedLocal};
 use crate::tool::ToolResultEnvelope;
 use crate::{Error, Result};
@@ -136,6 +136,18 @@ pub struct JobResult {
 }
 
 impl JobResult {
+    pub(crate) fn output_references(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, OutputReference)> {
+        ["output_ref", "console_output_ref"]
+            .into_iter()
+            .filter_map(|key| {
+                let reference =
+                    OutputReference::deserialize(self.structured.as_ref()?.get(key)?).ok()?;
+                (reference.bytes != 0).then_some((key, reference))
+            })
+    }
+
     pub(super) fn output_id(&self) -> Option<&str> {
         self.structured.as_ref().and_then(|value| {
             value["output_ref"]["id"]

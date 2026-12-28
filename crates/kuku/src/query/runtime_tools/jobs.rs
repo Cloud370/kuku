@@ -104,8 +104,17 @@ pub(in crate::query) async fn control(
         let model_content = observation.model_content.ok_or_else(missing)?;
         let result = job.result.as_mut().ok_or_else(missing)?;
         let truncated = result.truncated;
-        result.structured = None;
-        job.command=None;
+        // This control consumes the automatic delivery. Keep its attachments,
+        // without copying the returned value or the script's action history.
+        let mut retained = json!({});
+        let mut outputs = Vec::new();
+        for (key, reference) in result.output_references() {
+            retained[key] = json!(reference);
+            outputs.push(reference);
+        }
+        result.structured = (!outputs.is_empty()).then_some(retained);
+        let model_content = crate::context::replay::input_model_text(&model_content, &outputs);
+        job.command = None;
         let mut value = serde_json::to_value(&job)?;
         value["kind"] = json!(control.result_kind());
         let mut envelope = ToolResultEnvelope::ok(job.summary, model_content, value);

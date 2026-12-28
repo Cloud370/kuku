@@ -877,7 +877,17 @@ async fn failed_job_delivery_keeps_the_retained_output_id_when_truncated() {
         .find(|text| text.starts_with("<kuku_job_result id="))
         .expect("model should receive the Job delivery");
     assert!(delivery.contains("Job preview truncated."));
-    assert!(delivery.contains(&format!("Output: {output_id} ")));
+    let (_, refs) = delivery.split_once("<kuku_output_refs>").unwrap();
+    let (refs, _) = refs.split_once("</kuku_output_refs>").unwrap();
+    let refs: Vec<kuku::OutputReference> = serde_json::from_str(refs).unwrap();
+    assert_eq!(
+        refs,
+        vec![kuku::OutputReference {
+            id: output_id,
+            offset: 0,
+            bytes: stdout.len() as u64,
+        }]
+    );
     assert!(delivery.contains(&format!("Job {id} (run_command): Failed. command exited 7")));
     assert_eq!(1, delivery.matches("command exited 7").count());
     session.close().await.unwrap();
@@ -1449,7 +1459,7 @@ async fn script_console_can_be_read_incrementally_across_job_promotion_and_reope
         };
         let code = format!(
             r#"{before}console.log("phase one"); await tools.run_command({command});
-console.log("phase two"); return {{count:2}};"#
+console.log("phase two"); return {{count:2,output_ref:{{id:"invented",offset:0,bytes:7}}}};"#
         );
         let (_start, _finish) = model_fixture(&server, route, "run_js", json!({"code":code})).await;
         let session = fixture.open().await;
@@ -1472,7 +1482,16 @@ console.log("phase two"); return {{count:2}};"#
             WorkspaceScriptFacts::from_structured(&terminal.result.unwrap().structured.unwrap())
                 .unwrap();
         assert_eq!(2, facts.value["count"]);
-        assert_eq!(id, facts.console_output_ref.unwrap().id);
+        let console = facts.console_output_ref.unwrap();
+        assert_eq!(id, console.id);
+        let message = committed(&mut observer, |payload| matches!(
+            payload,
+            EventPayload::MessageUser { source: kuku::InputSource::Job(source), .. } if source == job
+        )).await;
+        let EventPayload::MessageUser { delivery, .. } = message.payload else {
+            unreachable!()
+        };
+        assert_eq!(delivery.values, [console]);
         let mut options = fixture.options.clone();
         options.session_id = Some(session.id().into());
         session.close().await.unwrap();

@@ -24,6 +24,7 @@ return {{proof:"file checks completed"}};"#,
     );
     let large_return = format!(
         r#"const command = await tools.run_command({command});
+console.log("late console diagnostic");
 return (await command.stdout.text()).repeat(2000);"#,
     );
     let mut expiring = command_args(true);
@@ -131,7 +132,8 @@ return (await command.stdout.text()).repeat(2000);"#,
         else {
             panic!("expected a Job control receipt");
         };
-        assert_eq!(proof, model_content);
+        assert!(model_content.starts_with(proof));
+        let proof = model_content.as_str();
         let source = match status {
             JobStatus::Cancelled => Some("agent"),
             JobStatus::TimedOut => Some("timeout"),
@@ -150,7 +152,7 @@ return (await command.stdout.text()).repeat(2000);"#,
             "{proof}"
         );
         assert!(proof.len() < 2048);
-        assert!(receipt["result"]["structured"].is_null());
+        assert!(receipt["result"]["structured"].get("actions").is_none());
         let observed = session.job(AGENT, "job-1").unwrap();
         assert_eq!(status, observed.status);
         let full_result = observed.result.unwrap().structured.unwrap();
@@ -158,6 +160,13 @@ return (await command.stdout.text()).repeat(2000);"#,
             let script = WorkspaceScriptFacts::from_structured(&full_result).unwrap();
             if let Some(output) = script.output_ref {
                 assert_eq!(1, script.actions.len());
+                let console = script.console_output_ref.unwrap();
+                assert_ne!(console.id, output.id);
+                assert!(proof.contains(&console.id), "{proof}");
+                assert_eq!(proof.matches("<kuku_output_refs>").count(), 1);
+                for key in ["output_ref", "console_output_ref"] {
+                    assert_eq!(receipt["result"]["structured"][key], full_result[key]);
+                }
                 assert!(proof.contains(&output.id), "{proof}");
                 assert!(output.bytes > PREPARED_LIMIT as u64);
                 Some(output)

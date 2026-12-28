@@ -16,32 +16,16 @@ pub(crate) fn append_recovery_evidence(
     actions: &[WorkspaceScriptActionFacts],
     can_read_output: bool,
 ) {
-    let mut rows = Vec::with_capacity(MAX_RECOVERY_ROWS);
-    let mut remaining = MAX_RECOVERY_ROW_BYTES;
-    let mut omitted = 0;
-    let mut has_output = false;
-    for action in actions.iter().rev() {
-        let Some(row) = recovery_row(action) else {
-            continue;
-        };
-        if rows.len() == MAX_RECOVERY_ROWS {
-            omitted += 1;
-            continue;
-        }
-        match bounded_json(&row, remaining.saturating_sub(1)) {
-            Ok(bytes) => {
-                remaining -= bytes.len() + 1;
-                has_output |= row.get("output_ref").is_some();
-                rows.push(bytes);
-            }
-            Err(_) => omitted += 1,
-        }
-    }
+    let recent = actions
+        .iter()
+        .rev()
+        .filter_map(|action| recovery_row(&action.id, &action.tool, action.status, &action.result));
+    let (rows, omitted) = select_rows(recent);
     if !rows.is_empty() {
         content.push_str("\nObserved host results (action IDs follow request order):");
-        for bytes in rows.iter().rev() {
+        for row in &rows {
             content.push('\n');
-            content.push_str(std::str::from_utf8(bytes).expect("JSON is UTF-8"));
+            content.push_str(&row.to_string());
         }
     }
     if omitted != 0 {
@@ -49,21 +33,62 @@ pub(crate) fn append_recovery_evidence(
             "\nAdditional observed results omitted: {omitted}."
         ));
     }
-    if can_read_output && has_output {
+    if can_read_output && rows.iter().any(|row| row.get("output_ref").is_some()) {
         content.push_str(
             "\nInspect retained bytes with read_output({id, offset, limit}) using output_ref.",
         );
     }
 }
 
-fn recovery_row(action: &WorkspaceScriptActionFacts) -> Option<Value> {
+/// Apply the same row and byte budgets when projecting recorded host actions.
+/// Borrow each result in place. Never parse the script's return value or summary.
+pub(crate) fn project_recovery_evidence(actions: &mut [Value]) -> Option<Vec<Value>> {
+    let recent = actions.iter_mut().rev().filter_map(|action| {
+        let tool = ScriptOperation::deserialize(action.get_mut("tool")?.take()).ok()?;
+        recovery_row(
+            action["id"].as_str()?,
+            &tool,
+            WorkspaceScriptActionStatus::deserialize(&action["status"]).ok()?,
+            &action["result"],
+        )
+    });
+    let (rows, _) = select_rows(recent);
+    (!rows.is_empty()).then_some(rows)
+}
+
+fn select_rows(recent: impl Iterator<Item = Value>) -> (Vec<Value>, usize) {
+    let mut rows = Vec::new();
+    let mut remaining = MAX_RECOVERY_ROW_BYTES;
+    let mut omitted = 0;
+    for row in recent {
+        if rows.len() == MAX_RECOVERY_ROWS {
+            omitted += 1;
+            continue;
+        }
+        match bounded_json(&row, remaining.saturating_sub(1)) {
+            Ok(bytes) => {
+                remaining -= bytes.len() + 1;
+                rows.push(row);
+            }
+            Err(_) => omitted += 1,
+        }
+    }
+    rows.reverse();
+    (rows, omitted)
+}
+
+fn recovery_row(
+    id: &str,
+    tool: &ScriptOperation,
+    status: WorkspaceScriptActionStatus,
+    facts: &Value,
+) -> Option<Value> {
     use ScriptOperation as Op;
-    let ok = action.status == WorkspaceScriptActionStatus::Ok;
-    let mut row = json!({"action":action.id, "tool":action.tool});
-    let facts = &action.result;
-    match &action.tool {
+    let ok = status == WorkspaceScriptActionStatus::Ok;
+    let mut row = Value::Null;
+    match tool {
         Op::External(_) => {
-            row["status"] = json!(action.status);
+            row["status"] = json!(status);
             if let Some(reference) = output_reference(&facts["output_ref"]) {
                 row["output_ref"] = json!(reference);
                 row["capture_complete"] = facts["capture_complete"].clone();
@@ -102,6 +127,8 @@ fn recovery_row(action: &WorkspaceScriptActionFacts) -> Option<Value> {
         | Op::CreateOutput
         | Op::AppendOutput => return None,
     }
+    row["action"] = id.into();
+    row["tool"] = json!(tool);
     Some(row)
 }
 
@@ -199,12 +226,15 @@ mod tests {
         ];
         let mut content = "script failed".to_owned();
         append_recovery_evidence(&mut content, &actions, false);
+        let mut stored = serde_json::to_value(&actions).unwrap();
+        let projected = super::project_recovery_evidence(stored.as_array_mut().unwrap()).unwrap();
         let decoded: Vec<Value> = content
             .lines()
             .filter(|line| line.starts_with('{'))
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(4, decoded.len(), "{content}");
+        assert_eq!(decoded, projected);
         assert_eq!("prior.txt", decoded[0]["path"]);
         assert_eq!("output\n\u{1b}.txt", decoded[1]["path"]);
         assert_eq!("published_unconfirmed", decoded[2]["commit_state"]);

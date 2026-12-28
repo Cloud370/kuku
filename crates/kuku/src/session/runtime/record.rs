@@ -1251,7 +1251,11 @@ impl State {
                     let owner = self.agent_mut(&agent)?;
                     owner.snapshot.job_cleanup_reviews.push(job_id);
                 }
-                self.deliver(event_id, ts, String::new(), *delivery, Vec::new())?;
+                let outputs = result
+                    .output_references()
+                    .map(|(_, reference)| reference)
+                    .collect();
+                self.deliver(event_id, ts, String::new(), *delivery, outputs)?;
             }
             Record::JobOutputPublished {
                 agent,
@@ -1521,7 +1525,10 @@ impl State {
                 retained.staged = false;
             }
         }
-        self.values.grant(&input.target, &values);
+        // Jobs return their owner's own captures. A grant would pin them forever.
+        if !matches!(input.source, InputSource::Job(_)) {
+            self.values.grant(&input.target, &values);
+        }
         let agent = self.agent_mut(&input.target)?;
         let delivery = QueuedDelivery {
             queued_at: event_id,

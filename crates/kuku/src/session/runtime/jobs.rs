@@ -875,13 +875,6 @@ impl Session {
             text.push('\n');
             text.push_str(body);
         }
-        if let Some(console) = result
-            .structured
-            .as_ref()
-            .and_then(|value| value["console_output_ref"]["id"].as_str())
-        {
-            text.push_str(&format!("\nConsole output: {console}"));
-        }
         let limit = self
             .inner
             .options
@@ -890,11 +883,7 @@ impl Session {
             .min(self.inner.options.limits.max_preview_bytes);
         if text.len() > limit {
             result.truncated = true;
-            let mut suffix = "\n\nJob preview truncated.".to_string();
-            if let Some(id) = result.output_id() {
-                suffix.push_str(&format!("\nOutput: {id} (read more with read_output)."));
-            }
-            let suffix = bounded(&suffix, limit);
+            let suffix = bounded("\n\nJob preview truncated.", limit);
             text.truncate(text.floor_char_boundary(limit - suffix.len()));
             text.push_str(suffix);
         }

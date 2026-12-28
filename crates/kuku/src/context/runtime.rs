@@ -888,10 +888,7 @@ fn project_source(mut event: StoredEvent, agent: &str) -> Option<StoredEvent> {
         *partial_reply = None;
     }
     if let EventPayload::ToolResult { structured, .. } = &mut event.payload {
-        *structured = structured
-            .as_ref()
-            .and_then(crate::execution::ModelImage::from_tool_result)
-            .map(|image| image.model_facts());
+        *structured = structured.take().and_then(evidence::project_result);
     }
     Some(event)
 }

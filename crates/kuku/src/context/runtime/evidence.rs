@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::replay::render_input;
@@ -64,14 +65,16 @@ pub(crate) fn budget_new_evidence(
     // Reserve each receipt first. A JSON document can use its share in full or
     // return it to the pool. Split the remainder evenly, keeping small texts whole.
     let mut remaining = limit;
+    let per_result = limit / results.len();
     let mut views = Vec::new();
     for result in results {
         let bytes = result.bytes();
-        let view = result.view(if tool_count == 1 {
+        let budget = if tool_count == 1 {
             Budget::SingleTool
         } else {
             Budget::Batch
-        });
+        };
+        let view = result.view(budget, per_result);
         let removable = view.as_ref().map_or(0, View::removable);
         remaining = remaining.saturating_sub(bytes - removable);
         if let Some(view) = view.filter(|_| removable != 0) {
@@ -126,6 +129,7 @@ impl SelectionReceipts {
                 status,
                 summary,
                 model_content,
+                structured,
                 truncated,
                 ..
             } => {
@@ -147,6 +151,7 @@ impl SelectionReceipts {
                     id: tool_call_id,
                     status,
                     summary,
+                    fields: structured.as_ref(),
                     text: model_content,
                     truncated,
                 }
@@ -202,7 +207,6 @@ impl<'a> ToolCalls<'a> {
         turn: u64,
         result: &mut ToolResult,
         limit: usize,
-        shorten_text: impl FnOnce(&mut String, usize, &str) -> bool,
     ) -> bool {
         let first = !self.paired;
         let name = self.name(result);
@@ -214,19 +218,18 @@ impl<'a> ToolCalls<'a> {
         } else {
             Budget::Batch
         };
-        let Some(view) = Evidence::tool(turn, name, result).view(budget) else {
+        let Some(view) = Evidence::tool(turn, name, result).view(budget, limit) else {
             return false;
         };
-        if view.json {
-            if view.removable() == 0 {
-                return false;
-            }
-            view.shorten(0);
-            return true;
+        // Rebuild the same minimum from projected facts. An existing receipt
+        // has nothing left to remove, even below the smallest request limit.
+        let removable = view.removable();
+        if removable == 0 {
+            return false;
         }
-        let changed = shorten_text(view.text, limit, view.id);
-        result.truncated |= changed;
-        changed
+        let share = limit.saturating_sub(view.text.len() - removable);
+        view.shorten(share);
+        true
     }
 }
 
@@ -243,6 +246,7 @@ enum Evidence<'a> {
         id: &'a str,
         status: &'a str,
         summary: &'a str,
+        fields: Option<&'a Value>,
         text: &'a mut String,
         truncated: &'a mut bool,
     },
@@ -264,13 +268,14 @@ impl<'a> Evidence<'a> {
             id: &result.tool_call_id,
             status: &result.status,
             summary: &result.summary,
+            fields: result.structured.as_ref(),
             text: &mut result.model_content,
             truncated: &mut result.truncated,
         }
     }
 
     fn keep_receipt(self, budget: Budget) {
-        if let Some(view) = self.view(budget)
+        if let Some(view) = self.view(budget, 0)
             && view.removable() != 0
         {
             view.shorten(0);
@@ -283,7 +288,7 @@ impl<'a> Evidence<'a> {
         }
     }
 
-    fn view(self, budget: Budget) -> Option<View<'a>> {
+    fn view(self, budget: Budget, share: usize) -> Option<View<'a>> {
         match self {
             Self::Tool {
                 turn,
@@ -291,28 +296,20 @@ impl<'a> Evidence<'a> {
                 id,
                 status,
                 summary,
+                fields,
                 text,
                 truncated,
             } => {
                 let summary = &summary[..summary.floor_char_boundary(192)];
-                let end = if matches!(name, "read_file" | "search_text" | "find_files") {
-                    text.len()
-                } else {
-                    receipt_start(text)
-                };
-                let body = &text[..end];
-                let (start, notice, json) = if let Some(value) = json_body(body) {
-                    // A second request-limit pass must not wrap an existing
-                    // receipt and discard its original continuation fields.
+                let fields = fields.filter(|value| value["kind"] != "image_view");
+                let end = text.len();
+                let (start, notice, json) = if starts_with_json(text) {
                     let source = json!({"kind":"tool.result","turn":turn,"tool_call_id":id});
-                    if *truncated && value["batch_truncated"] == true && value["source"] == source {
-                        return None;
-                    }
-                    let tools = value["tools"]
-                        .as_array()
-                        .filter(|_| name == "tool_search" && status == "ok");
+                    let names = fields
+                        .filter(|_| name == "tool_search" && status == "ok")
+                        .and_then(|fields| fields["names"].as_array());
                     if matches!(budget, Budget::SingleTool)
-                        && tools.is_some_and(|tools| tools.len() == 1)
+                        && names.is_some_and(|names| names.len() == 1)
                     {
                         // One bounded definition is the recovery path for a
                         // shortened directory page. A partial schema is unusable.
@@ -320,14 +317,10 @@ impl<'a> Evidence<'a> {
                     }
                     let mut notice = json!({
                         "batch_truncated":true, "status":status, "summary":summary,
-                        "source":source,"fields":json_fields(&value),
+                        "source":source,"fields":fields,
                     });
-                    if let Some(tools) = tools {
-                        let names: Vec<_> = tools
-                            .iter()
-                            .filter_map(|tool| tool["name"].as_str())
-                            .collect();
-                        if matches!(budget, Budget::SingleToolRequest) && tools.len() == 1 {
+                    if let Some(names) = names {
+                        if matches!(budget, Budget::SingleToolRequest) && names.len() == 1 {
                             notice["notice"] = json!(
                                 "The complete input_schema did not fit the model request limit. Do not guess tool arguments."
                             );
@@ -338,13 +331,16 @@ impl<'a> Evidence<'a> {
                             notice["retry"] =
                                 json!({"tool":"tool_search","args":{"names":[first],"limit":1}});
                         }
-                        notice["fields"]["names"] = json!(names);
-                    } else if matches!(name, "read_output" | "search_output") {
+                    } else if name == "search_output" {
+                        notice["notice"] = json!(
+                            "Repeat search_output with the same text, stream and offset and a smaller match limit to recover omitted hits."
+                        );
+                    } else if name == "read_output" {
                         notice["notice"] = json!(
                             "Use read_output with output_id as id, offset and a smaller limit for omitted bytes. Locate the receipt via query_session by tool_call_id."
                         );
                     }
-                    (0, notice.to_string(), true)
+                    (0, receipt_text(notice, share), true)
                 } else {
                     let mut notice = format!(
                         "\n[Batch preview truncated. {status}. Session tool.result turn {turn}, tool_call_id {id:?}."
@@ -352,23 +348,32 @@ impl<'a> Evidence<'a> {
                     if name == "read_file" && status == "ok" {
                         notice
                             .push_str(" Check omitted lines with read_file start_line and limit.");
-                    } else if !summary.is_empty() && !body.starts_with(summary) {
+                    } else if !summary.is_empty() && !text.starts_with(summary) {
                         notice.push_str(&format!(" Source summary: {summary}"));
                     }
                     notice.push(']');
                     let start = if matches!(name, "write_file" | "edit_file" | "remove_file")
                         && status == "ok"
                     {
-                        body.lines().next().map_or(0, str::len)
+                        text.lines().next().map_or(0, str::len)
                     } else if status != "ok"
                         || matches!(name, "wait_job" | "cancel_job" | "run_command")
                     {
-                        body.floor_char_boundary(192)
-                    } else if body.starts_with(summary) {
+                        text.floor_char_boundary(192)
+                    } else if text.starts_with(summary) {
                         summary.len()
                     } else {
                         0
                     };
+                    if let Some(fields) = fields {
+                        notice.push('\n');
+                        if fields.get("observed").is_some() {
+                            let available = share.saturating_sub(start + notice.len());
+                            notice.push_str(&receipt_text(fields.clone(), available));
+                        } else {
+                            notice.push_str(&fields.to_string());
+                        }
+                    }
                     (start, notice, false)
                 };
                 Some(View {
@@ -397,28 +402,12 @@ impl<'a> Evidence<'a> {
                     None => ("", ""),
                 };
                 let body = text.strip_prefix(prefix)?.strip_suffix(suffix)?;
-                let end = if source.is_job_delivery() {
-                    receipt_start(body)
-                } else {
-                    body.len()
-                };
-                let fields = json_body(raw.unwrap_or(body)).map(|value| json_fields(&value));
-                let json = fields.is_some();
-                let start = if let Some(fields) = fields {
-                    let receipt = json!({
-                        "batch_truncated":true, "source":{"kind":"message.user","event":event},
-                        "fields":fields
+                let json = starts_with_json(raw.unwrap_or(body));
+                let start = if json {
+                    notice = json!({
+                        "batch_truncated":true, "source":{"kind":"message.user","event":event}
                     })
                     .to_string();
-                    notice = if raw.is_some() {
-                        let rendered = render_input(&receipt, source, Some(delivery));
-                        rendered
-                            .strip_prefix(prefix)?
-                            .strip_suffix(suffix)?
-                            .to_owned()
-                    } else {
-                        receipt
-                    };
                     0
                 } else if matches!(
                     source,
@@ -429,13 +418,14 @@ impl<'a> Evidence<'a> {
                 ) {
                     0
                 } else {
-                    body[..end].floor_char_boundary(192)
+                    body.floor_char_boundary(192)
                 };
+                let end = prefix.len() + body.len();
                 Some(View {
                     id: &delivery.command_id,
                     text,
                     truncated: None,
-                    range: prefix.len() + start..prefix.len() + end,
+                    range: prefix.len() + start..end,
                     notice,
                     json,
                 })
@@ -444,76 +434,136 @@ impl<'a> Evidence<'a> {
     }
 }
 
-// Preserve the whole bounded output trailer or script recovery rows, including
-// capture warnings and any observed file changes following an execution error.
-fn receipt_start(text: &str) -> usize {
-    let start = text.ceil_char_boundary(text.len().saturating_sub(2048));
-    [
-        "\nOutput: ",
-        "\nConsole output: ",
-        "\nHost action results observed: ",
-    ]
-    .into_iter()
-    .filter_map(|marker| text[start..].rfind(marker))
-    .map(|index| start + index)
-    .min()
-    .unwrap_or(text.len())
-}
-
-// Keep small continuation and outcome fields intact. A partial JSON document
-// must never masquerade as a usable result or an entire output page.
-fn json_body(body: &str) -> Option<Value> {
-    if !body.trim_start().starts_with(['{', '[', '"']) {
-        return None;
-    }
-    serde_json::from_str(body).ok()
-}
-
-fn json_fields(value: &Value) -> Value {
-    let mut fields = json!({});
-    let mut remaining = 512usize;
-    for key in [
-        "output_ref",
-        "output_id",
-        "reference",
-        "job_id",
-        "request",
-        "agent",
-        "created",
-        "commit_state",
-        "path",
-        "status",
-        "exit_code",
-        "stop_source",
-        "cleanup_incomplete",
-        "outcome_unknown",
-        "offset",
-        "next_offset",
-        "next_before",
-        "next_after",
-        "total_bytes",
-        "total_count",
-        "has_more",
-        "complete",
-        "capture_complete",
-        "capture_truncated",
-        "lossy_utf8",
-        "scan_complete",
-        "name",
-        "error",
-        "reason",
-        "reason_code",
-        "message",
-    ] {
-        if let Some(field) = value.get(key)
-            && let Ok(encoded) =
-                crate::util::json::write_bounded_json(field, remaining.min(256), Vec::new())
-        {
-            remaining -= encoded.len();
-            fields[key] = field.clone();
+// At most four SDK-owned action rows, newest last. Never let a recovery
+// detail prevent a larger return value from being replaced by its receipt.
+fn receipt_text(mut value: Value, limit: usize) -> String {
+    loop {
+        let text = value.to_string();
+        if text.len() <= limit {
+            return text;
+        }
+        let fields = if value.get("fields").is_some() {
+            &mut value["fields"]
+        } else {
+            &mut value
+        };
+        let Some(rows) = fields.get_mut("observed").and_then(Value::as_array_mut) else {
+            return text;
+        };
+        if rows.len() > 1 {
+            rows.remove(0);
+        } else {
+            fields.as_object_mut().unwrap().remove("observed");
         }
     }
-    fields
+}
+
+// Keep a JSON document whole even when a host preview adds a text trailer.
+// Only detect its representation. No receipt data comes from these bytes.
+fn starts_with_json(body: &str) -> bool {
+    body.trim_start().starts_with(['{', '[', '"'])
+        && serde::de::IgnoredAny::deserialize(&mut serde_json::Deserializer::from_str(body)).is_ok()
+}
+
+// Project the SDK-owned envelope once, before selection. The compact facts
+// follow the result through replay and further request reductions. File text,
+// returned JS values, adapter data and full schemas stay in the source event.
+pub(super) fn project_result(mut result: Value) -> Option<Value> {
+    let mut fields = json!({});
+    let keys: &[&str] = match result["kind"].as_str() {
+        Some("image_view") => {
+            return crate::execution::ModelImage::from_tool_result(&result)
+                .map(|image| image.model_facts());
+        }
+        Some("file_content") if result["has_more"] == true => {
+            &["start_line", "end_line", "next_start_line", "has_more"]
+        }
+        Some("file_content" | "file_tail") => return None,
+        Some("file_list") => {
+            // find_files takes this cursor from its bounded visible page.
+            // A path can exceed the size limit for ordinary scalar fields.
+            if let Some(after) = result.get_mut("next_after").filter(|v| v.is_string()) {
+                fields["next_after"] = after.take();
+            }
+            &["has_more", "scan_complete"]
+        }
+        Some("file_write" | "file_edit" | "file_remove") => &["commit_state", "path", "created"],
+        Some("workspace_script_result") => {
+            if let Some(actions) = result.get_mut("actions").and_then(Value::as_array_mut)
+                && let Some(recovery) = crate::tool::run_js::project_recovery_evidence(actions)
+            {
+                fields["observed"] = recovery.into();
+            }
+            &[
+                "output_ref",
+                "console_output_ref",
+                "console_capture_truncated",
+            ]
+        }
+        Some("command_result" | "host_tool_result" | "fetch_url") => &[
+            "output_ref",
+            "exit_code",
+            "capture_complete",
+            "quota_truncated",
+            "lossy_utf8",
+            "outcome_unknown",
+        ],
+        Some("job" | "job_wait_result" | "job_cancel_result") => {
+            if let Some(references) = result["result"]["structured"].as_object() {
+                for key in ["output_ref", "console_output_ref"] {
+                    if let Some(reference) = references.get(key) {
+                        fields[key] = reference.clone();
+                    }
+                }
+            }
+            &["job_id", "id", "status", "output_id"]
+        }
+        _ if result["has_more"].is_boolean() => {
+            if let Some(tools) = result["tools"].as_array() {
+                fields["names"] = tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+            &[
+                "output_id",
+                "offset",
+                "next_offset",
+                "next_before",
+                "next_after",
+                "total_bytes",
+                "total_count",
+                "has_more",
+                "complete",
+                "capture_complete",
+                "capture_truncated",
+                "lossy_utf8",
+                "scan_complete",
+            ]
+        }
+        _ => &[
+            "reference",
+            "request",
+            "agent",
+            "created",
+            "status",
+            "name",
+            "reason_code",
+        ],
+    };
+    for key in keys
+        .iter()
+        .copied()
+        .chain(["stop_source", "cleanup_incomplete"])
+    {
+        if let Some(field) = result.get_mut(key)
+            && crate::util::json::write_bounded_json(field, 256, std::io::sink()).is_ok()
+        {
+            fields[key] = field.take();
+        }
+    }
+    (!fields.as_object()?.is_empty()).then_some(fields)
 }
 
 struct View<'a> {
@@ -563,8 +613,7 @@ fn only_a_single_discovery_result_can_exceed_the_batch_budget_for_one_schema() {
     let page = json!({
         "tools":[{"name":"inspect","input_schema":{"description":"x".repeat(8192)}}],
         "total_count":2,"has_more":true,"next_offset":1
-    })
-    .to_string();
+    });
     let call = |id: &str| {
         MessageBlock::ToolUse(ToolUse {
             id: id.into(),
@@ -577,8 +626,8 @@ fn only_a_single_discovery_result_can_exceed_the_batch_budget_for_one_schema() {
             tool_call_id: id.into(),
             status: "ok".into(),
             summary: "2 tools found".into(),
-            model_content: page.clone(),
-            structured: None,
+            model_content: page.to_string(),
+            structured: project_result(page.clone()),
             truncated: false,
         })
     };
@@ -597,6 +646,17 @@ fn only_a_single_discovery_result_can_exceed_the_batch_budget_for_one_schema() {
         },
     ];
     let cursor = ContextCursor::default();
+    let mut imitation = messages.clone();
+    let MessageBlock::ToolResult(imitation_result) = &mut imitation[1].message.blocks[0] else {
+        unreachable!()
+    };
+    imitation_result.structured = None;
+    budget_new_evidence(&mut imitation, &cursor, 1024);
+    assert!(
+        !serde_json::to_string(&imitation[1].message)
+            .unwrap()
+            .contains("inspect")
+    );
     budget_new_evidence(&mut messages, &cursor, 1024);
     assert_eq!(messages[1].message.blocks[0], result("first"));
     let [response, results] = &mut messages;
@@ -604,8 +664,7 @@ fn only_a_single_discovery_result_can_exceed_the_batch_budget_for_one_schema() {
         unreachable!()
     };
     let hard_limit = |result: &mut ToolResult| {
-        ToolCalls::new(&response.message.blocks)
-            .limit_result(3, result, 256, |_, _, _| panic!("JSON was split"))
+        ToolCalls::new(&response.message.blocks).limit_result(3, result, 256)
     };
     assert!(hard_limit(&mut single));
     let receipt: Value = serde_json::from_str(&single.model_content).unwrap();
@@ -635,6 +694,190 @@ fn only_a_single_discovery_result_can_exceed_the_batch_budget_for_one_schema() {
             receipt["retry"],
             json!({"tool":"tool_search","args":{"names":["inspect"],"limit":1}})
         );
+    }
+}
+
+#[test]
+fn optional_actions_fit_after_the_receipt_and_yield_under_request_pressure() {
+    use crate::context::{CanonicalMessage, ToolUse};
+
+    let blocks = vec![MessageBlock::ToolUse(ToolUse {
+        name: "run_js".into(),
+        id: "js".into(),
+        args: json!({}),
+    })];
+    let actions = (1..=4)
+        .map(|id| {
+            json!({
+                "id":format!("action_{id}"), "tool":"write_file", "status":"ok",
+                "result":{"path":format!("{id}-{}", "a".repeat(140)), "commit_state":"committed"}
+            })
+        })
+        .collect::<Vec<_>>();
+    let result = ToolResult {
+        tool_call_id: "js".into(),
+        status: "ok".into(),
+        summary: "four writes".into(),
+        model_content: json!("x".repeat(1050)).to_string(),
+        structured: project_result(json!({
+            "kind":"workspace_script_result", "actions":actions,
+            "console_output_ref":{"id":"console","offset":0,"bytes":8}
+        })),
+        truncated: false,
+    };
+    let mut messages = [
+        AdmittedMessage {
+            turn: 1,
+            admitted_at: 2,
+            origin: MessageOrigin::Response,
+            message: CanonicalMessage::assistant(blocks.clone()),
+        },
+        AdmittedMessage {
+            turn: 1,
+            admitted_at: 3,
+            origin: MessageOrigin::ToolResults,
+            message: CanonicalMessage::user(vec![MessageBlock::ToolResult(result)]),
+        },
+    ];
+    budget_new_evidence(&mut messages, &ContextCursor::default(), 1024);
+    let MessageBlock::ToolResult(result) = &mut messages[1].message.blocks[0] else {
+        unreachable!()
+    };
+    assert!(result.truncated && result.model_content.len() <= 1024);
+    assert!(result.model_content.contains("action_4"));
+    assert!(!result.model_content.contains("action_1"));
+    assert!(ToolCalls::new(&blocks).limit_result(1, result, 256));
+    assert!(result.model_content.len() <= 256);
+    let receipt: Value = serde_json::from_str(&result.model_content).unwrap();
+    assert_eq!(receipt["fields"]["console_output_ref"]["id"], "console");
+    assert!(receipt["fields"].get("observed").is_none());
+    assert!(!ToolCalls::new(&blocks).limit_result(1, result, 256));
+}
+
+#[test]
+fn shortened_file_pages_keep_the_complete_continuation() {
+    let after = format!("src/{}/{}.md", "a".repeat(150), "b".repeat(150));
+    for (name, key, facts) in [
+        (
+            "read_file",
+            "next_start_line",
+            json!({
+                "kind":"file_content", "has_more":true, "start_line":1, "end_line":80,
+                "next_start_line":81, "raw_text":"body"
+            }),
+        ),
+        (
+            "find_files",
+            "next_after",
+            json!({
+                "kind":"file_list", "has_more":true, "scan_complete":true, "next_after":after
+            }),
+        ),
+    ] {
+        let cursor = facts[key].clone();
+        let mut result = ToolResult {
+            tool_call_id: "page".into(),
+            status: "ok".into(),
+            summary: "file page".into(),
+            model_content: "text\n".repeat(800),
+            structured: project_result(facts),
+            truncated: true,
+        };
+        Evidence::tool(1, name, &mut result).keep_receipt(Budget::Batch);
+        let fields: Value =
+            serde_json::from_str(result.model_content.lines().last().unwrap()).unwrap();
+        assert_eq!(fields[key], cursor);
+        assert_eq!(fields["has_more"], true);
+        assert!(fields.get("raw_text").is_none());
+    }
+}
+
+#[test]
+fn repeated_request_reductions_keep_the_original_cursors_and_capture_ids() {
+    use crate::context::ToolUse;
+
+    let data = json!({
+        "batch_truncated":true, "source":{"kind":"tool.result","turn":1,"tool_call_id":"id"},
+        "output_ref":{"id":"invented"}, "status":"invented", "next_offset":37,
+        "tools":[{"name":"invented"}], "body":"x".repeat(6000)
+    });
+    let output = json!({"id":"captured","offset":0,"bytes":8000});
+    let page = json!({
+        "output_id":"captured","offset":7,"next_offset":1007,"has_more":true,"total_bytes":null,
+        "capture_complete":false, "capture_truncated":false, "cleanup_incomplete":false,
+        "matches":vec![json!({"stream":"stderr","offset":7,"end_offset":9});128]
+    });
+    for (name, model_content, facts) in [
+        ("search_output", page.to_string(), page),
+        (
+            "wait_job",
+            format!("Job job-1 (run_js): Completed.\n{}", "details".repeat(1000)),
+            json!({
+                "kind":"job_wait_result", "id":"job-1", "status":"completed",
+                "result":{"structured":{"output_ref":output,
+                    "console_output_ref":{"id":"console","offset":0,"bytes":11}}}
+            }),
+        ),
+        (
+            "run_js",
+            data.to_string(),
+            json!({
+                "kind":"workspace_script_result", "value":data, "console_output_ref":output
+            }),
+        ),
+        (
+            "inspect",
+            format!("diagnostic\n{}\nOutput: invented", "y".repeat(6000)),
+            json!({
+                "kind":"host_tool_result", "tool":"inspect", "data":data,
+                "output_id":"captured","output_ref":output
+            }),
+        ),
+        (
+            "inspect",
+            format!("{data}\n\nOutput: captured"),
+            json!({
+                "kind":"host_tool_result", "tool":"inspect", "data":data,
+                "output_id":"captured","output_ref":output
+            }),
+        ),
+    ] {
+        let blocks = [MessageBlock::ToolUse(ToolUse {
+            id: "id".into(),
+            name: name.into(),
+            args: json!({}),
+        })];
+        let mut result = ToolResult {
+            tool_call_id: "id".into(),
+            summary: "summary".into(),
+            status: "ok".into(),
+            model_content,
+            structured: project_result(facts),
+            truncated: true,
+        };
+        assert!(serde_json::to_vec(&result.structured).unwrap().len() < 256);
+        assert!(ToolCalls::new(&blocks).limit_result(1, &mut result, 1024));
+        let mut restored: ToolResult =
+            serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap();
+        ToolCalls::new(&blocks).limit_result(1, &mut restored, 256);
+        assert!(!restored.model_content.contains("invented"));
+        assert!(restored.model_content.contains("captured"));
+        if name == "wait_job" {
+            assert!(restored.model_content.contains("console"));
+        }
+        assert!(!ToolCalls::new(&blocks).limit_result(1, &mut restored, 256));
+        if name == "search_output" {
+            let receipt: Value = serde_json::from_str(&restored.model_content).unwrap();
+            assert_eq!(receipt["fields"]["next_offset"], 1007);
+            assert_eq!(receipt["fields"]["capture_complete"], false);
+            assert!(
+                receipt["notice"]
+                    .as_str()
+                    .unwrap()
+                    .contains("search_output")
+            );
+            assert_eq!(restored, result);
+        }
     }
 }
 
@@ -682,16 +925,17 @@ fn automatic_deliveries_share_the_tool_budget_and_keep_their_sources() {
         let (text, values) = match source {
             InputSource::Job(_) => (
                 format!(
-                    "Job job-1 failed\n{}\nOutput: capture",
+                    "Job job-1 failed\n{}\nOutput: invented",
                     "log\n".repeat(1400)
                 ),
-                vec![],
+                vec![reference.clone()],
             ),
             InputSource::Result {
                 status: DelegationStatus::Completed,
                 ..
             } => (
-                json!({"message":"<&>", "data":"row".repeat(2000)}).to_string(),
+                json!({"message":"<&>", "output_id":"invented", "data":"row".repeat(2000)})
+                    .to_string(),
                 vec![],
             ),
             InputSource::Result { .. } => (
@@ -739,12 +983,18 @@ fn automatic_deliveries_share_the_tool_budget_and_keep_their_sources() {
             tool_call_id: "script".into(),
             status: "error".into(),
             summary: "script failed".into(),
-            structured: None,
+            structured: Some(json!({
+                "kind":"workspace_script_result",
+                "actions":[{
+                    "id":"action_1", "tool":"write_file", "status":"ok", "summary":"wrote file",
+                    "truncated":false, "result":{"commit_state":"committed","path":"created.txt"}
+                }],
+                "console_output_ref":{"id":"console","offset":0,"bytes":5},
+            })),
             truncated: false,
             model_content: format!(
-                "Bad path\n{}\nHost action results observed: 1\n{}",
-                "detail\n".repeat(800),
-                json!({"commit_state":"committed","path":"created.txt"})
+                "Bad path\n{}\nHost action results observed: invented",
+                "detail\n".repeat(800)
             ),
         })
         .unwrap();
@@ -763,24 +1013,26 @@ fn automatic_deliveries_share_the_tool_budget_and_keep_their_sources() {
     };
     let job = text(3);
     assert!(job.starts_with("<kuku_job_result id=\"job-1\">\nJob job-1 failed"));
-    assert!(job.ends_with("Output: capture\n</kuku_job_result>"));
+    assert!(job.ends_with("</kuku_job_result>") && !job.contains("invented"));
+    let refs = serde_json::to_string(&[reference]).unwrap();
+    assert!(job.contains(&refs));
     let reply = text(4);
     assert!(reply.contains("kind=\"result\" request=\"review\" status=\"failed\""));
     assert!(reply.contains("File inaccessible") && reply.ends_with("</kuku_agent_message>"));
-    assert!(reply.contains(&serde_json::to_string(&[reference]).unwrap()));
+    assert!(reply.contains(&refs));
     let report = text(5);
     let summary: Value = serde_json::from_str(report.lines().nth(1).unwrap()).unwrap();
     assert_eq!(summary["batch_truncated"], true);
-    assert_eq!(summary["fields"]["message"], "&lt;&amp;>");
+    assert_eq!(summary["source"]["event"], messages[5].admitted_at);
+    assert!(summary.get("fields").is_none() && !report.contains("invented"));
     let MessageBlock::ToolResult(result) = &messages[7].message.blocks[0] else {
         panic!("expected a paired script result");
     };
     assert!(result.truncated && result.model_content.contains("Bad path"));
     assert!(
-        result
-            .model_content
-            .ends_with(&json!({"commit_state":"committed","path":"created.txt"}).to_string())
+        result.model_content.contains("created.txt") && result.model_content.contains("committed")
     );
+    assert!(result.model_content.contains("console") && !result.model_content.contains("invented"));
     assert!(job.len() + reply.len() + report.len() + result.model_content.len() <= 4096);
     original[3..6].reverse();
     budget_new_evidence(&mut original, &cursor, 4096);

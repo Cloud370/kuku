@@ -13,7 +13,7 @@ pub use super::stored_event::StoredEvent;
 pub struct MessageDelivery {
     pub command_id: String,
     pub steering: bool,
-    /// Output references granted to the recipient by this delivery.
+    /// Output references sent to the recipient, including its own Job captures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<crate::execution::OutputReference>,
 }

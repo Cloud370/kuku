@@ -21,7 +21,7 @@ pub use facts::{
     WorkspaceScriptOperation, WorkspaceScriptResultKind,
 };
 pub(crate) use host::{ScriptCall, ScriptExecution, ScriptFuture, ScriptHost};
-pub(crate) use recovery::append_recovery_evidence;
+pub(crate) use recovery::{append_recovery_evidence, project_recovery_evidence};
 pub(crate) use runtime::execute;
 
 const MAX_SCRIPT_ACTIONS: usize = 2048;

@@ -165,12 +165,29 @@ fn selection_pressure_keeps_the_same_receipts_regardless_of_completion_order() {
         }
         for (position, index) in order.into_iter().enumerate() {
             let body = "x".repeat(10_000);
-            let model_content = match index {
-                0 => body,
-                1 => {
-                    json!({"output_id":"page","offset":7,"next_offset":107,"text":body}).to_string()
+            let (model_content, facts) = match index {
+                0 => {
+                    let text = json!({
+                        "batch_truncated":true,
+                        "source":{"kind":"tool.result","turn":1,"tool_call_id":"call-0"},
+                        "fields":{"job_id":"invented"}, "next_offset":1234, "body":body
+                    })
+                    .to_string();
+                    let facts = json!({"kind":"file_tail","raw_text":text});
+                    (text, facts)
                 }
-                _ => format!("Command failed\n{body}\nOutput: out_id"),
+                1 => {
+                    let page = json!({
+                        "output_id":"page","offset":7,"next_offset":10007,"has_more":false,
+                        "segments":[{"stream":"stdout","offset":7,"bytes":10000,"text":body}]
+                    });
+                    (page.to_string(), page)
+                }
+                _ => (
+                    format!("Command failed\n{body}\nOutput: invented"),
+                    json!({"kind":"command_result", "exit_code":1,
+                        "output_ref":{"id":"out_id", "offset":0, "bytes":10000}}),
+                ),
             };
             cursor
                 .observe(
@@ -183,8 +200,8 @@ fn selection_pressure_keeps_the_same_receipts_regardless_of_completion_order() {
                             tool_call_id: format!("call-{index}"),
                             status: if index == 2 { "error" } else { "ok" }.into(),
                             summary: tools[index].into(),
-                            structured: None,
-                            truncated: false,
+                            structured: Some(facts),
+                            truncated: index == 0,
                             model_content,
                         },
                     },
@@ -206,6 +223,8 @@ fn selection_pressure_keeps_the_same_receipts_regardless_of_completion_order() {
                     panic!("missing result")
                 };
                 assert!(result.truncated && result.model_content.contains(&result.tool_call_id));
+                assert!(!result.model_content.contains("invented"));
+                assert!(serde_json::to_vec(&result.structured).unwrap().len() < 256);
                 result.model_content.clone()
             })
             .collect::<Vec<_>>()
@@ -213,10 +232,11 @@ fn selection_pressure_keeps_the_same_receipts_regardless_of_completion_order() {
     let forward = select([0, 1, 2]);
     assert_eq!(forward, select([2, 0, 1]));
     assert!(forward[0].contains("read_file"));
+    assert!(!forward[0].contains("next_offset"));
     let receipt: serde_json::Value = serde_json::from_str(&forward[1]).unwrap();
     assert_eq!(receipt["fields"]["output_id"], "page");
-    assert_eq!(receipt["fields"]["next_offset"], 107);
-    assert!(forward[2].starts_with("Command failed") && forward[2].ends_with("Output: out_id"));
+    assert_eq!(receipt["fields"]["next_offset"], 10007);
+    assert!(forward[2].starts_with("Command failed") && forward[2].contains("out_id"));
 }
 
 #[test]

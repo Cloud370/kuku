@@ -69,7 +69,7 @@ A Step can return more tool results than fit on one journal line. Read the `bloc
 
 ## Input sources
 
-On `message.user`, `conversation` is the recipient. `delivery.command_id` links to the input and `delivery.steering` marks admission into an existing Turn. `delivery.values` carries granted output references separately from `text`. Pasting a reference into text grants no access. The queue and [server history](server-api.md#snapshot-history-and-observation) use the same source structure.
+On `message.user`, `conversation` is the recipient. `delivery.command_id` links to the input and `delivery.steering` marks admission into an existing Turn. `delivery.values` carries output references separately from `text`. A Job returns its own output and console references this way, even when its preview is shortened. This adds no access grant and keeps the usual retention period. Pasting a reference into text grants no access. The queue and [server history](server-api.md#snapshot-history-and-observation) use the same source structure.
 
 Restoring `events.jsonl` alone recovers receipts, [named value](sdk.md#named-values) metadata, grants and admitted messages. Keep the Session’s `outputs/` files to read the original bytes. If a capture is missing, the SDK can still verify its delivery receipt. Reading it or attaching it to a new input fails with `Error::OutputUnavailable`.
 

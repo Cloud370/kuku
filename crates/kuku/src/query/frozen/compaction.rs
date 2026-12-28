@@ -102,13 +102,11 @@ impl ContextCommit {
                 message.blocks.retain_mut(|block| match block {
                     MessageBlock::Thinking(_) | MessageBlock::ProviderReplay { .. } => false,
                     MessageBlock::ToolResult(result) => {
-                        result.structured = None;
                         if let Some(limit) = preview_bytes {
-                            calls.limit_result(entry.turn, result, limit, |text, limit, _| {
-                                excerpt(text, limit)
-                            });
+                            calls.limit_result(entry.turn, result, limit);
                             excerpt(&mut result.summary, limit);
                         }
+                        result.structured = None;
                         true
                     }
                     MessageBlock::Text(text) => {
@@ -423,15 +421,7 @@ impl ContextCommit {
                 let MessageBlock::ToolResult(result) = block else {
                     continue;
                 };
-                changed |= calls.limit_result(entry.turn, result, limit, |text, limit, id| {
-                    let notice = format!(
-                        "\n[Middle omitted. Session journal tool.result in Turn {}, tool_call_id {id:?}. \
-                         If available, search query_session for that ID to locate the receipt. \
-                         Use read_output by ID or name for saved output.]\n",
-                        entry.turn
-                    );
-                    shorten(text, limit, &notice)
-                });
+                changed |= calls.limit_result(entry.turn, result, limit);
             }
         }
         if changed {
@@ -479,6 +469,14 @@ fn record_output_references(
             "save_value" if status == "ok" => &result["reference"],
             "run_command" | "fetch_url" => &result["output_ref"],
             "finish_output" if script && status == "ok" => &result["output_ref"],
+            "wait_job" | "cancel_job" if status == "ok" && !script => {
+                let outputs = &result["result"]["structured"];
+                if let Ok(reference) = OutputReference::deserialize(&outputs["console_output_ref"])
+                {
+                    record(reference);
+                }
+                &outputs["output_ref"]
+            }
             "run_js" if script => {
                 if let Ok(reference) = OutputReference::deserialize(&result["console_output_ref"]) {
                     record(reference);
@@ -599,14 +597,7 @@ fn retain_pending(
 }
 
 fn excerpt(text: &mut String, limit: usize) -> bool {
-    shorten(
-        text,
-        limit,
-        "\n[Additional content remains in the Session]\n",
-    )
-}
-
-fn shorten(text: &mut String, limit: usize, notice: &str) -> bool {
+    let notice = "\n[Additional content remains in the Session]\n";
     if text.len() <= limit.saturating_add(notice.len()) {
         return false;
     }
@@ -669,6 +660,22 @@ fn checkpoints_keep_recent_output_locations_across_successors_without_copying_bo
     for omitted in ["out_3", "untrusted", "empty", "raw evidence"] {
         assert!(!summary.contains(omitted));
     }
+    record_output_references(
+        &mut restored,
+        9,
+        "wait_job",
+        "ok",
+        &json!({
+            "kind":"job_wait_result",
+            "result":{"structured":{
+                "output_ref":{"id":"returned","offset":0,"bytes":30000},
+                "console_output_ref":{"id":"console","offset":0,"bytes":12}
+            }}
+        }),
+    );
+    let summary = restored.append_to("", false);
+    assert!(summary.contains("returned") && summary.contains("console"));
+    assert_eq!(4, summary.matches("tool.result").count());
 }
 
 #[test]
