@@ -992,7 +992,10 @@ impl UsageTotals {
     pub fn cache_hit_percent(&self) -> Option<f64> {
         let input = self.cache_measured_input_tokens;
         let read = self.cache_measured_read_tokens;
-        (input > 0 && read <= input).then(|| read as f64 / input as f64 * 100.0)
+        if input == 0 || read > input {
+            return None;
+        }
+        Some(read as f64 / input as f64 * 100.0)
     }
 
     /// Return the latest provider output tokens per second from dispatch to stream completion.
@@ -1019,7 +1022,10 @@ impl UsageTotals {
 }
 
 fn output_rate(output_tokens: u64, elapsed_us: u64) -> Option<f64> {
-    (elapsed_us > 0).then(|| output_tokens as f64 * 1_000_000.0 / elapsed_us as f64)
+    if elapsed_us == 0 {
+        return None;
+    }
+    Some(output_tokens as f64 * 1_000_000.0 / elapsed_us as f64)
 }
 
 /// Provider usage and timing bound to one prepared model request.

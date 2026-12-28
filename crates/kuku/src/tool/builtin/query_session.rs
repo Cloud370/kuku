@@ -246,12 +246,13 @@ impl<'a> QueryFilters<'a> {
     }
 
     fn matches(&self, payload: &EventPayload) -> bool {
-        if payload.kind_name() == SKILL_CATALOG_CHUNK {
+        let kind = payload.kind_name();
+        if kind == SKILL_CATALOG_CHUNK {
             return false;
         }
-        self.kind.map_or_else(
-            || !matches!(payload, EventPayload::ContextSkills { .. }),
-            |kind| payload.kind_name() == kind,
+        self.kind.map_or(
+            !matches!(payload, EventPayload::ContextSkills { .. }),
+            |filter| kind == filter,
         ) && self.search.as_ref().is_none_or(|query| {
             let mut encoded = serde_json::to_string(payload).unwrap_or_default();
             if encoded.is_ascii() {

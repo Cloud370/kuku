@@ -166,456 +166,6 @@ pub(crate) struct PendingItem {
     pub(super) origin: Option<u64>,
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use kuku_client::{
-        Acknowledgement, Action, AgentConfig, Command, Error, HistoryPage, InputStatus, Receipt,
-        Snapshot, Timing,
-    };
-    use serde_json::json;
-
-    use crate::app::{Activity, App};
-    use crate::jobs::{Job, Update};
-
-    fn connected() -> App {
-        let workspace = PathBuf::from("/workspace");
-        let mut app = App::new(workspace.clone(), None);
-        app.update(Update::Connected {
-            endpoint: "http://127.0.0.1:6789".into(),
-            workspace,
-        });
-        app.complete_test_permissions();
-        app.effects.clear();
-        app
-    }
-
-    fn execution_started(app: &mut App, execution_id: u64) {
-        app.update(Update::Observation(
-            app.selection(),
-            serde_json::from_value(json!({
-                "type":"committed","id":execution_id,"agent":"main",
-                "kind":"runtime.operation","operation":"execution_started",
-            }))
-            .unwrap(),
-        ));
-    }
-
-    fn saved_interrupt(app: &mut App) -> Command {
-        app.interrupt();
-        let Some(Job::Save(command)) = app.effects.pop() else {
-            panic!("interrupt must save the selected execution identity");
-        };
-        command
-    }
-
-    fn acknowledge_interrupt(app: &mut App, command: Command, event_id: u64) {
-        app.update(Update::Sent(
-            command.command_id.clone(),
-            Ok(Acknowledgement {
-                receipt: Receipt {
-                    command_id: command.command_id,
-                    event_id,
-                    agent: "main".into(),
-                },
-                replayed: false,
-                status: None,
-                warnings: vec![],
-            }),
-        ));
-    }
-
-    fn state_snapshot(
-        app: &App,
-        cursor: u64,
-        status: &str,
-        execution: Option<u64>,
-    ) -> Box<Snapshot> {
-        Box::new(
-            serde_json::from_value(json!({
-                "session_id":app.active.session,
-                "workspace":app.workspace,
-                "cursor":cursor,
-                "session_costs":kuku_client::SessionCostSummary::default(), "agents":[],
-                "pending":[],
-                "progress":null,
-                "agent":{
-                    "address":app.active.agent,
-                    "creation_event_id":1,
-                    "status":status,
-                    "turn":5,
-                    "pending_inputs":0,
-                    "execution_id":execution,
-                    "last_error":null,
-                    "config":{},
-                    "usage":{"model_requests":0,"unreported_requests":0},
-                }
-            }))
-            .unwrap(),
-        )
-    }
-
-    #[test]
-    fn loading_history_after_an_early_refresh_keeps_the_first_image() {
-        let mut app = connected();
-        let snapshot = state_snapshot(&app, 11, "idle", None);
-        let selection = app.selection();
-        app.update(Update::Refreshed(selection.clone(), Ok(snapshot.clone())));
-        app.update(Update::Loaded(
-            selection,
-            snapshot,
-            serde_json::from_value(json!({
-                "entries":[{"id":10,"agent":"main","type":"user","source":{"kind":"user"},"turn":5,
-                    "text":"[Image #1]","has_images":true}],
-                "rewind_groups":[],
-                "next_before":null,
-            }))
-            .unwrap(),
-        ));
-
-        app.pane_mut().recall_draft(-1, &[]);
-        assert_eq!(app.pane().draft.recalled_image_event(), Some(10));
-    }
-
-    #[test]
-    fn a_late_interrupt_receipt_cannot_block_or_clear_a_newer_interrupt() {
-        let mut app = connected();
-        let interrupt = |app: &mut App, execution_id| {
-            app.update(Update::Observation(
-                app.selection(),
-                serde_json::from_value(json!({
-                    "type":"committed","id":execution_id,"agent":"main",
-                    "kind":"runtime.operation","operation":"execution_started",
-                }))
-                .unwrap(),
-            ));
-            assert_eq!(Activity::Running, app.pane().activity());
-            app.interrupt();
-            let Some(Job::Save(command)) = app.effects.pop() else {
-                panic!("interrupt must save the selected execution identity");
-            };
-            assert!(
-                matches!(command.action, Action::Cancel { execution_id: id, .. } if id == execution_id)
-            );
-            assert_eq!(Activity::Stopping, app.pane().activity());
-            command
-        };
-        let first = interrupt(&mut app, 5);
-        let second = interrupt(&mut app, 12);
-        app.update(Update::Sent(
-            first.command_id.clone(),
-            Ok(Acknowledgement {
-                receipt: Receipt {
-                    command_id: first.command_id,
-                    event_id: 7,
-                    agent: "main".into(),
-                },
-                replayed: false,
-                status: None,
-                warnings: vec![],
-            }),
-        ));
-        assert_eq!(Activity::Stopping, app.pane().activity());
-        app.update(Update::Sent(
-            second.command_id,
-            Err(Error::Io(std::io::Error::other("client connection closed"))),
-        ));
-        assert_eq!(Activity::Running, app.pane().activity());
-    }
-
-    #[test]
-    fn stopped_notice_clears_on_execution_start_not_submission_and_preserves_other_notices() {
-        let mut app = connected();
-        execution_started(&mut app, 5);
-        let cancel = saved_interrupt(&mut app);
-        assert!(matches!(
-            &cancel.action,
-            Action::Cancel {
-                execution_id: 5,
-                ..
-            }
-        ));
-        acknowledge_interrupt(&mut app, cancel, 7);
-        assert_eq!(
-            Some("Execution stopped · draft kept"),
-            app.notice.as_ref().map(|notice| notice.text.as_str())
-        );
-
-        app.pane_mut().draft.insert("Next turn");
-        app.send(Timing::NextTurn);
-        assert_eq!(
-            Some("Execution stopped · draft kept"),
-            app.notice.as_ref().map(|notice| notice.text.as_str())
-        );
-
-        execution_started(&mut app, 12);
-        assert!(app.notice.is_none());
-
-        app.problem("Unrelated persistent problem");
-        execution_started(&mut app, 20);
-        assert_eq!(
-            Some("Unrelated persistent problem"),
-            app.notice.as_ref().map(|notice| notice.text.as_str())
-        );
-        assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
-    }
-
-    #[test]
-    fn refreshed_active_execution_clears_the_stopped_notice() {
-        let mut app = connected();
-        execution_started(&mut app, 5);
-        let cancel = saved_interrupt(&mut app);
-        acknowledge_interrupt(&mut app, cancel, 7);
-        assert!(app.notice.is_some());
-
-        app.update(Update::Refreshed(
-            app.selection(),
-            Ok(state_snapshot(&app, 12, "running", Some(12))),
-        ));
-        assert!(app.notice.is_none());
-
-        app.update(Update::Refreshed(
-            app.selection(),
-            Ok(state_snapshot(&app, 14, "idle", None)),
-        ));
-        assert!(app.notice.is_none());
-    }
-
-    #[test]
-    fn late_cancel_receipt_after_newer_snapshots_cannot_restore_stopped_notice() {
-        let mut app = connected();
-        execution_started(&mut app, 5);
-        let cancel = saved_interrupt(&mut app);
-
-        app.update(Update::Refreshed(
-            app.selection(),
-            Ok(state_snapshot(&app, 12, "running", Some(12))),
-        ));
-        app.update(Update::Refreshed(
-            app.selection(),
-            Ok(state_snapshot(&app, 14, "idle", None)),
-        ));
-        acknowledge_interrupt(&mut app, cancel, 7);
-
-        assert!(app.notice.is_none());
-        assert_eq!(None, app.pane().execution());
-    }
-
-    #[test]
-    fn reopening_checks_receipt_before_retrying_exact_skill_command() {
-        let mut original = connected();
-        let text = "/skill:review Ask about tests";
-        original.pane_mut().draft.insert(text);
-        original.send(Timing::NextTurn);
-        let Some(Job::Save(command)) = original.effects.pop() else {
-            panic!("command must be saved before issuing")
-        };
-        assert!(
-            matches!(&command.action, Action::Send { text: draft, bootstrap_skill, .. }
-            if draft == text && bootstrap_skill.as_deref() == Some("review"))
-        );
-        let mut reopened = connected();
-        reopened.update(Update::Pending(Ok(vec![command.clone()])));
-        assert!(matches!(reopened.effects.as_slice(), [Job::Check(exact)] if exact == &command));
-        reopened.effects.clear();
-        reopened.pending_retry(&command.command_id);
-        assert!(reopened.effects.is_empty());
-        reopened.update(Update::Checked(command.command_id.clone(), Ok(None)));
-        reopened.pending_retry(&command.command_id);
-        assert!(matches!(reopened.effects.as_slice(), [Job::Send(exact)] if exact == &command));
-    }
-
-    #[test]
-    fn reopening_a_delivered_input_does_not_duplicate_committed_history() {
-        let text = "same text as another submission";
-        let mut first = connected();
-        first.pane_mut().draft.insert(text);
-        first.send(Timing::Steer);
-        let Some(Job::Save(command)) = first.effects.pop() else {
-            panic!("saved command")
-        };
-
-        let mut reopened = connected();
-        reopened.update(Update::Pending(Ok(vec![command.clone()])));
-        reopened.pending_open(command.target.clone(), true);
-        assert!(reopened.pane().deliveries.rows().is_empty());
-        let state = serde_json::from_value(json!({
-            "session_id":command.target.session_id,"workspace":command.target.workspace,
-            "cursor":14,"session_costs":kuku_client::SessionCostSummary::default(), "agents":[],"pending":[],
-            "agent":{"address":"main","creation_event_id":1,"status":"running","config":{},"pending_inputs":0,"turn":13},
-        }))
-        .unwrap();
-        let histories = serde_json::from_value(json!([
-            {"id":4,"agent":"main","type":"user","source":{"kind":"user"},"turn":1,"text":text},
-            {"id":14,"agent":"main","type":"user","source":{"kind":"user"},"turn":13,"text":text},
-        ]))
-        .unwrap();
-        reopened.update(Update::Loaded(
-            reopened.selection(),
-            Box::new(state),
-            HistoryPage {
-                entries: histories,
-                rewind_groups: Vec::new(),
-                next_before: None,
-            },
-        ));
-        assert!(reopened.pane().deliveries.rows().is_empty());
-        reopened.update(Update::Checked(
-            command.command_id.clone(),
-            Ok(Some(Acknowledgement {
-                receipt: Receipt {
-                    command_id: command.command_id.clone(),
-                    event_id: 9,
-                    agent: "main".into(),
-                },
-                replayed: true,
-                status: Some(InputStatus::Accepted),
-                warnings: vec![],
-            })),
-        ));
-        assert!(reopened.pane().deliveries.rows().is_empty());
-        let history = reopened.pane_mut().transcript.project(70, 17);
-        assert_eq!(
-            2,
-            history
-                .lines
-                .iter()
-                .filter(|line| line.to_string().contains(text))
-                .count()
-        );
-    }
-
-    #[test]
-    fn rejected_replacement_keeps_a_recoverable_edit_and_the_current_draft() {
-        let mut app = connected();
-        app.pane_mut().exists = true;
-        app.pane_mut().draft.insert("independent draft");
-        let marker = kuku_client::ImageMarker {
-            offset: "edited text\nwith a newline ".len(),
-            label: "[Image #1]".into(),
-        };
-        let image = kuku_client::ImageAttachment {
-            marker: marker.clone(),
-            data: "saved image bytes".into(),
-            transparent: false,
-        };
-        app.issue(
-            app.active.clone(),
-            Action::ReplaceQueued {
-                input_command_id: "admitted".into(),
-                text: "edited text\nwith a newline [Image #1]".into(),
-                image_markers: vec![marker],
-                draft_images: vec![image],
-            },
-        );
-        let Some(Job::Save(command)) = app.effects.pop() else {
-            panic!("saved command")
-        };
-        app.update(Update::Saved(command.clone(), Ok(())));
-        app.update(Update::Sent(
-            command.command_id.clone(),
-            Err(Error::Service {
-                parameters: Default::default(),
-                status: 409,
-                code: "input_not_queued".into(),
-                error_message: "Input has already been accepted".into(),
-            }),
-        ));
-        assert_eq!("independent draft", app.pane().draft.text());
-        app.restore_rejected(&command.command_id);
-        assert_eq!(
-            "independent draft\n\nedited text\nwith a newline [Image #1]",
-            app.pane().draft.text()
-        );
-        assert_eq!(app.pane().attached_images().count(), 1);
-        assert!(app.pending.contains_key(&command.command_id));
-    }
-
-    #[test]
-    fn a_late_queue_receipt_updates_only_its_original_recipient() {
-        let mut app = connected();
-        app.pane_mut().exists = true;
-        let main = app.active.clone();
-        app.pane_mut().draft.insert("same text");
-        app.send(Timing::NextTurn);
-        let Some(Job::Save(first)) = app.effects.pop() else {
-            panic!("saved command")
-        };
-        let reviewer = super::Address::new(main.session.clone(), "reviewer".into());
-        app.select(reviewer, true, String::new());
-        app.pane_mut().draft.insert("same text");
-        app.send(Timing::Steer);
-        let Some(Job::Save(second)) = app.effects.pop() else {
-            panic!("saved command")
-        };
-
-        app.update(Update::Sent(
-            first.command_id.clone(),
-            Ok(Acknowledgement {
-                receipt: Receipt {
-                    command_id: first.command_id.clone(),
-                    event_id: 13,
-                    agent: "main".into(),
-                },
-                replayed: false,
-                status: Some(InputStatus::Queued),
-                warnings: vec![],
-            }),
-        ));
-        assert!(app.pane().deliveries.rows().is_empty());
-        assert!(app.pending.contains_key(&second.command_id));
-
-        app.select(main, true, String::new());
-        let original = app.pane().deliveries.rows();
-        assert_eq!(1, original.len());
-        assert_eq!(&first.command_id, &original[0].id);
-        assert_eq!(super::SubmissionStatus::Queued, original[0].status);
-        assert_eq!(Timing::NextTurn, original[0].timing);
-    }
-
-    #[test]
-    fn rejected_initial_model_leaves_same_draft_available_after_route_correction() {
-        let mut app = connected();
-        app.configure(AgentConfig {
-            model: Some("invalid-model".into()),
-            ..AgentConfig::default()
-        });
-        app.pane_mut().draft.insert("Keep the first draft");
-        app.send(Timing::Steer);
-        let Some(Job::Save(first)) = app.effects.pop() else {
-            panic!("initial send must be persisted")
-        };
-        app.update(Update::Saved(first.clone(), Ok(())));
-        app.update(Update::Sent(
-            first.command_id.clone(),
-            Err(Error::Service {
-                parameters: Default::default(),
-                status: 400,
-                code: "model_configuration".into(),
-                error_message: "Unknown model".into(),
-            }),
-        ));
-        assert_eq!("Keep the first draft", app.pane().draft.text());
-        assert!(!app.pane().exists);
-
-        app.configure(AgentConfig {
-            model: Some("available-model".into()),
-            ..AgentConfig::default()
-        });
-        app.send(Timing::Steer);
-        let Some(Job::Save(corrected)) = app.effects.pop() else {
-            panic!("corrected draft must be persisted")
-        };
-        assert_ne!(first.target.session_id, corrected.target.session_id);
-        assert_ne!(first.command_id, corrected.command_id);
-        assert!(
-            matches!(&corrected.action, Action::Send { text, create: Some(config), .. }
-            if text == "Keep the first draft" && config.model.as_deref() == Some("available-model"))
-        );
-    }
-}
-
 #[derive(Debug)]
 pub(crate) enum PendingStage {
     Saving,
@@ -1164,5 +714,455 @@ impl App {
         if active {
             self.refresh();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use kuku_client::{
+        Acknowledgement, Action, AgentConfig, Command, Error, HistoryPage, InputStatus, Receipt,
+        Snapshot, Timing,
+    };
+    use serde_json::json;
+
+    use crate::app::{Activity, App};
+    use crate::jobs::{Job, Update};
+
+    fn connected() -> App {
+        let workspace = PathBuf::from("/workspace");
+        let mut app = App::new(workspace.clone(), None);
+        app.update(Update::Connected {
+            endpoint: "http://127.0.0.1:6789".into(),
+            workspace,
+        });
+        app.complete_test_permissions();
+        app.effects.clear();
+        app
+    }
+
+    fn execution_started(app: &mut App, execution_id: u64) {
+        app.update(Update::Observation(
+            app.selection(),
+            serde_json::from_value(json!({
+                "type":"committed","id":execution_id,"agent":"main",
+                "kind":"runtime.operation","operation":"execution_started",
+            }))
+            .unwrap(),
+        ));
+    }
+
+    fn saved_interrupt(app: &mut App) -> Command {
+        app.interrupt();
+        let Some(Job::Save(command)) = app.effects.pop() else {
+            panic!("interrupt must save the selected execution identity");
+        };
+        command
+    }
+
+    fn acknowledge_interrupt(app: &mut App, command: Command, event_id: u64) {
+        app.update(Update::Sent(
+            command.command_id.clone(),
+            Ok(Acknowledgement {
+                receipt: Receipt {
+                    command_id: command.command_id,
+                    event_id,
+                    agent: "main".into(),
+                },
+                replayed: false,
+                status: None,
+                warnings: vec![],
+            }),
+        ));
+    }
+
+    fn state_snapshot(
+        app: &App,
+        cursor: u64,
+        status: &str,
+        execution: Option<u64>,
+    ) -> Box<Snapshot> {
+        Box::new(
+            serde_json::from_value(json!({
+                "session_id":app.active.session,
+                "workspace":app.workspace,
+                "cursor":cursor,
+                "session_costs":kuku_client::SessionCostSummary::default(), "agents":[],
+                "pending":[],
+                "progress":null,
+                "agent":{
+                    "address":app.active.agent,
+                    "creation_event_id":1,
+                    "status":status,
+                    "turn":5,
+                    "pending_inputs":0,
+                    "execution_id":execution,
+                    "last_error":null,
+                    "config":{},
+                    "usage":{"model_requests":0,"unreported_requests":0},
+                }
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn loading_history_after_an_early_refresh_keeps_the_first_image() {
+        let mut app = connected();
+        let snapshot = state_snapshot(&app, 11, "idle", None);
+        let selection = app.selection();
+        app.update(Update::Refreshed(selection.clone(), Ok(snapshot.clone())));
+        app.update(Update::Loaded(
+            selection,
+            snapshot,
+            serde_json::from_value(json!({
+                "entries":[{"id":10,"agent":"main","type":"user","source":{"kind":"user"},"turn":5,
+                    "text":"[Image #1]","has_images":true}],
+                "rewind_groups":[],
+                "next_before":null,
+            }))
+            .unwrap(),
+        ));
+
+        app.pane_mut().recall_draft(-1, &[]);
+        assert_eq!(app.pane().draft.recalled_image_event(), Some(10));
+    }
+
+    #[test]
+    fn a_late_interrupt_receipt_cannot_block_or_clear_a_newer_interrupt() {
+        let mut app = connected();
+        let interrupt = |app: &mut App, execution_id| {
+            app.update(Update::Observation(
+                app.selection(),
+                serde_json::from_value(json!({
+                    "type":"committed","id":execution_id,"agent":"main",
+                    "kind":"runtime.operation","operation":"execution_started",
+                }))
+                .unwrap(),
+            ));
+            assert_eq!(Activity::Running, app.pane().activity());
+            app.interrupt();
+            let Some(Job::Save(command)) = app.effects.pop() else {
+                panic!("interrupt must save the selected execution identity");
+            };
+            assert!(
+                matches!(command.action, Action::Cancel { execution_id: id, .. } if id == execution_id)
+            );
+            assert_eq!(Activity::Stopping, app.pane().activity());
+            command
+        };
+        let first = interrupt(&mut app, 5);
+        let second = interrupt(&mut app, 12);
+        app.update(Update::Sent(
+            first.command_id.clone(),
+            Ok(Acknowledgement {
+                receipt: Receipt {
+                    command_id: first.command_id,
+                    event_id: 7,
+                    agent: "main".into(),
+                },
+                replayed: false,
+                status: None,
+                warnings: vec![],
+            }),
+        ));
+        assert_eq!(Activity::Stopping, app.pane().activity());
+        app.update(Update::Sent(
+            second.command_id,
+            Err(Error::Io(std::io::Error::other("client connection closed"))),
+        ));
+        assert_eq!(Activity::Running, app.pane().activity());
+    }
+
+    #[test]
+    fn stopped_notice_clears_on_execution_start_not_submission_and_preserves_other_notices() {
+        let mut app = connected();
+        execution_started(&mut app, 5);
+        let cancel = saved_interrupt(&mut app);
+        assert!(matches!(
+            &cancel.action,
+            Action::Cancel {
+                execution_id: 5,
+                ..
+            }
+        ));
+        acknowledge_interrupt(&mut app, cancel, 7);
+        assert_eq!(
+            Some("Execution stopped · draft kept"),
+            app.notice.as_ref().map(|notice| notice.text.as_str())
+        );
+
+        app.pane_mut().draft.insert("Next turn");
+        app.send(Timing::NextTurn);
+        assert_eq!(
+            Some("Execution stopped · draft kept"),
+            app.notice.as_ref().map(|notice| notice.text.as_str())
+        );
+
+        execution_started(&mut app, 12);
+        assert!(app.notice.is_none());
+
+        app.problem("Unrelated persistent problem");
+        execution_started(&mut app, 20);
+        assert_eq!(
+            Some("Unrelated persistent problem"),
+            app.notice.as_ref().map(|notice| notice.text.as_str())
+        );
+        assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+    }
+
+    #[test]
+    fn refreshed_active_execution_clears_the_stopped_notice() {
+        let mut app = connected();
+        execution_started(&mut app, 5);
+        let cancel = saved_interrupt(&mut app);
+        acknowledge_interrupt(&mut app, cancel, 7);
+        assert!(app.notice.is_some());
+
+        app.update(Update::Refreshed(
+            app.selection(),
+            Ok(state_snapshot(&app, 12, "running", Some(12))),
+        ));
+        assert!(app.notice.is_none());
+
+        app.update(Update::Refreshed(
+            app.selection(),
+            Ok(state_snapshot(&app, 14, "idle", None)),
+        ));
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn late_cancel_receipt_after_newer_snapshots_cannot_restore_stopped_notice() {
+        let mut app = connected();
+        execution_started(&mut app, 5);
+        let cancel = saved_interrupt(&mut app);
+
+        app.update(Update::Refreshed(
+            app.selection(),
+            Ok(state_snapshot(&app, 12, "running", Some(12))),
+        ));
+        app.update(Update::Refreshed(
+            app.selection(),
+            Ok(state_snapshot(&app, 14, "idle", None)),
+        ));
+        acknowledge_interrupt(&mut app, cancel, 7);
+
+        assert!(app.notice.is_none());
+        assert_eq!(None, app.pane().execution());
+    }
+
+    #[test]
+    fn reopening_checks_receipt_before_retrying_exact_skill_command() {
+        let mut original = connected();
+        let text = "/skill:review Ask about tests";
+        original.pane_mut().draft.insert(text);
+        original.send(Timing::NextTurn);
+        let Some(Job::Save(command)) = original.effects.pop() else {
+            panic!("command must be saved before issuing")
+        };
+        assert!(
+            matches!(&command.action, Action::Send { text: draft, bootstrap_skill, .. }
+            if draft == text && bootstrap_skill.as_deref() == Some("review"))
+        );
+        let mut reopened = connected();
+        reopened.update(Update::Pending(Ok(vec![command.clone()])));
+        assert!(matches!(reopened.effects.as_slice(), [Job::Check(exact)] if exact == &command));
+        reopened.effects.clear();
+        reopened.pending_retry(&command.command_id);
+        assert!(reopened.effects.is_empty());
+        reopened.update(Update::Checked(command.command_id.clone(), Ok(None)));
+        reopened.pending_retry(&command.command_id);
+        assert!(matches!(reopened.effects.as_slice(), [Job::Send(exact)] if exact == &command));
+    }
+
+    #[test]
+    fn reopening_a_delivered_input_does_not_duplicate_committed_history() {
+        let text = "same text as another submission";
+        let mut first = connected();
+        first.pane_mut().draft.insert(text);
+        first.send(Timing::Steer);
+        let Some(Job::Save(command)) = first.effects.pop() else {
+            panic!("saved command")
+        };
+
+        let mut reopened = connected();
+        reopened.update(Update::Pending(Ok(vec![command.clone()])));
+        reopened.pending_open(command.target.clone(), true);
+        assert!(reopened.pane().deliveries.rows().is_empty());
+        let state = serde_json::from_value(json!({
+            "session_id":command.target.session_id,"workspace":command.target.workspace,
+            "cursor":14,"session_costs":kuku_client::SessionCostSummary::default(), "agents":[],"pending":[],
+            "agent":{"address":"main","creation_event_id":1,"status":"running","config":{},"pending_inputs":0,"turn":13},
+        }))
+        .unwrap();
+        let histories = serde_json::from_value(json!([
+            {"id":4,"agent":"main","type":"user","source":{"kind":"user"},"turn":1,"text":text},
+            {"id":14,"agent":"main","type":"user","source":{"kind":"user"},"turn":13,"text":text},
+        ]))
+        .unwrap();
+        reopened.update(Update::Loaded(
+            reopened.selection(),
+            Box::new(state),
+            HistoryPage {
+                entries: histories,
+                rewind_groups: Vec::new(),
+                next_before: None,
+            },
+        ));
+        assert!(reopened.pane().deliveries.rows().is_empty());
+        reopened.update(Update::Checked(
+            command.command_id.clone(),
+            Ok(Some(Acknowledgement {
+                receipt: Receipt {
+                    command_id: command.command_id.clone(),
+                    event_id: 9,
+                    agent: "main".into(),
+                },
+                replayed: true,
+                status: Some(InputStatus::Accepted),
+                warnings: vec![],
+            })),
+        ));
+        assert!(reopened.pane().deliveries.rows().is_empty());
+        let history = reopened.pane_mut().transcript.project(70, 17);
+        assert_eq!(
+            2,
+            history
+                .lines
+                .iter()
+                .filter(|line| line.to_string().contains(text))
+                .count()
+        );
+    }
+
+    #[test]
+    fn rejected_replacement_keeps_a_recoverable_edit_and_the_current_draft() {
+        let mut app = connected();
+        app.pane_mut().exists = true;
+        app.pane_mut().draft.insert("independent draft");
+        let marker = kuku_client::ImageMarker {
+            offset: "edited text\nwith a newline ".len(),
+            label: "[Image #1]".into(),
+        };
+        let image = kuku_client::ImageAttachment {
+            marker: marker.clone(),
+            data: "saved image bytes".into(),
+            transparent: false,
+        };
+        app.issue(
+            app.active.clone(),
+            Action::ReplaceQueued {
+                input_command_id: "admitted".into(),
+                text: "edited text\nwith a newline [Image #1]".into(),
+                image_markers: vec![marker],
+                draft_images: vec![image],
+            },
+        );
+        let Some(Job::Save(command)) = app.effects.pop() else {
+            panic!("saved command")
+        };
+        app.update(Update::Saved(command.clone(), Ok(())));
+        app.update(Update::Sent(
+            command.command_id.clone(),
+            Err(Error::Service {
+                parameters: Default::default(),
+                status: 409,
+                code: "input_not_queued".into(),
+                error_message: "Input has already been accepted".into(),
+            }),
+        ));
+        assert_eq!("independent draft", app.pane().draft.text());
+        app.restore_rejected(&command.command_id);
+        assert_eq!(
+            "independent draft\n\nedited text\nwith a newline [Image #1]",
+            app.pane().draft.text()
+        );
+        assert_eq!(app.pane().attached_images().count(), 1);
+        assert!(app.pending.contains_key(&command.command_id));
+    }
+
+    #[test]
+    fn a_late_queue_receipt_updates_only_its_original_recipient() {
+        let mut app = connected();
+        app.pane_mut().exists = true;
+        let main = app.active.clone();
+        app.pane_mut().draft.insert("same text");
+        app.send(Timing::NextTurn);
+        let Some(Job::Save(first)) = app.effects.pop() else {
+            panic!("saved command")
+        };
+        let reviewer = super::Address::new(main.session.clone(), "reviewer".into());
+        app.select(reviewer, true, String::new());
+        app.pane_mut().draft.insert("same text");
+        app.send(Timing::Steer);
+        let Some(Job::Save(second)) = app.effects.pop() else {
+            panic!("saved command")
+        };
+
+        app.update(Update::Sent(
+            first.command_id.clone(),
+            Ok(Acknowledgement {
+                receipt: Receipt {
+                    command_id: first.command_id.clone(),
+                    event_id: 13,
+                    agent: "main".into(),
+                },
+                replayed: false,
+                status: Some(InputStatus::Queued),
+                warnings: vec![],
+            }),
+        ));
+        assert!(app.pane().deliveries.rows().is_empty());
+        assert!(app.pending.contains_key(&second.command_id));
+
+        app.select(main, true, String::new());
+        let original = app.pane().deliveries.rows();
+        assert_eq!(1, original.len());
+        assert_eq!(&first.command_id, &original[0].id);
+        assert_eq!(super::SubmissionStatus::Queued, original[0].status);
+        assert_eq!(Timing::NextTurn, original[0].timing);
+    }
+
+    #[test]
+    fn rejected_initial_model_leaves_same_draft_available_after_route_correction() {
+        let mut app = connected();
+        app.configure(AgentConfig {
+            model: Some("invalid-model".into()),
+            ..AgentConfig::default()
+        });
+        app.pane_mut().draft.insert("Keep the first draft");
+        app.send(Timing::Steer);
+        let Some(Job::Save(first)) = app.effects.pop() else {
+            panic!("initial send must be persisted")
+        };
+        app.update(Update::Saved(first.clone(), Ok(())));
+        app.update(Update::Sent(
+            first.command_id.clone(),
+            Err(Error::Service {
+                parameters: Default::default(),
+                status: 400,
+                code: "model_configuration".into(),
+                error_message: "Unknown model".into(),
+            }),
+        ));
+        assert_eq!("Keep the first draft", app.pane().draft.text());
+        assert!(!app.pane().exists);
+
+        app.configure(AgentConfig {
+            model: Some("available-model".into()),
+            ..AgentConfig::default()
+        });
+        app.send(Timing::Steer);
+        let Some(Job::Save(corrected)) = app.effects.pop() else {
+            panic!("corrected draft must be persisted")
+        };
+        assert_ne!(first.target.session_id, corrected.target.session_id);
+        assert_ne!(first.command_id, corrected.command_id);
+        assert!(
+            matches!(&corrected.action, Action::Send { text, create: Some(config), .. }
+            if text == "Keep the first draft" && config.model.as_deref() == Some("available-model"))
+        );
     }
 }
