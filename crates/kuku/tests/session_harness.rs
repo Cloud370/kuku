@@ -879,6 +879,143 @@ async fn required_reply_reaches_the_harness_before_delivery_without_another_mode
     }
 }
 
+#[tokio::test]
+async fn reopened_ask_user_renders_frozen_guidance_before_dispatch() {
+    let frozen = "{% if optional %}FROZEN_OPTIONAL{% endif %}";
+    for (template, dispatches, reopen_limit) in [
+        (frozen, 1, None),
+        ("{{ missing_guidance }}", 0, None),
+        (frozen, 1, Some(4096)),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut options, mut calls) = options(&root);
+        let prompts = root.path().join("prompts");
+        let guidance = prompts.join("runtime/question-pending.md");
+        fs::create_dir_all(guidance.parent().unwrap()).unwrap();
+        fs::write(&guidance, template).unwrap();
+        options.prompts_dir = Some(prompts.clone());
+        options.permission_mode = kuku::permission::PermissionMode::Ask;
+        let session = Session::open(options.clone()).await.unwrap();
+        session
+            .create_agent(
+                "create",
+                "main",
+                AgentConfig {
+                    no_skills: true,
+                    tools: Some(vec!["ask_user".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let text = if reopen_limit.is_some() {
+            "x".repeat(32 * 1024)
+        } else {
+            TASK.to_owned()
+        };
+        let input = session.send(Input::new("input", "main", text)).unwrap();
+        let (first, ask) = next(&mut calls, "main").await;
+        ask.send(Reply::Batch(vec![(
+            "format",
+            "ask_user",
+            json!({"question":"Which format?", "options":["csv","txt"], "if_unanswered":"skip"}),
+        )]))
+        .unwrap();
+        let turn = first.turn;
+        assert_eq!(wait(&session, &input).await, InputOutcome::Waiting { turn });
+        let approval = session.agent("main").unwrap().permission.unwrap();
+        let approved = session
+            .reply_permission("approve", "main", &approval.id, true)
+            .unwrap();
+        let (_, finish) = next(&mut calls, "main").await;
+        finish.send(Reply::Text("Done.")).unwrap();
+        assert_eq!(wait(&session, &input).await, completed(turn, "Done."));
+
+        // Restore exactly the committed approval, before the action ran.
+        let path = session.events_path().to_owned();
+        session.close().await.unwrap();
+        drop(session);
+        let journal = fs::read(&path).unwrap();
+        let end: usize = journal
+            .split_inclusive(|&byte| byte == b'\n')
+            .take(usize::try_from(approved.event_id).unwrap())
+            .map(<[u8]>::len)
+            .sum();
+        fs::write(&path, &journal[..end]).unwrap();
+        assert_eq!(EventStore::read_head(&path).unwrap(), approved.event_id);
+        fs::write(prompts.join("system.md"), [0xff]).unwrap();
+        fs::write(guidance, "REPLACED").unwrap();
+
+        options.limits.max_request_bytes = reopen_limit;
+        let reopened = Session::open(options).await.unwrap();
+        reopened.advance("main").unwrap();
+        if reopen_limit.is_some() {
+            // Only the next model Step needs to replay the oversized input.
+            let outcome = wait(&reopened, &input).await;
+            assert!(
+                matches!(&outcome,
+                    InputOutcome::Interrupted { error: Some(error), .. }
+                        if error.contains("request-byte budget")
+                ),
+                "{outcome:?}"
+            );
+            assert!(calls.try_recv().is_err());
+            let events = reopened.events(approved.event_id, 128).unwrap();
+            let question = events.iter().find(|event| matches!(&event.payload,
+                EventPayload::Unknown(value) if value["record"]["operation"] == "question_requested"
+                    && value["record"]["request"]["tool_call_id"] == "format"
+                    && value["record"]["guidance"] == "FROZEN_OPTIONAL"
+            )).expect("the approved question must precede model replay");
+            let results: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.payload {
+                    EventPayload::ToolResult {
+                        tool_call_id,
+                        status,
+                        model_content,
+                        ..
+                    } if tool_call_id == "format" => Some((event.id, status, model_content)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(results.len(), 1);
+            let (id, status, content) = results[0];
+            assert!(question.id < id);
+            assert_eq!(status, "ok");
+            let receipt: serde_json::Value = serde_json::from_str(content).unwrap();
+            assert_eq!(receipt["guidance"], "FROZEN_OPTIONAL");
+            reopened.close().await.unwrap();
+            continue;
+        }
+        let (followup, finish) = next(&mut calls, "main").await;
+        assert_eq!(followup.turn, turn);
+        let messages = followup.body["messages"].as_array().unwrap();
+        assert!(messages.starts_with(first.body["messages"].as_array().unwrap()));
+        let result = messages
+            .iter()
+            .find(|m| m["tool_call_id"] == "format")
+            .unwrap();
+        let content = result["content"].as_str().unwrap();
+        if dispatches == 1 {
+            let receipt: serde_json::Value = serde_json::from_str(content).unwrap();
+            assert_eq!(receipt["guidance"], "FROZEN_OPTIONAL");
+        } else {
+            assert!(content.contains("runtime/question-pending.md"), "{content}");
+        }
+        assert_eq!(reopened.agent("main").unwrap().questions.len(), dispatches);
+        let events = reopened.events(0, 128).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.payload.kind_name() == "runtime.tool_dispatched")
+                .count(),
+            dispatches
+        );
+        finish.send(Reply::Text("Done.")).unwrap();
+        assert_eq!(wait(&reopened, &input).await, completed(turn, "Done."));
+        reopened.close().await.unwrap();
+    }
+}
+
 const READ: &str = "inspect_file";
 const WRITE: &str = "change_file";
 const REASON: &str = "Review permits read-only plans.";
@@ -1086,12 +1223,56 @@ struct DeliverAnswers;
 
 impl Harness for DeliverAnswers {
     fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
-        match turn.inputs()?[0].command_id.as_str() {
+        let input = &turn.inputs()?[0];
+        if matches!(input.source, InputSource::Delegation { .. }) {
+            return Ok(Action::Deliver(FINDING.into()));
+        }
+        match input.command_id.as_str() {
             "direct" => Ok(Action::Deliver("Direct answer.".into())),
             "rewrite" if turn.candidate.is_some() => Ok(Action::Deliver("Edited answer.".into())),
             _ => DefaultHarness.next(turn),
         }
     }
+}
+
+#[tokio::test]
+async fn delivery_and_delegation_skip_broken_prompts_until_a_model_step() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    fs::write(root.path().join("system.md"), [0xff]).unwrap();
+    options.prompts_dir = Some(root.path().into());
+    let session = create_pair(options.with_harness("reviewer", Arc::new(DeliverAnswers))).await;
+
+    let direct = session
+        .send(Input::new("direct", "reviewer", TASK))
+        .unwrap();
+    assert!(matches!(wait(&session, &direct).await,
+        InputOutcome::Completed { output: Some(text), .. } if text == "Direct answer."
+    ));
+    let review = session.send(Input::new("review", "main", TASK)).unwrap();
+    // The reply may arrive before or after the coordinator commits its wait.
+    if matches!(wait(&session, &review).await, InputOutcome::Waiting { .. }) {
+        timeout(WAIT, session.wait_for_agent("reviewer"))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(matches!(wait(&session, &review).await,
+        InputOutcome::Completed { output: Some(text), .. } if text == FINDING
+    ));
+
+    let model = session.send(Input::new("model", "reviewer", TASK)).unwrap();
+    assert!(matches!(wait(&session, &model).await,
+        InputOutcome::Interrupted { error: Some(error), .. } if error.contains("failed to load prompts")
+    ));
+    assert!(calls.try_recv().is_err());
+    assert!(
+        !session.events(0, 128).unwrap().iter().any(|event| matches!(
+            event.payload.kind_name(),
+            "runtime.context_segment" | "runtime.step_prepared"
+        ))
+    );
+    session.close().await.unwrap();
 }
 
 fn answers(request: &ModelRequest) -> Vec<&str> {

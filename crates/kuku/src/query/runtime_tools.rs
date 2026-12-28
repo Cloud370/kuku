@@ -7,10 +7,12 @@ pub(crate) mod values;
 
 use std::path::Path;
 
+use serde::Deserialize;
+
 use crate::context::ToolSchema;
 use crate::event::EventPayload;
 use crate::permission::{ActionAuthorization, DispatchAccess, ToolAuthorization, authorize_action};
-use crate::session::runtime::JobControl;
+use crate::session::runtime::{AskUser, JobControl};
 use crate::tool::builtin::common::{changed_file_target, prepare_file_target};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Error, Result};
@@ -181,6 +183,7 @@ async fn dispatch(
     use super::slots::RetainedOutputSpec;
     enum Target<'a> {
         Inline,
+        Question(AskUser, String),
         Adapter(&'a crate::adapter::RegisteredTool, RetainedOutputSpec),
         Control(JobControl),
         Command(RetainedOutputSpec),
@@ -212,9 +215,27 @@ async fn dispatch(
         );
     }
 
+    // A resumed Skill call needs the admissions from earlier Steps.
+    if pending.context_cursor.is_none() && is_skill_tool(name) {
+        let mut cursor = Box::new(crate::context::runtime::ContextCursor::default());
+        cursor.refresh(&pending.events_path, agent, limits.context_replay_bytes())?;
+        pending.context_cursor = Some(cursor);
+    }
+
     // Reserve resources before recording dispatch. No adapter or tool can
     // observe the action until the Session has admitted it under the lock.
-    let target = if is_skill_tool(name) || is_inline(name) {
+    let target = if name == "ask_user" {
+        match prepare_question(pending, call) {
+            Ok((args, guidance)) => Ok(Target::Question(args, guidance)),
+            Err(error) => {
+                return finish_inline(
+                    pending,
+                    queued,
+                    ToolResultEnvelope::error("question preparation failed", error.to_string()),
+                );
+            }
+        }
+    } else if is_skill_tool(name) || is_inline(name) {
         Ok(Target::Inline)
     } else if let Some(registered) = session.inner.tool_adapters.get(name) {
         output_spec(pending, &call.id).map(|output| Target::Adapter(registered, output))
@@ -266,13 +287,23 @@ async fn dispatch(
 
     let tx = &batch.slot_event_tx;
     let slot = match target {
-        Target::Inline => {
+        Target::Inline | Target::Question(..) => {
             start_inline(pending, &mut queued);
-            let result = Box::pin(execute_inline(pending, &queued.tool_call))
-                .await
-                .unwrap_or_else(|error| {
-                    ToolResultEnvelope::error("session operation failed", error.to_string())
-                });
+            let result = if let Target::Question(args, guidance) = target {
+                session.request_question(
+                    pending.conversation.as_str(),
+                    pending.execution,
+                    pending.turn,
+                    &queued.tool_call.id,
+                    args,
+                    guidance.trim(),
+                )
+            } else {
+                Box::pin(execute_inline(pending, &queued.tool_call)).await
+            }
+            .unwrap_or_else(|error| {
+                ToolResultEnvelope::error("session operation failed", error.to_string())
+            });
             return record_inline_result(pending, &queued, result);
         }
         Target::Adapter(registered, output) => super::adapters::spawn_tool(
@@ -346,7 +377,6 @@ fn is_inline(name: &str) -> bool {
             | "send_message"
             | "list_agents"
             | "list_models"
-            | "ask_user"
             | "update_memory"
             | "read_output"
             | "search_output"
@@ -531,11 +561,36 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
     ]
 }
 
+fn prepare_question(pending: &TurnState, call: &ToolCall) -> Result<(AskUser, String)> {
+    let args = AskUser::deserialize(&call.args)
+        .map_err(|error| Error::InvalidArgument(format!("invalid ask_user arguments: {error}")))?;
+    // A resumed question needs only the frozen template. The next model
+    // Step may have a smaller replay budget than the one that proposed it.
+    let renderer = match pending
+        .context_cursor
+        .as_ref()
+        .and_then(|cursor| cursor.segment.as_ref())
+    {
+        Some(segment) => segment.catalog.renderer(),
+        None => crate::context::runtime::read_frozen_catalog(
+            &pending.events_path,
+            pending.conversation.as_str(),
+        )?
+        .ok_or_else(|| Error::InvalidEventStream("ask_user has no frozen context segment".into()))?
+        .renderer(),
+    };
+    let guidance = renderer.render(
+        "runtime/question-pending.md",
+        minijinja::context! { optional => args.if_unanswered == crate::IfUnanswered::Skip },
+    )?;
+    Ok((args, guidance))
+}
+
 async fn execute_inline(pending: &mut TurnState, call: &ToolCall) -> Result<ToolResultEnvelope> {
     if is_skill_tool(&call.name) {
         return execute_skill(pending, call).await;
     }
-    let (session, execution) = (pending.session.clone(), pending.execution);
+    let session = pending.session.clone();
     let agent = pending.conversation.as_str();
     let value = match call.name.as_str() {
         "list_models" => {
@@ -578,24 +633,6 @@ async fn execute_inline(pending: &mut TurnState, call: &ToolCall) -> Result<Tool
         "send_message" => agents::send_message(&session, agent, pending.turn, call)?,
         "list_agents" => agents::list(&session, &call.args)?,
         "update_memory" => return memory::execute(&session, pending, &call.id, &call.args).await,
-        "ask_user" => {
-            let args: crate::session::runtime::AskUser = serde_json::from_value(call.args.clone())
-                .map_err(|error| {
-                    Error::InvalidArgument(format!("invalid ask_user arguments: {error}"))
-                })?;
-            let guidance = pending.catalog.render(
-                "runtime/question-pending.md",
-                minijinja::context! { optional => args.if_unanswered == crate::IfUnanswered::Skip },
-            )?;
-            return session.request_question(
-                agent,
-                execution,
-                pending.turn,
-                &call.id,
-                args,
-                guidance.trim(),
-            );
-        }
         _ => {
             return Err(Error::InvalidArgument(format!(
                 "unknown session operation {}",

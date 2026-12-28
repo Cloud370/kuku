@@ -83,23 +83,11 @@ impl TurnSetup {
         };
         let kuku_home = session.inner.options.data_dir.clone();
         let session_id = session.id().to_owned();
-        let mut context_cursor = session
-            .inner
-            .take_recent_context(address, turn)
-            .filter(|_| matches!(preparation, Preparation::Turn) && !resume_turn);
-        let catalog = if let Some(catalog) =
-            crate::context::runtime::read_turn_catalog(&events_path, address, &mut context_cursor)?
-        {
-            catalog
-        } else if let Some(dir) = session.inner.options.prompts_dir.as_deref() {
-            crate::prompt::PromptCatalog::load_from_dir(dir).map_err(|error| {
-                Error::PromptRender(format!(
-                    "failed to load prompts from {}: {error}",
-                    dir.display()
-                ))
-            })?
-        } else {
-            crate::prompt::builtin_prompt_catalog()
+        let context_cursor = match session.inner.take_recent_context(address, turn) {
+            Some(cursor) if matches!(preparation, Preparation::Turn) && !resume_turn => {
+                cursor.revalidate(&events_path, address)?
+            }
+            _ => None,
         };
         let logs_config = config.logs();
         let runtime_log_path =
@@ -151,7 +139,6 @@ impl TurnSetup {
             skill_registry: None,
             skill_catalog_id: None,
             bundled_skill_verified: false,
-            catalog,
             stop: stop.clone(),
             model_request_count: resumed_model_request_count(&existing_events, turn, &conversation),
             tools,
@@ -231,15 +218,6 @@ impl TurnState {
             registry
                 .materialize_docs(&self.kuku_home, Some(stop))
                 .await?;
-        }
-        if resumes_skill {
-            let mut cursor = Box::new(crate::context::runtime::ContextCursor::default());
-            cursor.refresh(
-                &self.events_path,
-                address,
-                self.session.inner.options.limits.context_replay_bytes(),
-            )?;
-            self.context_cursor = Some(cursor);
         }
         self.skill_catalog_id = Some(catalog_id);
         self.skill_registry = Some(registry);

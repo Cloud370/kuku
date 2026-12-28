@@ -173,6 +173,30 @@ impl ContextCursor {
         Some(self)
     }
 
+    /// A new Turn can reuse the previous prefix only if the index still
+    /// selects it and no intervening cut or configuration requires replay.
+    pub(crate) fn revalidate(
+        mut self: Box<Self>,
+        path: &Path,
+        agent: &str,
+    ) -> Result<Option<Box<Self>>> {
+        let marks = EventStore::context_marks(path, agent)?;
+        if let Some(segment) = self.segment.as_ref()
+            && marks.segment.is_some_and(|active| active.id == segment.id)
+            && marks.latest_segment == self.latest_segment
+            && marks
+                .hidden
+                .last()
+                .is_none_or(|cut| cut.range.end <= self.after)
+            && marks.hidden_corrections.is_empty()
+            && marks.configurations.values().all(|id| *id <= self.after)
+        {
+            self.configurations = marks.configurations;
+            return Ok(Some(self));
+        }
+        Ok(None)
+    }
+
     pub(crate) fn configuration_for(&self, selectors: &RouteSelectors) -> u64 {
         self.configurations
             .get(selectors)
@@ -784,42 +808,16 @@ fn project_source(mut event: StoredEvent, agent: &str) -> Option<StoredEvent> {
 }
 
 pub(crate) fn read_frozen_catalog(path: &Path, agent: &str) -> Result<Option<PromptCatalog>> {
-    read_turn_catalog(path, agent, &mut None)
-}
-
-pub(crate) fn read_turn_catalog(
-    path: &Path,
-    agent: &str,
-    recent: &mut Option<Box<ContextCursor>>,
-) -> Result<Option<PromptCatalog>> {
-    let marks = EventStore::context_marks(path, agent)?;
-    // History cuts, hidden memory corrections and replacement segments need
-    // indexed replay before selecting the next request.
-    if let Some(cursor) = recent.as_mut()
-        && let Some(segment) = cursor.segment.as_ref()
-        && marks.segment.is_some_and(|active| active.id == segment.id)
-        && marks.latest_segment == cursor.latest_segment
-        && marks
-            .hidden
-            .last()
-            .is_none_or(|cut| cut.range.end <= cursor.after)
-        && marks.hidden_corrections.is_empty()
-        && marks.configurations.values().all(|id| *id <= cursor.after)
-    {
-        cursor.configurations = marks.configurations;
-        return Ok(Some(segment.catalog.clone()));
-    }
-    *recent = None;
-    let Some(segment) = marks.segment else {
+    let Some(segment) = EventStore::context_marks(path, agent)?.segment else {
         return Ok(None);
     };
-    let EventPayload::Unknown(value) = read_indexed_event(path, segment.id)?.payload else {
+    let EventPayload::Unknown(mut value) = read_indexed_event(path, segment.id)?.payload else {
         return Ok(None);
     };
     value
-        .get("catalog")
+        .get_mut("catalog")
         .filter(|catalog| !catalog.is_null())
-        .map(|catalog| serde_json::from_value(catalog.clone()).map_err(Error::from))
+        .map(|catalog| serde_json::from_value(catalog.take()).map_err(Error::from))
         .transpose()
 }
 

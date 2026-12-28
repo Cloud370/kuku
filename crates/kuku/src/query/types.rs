@@ -278,7 +278,6 @@ pub(super) struct TurnState {
     pub(super) skill_registry: Option<crate::skill::registry::SkillRegistry>,
     pub(super) skill_catalog_id: Option<String>,
     pub(super) bundled_skill_verified: bool,
-    pub(super) catalog: crate::prompt::PromptCatalog,
     /// Offer a status snapshot on the first silent wait after user or host steering.
     pub(super) feedback_before_wait: bool,
     pub(super) stop: tokio::sync::watch::Receiver<Option<crate::StopSource>>,

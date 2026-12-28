@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -100,10 +101,13 @@ pub(super) async fn prepare(
         }
     };
     let previous = cursor.segment.as_ref();
-    let catalog = previous.map_or(&pending.catalog, |segment| &segment.catalog);
+    let catalog = match previous {
+        Some(segment) => Cow::Borrowed(&segment.catalog),
+        None => Cow::Owned(load_catalog(pending)?),
+    };
     let current_date = current_date_string();
-    super::provider::render_tool_descriptions(&mut tools, catalog)?;
-    let behavior = super::provider::render_agent_behavior(pending, &tools, catalog, resolved)?;
+    super::provider::render_tool_descriptions(&mut tools, &catalog)?;
+    let behavior = super::provider::render_agent_behavior(pending, &tools, &catalog, resolved)?;
     let current_signature = signature(
         pending,
         resolved,
@@ -134,7 +138,7 @@ pub(super) async fn prepare(
             let notes = load_memory_sources(pending).await?;
             Arc::new(initial_segment(
                 pending,
-                catalog,
+                catalog.into_owned(),
                 &tools,
                 &behavior,
                 resolved,
@@ -178,8 +182,10 @@ pub(super) async fn prepare(
         }
         messages.retain(|admitted| !admitted.message.blocks.is_empty());
     }
-    let date_message =
-        CanonicalMessage::user_text(crate::prompt::render_runtime_date(catalog, &current_date)?);
+    let date_message = CanonicalMessage::user_text(crate::prompt::render_runtime_date(
+        &segment.catalog,
+        &current_date,
+    )?);
     let date_already_admitted = messages.iter().any(|admitted| {
         admitted.origin == MessageOrigin::Runtime && admitted.message == date_message
     }) || custom_project_policy_has_date(&segment, &current_date);
@@ -200,7 +206,7 @@ pub(super) async fn prepare(
             &tools,
             resolved,
             pending.session.inner.options.model_adapter.is_none(),
-            catalog,
+            &segment.catalog,
         )?;
         segment.tools = tools;
         adapt_new_segment_tools(resolved, &mut segment.tools);
@@ -381,9 +387,21 @@ fn adapt_new_segment_tools(resolved: &ResolvedProvider, tools: &mut [crate::cont
     }
 }
 
+fn load_catalog(pending: &TurnState) -> Result<PromptCatalog> {
+    let Some(dir) = pending.session.inner.options.prompts_dir.as_deref() else {
+        return Ok(crate::prompt::builtin_prompt_catalog());
+    };
+    PromptCatalog::load_from_dir(dir).map_err(|error| {
+        Error::PromptRender(format!(
+            "failed to load prompts from {}: {error}",
+            dir.display()
+        ))
+    })
+}
+
 fn initial_segment(
     pending: &TurnState,
-    catalog: &PromptCatalog,
+    catalog: PromptCatalog,
     tools: &[crate::context::ToolSchema],
     behavior: &str,
     resolved: &ResolvedProvider,
@@ -424,7 +442,7 @@ fn initial_segment(
         Some(resolved),
         pending.session.inner.options.model_adapter.is_none(),
     );
-    let (mut assembly, slot) = assemble_segment_context(input, catalog, agent)?;
+    let (mut assembly, slot) = assemble_segment_context(input, &catalog, agent)?;
     if !pending.conversation.is_main() {
         assembly
             .prelude_messages
@@ -450,7 +468,7 @@ fn initial_segment(
         system_prompt: assembly.system_prompt,
         prelude: assembly.prelude_messages,
         tools: assembly.tools,
-        catalog: catalog.clone(),
+        catalog,
         connection: String::new(),
         protocol: String::new(),
         model: String::new(),
