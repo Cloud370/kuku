@@ -20,6 +20,8 @@ RUST_SCOPES = {"terminal": TERMINAL, "hosts": (*TERMINAL, "kuku-client", "kuku-s
 
 # Exercise the process boundary that changed. The full suite owns variants of each flow.
 CASE_RULES = (
+    (("scripts/acceptance/fixtures/aimock.mjs", "scripts/acceptance/package*.json"),
+     ("statusline", "reading-activities")),
     (("crates/kuku/src/session/runtime/delegat*", "crates/kuku/src/session/runtime/driver.rs",
       "crates/kuku/src/query/runtime_tools/agents.rs", "crates/kuku/src/query/runtime_tools.rs",
       "crates/kuku/prompts/blocks/delegation.md", "scripts/acceptance/interactive_script.py"),

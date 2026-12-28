@@ -91,6 +91,11 @@ class CiPlanTests(TestCase):
                 self.assertFalse(web)
                 self.assertEqual([("ubuntu-latest", "startup-info")], [(job["os"], job["cases"]) for job in jobs])
 
+    def test_gateway_changes_exercise_streaming_and_batch_tools(self):
+        for name in ("fixtures/aimock.mjs", "package.json", "package-lock.json"):
+            jobs, _, _ = plan("pull_request", paths=(f"scripts/acceptance/{name}",))
+            self.assertEqual(["statusline,reading-activities"], [job["cases"] for job in jobs])
+
     def test_native_checks_cover_only_affected_platforms_and_boundaries(self):
         for path, expected in (
             ("crates/kuku/src/util/fs_sync.rs", ["windows-latest"]),

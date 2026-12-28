@@ -9,10 +9,10 @@ import re
 import secrets
 import shutil
 import tempfile
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from evidence import comparison_path, inspect_sdk, is_completed_turn
-from interactive_fixture import CONFIG, EXE, InstalledClient, Provider, http_fixture, scratch_directory, serve
+from interactive_fixture import EXE, InstalledClient, Provider, scratch_directory, serve
 from interactive_intent import history, sanitize_report, save_screen, submit, wait_for_turn
 from paid_model import REQUIRED_WORKSPACE_TOOLS, RequestBoundary, RunLimits, paid_budget, route_for
 from run import (ROOT, capture, command_environment, config_record, extract_release_binary, load_secrets, now,
@@ -58,12 +58,10 @@ HANDOFF_PROMPT = (
 )
 
 
-def select_provider(args, stack, bridge, report):
+def select_provider(args, stack, report):
     if args.provider is None:
-        provider = Provider(bridge)
-        endpoint = stack.enter_context(http_fixture(provider.dispatch))
-        config = CONFIG.read_text(encoding="utf-8").replace("MOCK_PORT", str(urlsplit(endpoint).port))
-        return provider, config, {}, (), None
+        provider = Provider()
+        return provider, stack.enter_context(provider.config()), {}, (), None
 
     credentials = load_secrets(args.secrets)
     key = credentials.get(f"KUKU_TEST_{args.provider.upper()}_API_KEY")
@@ -656,7 +654,7 @@ def run_workspace(args, directory, record):
             workspace.mkdir()
             if not args.handoff_only:
                 shutil.copy2(bridge, workspace / PROGRAM)
-            provider, text, environment, masked, budget = select_provider(args, stack, bridge, report)
+            provider, text, environment, masked, budget = select_provider(args, stack, report)
             config = scratch / "config.toml"
             config.write_text(text, encoding="utf-8")
             report["config"] = config_record(config)

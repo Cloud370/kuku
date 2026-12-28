@@ -1117,8 +1117,8 @@ def skill_real_path(client):
         assert cache.is_dir() and root.parent.samefile(cache), (root, cache)
         files = [("tools-page", "tools.md"), ("skill-page", "skill-format.md")]
         loaded.reply([
-            {"type": "tool_use", "id": call_id, "name": "read_file",
-             "input": {"path": str(root / "references/docs/en/reference" / file), "limit": 7}}
+            {"type": "toolCall", "id": call_id, "name": "read_file",
+             "arguments": {"path": str(root / "references/docs/en/reference" / file), "limit": 7}}
             for call_id, file in files
         ])
         pages = client.provider.next("skill-page")

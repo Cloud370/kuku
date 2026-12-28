@@ -12,7 +12,7 @@ from interactive_fixture import (
 
 def stage(call, actions, note=None):
     blocks = [{"type": "text", "text": note}] if note else []
-    blocks.extend({"type": "tool_use", "id": key, "name": tool, "input": values}
+    blocks.extend({"type": "toolCall", "id": key, "name": tool, "arguments": values}
                   for key, tool, values in actions)
     call.reply(blocks)
 

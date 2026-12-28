@@ -14,5 +14,5 @@ ENV HOME=/tmp \
     PYTHONDONTWRITEBYTECODE=1 \
     XMODIFIERS=@im=ibus
 
-COPY scenario.py /test/desktop.py
+COPY --from=node:24-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 ENTRYPOINT ["dbus-run-session", "--", "python3", "/test/desktop.py"]

@@ -9,7 +9,7 @@ import threading
 import time
 from urllib.parse import urlencode
 
-from interactive_fixture import history, is_composer_heading, InstalledClient, Response, TOOL_OUTPUT, TOOL_PROGRAM, Terminal, eventually, http_fixture, json_response, run_cases
+from interactive_fixture import history, is_composer_heading, InstalledClient, TOOL_OUTPUT, TOOL_PROGRAM, Terminal, eventually, http_fixture, json_response, run_cases
 from interactive_history import cross_session_input_history, edit_message_in_transcript, paginated_rewind, rewind_failed_input, rewind_files
 from interactive_model_recovery import assert_live_elapsed, assert_testing_navigation, assert_wide_setup, recovery_cases
 from interactive_rendering import has_selected_queued_input, queued_input_click_position
@@ -748,15 +748,14 @@ def setup_probe_progress(binary, bridge, directory):
         if method == "GET" and path == "/api/v1/models":
             return json_response({}, 404)
         assert (method, path) == ("POST", "/v1/chat/completions")
+        raw = body
         body = json.loads(body)
         model, effort = body["model"], body.get("reasoning_effort")
         if body.get("stream"):
             runtime_requests.append((model, effort))
-            chunks = [
-                {"choices": [{"index": 0, "delta": {"content": "Saved effort sent."}}]},
-                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-            ]
-            return Response(200, ("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode(), "text/event-stream")
+            return instance.provider.generate(raw, {"Content-Type": headers["Content-Type"]}, {
+                "match": {}, "response": {"content": "Saved effort sent."},
+            }, path)
         assert body["max_tokens"] == 4096
         if not trials:
             api_checks.wait()

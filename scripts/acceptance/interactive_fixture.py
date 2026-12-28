@@ -1,7 +1,7 @@
 """Local, deterministic boundaries for testing an installed interactive client."""
 
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -268,10 +268,10 @@ def serve(handler):
 
 
 class ProviderCall:
-    def __init__(self, body, bridge, index):
+    def __init__(self, body, generate, index):
         self.received_ms = time.time_ns() // 1_000_000
         self.request = json.loads(body)
-        self.bridge = bridge
+        self.generate = generate
         self.id = f"msg_fixture_{index}"
         self.response = queue.Queue(maxsize=1)
         self.completed_job = None
@@ -307,39 +307,20 @@ class ProviderCall:
         )
         return self
 
-    def reply(self, content, usage=None, *, pauses=(), chunk_size=None):
-        has_tool = any(block["type"] == "tool_use" for block in content)
-        message = {
-            "id": self.id, "type": "message", "role": "assistant", "content": content,
-            "stop_reason": "tool_use" if has_tool else "end_turn",
-            "usage": usage if usage is not None else {
-                "input_tokens": 8, "output_tokens": 5,
-                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
-            },
-        }
-        result = subprocess.run([self.bridge, "--anthropic-response"],
-                                input=json.dumps(message).encode("utf-8"),
-                                capture_output=True, timeout=TIMEOUT, check=True)
-        stream = result.stdout
+    def reply(self, blocks, usage=None, *, pauses=(), chunk_size=None):
+        fixture = {"match": {}, "response": {
+            "id": self.id, "blocks": blocks,
+            "usage": usage if usage is not None else {"input_tokens": 8, "output_tokens": 5},
+        }}
         if chunk_size:
-            records = []
-            for record in stream.split(b"\n\n"):
-                if record.startswith(b"event: content_block_delta\n"):
-                    _, data = record.split(b"\ndata: ", 1)
-                    event = json.loads(data)
-                    text = event["delta"]["text"]
-                    for offset in range(0, len(text), chunk_size):
-                        event["delta"]["text"] = text[offset:offset + chunk_size]
-                        records.append(b"event: content_block_delta\ndata: " + json.dumps(event).encode())
-                else:
-                    records.append(record)
-            stream = b"\n\n".join(records)
-        offsets = ()
+            fixture["chunkSize"] = chunk_size
+        response = self.generate(fixture)
         if pauses:
-            starts = list(re.finditer(rb"^event: content_block_start\n", stream, re.MULTILINE))
+            starts = list(re.finditer(rb"^event: content_block_start\n", response.body, re.MULTILINE))
             assert len(starts) == len(pauses) + 1, "Each streamed fixture segment needs an SSE content block"
             offsets = tuple((start.start(), pause) for start, pause in zip(starts[1:], pauses))
-        self.response.put_nowait(Response(200, stream, "text/event-stream", offsets))
+            response = replace(response, pauses=offsets)
+        self.response.put_nowait(response)
 
     @contextlib.contextmanager
     def streaming_text(self, *parts, usage=None, chunk_size=None):
@@ -356,7 +337,7 @@ class ProviderCall:
         self.reply([{"type": "text", "text": text}], usage)
 
     def tool(self, tool_name, call_id, **inputs):
-        self.reply([{"type": "tool_use", "id": call_id, "name": tool_name, "input": inputs}])
+        self.reply([{"type": "toolCall", "id": call_id, "name": tool_name, "arguments": inputs}])
 
     def fail(self):
         self.response.put_nowait(json_response({
@@ -485,7 +466,7 @@ class DenseTranscript:
                 screen = f"Could not capture terminal screen: {screen_error}"
             raise AssertionError(f"{error}\nLast terminal screen:\n{screen}") from error
         for batch in (self.reads, self.other_tools):
-            call.reply([{"type": "tool_use", "id": identity, "name": tool, "input": args}
+            call.reply([{"type": "toolCall", "id": identity, "name": tool, "arguments": args}
                         for tool, identity, args in batch])
             call = provider.next(batch[-1][1])
         self.client.gated_tool(self.workspace, call, "dense-gate", executable=executable)
@@ -612,15 +593,50 @@ class MarkdownDocument:
 
 
 class Provider:
-    def __init__(self, bridge):
-        self.bridge = bridge
+    def __init__(self):
         self.calls = queue.Queue()
         self.sequence = count(1)
+        self.fixture_lock = threading.Lock()
 
-    def dispatch(self, method, path, _headers, body):
+    @contextlib.contextmanager
+    def config(self):
+        env = {name: os.environ[name] for name in ("PATH", "HOME", "SYSTEMROOT", "USERPROFILE") if name in os.environ}
+        with subprocess.Popen(["node", CONFIG.with_name("aimock.mjs")], env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+            try:
+                ready = queue.Queue()
+                threading.Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True).start()
+                try:
+                    port = ready.get(timeout=TIMEOUT)
+                except queue.Empty as error:
+                    raise AssertionError("Timed out starting aiMock") from error
+                assert port, "aiMock failed to start. Run npm ci --prefix scripts/acceptance"
+                self.gateway = f"http://127.0.0.1:{int(port)}"
+                with http_fixture(self.dispatch) as endpoint:
+                    yield CONFIG.read_text(encoding="utf-8").replace("MOCK_PORT", str(urlsplit(endpoint).port))
+            finally:
+                process.terminate()
+
+    def generate(self, body, headers, fixture, path="/v1/messages"):
+        # Only fixture registration and rendering are exclusive. Calls can be
+        # answered out of order and paused on the wire independently.
+        with self.fixture_lock:
+            try:
+                local_request(self.gateway, "POST", "/__aimock/fixtures",
+                              body=json.dumps({"fixtures": [fixture]}).encode(),
+                              headers={"Content-Type": "application/json"}).as_json()
+                response = local_request(self.gateway, "POST", path, body=body, headers=headers)
+                assert response.status == 200, f"aiMock rejected the request (HTTP {response.status})"
+                return response
+            finally:
+                local_request(self.gateway, "POST", "/__aimock/reset").as_json()
+
+    def dispatch(self, method, path, headers, body):
         if method != "POST" or path != "/v1/messages":
             return json_response({}, 404)
-        call = ProviderCall(body, self.bridge, next(self.sequence))
+        protocol = {name: headers[name] for name in ("Content-Type", "anthropic-version", "anthropic-beta")
+                    if name in headers}
+        call = ProviderCall(body, lambda fixture: self.generate(body, protocol, fixture), next(self.sequence))
         self.calls.put(call)
         try:
             return call.response.get(timeout=2 * TIMEOUT)
@@ -825,7 +841,7 @@ class InstalledClient:
             (self.home / "tui.toml").write_text('language = "en"\n', encoding="utf-8")
         self.discovery = self.home / "service" / "connection.json"
         self.tool_workspaces = []
-        self.provider = Provider(bridge)
+        self.provider = Provider()
         self.env = {key: value for key, value in os.environ.items()
                     if not key.upper().startswith("KUKU_") and not key.upper().endswith("_PROXY")}
         self.env.update(KUKU_HOME=str(self.home), NO_PROXY="127.0.0.1,localhost",
@@ -833,8 +849,7 @@ class InstalledClient:
 
     def __enter__(self):
         with contextlib.ExitStack() as startup:
-            endpoint = startup.enter_context(http_fixture(self.provider.dispatch))
-            config = CONFIG.read_text(encoding="utf-8").replace("MOCK_PORT", str(urlsplit(endpoint).port))
+            config = startup.enter_context(self.provider.config())
             (self.home / "config.toml").write_text(config, encoding="utf-8")
             self.fixture = startup.pop_all()
         return self

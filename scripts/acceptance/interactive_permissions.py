@@ -171,9 +171,9 @@ def restart_pending_script(client, workspace, *, approved):
         terminal.expect("New session", state="Ready")
         terminal.submit(title)
         client.provider.next(title).reply([
-            {"type": "tool_use", "id": "interrupted-script", "name": "run_js", "input": {"code": code}},
-            {"type": "tool_use", "id": "queued-write", "name": "write_file",
-             "input": {"path": sibling, "content": "must stay undispatched"}},
+            {"type": "toolCall", "id": "interrupted-script", "name": "run_js", "arguments": {"code": code}},
+            {"type": "toolCall", "id": "queued-write", "name": "write_file",
+             "arguments": {"path": sibling, "content": "must stay undispatched"}},
         ])
         terminal.expect("Tool approvals (1) · F2 Review")
         terminal.press(F2)

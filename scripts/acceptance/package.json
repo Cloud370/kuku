@@ -1,0 +1,7 @@
+{
+  "name": "kuku-acceptance",
+  "private": true,
+  "devDependencies": {
+    "@copilotkit/aimock": "1.62.0"
+  }
+}

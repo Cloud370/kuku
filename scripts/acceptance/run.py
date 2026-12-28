@@ -603,7 +603,10 @@ def run_linux_desktop(binary, bridge, scratch, evidence, record, checked):
                "--pids-limit", "256", "--memory", "1g", "--cpus", "2", "--log-driver", "none",
                "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777"]
     for source, target in ((binary, "/test/kuku"), (bridge, "/test/bridge"),
+                           (desktop / "scenario.py", "/test/desktop.py"),
                            (Path(__file__).with_name("interactive_fixture.py"), "/test/interactive_fixture.py"),
+                           (Path(__file__).with_name("node_modules"), "/test/node_modules"),
+                           (CONFIG.with_name("aimock.mjs"), "/test/fixtures/aimock.mjs"),
                            (Path(__file__).with_name("evidence.py"), "/test/evidence.py"),
                            (CONFIG, "/test/fixtures/config.toml"), (evidence, "/evidence")):
         options = ["type=bind", f"source={source.resolve()}", f"target={target}"]

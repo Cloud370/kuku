@@ -70,6 +70,13 @@ jobs:
         if: matrix.installed == 'full'
         shell: bash
         run: cargo install --locked --timings --path apps/kuku --features embedded-web-assets --root "$RUNNER_TEMP/kuku-ci-install"
+      - uses: actions/setup-node@v4
+        if: matrix.installed != 'none'
+        with:
+          node-version: 24
+      - name: Install the local model fixture
+        if: matrix.installed != 'none'
+        run: npm ci --prefix scripts/acceptance --ignore-scripts --no-audit --no-fund
       - name: Prepare isolated Windows Terminal desktop
         id: windows_desktop
         if: runner.os == 'Windows' && (matrix.installed == 'full' || matrix.installed == 'desktop')

@@ -46,11 +46,13 @@ Report the result and any remaining trade-off in the PR. For dependency changes,
 During development, select a relevant scenario. Omit `--cases` for the complete controlled terminal suite.
 
 ```bash
+# Once per checkout or lockfile change, with Node.js 20.15 or newer
+npm ci --prefix scripts/acceptance --ignore-scripts --no-audit --no-fund
 python3 scripts/acceptance/run.py interactive --cases statusline
 python3 scripts/acceptance/run.py interactive --binary PATH_TO_BINARY --cases statusline
 ```
 
-These checks use a local provider and run the real client and service over PTY or ConPTY. For native smoke, browser handoff, release archives, package upgrades, desktop input, and replay, see the [installed client recipes](testing-advanced.md#installed-client-recipes).
+These checks run the real client and service over PTY or ConPTY. Use aiMock on loopback for ordinary model responses and tool calls. Keep interaction scenarios and assertions in kuku. Reserve raw protocol fixtures for cases that need specific wire bytes or failures. The gateway is a test dependency only. For native smoke, browser handoff, release archives, package upgrades, desktop input, and replay, see the [installed client recipes](testing-advanced.md#installed-client-recipes).
 
 ## Test ownership and evidence
 

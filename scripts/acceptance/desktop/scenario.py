@@ -399,6 +399,7 @@ def main():
         packages = command("dpkg-query", "-W", "-f=${Package} ${Version}\n", "xfce4-terminal", "libvte-2.91-0",
                            "openbox", "xvfb", "ibus", "ibus-libpinyin").stdout
         result["packages"] = packages.decode().splitlines()
+        result["node"] = command("node", "--version").stdout.decode().strip()
         with tempfile.TemporaryDirectory(prefix="kuku-desktop-") as temporary:
             base = Path(temporary)
             environments(base)

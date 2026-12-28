@@ -179,6 +179,13 @@ jobs:
           $preflight = Get-Content benchmarks/acceptance/windows-terminal-preflight.json -Raw | ConvertFrom-Json
           "KUKU_RELEASE_TERMINAL=$($preflight.terminal)" >> $env:GITHUB_ENV
 
+      - uses: actions/setup-node@v4
+        if: matrix.platform != 'linux-aarch64'
+        with:
+          node-version: 24
+      - name: Install the local model fixture
+        if: matrix.platform != 'linux-aarch64'
+        run: npm ci --prefix scripts/acceptance --ignore-scripts --no-audit --no-fund
       - name: Verify the native release archive
         if: matrix.platform != 'linux-aarch64'
         run: >-
@@ -213,6 +220,11 @@ jobs:
         with:
           name: kuku-linux-aarch64
           path: artifacts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install the local model fixture
+        run: npm ci --prefix scripts/acceptance --ignore-scripts --no-audit --no-fund
       - name: Install and smoke test the ARM64 release archive
         env:
           PYTHONPATH: scripts/acceptance

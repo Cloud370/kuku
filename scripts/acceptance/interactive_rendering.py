@@ -303,7 +303,7 @@ def client_clock_history(client):
         terminal.submit(prompt)
         client.provider.next(prompt).reply([
             {"type": "text", "text": first},
-            {"type": "tool_use", "id": "clock-read", "name": "read_file", "input": {"path": "clock.txt"}},
+            {"type": "toolCall", "id": "clock-read", "name": "read_file", "arguments": {"path": "clock.txt"}},
         ])
         client.provider.next("clock-read").expect_tool_output("clock-read", "clock fixture").text(final)
         terminal.expect(final, state="Finished")
@@ -380,8 +380,8 @@ def reading_activity_history(client):
     def read_batch(call, paths, separator=None):
         content = [{"type": "text", "text": separator}] if separator else []
         content.extend({
-            "type": "tool_use", "id": path.removesuffix(".txt"),
-            "name": "read_file", "input": {"path": path}
+            "type": "toolCall", "id": path.removesuffix(".txt"),
+            "name": "read_file", "arguments": {"path": path}
         } for path in paths)
         call.reply(content)
         next_call = client.provider.next(paths[-1].removesuffix(".txt"))

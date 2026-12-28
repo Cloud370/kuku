@@ -46,11 +46,13 @@ cargo test -p kuku --features test_support --test provider_integration --test se
 开发时选择相关场景。省略 `--cases` 可运行完整的可控终端场景。
 
 ```bash
+# 首次检出或依赖锁文件变化后运行一次，使用 Node.js 20.15 或更高版本
+npm ci --prefix scripts/acceptance --ignore-scripts --no-audit --no-fund
 python3 scripts/acceptance/run.py interactive --cases statusline
 python3 scripts/acceptance/run.py interactive --binary PATH_TO_BINARY --cases statusline
 ```
 
-这些检查通过 PTY 或 ConPTY 驱动真实客户端与服务，模型请求由本地可控 Provider 接收。原生冒烟、浏览器交接、发行包、安装升级、桌面输入和回放见[安装验收操作](testing-advanced.md#安装验收操作)。
+这些检查通过 PTY 或 ConPTY 驱动真实客户端与服务。普通模型回复和工具调用交给本机回环地址上的 aiMock，kuku 维护交互场景和断言。只有需要指定协议字节或模拟故障的用例才直接构造协议响应。网关只供测试使用。原生冒烟、浏览器交接、发行包、安装升级、桌面输入和回放见[安装验收操作](testing-advanced.md#安装验收操作)。
 
 ## 测试归属与证据
 
