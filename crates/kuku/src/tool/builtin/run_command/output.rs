@@ -23,7 +23,6 @@ pub(crate) const MAX_FRAME_BYTES: usize = 8192;
 const MAX_READ_BYTES: usize = super::RUN_COMMAND_MAX_CHARS;
 const DEFAULT_READ_BYTES: usize = 16 * 1024;
 const MAX_READ_SEGMENTS: usize = 4096;
-const MAX_SEARCH_BYTES: usize = 4096;
 pub(crate) const MAX_OUTPUT_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_SUMMARY_LINES: usize = 6;
 const MAX_SUMMARY_LINE_BYTES: usize = 192;
@@ -50,10 +49,8 @@ impl Default for OutputLimits {
 pub struct OutputRead {
     /// The starting byte offset across both captured streams.
     pub offset: u64,
-    /// The maximum raw bytes to scan, between 1 and 80000.
+    /// The maximum raw bytes to read, between 1 and 80000.
     pub limit: usize,
-    /// An optional literal filter of up to 4096 bytes that fits within the scan limit.
-    pub search: Option<String>,
 }
 
 impl Default for OutputRead {
@@ -61,7 +58,6 @@ impl Default for OutputRead {
         Self {
             offset: 0,
             limit: DEFAULT_READ_BYTES,
-            search: None,
         }
     }
 }
@@ -113,7 +109,7 @@ pub struct OutputChunk {
     pub output_id: String,
     /// The requested starting byte offset.
     pub offset: u64,
-    /// The next byte offset to read, including any overlap required by literal search.
+    /// The next byte offset to read in capture order.
     pub next_offset: u64,
     /// The total retained payload bytes across both captured streams.
     pub total_bytes: u64,
@@ -127,8 +123,6 @@ pub struct OutputChunk {
     pub capture_truncated: bool,
     /// Whether pipe cleanup reached its deadline before capture ended.
     pub cleanup_incomplete: bool,
-    /// Whether literal search filtered the returned stream segments.
-    pub filtered: bool,
     /// Whether decoding the returned segments replaced invalid or split UTF-8 bytes.
     pub lossy_utf8: bool,
     /// Whether more retained bytes remain after the continuation offset.
@@ -524,7 +518,6 @@ pub(super) fn read_output_tails(
         OutputRead {
             offset: stream_bytes[slot].saturating_sub(limit as u64),
             limit,
-            search: None,
         }
     });
     let mut windows = [OutputWindow::default(), OutputWindow::default()];
@@ -758,13 +751,6 @@ fn validate_read(request: &OutputRead) -> io::Result<()> {
             "output read limit must be between 1 and 80000 bytes",
         ));
     }
-    if let Some(search) = &request.search {
-        if search.is_empty() || search.len() > MAX_SEARCH_BYTES || search.len() > request.limit {
-            return Err(invalid_output(
-                "literal search must contain 1-4096 bytes and fit the read limit",
-            ));
-        }
-    }
     Ok(())
 }
 
@@ -776,52 +762,25 @@ fn render_chunk(
     total_bytes: u64,
     file: &mut fs::File,
 ) -> io::Result<OutputChunk> {
-    let mut next_offset = request.offset.saturating_add(window.bytes.len() as u64);
+    let next_offset = request.offset.saturating_add(window.bytes.len() as u64);
     let has_more = next_offset < total_bytes;
-    let ranges = match &request.search {
-        Some(search) => {
-            if (has_more && window.bytes.len() >= search.len()) || (!has_more && !metadata.complete)
-            {
-                next_offset -= window.bytes.len().min(search.len() - 1) as u64;
-            }
-            let matcher =
-                regex::bytes::Regex::new(&regex::escape(search)).map_err(invalid_output)?;
-            matcher
-                .find_iter(&window.bytes)
-                .map(|hit| hit.range())
-                .collect::<Vec<_>>()
-        }
-        None => std::iter::once(0..window.bytes.len()).collect(),
-    };
-    let mut ranges = ranges.into_iter().peekable();
-    let mut segments = Vec::new();
+    let mut segments = Vec::with_capacity(window.spans.len());
     let mut lossy_utf8 = false;
     let complete = metadata.complete && !metadata.quota_truncated && !metadata.cleanup_incomplete;
     for span in window.spans {
-        while ranges
-            .peek()
-            .is_some_and(|range| range.end <= span.range.start)
-        {
-            ranges.next();
-        }
-        if ranges
-            .peek()
-            .is_some_and(|range| range.start < span.range.end)
-        {
-            let bytes = &window.bytes[span.range.clone()];
-            let ends_stream = complete
-                && span.offset + bytes.len() as u64 == window.stream_ends[span.stream as usize];
-            let (text, lossy) = display_text(bytes, span.starts_line(file, bytes)?, ends_stream);
-            let raw_bytes = matches!(text, Cow::Owned(_)).then(|| bytes.to_vec());
-            lossy_utf8 |= lossy;
-            segments.push(OutputSegment {
-                stream: span.stream,
-                offset: span.offset,
-                bytes: bytes.len(),
-                text: text.into_owned(),
-                raw_bytes,
-            });
-        }
+        let bytes = &window.bytes[span.range.clone()];
+        let ends_stream = complete
+            && span.offset + bytes.len() as u64 == window.stream_ends[span.stream as usize];
+        let (text, lossy) = display_text(bytes, span.starts_line(file, bytes)?, ends_stream);
+        let raw_bytes = matches!(text, Cow::Owned(_)).then(|| bytes.to_vec());
+        lossy_utf8 |= lossy;
+        segments.push(OutputSegment {
+            stream: span.stream,
+            offset: span.offset,
+            bytes: bytes.len(),
+            text: text.into_owned(),
+            raw_bytes,
+        });
     }
     Ok(OutputChunk {
         output_id: output_id.to_string(),
@@ -833,7 +792,6 @@ fn render_chunk(
         complete: metadata.complete,
         capture_truncated: metadata.quota_truncated,
         cleanup_incomplete: metadata.cleanup_incomplete,
-        filtered: request.search.is_some(),
         lossy_utf8,
         has_more,
     })

@@ -1128,7 +1128,6 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
         complete: true,
         capture_truncated: false,
         cleanup_incomplete: false,
-        filtered: false,
         lossy_utf8: false,
     };
     transcript.apply_inline_output(1, Ok(page(0, first_page)));

@@ -397,7 +397,6 @@ mod tests {
             complete: true,
             capture_truncated: false,
             cleanup_incomplete: false,
-            filtered: false,
             lossy_utf8: false,
             has_more,
         }

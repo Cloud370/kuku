@@ -162,7 +162,6 @@ async fn file_snapshot_is_shared_by_exact_reference_and_read_on_demand_after_reo
     let request = OutputRead {
         offset: saved.reference.bytes - tail.len() as u64,
         limit: tail.len(),
-        search: None,
     };
     let chunk = reopened
         .read_agent_output("reviewer", &saved.reference.id, &request)

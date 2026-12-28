@@ -497,7 +497,6 @@ fn json_fields(value: &Value) -> Value {
         "complete",
         "capture_complete",
         "capture_truncated",
-        "filtered",
         "lossy_utf8",
         "scan_complete",
         "name",

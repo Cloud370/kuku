@@ -212,7 +212,6 @@ return (await command.stdout.text()).repeat(2000);"#,
                     &OutputRead {
                         offset: output.bytes - 1,
                         limit: 1,
-                        search: None,
                     },
                 )
                 .unwrap();

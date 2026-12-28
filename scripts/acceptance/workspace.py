@@ -91,7 +91,7 @@ def mock_result(call, identity):
 
 def report_from_chunk(chunk):
     if (not chunk.get("complete") or chunk.get("has_more") or chunk.get("capture_truncated")
-            or chunk.get("cleanup_incomplete") or chunk.get("filtered")):
+            or chunk.get("cleanup_incomplete") or chunk.get("offset", 0) != 0):
         return None
     try:
         return json.loads("".join(segment["text"] for segment in chunk["segments"]))
@@ -412,7 +412,7 @@ def read_all_captured_output(script, reference):
     offset = 0
     for page in sorted(pages, key=lambda item: item["offset"]):
         if (not page["complete"] or page["capture_truncated"] or page.get("cleanup_incomplete")
-                or page.get("filtered") or page["offset"] > offset):
+                or page["offset"] > offset or page["next_offset"] < page["offset"]):
             return False
         offset = max(offset, page["next_offset"])
     return offset == reference["bytes"]

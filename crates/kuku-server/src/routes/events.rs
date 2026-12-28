@@ -74,12 +74,12 @@ pub(super) struct ObserveQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct OutputQuery {
     workspace: PathBuf,
     agent: Option<String>,
     offset: Option<u64>,
     max_bytes: Option<usize>,
-    search: Option<String>,
 }
 
 pub(super) async fn events(
@@ -483,10 +483,7 @@ pub(super) async fn output(
 ) -> Result<Json<Value>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
-    let mut read = OutputRead {
-        search: query.search,
-        ..OutputRead::default()
-    };
+    let mut read = OutputRead::default();
     if let Some(offset) = query.offset {
         read.offset = offset;
     }

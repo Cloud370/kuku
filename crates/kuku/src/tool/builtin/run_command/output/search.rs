@@ -8,13 +8,13 @@ use serde_json::json;
 use crate::tool::ToolDefinition;
 
 use super::{
-    CaptureMetadata, FRAME_HEADER_BYTES, HEADER_BYTES, MAX_FRAME_BYTES, MAX_SEARCH_BYTES,
-    OutputStream, decode_header, invalid_output, read_frame_header,
+    CaptureMetadata, FRAME_HEADER_BYTES, HEADER_BYTES, MAX_FRAME_BYTES, OutputStream,
+    decode_header, invalid_output, read_frame_header,
 };
 
 pub(crate) const DEFAULT_MATCHES: usize = 32;
 pub(crate) const MAX_MATCHES: usize = 128;
-pub(crate) const MAX_LITERAL_BYTES: usize = MAX_SEARCH_BYTES;
+pub(crate) const MAX_LITERAL_BYTES: usize = 4096;
 pub(crate) const MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(crate) fn definition(read: &ToolDefinition) -> ToolDefinition {
@@ -249,6 +249,66 @@ fn stream_index(stream: OutputStream) -> usize {
 mod tests {
     use super::{MAX_SCAN_BYTES, OutputMatch, OutputSearch, OutputStream, search_open_output};
     use crate::tool::builtin::run_command::output::{OutputLimits, OutputWriter, open_output};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn literal_matches_only_within_one_stream_even_across_a_growing_capture_end() {
+        use OutputStream::{Stderr, Stdout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let search = |id: &str, offset| {
+            search_open_output(
+                open_output(dir.path(), id).unwrap(),
+                id.into(),
+                OutputSearch {
+                    text: "ERROR",
+                    stream: None,
+                    offset,
+                    limit: 8,
+                },
+                || false,
+            )
+            .unwrap()
+        };
+        let mut split = OutputWriter::create(dir.path(), "split", OutputLimits::default())
+            .await
+            .unwrap();
+        split.write(Stdout, b"ER").await.unwrap();
+        split.write(Stderr, b"ROR").await.unwrap();
+        split.finish(false).await.unwrap();
+        let absent = search("split", 0);
+        assert!(absent.capture_complete && !absent.has_more && absent.matches.is_empty());
+        assert_eq!(5, absent.next_offset);
+
+        let mut writer = OutputWriter::create(dir.path(), "growing", OutputLimits::default())
+            .await
+            .unwrap();
+        writer.write(Stdout, b"ER").await.unwrap();
+        writer.write(Stderr, b"-").await.unwrap();
+        writer.file.flush().await.unwrap();
+        let first = search("growing", 0);
+        assert!(!first.capture_complete && !first.has_more && first.matches.is_empty());
+        assert_eq!(3, first.next_offset);
+        assert_eq!(None, first.total_bytes);
+        let unchanged = search("growing", first.next_offset);
+        assert!(unchanged.matches.is_empty() && !unchanged.has_more);
+        assert_eq!(first.next_offset, unchanged.next_offset);
+
+        writer.write(Stdout, b"ROR").await.unwrap();
+        writer.finish(false).await.unwrap();
+        let last = search("growing", unchanged.next_offset);
+        assert!(last.capture_complete && !last.has_more);
+        assert_eq!(6, last.next_offset);
+        assert_eq!(
+            last.matches,
+            [OutputMatch {
+                stream: Stdout,
+                offset: 0,
+                end_offset: 6,
+            }]
+        );
+        assert!(search("growing", last.next_offset).matches.is_empty());
+    }
 
     #[tokio::test]
     async fn searches_one_stream_across_interleaving_and_resumes_in_capture_order() {

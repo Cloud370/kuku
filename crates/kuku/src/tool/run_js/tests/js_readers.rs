@@ -153,7 +153,7 @@ async fn output_readers_reuse_authorized_pages_and_pin_the_resolved_id() {
 #[tokio::test]
 async fn output_readers_never_treat_partial_or_lossy_pages_as_complete() {
     for case in [
-        "filtered",
+        "incomplete",
         "capture_truncated",
         "cleanup_incomplete",
         "offset",
@@ -175,6 +175,7 @@ async fn output_readers_never_treat_partial_or_lossy_pages_as_complete() {
                     let mut page = output_page(0, 2, &[("stdout", b"1 ")]);
                     let fields = page.structured.as_mut().unwrap();
                     match case {
+                        "incomplete" => fields["complete"] = json!(false),
                         "offset" => fields["offset"] = json!(1),
                         "gap" => fields["segments"][0]["offset"] = json!(1),
                         "end" => fields["total_bytes"] = json!(3),

@@ -342,19 +342,30 @@ async fn fetch_body_is_model_readable_and_agent_scoped_after_reopen() {
     );
     third.tools(&[(
         "search",
+        "search_output",
+        json!({"id":text_id,"offset":first["next_offset"],"text":TEXT_MARKER}),
+    )]);
+    let fourth = next_call(&mut calls).await;
+    let (status, _, hits) = tool_result(&session, "search");
+    assert_eq!("ok", status);
+    let offset = text.find(TEXT_MARKER).unwrap();
+    assert_eq!(
+        hits["matches"],
+        json!([{
+            "stream":"stdout","offset":offset,"end_offset":offset+TEXT_MARKER.len()
+        }])
+    );
+    fourth.tools(&[(
+        "match",
         "read_output",
-        json!({"id":text_id,"offset":first["next_offset"],"search":TEXT_MARKER}),
+        json!({"id":text_id,"offset":hits["matches"][0]["offset"],"limit":TEXT_MARKER.len()}),
     )]);
     let last = next_call(&mut calls).await;
-    assert!(last.request.body.to_string().contains(TEXT_MARKER));
-    let (status, _, matches) = tool_result(&session, "search");
+    let (status, _, page) = tool_result(&session, "match");
     assert_eq!("ok", status);
-    assert!(
-        matches["segments"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(TEXT_MARKER)
-    );
+    assert_eq!(page["segments"][0]["text"], TEXT_MARKER);
+    assert_eq!(page["next_offset"], hits["matches"][0]["end_offset"]);
+    assert!(last.request.body.to_string().contains(TEXT_MARKER));
     last.done();
     idle(&session).await;
     session

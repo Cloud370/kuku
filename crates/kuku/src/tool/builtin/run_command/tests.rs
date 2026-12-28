@@ -645,7 +645,6 @@ async fn large_output_is_persisted_within_quota_without_an_event_consumer() {
         OutputRead {
             offset: 0,
             limit: 80_000,
-            search: None,
         },
     )
     .unwrap();
@@ -756,7 +755,6 @@ async fn build_test_summary_survives_the_capture_quota_and_reopen() {
         OutputRead {
             offset: 0,
             limit: 100,
-            search: None,
         },
     )
     .unwrap();
@@ -782,7 +780,6 @@ async fn command_persists_the_observed_stdout_stderr_sequence() {
         OutputRead {
             offset: 0,
             limit: 100,
-            search: None,
         },
     )
     .unwrap();

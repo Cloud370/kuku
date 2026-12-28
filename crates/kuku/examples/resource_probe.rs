@@ -328,7 +328,6 @@ async fn measure(
         &OutputRead {
             offset: 0,
             limit: 4096,
-            search: None,
         },
     )?;
     let output_bytes = std::fs::metadata(

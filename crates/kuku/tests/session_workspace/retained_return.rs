@@ -29,7 +29,6 @@ async fn oversized_script_return_is_readable_after_reopen_and_respects_output_qu
                     &OutputRead {
                         offset: 0,
                         limit: output.bytes as usize,
-                        search: None,
                     },
                 )
                 .unwrap();

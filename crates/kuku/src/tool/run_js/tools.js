@@ -170,15 +170,14 @@
             if (!result.has_more) return;
             if (result.next_offset <= offset) throw new Error("read_output did not advance");
             offset = result.next_offset;
-            if (source.name !== undefined) source = {id: result.output_id, search: source.search};
+            if (source.name !== undefined) source = {id: result.output_id};
         }
     }
 
-    async function* output_lines({stream, offset = 0, search, ...source}) {
+    async function* output_lines({stream, offset = 0, ...source}) {
         if (stream !== undefined && stream !== "stdout" && stream !== "stderr") {
             throw new TypeError("output_lines stream must be stdout or stderr");
         }
-        if (search !== undefined) throw new TypeError("output_lines requires unfiltered output");
         yield* linesFromChunks(output_chunks({...source, offset}), stream, offset);
     }
 
@@ -187,7 +186,6 @@
         let lastChunk;
         for await (const chunk of chunks) {
             lastChunk = chunk;
-            if (chunk.filtered) throw new Error("output_lines requires unfiltered output");
             for (const segment of chunk.segments) {
                 if (stream !== undefined && segment.stream !== stream) continue;
                 if (!pending.has(segment.stream)) {
@@ -247,7 +245,7 @@
         async function page(args) {
             const chunk = first && args.offset === 0 ? first : await readPage(args);
             const end = reference.offset + reference.bytes;
-            if (!chunk.complete || chunk.capture_truncated || chunk.cleanup_incomplete || chunk.filtered) {
+            if (!chunk.complete || chunk.capture_truncated || chunk.cleanup_incomplete) {
                 outputFailure(reference, "capture is incomplete. Use tools.output_chunks for retained bytes.");
             }
             if (chunk.output_id !== reference.id || chunk.offset !== args.offset || chunk.total_bytes !== end) {

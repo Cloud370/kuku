@@ -190,7 +190,7 @@ To answer `ask_user` or a deferred tool authorization, use the request ID from t
 
 To read older pages, pass `reverse=true` for the latest page or `before=<id>` for records strictly below that ID. Both return the page in ascending event order and report the oldest scanned ID in `next_before`. Use that ID to continue toward earlier history.
 
-Read a known tool output by its ID in `/outputs/{output_id}`, passing `workspace` and optionally `agent` (default `main`), `offset` and `max_bytes`. The Agent must own or have received the output. Use `search` for a literal match within the range. The response wraps the chunk in `output`. Pass `output.next_offset` to continue when `output.has_more` is true. [Retained output](tools.md)
+Read a known tool output by its ID in `/outputs/{output_id}`, passing `workspace` and optionally `agent` (default `main`), `offset` and `max_bytes`. The Agent must own or have received the output. The response wraps the chunk in `output`. Pass `output.next_offset` to continue when `output.has_more` is true. [Retained output](tools.md)
 
 ## Background Jobs
 

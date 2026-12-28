@@ -535,11 +535,8 @@ fn merge_output_read(
     ] {
         left.result[key] = right.result[key].clone();
     }
-    for key in ["lossy_utf8", "filtered"] {
-        left.result[key] = (left.result[key].as_bool().unwrap_or(false)
-            || right.result[key].as_bool().unwrap_or(false))
-        .into();
-    }
+    left.result["lossy_utf8"] =
+        (left.result["lossy_utf8"] == true || right.result["lossy_utf8"] == true).into();
     true
 }
 

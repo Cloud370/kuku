@@ -366,7 +366,6 @@ async fn capture_tool_result(
         OutputRead {
             offset: 0,
             limit: output.limits.max_preview_bytes,
-            search: None,
         },
     )?;
     let mut content = chunk

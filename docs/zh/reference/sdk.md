@@ -210,7 +210,7 @@ async fn respond(
 | `reply_permission_receipt(...)` / `reply_question_receipt(...)` | 校验既有回复回执，不恢复执行 |
 | `events(after, limit)` / `observe(after)` | 有界分页与可续接观察 |
 | `history_points(address, before, limit)` / `jump_history(command_id, address, target_event_id)` | 列出轮次，从已结算的位置继续并保留当前文件 |
-| `read_output(output_id, &OutputRead)` | 有界范围、字面搜索、增量输出 |
+| `read_output(output_id, &OutputRead)` | 按字节范围读取，或从上一页的 `next_offset` 续读 |
 | `pending_permissions()` / `reply_permission(command_id, address, request_id, allow)` | 查看待审批操作或回复其中一项 |
 | `reply_question(command_id, address, request_id, text)` | 以关联输入投递精确问题回复 |
 | `question_deadlines()` | 读取宿主计时信息，每项包括 Agent 地址、请求 ID 和 Unix 毫秒截止时间 |

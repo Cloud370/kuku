@@ -459,7 +459,6 @@ async fn cargo_rule_retains_assertions_and_the_original_output() {
             OutputRead {
                 offset: range.offset,
                 limit: (range.end_offset - range.offset) as usize,
-                search: None,
             },
         )
         .unwrap();

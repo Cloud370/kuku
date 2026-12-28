@@ -191,7 +191,7 @@ Agent 快照和摘要可以包含 `admitted_task` 和 `queued_task`。这两个�
 
 用 `reverse=true` 读取最近一页，或用 `before=<id>` 读取 ID 小于指定值的事件。页内仍按事件 ID 升序排列，`next_before` 给出已扫描的最旧 ID，用于向更早的记录续页。
 
-通过 `/outputs/{output_id}` 读取已知工具输出，传入 `workspace` 及可选的 `agent`（默认 `main`）、`offset` 和 `max_bytes`。Agent 必须持有或收到过该输出。可用 `search` 在读取范围内作字面搜索。响应将数据块放在 `output` 中。当 `output.has_more` 为 true 时，传入 `output.next_offset` 续读。[保留输出](tools.md)
+通过 `/outputs/{output_id}` 读取已知工具输出，传入 `workspace` 及可选的 `agent`（默认 `main`）、`offset` 和 `max_bytes`。Agent 必须持有或收到过该输出。响应将数据块放在 `output` 中。当 `output.has_more` 为 true 时，传入 `output.next_offset` 续读。[保留输出](tools.md)
 
 ## 后台 Job
 

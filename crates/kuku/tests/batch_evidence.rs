@@ -229,7 +229,6 @@ async fn first_admission_keeps_receipts_and_freezes_the_same_view_on_retry_and_r
                     "complete",
                     "capture_truncated",
                     "cleanup_incomplete",
-                    "filtered",
                     "lossy_utf8",
                 ] {
                     assert_eq!(page["fields"][key], original[key], "{key}");

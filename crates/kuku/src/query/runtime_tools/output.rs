@@ -14,7 +14,6 @@ use crate::{Error, MAX_VALUE_NAME_BYTES, OutputRead, OutputStream, Result, Sessi
 const DEFAULT_READ_BYTES: usize = 8 * 1024;
 const MAX_READ_BYTES: usize = 32 * 1024;
 const MAX_READ_RESULT_BYTES: usize = 64 * 1024;
-const MAX_SEARCH_BYTES: usize = 4096;
 const MAX_SEARCH_RESULT_BYTES: usize = 16 * 1024;
 const DEFAULT_LOCAL_READ_BYTES: usize = 65_536;
 const MAX_LOCAL_READ_BYTES: usize = 80_000;
@@ -50,15 +49,14 @@ pub(crate) fn definition_local() -> ToolDefinition {
 fn definition_with_bounds(bounds: PageBounds) -> ToolDefinition {
     ToolDefinition {
         name: "read_output".into(),
-        description: "Read saved output by ID or name. Use next_offset to continue. A running command can add more output later.".into(),
+        description: "Read a byte range of saved output by ID or name. Use next_offset to continue. A running command can add more output later.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
                 "id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"},
                 "name":{"type":"string","minLength":1,"maxLength":MAX_VALUE_NAME_BYTES,"pattern":"^[A-Za-z][A-Za-z0-9_-]*$"},
                 "offset":{"type":"integer","minimum":0,"description":"Starting byte offset. Defaults to 0."},
-                "limit":{"type":"integer","minimum":1,"default":bounds.default,"description":format!("Output bytes to examine. At most {} per call.", bounds.scan)},
-                "search":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_BYTES,"description":"Literal text to find. Use next_offset even when this page has no matches."}
+                "limit":{"type":"integer","minimum":1,"default":bounds.default,"description":format!("Bytes to read. At most {} per call.", bounds.scan)}
             },
             "oneOf":[{"required":["id"]},{"required":["name"]}],
             "additionalProperties":false
@@ -219,14 +217,10 @@ fn execute_with_bounds(
                 value,
             ));
         }
-        let minimum = request.search.as_ref().map_or(1, String::len);
-        if request.limit <= minimum {
-            return Err(Error::InvalidArgument(
-                "read_output page exceeds the JSON result bound; use a shorter search literal"
-                    .into(),
-            ));
+        if request.limit == 1 {
+            return Err(invalid("page exceeds the JSON result bound"));
         }
-        request.limit = (request.limit / 2).max(minimum);
+        request.limit /= 2;
     }
 }
 
@@ -286,7 +280,10 @@ fn apply_pinned_name(args: &mut Value, pinned: Option<String>) {
     }
 }
 
-fn selection(object: &Map<String, Value>) -> Result<(OutputSelector<'_>, u64)> {
+fn selection(
+    object: &Map<String, Value>,
+    invalid: impl Fn(&str) -> Error,
+) -> Result<(OutputSelector<'_>, u64)> {
     let selector = match (object.get("id"), object.get("name")) {
         (Some(id), None) => {
             let id = id.as_str().ok_or_else(|| invalid("id must be a string"))?;
@@ -309,7 +306,8 @@ fn selection(object: &Map<String, Value>) -> Result<(OutputSelector<'_>, u64)> {
 }
 
 fn search_request(args: &Value) -> Result<(OutputSelector<'_>, OutputSearch<'_>)> {
-    let invalid_search = |message| Error::InvalidArgument(format!("search_output: {message}"));
+    let invalid_search =
+        |message: &str| Error::InvalidArgument(format!("search_output: {message}"));
     let object = args
         .as_object()
         .ok_or_else(|| invalid_search("arguments must be an object"))?;
@@ -319,9 +317,11 @@ fn search_request(args: &Value) -> Result<(OutputSelector<'_>, OutputSearch<'_>)
             "id" | "name" | "offset" | "limit" | "text" | "stream"
         )
     }) {
-        return Err(invalid_search("unknown argument"));
+        return Err(invalid_search(
+            "expected id or name, text, and optional stream, offset or limit",
+        ));
     }
-    let (selector, offset) = selection(object)?;
+    let (selector, offset) = selection(object, invalid_search)?;
     let text = args["text"]
         .as_str()
         .filter(|text| (1..=MAX_LITERAL_BYTES).contains(&text.len()))
@@ -359,11 +359,13 @@ fn request(args: &Value, bounds: PageBounds) -> Result<(OutputSelector<'_>, Outp
         .ok_or_else(|| invalid("arguments must be an object"))?;
     if object
         .keys()
-        .any(|key| !matches!(key.as_str(), "id" | "name" | "offset" | "limit" | "search"))
+        .any(|key| !matches!(key.as_str(), "id" | "name" | "offset" | "limit"))
     {
-        return Err(invalid("unknown argument"));
+        return Err(invalid(
+            "only id or name, offset and limit are accepted. For literal searches, use search_output with text if available.",
+        ));
     }
-    let (selector, offset) = selection(object)?;
+    let (selector, offset) = selection(object, invalid)?;
     let limit = match object.get("limit") {
         Some(value) => value
             .as_u64()
@@ -372,26 +374,7 @@ fn request(args: &Value, bounds: PageBounds) -> Result<(OutputSelector<'_>, Outp
             .min(bounds.scan as u64) as usize,
         None => bounds.default,
     };
-    let search = match object.get("search") {
-        Some(value) => {
-            let search = value
-                .as_str()
-                .filter(|search| {
-                    !search.is_empty() && search.len() <= MAX_SEARCH_BYTES && search.len() <= limit
-                })
-                .ok_or_else(|| invalid("search must contain 1-4096 UTF-8 bytes and fit limit"))?;
-            Some(search.to_string())
-        }
-        None => None,
-    };
-    Ok((
-        selector,
-        OutputRead {
-            offset,
-            limit,
-            search,
-        },
-    ))
+    Ok((selector, OutputRead { offset, limit }))
 }
 
 fn invalid(message: &str) -> Error {
@@ -503,12 +486,10 @@ mod tests {
         assert!(matches!(id, OutputSelector::Id("output_1")));
         assert_eq!(0, read.offset);
         assert_eq!(DEFAULT_READ_BYTES, read.limit);
-        assert!(read.search.is_none());
-        let args = json!({"id":"output_1","offset":17,"limit":1024,"search":"literal.*标记"});
+        let args = json!({"id":"output_1","offset":17,"limit":1024});
         let (_, read) = request(&args, MODEL_BOUNDS).unwrap();
         assert_eq!(17, read.offset);
         assert_eq!(1024, read.limit);
-        assert_eq!(Some("literal.*标记"), read.search.as_deref());
     }
 
     #[test]
@@ -525,15 +506,64 @@ mod tests {
             json!({"id":"out","limit":-1}),
             json!({"id":"out","limit":1.5}),
             json!({"id":"out","limit":"12"}),
-            json!({"id":"out","search":""}),
-            json!({"id":"out","search":null}),
-            json!({"id":"out","limit":3,"search":"标记"}),
-            json!({"id":"out","limit":MAX_READ_BYTES,"search":"x".repeat(4097)}),
+            json!({"id":"out","name":"log"}),
+            json!({"id":"out","stream":"stdout"}),
+            json!({"id":"out","text":"literal"}),
         ] {
             assert!(
                 request(&args, MODEL_BOUNDS).is_err(),
                 "unexpected valid request: {args}"
             );
+        }
+    }
+
+    #[test]
+    fn output_readers_reject_search_instead_of_returning_unrequested_bytes() {
+        for (definition, bounds) in [
+            (definition(), MODEL_BOUNDS),
+            (definition_local(), LOCAL_BOUNDS),
+        ] {
+            assert!(
+                definition.input_schema["properties"]
+                    .get("search")
+                    .is_none()
+            );
+            assert_eq!(false, definition.input_schema["additionalProperties"]);
+            for search in [json!("needle"), json!(""), json!(null)] {
+                let args = json!({"id":"out","search":search});
+                let Err(error) = request(&args, bounds) else {
+                    panic!("accepted a search as a byte range: {args}");
+                };
+                assert!(error.to_string().contains("search_output"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn literal_search_validates_its_own_arguments_and_match_limit() {
+        let args =
+            json!({"name":"log","text":"literal.*标记","limit":1,"offset":17,"stream":"stderr"});
+        let (selector, search) = super::search_request(&args).unwrap();
+        assert!(matches!(selector, OutputSelector::Name("log")));
+        assert_eq!("literal.*标记", search.text);
+        assert_eq!(1, search.limit);
+        assert_eq!(17, search.offset);
+        assert_eq!(Some(crate::OutputStream::Stderr), search.stream);
+        for args in [
+            json!({"id":"out"}),
+            json!({"id":"out","text":""}),
+            json!({"id":"out","text":"标".repeat(1366)}),
+            json!({"id":"out","text":"x","stream":"both"}),
+            json!({"id":"out","text":"x","limit":0}),
+            json!({"id":"out","text":"x","limit":129}),
+            json!({"id":"out","text":"x","offset":-1}),
+            json!({"id":"out","text":"x","name":"log"}),
+            json!({"id":"out","text":"x","extra":true}),
+        ] {
+            let Err(error) = super::search_request(&args) else {
+                panic!("accepted malformed search: {args}");
+            };
+            assert!(error.to_string().contains("search_output:"), "{error}");
         }
     }
 
@@ -548,12 +578,12 @@ mod tests {
         let (selected, read) = request(&args, LOCAL_BOUNDS).unwrap();
         assert!(matches!(selected, OutputSelector::Name("baseline")));
         assert_eq!(DEFAULT_LOCAL_READ_BYTES, read.limit);
-        let args = json!({"id":"captured","offset":17,"limit":u64::MAX,"search":"marker"});
+        let args = json!({"id":"captured","offset":17,"limit":u64::MAX});
         let (_, model) = request(&args, MODEL_BOUNDS).unwrap();
         let (_, local) = request(&args, LOCAL_BOUNDS).unwrap();
         assert_eq!(MAX_READ_BYTES, model.limit);
         assert_eq!(MAX_LOCAL_READ_BYTES, local.limit);
         assert_eq!(17, model.offset);
-        assert_eq!(Some("marker"), model.search.as_deref());
+        assert_eq!(17, local.offset);
     }
 }

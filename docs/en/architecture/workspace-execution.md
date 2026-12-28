@@ -56,7 +56,7 @@ Use complete short output when it fits the model preview budget. Start with an a
 
 Use direct tools for routine file work, including several independent edits. Launch programs with literal arguments. Reserve shell interpreters for shell-specific tasks or explicit requests. Use `run_js` for computation, rule-based transformations and analysis of retained output. Name the tool consistently in model instructions and diagnostics. Keep QuickJS as the implementation name. Show short examples using only available methods and actual result fields. Measure successful outcomes, first attempts, model requests and shell launches inside and outside scripts.
 
-`read_output` is the raw range reader. Add a JavaScript-callable literal search over the same authorized capture, initially exposed as `tools.search_output`. Rust scans with bounded memory and checks cancellation. Return a small set of matches with stream and original byte offsets, plus continuation and capture-completeness information. Keep intermediate parsing in the local script when the task needs custom logic. The TUI and model can read the same range independently.
+`read_output` reads a byte range of the authorized capture. Use `search_output` for literal matches, including from JavaScript. Match each stream separately across interleaved frames. Positions and continuation offsets use the original capture order. Bound scanning, check cancellation and report capture completeness. The TUI and model can read the same range independently.
 
 ### Built-in rule format
 

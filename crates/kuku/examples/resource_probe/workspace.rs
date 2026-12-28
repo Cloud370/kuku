@@ -700,7 +700,6 @@ fn count_output(
     let mut request = OutputRead {
         offset: 0,
         limit: OUTPUT_READ_BYTES,
-        search: None,
     };
     let mut analysis = Analysis {
         bytes: 0,

@@ -547,7 +547,7 @@ pub(super) fn output_page(offset: u64, total: u64, parts: &[(&str, &[u8])]) -> T
         json!({
             "output_id":"capture", "offset":offset, "next_offset":next_offset,
             "total_bytes":total, "segments":segments, "has_more":next_offset<total,
-            "complete":true, "filtered":false, "capture_truncated":false, "cleanup_incomplete":false,
+            "complete":true, "capture_truncated":false, "cleanup_incomplete":false,
         }),
     )
 }

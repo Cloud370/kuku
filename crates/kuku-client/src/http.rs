@@ -717,26 +717,12 @@ impl Client {
         offset: u64,
         max_bytes: usize,
     ) -> Result<OutputChunk, Error> {
-        self.search_output(target, output_id, offset, max_bytes, None)
-            .await
-    }
-
-    /// Scan a bounded byte range and optionally filter retained output by literal text.
-    pub async fn search_output(
-        &self,
-        target: &Target,
-        output_id: &str,
-        offset: u64,
-        max_bytes: usize,
-        search: Option<&str>,
-    ) -> Result<OutputChunk, Error> {
         #[derive(Serialize)]
         struct Query<'a> {
             workspace: &'a Path,
             agent: &'a str,
             offset: u64,
             max_bytes: usize,
-            search: Option<&'a str>,
         }
         #[derive(Deserialize)]
         struct Output {
@@ -750,7 +736,6 @@ impl Client {
                     agent: &target.agent,
                     offset,
                     max_bytes,
-                    search,
                 },
             )
             .await?;

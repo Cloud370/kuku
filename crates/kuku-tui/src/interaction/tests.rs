@@ -315,7 +315,7 @@ fn job_output_opens_at_tail_and_scrolls_on_a_narrow_screen() {
         "output_id":"build","offset":0,"next_offset":text.len(),"total_bytes":text.len(),
         "segments":[{"stream":"stdout","offset":0,"bytes":text.len(),"text":text}],
         "summary":[],"complete":false,"capture_truncated":false,"cleanup_incomplete":false,
-        "filtered":false,"lossy_utf8":false,"has_more":false
+        "lossy_utf8":false,"has_more":false
     }))
     .unwrap();
     app.update(Update::Browsed(

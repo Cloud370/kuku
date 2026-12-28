@@ -55,6 +55,17 @@ async fn saved_values_reopen_and_dispatch_the_selected_version() {
         .await
         .unwrap();
     assert_eq!(original_text, output["output"]["segments"][0]["text"]);
+    assert!(output["output"].get("filtered").is_none());
+    let rejected = server
+        .session_request(id, &path, &[("agent", "main"), ("search", "paste")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(400, rejected.status());
+    assert_eq!(
+        "invalid_request",
+        rejected.json::<Value>().await.unwrap()["code"]
+    );
     server
         .submit(
             id,

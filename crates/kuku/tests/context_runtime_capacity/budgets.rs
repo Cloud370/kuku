@@ -431,7 +431,7 @@ async fn byte_limit_shortens_only_pending_result_views_and_keeps_their_receipts(
         assert_eq!(fields["complete"], true);
         assert_eq!(fields["capture_truncated"], false);
         assert_eq!(fields["cleanup_incomplete"], false);
-        assert_eq!(fields["filtered"], false);
+        assert!(fields.get("filtered").is_none());
         assert_eq!(fields["lossy_utf8"], false);
     }
 }
@@ -885,7 +885,6 @@ async fn compaction_summarizes_settled_batches_and_rewind_restores_the_predecess
             &OutputRead {
                 offset: 0,
                 limit: PAGE_BYTES,
-                search: None,
             },
         )
         .unwrap();

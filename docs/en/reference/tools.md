@@ -37,7 +37,7 @@ An explicit `tools` list replaces the preset's list. With `tools: []` the Agent 
 | `cancel_job` | `job_id` | — | `session` |
 | `fetch_url` | `url` | — | `read` |
 | `search_output` | `text` and either `id` or `name` | `stream`, `offset`, `limit` | `read` |
-| `read_output` | `id` or `name` | `offset`, `limit`, `search` | `read` |
+| `read_output` | `id` or `name` | `offset`, `limit` | `read` |
 | `save_value` | `name` and either `output_id` or `value` | `replace` | `session` |
 | `list_values` | — | `prefix`, `after`, `limit` | `read` |
 | `ask_user` | `question`, `options`, `if_unanswered` | — | `session` |
@@ -193,15 +193,15 @@ Commands, downloads, scripts, external tools and long delegated replies can leav
 | Direct call | Starting point and limits |
 |---|---|
 | `search_output({id: "out_42", text: "FAILED"})` | Find literal UTF-8 text, optionally in `stdout` or `stderr` only. Scan up to 8 MiB of new bytes per call. `limit` counts matches, default 32, maximum 128. |
-| `read_output({id: "out_42", offset: 4096, limit: 1024})` | Open a range starting at byte 4,096. `limit` counts raw bytes, default 8 KiB, maximum 32 KiB. Optional `search` filters the page by a literal that must fit within `limit`. |
+| `read_output({id: "out_42", offset: 4096, limit: 1024})` | Open a range starting at byte 4,096. `limit` counts raw bytes, default 8 KiB, maximum 32 KiB. |
 
 Both start at byte **0** by default. Literals must be 1–4,096 UTF-8 bytes. Offsets count stdout and stderr together in capture order. Search matches include `stream`, `offset` and an exclusive `end_offset`. A match can span chunks of one stream with the other stream in between. Check the `stream` of each entry in `segments` when reading that range.
 
-**Continue with the returned cursor.** While `has_more` is true, reuse `output_id` as `id` and `next_offset` as `offset`, even after an empty page. Filtered pages can overlap. A direct read also has a 64 KiB JSON limit, so a page can be shorter than requested. If the filter cannot fit, shorten it. Each reader chooses its own offset. Viewing a log in the UI does not advance the Agent's position.
+**Continue with the returned cursor.** While `has_more` is true, reuse `output_id` as `id` and `next_offset` as `offset`, even after an empty page. A direct read also has a 64 KiB JSON limit, so a page can be shorter than requested. To read a hit, start at its `offset` and request `end_offset - offset` bytes, paging if necessary. Each reader chooses its own offset. Viewing a log in the UI does not advance the Agent's position.
 
 **Check what was captured.** On a read, `complete` means the writer has finished. When `has_more` and `complete` are both false, use `next_offset` later for new data. `capture_truncated` means the quota discarded bytes. `cleanup_incomplete` means pipe cleanup reached its deadline. On a search, `capture_complete` describes the capture independently of pagination.
 
-`segments` preserve order, offsets and byte lengths. Display text strips ANSI colors. Windows can also decode intact lines using the host OEM code page. `lossy_utf8` flags replacement characters and `filtered` flags a filtered view. Where display text differs from the original, `raw_bytes` holds the bytes. Otherwise use the UTF-8 bytes of `text`.
+`segments` preserve order, offsets and byte lengths. Display text strips ANSI colors. Windows can also decode intact lines using the host OEM code page. `lossy_utf8` flags replacement characters. Where display text differs from the original, `raw_bytes` holds the bytes. Otherwise use the UTF-8 bytes of `text`.
 
 ## Named Session values
 
@@ -272,8 +272,8 @@ Start at the beginning without filters. These readers throw on gaps, incomplete 
 |---|---|
 | `await tools.read_file({path, start_line: 41, limit: 20})` | `result.raw_text`, `content_hash` and the byte range from `start_byte` up to but excluding `end_byte`. For `tail`, use `result.raw_text` without a hash. |
 | `await tools.read_output({id, offset, limit})` | One page with `result.segments`. Script pages default to 65,536 bytes, at most 80,000. |
-| `tools.output_chunks({id})` | Iterate pages with `for await`, including partial captures and raw bytes. Optional `offset`, `limit` and `search`. |
-| `tools.output_lines({id, stream: "stderr"})` | Iterate line records with `text`, `stream`, byte offsets and truncation flags. Optional `offset` and `limit`. Omit `stream` for both streams. Requires unfiltered pages. |
+| `tools.output_chunks({id})` | Iterate pages with `for await`, including partial captures and raw bytes. Optional `offset` and `limit`. |
+| `tools.output_lines({id, stream: "stderr"})` | Iterate line records with `text`, `stream`, byte offsets and truncation flags. Optional `offset` and `limit`. Omit `stream` for both streams. |
 | `await tools.search_output({id, text})` | Requires `search_output`. Check `status` before using `result.matches` and [continue by byte offset](#retained-tool-output). |
 
 Return a small JSON value. Returning a stream directly gives a string only for a complete empty stream or complete lossless text already included with the command. Otherwise it gives `{stream, bytes, capture_complete, output_ref}`. When JSON exceeds the inline limit (16 KiB by default), kuku retains it under `output_ref` if quota permits. Without a return value, `console.log` supplies bounded text. An explicit `null` takes precedence. A script Job's published console output can be read as it runs and the result includes `console_output_ref`.

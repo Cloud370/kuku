@@ -195,7 +195,6 @@ fn render_model(
     let request = OutputRead {
         offset: 0,
         limit: read_limit,
-        search: None,
     };
     let chunk = match read_output(output.dir, output.id, request) {
         Ok(chunk) => chunk,
@@ -632,7 +631,6 @@ fn render_script(
             OutputRead {
                 offset: 0,
                 limit: size as usize,
-                search: None,
             },
         ) {
             Ok(chunk) => Some(chunk.segments),

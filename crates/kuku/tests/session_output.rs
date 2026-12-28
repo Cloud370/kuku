@@ -115,12 +115,12 @@ async fn idle(session: &Session) {
     .expect("output fixture did not settle through the public Session");
 }
 
-async fn output_session(
+fn output_options(
     server: &MockServer,
     workspace: &Path,
     data: &Path,
     policy: Arc<ReadPolicy>,
-) -> Session {
+) -> SessionOptions {
     let mut config = common::test_config();
     config.providers.get_mut("openai").unwrap().base_url = server.url("");
     let model_settings = common::set_test_model(&mut config, "openai", "session-output");
@@ -130,7 +130,18 @@ async fn output_session(
     let mut options = SessionOptions::new(workspace, data, config);
     options.authorizer = policy;
     options.limits.max_preview_bytes = 1024;
-    let session = Session::open(options).await.unwrap();
+    options
+}
+
+async fn output_session(
+    server: &MockServer,
+    workspace: &Path,
+    data: &Path,
+    policy: Arc<ReadPolicy>,
+) -> Session {
+    let session = Session::open(output_options(server, workspace, data, policy))
+        .await
+        .unwrap();
     session
         .create_agent(
             "create",
@@ -223,22 +234,9 @@ fn first_reserved_id(session: &Session) -> String {
     format!("out_{}", event.id)
 }
 
-fn chunk(
-    session: &Session,
-    id: &str,
-    offset: u64,
-    limit: usize,
-    search: Option<&str>,
-) -> OutputChunk {
+fn chunk(session: &Session, id: &str, offset: u64, limit: usize) -> OutputChunk {
     session
-        .read_output(
-            id,
-            &OutputRead {
-                offset,
-                limit,
-                search: search.map(str::to_string),
-            },
-        )
+        .read_output(id, &OutputRead { offset, limit })
         .unwrap()
 }
 
@@ -287,13 +285,9 @@ fn final_pages(request: &HttpMockRequest) -> bool {
         page["offset"] == 8192 && page["next_offset"] == 40_960 && page["has_more"] == true
     }) && pages[2].as_ref().is_some_and(|page| {
         page["offset"] == 40_960
-            && page["filtered"] == true
+            && page["capture_complete"] == true
             && page["has_more"] == false
-            && page["segments"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|segment| segment["text"].as_str().unwrap().contains(MARKER))
+            && page["matches"][0]["stream"] == "stdout"
     })
 }
 
@@ -333,16 +327,19 @@ async fn model_reads_and_searches_retained_command_output_without_consuming_ui_r
             .unwrap()
             .contains(&"p".repeat(80))
     );
-    let first = chunk(&session, &id, 0, 8192, None);
-    let second = chunk(&session, &id, first.next_offset, 32 * 1024, None);
-    let searched = chunk(&session, &id, second.next_offset, 8192, Some(MARKER));
-    for _ in 0..2 {
-        assert_eq!(first, chunk(&session, &id, 0, 8192, None));
-        assert_eq!(
-            searched,
-            chunk(&session, &id, second.next_offset, 8192, Some(MARKER))
-        );
-    }
+    let first = chunk(&session, &id, 0, 8192);
+    let second = chunk(&session, &id, first.next_offset, 32 * 1024);
+    let marker = payload.find(MARKER).unwrap();
+    let marker_range = chunk(&session, &id, marker as u64, MARKER.len());
+    assert_eq!(
+        MARKER.as_bytes(),
+        marker_range
+            .segments
+            .iter()
+            .flat_map(|s| s.as_bytes())
+            .copied()
+            .collect::<Vec<_>>()
+    );
     let page_1 = fixture(
         &server,
         |request| !producing(request) && results(request).len() == 1,
@@ -351,7 +348,14 @@ async fn model_reads_and_searches_retained_command_output_without_consuming_ui_r
     )
     .await;
     let page_2 = fixture(&server, |request| !producing(request) && results(request).len() == 2, json!({"tool_calls":[tool("page-2", "read_output", json!({"id":id,"offset":first.next_offset,"limit":u64::MAX}))]}), "tool_calls").await;
-    let search = fixture(&server, |request| !producing(request) && results(request).len() == 3, json!({"tool_calls":[tool("search", "read_output", json!({"id":id,"offset":second.next_offset,"limit":8192,"search":MARKER}))]}), "tool_calls").await;
+    let search_args = json!({"id":id,"offset":second.next_offset,"text":MARKER});
+    let search = fixture(
+        &server,
+        |request| !producing(request) && results(request).len() == 3,
+        json!({"tool_calls":[tool("search", "search_output", search_args.clone())]}),
+        "tool_calls",
+    )
+    .await;
     let final_response = fixture(
         &server,
         final_pages,
@@ -371,11 +375,7 @@ async fn model_reads_and_searches_retained_command_output_without_consuming_ui_r
         Some("retained marker verified"),
         session.agent("main").unwrap().last_output.as_deref()
     );
-    for (call, expected) in [
-        ("page-1", &first),
-        ("page-2", &second),
-        ("search", &searched),
-    ] {
+    for (call, expected) in [("page-1", &first), ("page-2", &second)] {
         assert_eq!(
             serde_json::to_value(expected).unwrap(),
             json_page(&stored_result(&session, call))
@@ -384,14 +384,33 @@ async fn model_reads_and_searches_retained_command_output_without_consuming_ui_r
         assert!(!expected.capture_truncated);
         assert!(!expected.cleanup_incomplete);
     }
-    assert_eq!(first, chunk(&session, &id, 0, 8192, None));
+    let found = json_page(&stored_result(&session, "search"));
+    assert_eq!(found["output_id"], id);
+    assert_eq!(found["next_offset"], payload.len());
+    assert_eq!(
+        found["matches"],
+        json!([{"stream":"stdout","offset":marker,"end_offset":marker + MARKER.len()}])
+    );
+    assert_eq!(first, chunk(&session, &id, 0, 8192));
+    assert_eq!(
+        marker_range,
+        chunk(&session, &id, marker as u64, MARKER.len())
+    );
     let actions = policy.actions.lock().unwrap().clone();
+    let search_action = actions
+        .iter()
+        .find(|action| action.tool_call_id == "search")
+        .unwrap();
+    assert_eq!("search_output", search_action.tool.name);
+    assert_eq!("main", search_action.agent);
+    assert_eq!(InputSource::User, search_action.source);
+    assert_eq!(search_args, search_action.args);
     let actions = actions
         .iter()
         .filter(|action| action.tool.name == "read_output")
         .collect::<Vec<_>>();
-    assert_eq!(3, actions.len());
-    for (action, requested_limit) in actions.into_iter().zip([None, Some(u64::MAX), Some(8192)]) {
+    assert_eq!(2, actions.len());
+    for (action, requested_limit) in actions.into_iter().zip([None, Some(u64::MAX)]) {
         assert_eq!("main", action.agent);
         assert_eq!(InputSource::User, action.source);
         assert_eq!(id, action.args["id"]);
@@ -487,7 +506,7 @@ async fn model_receives_short_output_and_an_extraction_hint_for_large_output() {
             );
         }
         assert_eq!(true, facts.unwrap()["capture_complete"]);
-        let raw: Vec<_> = chunk(&session, &id, 0, 8192, None)
+        let raw: Vec<_> = chunk(&session, &id, 0, 8192)
             .segments
             .into_iter()
             .flat_map(|segment| segment.as_bytes().to_vec())
@@ -522,7 +541,7 @@ async fn large_delimited_output_gives_an_extraction_hint_and_keeps_the_original_
         assert!(content.contains(&format!("record-1{separator}active{separator}50")));
         assert!(content.contains("(await tools.read_output({id})).lines()"));
         assert!(content.contains(&format!("line.split({})", json!(separator))));
-        let page = chunk(&session, &id, 0, 8192, None);
+        let page = chunk(&session, &id, 0, 8192);
         let raw = page
             .segments
             .iter()
@@ -557,6 +576,10 @@ async fn direct_and_script_search_share_authorization_and_selection() {
         .save_named_value("main", "log", NamedValueSource::Output(id.clone()), false)
         .await
         .unwrap();
+    let mut options = output_options(&server, workspace.path(), data.path(), policy.clone());
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let session = Session::open(options).await.unwrap();
     let direct = fixture(
         &server,
         |request| {
@@ -639,6 +662,9 @@ async fn direct_and_script_search_share_authorization_and_selection() {
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(5, actions.len());
+    assert!(actions.iter().any(|action| {
+        action.args == json!({"id":id,"text":"needle","stream":"stdout","limit":1})
+    }));
     for action in &actions {
         assert_eq!(id, action.args["id"]);
         assert!(action.args.get("name").is_none());
@@ -730,7 +756,9 @@ async fn direct_and_script_search_share_authorization_and_selection() {
         },
         json!({"tool_calls":[tool("search-only", "run_js", json!({"code":r#"
             const found = await tools.search_output({name:"log",text:"needle"});
-            return [typeof tools.read_output, found.result.matches];
+            const stderr = await tools.search_output({name:"log",text:"needle",stream:"stderr"});
+            return [typeof tools.read_output, typeof tools.output_chunks, typeof tools.output_lines,
+                found.result.matches, stderr.result.matches];
         "#}))]}),
         "tool_calls",
     )
@@ -754,7 +782,10 @@ async fn direct_and_script_search_share_authorization_and_selection() {
     idle(&session).await;
     let (status, content, facts) = stored_result(&session, "search-only");
     assert_eq!("ok", status, "{content}");
-    assert_eq!(facts.unwrap()["value"], json!(["undefined", matches]));
+    assert_eq!(
+        facts.unwrap()["value"],
+        json!(["undefined", "undefined", "undefined", matches, []])
+    );
     session.close().await.unwrap();
     direct.assert_hits_async(1).await;
     requested.assert_hits_async(1).await;
@@ -808,7 +839,7 @@ async fn escaped_and_invalid_utf8_output_keeps_json_bounded_and_the_authorized_l
     let next = page["next_offset"].as_u64().unwrap();
     assert!((1..32_768).contains(&next));
     assert_eq!(
-        serde_json::to_value(chunk(&session, &id, 0, next as usize, None)).unwrap(),
+        serde_json::to_value(chunk(&session, &id, 0, next as usize)).unwrap(),
         page
     );
     let actions = policy.actions.lock().unwrap().clone();
@@ -846,14 +877,15 @@ async fn invalid_output_arguments_and_host_denial_never_expose_outside_output() 
             tool("bad-id", "read_output", json!({"id":"../../outside","limit":8192})),
             tool("zero", "read_output", json!({"id":"absent","limit":0})),
             tool("fraction", "read_output", json!({"id":"absent","limit":1.5})),
-            tool("denied", "read_output", json!({"id":id,"offset":3,"limit":9,"search":"evidence"}))
+            tool("invalid-search", "read_output", json!({"id":id,"search":"evidence"})),
+            tool("denied", "read_output", json!({"id":id,"offset":3,"limit":9}))
         ]}),
         "tool_calls",
     )
     .await;
     let done = fixture(
         &server,
-        |request| !producing(request) && results(request).len() == 5,
+        |request| !producing(request) && results(request).len() == 6,
         json!({"content":"invalid reads rejected"}),
         "stop",
     )
@@ -866,22 +898,29 @@ async fn invalid_output_arguments_and_host_denial_never_expose_outside_output() 
         ))
         .unwrap();
     idle(&session).await;
-    for call in ["bad-id", "zero", "fraction"] {
+    for (call, reason) in [
+        ("bad-id", "output id"),
+        ("zero", "limit"),
+        ("fraction", "limit"),
+        ("invalid-search", "search_output"),
+    ] {
         let result = stored_result(&session, call);
         assert_eq!("error", result.0);
         assert!(!result.1.contains("PRIVATE_OUTSIDE_MARKER"));
         assert!(result.1.len() <= RESULT_BYTES);
-        assert!(result.1.contains(if call == "bad-id" {
-            "output id"
-        } else {
-            "limit"
-        }));
+        assert!(result.1.contains(reason), "{}", result.1);
+        assert!(!result.1.contains("retained evidence"));
     }
     assert_eq!("blocked", stored_result(&session, "denied").0);
     assert!(!session.events(0, 512).unwrap().iter().any(|event| matches!(&event.payload, EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched" && value["tool_call_id"] == "denied")));
     let actions = policy.actions.lock().unwrap().clone();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| action.tool_call_id == "invalid-search")
+    );
     assert_eq!(
-        Some(json!({"id":id,"offset":3,"limit":9,"search":"evidence"})),
+        Some(json!({"id":id,"offset":3,"limit":9})),
         actions
             .iter()
             .find(|action| action.tool_call_id == "denied")
@@ -990,13 +1029,7 @@ return {{matchCount:found.result.matches.length,captureComplete:found.result.cap
 
     std::fs::write(workspace.path().join("release.txt"), []).unwrap();
     session.wait_job("main", job).await.unwrap();
-    let end = chunk(
-        &session,
-        id,
-        page["next_offset"].as_u64().unwrap(),
-        100,
-        None,
-    );
+    let end = chunk(&session, id, page["next_offset"].as_u64().unwrap(), 100);
     assert!(end.complete);
     assert!(end.segments[0].text.contains("final-suffix"));
     session.close().await.unwrap();

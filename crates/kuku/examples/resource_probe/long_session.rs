@@ -502,7 +502,6 @@ pub(super) async fn measure(args: &BTreeMap<String, String>) -> Result<Value, An
             &OutputRead {
                 offset,
                 limit: 2048,
-                search: None,
             },
         )?;
         assert!(output.complete && !output.capture_truncated && !output.cleanup_incomplete);

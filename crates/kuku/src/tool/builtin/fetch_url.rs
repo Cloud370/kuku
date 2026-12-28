@@ -273,7 +273,7 @@ fn retained_body_hint(
     }
     let selector = json!({"id": output_id});
     let raw = format!(
-        "Read the body with read_output({selector}). Use next_offset while has_more. Optional search filters text by a literal. Segments include raw_bytes when display text differs."
+        "Read the body with read_output({selector}). While has_more is true, pass next_offset as offset. Segments include raw_bytes when display text differs."
     );
     if !matches!(access, ModelOutputAccess::Script { .. })
         || headers.content_type_truncated

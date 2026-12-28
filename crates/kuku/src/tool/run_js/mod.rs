@@ -217,12 +217,12 @@ fn method_result(operation: &ScriptOperation) -> &'static str {
             "tool_search({names:[exactName]}) or tools.tool_search({query,source?,limit?}) returns result.tools (name, description, input_schema, scriptable, deferred) and has_more. "
         }
         Op::ReadOutput => concat!(
-            "read_output({id or name,offset?,limit?,search?}) returns result.segments, next_offset and has_more. ",
-            "tools.output_chunks({id}) yields pages. tools.output_lines({id or name,stream?,offset?,limit?}) yields line records. ",
+            "read_output({id or name,offset?,limit?}) reads a byte range and returns result.segments, next_offset and has_more. ",
+            "tools.output_chunks({id}) yields pages. tools.output_lines({id or name,stream?,offset?,limit?}) yields line records with text, stream, offset and next_offset. ",
             "With const out = await tools.read_output({id}), use await out.text(), await out.json() (1 MiB) or for await (const line of out.lines()) for strings (128 KiB per line). Each defaults to stdout, accepts 'stderr' and throws on incomplete or lossy data. ",
         ),
         Op::SearchOutput => {
-            "search_output({id or name,text,stream?,offset?,limit?}) returns result.matches with stream, offset, end_offset in bytes. Follow result.next_offset while result.has_more, even on empty pages. "
+            "search_output({id or name,text,stream?,offset?,limit?}) finds literal text within each stream. Each entry in result.matches has stream, offset and end_offset in capture bytes. Follow result.next_offset while result.has_more, even on empty pages. "
         }
         Op::SaveValue => {
             "save_value({name,output_id or value,replace?}) returns result.reference. "

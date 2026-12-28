@@ -497,7 +497,6 @@ async fn external_model_and_tool_use_final_selection_authority_and_durable_bound
             &OutputRead {
                 offset: 19_980,
                 limit: 1024,
-                search: None,
             },
         )
         .unwrap();

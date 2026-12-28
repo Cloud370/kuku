@@ -37,7 +37,7 @@
 | `cancel_job` | `job_id` | — | `session` |
 | `fetch_url` | `url` | — | `read` |
 | `search_output` | `text`，另选 `id` 或 `name` | `stream`、`offset`、`limit` | `read` |
-| `read_output` | `id` 或 `name` | `offset`、`limit`、`search` | `read` |
+| `read_output` | `id` 或 `name` | `offset`、`limit` | `read` |
 | `save_value` | `name`，另选 `output_id` 或 `value` | `replace` | `session` |
 | `list_values` | — | `prefix`、`after`、`limit` | `read` |
 | `ask_user` | `question`、`options`、`if_unanswered` | — | `session` |
@@ -193,15 +193,15 @@ kuku 能从识别出的 Cargo 和 pytest 报告中挑出诊断和失败用例，
 | 直接调用 | 起点和限制 |
 |---|---|
 | `search_output({id: "out_42", text: "FAILED"})` | 匹配 UTF-8 原文，可限定只查 `stdout` 或 `stderr`。每次最多扫描 8 MiB 的新字节。`limit` 按匹配条数计，默认 32，最多 128。 |
-| `read_output({id: "out_42", offset: 4096, limit: 1024})` | 从字节偏移 4,096 处开始读取。`limit` 按原始字节数计，默认 8 KiB，最多 32 KiB。可用 `search` 按原文过滤本页，搜索串长度须在 `limit` 以内。 |
+| `read_output({id: "out_42", offset: 4096, limit: 1024})` | 从字节偏移 4,096 处开始读取。`limit` 按原始字节数计，默认 8 KiB，最多 32 KiB。 |
 
 两者默认都从字节偏移 **0** 开始。搜索串长度为 1 到 4,096 个 UTF-8 字节。偏移按捕获顺序合并计算 stdout 和 stderr。每个匹配都带有 `stream`、`offset` 和不含末尾的 `end_offset`。同一条流的匹配可能跨过几段，中间穿插另一条流的内容。读回时按 `stream` 区分各个 `segments`。
 
-**按返回的偏移续读。** 只要 `has_more` 为真，即使本页结果为空，也要把返回的 `output_id` 作为 `id`、`next_offset` 作为 `offset` 继续查询。过滤后的相邻页可能重叠。直接读取还有 64 KiB 的 JSON 上限，实际返回的页可能比请求的短。如果过滤结果无法放入一页，请缩短搜索串。每个读取者自行指定偏移，在界面上查看日志不会改变 Agent 的读取位置。
+**按返回的偏移续读。** 只要 `has_more` 为真，即使本页结果为空，也要把返回的 `output_id` 作为 `id`、`next_offset` 作为 `offset` 继续查询。直接读取还有 64 KiB 的 JSON 上限，实际返回的页可能比请求的短。查看命中内容时，从命中的 `offset` 开始读 `end_offset - offset` 个字节。范围太大就分几页读。每个读取者自行指定偏移，在界面上查看日志不会改变 Agent 的读取位置。
 
 **核实输出是否完整。** 读取结果中的 `complete` 表示写入已经结束。若 `has_more` 和 `complete` 都为假，可稍后用同一 `next_offset` 获取新增内容。`capture_truncated` 表示配额不足导致部分字节丢失，`cleanup_incomplete` 表示管道清理超时。搜索结果的 `capture_complete` 说明原始捕获是否完整，与是否还有下一页无关。
 
-`segments` 保留顺序、偏移和字节长度。显示文本会移除 ANSI 颜色码。Windows 还可以用宿主的 OEM 代码页解码完整文本行。`lossy_utf8` 标明是否出现字符替换，`filtered` 标明是否经过过滤。显示文本与原始字节不同时，用 `raw_bytes` 获取原文，否则取 `text` 的 UTF-8 字节即可。
+`segments` 保留顺序、偏移和字节长度。显示文本会移除 ANSI 颜色码。Windows 还可以用宿主的 OEM 代码页解码完整文本行。`lossy_utf8` 标明是否出现字符替换。显示文本与原始字节不同时，用 `raw_bytes` 获取原文，否则取 `text` 的 UTF-8 字节即可。
 
 ## 命名会话值
 
@@ -272,8 +272,8 @@ return {tracked, output_ref};
 |---|---|
 | `await tools.read_file({path, start_line: 41, limit: 20})` | `result.raw_text`、`content_hash` 和从 `start_byte` 到 `end_byte` 的左闭右开字节范围。指定 `tail` 时取 `result.raw_text`，没有哈希。 |
 | `await tools.read_output({id, offset, limit})` | 一页数据，原始片段在 `result.segments` 里。脚本每页默认读取 65,536 字节，最多 80,000 字节。 |
-| `tools.output_chunks({id})` | 用 `for await` 逐页读取，可查看部分捕获结果和原始字节。可选 `offset`、`limit`、`search`。 |
-| `tools.output_lines({id, stream: "stderr"})` | 逐行取得 `text`、`stream`、字节偏移和截断标记。可选 `offset`、`limit`。省略 `stream` 时读取两条流。只接受未过滤的页。 |
+| `tools.output_chunks({id})` | 用 `for await` 逐页读取，可查看部分捕获结果和原始字节。可选 `offset`、`limit`。 |
+| `tools.output_lines({id, stream: "stderr"})` | 逐行取得 `text`、`stream`、字节偏移和截断标记。可选 `offset`、`limit`。省略 `stream` 时读取两条流。 |
 | `await tools.search_output({id, text})` | 需要选中 `search_output`。先检查 `status` 再看 `result.matches`，按[字节偏移翻页](#保留的工具输出)。 |
 
 尽量返回小段 JSON。直接返回输出流时，只有完整空流或命令回执里已包含的完整无损文本会转成字符串。其他情况返回 `{stream, bytes, capture_complete, output_ref}`。JSON 超过内联上限（默认 16 KiB）且配额足够时，kuku 会保存完整值并返回 `output_ref`。脚本没有返回值时，使用 `console.log` 的限长文本。显式返回 `null` 也会优先采用返回值。脚本 Job 运行期间即可读取已写出的控制台日志，结果中包含 `console_output_ref`。

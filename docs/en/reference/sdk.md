@@ -210,7 +210,7 @@ If the response was lost, check `reply_permission_receipt` first. Repeating a sa
 | `reply_permission_receipt(...)` / `reply_question_receipt(...)` | Verify an earlier reply acknowledgement without resuming work |
 | `events(after, limit)` / `observe(after)` | Bounded pages and reconnectable observation |
 | `history_points(address, before, limit)` / `jump_history(command_id, address, target_event_id)` | List Turns and continue an Agent from a settled point, keeping the current files |
-| `read_output(output_id, &OutputRead)` | Bounded range, literal search, or incremental output |
+| `read_output(output_id, &OutputRead)` | Read a byte range or continue at the previous page’s `next_offset` |
 | `pending_permissions()` / `reply_permission(command_id, address, request_id, allow)` | Inspect pending approvals or reply to one prepared action |
 | `reply_question(command_id, address, request_id, text)` | Exact question reply delivered as correlated input |
 | `question_deadlines()` | Read host timers as (Agent address, request ID, Unix deadline in milliseconds) |

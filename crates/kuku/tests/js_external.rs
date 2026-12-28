@@ -266,7 +266,6 @@ fn retained(session: &Session, reference: &Value) -> String {
             &kuku::OutputRead {
                 offset: reference.offset,
                 limit: reference.bytes.try_into().unwrap(),
-                search: None,
             },
         )
         .unwrap();

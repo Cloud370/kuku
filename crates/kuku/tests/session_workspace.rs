@@ -586,6 +586,43 @@ for (let i=1;i<=40;i++) await tools.write_file({path:`part-${i}`,content:String(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn script_output_readers_reject_search_arguments_before_returning_bytes() {
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let session = start(options(
+        &work,
+        &data,
+        r#"
+await tools.save_value({name:"log",value:"retained evidence"});
+const args = {name:"log",search:"absent"};
+const read = await tools.read_output(args);
+const errors = [read.error];
+for (const pages of [tools.output_chunks(args), tools.output_lines(args)]) {
+    try { await pages.next(); }
+    catch (error) { errors.push(error.message); }
+}
+return {status:read.status, errors};
+"#,
+    ))
+    .await;
+    let facts = until(|| script_facts(&session)).await;
+    assert_eq!("error", facts.value["status"]);
+    let errors = facts.value["errors"].as_array().unwrap();
+    assert_eq!(3, errors.len());
+    for error in errors {
+        assert!(error.as_str().unwrap().contains("search_output"), "{error}");
+    }
+    assert_eq!(WorkspaceScriptActionStatus::Ok, facts.actions[0].status);
+    assert_eq!(4, facts.actions.len());
+    for action in &facts.actions[1..] {
+        assert_eq!(WorkspaceScriptOperation::ReadOutput, action.tool);
+        assert_eq!(WorkspaceScriptActionStatus::Error, action.status);
+        assert!(action.result.get("output_id").is_none());
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn derived_output_is_streamed_and_abandoned_drafts_release_their_storage() {
     let work = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
