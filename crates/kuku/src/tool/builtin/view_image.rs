@@ -167,8 +167,9 @@ mod tests {
 
     #[test]
     fn original_boundary_preserves_jpeg_metadata_and_preview_applies_rotation() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("oriented.jpg");
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        let path = workspace.join("oriented.jpg");
         let mut jpeg = Vec::new();
         let mut encoder = JpegEncoder::new(&mut jpeg);
         // Little-endian EXIF directory with orientation 6 (rotate 90 degrees).
@@ -183,12 +184,12 @@ mod tests {
         jpeg.resize(MAX_MODEL_IMAGE_BYTES, 0);
         let args = json!({"path":"oriented.jpg"});
         std::fs::write(&path, &jpeg).unwrap();
-        let original = read_image(&args, root.path(), &|| false).unwrap();
+        let original = read_image(&args, &workspace, &|| false).unwrap();
         assert!(original.bytes == jpeg);
 
         jpeg.push(0);
         std::fs::write(&path, &jpeg).unwrap();
-        let preview = read_image(&args, root.path(), &|| false).unwrap();
+        let preview = read_image(&args, &workspace, &|| false).unwrap();
         assert_eq!(preview.view.mime, ImageMime::Jpeg);
         assert_eq!((preview.source.width, preview.source.height), (17, 9));
         assert_eq!(
@@ -202,15 +203,16 @@ mod tests {
 
     #[test]
     fn wide_image_fits_the_encoder_without_losing_the_short_dimension() {
-        let root = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
         let mut png = Cursor::new(Vec::new());
         DynamicImage::new_rgb8(100_000, 2)
             .write_to(&mut png, ImageFormat::Png)
             .unwrap();
         let mut bytes = png.into_inner();
         bytes.resize(MAX_MODEL_IMAGE_BYTES + 1, 0);
-        std::fs::write(root.path().join("wide.png"), bytes).unwrap();
-        let view = read_image(&json!({"path":"wide.png"}), root.path(), &|| false).unwrap();
+        std::fs::write(workspace.join("wide.png"), bytes).unwrap();
+        let view = read_image(&json!({"path":"wide.png"}), &workspace, &|| false).unwrap();
         assert_eq!((view.view.width, view.view.height), (PREVIEW_EDGE, 1));
     }
 }

@@ -509,7 +509,8 @@ async fn standalone_pending_store_replays_its_own_channel_including_unknown() {
         .unwrap();
     let tui = options.with_channel("kuku TUI").client().await.unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let store = PendingStore::open(directory.path()).unwrap();
+    let path = directory.path().join("pending");
+    let store = PendingStore::open(&path).unwrap();
     let mut command = Command {
         target: target(),
         command_id: "unknown-submit".into(),
@@ -536,7 +537,7 @@ async fn standalone_pending_store_replays_its_own_channel_including_unknown() {
         Err(kuku_client::Error::HttpStatus(503))
     ));
     drop(store);
-    let reopened = PendingStore::open(directory.path()).unwrap();
+    let reopened = PendingStore::open(&path).unwrap();
     assert!(
         reopened
             .reconcile(&tui, &command)
