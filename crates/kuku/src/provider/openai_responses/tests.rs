@@ -260,6 +260,92 @@ fn incomplete_response_without_reason_is_explicitly_incomplete() {
 }
 
 #[test]
+fn contradictory_terminals_cannot_report_success() {
+    for alias in [
+        "tool_calls",
+        "tool_use",
+        "function_call",
+        "stop",
+        "end_turn",
+    ] {
+        for event in [
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":alias}}}),
+            json!({"type":"response.completed","response":{"status":alias}}),
+        ] {
+            let chunks = OpenAiResponsesSseParser::new()
+                .feed(&format!("data: {event}"))
+                .unwrap();
+            assert!(
+                matches!(
+                    chunks.as_slice(),
+                    [
+                        ProviderChunk::StopReason {
+                            reason: ModelStopReason::InvalidResponse
+                        },
+                        ProviderChunk::StreamEnd
+                    ]
+                ),
+                "{event}"
+            );
+        }
+    }
+}
+
+#[test]
+fn contradictory_terminals_cannot_publish_a_completed_call_or_replay() {
+    for case in [
+        "bad_header",
+        "empty_arguments",
+        "unfinished_item",
+        "unfinished_output",
+        "details",
+        "error",
+        "event_type",
+    ] {
+        let mut parser = OpenAiResponsesSseParser::new();
+        let mut added = json!({"type":"function_call","call_id":"call","name":"find_files","status":"in_progress","arguments":""});
+        let mut done = json!({"type":"function_call","call_id":"call","name":"find_files","status":"completed","arguments":"{}"});
+        let mut event =
+            json!({"type":"response.completed","response":{"status":"completed","output":[done]}});
+        match case {
+            "bad_header" => added["arguments"] = json!([]),
+            "empty_arguments" => {
+                done["arguments"] = json!("");
+                event["response"]["output"][0]["arguments"] = json!("");
+            }
+            "unfinished_item" => done["status"] = json!("incomplete"),
+            "unfinished_output" => event["response"]["output"][0]["status"] = json!("in_progress"),
+            "details" => {
+                event["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"})
+            }
+            "error" => event["response"]["error"] = json!({"code":"server_error"}),
+            "event_type" => event["type"] = json!("response.incomplete"),
+            _ => unreachable!(),
+        }
+        for (kind, item) in [("added", added), ("done", done)] {
+            let frame =
+                json!({"type":format!("response.output_item.{kind}"),"output_index":0,"item":item});
+            parser.feed(&format!("data: {frame}")).unwrap();
+        }
+        let chunks = parser
+            .feed(&format!("event: response.completed\ndata: {event}"))
+            .unwrap();
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [
+                    ProviderChunk::StopReason {
+                        reason: ModelStopReason::InvalidResponse
+                    },
+                    ProviderChunk::StreamEnd
+                ]
+            ),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn truncated_stream_failure_is_invalid_response_and_not_retryable() {
     let mut parser = OpenAiResponsesSseParser::new();
     parser

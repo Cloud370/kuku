@@ -210,12 +210,18 @@ pub(crate) async fn stream_prepared(
     ))
 }
 
+struct ChatToolCall {
+    id: String,
+    name: String,
+    has_arguments: bool,
+}
+
 struct OpenAiCompatSseParser {
     profile: ProviderProfile,
     publish_reasoning_content: bool,
     chunks: Vec<ProviderChunk>,
     started: bool,
-    tool_calls: BTreeMap<u64, (String, String)>,
+    tool_calls: BTreeMap<u64, ChatToolCall>,
     invalid_tool_stream: bool,
     saw_done: bool,
     stop_reason: Option<ModelStopReason>,
@@ -331,15 +337,26 @@ impl OpenAiCompatSseParser {
                 });
             }
         }
-        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for tc in tool_calls {
-                self.tool_delta(tc)?;
+        match delta.get("tool_calls") {
+            Some(Value::Array(tool_calls)) => {
+                for tc in tool_calls {
+                    self.tool_delta(tc)?;
+                }
             }
+            None | Some(Value::Null) => {}
+            Some(_) => self.invalidate_tool_stream(),
         }
 
         if let Some(reason) = reason.filter(|_| !repeated_finish) {
             if self.stop_reason.replace(reason.clone()).is_none() {
                 self.finish_reasoning()?;
+                // A header may omit arguments or carry an empty first fragment.
+                // A completed no-argument call must still supply a JSON object.
+                if reason == ModelStopReason::ToolUse
+                    && self.tool_calls.values().any(|call| !call.has_arguments)
+                {
+                    self.invalidate_tool_stream();
+                }
                 for &index in self.tool_calls.keys() {
                     self.chunks.push(ProviderChunk::ToolCallStop { index });
                 }
@@ -362,12 +379,27 @@ impl OpenAiCompatSseParser {
             return Ok(());
         };
         self.replay_budget.add(delta)?;
+        if delta
+            .get("function")
+            .is_some_and(|function| !function.is_object())
+        {
+            self.invalidate_tool_stream();
+            return Ok(());
+        }
+        let fragment = match delta.pointer("/function/arguments") {
+            None => None,
+            Some(Value::String(value)) => (!value.is_empty()).then_some(value),
+            Some(_) => {
+                self.invalidate_tool_stream();
+                return Ok(());
+            }
+        };
         let id = delta.get("id").and_then(nonempty_string);
         let name = delta.pointer("/function/name").and_then(nonempty_string);
-        match self.tool_calls.get(&index) {
-            Some((previous_id, previous_name)) => {
-                if id.is_some_and(|id| id != previous_id)
-                    || name.is_some_and(|name| name != previous_name)
+        match self.tool_calls.get_mut(&index) {
+            Some(call) => {
+                call.has_arguments |= fragment.is_some();
+                if id.is_some_and(|id| id != call.id) || name.is_some_and(|name| name != call.name)
                 {
                     self.invalidate_tool_stream();
                 }
@@ -378,13 +410,19 @@ impl OpenAiCompatSseParser {
                         "too many native tool calls",
                     ));
                 }
-                if let Some((id, name)) = id.zip(name).filter(|(id, name)| {
+                if let Some((id, name)) = id.zip(name).filter(|&(id, name)| {
                     !id.trim().is_empty()
                         && !name.trim().is_empty()
-                        && !self.tool_calls.values().any(|(existing, _)| existing == id)
+                        && !self.tool_calls.values().any(|call| call.id == id)
                 }) {
-                    self.tool_calls
-                        .insert(index, (id.to_string(), name.to_string()));
+                    self.tool_calls.insert(
+                        index,
+                        ChatToolCall {
+                            id: id.to_string(),
+                            name: name.to_string(),
+                            has_arguments: fragment.is_some(),
+                        },
+                    );
                     self.chunks.push(ProviderChunk::ToolCallStart {
                         index,
                         id: id.to_string(),
@@ -395,13 +433,10 @@ impl OpenAiCompatSseParser {
                 }
             }
         }
-        if let Some(fragment) = delta
-            .pointer("/function/arguments")
-            .and_then(nonempty_string)
-        {
+        if let Some(fragment) = fragment {
             self.chunks.push(ProviderChunk::ToolCallArgDelta {
                 index,
-                fragment: fragment.to_string(),
+                fragment: fragment.clone(),
             });
         }
         Ok(())
@@ -978,6 +1013,58 @@ mod tests {
                 .iter()
                 .any(|chunk| matches!(chunk, ProviderChunk::ToolCallStop { index: 0 }))
         );
+    }
+
+    #[test]
+    fn tool_arguments_require_a_nonempty_string_across_fragments() {
+        for (header, fragments, expected) in [
+            (
+                json!({"name":"find_files"}),
+                vec![],
+                ModelStopReason::InvalidResponse,
+            ),
+            (
+                json!({"name":"find_files","arguments":""}),
+                vec![],
+                ModelStopReason::InvalidResponse,
+            ),
+            (
+                json!({"name":"find_files","arguments":"{}"}),
+                vec![json!(null)],
+                ModelStopReason::InvalidResponse,
+            ),
+            (
+                json!({"name":"find_files","arguments":[]}),
+                vec![json!("{}")],
+                ModelStopReason::InvalidResponse,
+            ),
+            (
+                json!({"name":"find_files"}),
+                vec![json!(""), json!("{"), json!("}")],
+                ModelStopReason::ToolUse,
+            ),
+        ] {
+            let mut parser = OpenAiCompatSseParser::new(ProviderProfile::Compatible, "fixture");
+            let start = json!({"index":0,"id":"call","function":header});
+            let calls = std::iter::once(start).chain(
+                fragments
+                    .into_iter()
+                    .map(|fragment| json!({"index":0,"function":{"arguments":fragment}})),
+            );
+            for call in calls {
+                let data = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+                parser.feed(&format!("data: {data}")).unwrap();
+            }
+            let chunks = parser
+                .feed(r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#)
+                .unwrap();
+            assert!(
+                chunks.iter().any(|chunk| matches!(
+                    chunk, ProviderChunk::StopReason { reason } if reason == &expected
+                )),
+                "header {header}"
+            );
+        }
     }
 
     #[test]

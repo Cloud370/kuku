@@ -360,7 +360,11 @@ async fn unsigned_thinking_does_not_block_tool_dispatch_through_sdk() {
     )));
 }
 
-async fn assert_length_interruption(options: SessionOptions, prompt: &str) {
+async fn assert_interrupted_without_dispatch(
+    options: SessionOptions,
+    prompt: &str,
+    expected_reason: ModelStopReason,
+) {
     let marker = options.workspace.join("must-not-exist.txt");
     let session = open_main(options).await;
     let snapshot = send_and_wait(&session, "input", prompt, AgentStatus::Interrupted).await;
@@ -384,7 +388,7 @@ async fn assert_length_interruption(options: SessionOptions, prompt: &str) {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(responses, [(turn, "partial", &ModelStopReason::Length)]);
+    assert_eq!(responses, [(turn, "partial", &expected_reason)]);
     let interruptions = events
         .iter()
         .filter_map(|event| match event.payload {
@@ -394,6 +398,9 @@ async fn assert_length_interruption(options: SessionOptions, prompt: &str) {
         .collect::<Vec<_>>();
     assert_eq!(interruptions, [turn]);
     for event in events {
+        if expected_reason == ModelStopReason::InvalidResponse {
+            assert_ne!(event.payload.kind_name(), "runtime.provider_replay");
+        }
         assert!(!matches!(
             &event.payload,
             EventPayload::Unknown(value) if value["kind"] == "runtime.model_retry"
@@ -413,9 +420,94 @@ async fn assert_length_interruption(options: SessionOptions, prompt: &str) {
                     | "runtime.tool_dispatched"
                     | "tool.result"
             ),
-            "unexpected event after truncated response: {:?}",
+            "unexpected event after {expected_reason:?}: {:?}",
             event.payload
         );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn invalid_provider_tool_batches_interrupt_without_dispatch() {
+    let Some(env) = TestEnv::enter(
+        module_path!(),
+        stringify!(invalid_provider_tool_batches_interrupt_without_dispatch),
+    ) else {
+        return;
+    };
+    // Keep the malformed wire values intact, including a valid sibling call in Chat.
+    let chat = serde_json::json!({
+        "id":"chat_invalid",
+        "choices":[{"delta":{"content":"partial","tool_calls":[
+            {"index":0,"id":"valid","function":{"name":"find_files","arguments":"{}"}},
+            {"index":1,"id":"bad","function":{"name":"find_files","arguments":{"path":"inside"}}}
+        ]},"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":8,"completion_tokens":37}
+    });
+    let messages = r#"data: {"type":"message_start","message":{"id":"msg_invalid","usage":{"input_tokens":8}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"bad","name":"find_files","input":[1]}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":37}}
+
+data: {"type":"message_stop"}
+
+"#;
+    let responses = responses_sse(
+        "resp_invalid",
+        "partial",
+        r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call","name":"find_files","arguments":""}}
+
+data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"call","name":"find_files","arguments":"{}","status":"completed"}}
+
+data: {"type":"response.incomplete","response":{"id":"resp_invalid","status":"incomplete","incomplete_details":{"reason":"tool_calls"},"usage":{"input_tokens":8,"output_tokens":37}}}
+
+"#,
+    );
+    for (format, model, path, body) in [
+        (
+            ProviderFormat::OpenAiChat,
+            "test-chat",
+            "/chat/completions",
+            format!("data: {chat}\n\ndata: [DONE]\n\n"),
+        ),
+        (
+            ProviderFormat::Anthropic,
+            ANTHROPIC_MODEL,
+            "/v1/messages",
+            messages.to_string(),
+        ),
+        (
+            ProviderFormat::OpenAiResponses,
+            "test-responses",
+            "/responses",
+            responses,
+        ),
+    ] {
+        let server = MockServer::start();
+        let request = server.mock(|when, then| {
+            when.method(POST).path(path);
+            then.status(200).body(body);
+        });
+        let config = provider_config(
+            format,
+            model,
+            server.base_url(),
+            ApiKey::Plaintext("test-key".into()),
+        );
+        let options = SessionOptions::new(&env.workspace, &env.home, config);
+        assert_interrupted_without_dispatch(
+            options,
+            "inspect files",
+            ModelStopReason::InvalidResponse,
+        )
+        .await;
+        request.assert();
     }
 }
 
@@ -447,7 +539,7 @@ async fn anthropic_length_interrupts_even_with_a_complete_tool_call() {
     });
     let mut options = anthropic_options(&env, &server);
     options.limits.max_output_tokens_per_request = Some(37);
-    assert_length_interruption(options, "finish the task").await;
+    assert_interrupted_without_dispatch(options, "finish the task", ModelStopReason::Length).await;
     request.assert();
 }
 
@@ -537,7 +629,8 @@ async fn openai_chat_length_interrupts_without_dispatching_truncated_tool_argume
     );
     let mut options = SessionOptions::new(&env.workspace, &env.home, config);
     options.limits.max_output_tokens_per_request = Some(37);
-    assert_length_interruption(options, "finish the chat task").await;
+    assert_interrupted_without_dispatch(options, "finish the chat task", ModelStopReason::Length)
+        .await;
     request.assert();
 }
 
@@ -574,7 +667,12 @@ async fn openai_responses_length_interrupts_with_or_without_an_explicit_limit() 
         );
         let mut options = SessionOptions::new(&env.workspace, &env.home, config);
         options.limits.max_output_tokens_per_request = limit;
-        assert_length_interruption(options, "finish the responses task").await;
+        assert_interrupted_without_dispatch(
+            options,
+            "finish the responses task",
+            ModelStopReason::Length,
+        )
+        .await;
         request.assert();
         let requests = common::take_http_requests(&path);
         assert_eq!(1, requests.len());

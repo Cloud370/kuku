@@ -314,6 +314,10 @@ impl AnthropicSseParser {
                         ),
                         Some("redacted_thinking") => self.chunks.push(ProviderChunk::Reasoning),
                         Some("tool_use") => {
+                            let Some(input) = block.get("input").and_then(Value::as_object) else {
+                                self.invalidate_tool_stream();
+                                return Ok(self.take_chunks());
+                            };
                             self.tool_blocks.insert(index);
                             let id = block
                                 .get("id")
@@ -325,16 +329,9 @@ impl AnthropicSseParser {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
-                            self.chunks.push(ProviderChunk::ToolCallStart {
-                                index,
-                                id: id.clone(),
-                                name: name.clone(),
-                            });
-                            if let Some(input) = block
-                                .get("input")
-                                .and_then(Value::as_object)
-                                .filter(|input| !input.is_empty())
-                            {
+                            self.chunks
+                                .push(ProviderChunk::ToolCallStart { index, id, name });
+                            if !input.is_empty() {
                                 self.chunks.push(ProviderChunk::ToolCallArgDelta {
                                     index,
                                     fragment: serde_json::to_string(input).expect("input is JSON"),
@@ -351,13 +348,16 @@ impl AnthropicSseParser {
                         self.invalidate_tool_stream();
                         return Ok(self.take_chunks());
                     };
+                    let delta_type = delta.get("type").and_then(Value::as_str);
                     if !self.content_blocks.contains_key(&index)
                         || self.completed_blocks.contains(&index)
+                        || self.tool_blocks.contains(&index)
+                            != (delta_type == Some("input_json_delta"))
                     {
                         self.invalidate_tool_stream();
                         return Ok(self.take_chunks());
                     }
-                    match delta.get("type").and_then(Value::as_str) {
+                    match delta_type {
                         Some("text_delta") => {
                             let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
                             if self.append_native(index, "text", "text", text)? && !text.is_empty()
@@ -382,17 +382,17 @@ impl AnthropicSseParser {
                             }
                         }
                         Some("input_json_delta") => {
-                            let fragment = delta
-                                .get("partial_json")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if !self.tool_blocks.contains(&index)
-                                || self
-                                    .content_blocks
-                                    .get(&index)
-                                    .and_then(|block| block.get("input"))
-                                    .and_then(Value::as_object)
-                                    .is_some_and(|input| !input.is_empty())
+                            let Some(fragment) = delta.get("partial_json").and_then(Value::as_str)
+                            else {
+                                self.invalidate_tool_stream();
+                                return Ok(self.take_chunks());
+                            };
+                            if self
+                                .content_blocks
+                                .get(&index)
+                                .and_then(|block| block.get("input"))
+                                .and_then(Value::as_object)
+                                .is_none_or(|input| !input.is_empty())
                             {
                                 self.invalidate_tool_stream();
                             } else if !fragment.is_empty() {
@@ -410,6 +410,8 @@ impl AnthropicSseParser {
                         }
                         _ => {}
                     }
+                } else {
+                    self.invalidate_tool_stream();
                 }
             }
             "content_block_stop" => {
@@ -434,12 +436,13 @@ impl AnthropicSseParser {
                                 self.invalidate_tool_stream();
                             }
                         }
-                    } else if self
-                        .content_blocks
-                        .get(&index)
-                        .and_then(|block| block.get("input"))
-                        .and_then(Value::as_object)
-                        .is_some_and(|input| input.is_empty())
+                    } else if !self.invalid_tool_stream
+                        && self
+                            .content_blocks
+                            .get(&index)
+                            .and_then(|block| block.get("input"))
+                            .and_then(Value::as_object)
+                            .is_some_and(|input| input.is_empty())
                     {
                         self.chunks.push(ProviderChunk::ToolCallArgDelta {
                             index,
@@ -716,6 +719,48 @@ mod tests {
             ProviderChunk::ToolCallArgDelta { index: 1, fragment },
             ProviderChunk::ToolCallStop { index: 1 }
         ] if fragment == "{}"));
+    }
+
+    #[test]
+    fn tool_arguments_reject_missing_input_and_malformed_json_deltas() {
+        for delta in [
+            None,
+            Some(json!({"partial_json":"{}"})),
+            Some(json!({"type":"input_json_delta"})),
+            Some(json!({"type":"input_json_delta","partial_json":null})),
+            Some(json!({"type":"input_json_delta","partial_json":[]})),
+        ] {
+            let mut parser = AnthropicSseParser::new(true, false);
+            let mut block = json!({"type":"tool_use","id":"call","name":"find_files"});
+            if delta.is_some() {
+                block["input"] = json!({});
+            }
+            let start = json!({"type":"content_block_start","index":0,"content_block":block});
+            parser.feed(&format!("data: {start}")).unwrap();
+            if let Some(delta) = delta {
+                let event = json!({"type":"content_block_delta","index":0,"delta":delta});
+                parser.feed(&format!("data: {event}")).unwrap();
+            }
+            let stop = parser
+                .feed(r#"data: {"type":"content_block_stop","index":0}"#)
+                .unwrap();
+            assert!(
+                !stop
+                    .iter()
+                    .any(|chunk| matches!(chunk, ProviderChunk::ToolCallArgDelta { .. }))
+            );
+            let terminal = parser
+                .feed(r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#)
+                .unwrap();
+            assert!(matches!(
+                terminal.as_slice(),
+                [ProviderChunk::StopReason {
+                    reason: ModelStopReason::InvalidResponse
+                }]
+            ));
+            let ended = parser.feed(r#"data: {"type":"message_stop"}"#).unwrap();
+            assert!(matches!(ended.as_slice(), [ProviderChunk::StreamEnd]));
+        }
     }
 
     #[test]

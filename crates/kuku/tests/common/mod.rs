@@ -142,7 +142,7 @@ pub fn openai_sse_response(completion: Value) -> String {
                     serde_json::json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":i,"id":tc_id,"type":"function","function":{"name":name,"arguments":""}}]},"finish_reason":null}]})
                 ));
                 // Args
-                if args != "{}" && !args.is_empty() {
+                if !args.is_empty() {
                     sse.push_str(&format!(
                         "data: {}\n\n",
                         serde_json::json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":i,"function":{"arguments":args}}]},"finish_reason":null}]})
