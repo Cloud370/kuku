@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::paths::SESSIONS_DIR;
 use crate::error::Result;
 use crate::event::EventStore;
 use crate::event::store::JournalSummary;
@@ -105,7 +106,7 @@ pub fn session_files(kuku_home: &Path, workspace: Option<&Path>) -> Result<Vec<S
     let mut files = Vec::new();
 
     if let Some(ws) = workspace {
-        let sessions_dir = super::paths::project_home(kuku_home, ws)?.join("sessions");
+        let sessions_dir = super::paths::project_home(kuku_home, ws)?.join(SESSIONS_DIR);
         collect_sessions(&mut files, &sessions_dir, ws)?;
     } else {
         let p_dir = kuku_home.join("p");
@@ -129,15 +130,14 @@ fn collect_sessions(
     };
 
     for entry in entries.flatten() {
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let events_path = entry.path().join("events.jsonl");
-        if !events_path.exists() {
+        let Some((mtime, size)) = file_stat(&events_path) else {
             continue;
-        }
+        };
         let session_id = entry.file_name().to_string_lossy().into_owned();
-        let (mtime, size) = file_stat(&events_path);
 
         files.push(SessionFile {
             session_id,
@@ -161,22 +161,21 @@ fn session_status(path: &Path, completed: bool) -> SessionStatus {
     }
 }
 
-fn file_stat(path: &Path) -> (String, u64) {
-    match fs::metadata(path) {
-        Ok(meta) => {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| {
-                    let dt: time::OffsetDateTime = t.into();
-                    dt.format(&time::format_description::well_known::Rfc3339)
-                        .ok()
-                })
-                .unwrap_or_default();
-            (mtime, meta.len())
-        }
-        Err(_) => (String::new(), 0),
+fn file_stat(path: &Path) -> Option<(String, u64)> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() {
+        return None;
     }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| {
+            let dt: time::OffsetDateTime = t.into();
+            dt.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default();
+    Some((mtime, meta.len()))
 }
 
 fn find_sessions_dirs(files: &mut Vec<SessionFile>, p_dir: &Path, current: &Path) -> Result<()> {
@@ -185,11 +184,11 @@ fn find_sessions_dirs(files: &mut Vec<SessionFile>, p_dir: &Path, current: &Path
         Err(_) => return Ok(()),
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        if path.file_name().is_some_and(|n| n == "sessions") {
+        let path = entry.path();
+        if path.file_name().is_some_and(|n| n == SESSIONS_DIR) {
             let project_home = path.parent().unwrap();
             let workspace = super::paths::workspace_from_project_home(p_dir, project_home);
             let _ = collect_sessions(files, &path, &workspace);

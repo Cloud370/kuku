@@ -945,13 +945,11 @@ async fn a_previous_approval_request_does_not_grant_a_reopened_host_write_access
     session.close().await.unwrap();
 }
 
-async fn crash_after(session: Session, options: &SessionOptions, operation: &str) -> Session {
-    let mut options = options.clone();
-    options.session_id = Some(session.id().into());
+async fn interrupted_journal(session: Session, operation: &str) -> String {
     let log = session.events_path().to_owned();
     session.close().await.unwrap();
     drop(session);
-    let journal = fs::read_to_string(&log).unwrap();
+    let mut journal = fs::read_to_string(log).unwrap();
     let mut prefix = 0;
     let mut boundary = None;
     for line in journal.split_inclusive('\n') {
@@ -961,7 +959,15 @@ async fn crash_after(session: Session, options: &SessionOptions, operation: &str
             boundary = Some(prefix);
         }
     }
-    fs::write(&log, &journal[..boundary.unwrap()]).unwrap();
+    journal.truncate(boundary.unwrap());
+    journal
+}
+
+async fn crash_after(session: Session, options: &SessionOptions, operation: &str) -> Session {
+    let mut options = options.clone();
+    options.session_id = Some(session.id().into());
+    let log = session.events_path().to_owned();
+    fs::write(&log, interrupted_journal(session, operation).await).unwrap();
     assert!(
         !Session::read_view(&log, "main")
             .unwrap()
@@ -969,6 +975,67 @@ async fn crash_after(session: Session, options: &SessionOptions, operation: &str
             .resume_blocked
     );
     Session::open(options).await.unwrap()
+}
+
+#[tokio::test]
+async fn copied_journal_settles_a_missing_project_publication_as_unconfirmed() {
+    let mut source = Fixture::enabled();
+    let original = source.options.workspace.join("original");
+    fs::create_dir(&original).unwrap();
+    source.options.workspace = original.clone();
+    let session = source.open().await;
+    let id = session.id().to_owned();
+    source
+        .turn(&session, "prompt", MEDIAN)
+        .await
+        .save("write", MEDIAN);
+    source
+        .result(&session, "write", "saved")
+        .await
+        .text("Saved.");
+    settled(&session, "main").await;
+    let journal = interrupted_journal(session, "memory_publishing").await;
+    fs::rename(&original, original.with_file_name("moved")).unwrap();
+
+    let mut target = Fixture::enabled();
+    let path = kuku::session::session_events_path(
+        &target.options.data_dir,
+        &target.options.workspace,
+        &id,
+    )
+    .unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, journal).unwrap();
+    target.options.session_id = Some(id);
+    let session = Session::open(target.options.clone()).await.unwrap();
+    let session = target.reopen(session).await;
+    assert!(target.calls.try_recv().is_err());
+    let agent = session.agent("main").unwrap();
+    assert!(!agent.resume_blocked && agent.memory.updates.is_empty());
+    let events = session.events(0, 128).unwrap();
+    let results = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::ToolResult {
+                tool_call_id,
+                status,
+                summary,
+                ..
+            } if tool_call_id == "write" => Some((status.as_str(), summary.as_str())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results, [("error", "memory update unconfirmed")]);
+    session.advance("main").unwrap();
+    target
+        .result(&session, "write", "error")
+        .await
+        .text("Unconfirmed.");
+    settled(&session, "main").await;
+    assert!(!original.exists());
+    assert!(!target.project_path().exists());
+    assert!(!target.project_path().with_extension("json").exists());
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

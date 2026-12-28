@@ -122,13 +122,13 @@ struct Writer {
 impl Writer {
     fn open(path: &Path, visit: &mut Option<&mut ReplayVisitor<'_>>) -> Result<Self> {
         let file_lock = acquire_file_lock(path)?;
-        archive::clear_staging(path)?;
         let file = fs_sync::write_options()
             .read(true)
             .create(true)
             .truncate(false)
             .open(path)?;
         let journal = LockedJournal::writer(file, path)?;
+        archive::clear_staging(path)?;
         let layout = Layout::read(&journal.file)?;
         let end = layout.logical_len(journal.file.metadata()?.len());
         let checkpoint = match recovery::load(&layout, &journal.file, path) {
@@ -379,6 +379,7 @@ impl EventStore {
         Self::open_inner(path.as_ref(), None)
     }
 
+    /// Visit committed records under the writer locks, including on a shared open.
     pub(crate) fn open_replaying(
         path: &Path,
         mut visit: impl FnMut(Replay<'_>) -> Result<bool>,

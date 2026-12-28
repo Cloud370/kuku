@@ -385,7 +385,18 @@ impl Session {
             return Ok(None);
         };
         let store = self.memory_store(&intent.workspace);
-        let receipt = store.receipt(intent.scope, &intent.id)?;
+        let receipt = match store.receipt(intent.scope, &intent.id) {
+            // A copied journal can outlive the project. Never redirect the
+            // pending write to the new workspace or claim that it succeeded.
+            Err(Error::Io(error))
+                if intent.scope == MemoryScope::Project
+                    && error.kind() == std::io::ErrorKind::NotFound
+                    && !intent.workspace.try_exists()? =>
+            {
+                None
+            }
+            result => result?,
+        };
         let update = match (receipt, intent.undo) {
             (Some(Some(change)), false)
                 if change.origin.id == intent.id && change.origin.session == self.id() =>

@@ -41,7 +41,11 @@ $KUKU_HOME/p/code/my-app/
 
 `memory.md` 是可直接编辑的笔记。kuku 用 `memory.json` 保存依据和撤销信息，通过 `memory.lock` 协调写入。可选的 `memory.mode` 填写 `auto`、`suggest` 或 `off`，项目设置优先于用户目录设置。项目下的 `memory.mode.lock` 协调策略变更和 Agent 写入。设置异常时关闭 Agent 写入。删除笔记后，元数据和 Session 日志仍可能保留摘录，请按私密数据保管。[管理 Memory](../guides/manage-memory.md)
 
+目录名 `sessions` 留给会话数据。保存工作区路径时，如果某一段去掉开头的 `~` 后等于 `sessions`（忽略 ASCII 大小写），kuku 会在这一段前再加一个 `~`。例如，`/code/sessions` 对应 `p/code/~sessions`，`/code/~sessions` 对应 `p/code/~~sessions`。工作区本身的名字不变。
+
 ## Session Layout
+
+kuku 自动生成的 Session ID 以本地日期和时间（`YYYYMMDD-HHmm`）开头，接一个连字符和一串不带分隔符的随机 UUID。恢复会话时请使用完整 ID。
 
 ```text
 <data-dir>/p/<workspace>/sessions/<session-id>/

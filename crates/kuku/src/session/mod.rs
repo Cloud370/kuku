@@ -46,16 +46,23 @@ use std::path::Path;
 use crate::error::{Error, Result};
 
 /// Remove an inactive Session while holding the same writer lock used by the journal.
+/// Refuse to remove directories without a regular journal or with unrelated entries.
 pub fn delete_session(kuku_home: &Path, workspace: Option<&Path>, session_id: &str) -> Result<()> {
     let workspace = match workspace {
         Some(ws) => ws.to_path_buf(),
         None => paths::current_workspace()?,
     };
-    validate_session_id(session_id)?;
     let events = paths::session_events_path(kuku_home, &workspace, session_id)?;
     let directory = events
         .parent()
         .expect("session events have a parent directory");
+    // Opening the lock can create a file. Establish that this is a Session first.
+    if !directory.symlink_metadata()?.is_dir() || !events.symlink_metadata()?.is_file() {
+        return Err(Error::InvalidArgument(format!(
+            "cannot delete Session without a regular journal at {}",
+            events.display()
+        )));
+    }
     let _writer = crate::event::store::acquire_file_lock(&events).map_err(|error| match error {
         Error::Io(err) if err.kind() == std::io::ErrorKind::WouldBlock => Error::SessionLocked {
             session: directory.to_owned(),
@@ -63,6 +70,29 @@ pub fn delete_session(kuku_home: &Path, workspace: Option<&Path>, session_id: &s
         },
         other => other,
     })?;
+    // A journal can coexist with unrelated project data. Check the entire
+    // top level before deleting anything, without walking outputs or backups.
+    for entry in directory.read_dir()? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let owned = match entry.file_name().to_str() {
+            Some("events.jsonl" | "events.jsonl.lock" | "events.jsonl.pack.tmp") => kind.is_file(),
+            Some("outputs") => kind.is_dir(),
+            Some(name) => {
+                kind.is_dir()
+                    && name
+                        .strip_prefix("pre-revert-")
+                        .is_some_and(|id| id.parse::<u64>().is_ok())
+            }
+            None => false,
+        };
+        if !owned {
+            return Err(Error::InvalidArgument(format!(
+                "cannot delete Session containing an unrelated entry at {}",
+                entry.path().display()
+            )));
+        }
+    }
     std::fs::remove_dir_all(directory)?;
     Ok(())
 }

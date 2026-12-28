@@ -48,12 +48,16 @@ fn releasing_a_journal_reader_allows_writes_with_a_duplicate_handle_open() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("events.jsonl");
     drop(EventStore::open(&path).unwrap());
+    let staging = temp.path().join("events.jsonl.pack.tmp");
+    std::fs::write(&staging, b"unfinished archive").unwrap();
     let reader = LockedJournal::reader(&path).unwrap();
     let duplicate = reader.file.try_clone().unwrap();
     assert!(EventStore::open(&path).is_err());
+    assert_eq!(std::fs::read(&staging).unwrap(), b"unfinished archive");
 
     drop(reader);
     let mut writer = EventStore::open(&path).unwrap();
+    assert!(!staging.exists());
     assert_eq!(1, writer.append(payload()).unwrap().id);
     drop(duplicate);
 }

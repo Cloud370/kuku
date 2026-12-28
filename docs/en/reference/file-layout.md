@@ -41,7 +41,11 @@ $KUKU_HOME/p/code/my-app/
 
 `memory.md` contains the editable notes. kuku keeps evidence and undo information in `memory.json` and coordinates writes with `memory.lock`. The optional `memory.mode` contains `auto`, `suggest` or `off`. A project setting takes precedence over the home setting. The project’s `memory.mode.lock` coordinates policy changes with Agent writes. An unreadable setting disables Agent writes. Treat metadata and Session logs as private because they can retain excerpts after a note is removed. [Manage Memory](../guides/manage-memory.md)
 
+The directory name `sessions` is reserved for Session data. In the stored workspace path, kuku adds one leading `~` to each component matching `sessions` without regard to ASCII case, even if it already has leading tildes. For example, `/code/sessions` maps to `p/code/~sessions`, and `/code/~sessions` maps to `p/code/~~sessions`. The workspace itself keeps its original name.
+
 ## Session layout
+
+Generated Session IDs start with the local date and time (`YYYYMMDD-HHmm`), followed by a hyphen and a random UUID without separators. Use the full ID when resuming a Session.
 
 ```text
 <data-dir>/p/<workspace>/sessions/<session-id>/

@@ -79,14 +79,22 @@ pub(super) fn open(
     id: &str,
     max_bytes: usize,
 ) -> Result<(EventStore, Projection, super::boundary::PendingAdmissions)> {
-    let mut checkpoint = Projection::new(output_dir, id, max_bytes)?;
+    // Output recovery removes abandoned drafts. Only the writer can tell that
+    // an existing draft is abandoned, including when the journal is empty.
+    let recover = || Projection::new(output_dir, id, max_bytes);
+    let mut projection = None;
     let mut pending = super::boundary::PendingAdmissions::default();
     let writer = EventStore::open_replaying(events, |replay| {
+        let checkpoint = match &mut projection {
+            Some(checkpoint) => checkpoint,
+            slot => slot.insert(recover()?),
+        };
         if let Replay::Event(event) = &replay {
             pending.observe(event);
         }
         checkpoint.observe(replay, None)
     })?;
+    let mut checkpoint = projection.map_or_else(recover, Ok)?;
     checkpoint.state.restore_memory_views(events)?;
     checkpoint.startup = checkpoint.startup.at_limit(max_bytes);
     Ok((writer, checkpoint, pending))

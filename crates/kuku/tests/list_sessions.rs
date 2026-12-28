@@ -92,6 +92,47 @@ fn global_lists_all_workspaces() {
 }
 
 #[test]
+fn global_listing_reverses_only_reserved_workspace_components() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    let project = kuku::session::project_home(&home, &workspace).unwrap();
+    let cases = [
+        ("sessions", "~sessions"),
+        ("sessions/demo", "~sessions/demo"),
+        ("~sessions", "~~sessions"),
+        ("a/~~SeSsIoNs/b", "a/~~~SeSsIoNs/b"),
+        ("sessions-old", "sessions-old"),
+        ("~sessions.txt", "~sessions.txt"),
+        ("other-sessions", "other-sessions"),
+    ];
+    for (index, (name, stored)) in cases.iter().enumerate() {
+        let nested = workspace.join(name);
+        std::fs::create_dir_all(&nested).unwrap();
+        let dir = expected_sessions_dir(&home, &nested);
+        assert_eq!(dir, project.join(stored).join("sessions"));
+        let id = format!("s_{index}");
+        write_session(
+            &dir,
+            &id,
+            &session_events(&id, "2026-05-01T00:00:00Z", name, "done"),
+        );
+        assert_eq!(list_sessions(&home, Some(&nested)).unwrap().len(), 1);
+    }
+    let all = list_sessions(&home, None).unwrap();
+    assert_eq!(all.len(), cases.len());
+    for (index, (name, _)) in cases.iter().enumerate() {
+        let id = format!("s_{index}");
+        let listed = all.iter().find(|session| session.session_id == id).unwrap();
+        assert_eq!(
+            listed.workspace.canonicalize().unwrap(),
+            workspace.join(name).canonicalize().unwrap()
+        );
+    }
+}
+
+#[test]
 fn zero_byte_session_returns_with_defaults() {
     let dir = tempdir().unwrap();
     let home = dir.path();

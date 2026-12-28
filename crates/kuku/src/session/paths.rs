@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use home::env::{self, Env};
@@ -5,6 +6,8 @@ use home::env::{self, Env};
 use crate::error::{Error, Result};
 pub use crate::log::HostKind as HostLogKind;
 use crate::session::validate_session_id;
+
+pub(super) const SESSIONS_DIR: &str = "sessions";
 
 /// Resolve the kuku home directory from KUKU_HOME env or platform default.
 pub fn kuku_home() -> Result<PathBuf> {
@@ -31,6 +34,8 @@ fn kuku_home_with_env(env: &dyn Env) -> Result<PathBuf> {
 }
 
 /// Locate project data by resolved workspace path, using the supplied path for offline lookup.
+/// Workspace components named `sessions` (ignoring ASCII case and leading tildes)
+/// gain one tilde so project data never lives inside a Session directory.
 pub fn project_home(kuku_home: &Path, workspace: &Path) -> Result<PathBuf> {
     if workspace
         .components()
@@ -60,7 +65,7 @@ fn project_directory(kuku_home: &Path, workspace: &Path) -> PathBuf {
     for component in workspace.components() {
         match component {
             Component::Prefix(prefix) => push_prefix(&mut path, &prefix),
-            Component::Normal(part) => path.push(part),
+            Component::Normal(part) => push_workspace_component(&mut path, part),
             Component::RootDir | Component::CurDir | Component::ParentDir => {}
         }
     }
@@ -68,17 +73,38 @@ fn project_directory(kuku_home: &Path, workspace: &Path) -> PathBuf {
     path
 }
 
+fn reserved_component(part: &OsStr) -> Option<&str> {
+    part.to_str().filter(|name| {
+        name.trim_start_matches('~')
+            .eq_ignore_ascii_case(SESSIONS_DIR)
+    })
+}
+
+fn push_workspace_component(path: &mut PathBuf, part: &OsStr) {
+    if let Some(name) = reserved_component(part) {
+        path.push(format!("~{name}"));
+    } else {
+        path.push(part);
+    }
+}
+
+fn workspace_component(part: &OsStr) -> &OsStr {
+    reserved_component(part)
+        .and_then(|name| name.strip_prefix('~'))
+        .map_or(part, OsStr::new)
+}
+
 /// Reconstruct a workspace path from a project_home directory.
 /// Inverse of `project_home` — best-effort, lossy for DeviceNS/Verbatim prefixes.
 pub(crate) fn workspace_from_project_home(p_dir: &Path, project_home: &Path) -> PathBuf {
     let rel = project_home.strip_prefix(p_dir).unwrap_or(project_home);
-    let mut components = rel.components().peekable();
-    let Some(_first) = components.peek() else {
+    let mut components = rel.iter().map(workspace_component).peekable();
+    let Some(_first) = components.peek().copied() else {
         return PathBuf::from("/");
     };
     #[cfg(windows)]
     {
-        let first_str = _first.as_os_str().to_string_lossy();
+        let first_str = _first.to_string_lossy();
         if first_str.len() == 1 && first_str.chars().all(|c| c.is_ascii_uppercase()) {
             let _ = components.next();
             let mut result = PathBuf::from(format!("{first_str}:\\"));
@@ -90,7 +116,7 @@ pub(crate) fn workspace_from_project_home(p_dir: &Path, project_home: &Path) -> 
         if components.clone().count() >= 2 {
             let _first = components.next();
             let second = components.next().unwrap();
-            let second_str = second.as_os_str().to_string_lossy();
+            let second_str = second.to_string_lossy();
             if !second_str.is_empty() {
                 let mut result = PathBuf::from(format!("\\\\{first_str}\\{second_str}"));
                 for c in components {
@@ -114,8 +140,8 @@ fn push_prefix(path: &mut PathBuf, prefix: &std::path::PrefixComponent<'_>) {
             path.push(format!("{}", letter as char));
         }
         Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-            path.push(server);
-            path.push(share);
+            push_workspace_component(path, server);
+            push_workspace_component(path, share);
         }
         Prefix::DeviceNS(_) | Prefix::Verbatim(_) => {
             let id: String = prefix
@@ -125,7 +151,7 @@ fn push_prefix(path: &mut PathBuf, prefix: &std::path::PrefixComponent<'_>) {
                 .filter(|c| c.is_ascii_alphanumeric())
                 .collect();
             if !id.is_empty() {
-                path.push(id);
+                push_workspace_component(path, OsStr::new(&id));
             }
         }
     }
@@ -139,7 +165,7 @@ pub fn session_events_path(
 ) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     let mut path = project_home(kuku_home, workspace)?;
-    path.push("sessions");
+    path.push(SESSIONS_DIR);
     path.push(session_id);
     path.push("events.jsonl");
     Ok(path)
@@ -274,6 +300,32 @@ mod tests {
         let path = super::project_home(&kuku_home, &workspace).unwrap();
 
         assert_eq!(path, kuku_home.join("p").join("code/kuku/example"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_components_are_preserved_next_to_reserved_names() {
+        let home = PathBuf::from("/data");
+        let workspace =
+            PathBuf::from("/sessions").join(OsString::from_vec(b"~sessions\xff".to_vec()));
+        let project = super::project_directory(&home, &workspace);
+        assert_eq!(
+            super::workspace_from_project_home(&home.join("p"), &project),
+            workspace
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_server_and_share_names_use_the_same_workspace_escape() {
+        let home = PathBuf::from(r"C:\data");
+        let workspace = PathBuf::from(r"\\sessions\~Sessions\docs");
+        let project = super::project_directory(&home, &workspace);
+        assert_eq!(project, home.join(r"p\~sessions\~~Sessions\docs"));
+        assert_eq!(
+            super::workspace_from_project_home(&home.join("p"), &project),
+            workspace
+        );
     }
 
     #[test]
