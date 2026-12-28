@@ -2,7 +2,7 @@
 
 When a [Harness requests a model Step](../how-it-works/agent-loop.md), the Session prepares a stable system prompt, a prelude, the Agent's admitted messages and its available tools. The provider adapter converts this canonical request to the selected wire protocol. A Turn can admit input and deliver an answer without a model request or a synthetic model response.
 
-Keep stable behavioral guidance short and usable across models with different capabilities. Interpret the latest task in context and use the requested deliverable to decide independently whether to reply, write to the workspace or execute a command. Express general responsibilities and verify them across paraphrases and tasks with the same intent.
+Write stable guidance for models with different capabilities. Keep a rule or example when it helps models [choose the right action or avoid unnecessary reads](core-direction.md#what-belongs-in-model-context) across tasks. Check that it transfers to unfamiliar inputs and different phrasings. Use the requested deliverable to decide whether to reply, write to the workspace or execute a command.
 
 Use the user's goal to judge whether further work could change the result. Use the least costly checks that resolve uncertainty about the requested outcome, including explicit delivery requirements. The form of delivery follows the request.
 

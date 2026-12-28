@@ -1,7 +1,5 @@
 # Core Direction — Read First
 
-## Status and reading contract
-
 This page defines the target. Guides and code describe shipped behavior. Read this page first, then only task-relevant code and [Evolution](evolution.md). Keep it under 100 lines, replace superseded decisions and mirror the English source in Chinese. Documentation approval alone does not start implementation.
 
 ## Product and design test
@@ -13,6 +11,10 @@ kuku is an **embeddable, file-native Rust Agent SDK with a usable default Harnes
 The default Harness follows the user’s intended stage of work, including exploration, drafts and delivery. Evaluation callers own benchmark budgets, scoring and unattended scheduling. A normal turn follows the conversation and tool results to completion. A caller with an execution budget can enforce it independently.
 
 Leave the generation limit to the provider when its protocol allows omission. An Agent or host can set an explicit ceiling. Presets for protocols that require a limit supply it in configuration.
+
+## What belongs in model context
+
+**Tools can process the full dataset. By default, give the model only what it needs to make decisions and verify results.** Choose what to include from the first Step. Cached content still occupies the window, and later compaction cannot undo the initial cost. To count errors, scan the log and report the count, the range covered and any gaps. To diagnose an error, show the relevant lines and how to inspect more. Judge stable guidance and examples by their effect on the [whole task](../contributing/testing.md#performance-and-cache-checks).
 
 ## Preserve from kuku
 
@@ -48,17 +50,12 @@ Record creation relationships separately. A default main Agent has no intrinsic 
 
 ## Model choice and independent context
 
-Support **OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages** as distinct wire protocols through the same runtime. Each must support the core streaming, tool-use, and multi-turn execution path. Resolve capabilities for the actual configured endpoint/model; sharing a protocol does not imply identical reasoning, caching, service options, or server-side state. Keep protocol encoding, connection authentication, and model capabilities separate. Vendor-specific handling stays at the provider boundary without adding another executor or changing the core context model.
-
-Use one resolver for the SDK, user interfaces, main Agents, and subagents. Presets define behavior, tools, and optional initial model defaults. A model is identified by its connection name and exact model ID. Reusable model settings belong to that pair. The configured default is explicit. Agent choices apply to that Agent, while changes to the global default apply to new Sessions.
-
-Expose the current configured model catalog through a parameterless read-only tool instead of automatically injecting it into the immutable Prompt prefix. Validate explicit selections against the current runtime configuration. Listing models does not send provider requests or change the Session default.
-
-Adapters describe and validate available reasoning and service options. These are independent choices: enabling supported acceleration does not implicitly change the model or reasoning. Do not impose a universal `fast/ultrafast` ladder. Unsupported explicit choices fail visibly. Record requested settings, resolved settings sent, and provider-reported settings when available; unavailable confirmation stays unknown.
-
-New Agents start with **independent context by default**, without forking the parent's transcript. A Harness explicitly chooses task material and references. Reusing an Agent preserves its own accumulated context. Resource defaults do not imply context inheritance; a route change must not silently carry incompatible provider-specific settings.
-
-Resolve the input limit at each new request from the configured route's available capacity and the user's limit, using 256,000 tokens when the user has not selected one. New Agents follow the Session limit until given an explicit override. Use the existing context compaction and recovery path. A settings change takes effect at the next new request and leaves admitted history and technical retries intact.
+- Support **OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages** as distinct wire protocols through the same runtime. Each must support the core streaming, tool-use, and multi-turn execution path. Resolve capabilities for the actual configured endpoint/model; sharing a protocol does not imply identical reasoning, caching, service options, or server-side state. Keep protocol encoding, connection authentication, and model capabilities separate. Vendor-specific handling stays at the provider boundary without adding another executor or changing the core context model.
+- Use one resolver for the SDK, user interfaces, main Agents, and subagents. Presets define behavior, tools, and optional initial model defaults. A model is identified by its connection name and exact model ID. Reusable model settings belong to that pair. The configured default is explicit. Agent choices apply to that Agent, while changes to the global default apply to new Sessions.
+- Expose the current configured model catalog through a parameterless read-only tool instead of automatically injecting it into the immutable Prompt prefix. Validate explicit selections against the current runtime configuration. Listing models does not send provider requests or change the Session default.
+- Adapters describe and validate available reasoning and service options. These are independent choices: enabling supported acceleration does not implicitly change the model or reasoning. Do not impose a universal `fast/ultrafast` ladder. Unsupported explicit choices fail visibly. Record requested settings, resolved settings sent, and provider-reported settings when available; unavailable confirmation stays unknown.
+- New Agents start with **independent context by default**, without forking the parent's transcript. A Harness explicitly chooses task material and references. Reusing an Agent preserves its own accumulated context. Resource defaults do not imply context inheritance; a route change must not silently carry incompatible provider-specific settings.
+- Resolve the input limit at each new request from the configured route's available capacity and the user's limit, using 256,000 tokens when the user has not selected one. New Agents follow the Session limit until given an explicit override. Use the existing context compaction and recovery path. A settings change takes effect at the next new request and leaves admitted history and technical retries intact.
 
 ## Durable facts and cache continuity
 
@@ -74,13 +71,10 @@ The main Agent uses its foreground context to save explicit standing instruction
 
 ## Waiting and resource lifetime
 
-Questions belong to the asking Agent and its original work. Allow independent work while a question is open. At a dependency, wait for a decision or use an explicitly permitted first choice after the response window. An optional question may outlive delivery. Admit each reply once at a safe boundary. Preserve drafts and keep assumptions, replies and authorization distinct. Persist request, action and reply correlation. Resume only a matching live request after revalidation. Never infer approval or replay arbitrary in-flight processes.
-
-Distinguish waiting, canceling current execution, and closing live resources. Cancellation stops new dispatch and cleans up owned work; asynchronous close awaits cleanup and durable writes and reports failures. Reopening restores pending facts for explicit Harness scheduling. Timers, external event intake, cross-Session assistant routing, and outgoing delivery policies belong to the Harness/host.
-
-Separate the first recorded stop request from the observed outcome and cleanup. Apply this distinction to Turns, tools, scripts and Jobs. Preserve explicit user, Agent, host, deadline and shutdown signals when known. An exit code or process signal alone cannot identify who caused it. Missing settlement stays unconfirmed. Give the owning Agent and authorized clients the same facts. Append bounded feedback at the next normal request boundary without changing an admitted prefix, waking an idle Agent solely for a stop notice or duplicating a delivered result.
-
-Bound model requests, tool processes, inbox admission, output and observer queues separately. Dormant Agents need no polling, dedicated OS threads or processes, or permanent full-history copies. Share immutable assets and suitable clients. Waiting for a person consumes no model-execution slot. Background work must leave capacity for interactive work and have bounded cost even on a cache miss.
+- Questions belong to the asking Agent and its original work. Allow independent work while a question is open. At a dependency, wait for a decision or use an explicitly permitted first choice after the response window. An optional question may outlive delivery. Admit each reply once at a safe boundary. Preserve drafts and keep assumptions, replies and authorization distinct. Persist request, action and reply correlation. Resume only a matching live request after revalidation. Never infer approval or replay arbitrary in-flight processes.
+- Distinguish waiting, canceling current execution, and closing live resources. Cancellation stops new dispatch and cleans up owned work; asynchronous close awaits cleanup and durable writes and reports failures. Reopening restores pending facts for explicit Harness scheduling. Timers, external event intake, cross-Session assistant routing, and outgoing delivery policies belong to the Harness/host.
+- Separate the first recorded stop request from the observed outcome and cleanup. Apply this distinction to Turns, tools, scripts and Jobs. Preserve explicit user, Agent, host, deadline and shutdown signals when known. An exit code or process signal alone cannot identify who caused it. Missing settlement stays unconfirmed. Give the owning Agent and authorized clients the same facts. Append bounded feedback at the next normal request boundary without changing an admitted prefix, waking an idle Agent solely for a stop notice or duplicating a delivered result.
+- Bound model requests, tool processes, inbox admission, output and observer queues separately. Dormant Agents need no polling, dedicated OS threads or processes, or permanent full-history copies. Share immutable assets and suitable clients. Waiting for a person consumes no model-execution slot. Background work must leave capacity for interactive work and have bounded cost even on a cache miss.
 
 ## Workspace, trust, and scope
 
