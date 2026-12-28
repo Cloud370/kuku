@@ -71,12 +71,15 @@ call_tool({name: "mcp__repo__Second.echo", arguments: {operation: "structured"}}
 ```javascript
 const name = "mcp__repo__Second.echo";
 const found = await tools.tool_search({names: [name]});
-if (found.status !== "ok") return found;
-const tool = found.result.tools.find(t => t.name === name);
+const tool = found.tools.find(t => t.name === name);
 if (!tool?.scriptable) return {name, error: "Unavailable in this script"};
 const reply = await tools[name]({operation: "structured"});
-return reply.status === "ok" && !reply.truncated ? reply.result : reply;
+return "data" in reply ? reply.data : reply;
 ```
+
+外部工具把实际内联值放在 `data` 中，值可以是 `null`。未内联时省略 `data`。请检查 `capture_complete` 并保留完整的 `output_ref`，因为同一 ID 下还可能有其他内容。按[字节范围读取](#保留的工具输出)，从 `offset` 开始，到 `offset + bytes` 之前结束，每页最多读取剩余字节数。
+
+工具允许时，用字符串传递长编号。超出 ±9,007,199,254,740,991 的整数在 JavaScript 中可能被舍入。遇到这类返回值，按指定范围读取文本，保留原始数字。脚本收到的 `hint` 会解释为何省略了 `data`。如果参数必须是大整数，直接调用工具并填入原始数字。
 
 ### 哪些操作需要审批
 
@@ -108,14 +111,14 @@ return reply.status === "ok" && !reply.truncated ? reply.result : reply;
 
 相对路径从 Agent 的工作区算起。知道文件路径就直接打开。不知道时，先按名称或内容搜索，再用返回的路径读取。
 
-- `find_files({path: "docs", limit: 10})` 列出直接子项。用 `find_files({pattern: "docs/**/*.md"})` 这样的 glob 通配模式递归查找。`max_depth: 0` 只看直接子项，`1` 再深入一层。扫描会跳过常见的构建和依赖目录。把 `next_after` 传给 `after` 时，保留目录末尾的 `/`。`page_count` 是本页条目数，`entry_count` 是扫描得到的条目数。
+- `find_files({path: "docs", limit: 10})` 在字符串数组 `paths` 中列出直接子项。用 `find_files({pattern: "docs/**/*.md"})` 这样的 glob 通配模式递归查找。`max_depth: 0` 只看直接子项，`1` 再深入一层。扫描会跳过常见的构建和依赖目录。把 `next_after` 传给 `after` 时，保留目录末尾的 `/`。`page_count` 是本页条目数，`entry_count` 是扫描得到的条目数。
 - `stat_file({path: "README.md", version: true})` 检查路径是否存在、可用的大小和类型（`file`、`directory`、`other` 或 `missing`）。需要普通文件的 SHA-256 `content_hash` 时才加 `version: true`。
 
 **按内容搜索。** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` 用正则表达式搜索。可以用 `path` 指定文件或目录。同一行命中多次也只计一次。
 
 | `view` | 返回内容 | `offset` 和 `limit` 的单位 |
 |---|---|---|
-| `"lines"`（默认） | 路径、行号和摘录。空间允许时，`context` 指定前后各附带几行。 | 命中行 |
+| `"lines"`（默认） | 从 `matches` 读取命中行。传入 `context: 2` 后，`context_lines` 还会给出前后各最多两行。看 `context_truncated` 判断是否有遗漏。只统计命中行。 | 命中行 |
 | `"files"` | 每个命中文件只列一次路径 | 命中文件 |
 | `"count"` | 每个命中文件一条 `{path, match_count}`，给出该文件的完整计数 | 命中文件 |
 
@@ -248,9 +251,10 @@ return {tracked, output_ref};
 
 `tools.methods` 列出内置方法和参数。若有 `tools.tool_search`，可用它[查找外部工具](#查找和调用工具)。少量独立读取可以用 `Promise.all` 并发执行。有依赖时，先等待并检查上一步的结果。
 
-大多数调用返回 `{status, result, truncated}`。先确认 `status === "ok"`，再看本页内容和翻页提示。失败时查看 `error`。结合已记录的操作、文件改动和输出引用，只继续未完成的部分。
+内置工具直接返回业务字段，例如 `(await tools.read_file({path})).raw_text`。操作失败时抛出 `Error`，包含 `message`、`status` 和 `tool`。重试前先核对可能附带的 `commit_state`、`output_ref` 或 `data`。用 `Promise.allSettled` 收集部分成功的结果时，失败项的 `reason` 保留错误详情，序列化为 JSON 后也能查看。捕获异常不会抹去已记录的动作和日志。
 
-- `await tools.read_file({path})` 在脚本限额内读取整个文件。普通读取只可作为本次脚本内[修改文件](#修改文件)的依据。大文件尤其是超过 4 MiB 的文件，可用 `{path, stream: true}`。**只有 JavaScript 支持这种读法**，请省略 `start_line`、`limit`、`tail` 和 `reread`。每页都要授权。流式读取不能作为修改依据。
+- `await tools.find_files({pattern: "**/*.rs"})` 返回字符串数组 `paths`，没有匹配时为空数组。模型预览放不下的长路径可以在脚本里单独占一页。只要 `page.has_more` 为真，就用 `after: page.next_after` [显式翻页](#继续翻页)。每次调用都可能重新扫描已经变化的目录树。报告总数前还要单独检查 `scan_complete`。
+- 读取文件只可作为本次脚本内[修改文件](#修改文件)的依据。要锁定版本，把快照的 `content_hash` 传给 `expected_version`。无需核对时省略该参数。显式传入 `expected_version: undefined` 会在派发前被拒绝。
 - `await tools.run_command({program, args, cwd, timeout})` 会等到程序退出。只有 `program` 必填。把 `background` 和 `title` 放在外层 `run_js` 上。只要程序有整数退出码，即使非零，也会返回 `exit_code`、`duration_ms`、`capture_complete`、`output_ref`、`stdout` 和 `stderr`。调用被拒绝、启动失败、超时或取消时会抛出异常。查看错误中的 `status` 以及可能附带的 `program`、`termination`、`signal` 或 `output_ref`。
 - 短暂延时可用 `await new Promise(r => setTimeout(r, 250))`，单位为毫秒。`clearTimeout(id)` 可取消计时器。脚本结束时会清理计时器。单纯等待计时器的时间计入 JavaScript 时间预算（默认 30 秒）。等待宿主操作的时间计入总时限，不占用这份 JavaScript 时间预算。要等待 Job，请在脚本外用 `wait_job`。
 
@@ -260,25 +264,26 @@ return {tracked, output_ref};
 
 | 来源 | 示例 |
 |---|---|
-| 文件 | `const file = await tools.read_file({path})`，再用 `await file.text()`、`await file.json()` 或 `file.lines()` |
+| 文件快照 | `const file = await tools.read_file({path})` 返回完整的 `raw_text`、`content_hash` 和上述三种方法。快照超限时会抛出异常，提示改用 `stream: true`。 |
+| 大文件 | `const file = await tools.read_file({path, stream: true})` 提供上述三种方法，不暴露首块内容或哈希。省略 `start_line`、`limit`、`tail` 和 `reread`。每页都要授权。流式读取不能作为修改依据。 |
 | [保留的输出](#保留的工具输出) | `const out = await tools.read_output({id})`，再用 `await out.text()`、`await out.json()` 或 `out.lines("stderr")`。三种方法都默认读取 `stdout`，下载正文和保存的值也在这条流中。 |
 | 命令 | `await run.stdout.text()`、`await run.stdout.json()` 或 `run.stderr.lines()`。两条流都支持三种方法。读取未随命令直接返回的数据需要 `read_output`。 |
 
 从头读取，不加过滤条件。如果数据有缺口、捕获不完整、解码有损，或流式读取时检测到文件已变动，这些方法会抛出异常。让错误直接显示，或交代缺了什么。只读了一部分时，不能把统计结果当作总数。
 
-**只看一段或需要原始字节**时，保留调用回执，查看 `result`。选用 `read_output` 后，脚本还能使用 `tools.output_chunks` 和 `tools.output_lines`。两者都可用 `name` 代替 `id`，后续各页沿用第一次解析得到的输出 ID。
+**按范围读取**时，文件指定 `start_line`、`limit` 或 `tail`，输出指定 `offset` 或 `limit`。返回的页没有 `.text()`、`.json()` 和 `.lines()`。**排查原始输出**时，用 `const out = await tools.read_output({id})`，也可以传 `{name}`。用 `for await` 遍历 `out.chunks()` 或 `out.line_records()`。
 
 | `run_js` 中的写法 | 返回内容 |
 |---|---|
-| `await tools.read_file({path, start_line: 41, limit: 20})` | `result.raw_text`、`content_hash` 和从 `start_byte` 到 `end_byte` 的左闭右开字节范围。指定 `tail` 时取 `result.raw_text`，没有哈希。 |
-| `await tools.read_output({id, offset, limit})` | 一页数据，原始片段在 `result.segments` 里。脚本每页默认读取 65,536 字节，最多 80,000 字节。 |
-| `tools.output_chunks({id})` | 用 `for await` 逐页读取，可查看部分捕获结果和原始字节。可选 `offset`、`limit`。 |
-| `tools.output_lines({id, stream: "stderr"})` | 逐行取得 `text`、`stream`、字节偏移和截断标记。可选 `offset`、`limit`。省略 `stream` 时读取两条流。 |
-| `await tools.search_output({id, text})` | 需要选中 `search_output`。先检查 `status` 再看 `result.matches`，按[字节偏移翻页](#保留的工具输出)。 |
+| `await tools.read_file({path, start_line: 41, limit: 20})` | 指定范围的 `raw_text` 和分页字段，例如还有后续行时的 `next_start_line`。 |
+| `await tools.read_output({id, offset, limit})` | 一页字节数据，片段在 `segments` 中。脚本每页默认读取 65,536 字节，最多 80,000 字节。 |
+| `out.chunks()` | 逐页读取原始片段，捕获不完整时也可查看。`complete` 表示写入已结束，还要单独检查 `capture_truncated` 和 `cleanup_incomplete`。 |
+| `out.line_records()` | 两条流的行记录，含 `text`、`stream`、字节偏移和截断标记。传入 `"stdout"` 或 `"stderr"` 可只看一条流。 |
+| `await tools.search_output({id, text})` | 查看 `matches`，按[字节偏移翻页](#保留的工具输出)。 |
 
 尽量返回小段 JSON。直接返回输出流时，只有完整空流或命令回执里已包含的完整无损文本会转成字符串。其他情况返回 `{stream, bytes, capture_complete, output_ref}`。JSON 超过内联上限（默认 16 KiB）且配额足够时，kuku 会保存完整值并返回 `output_ref`。脚本没有返回值时，使用 `console.log` 的限长文本。显式返回 `null` 也会优先采用返回值。脚本 Job 运行期间即可读取已写出的控制台日志，结果中包含 `console_output_ref`。
 
-要分批生成大段输出，先从 `await tools.create_output({})` 取得 `result.id`，每批 UTF-8 文本调用一次 `await tools.append_output({id, text})`，最后用 `await tools.finish_output({id})` 收尾。检查每步状态及最终的 `result.capture_complete`，再使用 `result.output_ref`。草稿必须在同一次脚本调用内完成。要保留某些结果，可用 `tools.save_value` 和 `tools.list_values`，参数与[直接调用](#命名会话值)相同。
+要分批生成大段输出，先用 `const {id} = await tools.create_output({})` 创建草稿，每批 UTF-8 文本调用一次 `await tools.append_output({id, text})`，最后在同一次脚本调用中用 `const saved = await tools.finish_output({id})` 收尾。检查 `saved.capture_complete` 后再使用 `saved.output_ref`。要保留某些结果，可用 `tools.save_value` 和 `tools.list_values`，参数与[直接调用](#命名会话值)相同。
 
 ## Session 协作工具
 

@@ -453,7 +453,7 @@ async fn saved_json_hint_uses_the_actual_output_id_within_the_text_limit() {
             )),
             "{content}"
         );
-        assert!(!content.contains("tools.output_lines"));
+        assert!(!content.contains(".line_records("));
         session.close().await.unwrap();
     }
 }
@@ -605,10 +605,9 @@ async fn direct_and_script_search_share_authorization_and_selection() {
         tool("direct-denied", "search_output", json!({"name":"log","text":"withheld"})),
         tool("script-search", "run_js", json!({"code":r#"
             const first = await tools.search_output({name:"log",text:"needle",stream:"stdout",limit:1});
-            if (first.status !== "ok") return first;
-            const second = await tools.search_output({id:first.result.output_id,text:"needle",offset:first.result.next_offset});
-            const denied = await tools.search_output({name:"log",text:"withheld"});
-            return {first:first.result,second:second.result,denied:denied.status};
+            const second = await tools.search_output({id:first.output_id,text:"needle",offset:first.next_offset});
+            const denied = await tools.search_output({name:"log",text:"withheld"}).catch(error => error.status);
+            return {first,second,denied};
         "#}))]}),
         "tool_calls",
     ).await;
@@ -757,8 +756,8 @@ async fn direct_and_script_search_share_authorization_and_selection() {
         json!({"tool_calls":[tool("search-only", "run_js", json!({"code":r#"
             const found = await tools.search_output({name:"log",text:"needle"});
             const stderr = await tools.search_output({name:"log",text:"needle",stream:"stderr"});
-            return [typeof tools.read_output, typeof tools.output_chunks, typeof tools.output_lines,
-                found.result.matches, stderr.result.matches];
+            return [typeof tools.read_output, tools.methods.some(m => m.name === "read_output"),
+                found.matches, stderr.matches];
         "#}))]}),
         "tool_calls",
     )
@@ -784,7 +783,7 @@ async fn direct_and_script_search_share_authorization_and_selection() {
     assert_eq!("ok", status, "{content}");
     assert_eq!(
         facts.unwrap()["value"],
-        json!(["undefined", "undefined", "undefined", matches, []])
+        json!(["undefined", false, matches, []])
     );
     session.close().await.unwrap();
     direct.assert_hits_async(1).await;
@@ -986,7 +985,7 @@ async fn model_reads_a_running_job_through_direct_and_script_tools() {
     let code = format!(
         r#"
 const found = await tools.search_output({{id:"{id}",text:"ready-prefix"}});
-return {{matchCount:found.result.matches.length,captureComplete:found.result.capture_complete}};
+return {{matchCount:found.matches.length,captureComplete:found.capture_complete}};
 "#
     );
     let requested = fixture(&server, |request| latest_input_contains(request, "sample capture") && results(request).len() == 1,

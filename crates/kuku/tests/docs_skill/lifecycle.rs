@@ -24,8 +24,11 @@ async fn bundled_skill_uses_real_paths_and_normal_batched_file_tools() {
     let script = format!(
         r#"const path = {};
 const read = await tools.read_file({{path}});
-const write = await tools.write_file({{path, content: "not a document", expected_version: read.result.content_hash}});
-return `${{read.status}}:${{write.status}}`;"#,
+try {{
+    await tools.write_file({{path, content: "not a document", expected_version: read.content_hash}});
+}} catch (error) {{
+    return [read.content_hash, error.status];
+}}"#,
         json!(index),
     );
     let model = Model::new(
@@ -98,9 +101,10 @@ return `${{read.status}}:${{write.status}}`;"#,
     assert_eq!(status, "ok", "{matches}");
     assert!(matches.contains("# Tools"), "{matches}");
     assert_eq!(tool_result(&session, "denied").0, "blocked");
-    let (status, script, _) = tool_result(&session, "script");
+    let (status, script, facts) = tool_result(&session, "script");
     assert_eq!(status, "ok", "{script}");
-    assert!(script.contains("ok:blocked"), "{script}");
+    assert!(facts["value"][0].is_string(), "{script}");
+    assert_eq!(facts["value"][1], "blocked", "{script}");
     {
         let calls = gate.0.lock().unwrap();
         for (id, path) in [

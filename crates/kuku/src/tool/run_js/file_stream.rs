@@ -25,10 +25,32 @@ struct Request<'a> {
     stream_version: Option<&'a str>,
 }
 
-pub(super) fn requested(args: &Value) -> bool {
+pub(crate) fn requested(args: &Value) -> bool {
     !matches!(args.get("stream"), None | Some(Value::Bool(false)))
         || args.get("byte_offset").is_some()
         || args.get("stream_version").is_some()
+}
+
+pub(crate) fn validate(args: &Value) -> crate::Result<()> {
+    parse(args).map(drop)
+}
+
+fn parse(args: &Value) -> crate::Result<Request<'_>> {
+    let request = Request::deserialize(args).map_err(|_| {
+        crate::Error::InvalidArgument(
+            "Use read_file({path, stream:true}) without line ranges, tail or reread.".into(),
+        )
+    })?;
+    if !request.stream
+        || request.path.is_empty()
+        || (request.byte_offset > 0) != request.stream_version.is_some()
+    {
+        return Err(crate::Error::InvalidArgument(
+            "Start with read_file({path, stream:true}) and iterate the returned file's .lines()."
+                .into(),
+        ));
+    }
+    Ok(request)
 }
 
 // Each page is a separately prepared and authorized read_file. The cursor
@@ -40,18 +62,12 @@ pub(super) fn read(
     scan_bytes: u64,
     cancelled: &FileCancellation<'_>,
 ) -> ToolResultEnvelope {
-    let Ok(request) = Request::deserialize(args) else {
-        return ToolResultEnvelope::error(
-            "invalid read_file stream arguments",
-            "Use read_file({path, stream:true}) without line ranges, tail or reread.",
-        );
+    let request = match parse(args) {
+        Ok(request) => request,
+        Err(error) => {
+            return ToolResultEnvelope::error("invalid read_file stream", error.to_string());
+        }
     };
-    if !request.stream || (request.byte_offset > 0) != request.stream_version.is_some() {
-        return ToolResultEnvelope::error(
-            "invalid read_file stream cursor",
-            "A continuation requires stream:true, a positive byte_offset and stream_version.",
-        );
-    }
     let path = workspace.join(request.path);
     match page(&request, &path, limits, scan_bytes, cancelled) {
         Ok(result) => result,

@@ -1075,10 +1075,10 @@ async fn detached_script_keeps_its_original_output_during_zero_retention_collect
         r#"
 const command = await tools.run_command({command});
 const draft = await tools.create_output({{}});
-await tools.append_output({{id:draft.result.id, text:"independent derived output"}});
-const derived = await tools.finish_output({{id:draft.result.id}});
+await tools.append_output({{id:draft.id, text:"independent derived output"}});
+const derived = await tools.finish_output({{id:draft.id}});
 const text = await command.stdout.text();
-return {{length:text.length, original:command.output_ref, derived:derived.result.output_ref}};"#
+return {{length:text.length, original:command.output_ref, derived:derived.output_ref}};"#
     );
     let (first, continuation) = model_fixture(
         &server,
@@ -1208,7 +1208,11 @@ fn check_first_request(body: &Value) {
         "await r.stdout.text()",
         ".json()",
         ".lines()",
-        "{status,result,truncated,error?}",
+        "out.chunks()",
+        "out.line_records(",
+        "return fields directly",
+        "throw an Error",
+        "expected_version:undefined",
     ] {
         assert!(
             description.contains(contract),
@@ -1221,7 +1225,7 @@ fn check_first_request(body: &Value) {
         (
             "find_files",
             &["pattern", "max_depth"][..],
-            &["entries"][..],
+            &["paths", "next_after"][..],
         ),
         (
             "read_file",
@@ -1250,8 +1254,6 @@ fn check_first_request(body: &Value) {
             &["id", "name", "offset"],
             &["segments", "next_offset"],
         ),
-        ("output_chunks", &[], &["pages"]),
-        ("output_lines", &["stream", "offset"], &["line"]),
         (
             "save_value",
             &["name", "output_id", "value"],

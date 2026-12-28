@@ -122,7 +122,8 @@ async fn command_failures_throw_and_incomplete_or_invalid_captures_reject_reader
         r#"
         async function errorFor(action) {
             try { await action(); } catch (error) {
-                return {name:error.name, message:error.message, status:error.status, termination:error.termination, program:error.program, id:error.output_ref?.id};
+                return {name:error.name, message:error.message, tool:error.tool, status:error.status,
+                    termination:error.termination, program:error.program, id:error.output_ref?.id};
             }
             throw new Error("expected a rejection");
         }
@@ -167,6 +168,7 @@ async fn command_failures_throw_and_incomplete_or_invalid_captures_reject_reader
     ).await;
     assert_eq!("ok", result.status, "{}", result.model_content);
     let returned = facts(&result).value;
+    assert_eq!("run_command", returned[0]["tool"]);
     assert_eq!("error", returned[0]["status"]);
     assert_eq!("program_missing", returned[0]["termination"]);
     assert_eq!("missing", returned[0]["program"]);
@@ -379,25 +381,25 @@ fn model_definition_advertises_only_selected_script_methods() {
         assert!(script.description.contains(phrase), "{phrase}");
     }
     assert!(!script.description.contains("QuickJS"));
-    assert!(
-        script
-            .description
-            .contains("read_file({path,start_line?,limit?}) returns result.raw_text")
-    );
+    for field in [
+        "tools.read_file(",
+        "raw_text",
+        "content_hash",
+        "stream:true",
+    ] {
+        assert!(script.description.contains(field), "{field}");
+    }
     assert!(
         script
             .description
             .contains("If a single action has a matching direct tool")
     );
     assert!(!script.description.contains("Read example:"));
-    assert!(
-        script
-            .description
-            .contains("create_output({}) returns result.id")
-    );
+    assert!(script.description.contains("tools.create_output("));
+    assert!(!script.description.contains("result."));
     assert!(!script.description.contains("run_command"));
-    assert!(!script.description.contains("output_lines"));
-    assert!(script.description.contains("await f.text()"));
+    assert!(!script.description.contains("tools.read_output("));
+    assert!(script.description.contains(".text()"));
     assert!(!script.description.contains("search_output"));
     assert!(!script.description.contains("write_file"));
     assert_eq!(
@@ -409,7 +411,7 @@ fn model_definition_advertises_only_selected_script_methods() {
     super::super::describe_selected_tools(&mut script_only, None, std::path::Path::new("."));
     let description = &script_only[0].description;
     assert!(description.contains("If a single action has a matching direct tool"));
-    assert!(description.contains("create_output({}) returns result.id"));
+    assert!(description.contains("tools.create_output("));
     assert!(!description.contains("read_file("));
 }
 

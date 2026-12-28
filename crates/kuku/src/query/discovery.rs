@@ -1,7 +1,5 @@
 //! Advertise capabilities without growing or rewriting the provider's tool prefix.
 //! The selected registry remains the only source of callable names.
-mod arguments;
-pub(crate) use arguments::validate;
 
 use std::collections::BTreeMap;
 

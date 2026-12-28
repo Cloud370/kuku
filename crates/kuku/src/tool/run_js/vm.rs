@@ -39,6 +39,7 @@ pub(super) struct Request {
     pub(super) ordinal: usize,
     pub(super) op: ScriptOperation,
     pub(super) json: Vec<u8>,
+    pub(super) expected_version: Option<String>,
 }
 
 pub(super) struct Reply {
@@ -629,6 +630,27 @@ impl<'js> Bridge<'js> {
                 "workspace methods require an object argument",
             ));
         }
+        // JSON.stringify can drop undefined or non-enumerable properties, or
+        // replace the object through toJSON. Never turn a guarded edit into a blind one.
+        let expected_version = if matches!(
+            self.op,
+            ScriptOperation::EditFile | ScriptOperation::WriteFile | ScriptOperation::RemoveFile
+        ) && let Some(object) = args.as_object()
+            && object.contains_key("expected_version")?
+        {
+            let version = object.get::<_, String>("expected_version").map_err(|_| {
+                Exception::throw_type(&ctx, "Pass the file's content_hash as expected_version. Omit the field only if no version check is intended.")
+            })?;
+            if version.is_empty() || version.len() > 128 {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "Use the content_hash from a full read_file snapshot as expected_version.",
+                ));
+            }
+            Some(version)
+        } else {
+            None
+        };
         let json = json_bytes(&ctx, args)?;
         let mut pending = state.borrow_mut();
         self.check_admission(&ctx, &pending)?;
@@ -665,6 +687,7 @@ impl<'js> Bridge<'js> {
             ordinal,
             op: self.op.clone(),
             json: json.as_str().as_bytes().to_vec(),
+            expected_version,
         });
         Ok(promise)
     }

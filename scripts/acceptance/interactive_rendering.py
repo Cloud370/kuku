@@ -700,8 +700,8 @@ def named_output_cards(client):
         after_command.tool(
             "run_js", "summarize-log",
             title="Summarize saved replay",
-            code=f"""const chunk = await tools.read_output({{id: {json.dumps(reference['id'])}}});
-await tools.write_file({{path: "summary.txt", content: chunk.result.segments[0].text}});
+            code=f"""const chunk = await tools.read_output({{id: {json.dumps(reference['id'])}, offset: 0}});
+await tools.write_file({{path: "summary.txt", content: chunk.segments.map(part => part.text).join("")}});
 await tools.run_command({json.dumps(host_invocation)});
 try {{ await tools.run_command({{program: "kuku-deliberately-missing-fixture"}}); }} catch {{}}
 await tools.read_file({{path: "summary.txt"}});

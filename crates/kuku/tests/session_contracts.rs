@@ -657,12 +657,12 @@ async fn delegate_routes_new_and_existing_agents_and_rejects_invalid_creation() 
     for (id, reason) in [
         ("unknown-preset", "Available examples:"),
         ("wrong-route", "is not configured"),
-        ("conflicting-tools", "unknown field `no_agents`"),
+        ("conflicting-tools", "arguments.no_agents is not allowed"),
         ("invalid-address", "must be flat"),
         ("denied", "not dispatched"),
         ("duplicate", "already retained"),
         ("bad-values", "more than once"),
-        ("bad-list", "unknown field"),
+        ("bad-list", "arguments.to is not allowed"),
     ] {
         assert!(results[id].1.contains(reason), "{id}: {:?}", results[id]);
     }

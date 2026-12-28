@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,7 +32,7 @@ pub(super) fn delegate_definition() -> ToolDefinition {
                 "model": {"type": "string", "description": "Exact model ID on that connection. When uncertain, use list_models if available."},
                 "reasoning_effort": {"type": "string", "description": "Supported thinking value for the selected route."},
                 "service_tier": {"type": "string", "description": "Supported service tier. Omit to inherit. Set only at the user's explicit request."},
-                "workspace": {"type": "string", "description": "Working directory when different from the Session workspace."}
+                "workspace": {"type": "string", "description": "Existing directory for a new Agent. Use an absolute path or one relative to your workspace. Omit for the Session workspace. Approval binds the resolved directory."}
             },
             "required": ["task"]
         }),
@@ -132,6 +134,7 @@ pub(super) fn prepare_delegation(
     session: &Session,
     agent: &str,
     turn: u64,
+    workspace: &Path,
     args: &mut Value,
 ) -> Result<()> {
     if let Some(fields) = args.as_object_mut()
@@ -145,6 +148,20 @@ pub(super) fn prepare_delegation(
             {
                 fields.remove(field);
             }
+        }
+        if let Some(path) = fields.get("workspace").and_then(Value::as_str) {
+            // Resolve the sender's alias once, before persisting the approval target.
+            let target = workspace.join(path).canonicalize().map_err(|error| {
+                Error::InvalidArgument(format!(
+                    "Cannot resolve delegate workspace {path:?} ({error}). Choose an existing directory."
+                ))
+            })?;
+            if !target.is_dir() {
+                return Err(Error::InvalidArgument(format!(
+                    "Delegate workspace {path:?} must be an existing directory."
+                )));
+            }
+            fields.insert("workspace".into(), serde_json::to_value(target)?);
         }
         if !fields.contains_key("name") {
             // Turn IDs are Session-wide. Bind the address before authorization so
@@ -161,6 +178,16 @@ pub(super) fn prepare_delegation(
     values::prepare_handoff(session, agent, turn, args)?;
     let input = Delegation::parse(args)?;
     session.validate_input_size(&input.task, &input.values)
+}
+
+pub(super) fn changed_delegation_workspace(args: &Value) -> Option<ToolResultEnvelope> {
+    let target = Path::new(args.get("workspace")?.as_str()?);
+    (!target.canonicalize().is_ok_and(|path| path == target && path.is_dir())).then(|| {
+        ToolResultEnvelope::blocked(
+            "delegation workspace changed after preparation",
+            "The delegation workspace changed or is unavailable. No Agent was created. Verify the directory and submit a new delegation.",
+        )
+    })
 }
 
 pub(super) fn delegate(
@@ -394,7 +421,7 @@ mod tests {
             .unwrap();
         let mut args =
             json!({"task":"Review", "instructions":"", "tools":[], "preset":" ", "workspace":""});
-        prepare_delegation(&session, "main", 9, &mut args).unwrap();
+        prepare_delegation(&session, "main", 9, workspace.path(), &mut args).unwrap();
         let prepared = Delegation::parse(&args).unwrap();
         assert_eq!(prepared.name.as_deref(), Some("agent-9-2"));
         assert_eq!(prepared.instructions.as_deref(), Some(""));
@@ -416,7 +443,32 @@ mod tests {
         assert_eq!(session.agent("agent-9-2").unwrap().pending_inputs, 0);
         assert_eq!(session.agents().len(), 3);
         let mut too_long = json!({"task": "a".repeat(17)});
-        assert!(prepare_delegation(&session, "main", 9, &mut too_long).is_err());
+        assert!(prepare_delegation(&session, "main", 9, workspace.path(), &mut too_long).is_err());
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delegation_requires_an_existing_directory_relative_to_the_sender() {
+        let root = tempfile::tempdir().unwrap();
+        let sender = root.path().join("sender");
+        let target = sender.join("review");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(sender.join("file"), "not a directory").unwrap();
+        let session = Session::open(crate::SessionOptions::new(
+            root.path(),
+            root.path().join("data"),
+            crate::config::test_config(),
+        ))
+        .await
+        .unwrap();
+        for path in ["file", "missing"] {
+            let mut args = json!({"name":"worker","task":"Review","workspace":path});
+            let error = prepare_delegation(&session, "main", 9, &sender, &mut args).unwrap_err();
+            assert!(error.to_string().contains("workspace"), "{error}");
+        }
+        let mut args = json!({"name":"worker","task":"Review","workspace":"review"});
+        prepare_delegation(&session, "main", 9, &sender, &mut args).unwrap();
+        assert_eq!(args["workspace"], json!(target.canonicalize().unwrap()));
         session.close().await.unwrap();
     }
 

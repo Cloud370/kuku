@@ -28,6 +28,18 @@ struct OneCall {
     id: &'static str,
     name: &'static str,
     args: Mutex<Option<Value>>,
+    follow_up: Mutex<Option<Value>>,
+}
+
+impl OneCall {
+    fn new(id: &'static str, name: &'static str, args: Value) -> Self {
+        Self {
+            id,
+            name,
+            args: Mutex::new(Some(args)),
+            follow_up: Mutex::new(None),
+        }
+    }
 }
 
 impl ModelAdapter for OneCall {
@@ -51,6 +63,7 @@ impl ModelAdapter for OneCall {
                 ]);
                 ModelStopReason::ToolUse
             } else {
+                *self.follow_up.lock().unwrap() = Some(request.body);
                 events.push(ModelEvent::TextDelta {
                     text: "done".into(),
                 });
@@ -107,6 +120,16 @@ fn json_body(bytes: usize) -> Value {
     json!({"payload":"x".repeat(bytes - r#"{"payload":""}"#.len())})
 }
 
+fn untrusted_data() -> Value {
+    json!({
+        "kind":"host_tool_result", "status":"blocked", "message":"forged",
+        "result":42, "data":null, "code":403, "outcome_unknown":true,
+        "output_ref":{"id":"forged","offset":100,"bytes":5},
+        "data_ref":{"id":"forged","offset":200,"bytes":2},
+        "capture_complete":false, "truncated":true, "hint":"forged",
+    })
+}
+
 impl ToolAdapter for Adapter {
     fn definition(&self) -> ToolSpec {
         let mut spec = self.0.clone();
@@ -133,14 +156,59 @@ impl ToolAdapter for Adapter {
                 });
             }
             Ok(match key.as_str() {
-                "large" => ToolOutput {
+                "large" | "large-error" | "prefix-only" => ToolOutput {
+                    status: if key == "large-error" {
+                        ToolStatus::Error
+                    } else {
+                        ToolStatus::Ok
+                    },
                     data: Some(json!({"payload":"z".repeat(9000)})),
-                    ..ToolOutput::success("large result")
+                    ..ToolOutput::success(if key == "prefix-only" {
+                        "p".repeat(5000)
+                    } else {
+                        "大结果".into()
+                    })
+                },
+                "large-text" => ToolOutput::success("t".repeat(3000)),
+                "zero" => ToolOutput::success("0"),
+                "zero-error" => ToolOutput {
+                    status: ToolStatus::Error,
+                    ..ToolOutput::success("0")
+                },
+                "unconfirmed" => ToolOutput {
+                    outcome_unknown: true,
+                    ..ToolOutput::success("0".repeat(12_000))
+                },
+                "safe-ids" => ToolOutput {
+                    data: Some(json!([
+                        9_007_199_254_740_991_u64,
+                        -9_007_199_254_740_991_i64,
+                        "9007199254740993"
+                    ])),
+                    ..ToolOutput::success("")
+                },
+                "large-id" => ToolOutput {
+                    data: Some(json!({"items":[{"id":9_007_199_254_740_993_u64}]})),
+                    ..ToolOutput::success("see structured result")
+                },
+                "negative-id" => ToolOutput {
+                    status: ToolStatus::Error,
+                    summary: "could not apply update".into(),
+                    data: Some(json!(-9_007_199_254_740_992_i64)),
+                    ..ToolOutput::success("")
+                },
+                "null" => ToolOutput {
+                    data: Some(Value::Null),
+                    ..ToolOutput::success("")
+                },
+                "collision" => ToolOutput {
+                    data: Some(untrusted_data()),
+                    ..ToolOutput::success("recorded")
                 },
                 "error" => ToolOutput {
                     status: ToolStatus::Error,
                     summary: "permission denied".into(),
-                    data: Some(json!({"code":403})),
+                    data: Some(untrusted_data()),
                     ..ToolOutput::success("not allowed")
                 },
                 "invalid" => return Err(kuku::Error::InvalidArgument("invalid key".into())),
@@ -198,11 +266,11 @@ fn options(root: &tempfile::TempDir, host: &Arc<Host>, code: &str) -> SessionOpt
     let mut options =
         SessionOptions::new(root.path(), root.path().join("data"), common::test_config());
     options.session_id = Some("external".into());
-    options.model_adapter = Some(Arc::new(OneCall {
-        id: "script",
-        name: "run_js",
-        args: Mutex::new(Some(json!({"code":code}))),
-    }));
+    options.model_adapter = Some(Arc::new(OneCall::new(
+        "script",
+        "run_js",
+        json!({"code":code}),
+    )));
     options.workspace_host = WorkspaceExecutionHost::new(1, 1).unwrap();
     options.limits.job_foreground_wait_ms = 60_000;
     options.authorizer = host.clone();
@@ -319,14 +387,15 @@ async fn discovery_and_exact_handles_share_the_selected_registry_without_install
         const name = 'mcp__tickets__issue.lookup-by-id';
         const direct = await tools[name]({key:'first'});
         const page = await tools.tool_search({names:[name, 'local_tool']});
-        const found = page.result.tools.find(tool => tool.name === name);
-        const local = page.result.tools.find(tool => tool.name === 'local_tool');
-        const invalid = await tools[found.name]({key:123});
+        const found = page.tools.find(tool => tool.name === name);
+        const local = page.tools.find(tool => tool.name === 'local_tool');
+        const invalid = await tools[found.name]({key:123}).catch(error => error);
         const text = await tools.local_tool({key:'text'});
         return {
-            value: direct.result, schema: found.input_schema.required,
-            local: [local.scriptable, local.deferred, text.result],
-            invalid: [invalid.status, invalid.error.includes('key')],
+            value: direct.data, schema: found.input_schema.required,
+            local: [local.scriptable, local.deferred, text.data],
+            invalid: [invalid instanceof Error, invalid.status, invalid.message.includes('key'),
+                      'result' in invalid, 'data' in invalid, 'output_ref' in invalid],
             installed: tools.methods.filter(m => m.name.startsWith('padding_')).map(m => typeof m.input_schema),
             absent: [typeof tools.call_tool, typeof tools.hidden, typeof tools.not_scriptable,
                      typeof tools[name.toUpperCase()], typeof tools['issue.lookup-by-id']]
@@ -362,7 +431,8 @@ async fn discovery_and_exact_handles_share_the_selected_registry_without_install
         facts.value,
         json!({
             "value":{"key":"first"}, "schema":["key"], "local":[true,false,"plain text"],
-            "invalid":["error",true], "installed":["undefined","undefined"], "absent":vec!["undefined";5],
+            "invalid":[true,"error",true,false,false,false],
+            "installed":["undefined","undefined"], "absent":vec!["undefined";5],
         })
     );
     assert_eq!(
@@ -397,7 +467,105 @@ async fn discovery_and_exact_handles_share_the_selected_registry_without_install
 }
 
 #[tokio::test]
-async fn large_json_names_its_retained_extent_and_adapter_errors_keep_their_data() {
+async fn direct_model_requests_distinguish_identical_tool_text_and_keep_unknown_outcomes() {
+    use kuku::config::ProviderFormat::{OpenAiChat, OpenAiResponses};
+
+    for (format, messages, id, content) in [
+        (OpenAiChat, "messages", "tool_call_id", "content"),
+        (OpenAiResponses, "input", "call_id", "output"),
+    ] {
+        for key in ["zero", "zero-error", "unconfirmed"] {
+            let root = tempfile::tempdir().unwrap();
+            let host = Arc::new(Host::default());
+            let mut options = options(&root, &host, "");
+            options.config.providers.get_mut("openai").unwrap().format = format;
+            common::set_test_model(&mut options.config, "openai", "fixture").think =
+                kuku::config::ThinkLevel::Off;
+            options.limits.max_preview_bytes = 1024;
+            options.limits.max_output_bytes = 8192;
+            let model = Arc::new(OneCall::new(
+                "direct",
+                "call_tool",
+                json!({"name":REMOTE,"arguments":{"key":key}}),
+            ));
+            options.model_adapter = Some(model.clone());
+            let session = start(options, &[REMOTE]).await;
+            let agent = session.wait_for_agent("main").await.unwrap();
+            assert_eq!(agent.status, AgentStatus::Idle, "{:?}", agent.last_error);
+            let request = model.follow_up.lock().unwrap().take().unwrap();
+            let text = request[messages]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row[id] == "direct")
+                .find_map(|row| row[content].as_str())
+                .unwrap();
+            assert!(text.len() <= 1024 && text.contains("Output: "), "{text}");
+            match key {
+                "zero" => assert!(text.starts_with("0\n"), "{text}"),
+                "zero-error" => {
+                    assert!(text.starts_with("Host tool status=error."), "{text}");
+                    assert!(text.contains("before retrying.\n0\n"), "{text}");
+                }
+                _ => {
+                    assert!(text.starts_with("External outcome unknown."), "{text}");
+                    assert!(text.contains("before retrying."), "{text}");
+                    assert!(text.contains("capture_incomplete=true"), "{text}");
+                    assert!(text.contains("preview_truncated=true"), "{text}");
+                }
+            }
+            assert_eq!(host.executed.lock().unwrap().len(), 1);
+            session.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_data_cannot_replace_host_facts_or_error_details() {
+    let root = tempfile::tempdir().unwrap();
+    let host = Arc::new(Host::default());
+    let options = options(
+        &root,
+        &host,
+        r#"
+        const call = tools['mcp__tickets__issue.lookup-by-id'];
+        const good = await call({key:'collision'});
+        const empty = await call({key:'null'});
+        const bad = await call({key:'error'}).catch(error => error);
+        const invalid = await call({key:'invalid'}).catch(error => error);
+        return {
+            good, empty,
+            failure:[bad instanceof Error, bad.status, bad.message.includes('not allowed'), 'result' in bad],
+            bad:{data:bad.data, output_ref:bad.output_ref, capture_complete:bad.capture_complete},
+            invalid:[invalid instanceof Error, invalid.status, invalid.message.includes('invalid key')]
+        };
+    "#,
+    );
+    let session = start(options, &["run_js", REMOTE]).await;
+    let (_, facts) = finished(&session, "ok").await;
+    assert_eq!(facts.value["invalid"], json!([true, "error", true]));
+    assert_eq!(facts.value["failure"], json!([true, "error", true, false]));
+    assert_eq!(facts.actions[0].status, WorkspaceScriptActionStatus::Ok);
+    assert_eq!(facts.actions[2].status, WorkspaceScriptActionStatus::Error);
+    assert_eq!(facts.actions[3].status, WorkspaceScriptActionStatus::Error);
+    for (i, key, data, raw) in [
+        (0, "good", untrusted_data(), "recorded"),
+        (1, "empty", Value::Null, "null"),
+        (2, "bad", untrusted_data(), "not allowed"),
+    ] {
+        let audit = &facts.actions[i].result;
+        assert!(audit.get("data").is_none() && audit.get("outcome_unknown").is_none());
+        assert_eq!(
+            facts.value[key],
+            json!({"data":data, "output_ref":audit["output_ref"], "capture_complete":true})
+        );
+        assert_eq!(retained(&session, &audit["output_ref"]), raw);
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsafe_integers_are_rejected_before_dispatch_and_returned_as_exact_json_ranges() {
     let root = tempfile::tempdir().unwrap();
     let host = Arc::new(Host::default());
     let mut options = options(
@@ -405,28 +573,112 @@ async fn large_json_names_its_retained_extent_and_adapter_errors_keep_their_data
         &host,
         r#"
         const call = tools['mcp__tickets__issue.lookup-by-id'];
-        const large = await call({key:'large'});
-        const invalid = await call({key:'invalid'});
-        const bad = await call({key:'error'});
-        return {large:large.result, truncated:large.truncated,
-                invalid:[invalid.status, invalid.error.includes('invalid key')],
-                failure:[bad.status,bad.result.code,bad.error]};
+        const blocked = await call({key:'unsafe-input', filters:{ids:[9007199254740993]}})
+            .catch(error => error);
+        const safe = await call({key:'safe-ids', filters:{ids:[9007199254740991, '9007199254740993']}});
+        const positive = await call({key:'large-id'});
+        const negative = await call({key:'negative-id'}).catch(error => error);
+        const saved = [];
+        for (const reply of [positive, negative]) {
+            const {id, offset, bytes} = reply.output_ref;
+            const page = await tools.read_output({id, offset, limit:bytes});
+            saved.push(['data' in reply, reply.capture_complete, reply.hint.includes('safe integer'),
+                        reply.hint.includes('text'), page.segments.map(s => s.text).join('')]);
+        }
+        return {
+            blocked:[blocked instanceof Error, blocked.message.includes('safe integer')],
+            safe:safe.data, failure:[negative instanceof Error, negative.status], saved
+        };
+    "#,
+    );
+    let mut tool = remote();
+    tool.input_schema["properties"]["filters"] = json!({"type":"object"});
+    options.tools[0] = Arc::new(Adapter(tool, host.clone()));
+    let session = start(options, &["run_js", "read_output", REMOTE]).await;
+    let (_, facts) = finished(&session, "ok").await;
+    assert_eq!(
+        facts.value,
+        json!({
+            "blocked":[true,true],
+            "safe":[9_007_199_254_740_991_u64, -9_007_199_254_740_991_i64, "9007199254740993"],
+            "failure":[true,"error"],
+            "saved":[
+                [false,true,true,true,r#"{"items":[{"id":9007199254740993}]}"#],
+                [false,true,true,true,"-9007199254740992"]
+            ]
+        })
+    );
+    assert_eq!(facts.actions.len(), 5);
+    {
+        let executed = host.executed.lock().unwrap();
+        assert_eq!(executed.len(), 3);
+        assert_eq!(
+            executed[0].args["filters"]["ids"],
+            json!([9_007_199_254_740_991_u64, "9007199254740993"])
+        );
+        assert!(
+            host.checks
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|action| action.args["key"] != "unsafe-input")
+        );
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_output_reads_only_the_retained_json_range_on_success_and_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let host = Arc::new(Host::default());
+    let mut options = options(
+        &root,
+        &host,
+        r#"
+        const call = tools['mcp__tickets__issue.lookup-by-id'];
+        const good = await call({key:'large'});
+        const bad = await call({key:'large-error'}).catch(error => error);
+        const results = [];
+        for (const reply of [good, bad]) {
+            const {id, offset, bytes} = reply.output_ref;
+            const end = offset + bytes;
+            let raw = '';
+            for (let cursor = offset; cursor < end;) {
+                const page = await tools.read_output({id, offset:cursor, limit:Math.min(1024, end - cursor)});
+                if (page.offset !== cursor || page.next_offset <= cursor || page.next_offset > end)
+                    throw new Error('invalid payload page');
+                raw += page.segments.map(segment => segment.text).join('');
+                cursor = page.next_offset;
+            }
+            results.push({
+                output_ref:reply.output_ref, capture_complete:reply.capture_complete,
+                inline:'data' in reply, wrapped:'result' in reply, length:JSON.parse(raw).payload.length
+            });
+        }
+        return {results, failure:[bad instanceof Error, bad.status, bad.message.includes('大结果')]};
     "#,
     );
     options.limits.workspace_script.host_bytes = 4096;
     let session = start(options, &["run_js", "read_output", REMOTE]).await;
     let (_, facts) = finished(&session, "ok").await;
-    assert_eq!(facts.value["invalid"], json!(["error", true]));
-    assert_eq!(facts.value["failure"], json!(["error", 403, "not allowed"]));
-    assert_eq!(facts.value["truncated"], true);
-    assert_eq!(facts.value["large"]["capture_complete"], true);
-    let raw = retained(&session, &facts.value["large"]["output_ref"]);
-    assert_eq!(
-        serde_json::from_str::<Value>(&raw).unwrap(),
-        json!({"payload":"z".repeat(9000)})
-    );
-    assert_eq!(facts.actions[1].status, WorkspaceScriptActionStatus::Error);
-    assert_eq!(facts.actions[2].status, WorkspaceScriptActionStatus::Error);
+    assert_eq!(facts.value["failure"], json!([true, "error", true]));
+    let receipts = actions(&session);
+    let raw = json!({"payload":"z".repeat(9000)}).to_string();
+    let prefix = "大结果\n\nStructured result:\n";
+    for i in 0..2 {
+        let capture = &facts.actions[i].result["output_ref"];
+        assert_eq!(json!(receipts[2 * i + 1].facts.output_ref), *capture);
+        assert_eq!(capture["offset"], 0);
+        assert_eq!(retained(&session, capture), format!("{prefix}{raw}"));
+        assert_eq!(
+            facts.value["results"][i],
+            json!({
+                "output_ref":{"id":capture["id"],"offset":prefix.len(),"bytes":raw.len()},
+                "capture_complete":true, "inline":false, "wrapped":false, "length":9000
+            })
+        );
+    }
+    assert_eq!(host.executed.lock().unwrap().len(), 2);
     session.close().await.unwrap();
 }
 
@@ -455,24 +707,74 @@ async fn structured_only_results_use_one_capture_at_the_inline_and_retention_lim
         let reference = &reply["output_ref"];
         let raw = retained(&session, reference);
         let value = json_body(bytes);
-        assert_eq!(reply["status"], "ok");
-        assert_eq!(reply["truncated"], bytes > 2048);
+        assert!(reply.get("status").is_none() && reply.get("truncated").is_none());
+        assert!(reply.get("result").is_none());
+        assert_eq!(facts.actions[i].truncated, bytes > 2048);
         assert_eq!(reply["capture_complete"], bytes < 5000);
         assert_eq!(reference["offset"], 0);
         assert_eq!(reference["bytes"], raw.len());
         if bytes == 2048 {
-            assert_eq!(reply["result"], value);
+            assert_eq!(reply["data"], value);
         } else {
-            assert_eq!(reply["result"]["output_ref"], *reference);
-            assert_eq!(
-                reply["result"]["capture_complete"],
-                reply["capture_complete"]
-            );
+            assert!(reply.get("data").is_none());
         }
         if bytes < 5000 {
             assert_eq!(raw, value.to_string());
         } else {
             assert!(!raw.is_empty() && raw.len() < bytes && value.to_string().starts_with(&raw));
+        }
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn text_and_quota_limited_json_references_never_include_other_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let host = Arc::new(Host::default());
+    let mut options = options(
+        &root,
+        &host,
+        r#"
+        const call = tools['mcp__tickets__issue.lookup-by-id'];
+        const text = await call({key:'large-text'});
+        const partial = await call({key:'large'});
+        const missing = await call({key:'prefix-only'});
+        const raw = await (await tools.read_output({id:text.output_ref.id})).text();
+        return {text, partial, missing, read:raw === 't'.repeat(3000)};
+    "#,
+    );
+    options.limits.workspace_script.host_bytes = 4096;
+    options.limits.max_output_bytes = 8192;
+    let session = start(options, &["run_js", "read_output", REMOTE]).await;
+    let (_, facts) = finished(&session, "ok").await;
+    assert_eq!(facts.value["read"], true);
+    for (i, key) in ["text", "partial", "missing"].into_iter().enumerate() {
+        let reply = &facts.value[key];
+        let reference = &reply["output_ref"];
+        let audit = &facts.actions[i].result;
+        let full = retained(&session, &audit["output_ref"]);
+        assert!(reply.get("data").is_none());
+        assert_eq!(reply["capture_complete"], i == 0);
+        assert_eq!(audit["quota_truncated"], i != 0);
+        assert_eq!(reference["id"], audit["output_ref"]["id"]);
+        assert_eq!(
+            reference["offset"].as_u64().unwrap() + reference["bytes"].as_u64().unwrap(),
+            full.len() as u64
+        );
+        match key {
+            "text" => {
+                assert_eq!(reference["offset"], 0);
+                assert_eq!(full, "t".repeat(3000));
+            }
+            "partial" => {
+                let raw = retained(&session, reference);
+                assert!(raw.starts_with(r#"{"payload":"zz"#));
+                assert!(full.ends_with(&raw));
+            }
+            _ => {
+                assert!(full.starts_with('p'));
+                assert_eq!(reference["bytes"], 0);
+            }
         }
     }
     session.close().await.unwrap();
@@ -487,7 +789,7 @@ async fn unconfirmed_remote_effect_stops_follow_up_even_after_successful_cleanup
         &host,
         r#"
         const call = tools['mcp__tickets__issue.lookup-by-id'];
-        await call({key:'lost'});
+        await call({key:'lost'}).catch(() => {});
         await call({key:'should-not-run'});
     "#,
     );
@@ -520,8 +822,7 @@ async fn pending_pair(
     tool: &'static str,
     args: Value,
 ) -> [(Session, PermissionRequest); 2] {
-    // run_command rejects with error.status, while the adapter resolves with reply.status.
-    let code = format!("return (await tools['{tool}']({args}).catch(error => error)).status;");
+    let code = format!("return tools['{tool}']({args}).then(() => 'ok', error => error.status);");
     let mut script = options(root, host, &code);
     script.permission_mode = PermissionMode::Ask;
     let mut direct = script.clone();
@@ -531,11 +832,7 @@ async fn pending_pair(
     } else {
         (tool, args)
     };
-    direct.model_adapter = Some(Arc::new(OneCall {
-        id: "direct",
-        name,
-        args: Mutex::new(Some(args)),
-    }));
+    direct.model_adapter = Some(Arc::new(OneCall::new("direct", name, args)));
     let selected = ["run_js", tool];
     let original = start(direct.clone(), &selected).await;
     let waiting = original.wait_for_agent("main").await.unwrap();
@@ -714,7 +1011,9 @@ async fn each_nested_approval_is_bound_to_one_call_and_a_changed_account_is_bloc
         r#"
         const call = tools['mcp__tickets__issue.lookup-by-id'];
         const results = [];
-        for (const key of ['approve-1','approve-2','approve-3']) results.push((await call({key})).status);
+        for (const key of ['approve-1','approve-2','approve-3']) {
+            results.push(await call({key}).then(reply => reply.data.key, error => error.status));
+        }
         return results;
     "#,
     );
@@ -742,9 +1041,13 @@ async fn each_nested_approval_is_bound_to_one_call_and_a_changed_account_is_bloc
                 .unwrap(),
             first
         );
+        assert!(matches!(
+            session.reply_permission(&format!("replay-{i}"), "main", &request.id, true),
+            Err(kuku::Error::PermissionRequestNotPending(_))
+        ));
     }
     let (_, facts) = finished(&session, "ok").await;
-    assert_eq!(facts.value, json!(["ok", "blocked", "blocked"]));
+    assert_eq!(facts.value, json!(["approve-1", "blocked", "blocked"]));
     assert_eq!(host.executed.lock().unwrap().len(), 1);
     let receipts = actions(&session);
     assert!(
@@ -769,7 +1072,9 @@ async fn even_a_read_is_bound_to_its_account_across_the_authorization_callback()
         &host,
         r#"
         const call = tools['mcp__tickets__issue.lookup-by-id'];
-        return [(await call({key:'first'})).status, (await call({key:'switch-account'})).status];
+        const first = await call({key:'first'});
+        const blocked = await call({key:'switch-account'}).catch(error => error);
+        return [first.data.key, blocked instanceof Error, blocked.status];
     "#,
     );
     let mut read = remote();
@@ -777,7 +1082,7 @@ async fn even_a_read_is_bound_to_its_account_across_the_authorization_callback()
     options.tools[0] = Arc::new(Adapter(read, host.clone()));
     let session = start(options, &["run_js", REMOTE]).await;
     let (_, facts) = finished(&session, "ok").await;
-    assert_eq!(facts.value, json!(["ok", "blocked"]));
+    assert_eq!(facts.value, json!(["first", true, "blocked"]));
     assert_eq!(host.executed.lock().unwrap().len(), 1);
     use WorkspaceActionState::{Blocked, Dispatched, Ok};
     assert_eq!(

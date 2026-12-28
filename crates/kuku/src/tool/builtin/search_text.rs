@@ -12,9 +12,9 @@ use crate::WorkspaceIoLimits;
 use crate::tool::ToolResultEnvelope;
 
 use super::common::{
-    FileCancellation, FileScope, IoLimit, ScanDeadline, WorkspaceFiles, charge_entry,
-    ensure_active, file_read_error, glob_match, is_cancellation, is_default_excluded_dir,
-    is_io_limit, optional_positive_usize, plural, relative_path, resolve_path, verify_directory,
+    FileCancellation, FileGlob, FileScope, IoLimit, ScanDeadline, WorkspaceFiles, charge_entry,
+    ensure_active, file_read_error, is_cancellation, is_default_excluded_dir, is_io_limit,
+    optional_positive_usize, plural, relative_path, resolve_path, verify_directory,
     workspace_path_blocked,
 };
 
@@ -27,7 +27,7 @@ use scan::FileSearch;
 use workspace_scan::{ScanStats, UncheckedFile, WorkspaceScan};
 
 const SEARCH_MATCH_BYTES: usize = 80_000;
-const PAGE_NOTICE_BYTES: usize = 320;
+const PAGE_NOTICE_BYTES: usize = 384;
 const COUNT_NOTICE_BYTES: usize = 512;
 const MAX_SEARCH_LINE_CHARS: usize = 500;
 
@@ -58,6 +58,16 @@ struct SearchMatch {
     line_number: usize,
     line: String,
     line_truncated: bool,
+}
+
+impl SearchMatch {
+    // Include JSON escaping and delimiters when sharing the page with context.
+    fn structured_bytes(&self) -> usize {
+        serde_json::to_string(self)
+            .expect("serialize search line")
+            .len()
+            + 2
+    }
 }
 
 #[derive(Serialize)]
@@ -158,7 +168,7 @@ impl SearchPage {
     fn push_match(&mut self, hit: SearchMatch, prefix_bytes: usize) {
         let line_bytes = hit.line.len();
         let body_bytes = prefix_bytes + line_bytes;
-        let match_bytes = hit.path.len() + line_bytes + 64;
+        let match_bytes = hit.structured_bytes();
         if self.reserve_row(body_bytes, match_bytes) {
             self.matches.push(hit);
         }
@@ -268,43 +278,74 @@ pub(crate) fn search_text(
     limits: WorkspaceIoLimits,
     cancelled: &FileCancellation<'_>,
 ) -> ToolResultEnvelope {
-    let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
+    let Some(pattern) = args
+        .get("pattern")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
         return ToolResultEnvelope::error(
             "failed: missing pattern",
-            "search_text requires pattern",
+            "search_text requires a non-empty pattern. Use ^ to match every line.",
         );
     };
-    let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let include = args.get("include").and_then(Value::as_str);
-    let view = args.get("view").and_then(Value::as_str).unwrap_or("lines");
-    let offset = match args.get("offset") {
-        None => 0,
-        Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
-            Some(offset) => offset,
-            None => {
-                return ToolResultEnvelope::error(
-                    "failed: invalid offset",
-                    "offset must be a non-negative integer",
-                );
-            }
-        },
+    let Some(path) = args
+        .get("path")
+        .map_or(Some("."), Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolResultEnvelope::error(
+            "failed: invalid path",
+            "path must be a non-empty string",
+        );
+    };
+    let include = match FileGlob::parse(args, "include") {
+        Ok(include) => include,
+        Err(result) => return result,
+    };
+    let non_negative = |field: &str| match args.get(field) {
+        None => Ok(0),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| {
+                ToolResultEnvelope::error(
+                    format!("failed: invalid {field}"),
+                    format!("{field} must be a non-negative integer"),
+                )
+            }),
+    };
+    let offset = match non_negative("offset") {
+        Ok(offset) => offset,
+        Err(result) => return result,
     };
     let limit = match optional_positive_usize(args, "limit") {
         Ok(limit) => limit.unwrap_or(100),
         Err(result) => return result,
     };
-    let context = args.get("context").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let context = match non_negative("context") {
+        Ok(context) => context,
+        Err(result) => return result,
+    };
+    let view = args
+        .get("view")
+        .map_or("lines", |value| value.as_str().unwrap_or_default());
     let view_kind = match view {
         "files" => SearchView::Files,
         "lines" => SearchView::Lines,
         "count" => SearchView::Count,
         _ => {
             return ToolResultEnvelope::error(
-                format!("failed: invalid view: {view}"),
+                "failed: invalid view",
                 "view must be one of: files, lines, count",
             );
         }
     };
+    if context > 0 && view_kind != SearchView::Lines {
+        return ToolResultEnvelope::error(
+            "failed: incompatible context",
+            "context requires view=lines",
+        );
+    }
     let deadline = ScanDeadline::new(limits.scan_timeout_ms);
     let search = match FileSearch::new(pattern, limits.search_line_bytes, deadline) {
         Ok(search) => search,
@@ -323,7 +364,7 @@ pub(crate) fn search_text(
     let mut candidates = SearchFiles {
         workspace: &resolved.workspace,
         absolute_paths: resolved.external,
-        include,
+        include: include.as_ref(),
         view: view_kind,
         files: Vec::new(),
         blocked: 0,
@@ -403,11 +444,13 @@ pub(crate) fn search_text(
     if scan_complete && page_truncated && page_size == 0 && view_kind != SearchView::Count {
         return ToolResultEnvelope::error(
             "search match does not fit within the preview limit",
-            "The next search match exceeds the preview limit. Try the search in run_js to access a larger local result.",
+            "The next match exceeds the preview limit. Use view=count for totals or run_js for a larger local page.",
         );
     }
 
-    let (summary, model_content, context_truncated) = if view_kind == SearchView::Count {
+    let (summary, model_content, context_truncated, context_lines) = if view_kind
+        == SearchView::Count
+    {
         let (summary, text) = page.render_counts(
             &stats,
             blocked_file_count,
@@ -416,27 +459,30 @@ pub(crate) fn search_text(
             page_truncated,
             has_more.then_some(next_offset),
         );
-        (summary, text, false)
+        (summary, text, false, Vec::new())
     } else {
-        let (mut text, context_truncated) = if by_file {
+        let (mut text, context_truncated, context_lines) = if by_file {
             let paths: Vec<_> = page.counts.iter().map(|row| row.path.as_str()).collect();
-            (paths.join("\n"), false)
+            (paths.join("\n"), false, Vec::new())
         } else {
-            let rows = sliced
-                .iter()
-                .map(|hit| format!("{}:{}: {}", hit.path, hit.line_number, hit.line))
-                .collect();
-            preview.render(rows, body_budget - page.progress.body_bytes)
+            preview.render(
+                sliced,
+                body_budget - page.progress.body_bytes,
+                SEARCH_MATCH_BYTES - page.progress.match_bytes,
+            )
         };
         if has_more {
             let _ = write!(
                 text,
                 "\nShowing {page_size} of {total_rows} {unit}. Use offset={next_offset} to continue."
             );
+            if !by_file {
+                text.push_str(" Use view=count for totals by file.");
+            }
         }
-        if context_truncated {
+        if context_truncated || sliced.iter().any(|hit| hit.line_truncated) {
             text.push_str(
-                "\nSome context lines were omitted. Lower limit or use read_file around a hit.",
+                "\nSome text was omitted. Use read_file with path and start_line for the original lines.",
             );
         }
         let summary = if !scan_complete {
@@ -454,10 +500,10 @@ pub(crate) fn search_text(
         } else {
             if total_match_count == 0 {
                 text = "No matches in the searched files.".into();
-            } else if by_file && page_size == 0 {
-                text = format!("No more matching files at offset={offset}.");
+            } else if page_size == 0 {
+                text = format!("No more {unit} at offset={offset}. Found {total_rows} {unit}.");
             }
-            if has_more {
+            if has_more || offset != 0 {
                 format!("Showing {page_size} of {total_rows} {unit}, view={view}")
             } else {
                 let suffix = if context_truncated {
@@ -468,13 +514,13 @@ pub(crate) fn search_text(
                 format!("{match_count} matches in {file_count} files, view={view}{suffix}")
             }
         };
-        (summary, text, context_truncated)
+        (summary, text, context_truncated, context_lines)
     };
     let mut structured = serde_json::json!({
         "kind": "search_results",
         "pattern": pattern,
         "path": path,
-        "include": include,
+        "include": args["include"],
         "view": view,
         "match_count": match_count,
         "total_match_count": total_match_count,
@@ -495,6 +541,9 @@ pub(crate) fn search_text(
         "scan_limit": stats.limit,
         "unchecked_file": stats.unchecked,
     });
+    if context > 0 {
+        structured["context_lines"] = serde_json::json!(context_lines);
+    }
     structured["matches"] = if by_file {
         serde_json::json!(page.counts)
     } else {
@@ -525,7 +574,7 @@ fn incomplete_notice(
     if let Some(file) = unchecked {
         let path = unchecked_path(file);
         return format!(
-            "Search incomplete. {matches} matches in the part searched. Unchecked file example: {path} ({}). Inspect this file if you need the missing evidence.",
+            "Search incomplete. {matches} matches in the part searched. Unchecked file example: {path} ({}). Inspect it separately.",
             file.reason,
         );
     }
@@ -538,7 +587,7 @@ fn incomplete_notice(
 struct SearchFiles<'a> {
     workspace: &'a Path,
     absolute_paths: bool,
-    include: Option<&'a str>,
+    include: Option<&'a FileGlob>,
     view: SearchView,
     files: Vec<CollectedFile>,
     blocked: usize,
@@ -584,13 +633,22 @@ impl SearchFiles<'_> {
                 }
             };
             let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if workspace_path_blocked(&name) {
+            let Some(name) = name.to_str() else {
+                self.unreadable_entries += 1;
+                continue;
+            };
+            if workspace_path_blocked(name) {
                 self.blocked += 1;
                 continue;
             }
-            if file_type.is_dir() && !is_default_excluded_dir(&name) {
-                if let Err(error) = self.walk(&entry.path()) {
+            if file_type.is_dir() && !is_default_excluded_dir(name) {
+                let path = entry.path();
+                if self.include.is_some_and(|glob| {
+                    !glob.may_match_below(path.strip_prefix(self.workspace).unwrap_or(&path))
+                }) {
+                    continue;
+                }
+                if let Err(error) = self.walk(&path) {
                     if is_cancellation(&error) || is_io_limit(&error) {
                         return Err(error);
                     }
@@ -607,7 +665,7 @@ impl SearchFiles<'_> {
     fn push(&mut self, path: &Path, relative: String) -> io::Result<()> {
         if self
             .include
-            .is_some_and(|pattern| !glob_match(pattern, &relative))
+            .is_some_and(|pattern| !pattern.matches(&relative))
         {
             return Ok(());
         }
@@ -730,6 +788,25 @@ mod tests {
 
         assert_eq!("cancelled", result.status);
         assert_eq!(5, checks.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unrepresentable_file_names_leave_a_scan_gap_without_a_cursor() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"\xff.txt");
+        fs::write(dir.path().join(name), "hit\n").unwrap();
+        fs::write(dir.path().join("valid.txt"), "hit\nhit\n").unwrap();
+        let result = search_text(&serde_json::json!({"pattern":"hit","limit":1}), dir.path());
+        let facts = result.structured.unwrap();
+        assert_eq!(facts["scan_complete"], false);
+        assert_eq!(facts["unreadable_entry_count"], 1);
+        assert_eq!(facts["total_match_count"], 2);
+        assert_eq!(facts["matches"][0]["path"], "valid.txt");
+        assert_eq!(facts["page_truncated"], true);
+        assert_eq!(facts["next_offset"], Value::Null);
     }
 
     #[test]
@@ -1068,6 +1145,32 @@ mod tests {
     }
 
     #[test]
+    fn include_glob_filters_before_counting_and_respects_directory_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src/nested")).unwrap();
+        for path in ["src/[id].rs", "src/i.rs", "src/nested/[id].rs", "other.rs"] {
+            fs::write(dir.path().join(path), "hit\nhit\n").unwrap();
+        }
+        for (include, files) in [
+            ("src/*.rs", 2),
+            ("**/[id].rs", 2),
+            ("src/**/*.rs", 3),
+            ("**/*.rs", 4),
+        ] {
+            let result = search_text(
+                &serde_json::json!({"pattern":"hit","view":"count","include":include,"limit":1}),
+                dir.path(),
+            );
+            let facts = result.structured.unwrap();
+            assert_eq!(facts["scan_complete"], true);
+            assert_eq!(facts["searched_file_count"], files, "{include}");
+            assert_eq!(facts["total_match_count"], 2 * files, "{include}");
+            assert_eq!(facts["match_count"], 2);
+            assert_eq!(facts["next_offset"], 1);
+        }
+    }
+
+    #[test]
     fn default_search_excerpt_includes_a_match_late_in_a_long_line() {
         let dir = workspace();
         let source = format!("{}needle{}", "词".repeat(800), "字".repeat(800));
@@ -1135,6 +1238,15 @@ mod tests {
         assert_eq!(page1.structured.as_ref().unwrap()["match_count"], 2);
         assert_eq!(page1.structured.as_ref().unwrap()["total_match_count"], 3);
         assert_eq!(page1.structured.as_ref().unwrap()["has_more"], true);
+        assert!(page1.model_content.contains("view=count"));
+        assert!(
+            page1
+                .structured
+                .as_ref()
+                .unwrap()
+                .get("context_lines")
+                .is_none()
+        );
 
         let page2 = search_text(
             &serde_json::json!({"pattern": "TODO", "view": "lines", "offset": 2, "limit": 2}),
@@ -1143,6 +1255,18 @@ mod tests {
         assert_eq!(page2.status, "ok");
         assert_eq!(page2.structured.as_ref().unwrap()["match_count"], 1);
         assert_eq!(page2.structured.as_ref().unwrap()["has_more"], false);
+        assert!(page2.summary.contains("Showing 1 of 3 matches"));
+
+        let end = search_text(
+            &serde_json::json!({"pattern":"TODO","offset":3}),
+            dir.path(),
+        );
+        assert!(end.model_content.contains("No more matches at offset=3"));
+        assert!(end.summary.contains("Showing 0 of 3 matches"));
+        let facts = end.structured.unwrap();
+        assert_eq!(facts["scan_complete"], true);
+        assert_eq!(facts["total_match_count"], 3);
+        assert_eq!(facts["next_offset"], Value::Null);
     }
 
     #[test]
@@ -1162,6 +1286,62 @@ mod tests {
         let lines: Vec<&str> = result.model_content.lines().collect();
         assert!(lines.iter().any(|l| l.contains("fn main")));
         assert!(lines.iter().any(|l| l.ends_with("- ")));
+    }
+
+    #[test]
+    fn context_lines_are_shared_with_scripts_without_becoming_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "first\nhit\nmiddle\nhit\nlast\n").unwrap();
+        let args = serde_json::json!({"pattern":"hit","context":1});
+        let direct = search_text(&args, dir.path());
+        let local = super::search_text_for_executor(
+            &args,
+            FileScope::Unprepared(dir.path()),
+            WorkspaceIoLimits::default(),
+            &|| false,
+        );
+        let facts = direct.structured.unwrap();
+        assert_eq!(local.structured.unwrap(), facts);
+        assert_eq!(facts["match_count"], 2);
+        assert_eq!(facts["total_match_count"], 2);
+        assert_eq!(facts["context_truncated"], false);
+        assert_eq!(
+            facts["context_lines"],
+            serde_json::json!([
+                {"path":"a.txt","line_number":1,"line":"first","line_truncated":false},
+                {"path":"a.txt","line_number":3,"line":"middle","line_truncated":false},
+                {"path":"a.txt","line_number":5,"line":"last","line_truncated":false},
+            ])
+        );
+        assert_eq!(
+            direct.model_content,
+            "a.txt:1- first\na.txt:2: hit\na.txt:3- middle\na.txt:4: hit\na.txt:5- last"
+        );
+    }
+
+    #[test]
+    fn escaped_context_shares_the_structured_page_budget_and_preserves_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = format!("{}\n", "\u{1}".repeat(400)).repeat(100);
+        fs::write(dir.path().join("a.txt"), format!("{context}hit\n")).unwrap();
+        let result = super::search_text_for_executor(
+            &serde_json::json!({"pattern":"hit","context":100}),
+            FileScope::Unprepared(dir.path()),
+            WorkspaceIoLimits::default(),
+            &|| false,
+        );
+        let facts = result.structured.unwrap();
+        assert_eq!(facts["scan_complete"], true);
+        assert_eq!(facts["context_truncated"], true);
+        assert_eq!(facts["matches"][0]["line_number"], 101);
+        assert_eq!(facts["next_offset"], Value::Null);
+        assert!(result.model_content.contains("read_file"));
+        assert!(result.model_content.len() <= SEARCH_MATCH_BYTES);
+        assert!(!facts["context_lines"].as_array().unwrap().is_empty());
+        assert!(
+            facts["context_lines"].to_string().len() + facts["matches"].to_string().len()
+                <= SEARCH_MATCH_BYTES
+        );
     }
 
     #[test]
@@ -1260,16 +1440,24 @@ mod tests {
     }
 
     #[test]
-    fn search_text_context_ignored_for_non_lines_view() {
+    fn search_rejects_malformed_filters_and_incompatible_options() {
         let dir = workspace();
-        std::fs::write(dir.path().join("a.txt"), "TODO match\n").unwrap();
-
-        let result = search_text(
-            &serde_json::json!({"pattern": "TODO", "view": "files", "context": 5}),
-            dir.path(),
-        );
-        assert_eq!(result.status, "ok");
-        assert_eq!(result.model_content, "a.txt");
+        for args in [
+            serde_json::json!({"pattern":""}),
+            serde_json::json!({"pattern":"main","path":false}),
+            serde_json::json!({"pattern":"main","path":""}),
+            serde_json::json!({"pattern":"main","include":["*.md"]}),
+            serde_json::json!({"pattern":"main","include":""}),
+            serde_json::json!({"pattern":"main","view":null}),
+            serde_json::json!({"pattern":"main","offset":-1}),
+            serde_json::json!({"pattern":"main","limit":0}),
+            serde_json::json!({"pattern":"main","context":"2"}),
+            serde_json::json!({"pattern":"main","context":-1}),
+            serde_json::json!({"pattern":"main","view":"files","context":5}),
+            serde_json::json!({"pattern":"main","view":"count","context":1}),
+        ] {
+            assert_eq!(search_text(&args, dir.path()).status, "error", "{args}");
+        }
     }
 
     #[test]

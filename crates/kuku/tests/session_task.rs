@@ -19,11 +19,12 @@ async fn example_separates_request_bytes_from_context_tokens_and_reports_settlem
     let server = MockServer::start_async().await;
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
-    prepare(
-        root,
-        &server,
-        &"A line of example task input.\n".repeat(640),
-    );
+    // The user input alone crosses the byte limit, regardless of tool descriptions.
+    // Leave room in the token window for the selected tools and the reply.
+    let line = "A line of example task input.\n";
+    let input = line.repeat(CONTEXT_TOKENS as usize / line.len() + 1);
+    assert!(input.len() > CONTEXT_TOKENS as usize);
+    prepare(root, &server, &input);
     let response = common::openai_sse_response(json!({
         "choices": [{"message": {"content": "done"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 7000, "completion_tokens": 1},

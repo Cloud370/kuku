@@ -644,7 +644,15 @@ impl Session {
             self.validate_delegation(&state, &input, turn, config.is_some())?;
             if let Some(config) = config {
                 self.validate_input_values(&state, &input, values)?;
+                // Agent creation resolves the directory again. Never commit a
+                // different target if the path changed since the dispatch check.
+                let approved_workspace = config.workspace.clone();
                 let config = self.prepare_agent(&state, &target, config)?;
+                if config.workspace != approved_workspace {
+                    return Err(Error::InvalidArgument(
+                        "The delegation workspace changed. No Agent was created. Verify the directory and submit a new delegation.".into(),
+                    ));
+                }
                 let command_id = input.command_id.clone();
                 self.commit(
                     &mut state,

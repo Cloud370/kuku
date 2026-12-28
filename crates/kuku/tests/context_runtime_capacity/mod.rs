@@ -879,7 +879,7 @@ async fn undo_after_reopen_restores_only_the_preceding_checkpoint() {
                 json!({"code":r#"
                 await tools.write_file({path:"b.txt", content:"B_OLD\nold line\n"});
                 await tools.read_file({path:"b.txt"});
-                return (await tools.edit_file({path:"b.txt", old_text:"old line", new_text:"new line"})).status;
+                return (await tools.edit_file({path:"b.txt", old_text:"old line", new_text:"new line"})).replacement_count;
             "#}),
             )
         };

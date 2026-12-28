@@ -150,7 +150,7 @@ fn remove_version_hint(evidence: &WriteEvidence<'_>) -> &'static str {
     if evidence.is_model() {
         "Use stat_file({path, version: true}) on the same path. Pass the returned content_hash as expected_version to remove_file."
     } else {
-        "Use tools.stat_file({path, version: true}) on the same path. If result.content_hash is present, pass it as expected_version to tools.remove_file."
+        "Verify the current content_hash for this path and pass it as expected_version to tools.remove_file. Never pass undefined."
     }
 }
 
@@ -230,7 +230,7 @@ mod tests {
         assert!(
             no_observation
                 .model_content
-                .contains("tools.stat_file({path, version: true})")
+                .contains("Verify the current content_hash for this path")
         );
         assert!(
             no_observation

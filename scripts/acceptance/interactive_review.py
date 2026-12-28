@@ -167,6 +167,18 @@ def write_renderings(path, frames):
 
 def release_review(client):
     workspace = review_workspace(client)
+    list_exports = """
+const dailyExports = [];
+const query = {path:'exports', pattern:'*.csv'};
+while (true) {
+  const page = await tools.find_files(query);
+  if (!page.scan_complete) throw new Error('导出目录扫描不完整');
+  dailyExports.push(...page.paths);
+  if (!page.has_more) break;
+  query.after = page.next_after;
+}
+if (dailyExports.length !== 24) throw new Error('应有 24 份逐日导出');
+"""
     config = client.home / "config.toml"
     config.write_text(config.read_text(encoding="utf-8").replace(
         "[handoff]\nenabled = false", "[handoff]\nenabled = true"), encoding="utf-8")
@@ -227,10 +239,9 @@ def release_review(client):
         call.tool("run_js", "inspect-workspace", title="核对计算函数、发布说明与导出目录", code="""
 const implementation = await tools.read_file({path:'billing/settlement.py'});
 const notes = await tools.read_file({path:'docs/release-notes.md'});
-const exports = await tools.find_files({path:'exports', pattern:'*.csv'});
-return {implementation: implementation.result.raw_text, notes: notes.result.raw_text,
-        dailyExports: exports.result.entries.map(entry => entry.path)};
-""".strip())
+""" + list_exports + """
+return {implementation: implementation.raw_text, notes: notes.raw_text, dailyExports};
+""")
         call = client.provider.next("inspect-workspace").expect_tool_output("inspect-workspace", "dailyExports")
         call.tool("run_command", "good-test", title="执行退款回归测试", **cli_test)
         client.provider.next("good-test").expect("Ran 3 tests").text(
@@ -268,16 +279,17 @@ return {implementation: implementation.result.raw_text, notes: notes.result.raw_
         call = client.provider.next("audit-command").expect_tool_output("audit-command", "net= 700")
         call.tool("run_js", "check-references", title="检查发布说明与审批材料", code="""
 const notes = await tools.read_file({path:'docs/release-notes.md'});
-const approval = await tools.read_file({path:'docs/finance-approval.md'});
-if (approval.status !== 'ok') throw new Error('审批材料缺失，发布说明已经核对');
-return {notes: notes.result.raw_text, approval: approval.result.raw_text};
+const approval = await tools.read_file({path:'docs/finance-approval.md'}).catch(error => {
+  if (error.tool !== 'read_file' || error.status !== 'error') throw error;
+  throw new Error('审批材料缺失，发布说明已经核对。' + error.message);
+});
+return {notes: notes.raw_text, approval: approval.raw_text};
 """.strip())
         call = client.provider.next("check-references").expect("审批材料缺失")
-        call.tool("run_js", "retained-json", title="保存完整验收矩阵", code="""
-const files = await tools.find_files({path:'exports', pattern:'*.csv'});
-const checks = files.result.entries.flatMap(file =>
+        call.tool("run_js", "retained-json", title="保存完整验收矩阵", code=list_exports + """
+const checks = dailyExports.flatMap(file =>
   ['web','app','partner','batch','refund','manual','billing','partner-api'].map(channel =>
-    ({file:file.path, channel, currency:'CNY', expectation:'退款冲减净额，未入账记录排除', sampleNet:700})));
+    ({file, channel, currency:'CNY', expectation:'退款冲减净额，未入账记录排除', sampleNet:700})));
 return {checked: checks.length, checks};
 """.strip())
         call = client.provider.next("retained-json")

@@ -27,7 +27,7 @@ async fn timers_run_after_microtasks_allow_host_calls_and_end_with_the_script() 
             Promise.resolve().then(() => seen.push("microtask"));
         });
         setTimeout(() => tools.read_file({path:"late"}), 0);
-        return [...seen, value.result.path];
+        return [...seen, value.path];
         "#,
             TestHost {
                 operations: vec![ScriptOperation::ReadFile],
@@ -58,7 +58,7 @@ async fn timer_can_wake_a_worker_while_another_host_call_is_pending() {
             setTimeout(() => resolve(tools.read_file({path:"wake"})), 10);
         });
         const results = await Promise.all([first,second]);
-        return results.map(r => r.result.path);
+        return results.map(r => r.path);
         "#,
         TestHost {
             operations: vec![ScriptOperation::ReadFile],

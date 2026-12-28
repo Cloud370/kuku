@@ -235,7 +235,14 @@ async fn session_preserves_text_structured_content_and_remote_errors() {
             assert!(content.starts_with(json));
             assert_eq!(facts["output_ref"]["bytes"], json.len());
         } else {
-            assert!(content.starts_with("first line\nsecond line"));
+            let original = if status == "error" {
+                content
+                    .strip_prefix("Host tool status=error. Verify effects before retrying.\n")
+                    .expect("the model sees the host failure before the original MCP text")
+            } else {
+                content.as_str()
+            };
+            assert!(original.starts_with("first line\nsecond line"));
         }
     }
     let (content, facts) = result(&session, "structured-large", "ok");
@@ -265,13 +272,29 @@ async fn quickjs_discovers_and_calls_the_exact_stdio_tool_in_one_script() {
     let root = dir.path();
     let code = r#"
         const found = await tools.tool_search({source:"repo", query:"echo"});
-        const [target] = found.result.tools;
+        const [target] = found.tools;
         if (!target.scriptable || !target.deferred) throw new Error("unavailable");
         const reply = await tools[target.name]({operation:"structured"});
-        return {name:target.name, status:reply.status, operation:reply.result.operation};
+        const saved = await (await tools.read_output({id:reply.output_ref.id})).json();
+        const bad = await tools[target.name]({operation:"tool-error"}).catch(error => error);
+        const lines = [];
+        for await (const line of (await tools.read_output({id:bad.output_ref.id})).lines()) {
+            lines.push(line);
+        }
+        return {
+            name:target.name, operation:reply.data.operation, saved, lines,
+            failure:[bad instanceof Error, bad.status, bad.message.includes("first line"),
+                     bad.data.operation, bad.capture_complete, "result" in bad]
+        };
     "#;
     let model = Model(vec![("script", "run_js", json!({"code":code}))]);
-    let session = start_model(root, server(root, "normal"), model, &[TOOL, "run_js"]).await;
+    let session = start_model(
+        root,
+        server(root, "normal"),
+        model,
+        &[TOOL, "run_js", "read_output"],
+    )
+    .await;
     assert_eq!(
         session.wait_for_agent("main").await.unwrap().status,
         AgentStatus::Idle
@@ -279,16 +302,23 @@ async fn quickjs_discovers_and_calls_the_exact_stdio_tool_in_one_script() {
     let (_, facts) = result(&session, "script", "ok");
     assert_eq!(
         facts["value"],
-        json!({"name":TOOL,"status":"ok","operation":"structured"})
+        json!({
+            "name":TOOL, "operation":"structured", "saved":{"operation":"structured"},
+            "lines":["first line","second line"], "failure":[true,"error",true,"tool-error",true,false]
+        })
     );
     assert_eq!(facts["actions"][0]["tool"], "tool_search");
     assert_eq!(facts["actions"][1]["tool"], TOOL);
+    assert_eq!(facts["actions"][2]["tool"], "read_output");
+    assert_eq!(facts["actions"][3]["tool"], TOOL);
+    assert_eq!(facts["actions"][3]["status"], "error");
+    assert_eq!(facts["actions"][4]["tool"], "read_output");
     assert_eq!(
         fs::read_to_string(root.join("calls"))
             .unwrap()
             .lines()
             .collect::<Vec<_>>(),
-        ["structured"]
+        ["structured", "tool-error"]
     );
     session.close().await.unwrap();
     drop(session);
@@ -348,6 +378,7 @@ async fn cancellation_and_deadline_close_the_in_flight_request_before_returning(
         }
         let (content, facts) = result(&session, ops[0], if cancel { "cancelled" } else { "error" });
         assert!(content.contains(if cancel { "cancelled" } else { "timed out" }));
+        assert!(content.contains("External outcome unknown. Verify effects before retrying."));
         assert_eq!(facts["cleanup_incomplete"], false);
         assert_eq!(facts["outcome_unknown"], true);
         assert!(root.join("cancelled").exists());

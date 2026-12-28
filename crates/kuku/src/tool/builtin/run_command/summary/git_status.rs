@@ -90,7 +90,7 @@ impl Status {
                 ranges,
             },
             script_hint: Some(
-                "For exact rows in run_js, iterate tools.output_lines({id, stream:\"stdout\"}). Skip the optional ## branch line. Filter by line.text.slice(0, 2) and keep line.text.slice(3) with Git's quoting.",
+                "For exact rows in run_js, use `for await (const line of (await tools.read_output({id})).lines())`. Skip the optional ## branch line. Use line.slice(0, 2) for status and line.slice(3) for the quoted path.",
             ),
         })
     }

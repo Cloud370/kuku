@@ -203,10 +203,6 @@ struct HostReply<'a> {
     truncated: bool,
     result: Option<&'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    output_ref: Option<&'a Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    capture_complete: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
 }
 
@@ -229,6 +225,19 @@ impl Drop for StopOnDrop {
     }
 }
 
+// A rounded identifier can point to a different record, even when it
+// passes the remote schema. Check the serialized payload before authorization.
+fn contains_unsafe_integer(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n
+            .as_f64()
+            .is_some_and(|n| n.abs() > super::MAX_SAFE_INTEGER as f64),
+        Value::Array(values) => values.iter().any(contains_unsafe_integer),
+        Value::Object(fields) => fields.values().any(contains_unsafe_integer),
+        _ => false,
+    }
+}
+
 async fn dispatch(
     request: Request,
     host: Arc<dyn ScriptHost>,
@@ -238,6 +247,23 @@ async fn dispatch(
     let args = serde_json::from_slice::<Value>(&request.json);
     drop(request.json);
     let response = match args {
+        Ok(ref args)
+            if matches!(request.op, ScriptOperation::External(_))
+                && contains_unsafe_integer(args) =>
+        {
+            Err(
+                "Number outside JavaScript's safe integer range. Pass the original digits as a string if the tool accepts one, or call the tool directly.",
+            )
+        }
+        Ok(ref args)
+            if request.expected_version.as_deref().is_some_and(|version| {
+                args.get("expected_version").and_then(Value::as_str) != Some(version)
+            }) =>
+        {
+            Err(
+                "expected_version changed during JSON serialization. Pass a plain object with expected_version set to the file's content_hash.",
+            )
+        }
         Ok(args) if args.is_object() => {
             let result = execution
                 .call(host.as_ref(), request.ordinal, request.op.clone(), args)
@@ -301,11 +327,22 @@ async fn buffer_response(
                 facts.insert("program".into(), Value::String(program));
             }
         }
+    } else if matches!(op, ScriptOperation::External(_))
+        && let Some(Value::Object(facts)) = &mut envelope.structured
+    {
+        // The receipt already holds the full capture. Select the adapter's
+        // payload range without interpreting any fields inside its data.
+        if let Some(reference) = facts.remove("data_ref") {
+            facts.insert("output_ref".into(), reference);
+        }
+        facts.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "data" | "output_ref" | "capture_complete" | "hint"
+            )
+        });
     }
     let observation = observation.filter(|_| envelope.status == "ok");
-    let adapter = envelope.structured.as_ref().filter(|facts| {
-        matches!(op, ScriptOperation::External(_)) && facts["kind"] == "host_tool_result"
-    });
     let error = (envelope.status != "ok").then_some({
         if envelope.model_content.is_empty() {
             envelope.summary.as_str()
@@ -316,16 +353,17 @@ async fn buffer_response(
     let mut response = HostReply {
         status: &envelope.status,
         truncated: envelope.truncated,
-        result: adapter
-            .and_then(|facts| facts.get("data"))
-            .or(envelope.structured.as_ref()),
-        output_ref: adapter.and_then(|facts| facts.get("output_ref")),
-        capture_complete: adapter.and_then(|facts| facts["capture_complete"].as_bool()),
+        result: envelope.structured.as_ref(),
         error,
     };
     let limit = execution.limits.host_bytes;
     let json = match bounded_json(&response, limit) {
         Ok(json) => json,
+        Err(_) if op == ScriptOperation::ReadFile && error.is_none() => {
+            return Err(
+                "File exceeds the host reply limit. Use tools.read_file({path, stream:true}) or request fewer lines with start_line and limit.",
+            );
+        }
         Err(_) => {
             // Leave room for the result and reference even if every error
             // byte needs a six-byte JSON escape.
@@ -403,7 +441,7 @@ fn result(
                 if output.bytes <= super::MAX_OUTPUT_TEXT_BYTES as u64 {
                     "In run_js, use await (await tools.read_output({id})).json() and return only the fields you need. For a byte range, use read_output({id, offset, limit})."
                 } else {
-                    "Use read_output({id, offset, limit}) for a range, or iterate tools.output_chunks({id}) in run_js."
+                    "Use read_output({id, offset, limit}) for a range, or iterate (await tools.read_output({id})).chunks() in run_js."
                 }
             } else {
                 "The complete JSON is available to the Session owner."

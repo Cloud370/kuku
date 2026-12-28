@@ -126,12 +126,12 @@ for await (const text of (await tools.read_output({{id:{output_id}}})).lines()) 
 }}
 const report = {{records, errors, codes, first, last}};
 const write = await tools.write_file({{path:{json.dumps(REPORT)}, content:JSON.stringify(report)+"\\n"}});
-return {{report, status:write.status}};
+return {{report, bytes_written:write.bytes_written}};
 """
         call.tool("run_js", "analyze-replay", code=source)
         call = provider.next("analyze-replay")
         report = json.loads(mock_result(call, "analyze-replay"))
-        assert report.get("report") == EXPECTED and report.get("status") == "ok", report
+        assert report.get("report") == EXPECTED and report["bytes_written"] > 0, report
         call.tool("save_value", "name-report", name=VALUE_NAME, value=report["report"])
         provider.next("name-report").text("Saved the ingestion incident report.")
     else:

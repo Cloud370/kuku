@@ -1,26 +1,45 @@
 (function install(tools, methods, encode, decode, lineLimit, textLimit) {
+    // Error.message normally disappears when the script returns allSettled() as JSON.
+    function failure(tool, message, facts, status = "error") {
+        const error = new Error(`${tool}: ${message}`);
+        Object.defineProperty(error, "message", {enumerable: true});
+        error.tool = tool;
+        error.status = status;
+        for (const key of ["path", "reason_code", "commit_state", "content_hash_after", "program",
+                           "termination", "signal", "output_ref", "capture_complete", "data", "hint"]) {
+            if (facts?.[key] !== undefined) error[key] = facts[key];
+        }
+        return error;
+    }
+
     for (const {name} of methods) {
         const call = tools[name];
-        tools[name] = async (args = {}) => call(args);
+        tools[name] = async (args = {}) => {
+            let reply;
+            try {
+                reply = await call(args);
+            } catch (error) {
+                throw failure(name, error.message);
+            }
+            const {status, result, truncated, error} = reply;
+            if (status !== "ok") throw failure(name, error || status, result, status);
+            if (name === "read_file" || name === "read_output") {
+                return {...result, truncated};
+            }
+            return result;
+        };
     }
     tools.methods = Object.freeze(methods);
     const read = tools.read_output;
     const readSchema = methods.find(({name}) => name === "read_output")?.input_schema;
     const defaultLimit = readSchema?.properties?.limit?.default;
 
-    // Keep the low-level reply intact, including its JSON representation.
-    function withReaders(reply, text, lines) {
-        return Object.defineProperties(reply, {
+    function withReaders(value, text, lines) {
+        return Object.freeze(Object.defineProperties(value, {
             text: {value: text},
             json: {value: async (...args) => JSON.parse(await text(...args))},
             lines: {value: lines},
-        });
-    }
-
-    function checkedResult({status, result, truncated, error}) {
-        if (status !== "ok") throw new Error(error ?? status);
-        if (truncated) throw new Error("read was truncated");
-        return result;
+        }));
     }
 
     // Share requests on a single handle, retaining pages only for small inputs.
@@ -38,31 +57,35 @@
 
     if (tools.read_file) {
         const readFile = tools.read_file;
-        tools.read_file = async (args) => {
-            const reply = await readFile(args);
-            const first = reply.result;
-            const {path, stream_version, size_bytes} = first ?? {};
+        tools.read_file = async (args = {}) => {
+            const ranged = args?.start_line !== undefined || args?.limit !== undefined || args?.tail !== undefined;
+            const first = await readFile(args);
+            if (ranged) return first;
+            const {path, stream_version, size_bytes} = first;
+            const streaming = first.kind === "file_stream";
+            if (first.truncated || (!streaming && first.is_full_file_snapshot === false)) {
+                throw failure("read_file", "incomplete snapshot. Use {path, stream:true} for a large file.", first);
+            }
             const load = boundedPages(size_bytes, async ({offset}) => {
-                const page = offset === 0 ? first : checkedResult(await readFile({
+                const page = offset === 0 ? first : await readFile({
                     path, stream: true, byte_offset: offset, stream_version,
-                }));
-                if (page.kind !== "file_stream" || !stream_version || page.stream_version !== stream_version ||
+                });
+                if (page.truncated || page.kind !== "file_stream" || !stream_version || page.stream_version !== stream_version ||
                     page.path !== path || page.size_bytes !== size_bytes || page.start_byte !== offset ||
                     page.end_byte !== offset + encode(page.raw_text).length || page.end_byte > size_bytes ||
                     page.has_more !== (page.end_byte < size_bytes) || (page.has_more && page.end_byte === offset)) {
-                    throw new Error("read_file: file changed or stream has a gap");
+                    throw failure("read_file", "file changed or stream has a gap. Reopen the file and restart the scan.", first);
                 }
                 return page;
             });
 
             async function* parts() {
-                const file = checkedResult(reply);
-                if (file.kind !== "file_stream") {
-                    if (!file.is_full_file_snapshot || typeof file.raw_text !== "string" ||
-                        file.start_byte !== 0 || file.end_byte !== size_bytes) {
-                        throw new Error("read_file: incomplete snapshot. Read the whole file or inspect result.raw_text for this range.");
+                if (!streaming) {
+                    if (!first.is_full_file_snapshot || typeof first.raw_text !== "string" ||
+                        first.start_byte !== 0 || first.end_byte !== size_bytes) {
+                        throw failure("read_file", "incomplete snapshot", first);
                     }
-                    yield file.raw_text;
+                    yield first.raw_text;
                     return;
                 }
                 let offset = 0;
@@ -75,7 +98,7 @@
             }
 
             async function text() {
-                if (size_bytes > textLimit) throw new Error(`read_file: text exceeds ${textLimit} bytes. Use .lines().`);
+                if (size_bytes > textLimit) throw failure("read_file", `text exceeds ${textLimit} bytes. Use .lines().`, first);
                 const pieces = [];
                 for await (const part of parts()) pieces.push(part);
                 return pieces.join("");
@@ -89,10 +112,10 @@
                     while (start < part.length) {
                         const lf = part.indexOf("\n", start);
                         const end = lf < 0 ? part.length : lf + 1;
-                        if (carry.length + end - start > lineLimit) throw new Error(`read_file: line exceeds ${lineLimit} bytes`);
+                        if (carry.length + end - start > lineLimit) throw failure("read_file", `line exceeds ${lineLimit} bytes`, first);
                         const line = carry + part.slice(start, end);
                         if (line.length * 3 > lineLimit && encode(line).length > lineLimit) {
-                            throw new Error(`read_file: line exceeds ${lineLimit} bytes`);
+                            throw failure("read_file", `line exceeds ${lineLimit} bytes`, first);
                         }
                         if (lf < 0) {
                             carry = line;
@@ -105,24 +128,38 @@
                 }
                 if (carry) yield carry;
             }
-            return withReaders(reply, text, lines);
+            return withReaders(streaming ? {path, size_bytes} : first, text, lines);
         };
     }
 
     if (read) {
-        tools.read_output = async (args) => {
-            const reply = await read(args);
-            let source;
+        tools.read_output = async (args = {}) => {
+            const ranged = args?.offset !== undefined || args?.limit !== undefined;
+            const first = await read(args);
+            if (ranged) return first;
+            const {output_id, total_bytes, complete, capture_truncated, cleanup_incomplete} = first;
+            const reference = Object.freeze({id: output_id, offset: 0, bytes: total_bytes});
+            const source = retainedSource(reference, first);
             function reader(stream = "stdout") {
                 if (stream !== "stdout" && stream !== "stderr") throw new TypeError("expected stdout or stderr");
-                if (!source) {
-                    const first = checkedResult(reply);
-                    const reference = Object.freeze({id: first.output_id, offset: 0, bytes: first.total_bytes});
-                    source = retainedSource(reference, first);
-                }
                 return outputStream(source, stream);
             }
-            return withReaders(reply, async stream => reader(stream).text(), async function* (stream) {
+            const out = {output_id, total_bytes, complete, capture_truncated, cleanup_incomplete};
+            function chunks() {
+                return pages(reference, async args => {
+                    const page = args.offset === 0 ? first : await read(args);
+                    verifyPage(page, reference, args.offset);
+                    return page;
+                });
+            }
+            function line_records(stream) {
+                if (stream !== undefined && stream !== "stdout" && stream !== "stderr") {
+                    throw new TypeError("expected stdout or stderr");
+                }
+                return linesFromChunks(chunks(), stream, 0);
+            }
+            Object.defineProperties(out, {chunks: {value: chunks}, line_records: {value: line_records}});
+            return withReaders(out, async stream => reader(stream).text(), async function* (stream) {
                 yield* reader(stream).lines();
             });
         };
@@ -131,18 +168,11 @@
     if (tools.run_command) {
         const run = tools.run_command;
         tools.run_command = async (args) => {
-            const response = await run(args);
-            const facts = response.result;
-            if (response.status !== "ok" || facts?.termination !== "exited" || !Number.isInteger(facts.exit_code)) {
-                const detail = response.error ?? (facts?.signal == null
-                    ? "exit code unavailable" : `process terminated by signal ${facts.signal}`);
-                const error = new Error(`run_command: ${detail}`);
-                error.status = response.status === "ok" ? "error" : response.status;
-                error.program = facts?.program;
-                error.termination = facts?.termination;
-                error.signal = facts?.signal;
-                error.output_ref = facts?.output_ref;
-                throw error;
+            const facts = await run(args);
+            if (facts?.termination !== "exited" || !Number.isInteger(facts.exit_code)) {
+                const detail = facts?.signal == null
+                    ? "exit code unavailable" : `process terminated by signal ${facts.signal}`;
+                throw failure("run_command", detail, facts);
             }
             const output_ref = Object.freeze(facts.output_ref);
             const capture_complete = facts.capture_complete;
@@ -159,26 +189,17 @@
         };
     }
 
-    async function readPage(args) {
-        return checkedResult(await read(args));
-    }
-
-    async function* output_chunks({offset = 0, limit = defaultLimit, ...source}, load = readPage) {
+    async function* pages({id, offset}, load) {
         while (true) {
-            const result = await load({...source, offset, limit});
+            const result = await load({id, offset, limit: defaultLimit});
+            if (result.truncated || result.offset !== offset || result.next_offset < offset ||
+                (result.has_more && result.next_offset === offset)) {
+                throw failure("read_output", "incomplete or inconsistent byte range");
+            }
             yield result;
             if (!result.has_more) return;
-            if (result.next_offset <= offset) throw new Error("read_output did not advance");
             offset = result.next_offset;
-            if (source.name !== undefined) source = {id: result.output_id};
         }
-    }
-
-    async function* output_lines({stream, offset = 0, ...source}) {
-        if (stream !== undefined && stream !== "stdout" && stream !== "stderr") {
-            throw new TypeError("output_lines stream must be stdout or stderr");
-        }
-        yield* linesFromChunks(output_chunks({...source, offset}), stream, offset);
     }
 
     async function* linesFromChunks(chunks, stream, offset, checkLength) {
@@ -235,45 +256,51 @@
     }
 
     function outputFailure(reference, reason) {
-        const error = new Error(reason);
-        error.output_ref = reference;
-        throw error;
+        throw failure("read_output", reason, {output_ref: reference});
     }
 
-    // Verify every merged offset before separating the page into compact pipe buffers.
+    // Diagnostics allow partial captures, but byte positions must still be trustworthy.
+    function verifyPage(chunk, reference, requestedOffset) {
+        const end = reference.offset + reference.bytes;
+        if (chunk.output_id !== reference.id || chunk.offset !== requestedOffset || chunk.total_bytes !== end) {
+            outputFailure(reference, "retained output changed or does not start at the requested offset");
+        }
+        if (chunk.lossy_utf8 && !chunk.segments.some(segment => segment.raw_bytes)) {
+            outputFailure(reference, "output could not be decoded losslessly");
+        }
+        let offset = chunk.offset;
+        const bytes = [];
+        const lengths = {stdout: 0, stderr: 0};
+        for (const segment of chunk.segments) {
+            if (segment.offset !== offset || !Number.isSafeInteger(segment.bytes) || segment.bytes < 0 ||
+                (segment.stream !== "stdout" && segment.stream !== "stderr")) {
+                outputFailure(reference, "gap in retained output");
+            }
+            const raw = segment.raw_bytes ?? encode(segment.text);
+            if (raw.length !== segment.bytes) outputFailure(reference, "gap in retained output");
+            bytes.push(raw);
+            offset += segment.bytes;
+            lengths[segment.stream] += segment.bytes;
+        }
+        if (offset !== chunk.next_offset || offset > end || chunk.has_more !== (offset < end)) {
+            outputFailure(reference, "retained output ended early or has inconsistent offsets");
+        }
+        return {lengths, bytes};
+    }
+
     function retainedSource(reference, first) {
         async function page(args) {
-            const chunk = first && args.offset === 0 ? first : await readPage(args);
-            const end = reference.offset + reference.bytes;
-            if (!chunk.complete || chunk.capture_truncated || chunk.cleanup_incomplete) {
-                outputFailure(reference, "capture is incomplete. Use tools.output_chunks for retained bytes.");
+            const chunk = first && args.offset === 0 ? first : await read(args);
+            if (chunk.truncated || !chunk.complete || chunk.capture_truncated || chunk.cleanup_incomplete) {
+                outputFailure(reference, "capture is incomplete. Use (await tools.read_output({id})).chunks() for retained bytes.");
             }
-            if (chunk.output_id !== reference.id || chunk.offset !== args.offset || chunk.total_bytes !== end) {
-                outputFailure(reference, "retained output changed or does not start at the requested offset");
-            }
-            if (chunk.lossy_utf8 && !chunk.segments.some(segment => segment.raw_bytes)) {
-                outputFailure(reference, "output could not be decoded losslessly");
-            }
-            let offset = chunk.offset;
-            const lengths = {stdout: 0, stderr: 0};
-            for (const segment of chunk.segments) {
-                if (segment.offset !== offset || !Number.isSafeInteger(segment.bytes) || segment.bytes < 0 ||
-                    (segment.stream !== "stdout" && segment.stream !== "stderr")) {
-                    outputFailure(reference, "gap in retained output");
-                }
-                offset += segment.bytes;
-                lengths[segment.stream] += segment.bytes;
-            }
-            if (offset !== chunk.next_offset || offset > end || chunk.has_more !== (offset < end)) {
-                outputFailure(reference, "retained output ended early or has inconsistent offsets");
-            }
+            const {lengths, bytes} = verifyPage(chunk, reference, args.offset);
             const stdout = new Uint8Array(lengths.stdout);
             const stderr = new Uint8Array(lengths.stderr);
             let out = 0, err = 0;
-            for (const segment of chunk.segments) {
-                const raw = segmentBytes(segment);
-                if (raw.length !== segment.bytes) outputFailure(reference, "gap in retained output");
-                if (segment.stream === "stdout") {
+            for (let i = 0; i < bytes.length; i++) {
+                const raw = bytes[i];
+                if (chunk.segments[i].stream === "stdout") {
                     stdout.set(raw, out);
                     out += raw.length;
                 } else {
@@ -281,13 +308,13 @@
                     err += raw.length;
                 }
             }
-            return {stdout, stderr, offset: chunk.offset, next_offset: offset, has_more: chunk.has_more};
+            return {stdout, stderr, offset: chunk.offset, next_offset: chunk.next_offset, has_more: chunk.has_more};
         }
         return {reference, load: boundedPages(reference.bytes, page)};
     }
 
     function outputStream({reference, load}, stream, size, captureComplete = true, inline) {
-        const rawHint = read ? " Use tools.output_chunks for raw bytes." : " Give the retained output reference to the host for inspection.";
+        const rawHint = read ? " Use (await tools.read_output({id})).chunks() for raw bytes." : " Give the retained output reference to the host for inspection.";
 
         function failure(reason) {
             outputFailure(reference, `${stream}: ${reason}`);
@@ -303,7 +330,7 @@
             }
             if (!read) failure("tools.read_output is required to read retained command output");
             let observed = 0;
-            for await (const page of output_chunks({id: reference.id, offset: reference.offset}, load)) {
+            for await (const page of pages(reference, load)) {
                 const raw = page[stream];
                 observed += raw.length;
                 if (size !== undefined && observed > size) failure("retained output size differs from the command result");
@@ -366,13 +393,10 @@
             lossy_utf8,
             truncated,
             complete: chunk.complete,
-            capture_truncated: chunk.capture_truncated,
+            capture_truncated: chunk.capture_truncated ?? false,
+            cleanup_incomplete: chunk.cleanup_incomplete ?? false,
         };
     }
 
-    if (read) {
-        tools.output_chunks = args => output_chunks(args);
-        tools.output_lines = output_lines;
-    }
     return Object.freeze(tools);
 })

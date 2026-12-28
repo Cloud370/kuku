@@ -35,6 +35,13 @@ pub(super) struct ResolvedPath {
     pub(super) external: bool,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReadBy {
+    Model,
+    Executor,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum FileScope<'a> {
     #[cfg(test)]
@@ -370,10 +377,15 @@ pub(crate) fn normalize_existing_components(path: PathBuf) -> PathBuf {
 }
 
 pub(super) fn relative_path(path: &Path, workspace: &Path) -> String {
-    path.strip_prefix(workspace)
+    let path = path
+        .strip_prefix(workspace)
         .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+        .to_string_lossy();
+    if cfg!(windows) {
+        normalize_path_sep(&path)
+    } else {
+        path.into_owned()
+    }
 }
 
 // ---------- String helpers ----------
@@ -397,43 +409,91 @@ pub(super) fn plural(count: usize) -> &'static str {
 
 // ---------- Glob ----------
 
-pub(super) fn glob_match(pattern: &str, path: &str) -> bool {
-    let normalized = if path.contains('\\') {
-        Cow::Owned(normalize_path_sep(path))
-    } else {
-        Cow::Borrowed(path)
-    };
-    if pattern == "*" {
-        return true;
+pub(super) struct FileGlob {
+    matcher: regex::Regex,
+    directory: PathBuf,
+    max_depth: usize,
+}
+
+impl FileGlob {
+    pub(super) fn parse(args: &Value, field: &str) -> Result<Option<Self>, ToolResultEnvelope> {
+        let Some(value) = args.get(field) else {
+            return Ok(None);
+        };
+        let Some(pattern) = value.as_str().filter(|s| !s.is_empty()) else {
+            return Err(ToolResultEnvelope::error(
+                format!("failed: invalid {field}"),
+                format!("{field} must be a non-empty file glob"),
+            ));
+        };
+        let normalized = if cfg!(windows) && pattern.contains('\\') {
+            Cow::Owned(normalize_path_sep(pattern))
+        } else {
+            Cow::Borrowed(pattern)
+        };
+        let pattern = normalized.strip_prefix("./").unwrap_or(&normalized);
+        // Wildcards without a directory match a basename at any depth. Plain
+        // paths stay anchored, and brackets in e.g. "[id].rs" are literal.
+        let basename = !normalized.contains('/') && pattern.contains(['*', '?']);
+        let mut expression = String::from(r"(?s)\A");
+        if basename {
+            expression.push_str("(?:.*/)?");
+        }
+        let mut parts = pattern.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if part == "**" {
+                expression.push_str(if parts.peek().is_some() {
+                    "(?:[^/]+/)*"
+                } else {
+                    ".*"
+                });
+                continue;
+            }
+            for c in part.chars() {
+                match c {
+                    '*' => expression.push_str("[^/]*"),
+                    '?' => expression.push_str("[^/]"),
+                    _ => {
+                        if regex_syntax::is_meta_character(c) {
+                            expression.push('\\');
+                        }
+                        expression.push(c);
+                    }
+                }
+            }
+            if parts.peek().is_some() {
+                expression.push('/');
+            }
+        }
+        expression.push_str(r"\z");
+        let matcher = regex::Regex::new(&expression).map_err(|error| {
+            ToolResultEnvelope::error(
+                format!("failed: invalid {field}"),
+                format!("cannot compile {field} glob: {error}"),
+            )
+        })?;
+        let fixed = pattern.split(['*', '?']).next().unwrap_or_default();
+        let directory = PathBuf::from(fixed.rsplit_once('/').map_or("", |(dir, _)| dir));
+        let max_depth = if basename || pattern.split('/').any(|part| part == "**") {
+            usize::MAX
+        } else {
+            pattern.matches('/').count()
+        };
+        Ok(Some(Self {
+            matcher,
+            directory,
+            max_depth,
+        }))
     }
-    if let Some(suffix) = pattern.strip_prefix("**/*") {
-        return normalized.ends_with(suffix);
+
+    pub(super) fn matches(&self, path: &str) -> bool {
+        self.matcher.is_match(path)
     }
-    if let Some((prefix, suffix)) = pattern.split_once("/**/*") {
-        return normalized
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
-            && normalized.ends_with(suffix);
+
+    pub(super) fn may_match_below(&self, directory: &Path) -> bool {
+        (self.max_depth == usize::MAX || directory.components().count() <= self.max_depth)
+            && (directory.starts_with(&self.directory) || self.directory.starts_with(directory))
     }
-    if let Some(prefix) = pattern.strip_suffix("/**") {
-        return normalized == prefix
-            || normalized
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'));
-    }
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        return normalized
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|rest| !rest.contains('/'));
-    }
-    if let Some(suffix) = pattern.strip_prefix('*') {
-        return normalized
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| name.ends_with(suffix));
-    }
-    normalized == pattern
 }
 
 // ---------- Parse helpers ----------

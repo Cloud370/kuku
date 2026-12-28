@@ -292,12 +292,12 @@ fn retained_body_hint(
         || (media_type.starts_with("application/") && media_type.ends_with("+json"))
     {
         return format!(
-            "To extract fields in run_js, use await (await tools.read_output({selector})).json() and return the needed values. {raw}"
+            "In run_js, use `const body = await (await tools.read_output({selector})).json()` and return only the needed fields. {raw}"
         );
     }
     if media_type.starts_with("text/") && bytes > MAX_FRAME_BYTES as u64 {
         return format!(
-            "To process the text in run_js, use await (await tools.read_output({selector})).text() and return the needed excerpt. {raw}"
+            "In run_js, use `const body = await (await tools.read_output({selector})).text()` and return only the needed excerpt. {raw}"
         );
     }
     raw

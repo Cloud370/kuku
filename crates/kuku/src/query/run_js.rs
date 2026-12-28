@@ -286,8 +286,15 @@ impl WorkspaceHost {
         } else {
             call.args.take()
         };
-        if let Some(registered) = adapter {
-            super::discovery::validate(&registered.spec, &args)?;
+        if call.op == ScriptOperation::ReadFile && run_js::file_stream::requested(&args) {
+            run_js::file_stream::validate(&args)?;
+        } else {
+            super::arguments::check(definition, &args, adapter)?;
+            if call.op == ScriptOperation::ReadFile && args["stream"] == false {
+                args.as_object_mut()
+                    .expect("validated arguments")
+                    .remove("stream");
+            }
         }
         if call.op == ScriptOperation::ReadOutput {
             super::runtime_tools::output::prepare_local(

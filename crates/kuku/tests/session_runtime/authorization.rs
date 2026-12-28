@@ -114,6 +114,104 @@ async fn exact_authorization_survives_close_and_rejects_stale_replies() {
     last.assert_hits_async(1).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn delegation_approval_binds_the_resolved_workspace_across_reopen() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[derive(Debug)]
+    struct DeferDelegation(std::path::PathBuf);
+
+    impl ToolAuthorizer for DeferDelegation {
+        fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+            assert_eq!(action.tool.name, "delegate");
+            assert_eq!(action.args["workspace"], json!(self.0));
+            Ok(AuthorizationDecision::Defer)
+        }
+    }
+
+    for replace_target in [false, true] {
+        let server = MockServer::start_async().await;
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sender = root.path().join("sender");
+        let approved = sender.join("approved");
+        let alias = sender.join("alias");
+        let other = root.path().join("other");
+        fs::create_dir_all(&approved).unwrap();
+        fs::create_dir(&other).unwrap();
+        symlink(&approved, &alias).unwrap();
+        let approved = approved.canonicalize().unwrap();
+        let first = fixture(
+            &server,
+            |_| true,
+            json!({"tool_calls":[tool("assign", "delegate", json!({
+                "name":"worker", "workspace":"alias", "task":"Review", "tools":[]
+            }))]}),
+            "tool_calls",
+        )
+        .await;
+        let mut reopen = options(&server, root.path(), data.path());
+        reopen.authorizer = Arc::new(DeferDelegation(approved.clone()));
+        let session = Session::open(reopen.clone()).await.unwrap();
+        session
+            .create_agent(
+                "create",
+                "main",
+                AgentConfig {
+                    workspace: Some(sender),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        session
+            .send(Input::new("input", "main", "Delegate review"))
+            .unwrap();
+        let request = settled(&session, "main").await.permission.unwrap();
+        assert_eq!(request.arguments.unwrap()["workspace"], json!(approved));
+        reopen.session_id = Some(session.id().into());
+        session.close().await.unwrap();
+        first.delete_async().await;
+
+        if replace_target {
+            fs::remove_dir(&approved).unwrap();
+            symlink(&other, &approved).unwrap();
+        } else {
+            fs::remove_file(&alias).unwrap();
+            symlink(&other, &alias).unwrap();
+        }
+        let _finish = fixture(&server, |_| true, json!({"content":"done"}), "stop").await;
+        let session = Session::open(reopen).await.unwrap();
+        session
+            .reply_permission("approve", "main", &request.id, true)
+            .unwrap();
+        let main = settled(&session, "main").await;
+        if replace_target {
+            assert_eq!(main.status, AgentStatus::Idle, "{:?}", main.last_error);
+            assert!(session.agent("worker").is_err());
+            let events = session.events(0, 128).unwrap();
+            assert!(!events.iter().any(|event| matches!(
+                &event.payload,
+                EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched"
+                    && value["tool_call_id"] == "assign"
+            )));
+            assert!(events.iter().any(|event| matches!(
+                &event.payload,
+                EventPayload::ToolResult { tool_call_id, status, model_content, .. }
+                    if tool_call_id == "assign" && status == "blocked"
+                        && model_content.contains("No Agent was created")
+                        && model_content.contains("workspace")
+            )));
+        } else {
+            let child = settled(&session, "worker").await;
+            assert_eq!(child.config.workspace, Some(approved));
+            assert_eq!(child.status, AgentStatus::Idle, "{:?}", child.last_error);
+        }
+        session.close().await.unwrap();
+    }
+}
+
 #[derive(Debug)]
 struct DeferCommands;
 

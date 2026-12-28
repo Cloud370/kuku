@@ -304,7 +304,7 @@ impl ToolAdapter for AppVersion {
 **注册限制。** 每个 Session 最多注册 128 个适配器，给 Agent 显式选择工具时最多填 128 个名称。名称区分大小写。普通宿主工具名由 1–128 个 ASCII 字母、数字、下划线、连字符或点号组成。不可重名、占用内置名称、使用 `mcp__` 前缀或以下保留名。
 
 ```text
-tool_search call_tool methods output_chunks output_lines create_output append_output finish_output
+tool_search call_tool methods create_output append_output finish_output
 __proto__ then constructor prototype
 ```
 

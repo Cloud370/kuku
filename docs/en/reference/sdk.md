@@ -304,7 +304,7 @@ Make `options` mutable and insert `options.tools.push(std::sync::Arc::new(AppVer
 **Registration limits.** Supply up to 128 adapters per Session and up to 128 names in an explicit Agent selection. Names are case-sensitive. Host names use 1–128 ASCII letters, digits, underscores, hyphens or dots. Kuku rejects duplicates, built-in names, the `mcp__` prefix and the following reserved names.
 
 ```text
-tool_search call_tool methods output_chunks output_lines create_output append_output finish_output
+tool_search call_tool methods create_output append_output finish_output
 __proto__ then constructor prototype
 ```
 

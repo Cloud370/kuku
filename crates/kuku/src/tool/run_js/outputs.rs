@@ -16,12 +16,12 @@ const COMMAND_SIGNATURE: &str = concat!(
     "Set background:true on the outer run_js call for a Job. ",
     "Set title on the outer run_js call. ",
     "Set timeout in seconds within the host limit and the enclosing script deadline. ",
-    "Check exit_code. Failure to run throws. "
+    "A nonzero exit_code is data. Failure to run throws. "
 );
 
 const STREAM_SIGNATURE: &str = concat!(
-    "stdout and stderr are readers. Use await r.stdout.text() or await r.stdout.json() up to 1 MiB, ",
-    "or r.stdout.lines() for async strings. Requires complete output. ",
+    "stdout and stderr are readers. Use await r.stdout.text(), await r.stdout.json() ",
+    "or r.stdout.lines(). Check capture_complete first. ",
 );
 
 const CONFIG_CLI_GUIDANCE: &str = include_str!("../../../prompts/tools/config-cli.md");
@@ -61,9 +61,9 @@ pub(super) fn describe_script_command(definition: &mut ToolDefinition, can_read:
         properties.remove("title");
     }
     let access = if can_read {
-        "For raw bytes use tools.output_chunks({id:r.output_ref.id}). "
+        "For raw pages iterate (await tools.read_output({id:r.output_ref.id})).chunks(). "
     } else {
-        "Larger captures still return a reference. This Agent has no read_output access. "
+        "Only inline data can be read here. Keep output_ref for larger captures. "
     };
     let program = definition.input_schema["properties"]["program"]["description"]
         .as_str()

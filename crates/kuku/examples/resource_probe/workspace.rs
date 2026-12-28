@@ -778,12 +778,17 @@ fn analysis_script(command: &Value) -> String {
         r#"
         const command = await tools.run_command({command});
         if (command.exit_code !== 0 || !command.capture_complete) throw new Error('Check replay was incomplete or failed');
-        let bytes = 0, failures = 0;
-        for await (const chunk of tools.output_chunks({{id: command.output_ref.id, limit: {OUTPUT_READ_BYTES}}})) {{
+        let bytes = 0, failures = 0, offset = 0;
+        while (true) {{
+            const chunk = await tools.read_output({{id: command.output_ref.id, offset, limit: {OUTPUT_READ_BYTES}}});
+            if (!chunk.complete || chunk.capture_truncated || chunk.cleanup_incomplete) throw new Error('Incomplete capture');
             for (const part of chunk.segments) {{
                 bytes += part.bytes;
                 failures += (part.text.match(/!/g) ?? []).length;
             }}
+            if (!chunk.has_more) break;
+            if (chunk.next_offset <= offset) throw new Error('Output read did not advance');
+            offset = chunk.next_offset;
         }}
         return {{bytes, failures}};
     "#

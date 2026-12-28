@@ -312,6 +312,11 @@ async fn dispatch(
         Ok(target) => target,
         Err(error) => return output_admission_failed(pending, queued, error),
     };
+    if name == "delegate"
+        && let Some(result) = agents::changed_delegation_workspace(&call.args)
+    {
+        return finish_inline(pending, queued, result);
+    }
     if let Some(result) =
         changed_workspace_target(name, &call.args, &pending.workspace, &pending.kuku_home)
     {
@@ -717,9 +722,8 @@ async fn prepare(
     queued: &mut QueuedToolCall,
     definition: &ToolDefinition,
 ) -> Result<ToolPreparation> {
-    if let Some(registered) = pending.session.inner.tool_adapters.get(&definition.name) {
-        super::discovery::validate(&registered.spec, &queued.tool_call.args)?;
-    }
+    let adapter = pending.session.inner.tool_adapters.get(&definition.name);
+    super::arguments::check(definition, &queued.tool_call.args, adapter)?;
     prepare_file_target(
         &queued.tool_call.name,
         &mut queued.tool_call.args,
@@ -735,28 +739,6 @@ async fn prepare(
         )
         .map_err(|result| Error::InvalidArgument(result.model_content))?;
     }
-    if queued.tool_call.name == "run_js"
-        && queued
-            .tool_call
-            .args
-            .get("background")
-            .is_some_and(|value| !value.is_boolean())
-    {
-        return Err(Error::InvalidArgument(
-            "background must be a boolean".into(),
-        ));
-    }
-    if queued.tool_call.name == "run_js"
-        && queued.tool_call.args.get("timeout").is_some_and(|value| {
-            !value
-                .as_u64()
-                .is_some_and(|seconds| (1..=u64::from(u32::MAX)).contains(&seconds))
-        })
-    {
-        return Err(Error::InvalidArgument(
-            "timeout must be a positive 32-bit integer in seconds".into(),
-        ));
-    }
     let agent = pending.conversation.as_str();
     let turn = pending.turn;
     match queued.tool_call.name.as_str() {
@@ -770,9 +752,13 @@ async fn prepare(
         "save_value" => {
             values::prepare_save(&pending.session, agent, turn, &queued.tool_call.args)?
         }
-        "delegate" => {
-            agents::prepare_delegation(&pending.session, agent, turn, &mut queued.tool_call.args)?
-        }
+        "delegate" => agents::prepare_delegation(
+            &pending.session,
+            agent,
+            turn,
+            &pending.workspace,
+            &mut queued.tool_call.args,
+        )?,
         "send_message" => {
             values::prepare_handoff(&pending.session, agent, turn, &mut queued.tool_call.args)?
         }

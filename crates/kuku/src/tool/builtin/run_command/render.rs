@@ -35,7 +35,7 @@ const STDERR_TAIL_HEADING: &str = "End of captured stderr:\n";
 enum OutputFormat {
     JsonDocument,
     JsonLines,
-    Delimited(char),
+    Delimited { separator: char, columns: usize },
 }
 
 pub(super) fn render_command_result(
@@ -363,11 +363,17 @@ fn failure_tail_limits(metadata: &CaptureMetadata, budget: usize) -> (usize, usi
 }
 
 fn append_read_guidance(body: &mut String, access: ModelOutputAccess) {
-    if matches!(access, ModelOutputAccess::Script { search: true }) {
-        body.push_str("\nFor a literal use one run_js call. Await tools.search_output({id, text}), then tools.read_output({id, offset, limit}) around each result.matches byte offset. Extract fields from result.segments[].text. Continue at next_offset while has_more if needed.");
-    } else {
-        body.push_str("\nRead the relevant range with read_output({id, offset, limit}) using the Output ID below.");
-    }
+    body.push_str(match access {
+        ModelOutputAccess::Script { search: true } => concat!(
+            "\nIn run_js, use `const page = await tools.search_output({id, text})`. ",
+            "Follow page.next_offset while page.has_more, even on empty pages. ",
+            "For byte ranges near page.matches, inspect `(await tools.read_output({id, offset, limit})).segments`.",
+        ),
+        ModelOutputAccess::Script { search: false } | ModelOutputAccess::Read => {
+            "\nRead the relevant range with read_output({id, offset, limit}) using the Output ID below."
+        }
+        ModelOutputAccess::Unavailable => "",
+    });
 }
 
 fn append_report_evidence(
@@ -399,8 +405,10 @@ fn render_rule(
     let mut content = format!(
         "{outcome}, summarized output\n\n{preview}\n\nFor the first selected range, call read_output({{id:{id:?}, offset:{start}, limit:{bytes}}})."
     );
-    if let ModelOutputAccess::Script {search} = access
-        && let Some(hint) = summary.script_hint.or_else(||search.then_some("To locate a literal in the full capture, call tools.search_output({id, text}) in run_js."))
+    if let ModelOutputAccess::Script { search } = access
+        && let Some(hint) = summary.script_hint.or(search.then_some(
+            "To locate a literal in run_js, use `await tools.search_output({id, text})`.",
+        ))
     {
         content.push(' ');
         content.push_str(hint);
@@ -429,31 +437,33 @@ fn append_output_shape(
         {
             body.push_str(". ");
             body.push_str(&description);
-            if let (ModelOutputAccess::Script { .. }, Some(format)) = (access, format) {
+            if facts.capture_complete
+                && let (ModelOutputAccess::Script { .. }, Some(format)) = (access, format)
+            {
                 let argument = if stream == OutputStream::Stderr {
                     r#""stderr""#
                 } else {
                     ""
                 };
-                let parse = match format {
+                let check = match format {
                     OutputFormat::JsonDocument => {
-                        if facts.capture_complete
-                            && bytes <= crate::tool::run_js::MAX_OUTPUT_TEXT_BYTES as u64
-                        {
+                        if bytes <= crate::tool::run_js::MAX_OUTPUT_TEXT_BYTES as u64 {
                             let selector = json!({"id": facts.output_id});
                             body.push_str(&format!(
-                                "\nFor one JSON document, use `const data = await (await tools.read_output({selector})).json({argument})` in run_js. Compute the result from data without rerunning the command."
+                                "\nInspect the JSON in run_js with `const data = await (await tools.read_output({selector})).json({argument}); return Array.isArray(data) ? data.length : Object.keys(data).slice(0, 10);`"
                             ));
                         }
                         continue;
                     }
-                    OutputFormat::JsonLines => "JSON.parse(line)".to_owned(),
-                    OutputFormat::Delimited(separator) => {
-                        format!("line.split({})", json!(separator))
-                    }
+                    OutputFormat::JsonLines => "JSON.parse(line);".to_owned(),
+                    OutputFormat::Delimited { separator, columns } => format!(
+                        r#"if (line.includes('"') || line.split({}).length !== {columns}) return {{id, partial:true, rows}};"#,
+                        json!(separator)
+                    ),
                 };
                 body.push_str(&format!(
-                    "\nFor totals in run_js, adapt `const id = {id}; for await (const line of (await tools.read_output({{id}})).lines({argument})) {{ const row = {parse}; /* aggregate here */ }}`", id = json!(facts.output_id)
+                    "\nCount nonblank rows in run_js with `const id = {id}; let rows = 0; for await (const line of (await tools.read_output({{id}})).lines({argument})) {{ if (!line.trim()) continue; {check} rows++; }} return {{id, rows}};`",
+                    id = json!(facts.output_id)
                 ));
             }
         }
@@ -522,7 +532,10 @@ fn output_shape(prefix: &str, complete: bool) -> (String, Option<OutputFormat>) 
         let unquoted = !first.contains('"') && !second.contains('"');
         return (
             format!("{columns} tab-separated fields in each of the first two lines"),
-            unquoted.then_some(OutputFormat::Delimited('\t')),
+            unquoted.then_some(OutputFormat::Delimited {
+                separator: '\t',
+                columns,
+            }),
         );
     }
     let samples = line_samples([first, second]);
@@ -532,7 +545,7 @@ fn output_shape(prefix: &str, complete: bool) -> (String, Option<OutputFormat>) 
                 format!(
                     "{columns} {label}-separated fields in each of the first three nonblank lines, sample {samples}"
                 ),
-                Some(OutputFormat::Delimited(separator)),
+                Some(OutputFormat::Delimited { separator, columns }),
             );
         }
     }
@@ -825,7 +838,34 @@ fn truncate_utf8(content: &mut String, limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::super::output::{OutputLimits, OutputWriter};
-    use super::{OutputFormat, OutputRead, OutputStream, output_shape, read_output, stream_shape};
+    use super::{
+        ModelOutputAccess, OutputFormat, OutputRead, OutputStream, append_read_guidance,
+        output_shape, read_output, stream_shape,
+    };
+
+    #[test]
+    fn command_hints_only_use_available_output_readers() {
+        let guidance = |access| {
+            let mut body = String::new();
+            append_read_guidance(&mut body, access);
+            body
+        };
+        assert!(guidance(ModelOutputAccess::Unavailable).is_empty());
+        for access in [
+            ModelOutputAccess::Read,
+            ModelOutputAccess::Script { search: false },
+        ] {
+            let hint = guidance(access);
+            assert!(hint.contains("read_output({id, offset, limit})"));
+            assert!(!hint.contains("search_output"));
+            assert!(!hint.contains("tools."));
+        }
+        let hint = guidance(ModelOutputAccess::Script { search: true });
+        assert!(hint.contains("await tools.search_output({id, text})"));
+        assert!(hint.contains("page.matches"));
+        assert!(hint.contains("page.next_offset while page.has_more"));
+        assert!(hint.contains("(await tools.read_output({id, offset, limit})).segments"));
+    }
 
     #[test]
     fn bounded_json_shape_requires_a_plausible_document_prefix() {
@@ -918,7 +958,13 @@ mod tests {
         ] {
             let (shape, format) = output_shape(text, false);
             assert!(shape.contains(description));
-            assert_eq!(Some(OutputFormat::Delimited(separator)), format);
+            assert_eq!(
+                Some(OutputFormat::Delimited {
+                    separator,
+                    columns: 3,
+                }),
+                format
+            );
         }
         for text in [
             "a,b,c\nd,e,f\ng,h",

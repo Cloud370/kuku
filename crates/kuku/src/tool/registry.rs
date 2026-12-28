@@ -40,10 +40,11 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
             "Find files by glob or list immediate entries. Directories come first and end in /. Common build and dependency directories are skipped.",
             serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "path": {"type": "string", "description": "Absolute or workspace-relative search root. Defaults to the workspace root."},
-                    "pattern": {"type": "string", "description": "File glob pattern, e.g. *.md or docs/**/*.md."},
-                    "max_depth": {"type": "integer", "minimum": 0, "description": "Levels below the directory. Defaults to 0 for a listing, recursive with a pattern."},
+                    "path": {"type": "string", "minLength": 1, "description": "Absolute or workspace-relative search root. Defaults to the workspace root."},
+                    "pattern": {"type": "string", "minLength":1, "description": "File glob pattern, e.g. *.md or docs/**/*.md."},
+                    "max_depth": {"type": "integer", "minimum": 0, "maximum": u32::MAX, "description": "Levels below the directory. Defaults to 0 for a listing, recursive with a pattern."},
                     "after": {"type": "string", "minLength": 1, "description": "Continue after the last listed path (next_after). Keep the same search and trailing slash."},
                     "limit": {"type": "integer", "minimum": 1, "description": "Maximum entries shown (default 100). Use 1 for a compact overview with counts."}
                 }
@@ -56,15 +57,15 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
             "Read file lines, including Skill references. Path alone previews large files. Set start_line or limit for a larger page.",
             serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "path": {"type": "string", "description": "Absolute or workspace-relative file path."},
+                    "path": {"type": "string", "minLength": 1, "description": "Absolute or workspace-relative file path."},
                     "start_line": {"type": "integer", "minimum": 1, "description": "Starting line, counted from 1. Use start_line=1 for the first full page."},
                     "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return."},
                     "tail": {"type": "integer", "minimum": 1, "description": "Preview the last N lines without line numbers or a version. Omit start_line and limit."},
                     "reread": {"type": "boolean", "description": "Show unchanged lines again even when still in context."}
                 },
-                "required": ["path"],
-                "additionalProperties": false
+                "required": ["path"]
             }),
             true,
             "read",
@@ -74,14 +75,15 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
             "Find text inside workspace files using a regex.",
             serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "pattern": {"type": "string", "description": "Regular expression pattern to search for."},
-                    "path": {"type": "string", "description": "Folder or file to search. Defaults to the workspace root."},
-                    "include": {"type": "string", "description": "Only search files matching this glob, such as **/*.rs."},
+                    "pattern": {"type": "string", "minLength":1, "description": "Regular expression. Use ^ to match every line."},
+                    "path": {"type": "string", "minLength":1, "description": "Folder or file to search. Defaults to the workspace root."},
+                    "include": {"type": "string", "minLength":1, "description": "Only search files matching this glob, such as **/*.rs."},
                     "view": {"type": "string", "enum": ["files", "lines", "count"], "description": "lines (default) shows numbered excerpts. files shows paths. count totals matching lines across verified files and shows per-file counts. Check scan_complete for gaps."},
                     "offset": {"type": "integer", "minimum": 0, "description": "Skip N lines for lines view, N matching files for files or count (default 0)."},
                     "limit": {"type": "integer", "minimum": 1, "description": "Maximum matching lines or files for the selected view (default 100). Does not limit the scan."},
-                    "context": {"type": "integer", "description": "Nearby lines before and after each match, as space allows (view=lines only, default: 0)."}
+                    "context": {"type": "integer", "minimum":0, "description": "Nearby lines before and after each match, as space allows (view=lines only, default: 0)."}
                 },
                 "required": ["pattern"]
             }),
@@ -93,8 +95,9 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
             "Check whether a workspace path is a file, directory, special entry or missing. Use version=true to calculate the SHA-256 version of a file.",
             serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "path": {"type": "string", "description": "Path within the workspace."},
+                    "path": {"type": "string", "minLength": 1, "description": "Path within the workspace."},
                     "version": {"type": "boolean", "description": "Compute content_hash for regular files. Defaults to false."}
                 },
                 "required": ["path"]
@@ -107,8 +110,9 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
             "Replace exact text in a file. Include enough surrounding text to identify one occurrence. A unique match needs no preliminary read.",
             serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "path": {"type": "string", "description": "File path relative to the workspace."},
+                    "path": {"type": "string", "minLength": 1, "description": "File path relative to the workspace."},
                     "old_text": {"type": "string", "description": "Exact text to replace."},
                     "new_text": {"type": "string", "description": "Replacement text."},
                     "replace_all": {"type": "boolean", "description": "Replace all occurrences of the text. Requires a full read or your own confirmed full write of the current version. Defaults to false."},
@@ -125,8 +129,9 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
             "Write a complete file, creating missing parent directories. Overwrite an existing file after a full read or your own confirmed full write of the same version.",
             serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "path": {"type": "string", "description": "File path relative to the workspace."},
+                    "path": {"type": "string", "minLength": 1, "description": "File path relative to the workspace."},
                     "content": {"type": "string", "description": "Complete file content."},
                     "expected_version": {"type": "string", "description": "Optional content_hash of the version to overwrite."},
                     "brief": {"type": "string", "description": "What this file is for, in 3-5 words."}
@@ -141,9 +146,10 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
             "Remove one regular workspace file using an expected version or a full prior read or write of its current version. Use the file's own path.",
             serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "path": {"type": "string", "description": "Path of the regular file inside the workspace."},
-                    "expected_version": {"type": "string", "description": "Pass content_hash from stat_file({path, version: true}) or read_file. Optional after a full read or write of this version."},
+                    "path": {"type": "string", "minLength": 1, "description": "Path of the regular file inside the workspace."},
+                    "expected_version": {"type": "string", "description": "Pass the file's content_hash. Optional after a full read or confirmed write of this version."},
                     "brief": {"type": "string", "description": "Why this file is being removed, in 3-5 words."}
                 },
                 "required": ["path"]
@@ -157,6 +163,7 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
             "Download a URL. Use read_output with the returned output ID when available.",
             serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "url": {"type": "string", "description": "The URL to download."}
                 },

@@ -6,25 +6,90 @@ use std::fmt::{Display, Write};
 
 use serde_json::{Number, Value};
 
-use crate::{Error, Result, ToolSpec};
+use crate::adapter::RegisteredTool;
+use crate::tool::ToolDefinition;
+use crate::{Error, Result};
 
 const MAX_DEPTH: usize = 32;
 // Charge repeated schema lists as well as input nodes, so a large enum
 // applied to each item cannot multiply the cost of a single call.
 const MAX_CHECKS: usize = 65_536;
 
-pub(crate) fn validate(spec: &ToolSpec, args: &Value) -> Result<()> {
+/// Validate the caller's arguments before defaults, path resolution or authorization.
+/// Commands and output lookups have strict parsers that explain their alternative forms.
+pub(super) fn check(
+    definition: &ToolDefinition,
+    args: &Value,
+    adapter: Option<&RegisteredTool>,
+) -> Result<()> {
+    let name = definition.name.as_str();
+    if matches!(name, "run_command" | "read_output" | "search_output") {
+        return Ok(());
+    }
+    let schema = adapter.map_or(&definition.input_schema, |tool| &tool.spec.input_schema);
+    validate(schema, args, adapter.is_none()).map_err(|error| {
+        let Error::InvalidArgument(mut message) = error else {
+            return error;
+        };
+        if let Some(fields) = schema["properties"].as_object()
+            && schema["additionalProperties"] == false
+            && let Some(unexpected) = args
+                .as_object()
+                .and_then(|args| args.keys().find(|key| !fields.contains_key(*key)))
+        {
+            let hint = match (name, unexpected.as_str()) {
+                ("edit_file" | "write_file" | "remove_file", "expectedVersion") => {
+                    "Use expected_version with the file's content_hash."
+                }
+                ("run_js", "timeout_ms") => "Use timeout in seconds on run_js.",
+                ("read_file", "offset") => "Use start_line (first line is 1) and limit in lines.",
+                _ => "",
+            };
+            if !hint.is_empty() {
+                let _ = write!(message, ". {hint}");
+            } else if fields.len() <= 16
+                && fields.keys().all(|key| {
+                    key.len() <= 48
+                        && key
+                            .bytes()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+                })
+            {
+                if fields.is_empty() {
+                    message.push_str(". Pass {}.");
+                } else {
+                    let _ = write!(
+                        message,
+                        ". Accepted fields: {}.",
+                        fields
+                            .keys()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
+        } else if name == "delegate" && args.get("tools").is_some_and(Value::is_null) {
+            message.push_str(". Pass [] for no tools or omit tools to inherit the defaults.");
+        }
+        Error::InvalidArgument(message)
+    })
+}
+
+fn validate(schema: &Value, args: &Value, native: bool) -> Result<()> {
     if !args.is_object() {
         return Err(Error::InvalidArgument("arguments must be an object".into()));
     }
     Check {
         path: "arguments".into(),
         remaining: MAX_CHECKS,
+        native,
     }
-    .visit(&spec.input_schema, args, 0)
+    .visit(schema, args, 0)
 }
 
 struct Check {
+    native: bool,
     path: String,
     remaining: usize,
 }
@@ -73,6 +138,11 @@ impl Check {
             || (value.is_null() && schema["nullable"] == true)
         {
             return Ok(());
+        }
+        // A schema can accept 2.0 as an integer, but native parsers read
+        // integer tokens. Do not let an explicit limit turn into the default.
+        if self.native && schema["type"] == "integer" && value.is_f64() {
+            return Err(self.invalid("must be an integer without a decimal point"));
         }
         match &schema["type"] {
             Value::String(kind) if !accepts(kind, value) => {
@@ -225,13 +295,13 @@ mod tests {
 
     use super::*;
 
-    fn tool(schema: Value) -> ToolSpec {
-        ToolSpec::new("lookup", "Look up records", schema, crate::ToolAccess::Read)
+    fn validate(schema: &Value, args: &Value) -> Result<()> {
+        super::validate(schema, args, false)
     }
 
     #[test]
     fn reports_the_first_bad_field_without_argument_values() {
-        let spec = tool(json!({
+        let spec = json!({
             "required": ["rows"], "additionalProperties": false,
             "properties": {"rows": {
                 "type": "array", "minItems": 1, "maxItems": 2,
@@ -241,8 +311,7 @@ mod tests {
                     "additionalProperties": {"type": "boolean"}
                 }
             }}
-        }))
-        .mcp("records", "lookup", "test");
+        });
         for (args, expected) in [
             (json!([]), "arguments must be an object"),
             (json!({}), "arguments.rows is required"),
@@ -274,11 +343,11 @@ mod tests {
 
     #[test]
     fn checks_unicode_lengths_and_numeric_bounds_without_coercion() {
-        let spec = tool(json!({"properties": {
+        let spec = json!({"properties": {
             "text": {"type": ["null", "string"], "minLength": 1, "maxLength": 2},
             "n": {"type":"integer", "exclusiveMinimum":0, "maximum":9007199254740992_u64},
             "version": {"const": 1}
-        }}));
+        }});
         validate(&spec, &json!({"text":"中文", "n":1.0, "version":1.0})).unwrap();
         validate(&spec, &json!({"text":null})).unwrap();
         for args in [
@@ -297,7 +366,7 @@ mod tests {
 
     #[test]
     fn leaves_extensions_and_compound_schemas_to_the_adapter() {
-        let spec = tool(json!({
+        let spec = json!({
             "properties": {
                 "x": {"oneOf": [{"type":"string"}, {"type":"number"}]},
                 "y": {"type":"string", "nullable":true},
@@ -305,7 +374,7 @@ mod tests {
                 "tuple": {"prefixItems":[{"type":"number"}], "items":false}
             },
             "patternProperties": {"^tag_":{"type":"string"}}, "additionalProperties":false
-        }));
+        });
         validate(
             &spec,
             &json!({"x":2, "y":null, "z":{}, "tuple":[1], "tag_a":"a"}),
@@ -316,13 +385,13 @@ mod tests {
     #[test]
     fn bounds_diagnostics_and_repeated_schema_work() {
         let key = "a\n中".repeat(1024);
-        let spec = tool(json!({"additionalProperties":false}));
+        let spec = json!({"additionalProperties":false});
         let error = validate(&spec, &json!({(key):"secret"}))
             .unwrap_err()
             .to_string();
         assert!(error.len() < 256 && !error.contains('\n') && !error.contains("secret"));
 
-        let spec = tool(json!({"additionalProperties":{"items":{"enum":vec![0; 256]}}}));
+        let spec = json!({"additionalProperties":{"items":{"enum":vec![0; 256]}}});
         let error = validate(&spec, &json!({"rows":vec![0; 256]})).unwrap_err();
         assert!(error.to_string().contains("validation limit"));
 
@@ -332,7 +401,7 @@ mod tests {
             schema = json!({"additionalProperties": schema});
             args = json!({"nested": args});
         }
-        let error = validate(&tool(schema), &args).unwrap_err().to_string();
+        let error = validate(&schema, &args).unwrap_err().to_string();
         assert!(error.len() < 256 && error.contains("nesting limit"));
     }
 }

@@ -2,6 +2,8 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Instant;
 
+use serde::Serialize;
+use serde_json::ser::{CompactFormatter, Formatter};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -17,6 +19,7 @@ use crate::tool::builtin::run_command::ModelOutputAccess;
 use crate::tool::builtin::run_command::output::{
     MAX_FRAME_BYTES, OutputLimits, OutputRead, OutputStream, OutputWriter, read_output,
 };
+use crate::tool::run_js::MAX_SAFE_INTEGER;
 use crate::tool::{ToolFaults, ToolResultEnvelope};
 use crate::{ModelRequest, Result};
 
@@ -25,6 +28,7 @@ use super::types::{ExecSlot, SlotEvent, ToolKind, TurnState, WorkspaceAccess};
 
 const CANCELLED_BEFORE_EXECUTION: &str = "host tool cancelled before execution";
 const STRUCTURED_HEADER: &[u8] = b"\n\nStructured result:\n";
+const INTEGER_HINT: &str = "A JSON number exceeds JavaScript's safe integer range. If capture_complete, read the output_ref byte range as text. JSON.parse and .json() can round the value.";
 
 pub(super) fn binding_matches(registered: &RegisteredTool) -> bool {
     registered.adapter.definition() == registered.spec
@@ -298,14 +302,15 @@ async fn capture_tool_result(
 ) -> Result<ToolResultEnvelope> {
     let has_data = result.data.is_some();
     let has_text = !result.content.is_empty();
+    let script = matches!(view, View::Script { .. });
     let inline_bytes = match view {
         View::Model => output.limits.max_preview_bytes / 2,
         View::Script { inline_bytes } => inline_bytes,
     };
     write_bytes(&mut writer, result.content.as_bytes()).await?;
-    let data = match result.data.take() {
-        Some(data) => capture_json(data, &mut writer, inline_bytes, has_text).await?,
-        None => None,
+    let captured = match result.data.take() {
+        Some(data) => capture_json(data, &mut writer, inline_bytes, has_text, script).await?,
+        None => JsonCapture::default(),
     };
     let metadata = writer.finish(result.cleanup_incomplete).await?;
     output.retention.keep();
@@ -324,32 +329,35 @@ async fn capture_tool_result(
         cleanup_incomplete: metadata.cleanup_incomplete,
         ..Default::default()
     };
-    if matches!(view, View::Script { .. }) {
-        // The VM sees the adapter's JSON (or plain text), independently of
-        // the model preview. For a streamed value identify just its bytes.
+    if script {
         let error = if result.status == ToolStatus::Ok {
             String::new()
         } else {
             result.content[..result.content.floor_char_boundary(2048)].to_owned()
         };
-        let offset = if has_data && has_text {
-            (result.content.len() as u64 + STRUCTURED_HEADER.len() as u64)
-                .min(metadata.stored_bytes)
-        } else {
-            0
-        };
-        let data = data.or_else(|| {
+        let text_bytes = result.content.len();
+        let data = captured.inline.or_else(|| {
             (!has_data
-                && result.content.len() <= inline_bytes
+                && text_bytes <= inline_bytes
                 && crate::util::json::write_bounded_json(&result.content, inline_bytes, io::sink())
                     .is_ok())
             .then_some(Value::String(result.content))
         });
         let truncated = !complete || data.is_none();
-        facts["data"] = data.unwrap_or_else(|| json!({
-            "output_ref":{"id":output.id, "offset":offset, "bytes":metadata.stored_bytes - offset},
-            "capture_complete":complete,
-        }));
+        if captured.unsafe_integer {
+            facts["hint"] = INTEGER_HINT.into();
+        }
+        if let Some(data) = data {
+            facts["data"] = data;
+        } else if has_data && has_text {
+            // Keep the whole capture for the receipt. Only streamed JSON after
+            // a text prefix needs a separate byte range for the script.
+            let offset =
+                (text_bytes as u64 + STRUCTURED_HEADER.len() as u64).min(metadata.stored_bytes);
+            facts["data_ref"] = json!({
+                "id":output.id, "offset":offset, "bytes":metadata.stored_bytes - offset,
+            });
+        }
         return Ok(ToolResultEnvelope {
             status: result.status.as_str().into(),
             summary: result.summary,
@@ -379,7 +387,19 @@ async fn capture_tool_result(
         metadata.stored_bytes,
         metadata.quota_truncated || metadata.cleanup_incomplete
     );
-    // A stop can still race capture. Only non-success results get a text note.
+    // Chat and Responses deliver the text alone. Reserve space for the host's
+    // status even if the entire untrusted preview needs to be omitted.
+    let mut notice = match result.status {
+        ToolStatus::Ok => String::new(),
+        status => format!("Host tool status={}. ", status.as_str()),
+    };
+    if result.outcome_unknown {
+        notice.push_str("External outcome unknown. ");
+    }
+    if !notice.is_empty() {
+        notice.push_str("Verify effects before retrying.\n");
+    }
+    // A stop can still race capture. Only non-success results get a stop note.
     let limit = if result.status != ToolStatus::Ok {
         output
             .limits
@@ -387,13 +407,15 @@ async fn capture_tool_result(
             .saturating_sub(ToolResultEnvelope::STOP_NOTE_BYTES)
     } else {
         output.limits.max_preview_bytes
-    };
+    }
+    .saturating_sub(notice.len());
     let preview_truncated = chunk.has_more || content.len() + reference_prefix.len() + 5 > limit;
     let reference = format!("{reference_prefix}{preview_truncated}");
     let truncated = preview_truncated || metadata.quota_truncated || metadata.cleanup_incomplete;
     truncate(&mut content, limit.saturating_sub(reference.len()));
+    content.insert_str(0, &notice);
     content.push_str(&reference);
-    facts["data"] = data.unwrap_or(Value::Null);
+    facts["data"] = captured.inline.unwrap_or(Value::Null);
     facts["preview_truncated"] = preview_truncated.into();
     Ok(ToolResultEnvelope {
         status: result.status.as_str().into(),
@@ -416,28 +438,64 @@ async fn write_bytes(writer: &mut OutputWriter, bytes: &[u8]) -> io::Result<()> 
     Ok(())
 }
 
+#[derive(Default)]
+struct JsonCapture {
+    inline: Option<Value>,
+    unsafe_integer: bool,
+}
+
+// Observe numeric tokens during the existing streaming encode. Keep the
+// original JSON bytes even when the VM cannot safely receive a Number.
+struct CheckIntegers<'a>(&'a mut bool);
+
+impl Formatter for CheckIntegers<'_> {
+    fn write_i64<W: ?Sized + Write>(&mut self, writer: &mut W, value: i64) -> io::Result<()> {
+        *self.0 |= value.unsigned_abs() > MAX_SAFE_INTEGER;
+        CompactFormatter.write_i64(writer, value)
+    }
+
+    fn write_u64<W: ?Sized + Write>(&mut self, writer: &mut W, value: u64) -> io::Result<()> {
+        *self.0 |= value > MAX_SAFE_INTEGER;
+        CompactFormatter.write_u64(writer, value)
+    }
+
+    fn write_f64<W: ?Sized + Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
+        *self.0 |= value.abs() > MAX_SAFE_INTEGER as f64;
+        CompactFormatter.write_f64(writer, value)
+    }
+}
+
 async fn capture_json(
     data: Value,
     writer: &mut OutputWriter,
     inline_bytes: usize,
     has_text: bool,
-) -> Result<Option<Value>> {
+    script: bool,
+) -> Result<JsonCapture> {
     let (sender, mut receiver) = mpsc::channel(1);
-    let encode = tokio::task::spawn_blocking(move || -> Result<Option<Value>> {
+    let encode = tokio::task::spawn_blocking(move || -> Result<JsonCapture> {
         let mut frames = JsonFrames {
             sender,
             pending: Vec::new(),
             frame_bytes: MAX_FRAME_BYTES.max(inline_bytes + 1),
             streamed: false,
         };
-        serde_json::to_writer(&mut frames, &data)?;
-        let inline = !frames.streamed && frames.pending.len() <= inline_bytes;
+        let mut unsafe_integer = false;
+        data.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut frames,
+            CheckIntegers(&mut unsafe_integer),
+        ))?;
+        let inline =
+            !(script && unsafe_integer) && !frames.streamed && frames.pending.len() <= inline_bytes;
         // With no text body the JSON is the output itself, including when
         // small enough to deliver the original value alongside the reference.
         if !has_text || !inline {
             frames.flush()?;
         }
-        Ok(inline.then_some(data))
+        Ok(JsonCapture {
+            inline: inline.then_some(data),
+            unsafe_integer,
+        })
     });
     let mut needs_header = has_text;
     while let Some(frame) = receiver.recv().await {
@@ -457,12 +515,12 @@ async fn capture_json(
             if writer.quota_truncated()
                 && error.io_error_kind() == Some(io::ErrorKind::BrokenPipe) =>
         {
-            Ok(None)
+            Ok(JsonCapture::default())
         }
         Err(crate::Error::Io(error))
             if writer.quota_truncated() && error.kind() == io::ErrorKind::BrokenPipe =>
         {
-            Ok(None)
+            Ok(JsonCapture::default())
         }
         result => result,
     }

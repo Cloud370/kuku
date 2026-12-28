@@ -8,8 +8,8 @@ use crate::WorkspaceIoLimits;
 use crate::tool::ToolResultEnvelope;
 
 use super::common::{
-    FileCancellation, FileScope, ScanDeadline, bounded_lines, charge_entry, ensure_active,
-    file_read_error, glob_match, is_default_excluded_dir, is_io_limit, optional_positive_usize,
+    FileCancellation, FileGlob, FileScope, ReadBy, ScanDeadline, bounded_lines, charge_entry,
+    ensure_active, file_read_error, is_default_excluded_dir, is_io_limit, optional_positive_usize,
     plural, relative_path, resolve_path, verify_directory, workspace_path_blocked,
 };
 
@@ -80,11 +80,24 @@ impl Listing<'_> {
 pub(crate) fn find_files(
     args: &Value,
     scope: FileScope<'_>,
+    read_by: ReadBy,
     limits: WorkspaceIoLimits,
     cancelled: &FileCancellation<'_>,
 ) -> ToolResultEnvelope {
-    let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let pattern = args.get("pattern").and_then(Value::as_str);
+    let Some(path) = args
+        .get("path")
+        .map_or(Some("."), Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolResultEnvelope::error(
+            "failed: invalid path",
+            "path must be a non-empty string",
+        );
+    };
+    let pattern = match FileGlob::parse(args, "pattern") {
+        Ok(pattern) => pattern,
+        Err(result) => return result,
+    };
     let limit = match optional_positive_usize(args, "limit") {
         Ok(limit) => limit.unwrap_or(100),
         Err(result) => return result,
@@ -106,11 +119,19 @@ pub(crate) fn find_files(
             );
         }
     };
-    let max_depth = args
-        .get("max_depth")
-        .and_then(Value::as_u64)
-        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
-        .unwrap_or_else(|| pattern.map_or(0, |_| u32::MAX));
+    let max_depth = match args.get("max_depth") {
+        None if pattern.is_none() => 0,
+        None => u32::MAX,
+        Some(value) => match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(depth) => depth,
+            None => {
+                return ToolResultEnvelope::error(
+                    "failed: invalid max_depth",
+                    format!("max_depth must be an integer between 0 and {}", u32::MAX),
+                );
+            }
+        },
+    };
     let root = match scope.resolve(path, resolve_path) {
         Ok(root) => root,
         Err(result) => return result,
@@ -127,7 +148,7 @@ pub(crate) fn find_files(
     let budget_reason = match collect_entries(
         &root.path,
         &root.workspace,
-        pattern,
+        pattern.as_ref(),
         max_depth,
         0,
         &mut listing,
@@ -137,9 +158,20 @@ pub(crate) fn find_files(
         Err(error) if is_io_limit(&error) => Some(error.to_string()),
         Err(error) => return file_read_error(Path::new(path), error),
     };
+    render_listing(listing, path, &args["pattern"], budget_reason, read_by)
+}
+
+fn render_listing(
+    listing: Listing<'_>,
+    path: &str,
+    pattern: &Value,
+    budget_reason: Option<String>,
+    read_by: ReadBy,
+) -> ToolResultEnvelope {
     let scan_complete = budget_reason.is_none();
+    let limit = listing.limit;
     let entry_count = listing.count;
-    let entries: Vec<_> = listing
+    let paths: Vec<_> = listing
         .first
         .into_sorted_vec()
         .into_iter()
@@ -148,15 +180,24 @@ pub(crate) fn find_files(
     let directory_count = listing.directories;
     let file_count = entry_count - directory_count;
     let overview = !scan_complete
-        || after.is_some()
+        || listing.after.is_some()
         || limit == 1
         || entry_count == 0
-        || entries.len() < entry_count
+        || paths.len() < entry_count
         || listing.first_bytes > FIND_FILES_MAX_BYTES + 1;
-    let visible = if overview {
-        bounded_lines(&entries, FIND_FILES_MAX_BYTES - LISTING_NOTICE_BYTES)
-    } else {
-        &entries[..]
+    let visible = match read_by {
+        ReadBy::Model if overview => {
+            bounded_lines(&paths, FIND_FILES_MAX_BYTES - LISTING_NOTICE_BYTES)
+        }
+        ReadBy::Model => &paths[..],
+        ReadBy::Executor => {
+            // A single Windows path can exceed the entire preview. Keep the
+            // cursor usable and let the script bridge enforce its own byte cap.
+            match bounded_lines(&paths, FIND_FILES_MAX_BYTES) {
+                [] if !paths.is_empty() => &paths[..1],
+                page => page,
+            }
+        }
     };
     let page_count = visible.len();
     let page_truncated = page_count < listing.remaining;
@@ -171,7 +212,9 @@ pub(crate) fn find_files(
         Some(reason) => format!("Directory scan incomplete ({reason}). Found {totals} so far."),
         None => format!("Found {totals}."),
     };
-    let model_content = if overview {
+    let model_content = if matches!(read_by, ReadBy::Executor) {
+        summary.clone()
+    } else if overview {
         let hint = if !scan_complete {
             " List a smaller folder with path.".to_owned()
         } else if let Some(last) = next_after {
@@ -210,7 +253,7 @@ pub(crate) fn find_files(
         "next_after": next_after,
         "scan_complete": scan_complete,
         "scan_limit": budget_reason,
-        "entries": visible,
+        "paths": visible,
     });
 
     if !scan_complete || page_truncated {
@@ -223,7 +266,7 @@ pub(crate) fn find_files(
 fn collect_entries(
     root: &Path,
     workspace: &Path,
-    pattern: Option<&str>,
+    pattern: Option<&FileGlob>,
     max_depth: u32,
     depth: u32,
     listing: &mut Listing<'_>,
@@ -231,7 +274,7 @@ fn collect_entries(
 ) -> std::io::Result<()> {
     ensure_active(cancelled)?;
     if root.is_file() {
-        push_entry(root, workspace, pattern, listing);
+        push_file(root, relative_path(root, workspace), pattern, listing);
         return Ok(());
     }
     if depth > max_depth {
@@ -244,7 +287,10 @@ fn collect_entries(
         let entry = entry?;
         let file_type = entry.file_type()?;
         let file_name = entry.file_name();
-        let file_name_str = file_name.to_string_lossy();
+        // Lossy conversion can give different files the same pagination key.
+        let file_name_str = file_name
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("cannot list a path with a non-Unicode name"))?;
         let path = entry.path();
         let relative = relative_path(&path, workspace);
         if workspace_path_blocked(&relative) {
@@ -252,24 +298,10 @@ fn collect_entries(
         }
 
         if file_type.is_dir() {
-            if is_default_excluded_dir(&file_name_str) {
+            if is_default_excluded_dir(file_name_str) {
                 continue;
             }
-            let (add_dir, recurse) = match pattern {
-                None => (true, true),
-                Some(p) if !p.contains('/') => (false, true),
-                Some(p) => {
-                    let dir = format!("{relative}/");
-                    let wildcard_prefix = p.split('*').next().unwrap_or("");
-                    let dominated = if wildcard_prefix.is_empty() {
-                        !p.contains("**")
-                    } else {
-                        !wildcard_prefix.starts_with(&dir) || wildcard_prefix.len() <= dir.len()
-                    };
-                    (!dominated, dir_should_traverse(p, &dir))
-                }
-            };
-            if add_dir {
+            if pattern.is_none() {
                 let directory = if listing.absolute_paths {
                     format!("{}{}", path.display(), std::path::MAIN_SEPARATOR_STR)
                 } else {
@@ -277,7 +309,9 @@ fn collect_entries(
                 };
                 listing.push(directory, EntryKind::Directory);
             }
-            if recurse && depth < max_depth {
+            if depth < max_depth
+                && pattern.is_none_or(|glob| glob.may_match_below(Path::new(&relative)))
+            {
                 collect_entries(
                     &path,
                     workspace,
@@ -289,38 +323,16 @@ fn collect_entries(
                 )?;
             }
         } else if file_type.is_file() {
-            push_entry(&path, workspace, pattern, listing);
+            push_file(&path, relative, pattern, listing);
         }
     }
     Ok(())
 }
 
-fn dir_should_traverse(pattern: &str, dir: &str) -> bool {
-    let pattern = pattern.replace('\\', "/");
-    let dir = dir.replace('\\', "/");
-    if pattern.starts_with("**/") {
-        return true;
-    }
-    if let Some(after) = pattern.strip_prefix("**") {
-        return after.is_empty() || after.starts_with('/');
-    }
-    let wildcard_prefix = pattern.split('*').next().unwrap_or("");
-    if wildcard_prefix.is_empty() {
-        return pattern.contains("**");
-    }
-    wildcard_prefix.starts_with(&dir)
-}
-
-fn push_entry(path: &Path, workspace: &Path, pattern: Option<&str>, listing: &mut Listing<'_>) {
-    let Ok(relative) = path.strip_prefix(workspace) else {
-        return;
-    };
-    let relative = relative.to_string_lossy().replace('\\', "/");
-
-    if pattern.is_some_and(|p| !glob_match(p, &relative)) {
+fn push_file(path: &Path, relative: String, pattern: Option<&FileGlob>, listing: &mut Listing<'_>) {
+    if pattern.is_some_and(|glob| !glob.matches(&relative)) {
         return;
     }
-
     let display = if listing.absolute_paths {
         path.to_string_lossy().into_owned()
     } else {
@@ -340,6 +352,7 @@ mod tests {
         super::find_files(
             args,
             FileScope::Unprepared(workspace),
+            ReadBy::Model,
             WorkspaceIoLimits::default(),
             &|| false,
         )
@@ -353,6 +366,7 @@ mod tests {
         let result = super::find_files(
             &serde_json::json!({}),
             FileScope::Unprepared(dir.path()),
+            ReadBy::Model,
             WorkspaceIoLimits::default(),
             &stop,
         );
@@ -370,6 +384,7 @@ mod tests {
         let result = super::find_files(
             &serde_json::json!({}),
             FileScope::Unprepared(dir.path()),
+            ReadBy::Model,
             WorkspaceIoLimits {
                 scan_entries: 1,
                 ..Default::default()
@@ -394,6 +409,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_lossy_filename_cannot_become_an_ambiguous_page_cursor() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in [b"\xff.txt", b"\xfe.txt"] {
+            fs::write(dir.path().join(std::ffi::OsStr::from_bytes(name)), "").unwrap();
+        }
+        let result = find_files(&serde_json::json!({"limit":1}), dir.path());
+        assert_eq!(result.status, "error");
+        assert!(result.model_content.contains("non-Unicode"));
+    }
+
+    #[test]
     fn find_files_defaults_to_immediate_entries_with_dirs_first() {
         let dir = workspace();
         let result = find_files(&serde_json::json!({"path": "."}), dir.path());
@@ -410,6 +439,8 @@ mod tests {
         assert!(!result.model_content.contains(".git"));
         let structured = result.structured.unwrap();
         assert_eq!(structured["entry_count"], lines.len());
+        assert_eq!(structured["paths"], serde_json::json!(lines));
+        assert!(structured.get("entries").is_none());
         let nested = find_files(&serde_json::json!({"path": "docs"}), dir.path());
         assert_eq!(nested.model_content, "docs/tools.md");
     }
@@ -450,6 +481,42 @@ mod tests {
         assert_eq!(protected.status, "blocked");
         let blocked = find_files(&serde_json::json!({"path": ".."}), dir.path());
         assert_eq!(blocked.status, "blocked");
+    }
+
+    #[test]
+    fn file_globs_page_only_matching_files_and_keep_literal_brackets() {
+        let dir = workspace();
+        fs::create_dir(dir.path().join("src/nested")).unwrap();
+        for path in ["src/[id].rs", "src/nested/main.rs", "src/nested/i.rs"] {
+            fs::write(dir.path().join(path), "").unwrap();
+        }
+        for (pattern, expected) in [
+            ("src/*.rs", vec!["src/[id].rs", "src/main.rs"]),
+            ("**/main.rs", vec!["src/main.rs", "src/nested/main.rs"]),
+            ("**/[id].rs", vec!["src/[id].rs"]),
+            ("*/nested/?.rs", vec!["src/nested/i.rs"]),
+            ("src/**/ma*.rs", vec!["src/main.rs", "src/nested/main.rs"]),
+            (
+                "**/*.rs",
+                vec![
+                    "src/[id].rs",
+                    "src/main.rs",
+                    "src/nested/i.rs",
+                    "src/nested/main.rs",
+                ],
+            ),
+        ] {
+            let mut args = serde_json::json!({"pattern":pattern,"limit":1});
+            for (index, path) in expected.iter().enumerate() {
+                let facts = find_files(&args, dir.path()).structured.unwrap();
+                assert_eq!(facts["scan_complete"], true);
+                assert_eq!(facts["entry_count"], expected.len(), "{pattern}");
+                assert_eq!(facts["directory_count"], 0);
+                assert_eq!(facts["paths"], serde_json::json!([path]), "{pattern}");
+                assert_eq!(facts["has_more"], index + 1 < expected.len());
+                args["after"] = facts["next_after"].clone();
+            }
+        }
     }
 
     #[test]
@@ -505,6 +572,38 @@ mod tests {
     }
 
     #[test]
+    fn a_path_larger_than_the_preview_still_advances_the_script_cursor() {
+        // Exercise Windows-length paths on every host without depending on its filesystem.
+        let dir = "subdirectory/".repeat(650);
+        let first = format!("{dir}a.md");
+        let last = format!("{dir}b.md");
+        let page = |read_by, after: Option<&str>| {
+            let mut listing = Listing {
+                limit: 100,
+                after: after.map(|path| entry_key(EntryKind::File, path)),
+                ..Listing::default()
+            };
+            for path in [&last, &first] {
+                listing.push(path.clone(), EntryKind::File);
+            }
+            render_listing(listing, ".", &Value::Null, None, read_by)
+        };
+        let preview = page(ReadBy::Model, None);
+        assert!(preview.model_content.len() <= FIND_FILES_MAX_BYTES);
+        assert!(preview.model_content.contains("exceeds the preview limit"));
+        let start = page(ReadBy::Executor, None).structured.unwrap();
+        assert_eq!(start["paths"], serde_json::json!([first]));
+        assert_eq!(start["has_more"], true);
+        assert_eq!(start["next_after"], first);
+        let end = page(ReadBy::Executor, start["next_after"].as_str())
+            .structured
+            .unwrap();
+        assert_eq!(end["paths"], serde_json::json!([last]));
+        assert_eq!(end["has_more"], false);
+        assert_eq!(end["entry_count"], 2);
+    }
+
+    #[test]
     fn oversized_listing_keeps_its_count_and_narrowing_hint_inside_the_result_budget() {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..180 {
@@ -525,10 +624,10 @@ mod tests {
         assert_eq!(data["page_truncated"], true);
         assert_eq!(
             data["next_after"],
-            *data["entries"].as_array().unwrap().last().unwrap()
+            *data["paths"].as_array().unwrap().last().unwrap()
         );
         assert_eq!(
-            data["entries"].as_array().unwrap().len() + 1,
+            data["paths"].as_array().unwrap().len() + 1,
             result.model_content.lines().count()
         );
         let next = find_files(
@@ -541,11 +640,35 @@ mod tests {
         let first_page = data["page_count"].as_u64().unwrap();
         assert_eq!(first_page + facts["page_count"].as_u64().unwrap(), 180);
         assert!(
-            facts["entries"][0]
+            facts["paths"][0]
                 .as_str()
                 .unwrap()
                 .starts_with(&format!("{first_page:03}-"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_backslashes_do_not_collide_with_directory_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("a")).unwrap();
+        fs::write(dir.path().join("a/b"), "nested").unwrap();
+        fs::write(dir.path().join(r"a\b"), "literal").unwrap();
+        let first = find_files(&serde_json::json!({"pattern":"**", "limit":1}), dir.path())
+            .structured
+            .unwrap();
+        assert_eq!(first["next_after"], r"a\b");
+        let second = find_files(
+            &serde_json::json!({"pattern":"**", "after":first["next_after"]}),
+            dir.path(),
+        )
+        .structured
+        .unwrap();
+        assert_eq!(second["paths"], serde_json::json!(["a/b"]));
+        let exact = find_files(&serde_json::json!({"pattern":r"a\b"}), dir.path())
+            .structured
+            .unwrap();
+        assert_eq!(exact["paths"], first["paths"]);
     }
 
     #[test]
@@ -569,7 +692,7 @@ mod tests {
             assert_eq!(data["directory_count"], 3);
             assert_eq!(data["file_count"], 3);
             assert_eq!(data["page_count"], 1);
-            assert_eq!(data["entries"], serde_json::json!([path]));
+            assert_eq!(data["paths"], serde_json::json!([path]));
             assert_eq!(data["has_more"], more);
             assert_eq!(result.truncated, more);
             if more {
@@ -587,14 +710,21 @@ mod tests {
     }
 
     #[test]
-    fn listing_validates_page_parameters() {
+    fn listing_rejects_malformed_filters_and_page_parameters() {
         let dir = workspace();
         for args in [
+            serde_json::json!({"path":""}),
+            serde_json::json!({"path":false}),
+            serde_json::json!({"pattern":""}),
+            serde_json::json!({"pattern":["*.rs"]}),
+            serde_json::json!({"pattern":"*.rs","max_depth":-1}),
+            serde_json::json!({"max_depth":"0"}),
+            serde_json::json!({"max_depth":u64::from(u32::MAX) + 1}),
             serde_json::json!({"limit":0}),
             serde_json::json!({"after":""}),
             serde_json::json!({"after":4}),
         ] {
-            assert_eq!(find_files(&args, dir.path()).status, "error");
+            assert_eq!(find_files(&args, dir.path()).status, "error", "{args}");
         }
     }
 }

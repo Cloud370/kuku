@@ -211,8 +211,6 @@ impl ToolSpec {
                         "tool_search"
                             | "call_tool"
                             | "methods"
-                            | "output_chunks"
-                            | "output_lines"
                             | "create_output"
                             | "append_output"
                             | "finish_output"

@@ -1,3 +1,4 @@
-Compute, join or transform data in one call. Put a standard JavaScript async function body in code and return a small JSON result, including any errors or gaps. If a single action has a matching direct tool, use it directly. Keep ordinary edits and path lookups outside run_js.
-Each call starts fresh. No import, require, Node.js globals or browser APIs. Use await tools[name](args) with the exact scriptable name. tools.methods lists built-in methods and inputs. Check results before dependent work. Calls can pause for approval. Slow scripts may return a Job.
+Compute, join or transform data in one call. If a single action has a matching direct tool, use it directly.
+Put a standard JavaScript async function body in code. Return small JSON with evidence and any gaps. Each call starts fresh. No import, require, Node.js globals or browser APIs.
+Use await tools[name](args) with the exact scriptable name. tools.methods lists names and built-in input schemas. Built-ins return fields directly, without a status/result wrapper. Failed host actions throw an Error with status, tool, message and possible output_ref or commit_state. Stop dependent work and verify uncertain effects before any retry.
 For short waits use await new Promise(r => setTimeout(r, 250)) in milliseconds. clearTimeout(id) cancels a timer. Timers end with the script.

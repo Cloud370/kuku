@@ -1,4 +1,5 @@
 mod adapters;
+mod arguments;
 mod batch;
 mod budget;
 pub(crate) mod discovery;

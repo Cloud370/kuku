@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::conversation::address::ConversationAddress;
@@ -8,8 +7,9 @@ use crate::event::StoredEvent;
 use crate::tool::ToolResultEnvelope;
 
 use super::common::{
-    ExecutorObservation, ExecutorObservationSource, FileCancellation, FileScope, file_read_error,
-    find_covering_read, optional_positive_usize, requested_line_count, required_path, resolve_path,
+    ExecutorObservation, ExecutorObservationSource, FileCancellation, FileScope, ReadBy,
+    file_read_error, find_covering_read, optional_positive_usize, requested_line_count,
+    required_path, resolve_path,
 };
 
 mod scan;
@@ -17,13 +17,6 @@ mod scan;
 const PAGE_NOTICE_BYTES: usize = 128;
 const PREVIEW_BYTES: usize = 4 * 1024;
 const PREVIEW_LINES: usize = 80;
-
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ReadBy {
-    Model,
-    Executor,
-}
 
 struct ReadRequest<'a> {
     path: &'a str,
@@ -135,6 +128,19 @@ fn read_file_impl(
     view.truncated |= view.line_count < requested;
     let is_full_file_snapshot =
         request.start_line == 1 && view.line_count == view.total_lines && !view.truncated;
+    if matches!(read_by, ReadBy::Executor)
+        && !is_full_file_snapshot
+        && args.get("start_line").is_none()
+        && request.limit.is_none()
+    {
+        return (
+            ToolResultEnvelope::error(
+                "file exceeds the script snapshot limit",
+                "Use tools.read_file({path, stream:true}) and iterate .lines(), or request a page with start_line and limit.",
+            ),
+            None,
+        );
+    }
     let end_byte = view.start_byte + view.raw_text.len();
     // Only complete lines belong to the page. A prefix grants no coverage.
     let end_line = (view.line_count != 0).then_some(request.start_line - 1 + view.line_count);

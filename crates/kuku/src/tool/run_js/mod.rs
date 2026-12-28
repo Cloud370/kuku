@@ -1,6 +1,6 @@
 mod actions;
 mod facts;
-mod file_stream;
+pub(crate) mod file_stream;
 mod host;
 mod outputs;
 mod recovery;
@@ -25,6 +25,7 @@ pub(crate) use recovery::{append_recovery_evidence, project_recovery_evidence};
 pub(crate) use runtime::execute;
 
 const MAX_SCRIPT_ACTIONS: usize = 2048;
+pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << f64::MANTISSA_DIGITS) - 1;
 const MAX_SCRIPT_RESULT_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_OUTPUT_TEXT_BYTES: usize = 1024 * 1024;
 pub(crate) const SCRIPT_DESCRIPTION: &str = include_str!("../../../prompts/tools/run-js.md");
@@ -147,9 +148,14 @@ pub(crate) fn method_definitions(
         outputs::describe_script_command(command, can_read);
     }
     if let Some(file) = methods.iter_mut().find(|method| method.name == "read_file") {
+        // The script always receives the requested bytes. Only a direct model
+        // call can substitute a pointer to a previously admitted page.
+        if let Some(fields) = file.input_schema["properties"].as_object_mut() {
+            fields.remove("reread");
+        }
         file.input_schema["properties"]["stream"] = json!({
             "type":"boolean",
-            "description":"Set true to read a large file incrementally with the JavaScript readers."
+            "description":"Use whole-file readers without raw_text or content_hash. Omit start_line, limit, tail and reread."
         });
     }
     methods
@@ -169,18 +175,35 @@ pub(crate) fn describe_selected_tools(
     let methods =
         method_definitions(|op| tools.iter().find(|tool| tool.name == op.name()).cloned());
     let mut description = SCRIPT_DESCRIPTION.to_owned();
-    description.push_str("File and output page calls return {status,result,truncated,error?}. Check status === 'ok' and truncated.\n");
     if let Some(command) = methods.iter().find(|method| method.name == "run_command") {
         description.push_str(&command.description);
     }
-    if methods.iter().any(|method| method.name == "read_output") {
-        description.push_str("Reuse output_ref.id for saved data. ");
+    if methods.iter().any(|method| {
+        matches!(
+            method.name.as_str(),
+            "read_file" | "read_output" | "run_command"
+        )
+    }) {
+        description.push_str(concat!(
+            "For whole inputs use await reader.text() or await reader.json() up to 1 MiB, ",
+            "or for await (const line of reader.lines()) up to 128 KiB per line. ",
+            "These readers throw on gaps or lossy data.\n",
+        ));
+    }
+    if methods.iter().any(|method| {
+        matches!(
+            method.name.as_str(),
+            "edit_file" | "write_file" | "remove_file"
+        )
+    }) {
+        description.push_str("Pass a verified content_hash as expected_version. Omit it only when no check is intended. Explicit expected_version:undefined is rejected.\n");
     }
     for op in ScriptOperation::ALL {
         let contract = method_result(op);
         if !contract.is_empty() && methods.iter().any(|method| method.name == op.name()) {
             description.push_str("tools.");
             description.push_str(contract);
+            description.push('\n');
         }
     }
     tools[index].description = description;
@@ -189,49 +212,50 @@ pub(crate) fn describe_selected_tools(
 fn method_result(operation: &ScriptOperation) -> &'static str {
     use ScriptOperation as Op;
     match operation {
-        Op::FindFiles => {
-            "find_files({path?,pattern?,max_depth?,after?,limit?}) returns result.entries, entry_count, scan_complete, has_more and next_after. "
-        }
+        Op::FindFiles => concat!(
+            "find_files({path?,pattern?,max_depth?,after?,limit?}) returns paths (string[]), entry_count, scan_complete, has_more and next_after. ",
+            "Page with after:next_after while has_more. Check scan_complete for totals.",
+        ),
         Op::ReadFile => concat!(
-            "read_file({path,start_line?,limit?}) returns result.raw_text, content_hash, start_byte, end_byte, next_start_line, is_full_file_snapshot. For log previews use {path,tail:N} (no hash). ",
-            "Use const f = await tools.read_file({path}) for a whole file, or pass {path,stream:true} for large files. Use await f.text(), await f.json() (1 MiB) or for await (const line of f.lines()) for strings (128 KiB per line). Readers throw on incomplete data. ",
+            "read_file({path,start_line?,limit?,tail?,stream?}) with path alone returns full raw_text, content_hash and whole-file readers. ",
+            "Oversized snapshots throw. Use {path,stream:true} for the same readers without raw_text, hash or edit evidence. ",
+            "Setting start_line, limit or tail:N returns a page with raw_text and no whole-file readers. Continue at next_start_line when available.",
         ),
         Op::SearchText => concat!(
-            "search_text({pattern,path?,include?,view?,offset?,limit?,context?}) returns result.matches (path,line_number,line,line_truncated), scan_complete, unchecked_file?, has_more and next_offset. ",
-            "With view:'files' or 'count', offset counts files and matches contains {path,match_count}. total_match_count counts matching lines across all verified files. Check scan_complete. ",
+            "search_text({pattern,path?,include?,view?,offset?,limit?,context?}) returns matches (path,line_number,line,line_truncated), scan_complete, has_more and next_offset. ",
+            "With context:2, read nearby lines separately from context_lines. Check context_truncated for gaps. ",
+            "For view:'files' or 'count', offset counts files and matches contains {path,match_count}. total_match_count counts matching lines in verified files. Check scan_complete separately.",
         ),
         Op::EditFile => {
-            "edit_file({path,old_text,new_text,replace_all?,expected_version?,brief?}) returns result.replacement_count and content_hash_after. "
+            "edit_file({path,old_text,new_text,replace_all?,expected_version?,brief?}) returns replacement_count and content_hash_after."
         }
         Op::WriteFile => {
-            "write_file({path,content,expected_version?,brief?}) returns result.content_hash_after and bytes_written. "
+            "write_file({path,content,expected_version?,brief?}) returns content_hash_after and bytes_written."
         }
         Op::StatFile => {
-            "stat_file({path,version?}) returns result.exists and entry_kind. Set version:true for a regular file's result.content_hash. "
+            "stat_file({path,version?}) returns exists and entry_kind. Set version:true for a regular file's content_hash."
         }
         Op::RemoveFile => {
-            "remove_file({path,expected_version?,brief?}) returns result.bytes_removed. Needs expected_version or a full read here. "
+            "remove_file({path,expected_version?,brief?}) returns bytes_removed. Requires expected_version or a full read here."
         }
         Op::RunCommand | Op::External(_) => "",
-        Op::ToolSearch => {
-            "tool_search({names:[exactName]}) or tools.tool_search({query,source?,limit?}) returns result.tools (name, description, input_schema, scriptable, deferred) and has_more. "
-        }
+        Op::ToolSearch => concat!(
+            "tool_search({names:[exactName]}) or tools.tool_search({query,source?,offset?,limit?}) returns tools (name, input_schema, scriptable, deferred), has_more and next_offset. ",
+            "If external .data is absent, check capture_complete and use only the .output_ref byte range [offset, offset + bytes).",
+        ),
         Op::ReadOutput => concat!(
-            "read_output({id or name,offset?,limit?}) reads a byte range and returns result.segments, next_offset and has_more. ",
-            "tools.output_chunks({id}) yields pages. tools.output_lines({id or name,stream?,offset?,limit?}) yields line records with text, stream, offset and next_offset. ",
-            "With const out = await tools.read_output({id}), use await out.text(), await out.json() (1 MiB) or for await (const line of out.lines()) for strings (128 KiB per line). Each defaults to stdout, accepts 'stderr' and throws on incomplete or lossy data. ",
+            "read_output({id or name,offset?,limit?}) with offset or limit returns a byte page with segments, next_offset and has_more, without whole-output readers. ",
+            "With just {id} or {name}, out.text(), out.json() and out.lines() default to stdout and accept 'stderr'. ",
+            "Iterate out.chunks() for raw pages or out.line_records() for text, stream, offset, next_offset and flags from both streams (optionally pass 'stdout' or 'stderr'). ",
+            "On pages, complete means the writer finished. Check capture_truncated and cleanup_incomplete separately.",
         ),
         Op::SearchOutput => {
-            "search_output({id or name,text,stream?,offset?,limit?}) finds literal text within each stream. Each entry in result.matches has stream, offset and end_offset in capture bytes. Follow result.next_offset while result.has_more, even on empty pages. "
+            "search_output({id or name,text,stream?,offset?,limit?}) finds literal text per stream. matches contains {stream,offset,end_offset} in capture bytes. Follow next_offset while has_more, even on empty pages. Check capture_complete."
         }
-        Op::SaveValue => {
-            "save_value({name,output_id or value,replace?}) returns result.reference. "
-        }
-        Op::ListValues => {
-            "list_values({prefix?,after?,limit?}) returns result.values and next_after. "
-        }
-        Op::CreateOutput => "create_output({}) returns result.id. ",
-        Op::AppendOutput => "append_output({id,text}) returns result.submitted_bytes. ",
-        Op::FinishOutput => "finish_output({id}) returns result.output_ref and capture_complete. ",
+        Op::SaveValue => "save_value({name,output_id or value,replace?}) returns reference.",
+        Op::ListValues => "list_values({prefix?,after?,limit?}) returns values and next_after.",
+        Op::CreateOutput => "create_output({}) returns id.",
+        Op::AppendOutput => "append_output({id,text}) returns submitted_bytes.",
+        Op::FinishOutput => "finish_output({id}) returns output_ref and capture_complete.",
     }
 }

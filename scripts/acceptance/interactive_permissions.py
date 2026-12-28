@@ -44,11 +44,8 @@ def exercise_permissions(client, workspace, outside):
         outside_script = outside / "script.txt"
         code = (
             'const input = await tools.read_file({path:"input.txt"});'
-            'if(input.status!=="ok") throw new Error(input.error);'
-            f'const write = await tools.write_file({{path:{json.dumps(str(outside_script))},content:input.result.raw_text}});'
-            'if(write.status!=="ok") throw new Error(write.error);'
-            'const last = await tools.write_file({path:"after.txt",content:"continued"});'
-            'return last.status;'
+            f'await tools.write_file({{path:{json.dumps(str(outside_script))},content:input.raw_text}});'
+            'return await tools.write_file({path:"after.txt",content:"continued"});'
         )
         call.tool("run_js", "approval-script", code=code, background=True)
         terminal.expect("Tool approvals (1) · F2 Review")

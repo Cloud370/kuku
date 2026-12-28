@@ -1,5 +1,7 @@
 //! An embedding can change Turn and batch decisions using only the public SDK.
 
+#[path = "session_harness/arguments.rs"]
+mod arguments;
 mod common;
 #[path = "session_harness/guidance.rs"]
 mod guidance;

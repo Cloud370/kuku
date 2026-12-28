@@ -147,13 +147,52 @@ async fn script_search_obeys_the_sessions_native_scan_budget() {
     let mut options = options(
         &work,
         &data,
-        "const r = await tools.search_text({pattern:'needle'}); return r.result.scan_complete;",
+        "const r = await tools.search_text({pattern:'needle'}); return r.scan_complete;",
     );
     options.limits.workspace_io.scan_bytes = 8;
 
     let session = start(options).await;
     let facts = until(|| script_facts(&session)).await;
     assert_eq!(facts.value, json!(false));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn script_totals_include_files_after_the_first_page_and_rows_after_the_snapshot_limit() {
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("a.txt"), "3\n4\n80\n").unwrap();
+    std::fs::write(work.path().join("b.txt"), "5\n").unwrap();
+    let mut options = options(
+        &work,
+        &data,
+        r#"
+let total = 0;
+const streamed = [];
+let page = await tools.find_files({pattern:"*.txt",limit:1});
+while (true) {
+    if (!page.scan_complete) throw new Error("incomplete listing");
+    for (const path of page.paths) {
+        let file;
+        try {
+            file = await tools.read_file({path});
+        } catch (error) {
+            if (!/stream:\s*true/.test(error.message)) throw error;
+            file = await tools.read_file({path,stream:true});
+            streamed.push(path);
+        }
+        for await (const line of file.lines()) total += Number(line);
+    }
+    if (!page.has_more) break;
+    page = await tools.find_files({pattern:"*.txt",limit:1,after:page.next_after});
+}
+return {total,streamed};
+"#,
+    );
+    options.limits.workspace_script.file_bytes = 4;
+    let session = start(options).await;
+    let facts = until(|| script_facts(&session)).await;
+    assert_eq!(json!({"total":92,"streamed":["a.txt"]}), facts.value);
     session.close().await.unwrap();
 }
 
@@ -175,8 +214,12 @@ async fn script_streams_large_files_without_retaining_text_or_granting_edit_evid
         }
         const small = await tools.read_file({path:"small.txt",stream:true});
         await small.text();
-        const write = await tools.write_file({path:"small.txt",content:"new"});
-        return [count, sum, write.result.reason_code];
+        try {
+            await tools.write_file({path:"small.txt",content:"new"});
+        } catch (error) {
+            return [count, sum, error.reason_code];
+        }
+        throw new Error("a streamed read granted overwrite permission");
     "#;
     let (requests, mut received) = mpsc::unbounded_channel();
     let mut options = SessionOptions::new(work.path(), data.path(), common::test_config());
@@ -229,13 +272,13 @@ async fn script_streams_reauthorize_the_prepared_path_and_stop_on_denied_pages()
         &work,
         &data,
         r#"
-        const blocked = await tools.read_file({path:".env",stream:true});
+        const blocked = await tools.read_file({path:".env",stream:true}).catch(error => error.status);
         const file = await tools.read_file({path:"./data.txt",stream:true});
         const lines = [];
         try {
             for await (const line of file.lines()) lines.push(line);
         } catch {
-            return [blocked.status, lines];
+            return [blocked, lines];
         }
         throw new Error("reader did not reject the missing page");
         "#,
@@ -300,15 +343,16 @@ async fn script_checks_final_authority_and_keeps_host_outcomes_after_js_returns(
         &data,
         r#"
 const one = await tools.write_file({path:"docs/guide/allowed.txt",content:"before"});
-const two = await tools.write_file({path:"unused/../denied/nested/forbidden.txt",content:"denied"});
+const denied = await tools.write_file({path:"unused/../denied/nested/forbidden.txt",content:"denied"})
+    .catch(error => error.status);
 const read = await tools.read_file({path:"docs/guide/allowed.txt"});
-await tools.edit_file({path:"docs/guide/allowed.txt",old_text:read.result.raw_text,new_text:"after"});
-return {denied:two.status,first:one.status};
+await tools.edit_file({path:"docs/guide/allowed.txt",old_text:read.raw_text,new_text:"after"});
+return {denied, written:one.bytes_written};
 "#,
     ))
     .await;
     let facts = until(|| script_facts(&session)).await;
-    assert_eq!(json!({"denied":"blocked","first":"ok"}), facts.value);
+    assert_eq!(json!({"denied":"blocked","written":6}), facts.value);
     assert!(
         facts
             .actions
@@ -325,6 +369,86 @@ return {denied:two.status,first:one.status};
     session.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn undefined_file_versions_fail_before_authorization_but_omission_can_be_approved() {
+    #[derive(Debug, Default)]
+    struct ReviewMutations(Mutex<Vec<Value>>);
+
+    impl ToolAuthorizer for ReviewMutations {
+        fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+            match action.tool.name.as_str() {
+                "write_file" | "edit_file" | "remove_file" => {
+                    self.0.lock().unwrap().push(action.args.clone());
+                    Ok(AuthorizationDecision::Defer)
+                }
+                _ => Ok(AuthorizationDecision::Allow),
+            }
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let path = work.path().join("approval.txt");
+    std::fs::write(&path, "before").unwrap();
+    let mut options = options(
+        &work,
+        &data,
+        r#"
+const path = "approval.txt";
+await tools.read_file({path});
+const rejected = [];
+for (const [tool, args] of [
+    ["write_file", {content:"unexpected"}],
+    ["edit_file", {old_text:"before",new_text:"unexpected"}],
+    ["remove_file", {}],
+]) {
+    try {
+        await tools[tool]({path,...args,expected_version:undefined});
+    } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes("expected_version")) throw error;
+        rejected.push([error.tool,error.status]);
+    }
+}
+const edit = await tools.edit_file({path,old_text:"before",new_text:"approved"});
+return {rejected, replacements:edit.replacement_count};
+"#,
+    );
+    let gate = Arc::new(ReviewMutations::default());
+    options.authorizer = gate.clone();
+    let session = start(options).await;
+    let request = until(|| session.pending_permissions().pop()).await;
+    let expected = json!({"path":"approval.txt","old_text":"before","new_text":"approved"});
+    assert_eq!("edit_file", request.tool);
+    assert_eq!(Some(&expected), request.arguments.as_ref());
+    assert_eq!(gate.0.lock().unwrap().as_slice(), [expected]);
+    assert_eq!("before", std::fs::read_to_string(&path).unwrap());
+    session
+        .reply_permission("allow", "main", &request.id, true)
+        .unwrap();
+    let facts = until(|| script_facts(&session)).await;
+    assert_eq!(
+        json!({
+            "rejected":[["write_file","error"],["edit_file","error"],["remove_file","error"]],
+            "replacements":1
+        }),
+        facts.value
+    );
+    assert_eq!(2, facts.actions.len());
+    assert_eq!(WorkspaceScriptOperation::ReadFile, facts.actions[0].tool);
+    assert_eq!(WorkspaceScriptOperation::EditFile, facts.actions[1].tool);
+    let dispatched = session
+        .events(0, 256)
+        .unwrap()
+        .iter()
+        .filter_map(|event| WorkspaceActionReceipt::from_event(event).unwrap())
+        .filter(|action| action.status == WorkspaceActionState::Dispatched)
+        .map(|action| action.tool)
+        .collect::<Vec<_>>();
+    assert_eq!(dispatched, [WorkspaceScriptOperation::EditFile]);
+    assert_eq!("approved", std::fs::read_to_string(&path).unwrap());
+    session.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_after_twelve_writes_preserves_exact_receipts_on_reopen() {
     let work = tempfile::tempdir().unwrap();
@@ -334,8 +458,7 @@ async fn cancel_after_twelve_writes_preserves_exact_receipts_on_reopen() {
         &data,
         r#"
 for (let i=1; i<=40; i++) {
-  const result = await tools.write_file({path:`part-${i}`,content:String(i)});
-  if (result.status !== "ok") throw new Error(result.error);
+  await tools.write_file({path:`part-${i}`,content:String(i)});
   if (i === 12) while(true) {}
 }
 "#,
@@ -388,9 +511,13 @@ async fn deferred_script_resumes_the_same_worker_and_revalidates_the_write() {
             r#"
 await tools.write_file({path:"prefix",content:"once"});
 await tools.read_file({path:"approval.txt"});
-const edit = await tools.edit_file({path:"approval.txt", old_text:"before",new_text:"approved"});
-if (edit.status === "ok") await tools.write_file({path:"after-approval",content:"continued"});
-return edit.status;
+try {
+  await tools.edit_file({path:"approval.txt", old_text:"before",new_text:"approved"});
+} catch (error) {
+  return error.status;
+}
+await tools.write_file({path:"after-approval",content:"continued"});
+return "continued";
 "#,
         );
         let host = options.workspace_host.clone();
@@ -413,7 +540,7 @@ return edit.status;
         );
         let facts = until(|| script_facts(&session)).await;
         assert_eq!(1, host.metrics().started_workers);
-        assert_eq!(facts.value == "ok", !stale);
+        assert_eq!(facts.value, if stale { "error" } else { "continued" });
         assert_eq!(
             if stale { "external" } else { "approved" },
             std::fs::read_to_string(work.path().join("approval.txt")).unwrap()
@@ -594,23 +721,28 @@ async fn script_output_readers_reject_search_arguments_before_returning_bytes() 
         &data,
         r#"
 await tools.save_value({name:"log",value:"retained evidence"});
-const args = {name:"log",search:"absent"};
-const read = await tools.read_output(args);
-const errors = [read.error];
-for (const pages of [tools.output_chunks(args), tools.output_lines(args)]) {
-    try { await pages.next(); }
-    catch (error) { errors.push(error.message); }
+const errors = [];
+for (const range of [{}, {offset:0}, {limit:1}]) {
+    try {
+        await tools.read_output({name:"log",search:"absent",...range});
+    } catch (error) {
+        errors.push(error);
+    }
 }
-return {status:read.status, errors};
+return errors;
 "#,
     ))
     .await;
     let facts = until(|| script_facts(&session)).await;
-    assert_eq!("error", facts.value["status"]);
-    let errors = facts.value["errors"].as_array().unwrap();
+    let errors = facts.value.as_array().unwrap();
     assert_eq!(3, errors.len());
     for error in errors {
-        assert!(error.as_str().unwrap().contains("search_output"), "{error}");
+        assert_eq!("error", error["status"]);
+        assert_eq!("read_output", error["tool"]);
+        assert!(
+            error["message"].as_str().unwrap().contains("search_output"),
+            "{error}"
+        );
     }
     assert_eq!(WorkspaceScriptActionStatus::Ok, facts.actions[0].status);
     assert_eq!(4, facts.actions.len());
@@ -630,21 +762,23 @@ async fn derived_output_is_streamed_and_abandoned_drafts_release_their_storage()
         &work,
         &data,
         r#"
-const original = (await tools.create_output({})).result.id;
+const original = (await tools.create_output({})).id;
 await tools.append_output({id:original, text:"line 甲\nline 乙\n"});
 await tools.finish_output({id:original});
-const output = (await tools.create_output({})).result.id;
-for await (const {text} of tools.output_lines({id:original})) {
+const output = (await tools.create_output({})).id;
+const source = await tools.read_output({id:original});
+for await (const {text} of source.line_records()) {
   await tools.append_output({id:output, text:text.toUpperCase()+"\n"});
 }
 const saved = await tools.finish_output({id:output});
-const bound = await tools.save_value({name:"upper",output_id:saved.result.output_ref.id});
-if (bound.status!=="ok") throw new Error(bound.error);
-const names = await tools.list_values({});
-if (names.status!=="ok") throw new Error(names.error);
-const draft = (await tools.create_output({})).result.id;
+await tools.save_value({name:"upper",output_id:saved.output_ref.id});
+await tools.list_values({});
+const upper = await tools.read_output({name:"upper"});
+let bytes = 0;
+for await (const page of upper.chunks()) bytes += page.next_offset - page.offset;
+const draft = (await tools.create_output({})).id;
 await tools.append_output({id:draft, text:"x".repeat(32768)});
-return {original, saved:saved.result.output_ref.id, draft};
+return {original, saved:saved.output_ref.id, bytes, draft};
 "#,
     );
     options.limits.max_output_bytes = 96 * 1024;
@@ -663,6 +797,7 @@ return {original, saved:saved.result.output_ref.id, draft};
     };
     assert_eq!("line 甲\nline 乙\n", content("original"));
     assert_eq!("LINE 甲\nLINE 乙\n", content("saved"));
+    assert_eq!("LINE 甲\nLINE 乙\n".len(), facts.value["bytes"]);
     assert_eq!(
         session.named_value("main", "upper").unwrap().reference.id,
         facts.value["saved"].as_str().unwrap()
@@ -713,17 +848,19 @@ async fn denied_draft_operations_leave_already_published_output_intact() {
         &work,
         &data,
         r#"
-const base = (await tools.create_output({})).result.id;
+const base = (await tools.create_output({})).id;
 await tools.append_output({id:base,text:"previously published"});
 await tools.finish_output({id:base});
-const create = await tools.create_output({});
-const id = (await tools.create_output({})).result.id;
-const append = await tools.append_output({id,text:"deferred"});
-const deny = await tools.append_output({id,text:"denied"});
-const allowed = await tools.append_output({id,text:"allowed"});
-const finish = await tools.finish_output({id});
+const denied = [];
+const record = error => denied.push([error.tool, error.status]);
+await tools.create_output({}).catch(record);
+const id = (await tools.create_output({})).id;
+await tools.append_output({id,text:"deferred"}).catch(record);
+await tools.append_output({id,text:"denied"}).catch(record);
+await tools.append_output({id,text:"allowed"});
+await tools.finish_output({id}).catch(record);
 const published = await tools.finish_output({id});
-return {base, id, statuses:[create.status,append.status,deny.status,allowed.status,finish.status,published.status]};
+return {base, id:published.output_ref.id, denied};
 "#,
     );
     options.authorizer = Arc::new(DraftGate::default());
@@ -740,8 +877,13 @@ return {base, id, statuses:[create.status,append.status,deny.status,allowed.stat
     }
     let facts = until(|| script_facts(&session)).await;
     assert_eq!(
-        json!(["blocked", "blocked", "blocked", "ok", "blocked", "ok"]),
-        facts.value["statuses"]
+        json!([
+            ["create_output", "blocked"],
+            ["append_output", "blocked"],
+            ["append_output", "blocked"],
+            ["finish_output", "blocked"]
+        ]),
+        facts.value["denied"]
     );
     for (field, expected) in [("base", "previously published"), ("id", "allowed")] {
         let id = facts.value[field].as_str().unwrap();
@@ -1394,16 +1536,18 @@ const second = await tools.write_file({path:"owned.txt",content:"beta"});
 const edit = await tools.edit_file({path:"owned.txt",old_text:"beta",new_text:"gamma"});
 const followUp = await tools.edit_file({path:"owned.txt",old_text:"gamma",new_text:"delta"});
 const independent = await tools.write_file({path:"vm.txt",content:"observed"});
-return [first.status,second.status,edit.status,followUp.status,independent.status];
+return [first.bytes_written,second.bytes_written,edit.replacement_count,
+    followUp.replacement_count,independent.bytes_written];
 "#}),
             )],
             vec![(
                 "new-vm",
                 "run_js",
                 json!({"code":r#"
-const overwrite = await tools.write_file({path:"vm.txt",content:"rejected"});
+const reason = await tools.write_file({path:"vm.txt",content:"rejected"})
+    .catch(error => error.reason_code);
 const edit = await tools.edit_file({path:"vm.txt",old_text:"observed",new_text:"different VM"});
-return [overwrite.result.reason_code,edit.status];
+return [reason,edit.replacement_count];
 "#}),
             )],
             vec![],
@@ -1412,11 +1556,11 @@ return [overwrite.result.reason_code,edit.status];
     .await;
     completed_turns(&session, 1).await;
     assert_eq!(
-        json!(["ok", "ok", "ok", "ok", "ok"]),
+        json!([5, 4, 1, 1, 8]),
         script_facts(&session).unwrap().value
     );
     let facts = WorkspaceScriptFacts::from_structured(&result_for(&session, "new-vm").1).unwrap();
-    assert_eq!(json!(["snapshot_required", "ok"]), facts.value);
+    assert_eq!(json!(["snapshot_required", 1]), facts.value);
     assert_eq!(
         "delta",
         std::fs::read_to_string(work.path().join("owned.txt")).unwrap()

@@ -71,12 +71,15 @@ In [QuickJS](#javascript-tool-composition), call a `scriptable: true` tool by th
 ```javascript
 const name = "mcp__repo__Second.echo";
 const found = await tools.tool_search({names: [name]});
-if (found.status !== "ok") return found;
-const tool = found.result.tools.find(t => t.name === name);
+const tool = found.tools.find(t => t.name === name);
 if (!tool?.scriptable) return {name, error: "Unavailable in this script"};
 const reply = await tools[name]({operation: "structured"});
-return reply.status === "ok" && !reply.truncated ? reply.result : reply;
+return "data" in reply ? reply.data : reply;
 ```
+
+External tools put the actual inline value in `data`, which can be `null`. If `data` is absent, check `capture_complete` and keep the entire `output_ref`. The ID can refer to a larger capture. [Read by byte range](#retained-tool-output) from `offset` up to, but excluding, `offset + bytes`, limiting each page to the remaining bytes.
+
+Keep large record IDs as strings when the tool accepts them. JavaScript can round integers outside ±9,007,199,254,740,991. For those replies, read the original digits as text from the indicated range. The script gets a `hint` explaining why `data` was omitted. To send a larger numeric ID, call the tool directly using its original digits.
 
 ### What needs approval
 
@@ -108,14 +111,14 @@ Omit the cursor on the first call. Keep the same filters and view. While `has_mo
 
 Relative paths start in the Agent's workspace. If you know the file, open it directly. Otherwise, search by name or content and use the returned path.
 
-- `find_files({path: "docs", limit: 10})` lists immediate entries. A glob such as `find_files({pattern: "docs/**/*.md"})` searches recursively. `max_depth: 0` means direct children, `1` adds one level. Common build and dependency directories are skipped. Keep the trailing `/` on directories when passing `next_after` as `after`. `page_count` counts this page, `entry_count` the scan.
+- `find_files({path: "docs", limit: 10})` lists immediate entries as strings in `paths`. A glob such as `find_files({pattern: "docs/**/*.md"})` searches recursively. `max_depth: 0` means direct children, `1` adds one level. Common build and dependency directories are skipped. Keep the trailing `/` on directories when passing `next_after` as `after`. `page_count` counts this page, `entry_count` the scan.
 - `stat_file({path: "README.md", version: true})` checks existence, size when available and type (`file`, `directory`, `other` or `missing`). Only set `version: true` when you need a regular file's SHA-256 `content_hash`.
 
 **Search by content.** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` searches by regex. Set `path` to one file or directory. A line with several hits counts once.
 
 | `view` | What you see | `offset` and `limit` count |
 |---|---|---|
-| `"lines"` (default) | Paths, line numbers and excerpts. `context` adds nearby lines on each side as space allows. | Matching lines |
+| `"lines"` (default) | Read hits from `matches`. With `context: 2`, `context_lines` also gives up to two lines on either side. Check `context_truncated` for gaps. Only hits count. | Matching lines |
 | `"files"` | One path per matching file | Matching files |
 | `"count"` | One `{path, match_count}` per matching file, with its full count | Matching files |
 
@@ -248,9 +251,10 @@ return {tracked, output_ref};
 
 `tools.methods` lists built-in methods and inputs. Find [external tools](#find-and-call-a-tool) with `tools.tool_search` when available. For independent reads, use a small `Promise.all` batch. Await each result before starting work that depends on it.
 
-Most calls return `{status, result, truncated}`. Check `status === "ok"`, then inspect the page and its continuation. On failure check `error`. Use recorded actions, file changes and output references to resume only unfinished work.
+Built-in tools return their fields directly, for example `(await tools.read_file({path})).raw_text`. A failed action throws an `Error` with `message`, `status` and `tool`. Check any `commit_state`, `output_ref` or `data` before retrying. For partial success, `Promise.allSettled` keeps each rejected call's error in `reason`, including when serialized to JSON. Catching an error leaves the recorded actions and logs intact.
 
-- `await tools.read_file({path})` requests the whole file within the script's limits. A normal read can support [edits](#change-a-file) in this script only. For large files, especially over 4 MiB, use `{path, stream: true}` **only in JavaScript**. Omit `start_line`, `limit`, `tail` and `reread`. Each page needs authorization. Streaming supplies no edit evidence.
+- `await tools.find_files({pattern: "**/*.rs"})` returns `paths`, an array of strings. An empty match list is valid. A path too long for the model preview can occupy a script page on its own. [Page explicitly](#continue-to-the-next-page) with `after: page.next_after` while `page.has_more`. Each call can rescan a changing tree. Check `scan_complete` separately before reporting a total.
+- A file read can support [edits](#change-a-file) in this script only. Pass the snapshot's `content_hash` as `expected_version` to require that version. Omit the argument if you don't need the check. Explicit `expected_version: undefined` fails before dispatch.
 - `await tools.run_command({program, args, cwd, timeout})` waits for exit. Only `program` is required. Put `background` and `title` on the outer `run_js`. An integer exit code, even nonzero, returns `exit_code`, `duration_ms`, `capture_complete`, `output_ref`, `stdout` and `stderr`. Denial, launch failure, timeout or cancellation throws. Check `status` and any `program`, `termination`, `signal` or `output_ref` on the error.
 - For a short delay, use `await new Promise(r => setTimeout(r, 250))` in milliseconds. `clearTimeout(id)` cancels a timer. Timers end with the script. Timer-only waits count toward the JavaScript time budget (30 seconds by default). Host waits count toward the overall deadline and are excluded from this JavaScript budget. To wait for a Job, call `wait_job` outside the script.
 
@@ -260,25 +264,26 @@ Most calls return `{status, result, truncated}`. Check `status === "ok"`, then i
 
 | Source | Examples |
 |---|---|
-| File | `const file = await tools.read_file({path})` then `await file.text()`, `await file.json()` or `file.lines()` |
+| File snapshot | `const file = await tools.read_file({path})` returns the full `raw_text`, `content_hash` and all three methods. If the snapshot exceeds the limit, the call throws and suggests `stream: true`. |
+| Large file | `const file = await tools.read_file({path, stream: true})` provides all three methods without exposing a first chunk or hash. Omit `start_line`, `limit`, `tail` and `reread`. Each page needs authorization. Streaming supplies no edit evidence. |
 | [Retained output](#retained-tool-output) | `const out = await tools.read_output({id})` then `await out.text()`, `await out.json()` or `out.lines("stderr")`. All three methods default to `stdout`, also used for downloads and saved values. |
 | Command | `await run.stdout.text()`, `await run.stdout.json()` or `run.stderr.lines()`. Both streams support all three methods. Reading beyond inline data requires `read_output`. |
 
 Start at the beginning without filters. These readers throw on gaps, incomplete captures, lossy decoding or a detected file change while streaming. Let the error surface or report what was missing. A partial scan cannot establish a total.
 
-**For a range or raw bytes**, keep the original reply and inspect `result`. Selecting `read_output` also enables `tools.output_chunks` and `tools.output_lines`. Each accepts `name` in place of `id` and follows the first resolved output ID.
+**For a range**, set any of `start_line`, `limit` or `tail` on a file, or `offset` or `limit` on output. Pages omit `.text()`, `.json()` and `.lines()`. **For diagnostics**, use `const out = await tools.read_output({id})` or pass `{name}` instead. Iterate `out.chunks()` or `out.line_records()` with `for await`.
 
 | Inside `run_js` | What you get |
 |---|---|
-| `await tools.read_file({path, start_line: 41, limit: 20})` | `result.raw_text`, `content_hash` and the byte range from `start_byte` up to but excluding `end_byte`. For `tail`, use `result.raw_text` without a hash. |
-| `await tools.read_output({id, offset, limit})` | One page with `result.segments`. Script pages default to 65,536 bytes, at most 80,000. |
-| `tools.output_chunks({id})` | Iterate pages with `for await`, including partial captures and raw bytes. Optional `offset` and `limit`. |
-| `tools.output_lines({id, stream: "stderr"})` | Iterate line records with `text`, `stream`, byte offsets and truncation flags. Optional `offset` and `limit`. Omit `stream` for both streams. |
-| `await tools.search_output({id, text})` | Requires `search_output`. Check `status` before using `result.matches` and [continue by byte offset](#retained-tool-output). |
+| `await tools.read_file({path, start_line: 41, limit: 20})` | `raw_text` for the requested range and page fields such as `next_start_line` when more lines are available. |
+| `await tools.read_output({id, offset, limit})` | One byte page with `segments`. Script pages default to 65,536 bytes, at most 80,000. |
+| `out.chunks()` | Pages with raw segments, even for partial captures. `complete` means writing ended. Check `capture_truncated` and `cleanup_incomplete` separately. |
+| `out.line_records()` | Records with `text`, `stream`, byte offsets and truncation flags for both streams. Pass `"stdout"` or `"stderr"` to select one. |
+| `await tools.search_output({id, text})` | Inspect `matches` and [continue by byte offset](#retained-tool-output). |
 
 Return a small JSON value. Returning a stream directly gives a string only for a complete empty stream or complete lossless text already included with the command. Otherwise it gives `{stream, bytes, capture_complete, output_ref}`. When JSON exceeds the inline limit (16 KiB by default), kuku retains it under `output_ref` if quota permits. Without a return value, `console.log` supplies bounded text. An explicit `null` takes precedence. A script Job's published console output can be read as it runs and the result includes `console_output_ref`.
 
-To build a large output in batches, take `result.id` from `await tools.create_output({})`, call `await tools.append_output({id, text})` for each UTF-8 batch, then `await tools.finish_output({id})`. Check each status and the final `result.capture_complete` before using `result.output_ref`. Finish the draft in the same script. To keep selected results, use `tools.save_value` and `tools.list_values` with the [same arguments](#named-session-values) as the direct tools.
+To build a large output, start with `const {id} = await tools.create_output({})`, call `await tools.append_output({id, text})` for each UTF-8 batch, then `const saved = await tools.finish_output({id})` in the same script. Check `saved.capture_complete` before using `saved.output_ref`. To keep selected results, use `tools.save_value` and `tools.list_values` with the [same arguments](#named-session-values) as the direct tools.
 
 ## Session Coordination Tools
 

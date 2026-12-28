@@ -24,8 +24,7 @@ async fn propose_script(
     (receipt, request.turn)
 }
 
-const WRITE_SCRIPT: &str =
-    "return (await tools.write_file({path:'result.txt',content:'saved'})).status;";
+const WRITE_SCRIPT: &str = "return await tools.write_file({path:'result.txt',content:'saved'});";
 
 #[tokio::test]
 async fn recovered_script_keeps_confirmed_effects_and_requires_verification_of_dispatched_writes() {
@@ -421,7 +420,11 @@ async fn malformed_output_id_cannot_break_recovery_of_a_waiting_script() {
     options.permission_mode = PermissionMode::Ask;
     options.limits.job_foreground_wait_ms = 60_000;
     let session = Session::open(options.clone()).await.unwrap();
-    let code = format!("await tools.append_output({{id:42,text:'bad'}}); {WRITE_SCRIPT}");
+    let code = format!(
+        r#"const [bad] = await Promise.allSettled([tools.append_output({{id:42,text:"bad"}})]);
+if (bad.reason?.status !== "error") throw new Error("expected an invalid output ID");
+{WRITE_SCRIPT}"#
+    );
     let (receipt, turn) = propose_script(&session, &mut calls, &code).await;
     assert_eq!(
         wait(&session, &receipt).await,

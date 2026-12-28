@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use crate::event::{EventPayload, StoredEvent};
-use crate::tool::builtin::common::FileScope;
+use crate::tool::builtin::common::{FileScope, ReadBy};
 use crate::tool::{ToolResultEnvelope, builtin};
 
 pub(crate) fn is_workspace_file(name: &str) -> bool {
@@ -38,7 +38,9 @@ pub(crate) fn dispatch_workspace_file(
         return Some(permission_denied(name));
     }
     let mut result = match name {
-        "find_files" => builtin::find_files(args, scope, limits.workspace_io, cancelled),
+        "find_files" => {
+            builtin::find_files(args, scope, ReadBy::Model, limits.workspace_io, cancelled)
+        }
         "read_file" => builtin::read_file(
             args,
             scope,

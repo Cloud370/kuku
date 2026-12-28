@@ -200,7 +200,7 @@ async fn only_a_script_still_blocking_the_turn_reports_a_waiting_input() {
         let command = command_args(false);
         let code = format!(
             r#"await tools.run_command({command});
-return (await tools.write_file({{path:"guarded.txt",content:"saved"}})).status;"#
+return (await tools.write_file({{path:"guarded.txt",content:"saved"}})).bytes_written;"#
         );
         // Keep the same Turn open after it leaves the Job behind.
         let blocked = !background && !steer;
