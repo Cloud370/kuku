@@ -124,6 +124,14 @@ impl InputImage {
 }
 
 pub(crate) fn validate_image(bytes: &[u8], mime: ImageMime) -> crate::Result<bool> {
+    let (pixels, _) = decode_image(bytes, mime)?;
+    Ok(has_transparency(&pixels))
+}
+
+pub(crate) fn decode_image(
+    bytes: &[u8],
+    mime: ImageMime,
+) -> crate::Result<(DynamicImage, image::metadata::Orientation)> {
     let invalid = |error: image::ImageError| {
         crate::Error::InvalidArgument(format!("cannot decode image: {error}"))
     };
@@ -135,21 +143,33 @@ pub(crate) fn validate_image(bytes: &[u8], mime: ImageMime) -> crate::Result<boo
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
-    let decoder = reader.into_decoder().map_err(invalid)?;
+    let mut decoder = reader.into_decoder().map_err(invalid)?;
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > 32 * 1024 * 1024 {
         return Err(crate::Error::InvalidArgument(
             "image exceeds the pixel limit".into(),
         ));
     }
-    let decoded = DynamicImage::from_decoder(decoder).map_err(invalid)?;
-    Ok(match decoded {
+    // Only a re-encoded preview loses its original orientation metadata.
+    let orientation = if bytes.len() > MAX_MODEL_IMAGE_BYTES {
+        decoder.orientation().map_err(invalid)?
+    } else {
+        image::metadata::Orientation::NoTransforms
+    };
+    Ok((
+        DynamicImage::from_decoder(decoder).map_err(invalid)?,
+        orientation,
+    ))
+}
+
+pub(crate) fn has_transparency(decoded: &DynamicImage) -> bool {
+    match decoded {
         DynamicImage::ImageLumaA8(image) => image.pixels().any(|pixel| pixel[1] != u8::MAX),
         DynamicImage::ImageLumaA16(image) => image.pixels().any(|pixel| pixel[1] != u16::MAX),
         DynamicImage::ImageRgba8(image) => image.pixels().any(|pixel| pixel[3] != u8::MAX),
         DynamicImage::ImageRgba16(image) => image.pixels().any(|pixel| pixel[3] != u16::MAX),
         _ => false,
-    })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

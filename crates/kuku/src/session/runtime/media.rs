@@ -134,10 +134,9 @@ impl Session {
         &self,
         agent: &str,
         turn: u64,
-        mime: ImageMime,
-        bytes: &[u8],
+        view: &crate::tool::builtin::ImageView,
     ) -> Result<ModelImage> {
-        crate::execution::validate_image(bytes, mime)?;
+        let (mime, bytes) = view.encoded();
         self.retain_image(agent, Some(turn), image_digest(agent, bytes), mime, bytes)
             .await
     }

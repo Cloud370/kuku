@@ -90,7 +90,7 @@ kuku 会在写入时再次校验版本。在 CRLF 文件中用 LF 文本匹配�
 
 ### 图片、下载和 Skill
 
-- `view_image` 用普通文件读取权限打开工作区内不超过 1 MiB 的 PNG 或 JPEG。模型须支持图像输入，路由也须能接收工具图片（Chat Completions、Messages 或 DeepSeek Responses）。有些路由只能接收用户附件。每次请求先放入附件，再按从新到旧的顺序选取最多四张不同的工具图片，受剩余字节数限制。如果只收到文件信息，Agent 就无法判断画面内容。
+- `view_image` 用普通文件读取权限打开工作区内的 PNG 或 JPEG，原图最大 32 MiB、33,554,432 像素。1 MiB 以内直接使用原图。更大的图片会生成不超过 1 MiB 的预览，保留透明背景，结果会标出原图和预览的尺寸。原文件不变，会话只保存用于查看的那一份。用 `structured.preview` 判断是否生成了预览。`structured.source` 和 `structured.view` 分别给出原图和查看版本的宽、高、字节数及 MIME 类型。模型须支持图像输入，路由也须能接收工具图片（Chat Completions、Messages 或 DeepSeek Responses）。有些路由只能接收用户附件。每次请求先放入附件，再按从新到旧的顺序选取最多四张不同的工具图片，受剩余字节数限制。如果只收到文件信息，Agent 就无法判断画面内容。
 - `fetch_url` 接受不含用户名和密码、最长 8,192 字节的 HTTP(S) 网址。用 `structured.status` 检查 HTTP 状态码，包括错误响应。把 `structured.output_ref.id` 传给 [`read_output`](#保留的工具输出) 读取正文。正文既不能超过 50 MiB，也要符合可用的[输出配额](sdk.md#限额与用量)（默认每份输出 8 MiB，包含存储开销）。取消后丢弃未完成的下载。
 - `list_skills` 浏览当前 Turn 的 Skill 目录，启用包发现后也包括[包内的 Skill](package-format.md)。`search_skills` 搜索名称、描述、标题和正文。`offset` 表示跳过的条目数，从零开始。列目录时 `limit` 默认 20、最多 50，搜索时默认 10、最多 25。`use_skill` 加载说明并给出目录，若同一版本已加载则只返回确认。读取 [Skill 资料](skill-format.md#skill-资料)仍需要相应的文件工具和权限。
 

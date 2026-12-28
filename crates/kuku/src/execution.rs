@@ -9,7 +9,7 @@ mod receipt;
 pub use receipt::{WorkspaceActionDetails, WorkspaceActionReceipt, WorkspaceActionState};
 
 pub use media::{ImageMarker, InputImage, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES};
-pub(crate) use media::{ImageMime, ModelImage, validate_image};
+pub(crate) use media::{ImageMime, ModelImage, decode_image, has_transparency, validate_image};
 
 pub use file::{FileCommitState, FileMutationFacts, FileMutationKind};
 

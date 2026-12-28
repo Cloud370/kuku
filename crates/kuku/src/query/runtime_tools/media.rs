@@ -24,21 +24,22 @@ pub(super) fn spawn(
     let workspace = pending.workspace.clone();
     tokio::spawn(async move {
         let path = args["path"].as_str().unwrap_or_default().to_owned();
-        let operations = session.workspace_execution_host().operations();
+        let host = session.workspace_execution_host();
         let result = async {
-            let _permit = tokio::select! {
+            let capacity = tokio::select! {
                 biased;
                 _ = stop.notified() => return Err(cancelled()),
-                permit = operations.acquire_owned() => permit.map_err(|err| {
+                permits = host.acquire_image() => permits.map_err(|err| {
                     ToolResultEnvelope::error("workspace capacity unavailable", err.to_string())
                 })?,
             };
             let stopped = Arc::new(AtomicBool::new(false));
             let check = stopped.clone();
             let mut read = tokio::task::spawn_blocking(move || {
+                let _capacity = capacity;
                 read_image(&args, &workspace, &|| check.load(Ordering::Acquire))
             });
-            let (mime, bytes) = tokio::select! {
+            let view = tokio::select! {
                 biased;
                 _ = stop.notified() => {
                     stopped.store(true, Ordering::Release);
@@ -50,16 +51,12 @@ pub(super) fn spawn(
                 })??,
             };
             let image = session
-                .retain_model_image(&agent, turn, mime, &bytes)
+                .retain_model_image(&agent, turn, &view)
                 .await
                 .map_err(|err| {
                     ToolResultEnvelope::error("image could not be retained", err.to_string())
                 })?;
-            let summary = format!("Image {path} ({} bytes, {})", bytes.len(), mime.as_str());
-            let text = format!(
-                "{summary}. For a fresh result missing its image attachment, try a smaller copy."
-            );
-            Ok(ToolResultEnvelope::ok(summary, text, image.model_facts()))
+            Ok(view.result(&path, image))
         }
         .await
         .unwrap_or_else(|result| result);

@@ -59,14 +59,98 @@ impl ToolAuthorizer for Gate {
 
 #[tokio::test]
 async fn authorized_image_replays_from_retained_bytes_after_reopen() {
+    let png = STANDARD.decode(PNG).unwrap();
+    let (facts, bodies) = replay_authorized_image("/workspace-media", &png).await;
+    assert_eq!(facts["preview"], false);
+    let wire_image = format!("data:image/png;base64,{PNG}");
+    for (index, body) in bodies.iter().enumerate() {
+        let output = authorized_output(body);
+        if index < 2 {
+            assert_eq!(
+                output[1],
+                json!({"type":"input_image", "image_url":wire_image})
+            );
+            assert_eq!(1, body.to_string().matches("data:image/").count());
+        } else {
+            assert!(output.is_string());
+        }
+    }
+}
+
+#[tokio::test]
+async fn large_workspace_image_replays_the_same_transparent_preview_after_reopen() {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ExtendedColorType, GenericImageView, ImageEncoder};
+
+    // An uncompressed, translucent PNG crosses 1 MiB without expensive random pixels.
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(
+        &mut png,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(
+        &vec![128; 640 * 420 * 4],
+        640,
+        420,
+        ExtendedColorType::Rgba8,
+    )
+    .unwrap();
+    assert!(png.len() > 1024 * 1024);
+    let (facts, bodies) = replay_authorized_image("/large-workspace-media", &png).await;
+    assert_eq!(facts["kind"], "image_view");
+    assert_eq!(facts["preview"], true);
+    assert_eq!(
+        facts["source"],
+        json!({"width":640, "height":420, "bytes":png.len(), "mime":"image/png"})
+    );
+    let part = &authorized_output(&bodies[0])[1];
+    assert_eq!(part["type"], "input_image");
+    assert_eq!(part, &authorized_output(&bodies[1])[1]);
+    let url = part["image_url"].as_str().unwrap();
+    let bytes = STANDARD
+        .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+        .unwrap();
+    assert!(bytes.len() <= 1024 * 1024);
+    let view = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap();
+    assert_eq!(view.get_pixel(0, 0)[3], 128);
+    assert_eq!(
+        facts["view"],
+        json!({
+            "width": view.width(), "height": view.height(),
+            "bytes": bytes.len(), "mime": "image/png"
+        })
+    );
+    assert_eq!(facts["image"]["output"]["bytes"], bytes.len());
+}
+
+fn authorized_output(body: &Value) -> &Value {
+    let item = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "allowed")
+        .unwrap();
+    &item["output"]
+}
+
+async fn replay_authorized_image(base: &str, png: &[u8]) -> (Value, Vec<Value>) {
     let server = MockServer::start_async().await;
+    let endpoint = format!("{base}/responses");
     let work = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let png = STANDARD.decode(PNG).unwrap();
     std::fs::create_dir(work.path().join("pics")).unwrap();
-    std::fs::write(work.path().join("pics/screenshot.png"), &png).unwrap();
-    std::fs::write(work.path().join("pics/hidden.png"), &png).unwrap();
-    std::fs::write(work.path().join("over.png"), vec![0; 1024 * 1024 + 1]).unwrap();
+    let screenshot = work.path().join("pics/screenshot.png");
+    std::fs::write(&screenshot, png).unwrap();
+    std::fs::write(
+        work.path().join("pics/hidden.png"),
+        STANDARD.decode(PNG).unwrap(),
+    )
+    .unwrap();
+    std::fs::File::create(work.path().join("over.png"))
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
     std::fs::write(work.path().join("text.png"), b"not an image").unwrap();
 
     let tools = tool_response(&[
@@ -78,7 +162,7 @@ async fn authorized_image_replays_from_retained_bytes_after_reopen() {
     let initial = server
         .mock_async(|when, then| {
             when.method(POST)
-                .path(ENDPOINT)
+                .path(endpoint.as_str())
                 .matches(initial_image_request);
             then.status(200)
                 .header("content-type", "text/event-stream")
@@ -86,14 +170,14 @@ async fn authorized_image_replays_from_retained_bytes_after_reopen() {
         })
         .await;
     let finish = server.mock_async(|when, then| {
-        when.method(POST).path(ENDPOINT).matches(continuation);
+        when.method(POST).path(endpoint.as_str()).matches(continuation);
         then.status(200).header("content-type", "text/event-stream").body(concat!(
             "event: response.output_text.delta\ndata: {\"delta\":\"image check complete\"}\n\n",
             "event: response.completed\ndata: {\"response\":{\"id\":\"media-final\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
         ));
     }).await;
 
-    let config = media_config(&server, "/workspace-media");
+    let config = media_config(&server, base);
     let mut options = SessionOptions::new(work.path(), data.path(), config);
     options.authorizer = Arc::new(Gate);
     options.limits.output_retention_secs = 0;
@@ -146,8 +230,14 @@ async fn authorized_image_replays_from_retained_bytes_after_reopen() {
             ("text", "error"),
         ])
     );
+    assert_eq!(
+        super::result_for(&session, "over").1["reason_code"],
+        "resource_limit"
+    );
+    let (_, facts) = super::result_for(&session, "allowed");
     session.close().await.unwrap();
-    std::fs::remove_file(work.path().join("pics/screenshot.png")).unwrap();
+    assert!(std::fs::read(&screenshot).unwrap() == png);
+    std::fs::remove_file(screenshot).unwrap();
 
     options.session_id = Some(id);
     let reopened = Session::open(options).await.unwrap();
@@ -160,26 +250,9 @@ async fn authorized_image_replays_from_retained_bytes_after_reopen() {
     initial.assert_hits_async(1).await;
     finish.assert_hits_async(3).await;
 
-    let bodies = common::take_http_requests(ENDPOINT);
-    let wire_image = format!("data:image/png;base64,{PNG}");
+    let bodies = common::take_http_requests(&endpoint);
     assert_eq!(3, bodies.len());
-    for (index, body) in bodies.iter().enumerate() {
-        let output = body["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["type"] == "function_call_output" && item["call_id"] == "allowed")
-            .unwrap();
-        if index < 2 {
-            assert_eq!(
-                output["output"][1],
-                json!({"type":"input_image", "image_url":wire_image})
-            );
-            assert_eq!(1, body.to_string().matches("data:image/").count());
-        } else {
-            assert!(output["output"].is_string());
-        }
-    }
+    (facts, bodies)
 }
 
 #[tokio::test]

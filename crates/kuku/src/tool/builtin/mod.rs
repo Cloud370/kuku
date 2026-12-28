@@ -26,7 +26,7 @@ pub(crate) use remove_file::{remove_file, remove_file_for_executor};
 pub(crate) use run_command::CommandEvent;
 pub(crate) use search_text::{search_text, search_text_for_executor};
 pub(crate) use stat_file::stat_file;
-pub(crate) use view_image::{read_image, view_image_definition};
+pub(crate) use view_image::{ImageView, read_image, view_image_definition};
 pub(crate) use write_file::{write_file, write_file_for_executor};
 
 pub(crate) fn use_skill_definition() -> crate::tool::ToolDefinition {
