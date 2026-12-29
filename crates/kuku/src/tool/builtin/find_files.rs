@@ -10,7 +10,8 @@ use crate::tool::ToolResultEnvelope;
 use super::common::{
     FileCancellation, FileGlob, FileScope, ReadBy, ScanDeadline, bounded_lines, charge_entry,
     ensure_active, file_read_error, is_default_excluded_dir, is_io_limit, optional_positive_usize,
-    page_footer, plural, relative_path, resolve_path, verify_directory, workspace_path_blocked,
+    page_footer, page_path, path_literal, plural, relative_path, resolve_path, verify_directory,
+    workspace_path_blocked,
 };
 
 const FIND_FILES_MAX_BYTES: usize = 8_000;
@@ -178,27 +179,31 @@ fn render_listing(
         .collect();
     let directory_count = listing.directories;
     let file_count = entry_count - directory_count;
+    let rows = match read_by {
+        ReadBy::Model => paths.iter().map(|path| page_path(path)).collect::<Vec<_>>(),
+        ReadBy::Executor => Vec::new(),
+    };
     let overview = !scan_complete
         || listing.after.is_some()
         || paths.len() == limit
         || entry_count == 0
         || paths.len() < entry_count
-        || listing.first_bytes > FIND_FILES_MAX_BYTES + 1;
-    let visible = match read_by {
+        || bounded_lines(&rows, FIND_FILES_MAX_BYTES).len() < rows.len();
+    let page_count = match read_by {
         ReadBy::Model if overview => {
-            bounded_lines(&paths, FIND_FILES_MAX_BYTES - LISTING_NOTICE_BYTES)
+            bounded_lines(&rows, FIND_FILES_MAX_BYTES - LISTING_NOTICE_BYTES).len()
         }
-        ReadBy::Model => &paths[..],
+        ReadBy::Model => rows.len(),
         ReadBy::Executor => {
             // A single Windows path can exceed the entire preview. Keep the
             // cursor usable and let the script bridge enforce its own byte cap.
             match bounded_lines(&paths, FIND_FILES_MAX_BYTES) {
-                [] if !paths.is_empty() => &paths[..1],
-                page => page,
+                [] if !paths.is_empty() => 1,
+                page => page.len(),
             }
         }
     };
-    let page_count = visible.len();
+    let visible = &paths[..page_count];
     let page_truncated = page_count < listing.remaining;
     let next_after = visible.last().filter(|_| scan_complete && page_truncated);
     let noun = if entry_count == 1 { "entry" } else { "entries" };
@@ -215,7 +220,7 @@ fn render_listing(
         summary.clone()
     } else if !scan_complete {
         let mut text = format!("{summary} Showing {page_count}. List a smaller folder with path.");
-        for path in visible {
+        for path in &rows[..page_count] {
             text.push('\n');
             text.push_str(path);
         }
@@ -223,11 +228,7 @@ fn render_listing(
     } else if overview {
         let hint = if let Some(last) = next_after {
             // The cursor is a copyable JSON string inside an XML notice.
-            let cursor = serde_json::to_string(last)
-                .expect("serialize a path string")
-                .replace('&', "\\u0026")
-                .replace('<', "\\u003c")
-                .replace('>', "\\u003e");
+            let cursor = path_literal(last);
             if cursor.len() <= 128 {
                 format!(" Use after={cursor} to continue, or narrow path or pattern.")
             } else {
@@ -239,14 +240,14 @@ fn render_listing(
         } else {
             " End of results.".to_owned()
         };
-        let mut text = visible.join("\n");
+        let mut text = rows[..page_count].join("\n");
         page_footer(
             &mut text,
             format_args!("{summary} Showing {page_count}.{hint}"),
         );
         text
     } else {
-        visible.join("\n")
+        rows.join("\n")
     };
     let structured = serde_json::json!({
         "kind": "file_list",
@@ -619,6 +620,46 @@ mod tests {
         );
         assert!(result.model_content.contains("debug/"));
         assert!(result.model_content.contains("build.txt"));
+    }
+
+    #[test]
+    fn quoted_page_paths_keep_the_raw_cursor_and_fit_the_rendered_budget() {
+        let paths = (0..60)
+            .map(|id| format!("{id:02}-目录\n{}\u{2028}file", "<".repeat(32)))
+            .collect::<Vec<_>>();
+        let mut seen = Vec::new();
+        let mut after = None::<String>;
+        loop {
+            let mut listing = Listing {
+                limit: 100,
+                after: after
+                    .as_deref()
+                    .map(|path| entry_key(EntryKind::File, path)),
+                ..Listing::default()
+            };
+            for path in &paths {
+                listing.push(path.clone(), EntryKind::File);
+            }
+            let page = render_listing(listing, ".", &Value::Null, None, ReadBy::Model);
+            assert!(page.model_content.len() <= FIND_FILES_MAX_BYTES);
+            let facts = page.structured.unwrap();
+            let (rows, footer) = page.model_content.rsplit_once('\n').unwrap();
+            assert!(footer.starts_with("<kuku_page>"));
+            assert!(!rows.contains(['<', '\u{2028}']));
+            let decoded = rows
+                .lines()
+                .map(|row| serde_json::from_str::<String>(row).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(facts["paths"], serde_json::json!(decoded));
+            seen.extend(decoded);
+            assert!(seen.len() <= paths.len());
+            if facts["has_more"] == false {
+                break;
+            }
+            after = Some(facts["next_after"].as_str().unwrap().to_owned());
+            assert_eq!(after.as_ref(), seen.last());
+        }
+        assert_eq!(seen, paths);
     }
 
     #[test]

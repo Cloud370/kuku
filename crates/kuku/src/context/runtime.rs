@@ -1186,24 +1186,60 @@ struct SnapshotCache {
     // Separate observations may start at the same line but cover different
     // ranges or belong to different branches. The journal ID identifies both.
     entries: BTreeMap<u64, FileSnapshot>,
+    // Losing a page must never make a repeated edit unique. Keep one
+    // conservative byte interval per version, never another copy of text.
+    evicted: BTreeMap<u64, EvictedPages>,
+    untracked_through: Option<u64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EvictedPages {
+    turn: u64,
+    start: u64,
+    end: u64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FileSnapshot {
     accessed: u64,
+    version: Option<u64>,
     event: StoredEvent,
     event_bytes: usize,
 }
 
 impl FileSnapshot {
+    fn version_key(facts: &serde_json::Value) -> Option<u64> {
+        // An empty page or a request beyond EOF showed no possible match.
+        if facts["kind"] == "file_content"
+            && facts["raw_text"] == ""
+            && facts["prefix_end_byte"].is_null()
+        {
+            return None;
+        }
+        let path = facts["canonical_path"].as_str()?;
+        let hash = facts["content_hash"]
+            .as_str()
+            .or_else(|| facts["content_hash_after"].as_str())?;
+        // A collision can only veto an edit, never authorize one.
+        let digest = Sha256::new()
+            .chain_update(path)
+            .chain_update(hash)
+            .finalize();
+        Some(u64::from_le_bytes(digest[..8].try_into().unwrap()))
+    }
+
     fn for_workspace(
         &self,
         cursor: &ContextCursor,
         batch_start: Option<u64>,
+        cache: &SnapshotCache,
     ) -> Option<StoredEvent> {
         let EventPayload::ToolResult {
             turn,
             tool_call_id,
+            ts,
+            conversation,
+            status,
             model_content,
             truncated,
             structured: Some(facts),
@@ -1220,23 +1256,68 @@ impl FileSnapshot {
         let visible = result.is_some_and(|result| {
             write || (result.model_content == *model_content && result.truncated == *truncated)
         });
+        if !visible && result.is_some() {
+            // A shortened page can still show a second occurrence. Its byte
+            // bounds can veto an ambiguous edit but cannot authorize one.
+            // Avoid cloning the omitted text into each workspace operation.
+            return Some(StoredEvent {
+                id: self.event.id,
+                payload: EventPayload::ToolResult {
+                    turn: *turn,
+                    ts: ts.clone(),
+                    conversation: conversation.clone(),
+                    tool_call_id: tool_call_id.clone(),
+                    status: status.clone(),
+                    summary: String::new(),
+                    model_content: String::new(),
+                    truncated: true,
+                    structured: Some(serde_json::json!({
+                        "kind":"file_content", "read_by":"model", "context_visible":false,
+                        "canonical_path":facts["canonical_path"], "content_hash":facts["content_hash"],
+                        "start_byte":facts["start_byte"],
+                        "end_byte":facts.get("prefix_end_byte").unwrap_or(&facts["end_byte"]),
+                    })),
+                },
+            });
+        }
         if !visible && (write || batch_start.is_none_or(|start| self.event.id <= start)) {
             return None;
         }
         let mut event = self.event.clone();
-        if visible
-            && let EventPayload::ToolResult {
-                structured: Some(facts),
-                ..
-            } = &mut event.payload
+        if let EventPayload::ToolResult {
+            structured: Some(facts),
+            ..
+        } = &mut event.payload
         {
-            facts["context_visible"] = true.into();
+            if visible {
+                facts["context_visible"] = true.into();
+            }
+            if !write && let Some(range) = cache.evicted_range(self, cursor) {
+                facts["context_evicted"] = serde_json::json!(range);
+            }
         }
         Some(event)
     }
 }
 
 impl SnapshotCache {
+    fn evicted_range(&self, snapshot: &FileSnapshot, cursor: &ContextCursor) -> Option<[u64; 2]> {
+        let key = snapshot.version?;
+        // A successor can retain results from before its segment ID. Use
+        // the oldest prepared result Turn, or just the current native batch.
+        let first = cursor
+            .prepared_results
+            .first()
+            .map(|&index| cursor.admitted[index].turn)
+            .or(cursor.latest_turn)
+            .unwrap_or_default();
+        if self.untracked_through.is_some_and(|turn| turn >= first) {
+            return Some([0, u64::MAX]);
+        }
+        let pages = self.evicted.get(&key)?;
+        (pages.turn >= first).then_some([pages.start, pages.end])
+    }
+
     fn observe_result(&mut self, event: &mut StoredEvent, native_read: bool) -> Result<bool> {
         let EventPayload::ToolResult {
             status,
@@ -1266,7 +1347,9 @@ impl SnapshotCache {
             }
             // Only the private copy handed to a workspace tool may attest
             // visibility. Never trust this field on an incoming result.
-            value.as_object_mut().unwrap().remove("context_visible");
+            let object = value.as_object_mut().unwrap();
+            object.remove("context_visible");
+            object.remove("context_evicted");
         } else if let Some((path, hash)) = super::replay::supplied_file_version(value) {
             *value = serde_json::json!({
                 "kind": "file_write", "canonical_path": path, "content_hash_after": hash,
@@ -1277,11 +1360,13 @@ impl SnapshotCache {
         } else {
             return Ok(false);
         }
-        let marker_bytes = r#","context_visible":true"#.len();
+        let version = FileSnapshot::version_key(value);
+        let marker_bytes = r#","context_visible":true,"context_evicted":[,]"#.len() + 40;
         self.entries.insert(
             event.id,
             FileSnapshot {
                 accessed: event.id,
+                version,
                 event_bytes: serde_json::to_vec(event)?.len() + marker_bytes,
                 event: event.clone(),
             },
@@ -1300,8 +1385,43 @@ impl SnapshotCache {
         else {
             return false;
         };
-        self.entries.remove(&key);
+        let snapshot = self.entries.remove(&key).unwrap();
+        if let Some(version) = snapshot.version
+            && let EventPayload::ToolResult {
+                turn,
+                structured: Some(facts),
+                ..
+            } = snapshot.event.payload
+        {
+            // A supplied full write has no page bounds and covers the file.
+            let start = facts["start_byte"].as_u64().unwrap_or(0);
+            let end = facts["prefix_end_byte"]
+                .as_u64()
+                .or_else(|| facts["end_byte"].as_u64())
+                .unwrap_or(u64::MAX);
+            let pages = self
+                .evicted
+                .entry(version)
+                .or_insert(EvictedPages { turn, start, end });
+            pages.turn = pages.turn.max(turn);
+            pages.start = pages.start.min(start);
+            pages.end = pages.end.max(end);
+            self.bound_evictions(MAX_CACHED_FILE_SNAPSHOTS);
+        }
         true
+    }
+
+    fn bound_evictions(&mut self, limit: usize) {
+        // When even the keys do not fit, keep one conservative Turn boundary.
+        while self.evicted.len() > limit {
+            let (&version, pages) = self
+                .evicted
+                .iter()
+                .min_by_key(|(_, pages)| pages.turn)
+                .unwrap();
+            self.untracked_through = self.untracked_through.max(Some(pages.turn));
+            self.evicted.remove(&version);
+        }
     }
 }
 

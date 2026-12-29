@@ -251,6 +251,23 @@ fn exact_edit_checks_all_visible_pages_of_the_current_version_before_disambiguat
     assert!(ambiguous.model_content.contains("not unique"));
     assert_eq!(original, std::fs::read_to_string(&path).unwrap());
 
+    // A shortened page may hide part of the first match. It must neither
+    // select that match on its own nor make the other one look unique.
+    let mut clipped = read(2, 3, 1);
+    let crate::event::EventPayload::ToolResult {
+        structured: Some(facts),
+        ..
+    } = &mut clipped.payload
+    else {
+        unreachable!()
+    };
+    facts["context_visible"] = false.into();
+    let mut uncertain = vec![read(1, 1, 2), clipped];
+    assert_eq!("error", edit_file(&args, dir.path(), &uncertain).status);
+    uncertain.push(read(3, 4, 3));
+    assert_eq!("error", edit_file(&args, dir.path(), &uncertain).status);
+    assert_eq!(original, std::fs::read_to_string(&path).unwrap());
+
     // Neither a gap nor a page from another version can complete a match.
     let gap = [read(1, 1, 2), read(2, 4, 1)];
     assert_eq!("error", edit_file(&args, dir.path(), &gap).status);
@@ -265,6 +282,61 @@ fn exact_edit_checks_all_visible_pages_of_the_current_version_before_disambiguat
     assert_eq!("ok", edit_file(&args, dir.path(), &first).status);
     assert_eq!(
         original.replacen("retry=3", "retry=10", 1),
+        std::fs::read_to_string(path).unwrap()
+    );
+}
+
+#[test]
+fn oversized_line_prefix_can_veto_but_never_locate_a_duplicate_edit() {
+    let dir = workspace();
+    let path = dir.path().join("README.md");
+    let source = format!("same hidden\nsame{}hidden\n", "界".repeat(14_000));
+    std::fs::write(&path, &source).unwrap();
+    let read = |line| {
+        let result = crate::tool::builtin::read_file(
+            &serde_json::json!({"path":"README.md","start_line":line,"limit":1}),
+            FileScope::Unprepared(dir.path()),
+            &crate::conversation::address::ConversationAddress::MAIN,
+            &[],
+            line,
+            &crate::RuntimeLimits::default(),
+            &|| false,
+        );
+        let mut facts = result.structured.unwrap();
+        if line == 2 {
+            let prefix = result
+                .model_content
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("2\t")
+                .unwrap();
+            assert!(prefix.starts_with("same界"));
+            assert_eq!(facts["start_byte"], facts["end_byte"]);
+            assert_eq!(
+                facts["prefix_end_byte"],
+                "same hidden\n".len() + prefix.len()
+            );
+            assert_eq!(facts["raw_text"], "");
+        }
+        facts["context_visible"] = true.into();
+        stored_read_event(line, &result.model_content, facts)
+    };
+    let pages = [read(1), read(2)];
+    let edit = |old_text: &str, events: &[StoredEvent]| {
+        edit_file(
+            &serde_json::json!({"path":"README.md","old_text":old_text,"new_text":"changed"}),
+            dir.path(),
+            events,
+        )
+    };
+    assert_eq!("error", edit("same", &pages[1..]).status);
+    assert_eq!("error", edit("same", &pages).status);
+    assert_eq!(source, std::fs::read_to_string(&path).unwrap());
+    // The unshown suffix cannot make an otherwise located match ambiguous.
+    assert_eq!("ok", edit("hidden", &pages).status);
+    assert_eq!(
+        source.replacen("hidden", "changed", 1),
         std::fs::read_to_string(path).unwrap()
     );
 }

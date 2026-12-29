@@ -132,6 +132,22 @@ fn read_file_impl(
     view.truncated |= view.line_count < requested;
     let is_full_file_snapshot =
         request.start_line == 1 && view.line_count == view.total_lines && !view.truncated;
+    if matches!(read_by, ReadBy::Executor) && view.truncated && view.line_count == 0 {
+        let mut message = format!(
+            "Line {} exceeds the {max_bytes}-byte page limit. Use tools.read_file({{path, stream:true}}) for lines within the .lines() limit.",
+            request.start_line
+        );
+        if request.start_line < view.total_lines {
+            message.push_str(&format!(
+                " To skip this line, use start_line={}.",
+                request.start_line + 1
+            ));
+        }
+        return (
+            ToolResultEnvelope::error("file line exceeds the script page limit", message),
+            None,
+        );
+    }
     if matches!(read_by, ReadBy::Executor)
         && !is_full_file_snapshot
         && args.get("start_line").is_none()
@@ -239,6 +255,10 @@ fn read_file_impl(
     });
     if let Some((_, _, event_id)) = model_history {
         structured["read_event_id"] = event_id.into();
+    }
+    if view.prefix_bytes != 0 {
+        // The prefix can expose another match, but is never a complete line.
+        structured["prefix_end_byte"] = (view.start_byte + view.prefix_bytes).into();
     }
     structured["raw_text"] = view.raw_text.into();
     let summary = if let Some((event_id, end_line)) = prior.zip(end_line) {
@@ -701,9 +721,9 @@ mod tests {
         let WriteSnapshotLookup::Found(snapshot) = evidence.find(&canonical, false, &hash) else {
             panic!("expected the visible page");
         };
-        assert_eq!(snapshot.visible_matches(&source, "界").count(), 80);
+        assert_eq!(snapshot.edit_matches(&source, "界").count(), 80);
         for old in ["middle", "last"] {
-            assert!(snapshot.visible_matches(&source, old).next().is_none());
+            assert!(snapshot.edit_matches(&source, old).next().is_none());
         }
         assert!(matches!(
             evidence.find(&canonical, true, &hash),

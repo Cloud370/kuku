@@ -358,6 +358,37 @@ return {total,streamed};
 }
 
 #[tokio::test]
+async fn script_oversized_line_fails_instead_of_ending_pagination() {
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("data.txt"), "12345678\nend\n").unwrap();
+    let mut options = options(
+        &work,
+        &data,
+        r#"
+const path = "data.txt";
+try {
+    await tools.read_file({path, start_line:1});
+    throw new Error("expected an oversized line error");
+} catch (error) {
+    if (error.status !== "error" || !error.message.includes("stream:true") ||
+        !error.message.includes("start_line=2")) throw error;
+}
+const rest = await tools.read_file({path, start_line:2});
+const lines = [];
+for await (const line of (await tools.read_file({path, stream:true})).lines()) lines.push(line);
+return [rest.raw_text, rest.has_more, lines];
+"#,
+    );
+    options.limits.workspace_script.file_bytes = 6;
+    let session = start(options).await;
+    let facts = until(|| script_facts(&session)).await;
+    assert_eq!(json!(["end\n", false, ["12345678", "end"]]), facts.value);
+    assert_eq!(WorkspaceScriptActionStatus::Error, facts.actions[0].status);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn script_streams_large_files_without_retaining_text_or_granting_edit_evidence() {
     let work = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -1681,6 +1712,49 @@ async fn native_writer_evidence_checks_the_actor_and_current_digest() {
         std::fs::read_to_string(work.path().join("owned.txt")).unwrap()
     );
     session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shortening_a_numbered_page_cannot_make_a_duplicate_edit_unique() {
+    let source = format!("same\nsame\n{}", "x".repeat(990));
+    for budget in [2048, 1024] {
+        let work = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let path = work.path().join("owned.txt");
+        std::fs::write(&path, &source).unwrap();
+        let (requests, mut received) = mpsc::unbounded_channel();
+        let mut options = SessionOptions::new(work.path(), data.path(), common::test_config());
+        options.limits.max_batch_evidence_bytes = budget;
+        options.model_adapter = Some(Arc::new(FileToolModel {
+            requests: Some(requests),
+            ..FileToolModel::new([
+                vec![(
+                    "first",
+                    "read_file",
+                    json!({"path":"owned.txt","start_line":1,"limit":1}),
+                )],
+                vec![(
+                    "second",
+                    "read_file",
+                    json!({"path":"owned.txt","start_line":2,"limit":2}),
+                )],
+                vec![edit_owned("edit", "same", "changed")],
+                vec![],
+            ])
+        }));
+        let session = start(options).await;
+        completed_turns(&session, 1).await;
+        let _initial = received.try_recv().unwrap();
+        let _after_first = received.try_recv().unwrap();
+        let request = received.try_recv().unwrap();
+        assert!(admitted_output(&request, "first").starts_with("1\tsame\n"));
+        let second = admitted_output(&request, "second");
+        assert!(second.starts_with("2\tsame\n"));
+        assert_eq!(budget == 1024, second.contains("Batch preview truncated"));
+        assert_eq!("error", result_for(&session, "edit").0);
+        assert_eq!(source, std::fs::read_to_string(path).unwrap());
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

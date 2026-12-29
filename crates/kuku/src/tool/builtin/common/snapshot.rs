@@ -54,25 +54,48 @@ pub(crate) struct WriteSnapshot {
     coverage: ReadCoverage,
 }
 
+pub(crate) enum EditMatch {
+    Visible(usize),
+    Uncertain,
+}
+
 impl WriteSnapshot {
-    pub(crate) fn visible_matches<'a>(
+    pub(crate) fn edit_matches<'a>(
         &self,
         content: &'a str,
         text: &'a str,
-    ) -> impl Iterator<Item = usize> + 'a {
-        let ranges = match &self.coverage {
-            ReadCoverage::Full => None,
-            ReadCoverage::Ranges(spans) => Some(merged_ranges(
-                spans.iter().filter_map(|span| span.bytes(content)),
-            )),
+    ) -> impl Iterator<Item = EditMatch> + 'a {
+        let (visible, possible) = match &self.coverage {
+            ReadCoverage::Full => (None, None),
+            ReadCoverage::Ranges(spans) => {
+                let visible = merged_ranges(spans.iter().filter_map(|span| match span {
+                    ObservedSpan::Clipped(_) => None,
+                    _ => span.bytes(content),
+                }));
+                // Include adjacent pages so a match straddling a cut is
+                // ambiguous too. Only exact reads can select an occurrence.
+                let possible = spans
+                    .iter()
+                    .any(|span| matches!(span, ObservedSpan::Clipped(_)))
+                    .then(|| merged_ranges(spans.iter().filter_map(|span| span.bytes(content))));
+                (Some(visible), possible)
+            }
         };
-        text_matches(content, text, true).filter(move |offset| {
-            ranges.as_ref().is_none_or(|ranges| {
-                let index = ranges.partition_point(|range| range.end <= *offset);
-                ranges.get(index).is_some_and(|range| {
-                    *offset >= range.start && *offset + text.len() <= range.end
-                })
-            })
+        text_matches(content, text, true).filter_map(move |offset| {
+            let contains = |ranges: &[Range<usize>]| {
+                let index = ranges.partition_point(|range| range.end <= offset);
+                ranges
+                    .get(index)
+                    .is_some_and(|range| offset >= range.start && offset + text.len() <= range.end)
+            };
+            if visible.as_deref().is_none_or(contains) {
+                Some(EditMatch::Visible(offset))
+            } else {
+                possible
+                    .as_deref()
+                    .is_some_and(contains)
+                    .then_some(EditMatch::Uncertain)
+            }
         })
     }
 }
@@ -84,13 +107,14 @@ enum ReadCoverage {
 
 enum ObservedSpan {
     Bytes(Range<usize>),
+    Clipped(Range<usize>),
     Lines { start: usize, len: usize },
 }
 
 impl ObservedSpan {
     fn bytes(&self, content: &str) -> Option<Range<usize>> {
         match self {
-            Self::Bytes(range) => Some(range.clone()),
+            Self::Bytes(range) | Self::Clipped(range) => Some(range.clone()),
             Self::Lines { start, len } => {
                 let lines = content.split_inclusive('\n');
                 let prefix: usize = lines.take(start.checked_sub(1)?).map(str::len).sum();
@@ -354,6 +378,13 @@ fn model_page_bytes(structured: &Value) -> Option<(Range<usize>, usize)> {
 }
 
 fn model_coverage(structured: &Value, require_full: bool) -> Option<ReadCoverage> {
+    let prefix = structured["prefix_end_byte"].as_u64();
+    if structured["context_visible"] == false || prefix.is_some() {
+        let start = usize::try_from(structured["start_byte"].as_u64()?).ok()?;
+        let end = usize::try_from(prefix.or_else(|| structured["end_byte"].as_u64())?).ok()?;
+        return (!require_full && start < end)
+            .then(|| ReadCoverage::Ranges(vec![ObservedSpan::Clipped(start..end)]));
+    }
     if structured["is_full_file_snapshot"] == true {
         return Some(ReadCoverage::Full);
     }
@@ -373,7 +404,13 @@ fn model_coverage(structured: &Value, require_full: bool) -> Option<ReadCoverage
             len: raw.len(),
         },
     };
-    Some(ReadCoverage::Ranges(vec![span]))
+    let mut spans = vec![span];
+    if let Some(evicted) = structured["context_evicted"].as_array() {
+        let start = usize::try_from(evicted.first()?.as_u64()?).ok()?;
+        let end = usize::try_from(evicted.get(1)?.as_u64()?).unwrap_or(usize::MAX);
+        spans.push(ObservedSpan::Clipped(start..end));
+    }
+    Some(ReadCoverage::Ranges(spans))
 }
 
 fn find_executor_snapshot(

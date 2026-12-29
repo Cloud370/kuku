@@ -10,8 +10,8 @@ use crate::execution::{FileCommitState, FileMutationFacts, FileMutationKind};
 use crate::tool::ToolResultEnvelope;
 
 use super::common::{
-    ExecutorObservation, FileCancellation, FileScope, IoLimit, ResolvedPath, WriteEvidence,
-    WriteSnapshotLookup, append_text, content_hash, ensure_active, expected_version,
+    EditMatch, ExecutorObservation, FileCancellation, FileScope, IoLimit, ResolvedPath,
+    WriteEvidence, WriteSnapshotLookup, append_text, content_hash, ensure_active, expected_version,
     file_read_error, mutation_preview, plural, publish_file, read_file_as_utf8_bounded,
     require_version, resolve_path, snapshot_stale_error, text_matches,
 };
@@ -252,7 +252,10 @@ fn select_unique_replacement<'a>(
     let mut visible = None;
     for candidate in candidates {
         let text = &candidate.old_text;
-        for offset in snapshot.visible_matches(content, text).take(2) {
+        for hit in snapshot.edit_matches(content, text).take(2) {
+            let EditMatch::Visible(offset) = hit else {
+                return Err(ambiguous());
+            };
             if visible.replace(replacement(offset, candidate)).is_some() {
                 return Err(ambiguous());
             }

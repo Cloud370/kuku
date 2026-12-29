@@ -20,11 +20,11 @@ pub(crate) use file_io::{
     remove_observed_file, valid_utf8_prefix, write_atomically,
 };
 pub(crate) use file_io::{Publication, WorkspaceCommitError};
-pub(crate) use snapshot::{ExecutorObservation, ExecutorObservationSource};
 pub(super) use snapshot::{
-    WriteEvidence, WriteSnapshotLookup, expected_version, find_covering_read, require_version,
-    snapshot_stale_error, text_matches,
+    EditMatch, WriteEvidence, WriteSnapshotLookup, expected_version, find_covering_read,
+    require_version, snapshot_stale_error, text_matches,
 };
+pub(crate) use snapshot::{ExecutorObservation, ExecutorObservationSource};
 
 pub(super) struct ResolvedPath {
     pub(super) workspace: PathBuf,
@@ -48,6 +48,27 @@ pub(super) fn page_footer(text: &mut String, notice: impl std::fmt::Display) {
         text.push('\n');
     }
     let _ = write!(text, "<kuku_page>{notice}</kuku_page>");
+}
+
+// Keep a path on one row and distinguish literal names from page notices.
+// Quoted paths are JSON strings. Cursors and structured rows keep the raw name.
+pub(super) fn page_path(path: &str) -> Cow<'_, str> {
+    if path.starts_with('"') || path.contains(['<', '\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        Cow::Owned(path_literal(path))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+pub(super) fn path_literal(path: &str) -> String {
+    serde_json::to_string(path)
+        .expect("serialize a path string")
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{85}', "\\u0085")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 #[derive(Clone, Copy)]
@@ -472,13 +493,13 @@ pub(super) fn relative_path(path: &Path, workspace: &Path) -> String {
 
 // ---------- String helpers ----------
 
-pub(super) fn bounded_lines(lines: &[String], max_bytes: usize) -> &[String] {
+pub(super) fn bounded_lines<T: AsRef<str>>(lines: &[T], max_bytes: usize) -> &[T] {
     let mut bytes = 0;
     let count = lines
         .iter()
         .enumerate()
         .take_while(|(index, line)| {
-            bytes += line.len() + usize::from(*index != 0);
+            bytes += line.as_ref().len() + usize::from(*index != 0);
             bytes <= max_bytes
         })
         .count();
@@ -659,7 +680,10 @@ mod tests {
             return None;
         };
         if snapshot.content_hash != hash
-            || snapshot.visible_matches(&content, text).next().is_none()
+            || !matches!(
+                snapshot.edit_matches(&content, text).next(),
+                Some(EditMatch::Visible(_))
+            )
         {
             return None;
         }

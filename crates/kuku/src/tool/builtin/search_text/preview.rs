@@ -2,7 +2,9 @@ use std::fmt::Write;
 use std::io;
 use std::path::Path;
 
-use super::{FileSearch, SEARCH_MATCH_BYTES, SearchMatch, line_row_bytes, trim_search_line};
+use super::{
+    FileSearch, SEARCH_MATCH_BYTES, SearchMatch, line_row_bytes, page_path, trim_search_line,
+};
 use crate::tool::builtin::common::{StableFile, WorkspaceFiles, is_cancellation};
 
 struct ContextRow {
@@ -134,11 +136,23 @@ impl ContextPreview {
         for index in 0..=primary.len() {
             while context.peek().is_some_and(|row| row.before_match == index) {
                 let line = context.next().expect("peeked context row").line;
-                let _ = writeln!(text, "{}:{}- {}", line.path, line.line_number, line.line);
+                let _ = writeln!(
+                    text,
+                    "{}:{}- {}",
+                    page_path(&line.path),
+                    line.line_number,
+                    line.line
+                );
                 visible.push(line);
             }
             if let Some(hit) = primary.get(index) {
-                let _ = writeln!(text, "{}:{}: {}", hit.path, hit.line_number, hit.line);
+                let _ = writeln!(
+                    text,
+                    "{}:{}: {}",
+                    page_path(&hit.path),
+                    hit.line_number,
+                    hit.line
+                );
             }
         }
         text.pop();

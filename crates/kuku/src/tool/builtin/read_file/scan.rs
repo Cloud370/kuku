@@ -82,6 +82,7 @@ pub(super) struct ReadView {
     pub(super) raw_text: String,
     pub(super) model_content: String,
     pub(super) end_sample: String,
+    pub(super) prefix_bytes: usize,
     pub(super) start_byte: usize,
     pub(super) size_bytes: usize,
     pub(super) line_count: usize,
@@ -200,6 +201,7 @@ impl ViewBuilder {
                 raw_text: String::new(),
                 model_content: String::new(),
                 end_sample: String::new(),
+                prefix_bytes: 0,
                 start_byte: 0,
                 size_bytes: 0,
                 line_count: 0,
@@ -280,6 +282,7 @@ impl ViewBuilder {
         let bytes = &self.line[..self.line.len().min(max_prefix)];
         let prefix = &bytes[..valid_utf8_prefix(bytes)?];
         let line = std::str::from_utf8(prefix).map_err(|_| invalid_utf8())?;
+        self.view.prefix_bytes = prefix.len();
         let _ = write!(self.view.model_content, "{number}\t{line}");
         Ok(())
     }

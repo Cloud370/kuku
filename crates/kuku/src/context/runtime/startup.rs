@@ -362,7 +362,7 @@ impl AgentStartup {
             .snapshots
             .entries
             .values()
-            .filter_map(|snapshot| snapshot.for_workspace(cursor, batch_start))
+            .filter_map(|snapshot| snapshot.for_workspace(cursor, batch_start, &self.snapshots))
             .collect::<Vec<_>>();
         if let Some(denied) = self.current.iter().rev().find(|event| {
             matches!(&event.payload, EventPayload::PermissionDeny { tool_call_id, .. } if tool_call_id == call_id)
@@ -473,7 +473,10 @@ fn trim_snapshot_cache(
             })
             .sum();
         let snapshot_bytes = json_array_bytes(snapshots.entries.len(), entry_bytes);
-        if json_array_bytes(3, other_bytes + snapshot_bytes) <= budget {
+        let selected = json_array_bytes(3, other_bytes + snapshot_bytes);
+        if selected <= budget {
+            // Version key, Turn and two byte positions with JSON delimiters.
+            snapshots.bound_evictions((budget - selected) / 112);
             return Ok(());
         }
         if !fits_without_snapshots(other_bytes, budget) || !snapshots.remove_oldest() {
@@ -694,6 +697,109 @@ mod tests {
     }
 
     #[test]
+    fn evicted_pages_cannot_make_a_duplicate_edit_unique() {
+        use crate::context::runtime::{
+            AdmittedMessage, ContextCursor, MAX_CACHED_FILE_SNAPSHOTS, MessageOrigin,
+        };
+        use crate::context::{CanonicalMessage, MessageBlock, ToolResult};
+        use crate::conversation::address::ConversationAddress;
+        use crate::tool::builtin::common::FileScope;
+        use crate::tool::builtin::test_helpers::stored_read_event;
+        use crate::tool::builtin::{edit_file, read_file};
+
+        for (count, first_line) in [(3, 1), (3, 2), (MAX_CACHED_FILE_SNAPSHOTS + 1, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let scope = FileScope::Unprepared(dir.path());
+            let owner = &ConversationAddress::MAIN;
+            let original = "same\nsame\n";
+            for path in ["a.txt", "b.txt"] {
+                std::fs::write(dir.path().join(path), original).unwrap();
+            }
+            let mut startup = super::AgentStartup::new(1024 * 1024);
+            let mut admitted = Vec::new();
+            for index in 0..count {
+                let id = index as u64 + 1;
+                let file = if index + 1 == count { "b.txt" } else { "a.txt" };
+                let line = if index == 0 { first_line } else { 2 };
+                let read = read_file(
+                    &json!({"path":file,"start_line":line,"limit":1,"reread":true}),
+                    scope,
+                    owner,
+                    &[],
+                    id,
+                    &crate::RuntimeLimits::default(),
+                    &|| false,
+                );
+                assert_eq!("ok", read.status);
+                let mut event =
+                    stored_read_event(id, &read.model_content, read.structured.unwrap());
+                startup.snapshots.observe_result(&mut event, true).unwrap();
+                admitted.push(AdmittedMessage {
+                    turn: 1,
+                    origin: MessageOrigin::ToolResults,
+                    instructions: None,
+                    admitted_at: id,
+                    message: CanonicalMessage::user(vec![MessageBlock::ToolResult(ToolResult {
+                        tool_call_id: format!("tool_{id}"),
+                        status: read.status,
+                        summary: read.summary,
+                        model_content: read.model_content,
+                        structured: None,
+                        truncated: read.truncated,
+                    })]),
+                });
+            }
+            if count == 3 {
+                // Fit two pages and their selection metadata, but not a third.
+                startup.budget = startup.snapshots.entries[&3].event_bytes * 2 + 256;
+            }
+            let mut cursor = ContextCursor {
+                admitted: admitted.into(),
+                ..ContextCursor::default()
+            };
+            cursor.index_prepared_results(true);
+            let events = startup.workspace_events(dir.path(), &cursor, "").unwrap();
+            assert_eq!(count - 1, events.len());
+            assert_eq!(2, events[0].id);
+            let mut restored: super::AgentStartup =
+                serde_json::from_slice(&serde_json::to_vec(&startup).unwrap()).unwrap();
+            assert_eq!(
+                events,
+                restored.workspace_events(dir.path(), &cursor, "").unwrap()
+            );
+            let edit = |path| {
+                edit_file(
+                    &json!({"path":path,"old_text":"same","new_text":"changed"}),
+                    scope,
+                    owner,
+                    &events,
+                    crate::WorkspaceIoLimits::default().text_bytes,
+                    &|| false,
+                )
+            };
+            if first_line == 1 {
+                assert_eq!("error", edit("a.txt").status);
+                assert_eq!(
+                    original,
+                    std::fs::read_to_string(dir.path().join("a.txt")).unwrap()
+                );
+            } else {
+                // Rereading the same page still locates just the second occurrence.
+                assert_eq!("ok", edit("a.txt").status);
+                assert_eq!(
+                    "same\nchanged\n",
+                    std::fs::read_to_string(dir.path().join("a.txt")).unwrap()
+                );
+            }
+            assert_eq!("ok", edit("b.txt").status);
+            assert_eq!(
+                "same\nchanged\n",
+                std::fs::read_to_string(dir.path().join("b.txt")).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_budget_matches_the_encoded_selection_at_the_eviction_boundary() {
         let event = StoredEvent {
             id: 99,
@@ -712,6 +818,7 @@ mod tests {
             event.id,
             FileSnapshot {
                 accessed,
+                version: None,
                 event_bytes: serde_json::to_vec(&event).unwrap().len(),
                 event,
             },
