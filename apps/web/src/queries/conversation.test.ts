@@ -1,11 +1,22 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Entry, Observation, Snapshot, Target } from "@/api/sessions";
+import type { Entry, Observation, PendingApproval, Snapshot, Target } from "@/api/sessions";
 import { useConversation } from "./conversation";
 
 const target: Target = { workspace: "/workspace", session: "s1", agent: "main" };
 const reviewer = { ...target, agent: "reviewer" };
 const encoder = new TextEncoder();
+const approval: PendingApproval = {
+  request: {
+    id: "script:reviewer:1:call:1",
+    conversation: "reviewer",
+    tool: "write_file",
+    risk: "write",
+    summary: "Write report",
+  },
+  job_id: "job-1",
+  blocks_turn: false,
+};
 
 function snapshot(selected: Target, cursor: number): Snapshot {
   return {
@@ -68,11 +79,14 @@ describe("observation lifetime", () => {
   it("starts at the snapshot boundary, reconnects after the last global cursor, and pages backward", async () => {
     const after: string[] = [];
     const before: string[] = [];
+    let approvalReads = 0;
     const first = committed(message(9, "main", "New committed text"));
     const other = committed(message(10, "reviewer", "Another agent"));
     const next = committed(message(11, "main", "After reconnect"));
     const fetchMock = vi.fn((path: string, init?: RequestInit) => {
       const url = new URL(path, location.origin);
+      if (url.pathname.endsWith("/permissions"))
+        return Promise.resolve(Response.json({ ok: true, approvals: ++approvalReads === 1 ? [] : [approval] }));
       if (url.pathname.endsWith("/snapshot"))
         return Promise.resolve(Response.json(snapshot(target, 8)));
       if (url.pathname.endsWith("/history")) {
@@ -101,6 +115,7 @@ describe("observation lifetime", () => {
         expect(result.current.view.entries.map(({ id }) => id)).toEqual([7, 9, 11]);
       });
       expect(after).toEqual(["8", "10"]);
+      await waitFor(() => { expect(result.current.view.approvals).toEqual([approval]); });
       const preserveScroll = vi.fn();
       result.current.loadOlder(preserveScroll);
       await waitFor(() => {
@@ -108,6 +123,41 @@ describe("observation lifetime", () => {
       });
       expect(before).toEqual(["9", "7"]);
       expect(preserveScroll).toHaveBeenCalledOnce();
+    } finally {
+      unmount();
+    }
+  });
+
+  it("discards a stale approval read after another client answers a peer's script", async () => {
+    let finish!: (response: Response) => void;
+    const stale = new Promise<Response>((resolve) => { finish = resolve; });
+    let reads = 0;
+    vi.stubGlobal("fetch", (path: string, init?: RequestInit) => {
+      const url = new URL(path, location.origin);
+      if (url.pathname.endsWith("/permissions"))
+        return ++reads === 1 ? stale : Response.json({ ok: true, approvals: [] });
+      if (url.pathname.endsWith("/snapshot")) return Response.json(snapshot(target, 8));
+      if (url.pathname.endsWith("/history")) return Response.json({ entries: [], next_before: null });
+      return observations([
+        { type: "committed", id: 9, agent: reviewer.agent, kind: "runtime.operation",
+          operation: "script_permission_replied", state_changed: true },
+        committed(message(10, "main", "After the decision")),
+      ], init?.signal);
+    });
+    const seen: string[] = [];
+    const { result, unmount } = renderHook(() => {
+      const { view } = useConversation(target);
+      seen.push(...view.approvals.map(({ request }) => request.id));
+      return view;
+    });
+    try {
+      await waitFor(() => { expect(result.current.entries.at(-1)?.id).toBe(10); });
+      await act(async () => {
+        finish(Response.json({ ok: true, approvals: [approval] }));
+        await stale;
+      });
+      await waitFor(() => { expect(reads).toBe(2); });
+      expect(seen).toEqual([]);
     } finally {
       unmount();
     }
@@ -135,6 +185,7 @@ describe("observation lifetime", () => {
       });
       vi.stubGlobal("fetch", (path: string, init?: RequestInit) => {
         const url = new URL(path, location.origin);
+        if (url.pathname.endsWith("/permissions")) return Response.json({ ok: true, approvals: [] });
         if (url.pathname.endsWith("/snapshot")) return Response.json(snapshot(target, cursor));
         if (url.pathname.endsWith("/history")) {
           const boundary = Number(url.searchParams.get("before"));
@@ -210,6 +261,8 @@ describe("observation lifetime", () => {
     let oldSignal: AbortSignal | null | undefined;
     const fetchMock = vi.fn((path: string, init?: RequestInit) => {
       const url = new URL(path, location.origin);
+      if (url.pathname.endsWith("/permissions"))
+        return Promise.resolve(Response.json({ ok: true, approvals: [] }));
       const selected = url.searchParams.get("agent") === reviewer.agent ? reviewer : target;
       if (url.pathname.endsWith("/snapshot"))
         return Promise.resolve(Response.json(snapshot(selected, 8)));

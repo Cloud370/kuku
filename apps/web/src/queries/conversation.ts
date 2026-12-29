@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, errorMessage } from "@/api/client";
-import { fetchHistory, fetchSnapshot, observe } from "@/api/sessions";
-import type { Target } from "@/api/sessions";
+import { fetchApprovals, fetchHistory, fetchSnapshot, observe } from "@/api/sessions";
+import type { PendingApproval, Target } from "@/api/sessions";
 import {
   applyObservation,
   applySnapshot,
@@ -26,7 +26,7 @@ function paused(ms: number, signal: AbortSignal): Promise<void> {
 export function useConversation(target: Target | undefined) {
   const [view, setView] = useState(emptyConversation);
   const [attempt, setAttempt] = useState(0);
-  const actions = useRef<{ loadOlder: LoadOlder; refresh: () => void } | null>(null);
+  const actions = useRef<{ loadOlder: LoadOlder; refresh: () => void; refreshApprovals: () => void } | null>(null);
 
   useEffect(() => {
     if (!target) return;
@@ -38,6 +38,32 @@ export function useConversation(target: Target | undefined) {
     let refreshing = false;
     let needsSnapshot = false;
     let readingHistory = false;
+    let readingApprovals = false;
+    let approvalsChanged = false;
+    let trackedApprovals: PendingApproval[] = [];
+    const approvalsSuperseded = () => cancelled() || approvalsChanged;
+
+    // A peer may settle an approval or move its action to a Job while this
+    // read is in flight. Never publish the superseded list in that case.
+    async function refreshApprovals() {
+      approvalsChanged = true;
+      if (readingApprovals) return;
+      readingApprovals = true;
+      setView((value) => ({ ...value, approvals: [], approvalError: undefined }));
+      while (approvalsChanged && !cancelled()) {
+        approvalsChanged = false;
+        try {
+          const { approvals } = await fetchApprovals(selected, signal);
+          if (approvalsSuperseded()) continue;
+          trackedApprovals = approvals;
+          setView((value) => ({ ...value, approvals }));
+        } catch (error) {
+          if (!approvalsSuperseded())
+            setView((value) => ({ ...value, approvalError: errorMessage(error) }));
+        }
+      }
+      readingApprovals = false;
+    }
 
     async function refresh() {
       if (cursor === undefined) return;
@@ -62,6 +88,9 @@ export function useConversation(target: Target | undefined) {
     }
 
     actions.current = {
+      refreshApprovals: () => {
+        void refreshApprovals();
+      },
       refresh: () => {
         void refresh();
       },
@@ -116,6 +145,7 @@ export function useConversation(target: Target | undefined) {
           const connected = () => {
             if (cancelled()) return;
             backoff = 200;
+            void refreshApprovals();
             setView((value) => ({
               ...value,
               connection: "connected",
@@ -140,8 +170,26 @@ export function useConversation(target: Target | undefined) {
               }
               cursor = frame.id;
               if (frame.state_changed) void refresh();
+              if (
+                frame.operation?.startsWith("permission_") ||
+                frame.operation?.startsWith("script_permission_") ||
+                // Steering can release a Job without ending its approval.
+                (frame.operation === "inputs_accepted" &&
+                  (readingApprovals || trackedApprovals.some(({ request, blocks_turn }) =>
+                    blocks_turn && request.id.startsWith("script:") &&
+                    request.conversation === (frame.agent ?? "main"),
+                  ))) ||
+                ((trackedApprovals.length > 0 || readingApprovals) &&
+                  (frame.kind === "tool.result" ||
+                    frame.operation === "agent_stopped" ||
+                    frame.operation === "turn_settled"))
+              )
+                void refreshApprovals();
             }
-            if (frame.type === "lagged") void refresh();
+            if (frame.type === "lagged") {
+              void refresh();
+              void refreshApprovals();
+            }
             setView((value) => applyObservation(value, frame, selected.agent));
           }
           throw new Error("The observation stream closed.");
@@ -177,6 +225,7 @@ export function useConversation(target: Target | undefined) {
       if (view.before !== null) void actions.current?.loadOlder(view.before, preserveScroll);
     },
     refresh: () => actions.current?.refresh(),
+    refreshApprovals: () => actions.current?.refreshApprovals(),
     reconnect: () => {
       setAttempt((count) => count + 1);
     },

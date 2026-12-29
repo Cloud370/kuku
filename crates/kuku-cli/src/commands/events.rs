@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use kuku::event::{EventStore, StoredEvent};
+use kuku::event::{EventPayload, EventStore, StoredEvent};
 use kuku_client::Connection;
 
 use crate::cli_args::{ConnectionArgs, EventsArgs};
@@ -82,10 +82,13 @@ impl<W: Write> View<'_, W> {
     fn append(&mut self, event: &StoredEvent) -> kuku::Result<bool> {
         self.cursor = self.cursor.at(event.id);
         let args = self.args;
-        if args
-            .conversation
-            .as_deref()
-            .is_some_and(|agent| event.payload.agent_address().unwrap_or("main") != agent)
+        // The ledger API includes the Session header on every Agent's first
+        // page. CLI Agent searches only show that header for main.
+        if matches!(event.payload, EventPayload::SessionCreated { .. })
+            && args
+                .conversation
+                .as_deref()
+                .is_some_and(|agent| agent != "main")
             || args
                 .kind
                 .as_deref()
@@ -110,24 +113,36 @@ impl<W: Write> View<'_, W> {
     }
 
     fn read_local(&mut self, path: &Path) -> kuku::Result<()> {
-        match self.cursor {
+        let mut matches = EventStore::agent_filter(path, self.args.conversation.as_deref());
+        let cursor = self.cursor;
+        let visit = |event: StoredEvent| {
+            if matches(&event)? {
+                self.append(&event)
+            } else {
+                self.cursor = self.cursor.at(event.id);
+                Ok(true)
+            }
+        };
+        match cursor {
             Cursor::After(after) => {
-                EventStore::visit_committed(path, after, |event| self.append(&event))?;
+                EventStore::visit_committed(path, after, visit)?;
             }
             Cursor::Before(before) => {
-                EventStore::visit_committed_before(path, before, |event| self.append(&event))?;
+                EventStore::visit_committed_before(path, before, visit)?;
             }
         }
         Ok(())
     }
 
     async fn read_service(&mut self, connection: Connection, session: &str) -> CliResult {
+        let agent = self.args.conversation.as_deref();
         loop {
-            let mut page = match self.cursor {
+            let cursor = self.cursor;
+            let page = match cursor {
                 Cursor::Before(before) => {
                     let mut page = connection
                         .client
-                        .events_before(&connection.workspace, session, before, PAGE)
+                        .events_before(&connection.workspace, session, agent, before, PAGE)
                         .await?;
                     page.events.reverse();
                     page
@@ -135,18 +150,28 @@ impl<W: Write> View<'_, W> {
                 Cursor::After(after) => {
                     connection
                         .client
-                        .events(&connection.workspace, session, None, after, PAGE)
+                        .events(&connection.workspace, session, agent, after, PAGE)
                         .await?
                 }
             };
-            if page.events.is_empty() {
-                return Ok(());
-            }
-            for event in page.events.drain(..) {
+            for event in page.events {
                 if !self.append(&event)? {
                     return Ok(());
                 }
             }
+            // The server advances over the whole scanned range, even when
+            // every record in this page belonged to another Agent.
+            self.cursor = match cursor {
+                Cursor::After(after) if page.next_after > after => Cursor::After(page.next_after),
+                Cursor::Before(before)
+                    if page
+                        .next_before
+                        .is_some_and(|next| before.is_none_or(|id| next < id)) =>
+                {
+                    Cursor::Before(page.next_before)
+                }
+                _ => return Ok(()),
+            };
         }
     }
 

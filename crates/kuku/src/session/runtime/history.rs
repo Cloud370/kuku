@@ -19,6 +19,17 @@ const USER_MESSAGE_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const USER_MESSAGE_PAGE_LIMIT: usize = 256;
 
 impl Session {
+    /// Resolve the Agent of an admitted Turn without scanning the journal.
+    /// The number index retains the original admission even after a rewind.
+    pub fn turn_agent(&self, turn: u64) -> Option<String> {
+        let state = self.inner.state.lock().unwrap();
+        state
+            .agents
+            .keys()
+            .find(|address| state.turns.number(address, turn).is_some())
+            .cloned()
+    }
+
     /// Continue one Agent from a settled Turn on any retained branch of this Session.
     pub fn jump_history(
         &self,

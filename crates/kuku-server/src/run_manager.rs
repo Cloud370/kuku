@@ -248,14 +248,6 @@ impl RunManager {
             .unwrap()
     }
 
-    pub(crate) fn turn_lookup(&self, path: &Path, minimum_cursor: u64) -> Result<TurnLookup> {
-        if let Some(session) = self.open_session(path) {
-            return Ok(TurnLookup::Live(session));
-        }
-        let saved = self.closed_history(path, minimum_cursor)?;
-        Ok(TurnLookup::Closed(saved.index.clone()))
-    }
-
     pub(crate) fn history(
         &self,
         path: &Path,

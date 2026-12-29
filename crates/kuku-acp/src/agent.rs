@@ -7,14 +7,16 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use kuku::config::Config;
 use kuku::permission::PermissionMode;
-use kuku::{Input, Session};
+use kuku::{Input, InputStatus, Session};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use crate::{options, wire};
 
@@ -22,6 +24,8 @@ const MAIN: &str = "main";
 const MISSING: Fault = Fault(-32002, "Session not found");
 const INVALID: Fault = Fault(-32602, "Invalid parameters");
 const BUSY: Fault = Fault(-32600, "A prompt is already running for this session");
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy)]
 struct Fault(i32, &'static str);
@@ -125,6 +129,7 @@ impl Callback {
 
 struct Active {
     request: Value,
+    command_id: String,
     cancel: Option<oneshot::Sender<()>>,
     closing: Option<Value>,
     reply: Callback,
@@ -184,7 +189,8 @@ pub async fn serve(
     };
     let drain = async {
         while let Some(frame) = rx.recv().await {
-            wire::write_frame(&mut writer, &frame).await?;
+            // A full response queue can block the reader before it sees EOF.
+            timeout(WRITE_TIMEOUT, wire::write_frame(&mut writer, &frame)).await??;
         }
         io::Result::Ok(())
     };
@@ -198,7 +204,8 @@ pub async fn serve(
     };
     conn.shutdown().await;
     drop(conn);
-    drain.await?;
+    // Report a stalled writer to the host even when stdin closed normally.
+    timeout(EOF_DRAIN_TIMEOUT, drain).await??;
     result
 }
 
@@ -207,6 +214,19 @@ impl Connection {
         self.prompts.shutdown().await;
         self.setup.shutdown().await;
         for (_, entry) in self.sessions.drain() {
+            // Aborting the task bypasses Prompt::stop. Only withdraw this
+            // connection's unadmitted delivery. An earlier Turn may still
+            // be waiting for a decision when the Session is reopened.
+            if let Some(active) = entry.active
+                && matches!(
+                    entry.session.input_status(MAIN, &active.command_id),
+                    Ok(InputStatus::Queued)
+                )
+            {
+                let _ = entry
+                    .session
+                    .withdraw_input(&command_id(), MAIN, &active.command_id);
+            }
             let _ = entry.session.close().await;
         }
     }
@@ -402,13 +422,14 @@ impl Connection {
                 let prompt = prompt::Prompt::new(
                     open.session.clone(),
                     self.host.peer.clone(),
-                    key,
+                    key.clone(),
                     channel,
                     self.host.forms,
                     reply.clone(),
                 );
                 open.active = Some(Active {
                     request: id.clone(),
+                    command_id: key,
                     cancel: Some(stop),
                     closing: None,
                     reply,

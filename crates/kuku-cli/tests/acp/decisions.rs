@@ -37,6 +37,93 @@ fn result_contains(request: &HttpMockRequest, text: &str) -> bool {
 }
 
 #[tokio::test]
+async fn eof_bounds_output_drain_when_the_peer_stops_reading() {
+    let (root, _server) = fixture().await;
+    let config = kuku::config::load_config(&root.path().join("config.toml"))
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let agent = kuku_acp::Agent::new(root.path().join("data"), config);
+    let (output, _unread) = tokio::io::duplex(1);
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n";
+    let error = tokio::time::timeout(
+        super::common::SESSION_EVENT_TIMEOUT,
+        kuku_acp::serve(agent, &input[..], output),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+
+    // Keep the real stdout pipe open and unread. A large response ID forces
+    // a blocking stdio write even though the peer has already closed stdin.
+    let mut client = Peer::start(root.path(), &[]).await;
+    let request = json!({"jsonrpc":"2.0","id":"x".repeat(4 * 1024 * 1024),"method":"unknown"});
+    client.send_line(&format!("{request}\n")).await;
+    assert_eq!(client.close_status().await.code(), Some(1));
+}
+
+#[tokio::test]
+async fn a_failed_retry_releases_the_prompt_and_withdraws_the_queued_input() {
+    let (root, server) = fixture().await;
+    let config = root.path().join("config.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!(
+            r#"{original}
+[model.temporary.test]
+think = "off"
+[provider.temporary]
+format = "openai-chat"
+base_url = "{}"
+api_key = "temporary"
+"#,
+            server.url("/decisions")
+        ),
+    )
+    .unwrap();
+    let mut client = Peer::start(root.path(), &[]).await;
+    let session = new_session(&mut client, root.path()).await;
+    let select = |model: &str| json!({"sessionId":session,"configId":"model","value":model});
+    client
+        .call("session/set_config_option", select("model.temporary.test"))
+        .await;
+    client.close().await;
+
+    // Reopening keeps the Agent's explicit route. Its setup now fails before
+    // a Step can admit the second prompt as steering input.
+    fs::write(config, original).unwrap();
+    let mut client = Peer::start(root.path(), &[]).await;
+    client
+        .call(
+            "session/resume",
+            json!({
+                "cwd":root.path().join("work"), "mcpServers":[], "sessionId":session
+            }),
+        )
+        .await;
+    for text in ["original prompt", "withdraw this prompt"] {
+        client.prompt(&session, text).await;
+        client.expect_error(-32603).await;
+    }
+    client
+        .call("session/set_config_option", select("model.local.first"))
+        .await;
+    let restored = mock(
+        &server,
+        PATH,
+        |r| !contains(r, "withdraw this prompt"),
+        json!({"content":"Recovered"}),
+    )
+    .await;
+    client.prompt(&session, "continue after repair").await;
+    assert_eq!(client.response().await["stopReason"], "end_turn");
+    client.close().await;
+    assert!(restored.hits_async().await > 0);
+}
+
+#[tokio::test]
 async fn foreground_script_continues_after_its_write_is_approved() {
     let (root, server) = fixture().await;
     let code =
@@ -76,6 +163,53 @@ async fn foreground_script_continues_after_its_write_is_approved() {
 }
 
 #[tokio::test]
+async fn expired_script_approval_cannot_block_or_answer_the_next_request() {
+    let (root, server) = fixture().await;
+    let code = r#"await tools.write_file({path:"expired.txt",content:"never"});"#;
+    mock(
+        &server,
+        PATH,
+        |r| results(r).is_empty(),
+        tool("expired", "run_js", json!({"code":code,"timeout":2})),
+    )
+    .await;
+    mock(
+        &server,
+        PATH,
+        |r| results(r).len() == 1,
+        tool(
+            "next",
+            "write_file",
+            json!({"path":"next.txt","content":"never","brief":"write next file"}),
+        ),
+    )
+    .await;
+    mock(
+        &server,
+        PATH,
+        |r| matches!(results(r).as_slice(), [_, next] if next["content"].to_string().contains("denied")),
+        json!({"content":"Second write declined"}),
+    )
+    .await;
+
+    let mut client = Peer::start(root.path(), &[]).await;
+    let session = new_session(&mut client, root.path()).await;
+    client.prompt(&session, "Try the two writes").await;
+    let expired = client.permission(&session, "expired.txt").await;
+    let cancel = client.receive().await;
+    assert_eq!(cancel["method"], "$/cancel_request");
+    assert_eq!(cancel["params"]["requestId"], expired["id"]);
+    let next = client.permission(&session, "next.txt").await;
+    assert_ne!(expired["id"], next["id"]);
+    client.select(&expired, "allow_once").await;
+    client.select(&next, "reject_once").await;
+    assert_eq!(client.response().await["stopReason"], "end_turn");
+    client.close().await;
+    assert!(!root.path().join("work/expired.txt").exists());
+    assert!(!root.path().join("work/next.txt").exists());
+}
+
+#[tokio::test]
 async fn new_prompt_after_eof_can_reject_the_original_write_and_continue() {
     let (root, server) = fixture().await;
     let write = tool(
@@ -95,7 +229,12 @@ async fn new_prompt_after_eof_can_reject_the_original_write_and_continue() {
     let follow = mock(
         &server,
         PATH,
-        |r| result_contains(r, "denied") && contains(r, "follow-up delivery"),
+        |r| {
+            result_contains(r, "denied")
+                && contains(r, "follow-up delivery")
+                && !contains(r, "withdrawn follow-up")
+                && !contains(r, "disconnected follow-up")
+        },
         json!({"content":"Handled follow-up"}),
     )
     .await;
@@ -106,17 +245,25 @@ async fn new_prompt_after_eof_can_reject_the_original_write_and_continue() {
     let original = client.permission(&session, "pending.txt").await;
     client.close().await;
 
+    let load = json!({"sessionId":session,"cwd":root.path().join("work"),"mcpServers":[]});
     let mut client = Peer::start(root.path(), &[]).await;
-    client
-        .call(
-            "session/load",
-            json!({
-                "sessionId":session,"cwd":root.path().join("work"),"mcpServers":[]
-            }),
-        )
-        .await;
+    client.call("session/load", load.clone()).await;
+    client.prompt(&session, "disconnected follow-up").await;
+    client.permission(&session, "pending.txt").await;
+    client.close().await;
+
+    let mut client = Peer::start(root.path(), &[]).await;
+    client.call("session/load", load).await;
+    // Cancelling a queued prompt withdraws only that delivery. Its callback
+    // must not authorize the earlier Turn after a new prompt takes over.
+    client.prompt(&session, "withdrawn follow-up").await;
+    let abandoned = client.permission(&session, "pending.txt").await;
+    client.cancel(&session).await;
+    assert_eq!(client.response().await["stopReason"], "cancelled");
     client.prompt(&session, "Check follow-up delivery").await;
     let pending = client.permission(&session, "pending.txt").await;
+    assert_ne!(pending["id"], abandoned["id"]);
+    client.select(&abandoned, "allow_once").await;
     let old = &original["params"]["toolCall"];
     let new = &pending["params"]["toolCall"];
     assert_eq!(new["toolCallId"], old["toolCallId"]);

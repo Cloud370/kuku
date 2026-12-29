@@ -526,12 +526,14 @@ impl Client {
         &self,
         workspace: &Path,
         session_id: &str,
+        agent: Option<&str>,
         before: Option<u64>,
         limit: usize,
     ) -> Result<EventPage, Error> {
         #[derive(Serialize)]
         struct Query<'a> {
             workspace: &'a Path,
+            agent: Option<&'a str>,
             reverse: bool,
             before: Option<u64>,
             limit: usize,
@@ -540,6 +542,7 @@ impl Client {
             ["sessions", session_id, "events"],
             &Query {
                 workspace,
+                agent,
                 reverse: true,
                 before,
                 limit,

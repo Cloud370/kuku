@@ -958,6 +958,64 @@ async fn cli_disconnect_keeps_server_work_running_and_replay_does_not_restart_it
 }
 
 #[test]
+fn remote_events_continue_across_filtered_pages_in_both_directions() {
+    let server = MockServer::start();
+    let workspace = tempfile::tempdir().unwrap();
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/workspaces/resolve");
+        then.json_body(json!({"workspace":workspace.path()}));
+    });
+    for (cursor, start) in [("after", "1"), ("before", "100")] {
+        server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/sessions/a/events")
+                .query_param("agent", "reviewer")
+                .query_param(cursor, start);
+            then.json_body(json!({"events":[],"next_after":49,"next_before":51}));
+        });
+        server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/sessions/a/events")
+                .query_param("agent", "reviewer")
+                .query_param(cursor, if cursor == "after" { "49" } else { "51" });
+            then.json_body(
+                json!({"next_after":50,"next_before":50,"events":[{"id":50,"payload":{
+                    "ts":"2026-06-09T00:00:00Z","kind":"permission.allow","turn":10,
+                    "tool_call_id":"change","tool":"write_file","source":"host"
+                }}]}),
+            );
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
+            .env("KUKU_HOME", workspace.path())
+            .arg("--workspace")
+            .arg(workspace.path())
+            .args([
+                "--remote",
+                &server.base_url(),
+                "--token",
+                "fixture",
+                "events",
+                "a",
+                "--agent",
+                "reviewer",
+                "--json",
+                "--limit",
+                "1",
+                &format!("--{cursor}"),
+                start,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(json_lines(&output)[0]["id"], 50);
+    }
+}
+
+#[test]
 fn events_inspect_a_copied_file_without_a_service() {
     let home = tempfile::tempdir().unwrap();
     let journal = home.path().join("copied-session");
@@ -1011,5 +1069,22 @@ fn events_inspect_a_copied_file_without_a_service() {
     let (ids, stderr) = inspect(&["--all", "--after", "97"]);
     assert_eq!(ids, [98, 99, 100]);
     assert!(stderr.is_empty());
+    let input = json!({"id":1,"kind":"runtime.operation","record":{
+        "operation":"input_delivered","input":{"target":"reviewer","command_id":"review"}
+    }});
+    let admission = json!({"id":2,"kind":"runtime.operation","record":{
+        "operation":"inputs_accepted","address":"reviewer","receipt_ids":[1],"message_indices":[0]
+    }});
+    let deny = json!({"id":3,"ts":"2026-06-09T00:00:00Z","kind":"permission.deny",
+        "turn":2,"tool_call_id":"change","tool":"write_file","reason":"rejected","source":"host"});
+    std::fs::write(&journal, format!("{input}\n{admission}\n{deny}\n")).unwrap();
+    for agent in ["main", "reviewer"] {
+        let expected = if agent == "main" { vec![] } else { vec![3] };
+        assert_eq!(inspect(&["--agent", agent, "--after", "2"]).0, expected);
+        assert_eq!(
+            inspect(&["--agent", agent, "--kind", "permission.deny"]).0,
+            expected
+        );
+    }
     assert!(!home.path().join("copied-session.lock").exists());
 }

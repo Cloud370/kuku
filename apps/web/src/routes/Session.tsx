@@ -9,7 +9,7 @@ import { ConversationTimeline } from "@/components/chat/ConversationTimeline";
 import { ErrorNotice } from "@/components/chat/ErrorNotice";
 import { ModelControl } from "@/components/chat/ModelControl";
 import { PendingQuestion } from "@/components/chat/PendingQuestion";
-import { PermissionDock } from "@/components/chat/PermissionDock";
+import { ApprovalDock } from "@/components/chat/PermissionDock";
 import { LeftSidebar } from "@/components/layout/LeftSidebar";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { SessionBrowser } from "@/components/layout/SessionBrowser";
@@ -68,7 +68,7 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
     () => (session ? { workspace, session, agent } : undefined),
     [workspace, session, agent],
   );
-  const { view, loadOlder, refresh, reconnect } = useConversation(observationTarget);
+  const { view, loadOlder, refresh, refreshApprovals, reconnect } = useConversation(observationTarget);
   const fallback = useAgents(target, !view.snapshot && view.errorCode === "agent_not_found");
   const snapshot = view.snapshot;
   const agents = snapshot?.agents ?? fallback.data?.agents ?? [];
@@ -83,7 +83,6 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
     !questions.some((item) => item.agent === owner.agent && item.id === request.id),
   );
   const queued = snapshot?.pending.filter(({ input }) => input.source.kind !== "question_reply");
-  const permission = snapshot?.agent.permission;
   const busy = status === "running" || status === "waiting";
   const cleaning = snapshot?.cleaning_up === true;
   const enabled = !!snapshot && view.connection === "connected";
@@ -131,6 +130,8 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
       refresh();
     } catch (error) {
       setError(errorMessage(error));
+    } finally {
+      if (command.type === "reply_permission") refreshApprovals();
     }
   }
 
@@ -415,25 +416,25 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
             ))}
           </div>
         )}
-        {permission && (
-          <PermissionDock
-            toolName={`${agent} · ${permission.tool}`}
-            riskLabel={permission.risk}
-            requestId={permission.id}
-            summary={permission.summary}
-            detail={
-              permission.candidate && permission.candidate !== permission.summary
-                ? visibleOutput(permission.candidate)
-                : undefined
-            }
-            disabled={!enabled || pendingAction("reply_permission", permission.id)}
-            onDeny={() => {
-              void dispatch({ type: "reply_permission", request_id: permission.id, allow: false });
-            }}
-            onAllowOnce={() => {
-              void dispatch({ type: "reply_permission", request_id: permission.id, allow: true });
-            }}
-          />
+        {view.approvalError && (
+          <div role="alert" className="px-4 py-2 flex items-center gap-3 text-xs">
+            <span className="text-red-400">{view.approvalError}</span>
+            <Button size="sm" variant="secondary" onClick={refreshApprovals}>Retry approvals</Button>
+          </div>
+        )}
+        {view.approvals.length > 0 && (
+          <div className="max-h-[35vh] shrink-0 overflow-auto">
+            {view.approvals.map((approval) => (
+              <ApprovalDock
+                key={approval.request.id}
+                approval={approval}
+                disabled={!enabled || pendingAction("reply_permission", approval.request.id, approval.request.conversation)}
+                onReply={(owner, request_id, allow) => {
+                  void dispatch({ type: "reply_permission", request_id, allow }, { ...target, agent: owner });
+                }}
+              />
+            ))}
+          </div>
         )}
         <Composer
           agent={agent}

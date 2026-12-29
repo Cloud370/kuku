@@ -480,8 +480,7 @@ impl App {
                 operation,
                 Some("permission_replied" | "permission_waiting" | "script_permission_waiting")
             )
-            || direct_closed && approvals_tracked
-            || kind == "tool.result" && !self.approvals().is_empty()
+            || (direct_closed || kind == "tool.result") && approvals_tracked
         {
             self.refresh_approvals();
         }
@@ -791,4 +790,34 @@ impl App {
             result: Ok(Some(PermissionMode::Full)),
         });
     }
+}
+
+#[test]
+fn job_promotion_invalidates_the_first_pending_approval_read() {
+    use serde_json::json;
+
+    let mut app = App::new("workspace".into(), Some("http://127.0.0.1:6789".into()));
+    app.pane_mut().exists = true;
+    let selection = app.selection();
+    app.refresh_approvals();
+    app.effects.clear();
+    let promoted: Observation = serde_json::from_value(json!({
+        "type":"committed", "id":9, "agent":"worker", "kind":"tool.result", "operation":"job_started"
+    }))
+    .unwrap();
+    app.observe_approval_transition(&promoted, 8);
+    let mut approval: PendingApproval = serde_json::from_value(json!({
+        "request":{
+            "id":"script:worker:5:call:1", "conversation":"worker", "turn":5, "tool_call_id":"call",
+            "tool":"write_file", "risk":"write", "summary":"Write report", "candidate":"diff", "source":"tool"
+        },
+        "job_id":null, "blocks_turn":true
+    }))
+    .unwrap();
+    app.approvals_loaded(selection.clone(), Ok(vec![approval.clone()]));
+    assert!(app.approvals().is_empty());
+    assert!(matches!(app.effects.as_slice(), [Job::PendingApprovals(s)] if *s == selection));
+    approval.job_id = Some("job-5".into());
+    app.approvals_loaded(selection, Ok(vec![approval]));
+    assert_eq!(app.approvals()[0].job_id.as_deref(), Some("job-5"));
 }

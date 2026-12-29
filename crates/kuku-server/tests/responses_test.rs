@@ -156,6 +156,54 @@ async fn simultaneous_question_replies_commit_once_through_durable_routing() {
     provider.assert_idle();
 }
 
+async fn assert_approval_owner(server: &TestServer, id: &str, kind: &str) {
+    let client =
+        kuku_client::Client::remote(&server.base_url, server.state.password.as_deref().unwrap())
+            .unwrap();
+    let target = kuku_client::Target {
+        workspace: server.workspace.path().to_owned(),
+        session_id: id.into(),
+        agent: "reviewer".into(),
+    };
+    let event_id = kuku::event::EventStore::replay(server.events_path(id))
+        .unwrap()
+        .iter()
+        .find(|event| event.payload.kind_name() == kind)
+        .unwrap()
+        .id;
+    // A one-record page cannot infer the owner from an adjacent ToolCall.
+    let after = event_id - 1;
+    for agent in ["main", "reviewer"] {
+        let newer = client
+            .events(&target.workspace, id, Some(agent), after, 1)
+            .await
+            .unwrap();
+        let older = client
+            .events_before(&target.workspace, id, Some(agent), Some(event_id + 1), 1)
+            .await
+            .unwrap();
+        assert_eq!(newer.next_after, event_id);
+        assert_eq!(older.next_before, Some(event_id));
+        for page in [newer, older] {
+            assert_eq!(page.events.len(), usize::from(agent == "reviewer"));
+        }
+    }
+    let mut stream = client.subscribe(&target, after);
+    tokio::time::timeout_at(server.deadline, async {
+        loop {
+            if let kuku_client::Observation::Committed { id, agent, .. } =
+                stream.next().await.unwrap()
+            {
+                assert_eq!(id, event_id);
+                assert_eq!(agent.as_deref(), Some("reviewer"));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn reopened_permission_applies_to_the_original_action_once() {
     let mock = mock_provider::start_mock_provider().await;
@@ -191,7 +239,9 @@ async fn reopened_permission_applies_to_the_original_action_once() {
     assert_eq!("reviewer", waiting["agent"]["permission"]["conversation"]);
     let proof = server.workspace.path().join("authorized.txt");
     assert!(!proof.exists());
+    assert_approval_owner(&server, id, "permission.requested").await;
     server.restart().await;
+    assert_approval_owner(&server, id, "permission.requested").await;
 
     let decision = json!({"type":"reply_permission","request_id":request_id,"allow":true,"command_id":"allow","agent":"reviewer"});
     let receipt = server.submit(id, decision.clone()).await;
@@ -207,6 +257,7 @@ async fn reopened_permission_applies_to_the_original_action_once() {
         })
         .await;
     assert_eq!("authorized once\n", std::fs::read_to_string(proof).unwrap());
+    assert_approval_owner(&server, id, "permission.allow").await;
     requested.assert_hits(1);
     completed.assert_hits(1);
 }

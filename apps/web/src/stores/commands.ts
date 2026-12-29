@@ -79,9 +79,9 @@ export const useCommands = create<CommandStore>((set, get) => {
       if (
         error instanceof ApiError &&
         error.code === "reply_not_pending" &&
-        intent.command.type === "reply_question"
+        (intent.command.type === "reply_question" || intent.command.type === "reply_permission")
       ) {
-        // The question closed elsewhere. Keep the draft available for review.
+        // The request closed elsewhere. Do not offer to resend a stale decision.
         forget(intent.commandId);
         throw error;
       }

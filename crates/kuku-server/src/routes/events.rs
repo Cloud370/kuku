@@ -30,7 +30,7 @@ use crate::AppState;
 use crate::error_mapping::{ApiError, Result};
 use crate::run_manager::{RunManager, TurnLookup};
 use crate::wire::{
-    agent_activity_frame, committed_frame, event_agent, history_entry_for_agent, live_frame,
+    agent_activity_frame, committed_frame_for_agent, history_entry_for_agent, live_frame,
     reply_preview_frame,
 };
 
@@ -110,16 +110,13 @@ pub(super) async fn events(
         } else {
             None
         };
-        let filtered = events
-            .iter()
-            .filter(|event| {
-                query.agent.as_ref().is_none_or(|agent| {
-                    matches!(event.payload, EventPayload::SessionCreated { .. })
-                        || event_agent(&event.payload).unwrap_or("main") == agent
-                })
-            })
-            .map(|event| json!({"id":event.id,"payload":event.payload}))
-            .collect::<Vec<_>>();
+        let mut matches = EventStore::agent_filter(&target.path, query.agent.as_deref());
+        let mut filtered = Vec::new();
+        for event in events {
+            if matches(&event)? {
+                filtered.push(json!({"id":event.id,"payload":event.payload}));
+            }
+        }
         Ok(Json(
             json!({"ok":true,"events":filtered,"next_after":next_after,"next_before":next_before}),
         ))
@@ -783,8 +780,17 @@ async fn follow(
                 let frame = match observation {
                     Observation::Committed(event) => {
                         after = event.id;
-                        let mut frame =
-                            committed_frame(&event, agent, include_agent_activity, &turns);
+                        let owner = event
+                            .payload
+                            .permission_turn()
+                            .and_then(|turn| session.turn_agent(turn));
+                        let mut frame = committed_frame_for_agent(
+                            &event,
+                            owner.as_deref(),
+                            agent,
+                            include_agent_activity,
+                            &turns,
+                        );
                         frame["live_commit"] = json!(event.id > replay_through);
                         Some(frame)
                     }
@@ -834,10 +840,20 @@ async fn follow(
             target.require_exists()?;
             let events = EventStore::read_page(&target.path, after, READ_PAGE_SIZE)?;
             if let Some(last) = events.last() {
-                let turns = manager.turn_lookup(&target.path, last.id)?;
+                let (history, turns) = manager.history(&target.path, last.id)?;
                 for event in events {
                     after = event.id;
-                    let mut frame = committed_frame(&event, agent, include_agent_activity, &turns);
+                    let owner = event
+                        .payload
+                        .permission_turn()
+                        .map(|_| history.agent(&event));
+                    let mut frame = committed_frame_for_agent(
+                        &event,
+                        owner,
+                        agent,
+                        include_agent_activity,
+                        &turns,
+                    );
                     frame["live_commit"] = json!(event.id > replay_through);
                     if !write_frame(send, frame).await {
                         return Ok(());

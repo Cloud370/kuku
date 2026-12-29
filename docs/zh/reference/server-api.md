@@ -46,6 +46,8 @@
 
 `GET /service/model-default-plan` 适用于已加载配置文件的受管服务。它要求 Bearer 认证，接受 `connection`、`model` 和 `config_sha256` 查询字段。服务在自身环境中核对活动配置里的连接和精确模型 ID。响应含 `config_sha256`，需要显式保留原默认模型时也含 `register_previous_default`。客户端可依据响应执行带并发保护的本地配置编辑。这个接口只检查文件，返回 `Cache-Control: no-store`。
 
+要集中显示各 Agent 的审批，包括脚本和后台 Job，请使用会话的待审批列表。Web 客户端会显示请求所属的 Agent，并把答复发给 `request.conversation`。重连或在其他客户端完成审批后，应刷新列表。
+
 两个权限接口都通过查询参数接收 `workspace`。工作区权限模式为 JSON 字符串（`"full"`、`"ask"` 或 `"read-only"`）。尚未保存时 GET 返回 `null`。PUT 接收模式字符串并更新该工作区已打开的 Session。Session 接口返回 `approvals`，每项有 `request` 和可选的 `job_id`。发送包含请求 Agent 和 ID 的 `reply_permission` 命令来回复。
 
 ## 命令与回执
@@ -155,7 +157,7 @@ Rust 客户端使用 `Action::CreateAgent { config, title }` 或 `Action::Rename
 
 `GET /sessions/{id}/history/destinations/{event_id}/files` 接受 `workspace` 和 `agent`，返回 `changes`、`skipped` 和方案 `fingerprint`。每项改动包含 `path`、`remove` 和 `lines`（增加、删除的行数，或 null）。将确认过的指纹传给 `history_jump.file_restore` 即可应用预览，省略该字段则保留文件。
 
-已提交帧可通过 `delivery` 将队列变化关联到命令标识。`accepted` 带有 `input_ids`，帧的 `turn` 指明接纳它们的轮次，包括运行中接纳的 steering 输入。`withdrawn` 带有 `input_id`，`replaced` 带有 `input_id` 和 `replacement_id`。`message_rewind` 和 `history_jump` 帧带有 `rewind_command_id`，发起回退的客户端可在提交时恢复未发送的草稿。
+已提交帧通过 `delivery` 报告队列变化。`accepted` 的 `receipt_ids` 按接纳顺序列出各输入的 `receipt.event_id`，帧的 `turn` 指明接纳它们的轮次，包括运行中接纳的 steering 输入。`withdrawn` 带有 `input_id`，`replaced` 带有 `input_id` 和 `replacement_id`。`message_rewind` 和 `history_jump` 帧带有 `rewind_command_id`，发起回退的客户端可在提交时恢复未发送的草稿。若多条委派结果共用同一回执事件号，请刷新队列快照，确认哪些请求仍在排队。
 
 带 `progress=true` 的快照可以包含所选 Agent 的 `reply_preview`，其中有 `execution_id`、`turn`、可选的 `turn_number`、`phase`、`text` 和 `truncated`。阶段为 `thinking`、`streaming` 或 `tool_arguments`。文本是活动请求的可见回复 UTF-8 前缀，最多 64 KiB。`truncated` 表示回复已经超过保留前缀的上限。所选 Agent 的可选字段 `reasoning_preview` 保存服务方公开的思考文字或摘要的有界前缀。Responses 可通过流或最终输出中带类型的思考和摘要文本提供这些内容。不透明思考状态仅用于报告活动，并留在 provider 重放记录中。实时 `reasoning_preview` 事件追加文本，已提交的助手条目也可包含此字段。
 
@@ -179,7 +181,7 @@ Rust 客户端使用 `Action::CreateAgent { config, title }` 或 `Action::Rename
 
 如果 provider 流在输出文字后失败，`turn.interrupted` 历史条目会包含最多 64 KiB UTF-8 正文的 `partial_reply` 和 `truncated` 标志。将其显示为中断的回复并替换临时预览。独立的 `model.error` 条目保留 provider 诊断。
 
-已结算的轮次可以有 `turn_summary` 条目。显式打断轮次时，中断的 `status` 条目可以附带同样的摘要。`turn_summary` 对象的 `tool_calls` 是已提交的工具调用数，包括等待授权的调用。可用测量包括从接纳到结算的 `elapsed_ms`、所有模型请求均报告相应计数时的 `input_tokens` 或 `output_tokens`，以及按成对输入与缓存读取计数计算的 `cache_hit_percent`。
+已结算的轮次可以有 `turn_summary` 条目。显式打断轮次时，`status` 条目中的摘要保留停止时已收到的计数。后续结算只更新 Agent 累计用量，不改写该条目。`turn_summary` 对象的 `tool_calls` 是已提交的工具调用数，包括等待授权的调用。可用测量包括从接纳到结算的 `elapsed_ms`、所有模型请求均报告相应计数时的 `input_tokens` 或 `output_tokens`，以及按成对输入与缓存读取计数计算的 `cache_hit_percent`。
 
 Agent 快照和摘要中都有可为空的 `title`。提交 `agent_renamed` 操作时，`state_changed` 为 `true`，不会新增对话条目。刷新 Agent 摘要即可显示新标题。摘要的 `model` 是当前生效的模型 ID，未知时为 `null`。执行已绑定配置时，使用该配置中的模型，待生效的改动不会提前显示。
 
@@ -199,7 +201,7 @@ Agent 快照和摘要中都有可为空的 `title`。提交 `agent_renamed` 操�
 
 `/events?workspace=...&after=0&limit=100` 返回 `events` 和 `next_after`，供核查原始事实。每条记录含 `id` 和 `payload`。可用 `agent` 过滤扫描页，即使没有匹配条目，`next_after` 也会前移。日志结构见 [Session 事件](events.md)。
 
-用 `reverse=true` 读取最近一页，或用 `before=<id>` 读取 ID 小于指定值的事件。页内仍按事件 ID 升序排列，`next_before` 给出已扫描的最旧 ID，用于向更早的记录续页。
+用 `reverse=true` 读取最近一页，或用 `before=<id>` 读取 ID 小于指定值的事件。页内仍按事件 ID 升序排列，`next_before` 给出已扫描的最旧 ID，用于向更早的记录续页。只要游标还在前进，即使过滤后这一页为空，也应继续翻页。Rust 客户端的 `events` 和 `events_before` 都可指定 Agent。审批记录归属于该轮的 Agent。
 
 通过 `/outputs/{output_id}` 读取已知工具输出，传入 `workspace` 及可选的 `agent`（默认 `main`）、`offset` 和 `max_bytes`。Agent 必须持有或收到过该输出。响应将数据块放在 `output` 中。当 `output.has_more` 为 true 时，传入 `output.next_offset` 续读。[保留输出](tools.md)
 

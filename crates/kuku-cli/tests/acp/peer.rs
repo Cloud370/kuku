@@ -269,12 +269,16 @@ impl Peer {
         .await;
     }
 
-    pub async fn close(mut self) {
+    pub async fn close_status(mut self) -> std::process::ExitStatus {
         drop(self.child.stdin.take());
-        let status = timeout(SESSION_EVENT_TIMEOUT, self.child.wait())
+        timeout(SESSION_EVENT_TIMEOUT, self.child.wait())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+    }
+
+    pub async fn close(self) {
+        let status = self.close_status().await;
         assert!(status.success(), "{status}");
     }
 }

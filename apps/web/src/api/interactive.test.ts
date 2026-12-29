@@ -199,6 +199,20 @@ describe("shared interactive protocol", () => {
     expect(sessionStorage.getItem(storedCommands)).toBeNull();
   });
 
+  it("does not offer to resend an approval already resolved elsewhere", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({ code: "reply_not_pending" }, { status: 409 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { useCommands } = await import("@/stores/commands");
+    await expect(useCommands.getState().submit({
+      ...intent,
+      command: { type: "reply_permission", request_id: "script:worker:5:call:1", allow: true },
+    })).rejects.toMatchObject({ code: "reply_not_pending" });
+    expect(useCommands.getState().pending).toHaveLength(0);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it("waits for explicit resend after a missing receipt and retains the command identity", async () => {
     vi.resetModules();
     const fetchMock = vi

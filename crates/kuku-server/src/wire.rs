@@ -268,7 +268,8 @@ pub(crate) fn agent_summary(agent: &AgentSnapshot) -> Value {
     })
 }
 
-pub(crate) fn history_entry(event: &StoredEvent, turns: &TurnLookup) -> Option<Value> {
+#[cfg(test)]
+fn history_entry(event: &StoredEvent, turns: &TurnLookup) -> Option<Value> {
     history_entry_for_agent(event, turns, event_agent(&event.payload).unwrap_or("main"))
 }
 
@@ -515,21 +516,32 @@ pub(crate) fn retry_metadata(record: &Value) -> Option<Value> {
     }))
 }
 
-pub(crate) fn committed_frame(
+#[cfg(test)]
+fn committed_frame(
     event: &StoredEvent,
     target: Option<&str>,
     include_agent_activity: bool,
     turns: &TurnLookup,
 ) -> Value {
+    committed_frame_for_agent(event, None, target, include_agent_activity, turns)
+}
+
+pub(crate) fn committed_frame_for_agent(
+    event: &StoredEvent,
+    turn_owner: Option<&str>,
+    target: Option<&str>,
+    include_agent_activity: bool,
+    turns: &TurnLookup,
+) -> Value {
     let kind = event.payload.kind_name();
-    let agent = event_agent(&event.payload);
+    let agent = event_agent(&event.payload).or(turn_owner);
     let mut value = json!({"type":"committed","id":event.id,"kind":kind});
     if let Some(agent) = agent {
         value["agent"] = json!(agent);
     }
     let matches = target.is_none_or(|target| agent.unwrap_or("main") == target);
     if matches {
-        if let Some(entry) = history_entry(event, turns) {
+        if let Some(entry) = history_entry_for_agent(event, turns, agent.unwrap_or("main")) {
             value["entry"] = entry;
         }
         match &event.payload {

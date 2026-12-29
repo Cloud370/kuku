@@ -1,4 +1,38 @@
+import type { PendingApproval } from "@/api/sessions";
 import { Button } from "@/components/ui/Button";
+import { visibleOutput } from "@/lib/output";
+
+export function ApprovalDock({
+  approval: { request, job_id, blocks_turn },
+  disabled,
+  onReply,
+}: {
+  approval: PendingApproval;
+  disabled: boolean;
+  onReply: (agent: string, requestId: string, allow: boolean) => void;
+}) {
+  const owner = request.conversation;
+  const binding = request.binding;
+  const detail = [
+    job_id && `Job ${job_id} · ${blocks_turn ? "Turn waiting" : "Background"}`,
+    request.workspace,
+    binding && `${binding.server}.${binding.tool} (${binding.scope})`,
+    request.candidate !== request.summary && request.candidate,
+    request.arguments !== undefined && JSON.stringify(request.arguments, null, 2),
+  ].filter(Boolean).join("\n");
+  return (
+    <PermissionDock
+      toolName={`${owner} · ${request.tool}`}
+      riskLabel={request.risk}
+      requestId={request.id}
+      summary={visibleOutput(request.summary)}
+      detail={visibleOutput(detail)}
+      disabled={disabled}
+      onDeny={() => { onReply(owner, request.id, false); }}
+      onAllowOnce={() => { onReply(owner, request.id, true); }}
+    />
+  );
+}
 
 export type PermissionDockProps = {
   toolIcon?: string;
@@ -28,7 +62,7 @@ export function PermissionDock({
       <div className="flex items-start gap-3">
         <span className="text-[var(--text-lg)] shrink-0 mt-0.5">{toolIcon}</span>
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 mb-1">
+          <div className="flex flex-wrap items-center gap-2 mb-1 break-all">
             <span className="text-[var(--text-sm)] font-medium text-[var(--color-text-primary)]">
               {toolName}
             </span>

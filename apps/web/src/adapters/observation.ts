@@ -1,4 +1,4 @@
-import type { Entry, Observation, Snapshot } from "@/api/sessions";
+import type { Entry, Observation, PendingApproval, Snapshot } from "@/api/sessions";
 
 export interface ToolPreview {
   id: string;
@@ -17,6 +17,8 @@ interface Preview {
 
 export interface ConversationView {
   snapshot: Snapshot | null;
+  approvals: PendingApproval[];
+  approvalError?: string;
   entries: Entry[];
   before: number | null;
   preview: Preview | null;
@@ -31,6 +33,7 @@ export interface ConversationView {
 
 export const emptyConversation: ConversationView = {
   snapshot: null,
+  approvals: [],
   entries: [],
   before: null,
   preview: null,

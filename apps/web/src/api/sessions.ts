@@ -93,10 +93,20 @@ export interface CommandResult {
 
 export interface PermissionRequest {
   id: string;
+  conversation: string;
   tool: string;
   risk: string;
   summary: string;
   candidate?: string;
+  workspace?: string | null;
+  binding?: { server: string; tool: string; scope: string };
+  arguments?: unknown;
+}
+
+export interface PendingApproval {
+  request: PermissionRequest;
+  job_id: string | null;
+  blocks_turn: boolean;
 }
 
 export interface QuestionRequest {
@@ -323,6 +333,14 @@ export function resolveWorkspace(workspace: string, signal?: AbortSignal) {
 
 export function fetchSnapshot(target: Target, signal: AbortSignal) {
   return get<Snapshot>(`${sessionPath(target.session)}/snapshot?${targetQuery(target)}`, signal);
+}
+
+export function fetchApprovals({ workspace, session }: Target, signal: AbortSignal) {
+  const params = new URLSearchParams({ workspace });
+  return get<{ ok: true; approvals: PendingApproval[] }>(
+    `${sessionPath(session)}/permissions?${params}`,
+    signal,
+  );
 }
 
 export function fetchAgents({ workspace, session }: Target, signal: AbortSignal) {

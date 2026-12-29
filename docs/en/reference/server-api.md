@@ -46,6 +46,8 @@ The status response includes the build `version`, `instance_id`, `pid`, effectiv
 
 `GET /service/model-default-plan` is available on a managed service with an active config file. It requires bearer authentication and accepts the query fields `connection`, `model`, and `config_sha256`. The service checks the requested connection and exact model ID against its active file in its own environment. The response includes `config_sha256` and, when the old default needs an explicit registration, `register_previous_default`. The client can use this response to perform a guarded local file edit. Planning is a file-only check and returns `Cache-Control: no-store`.
 
+Use the Session’s pending list to show approvals across Agents, including scripts and background Jobs. The Web client displays each request with its owner and sends the reply to `request.conversation`. Refresh the list after reconnecting or replying from another client.
+
 Pass `workspace` as a query parameter for both permission endpoints. Workspace mode is a JSON string (`"full"`, `"ask"`, or `"read-only"`), or `null` on GET before a preference is saved. PUT accepts a mode string and applies it to the workspace’s open Sessions. The Session endpoint returns `approvals` containing `request` and optional `job_id`. Reply with a `reply_permission` command for the request’s Agent and ID.
 
 ## Commands and receipts
@@ -152,7 +154,7 @@ When available, `agent.turn_started_at_ms` is the latest Turn's first admission 
 
 `GET /sessions/{id}/history/destinations/{event_id}/files` accepts `workspace` and `agent`. It returns `changes`, `skipped` and the plan `fingerprint`. Each change includes `path`, `remove` and `lines` (added and removed, or null). Pass the approved fingerprint as `history_jump.file_restore` to apply the preview. Omitting it keeps the files.
 
-When present, a committed frame's `delivery` associates queue changes with command IDs. `accepted` carries `input_ids` and the frame’s `turn` identifies the Turn admitting them, including steering admissions. `withdrawn` carries `input_id`, and `replaced` carries `input_id` and `replacement_id`. `message_rewind` and `history_jump` frames carry `rewind_command_id` so the initiating client can restore the unsent draft on commit.
+A committed frame’s `delivery` reports queue changes. `accepted` carries `receipt_ids` (each input’s `receipt.event_id` in admission order) and the frame’s `turn` identifies the Turn admitting them, including steering admissions. `withdrawn` carries `input_id`, and `replaced` carries `input_id` and `replacement_id`. `message_rewind` and `history_jump` frames carry `rewind_command_id` so the initiating client can restore the unsent draft on commit. If several delegation results share a receipt ID, refresh the queue snapshot to see which requests remain pending.
 
 A snapshot requested with `progress=true` may include `reply_preview` for the selected Agent. It carries `execution_id`, `turn`, optional `turn_number`, `phase`, `text` and `truncated`. The phase is `thinking`, `streaming` or `tool_arguments`. The text is a UTF-8 prefix of the active request's visible reply capped at 64 KiB. `truncated` means the reply has already exceeded the retained prefix. An optional `reasoning_preview` carries a bounded prefix of provider-visible reasoning text or a published summary for the selected Agent. Responses can supply this through typed reasoning or summary text in the stream or final output. Opaque reasoning state contributes activity and stays in provider replay. Live `reasoning_preview` events append to the text. Committed assistant entries can carry the same field.
 
@@ -178,7 +180,7 @@ An explicit interruption can produce a `status` entry with `status: "interrupted
 
 If the provider stream fails after emitting text, its `turn.interrupted` history entry includes `partial_reply` with up to 64 KiB of UTF-8 text and a `truncated` flag. Render it as interrupted output and replace the live preview. The separate `model.error` entry carries the provider diagnostic.
 
-A settled Turn can have a `turn_summary` entry. When a Turn is explicitly interrupted, its interrupted `status` entry can carry the same summary. The `turn_summary` object has `tool_calls`, the count of committed tool calls including calls awaiting authorization. Available measurements include `elapsed_ms` from admission to settlement, `input_tokens` and `output_tokens` when all model requests reported the corresponding count, and `cache_hit_percent` over requests with paired cache-read and input counts.
+A settled Turn can have a `turn_summary` entry. An explicit interruption freezes the summary on the `status` entry with counters received up to the stop. Later accounting updates the Agent totals without rewriting that entry. The `turn_summary` object has `tool_calls`, the count of committed tool calls including calls awaiting authorization. Available measurements include `elapsed_ms` from admission to settlement, `input_tokens` and `output_tokens` when all model requests reported the corresponding count, and `cache_hit_percent` over requests with paired cache-read and input counts.
 
 Agent snapshots and summaries include a nullable `title`. A committed `agent_renamed` operation sets `state_changed: true` without adding a conversation entry. Refresh the Agent summary to display its new title. The summary's `model` is the effective model ID, or `null` if unknown. While an execution has a bound configuration, it takes precedence over pending changes.
 
@@ -198,7 +200,7 @@ To answer `ask_user` or a deferred tool authorization, use the request ID from t
 
 `/events?workspace=...&after=0&limit=100` returns `events` and `next_after`. The raw event page is for auditing. Each record has an `id` and `payload`. An optional `agent` filter applies within the scanned page, and `next_after` advances even if that page has no matches. See [Session events](events.md) for the journal schema.
 
-To read older pages, pass `reverse=true` for the latest page or `before=<id>` for records strictly below that ID. Both return the page in ascending event order and report the oldest scanned ID in `next_before`. Use that ID to continue toward earlier history.
+To read older pages, pass `reverse=true` for the latest page or `before=<id>` for records strictly below that ID. Both return the page in ascending event order and report the oldest scanned ID in `next_before`. Use that ID to continue toward earlier history. Keep paging while the cursor advances, even on an empty filtered page. The Rust client accepts an optional Agent in both `events` and `events_before`. Approval records follow the Agent that owns the Turn.
 
 Read a known tool output by its ID in `/outputs/{output_id}`, passing `workspace` and optionally `agent` (default `main`), `offset` and `max_bytes`. The Agent must own or have received the output. The response wraps the chunk in `output`. Pass `output.next_offset` to continue when `output.has_more` is true. [Retained output](tools.md)
 
