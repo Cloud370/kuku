@@ -333,6 +333,10 @@ impl App {
         let label = tier.as_deref().unwrap_or(ui().app_follow_tier());
         let agent = &target.origin.target.agent;
         let message = ui().app_tier_selected(agent.to_string(), label.to_string());
+        if !self.is_subagent() {
+            let route = kuku::config::ModelRef::new(&target.model.connection, &target.model.model);
+            self.remember_model_choice(crate::config::ModelChoice::Tier(route, tier.clone()));
+        }
         if target.config.service_tier != tier {
             let mut config = target.config.clone();
             config.service_tier = tier;

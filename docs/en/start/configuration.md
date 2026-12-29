@@ -76,7 +76,7 @@ Check for `true` in `evidence.text_returned` for text and `evidence.tool_round_t
 
 ## Select a model
 
-Open `/model`, type to filter and press Enter to switch **the selected Agent**. To change **the default for new Sessions**, highlight a model, press `Alt+D` and confirm. Reopening a Session keeps its original default.
+Open `/model`, type to filter and press Enter to switch the current Agent. The TUI uses your main Agent’s last choice on restart and `/new`. Subagent choices stay local to that Agent. To change the shared default, highlight a model, press `Alt+D` and confirm. Existing Sessions keep their settings. [Terminal preferences](../reference/config.md#terminal-preferences)
 
 On a managed local service, `Alt+A` adds a connection or model and `Alt+E` edits one. Under **Settings**, adjust thinking, output limits, capabilities or prices. To edit added tiers, open **Model capabilities → Custom service tiers**. [Thinking and speed controls](../reference/cli.md#slash-commands)
 

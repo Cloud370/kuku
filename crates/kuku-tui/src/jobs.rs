@@ -66,7 +66,7 @@ pub(crate) enum Job {
         crate::setup::removal::Scope,
     ),
     Remove(u64, Selection, Box<crate::setup::removal::Plan>),
-    SaveThinking(crate::config::ThinkingChange),
+    SaveModelPreference(crate::config::ModelChange),
     SaveLanguage(Option<crate::i18n::Language>, crate::i18n::Language),
     OpenModelEditor(u64, crate::setup::SetupIntent),
     SaveModelEditor(u64, Box<crate::setup::ModelEditor>),
@@ -172,7 +172,7 @@ pub(crate) enum Update {
     ModelEditorOpened(u64, Result<Box<crate::setup::ModelEditor>, String>),
     ModelEditorSaved(u64, Box<crate::setup::ModelEditor>, Result<bool, String>),
     ModelSettingSaved(kuku::config::ModelRef, Result<bool, String>),
-    ThinkingSaved(Result<(), String>),
+    ModelPreferenceSaved(Result<(), String>),
     PreparedCredentialRepair(u64, Selection, Result<PreparedCredentialRepair, String>),
     SavedCredentialRepair(u64, Selection, Result<CredentialRepairApplied, String>),
     Connected {
@@ -353,15 +353,15 @@ impl Jobs {
                     Update::ModelEditorSaved(ticket, editor, result)
                 });
             }
-            Job::SaveThinking(change) => {
+            Job::SaveModelPreference(change) => {
                 let options = self.options.clone();
                 self.spawn(async move {
                     let result = crate::i18n::blocking(move || {
-                        crate::config::save_thinking(&options, &change)
+                        crate::config::save_model_preference(&options, &change)
                     })
                     .await
                     .unwrap_or_else(|error| Err(error.to_string()));
-                    Update::ThinkingSaved(result)
+                    Update::ModelPreferenceSaved(result)
                 });
             }
             Job::SaveLanguage(previous, choice) => {
@@ -875,7 +875,7 @@ async fn run_connected(
         | Job::PrepareRemoval(..)
         | Job::Remove(..)
         | Job::SaveModelEditor(..)
-        | Job::SaveThinking(..)
+        | Job::SaveModelPreference(..)
         | Job::SaveLanguage(..)
         | Job::SaveModelSetting(..)
         | Job::PrepareCredentialRepair { .. }

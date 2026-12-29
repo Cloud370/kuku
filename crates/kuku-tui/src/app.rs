@@ -35,6 +35,7 @@ pub(crate) mod input_history;
 mod language;
 mod model_default;
 mod model_editor;
+mod model_preferences;
 mod navigation;
 mod notice;
 mod pending;
@@ -142,7 +143,7 @@ pub(crate) struct Pane {
     pub(crate) pending_selected_reply_copy: Option<u64>,
     pub(crate) initial_config: AgentConfig,
     initial_model: Option<ModelSelection>,
-    initial_thinking_refresh: bool,
+    model_preview: model_default::Preview,
     config_receipt: Option<(u64, Box<AgentConfig>)>,
     pub(crate) model_problem: Option<String>,
     pub(crate) opening: bool,
@@ -270,7 +271,7 @@ impl Pane {
     }
 
     pub(crate) fn waiting_for_configuration(&self) -> bool {
-        self.config_receipt.is_some() || self.initial_thinking_refresh
+        self.config_receipt.is_some() || self.model_preview == model_default::Preview::Refresh
     }
 
     pub(crate) fn effective_model_identity(&self) -> Option<(&str, &str, Option<&str>)> {
@@ -487,7 +488,7 @@ pub(crate) struct App {
     pub(crate) generation: u64,
     next_modal: u64,
     model_version: u64,
-    thinking: Option<thinking::Remembered>,
+    remembered: Option<model_preferences::Remembered>,
     pending_model_default: Option<PendingDefaultSave>,
     saving_model_default: Option<(u64, Selection)>,
     pending_queue_action: Option<PendingQueueAction>,
@@ -585,7 +586,7 @@ impl App {
             generation: 0,
             next_modal: 0,
             model_version: 0,
-            thinking: None,
+            remembered: None,
             pending_model_default: None,
             saving_model_default: None,
             pending_queue_action: None,
@@ -695,7 +696,7 @@ impl App {
             .values()
             .any(|item| matches!(item.stage, PendingStage::Saving))
             || self.panes.values().any(|pane| pane.value_saving)
-            || self.saving_thinking()
+            || self.saving_model_preferences()
         {
             self.quit_after_save = true;
             self.message(ui().app_pending());
@@ -921,10 +922,10 @@ impl App {
             Update::ModelEditorSaved(ticket, editor, result) => {
                 self.model_editor_saved(ticket, editor, result)
             }
-            Update::ThinkingSaved(result) => self.thinking_saved(result),
+            Update::ModelPreferenceSaved(result) => self.model_preference_saved(result),
             Update::ModelSettingSaved(route, result) => {
                 if result.is_ok() {
-                    self.remember_thinking(route, None);
+                    self.remember_model_choice(crate::config::ModelChoice::Thinking(route, None));
                 }
                 self.model_setting_saved(result)
             }

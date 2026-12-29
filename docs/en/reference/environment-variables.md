@@ -4,7 +4,7 @@
 
 | Variable | Meaning |
 |---|---|
-| `KUKU_HOME` | Override the default data directory (`~/.kuku`) |
+| `KUKU_HOME` | Override the default data directory (`~/.kuku`), including [terminal preferences](config.md#terminal-preferences) |
 | `KUKU_TUI_STATUSLINE` | Comma-separated status-line fields for this TUI launch (`none` hides it). [Terminal preferences](config.md#terminal-preferences) |
 | `NO_COLOR`, `TERM` | Disable color with `NO_COLOR` or `TERM=dumb`. In automatic mode `TERM` containing `256color` requests the indexed palette. |
 | `COLORTERM`, `WT_SESSION` | In automatic mode `truecolor`, `24bit`, a Windows Terminal session or a `-direct` terminal selects RGB. Other terminals fall back to basic ANSI. [Terminal preferences](config.md#terminal-preferences) |

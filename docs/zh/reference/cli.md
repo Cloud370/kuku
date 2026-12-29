@@ -143,8 +143,8 @@ TUI 在客户端数据目录的 `input-history/` 保存已收到接收回执的�
 | `/sidebar` | | 显示或隐藏[侧栏](#侧栏)。 |
 | `/jobs` | `/job`、`/ps` | [浏览后台 Jobs](#后台-jobs)，也可用 `/jobs cancel <id>` 查看取消影响。 |
 | `/language` | | **语言 / Language**。用 ↑/↓ 预览跟随系统、简体中文或 English，Enter 保存到本地，Esc 恢复原设置。 |
-| `/model` | `/models` | 直接输入筛选，用 ↑/↓ 和 Enter 为当前 Agent 切换模型。本地操作包括 `Alt+A` 新增、`Alt+E` 编辑、`Alt+D` 设为默认和 `Alt+X` [核对删除范围](../start/configuration.md#交互式配置)。 |
-| `/service-tier [档位]` | `/speed`、`/tier`、`/fast`、`/ultra`、`/ultrafast`、`/ultrfast` | 在会话输入框上方选择当前 Agent 的服务档位。快捷命令选择 `fast` 或 `ultrafast`。选择 **Follow model default** 清除覆盖设置。输入可筛选已有档位，按 Tab 补全选中的档位。添加未知档位时可以选择是否探测。 |
+| `/model` | `/models` | 直接输入筛选，用 ↑/↓ 和 Enter 为当前 Agent 切换模型。主 Agent 的选择会用于下次启动和 `/new`。本地操作包括 `Alt+A` 新增、`Alt+E` 编辑、`Alt+D` 设为默认和 `Alt+X` [核对删除范围](../start/configuration.md#交互式配置)。 |
+| `/service-tier [档位]` | `/speed`、`/tier`、`/fast`、`/ultra`、`/ultrafast`、`/ultrfast` | 在会话输入框上方选择当前 Agent 的服务档位。快捷命令选择 `fast` 或 `ultrafast`。主 Agent 按连接和模型记住档位，选择 **Follow model default** 清除偏好。输入可筛选已有档位，按 Tab 补全选中的档位。添加未知档位时可以选择是否探测。 |
 | `/thinking` | `/think`、`/effort` | 选择等级与 `Ctrl+T` 作用相同。主 Agent 选择“使用默认值”会一并清除该模型的 TUI 偏好。可写本地路由上按 `D` + `Enter` 保存公共模型默认值，同时清除该路由的 TUI 偏好，已有 Agent 的显式设置不变。 |
 | `/statusline` | `/status-line` | 预览、开关、排序并保存状态栏字段到 `tui.toml`。 |
 | `/permissions [full\|ask\|read-only]` | `/perm`、`/permission` | 打开权限菜单或直接设定模式。 |

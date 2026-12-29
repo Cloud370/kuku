@@ -4,7 +4,7 @@
 
 | 变量 | 含义 |
 |---|---|
-| `KUKU_HOME` | 覆盖默认数据目录（默认 `~/.kuku`） |
+| `KUKU_HOME` | 覆盖默认数据目录（默认 `~/.kuku`），包括[终端偏好](config.md#终端偏好) |
 | `KUKU_TUI_STATUSLINE` | 本次 TUI 启动的状态栏字段列表，逗号分隔（`none` 隐藏）。[终端偏好](config.md#终端偏好) |
 | `NO_COLOR`、`TERM` | 设置 `NO_COLOR` 或 `TERM=dumb` 关闭颜色。自动模式下 `TERM` 含 `256color` 时使用索引色。 |
 | `COLORTERM`、`WT_SESSION` | 自动模式下 `truecolor`、`24bit`、Windows Terminal 会话或 `-direct` 终端使用 RGB，其他终端回退到基础 ANSI。参见[终端偏好](config.md#终端偏好)。 |

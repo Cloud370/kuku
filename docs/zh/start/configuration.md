@@ -76,7 +76,7 @@ kuku config test --connection work --model your-model-id --check tools
 
 ## 选择模型
 
-打开 `/model`，输入关键词筛选，按 Enter 切换**当前 Agent** 的模型。要改**新会话的默认模型**，选中模型后按 `Alt+D` 并确认。重新打开已有会话时，仍沿用该会话原来的默认值。
+打开 `/model`，输入关键词筛选，按 Enter 切换当前 Agent 的模型。在主 Agent 上选的模型会用于下次启动和 `/new`。在子 Agent 里切换只影响它自己。要改公共默认模型，选中模型后按 `Alt+D` 并确认。重开已有会话仍沿用原来的设置。[终端偏好](../reference/config.md#终端偏好)
 
 使用本地受管服务时，按 `Alt+A` 添加连接或模型，按 `Alt+E` 编辑。可在**设置**里调整思考档位、输出上限、模型能力和价格。要编辑自己添加的服务档位，进入**模型能力 → 自定义服务档位**。[思考和速度快捷键](../reference/cli.md#斜杠命令)
 

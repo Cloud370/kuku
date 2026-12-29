@@ -1100,6 +1100,16 @@ reasoning_efforts = ["none"]
             assert client.request("GET", "/models").as_json()["default_model"] == original
             assert config_path.read_text(encoding="utf-8") == config
 
+            terminal.exit_cleanly()
+
+        with client.terminal(client.workspace("work-remembered-route")) as terminal:
+            terminal.expect("New session", state="Ready", also=(model,))
+            reply(terminal, "Reuse my last main route", "Remembered route verified.", limit=2048)
+            terminal.exit_cleanly()
+
+        with client.terminal(workspace) as terminal:
+            terminal.resume("Use the alternate connection")
+            terminal.expect("The first Agent used the alternate route.")
             model_picker(terminal, original)
             terminal.press("\r")
             terminal.expect("The first Agent used the alternate route.", absent=("Model route",))
@@ -1134,7 +1144,7 @@ reasoning_efforts = ["none"]
             terminal.expect("The saved default opened a new Session.")
             reply(terminal, "Verify the reopened Session model", "The reopened Session kept its model.", limit=2048)
             terminal.exit_cleanly()
-    assert alternate_requests == [("POST", "/v1/messages", "fixture-alternate-key")] * 3
+    assert alternate_requests == [("POST", "/v1/messages", "fixture-alternate-key")] * 4
     client.provider.assert_idle()
     (client.directory / "model-default.json").write_text(json.dumps({
         "initial_models_screen": initial_models,

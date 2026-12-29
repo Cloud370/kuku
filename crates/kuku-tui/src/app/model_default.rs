@@ -8,6 +8,14 @@ use crate::model_default::PreparedDefaultSave;
 
 use super::{App, Modal, Pane, PendingStage};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Preview {
+    #[default]
+    Current,
+    Remembered,
+    Refresh,
+}
+
 pub(super) struct PendingDefaultSave {
     ticket: u64,
     selection: Selection,
@@ -247,6 +255,9 @@ impl App {
             return;
         }
         self.saving_model_default = None;
+        if result.is_ok() {
+            self.remember_model_choice(crate::config::ModelChoice::Last(None));
+        }
         match result {
             Ok(true) => {
                 if !self.pane().exists {
@@ -287,21 +298,38 @@ impl App {
                 && !pane.model_route_changed(&config)
                 && pane.initial_config.reasoning_effort != config.reasoning_effort;
             pane.initial_config = config;
-            self.request_model_preview(keep);
+            self.request_model_preview(if keep {
+                Preview::Refresh
+            } else {
+                Preview::Current
+            });
         }
     }
 
     pub(super) fn preview_model(&mut self) {
-        self.request_model_preview(false);
+        let config = &self.pane().initial_config;
+        let prefer_last =
+            config.model.is_none() && config.connection.is_none() && self.last_model().is_some();
+        self.request_model_preview(if prefer_last {
+            Preview::Remembered
+        } else {
+            Preview::Current
+        });
     }
 
-    fn request_model_preview(&mut self, keep: bool) {
+    fn request_model_preview(&mut self, preview: Preview) {
         if self.require_service() {
             self.model_version = self.model_version.wrapping_add(1);
-            let config = self.pane().initial_config.clone();
+            let mut config = self.pane().initial_config.clone();
+            if preview == Preview::Remembered
+                && let Some(route) = self.last_model()
+            {
+                config.connection = Some(route.connection.clone());
+                config.model = Some(route.model.clone());
+            }
             let pane = self.pane_mut();
-            pane.initial_thinking_refresh = keep;
-            if !keep {
+            pane.model_preview = preview;
+            if preview != Preview::Refresh {
                 pane.model_problem = None;
                 pane.initial_model = None;
             }
@@ -317,23 +345,38 @@ impl App {
         if version != self.model_version || self.pane().exists {
             return;
         }
-        if let Ok(model) = &result
-            && !self.pane().initial_thinking_refresh
-            && let Some(effort) = self.draft_effort(model)
+        let preview = std::mem::take(&mut self.pane_mut().model_preview);
+        if preview == Preview::Remembered
+            && let Err(error) = &result
+            && matches!(
+                error.code(),
+                Some("model_configuration" | "invalid_request")
+            )
         {
-            // Bind the preference to the exact route we validated. Resolve it
-            // with the service so the TUI never predicts provider settings.
-            let config = &mut self.pane_mut().initial_config;
-            config.connection = Some(model.connection.clone());
-            config.model = Some(model.model.clone());
-            config.reasoning_effort = Some(effort.clone());
-            if model.settings.reasoning_effort.as_deref() != Some(&effort) {
-                self.request_model_preview(true);
-                return;
+            // A removed route must not strand new drafts. Never substitute
+            // a route for explicit selections or for transport failures.
+            self.message(ui().models_last_unavailable());
+            self.request_model_preview(Preview::Current);
+            return;
+        }
+        if let Ok(model) = &result
+            && preview != Preview::Refresh
+        {
+            let mut config = self.pane().initial_config.clone();
+            let route = ModelRef::new(&model.connection, &model.model);
+            self.apply_model_preferences(&mut config, &route, &model.capabilities);
+            let settings_changed = config != self.pane().initial_config;
+            if preview == Preview::Remembered || settings_changed {
+                config.connection = Some(route.connection);
+                config.model = Some(route.model);
+                self.pane_mut().initial_config = config;
+                if settings_changed {
+                    self.request_model_preview(Preview::Refresh);
+                    return;
+                }
             }
         }
         let pane = self.pane_mut();
-        pane.initial_thinking_refresh = false;
         match result {
             Ok(model) => {
                 pane.initial_model = Some(model);

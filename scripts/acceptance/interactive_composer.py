@@ -342,7 +342,7 @@ def composer_actions(client):
     # D changed the shared default, leaving the existing Agent's override intact.
     saved_config = config.read_bytes()
     with client.terminal(workspace) as terminal:
-        terminal.expect(f"{model} low", state="Ready")
+        terminal.expect(f"{model} low turbo", state="Ready")
         terminal.resume(input_text)
         terminal.expect(f"{model} high", also=(output,))
         terminal.press("\x14")

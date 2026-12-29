@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use kuku::config::ModelRef;
 use kuku_client::ConnectionOptions;
 use serde::Deserialize;
 use tempfile::NamedTempFile;
@@ -26,7 +27,11 @@ struct TuiFile {
     #[serde(default)]
     theme: Theme,
     #[serde(default)]
-    thinking: BTreeMap<String, ThinkingLevels>,
+    last_model: BTreeMap<String, ModelRef>,
+    #[serde(default)]
+    thinking: BTreeMap<String, RouteValues>,
+    #[serde(default)]
+    service_tiers: BTreeMap<String, RouteValues>,
     statusline: Option<StatusLineFile>,
     notifications: Option<Notifications>,
 }
@@ -68,7 +73,7 @@ impl NotificationSettings {
 pub(crate) struct Preferences {
     pub(crate) language: Option<Language>,
     pub(crate) palette: Palette,
-    pub(crate) thinking: ThinkingLevels,
+    pub(crate) models: ModelPreferences,
     pub(crate) notifications: NotificationSettings,
     pub(crate) statusline: StatusLineSettings,
     pub(crate) problem: Option<String>,
@@ -90,15 +95,12 @@ impl Preferences {
             ..Default::default()
         };
         let mut language = None;
-        let mut thinking = BTreeMap::new();
+        let mut models = ModelPreferences::default();
         let mut palette = None;
         let mut problem = None;
         match path.as_deref().map_err(Clone::clone).and_then(load_file) {
             Ok(mut file) => {
-                thinking = file
-                    .thinking
-                    .remove(&service_key(options))
-                    .unwrap_or_default();
+                models = file.take_models(&service_key(options));
                 language = file.language;
                 notifications.active = file.notifications.unwrap_or_default();
                 let locale = language
@@ -130,7 +132,7 @@ impl Preferences {
         Self {
             language,
             palette: palette.unwrap_or_default(),
-            thinking,
+            models,
             statusline,
             notifications,
             problem,
@@ -217,7 +219,77 @@ fn parse_statusline(statusline: Option<StatusLineFile>) -> Result<StatusLine, St
     }
 }
 
-pub(crate) type ThinkingLevels = BTreeMap<String, BTreeMap<String, String>>;
+type RouteValues = BTreeMap<String, BTreeMap<String, String>>;
+
+#[derive(Default)]
+pub(crate) struct ModelPreferences {
+    pub(crate) last: Option<ModelRef>,
+    pub(crate) thinking: RouteValues,
+    pub(crate) tiers: RouteValues,
+}
+
+impl TuiFile {
+    fn take_models(&mut self, service: &str) -> ModelPreferences {
+        ModelPreferences {
+            last: self.last_model.remove(service),
+            thinking: self.thinking.remove(service).unwrap_or_default(),
+            tiers: self.service_tiers.remove(service).unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelChoice {
+    Last(Option<ModelRef>),
+    Thinking(ModelRef, Option<String>),
+    Tier(ModelRef, Option<String>),
+}
+
+impl ModelChoice {
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Last(_), Self::Last(_)) => true,
+            (Self::Thinking(a, _), Self::Thinking(b, _)) | (Self::Tier(a, _), Self::Tier(b, _)) => {
+                a == b
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ModelPreferences {
+    pub(crate) fn replace(&mut self, choice: &ModelChoice) -> ModelChoice {
+        fn set(
+            values: &mut RouteValues,
+            route: &ModelRef,
+            value: &Option<String>,
+        ) -> Option<String> {
+            if let Some(value) = value {
+                return values
+                    .entry(route.connection.clone())
+                    .or_default()
+                    .insert(route.model.clone(), value.clone());
+            }
+            let models = values.get_mut(&route.connection)?;
+            let previous = models.remove(&route.model);
+            if models.is_empty() {
+                values.remove(&route.connection);
+            }
+            previous
+        }
+        match choice {
+            ModelChoice::Last(route) => {
+                ModelChoice::Last(std::mem::replace(&mut self.last, route.clone()))
+            }
+            ModelChoice::Thinking(route, level) => {
+                ModelChoice::Thinking(route.clone(), set(&mut self.thinking, route, level))
+            }
+            ModelChoice::Tier(route, tier) => {
+                ModelChoice::Tier(route.clone(), set(&mut self.tiers, route, tier))
+            }
+        }
+    }
+}
 
 fn service_key(options: &ConnectionOptions) -> String {
     use sha2::{Digest, Sha256};
@@ -237,68 +309,78 @@ fn service_key(options: &ConnectionOptions) -> String {
 }
 
 #[derive(Clone)]
-pub(crate) struct ThinkingChange {
-    pub(crate) route: kuku::config::ModelRef,
-    pub(crate) previous: Option<String>,
-    pub(crate) choice: Option<String>,
+pub(crate) struct ModelChange {
+    pub(crate) previous: ModelChoice,
+    pub(crate) choice: ModelChoice,
 }
 
-pub(crate) fn save_thinking(
+pub(crate) fn save_model_preference(
     options: &ConnectionOptions,
-    change: &ThinkingChange,
+    change: &ModelChange,
 ) -> Result<(), String> {
     let path = preferences_path(options)?;
     let service = service_key(options);
-    let connection = change.route.connection.as_str();
-    let model = change.route.model.as_str();
-    modify(&path, |file| {
-        let current = file
-            .get("thinking")
-            .and_then(|root| root.get(&service))
-            .and_then(|routes| routes.get(connection))
-            .and_then(|models| models.get(model))
-            .and_then(Item::as_str);
-        if current == change.choice.as_deref() {
+    modify(&path, |file, mut parsed| {
+        let current = parsed.take_models(&service).replace(&change.choice);
+        if current == change.choice {
             return Ok(());
         }
-        if current != change.previous.as_deref() {
+        if current != change.previous {
             return Err(ui().preferences_conflict().into());
         }
-        if let Some(level) = &change.choice {
-            let mut parent: &mut dyn toml_edit::TableLike = file.as_table_mut();
-            for key in ["thinking", service.as_str(), connection] {
-                parent = parent
-                    .entry(key)
-                    .or_insert_with(|| Item::Table(Table::new()))
-                    .as_table_like_mut()
-                    .ok_or(ui().preferences_conflict())?;
+        let root = file.as_table_mut();
+        match &change.choice {
+            ModelChoice::Last(route) => {
+                let item = route.as_ref().map(|route| {
+                    let mut entry = toml_edit::InlineTable::new();
+                    entry.insert("connection", route.connection.as_str().into());
+                    entry.insert("model", route.model.as_str().into());
+                    value(entry)
+                });
+                set_preference(root, &["last_model", &service], item)
             }
-            parent.insert(model, value(level.clone()));
-        } else {
-            let conflict = || ui().preferences_conflict().to_owned();
-            let root = file["thinking"].as_table_like_mut().ok_or_else(conflict)?;
-            let routes = root
-                .get_mut(&service)
-                .and_then(Item::as_table_like_mut)
-                .ok_or_else(conflict)?;
-            let models = routes
-                .get_mut(connection)
-                .and_then(Item::as_table_like_mut)
-                .ok_or_else(conflict)?;
-            models.remove(model);
-            if models.is_empty() {
-                routes.remove(connection);
-            }
-            if routes.is_empty() {
-                root.remove(&service);
-            }
-            if root.is_empty() {
-                file.remove("thinking");
+            ModelChoice::Thinking(route, setting) | ModelChoice::Tier(route, setting) => {
+                let group = if matches!(change.choice, ModelChoice::Thinking(..)) {
+                    "thinking"
+                } else {
+                    "service_tiers"
+                };
+                set_preference(
+                    root,
+                    &[group, &service, &route.connection, &route.model],
+                    setting.as_deref().map(value),
+                )
             }
         }
-        Ok(())
     })
     .map_err(|error| file_problem(&path, error))
+}
+
+// Only edit the selected leaf. Keep other services and hand-written comments.
+fn set_preference(
+    table: &mut dyn toml_edit::TableLike,
+    keys: &[&str],
+    item: Option<Item>,
+) -> Result<(), String> {
+    let key = keys[0];
+    if keys.len() == 1 {
+        if let Some(item) = item {
+            table.insert(key, item);
+        } else {
+            table.remove(key);
+        }
+        return Ok(());
+    }
+    let child = table
+        .entry(key)
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or(ui().preferences_conflict())?;
+    set_preference(child, &keys[1..], item)?;
+    if child.is_empty() {
+        table.remove(key);
+    }
+    Ok(())
 }
 
 pub(crate) type LanguageSave = Result<(), (Option<Language>, String)>;
@@ -309,7 +391,7 @@ pub(crate) fn save_language(
 ) -> LanguageSave {
     let path = preferences_path(options).map_err(|error| (previous, error))?;
     let mut observed = previous;
-    modify(&path, |file| {
+    modify(&path, |file, _| {
         let current = file.get("language").and_then(Item::as_str);
         if current != previous.map(Language::id) && current != Some(choice.id()) {
             observed = Language::ALL.into_iter().find(|l| Some(l.id()) == current);
@@ -323,7 +405,7 @@ pub(crate) fn save_language(
 
 fn modify(
     path: &Path,
-    update: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+    update: impl FnOnce(&mut DocumentMut, TuiFile) -> Result<(), String>,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -337,11 +419,11 @@ fn modify(
         .map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|e| e.to_string())?;
     let original = read_file(path).map_err(|e| e.to_string())?;
-    toml::from_str::<TuiFile>(&original).map_err(|e| e.message().to_owned())?;
+    let parsed = toml::from_str::<TuiFile>(&original).map_err(|e| e.message().to_owned())?;
     let mut file = original
         .parse::<DocumentMut>()
         .map_err(|e| e.message().to_owned())?;
-    update(&mut file)?;
+    update(&mut file, parsed)?;
     let content = file.to_string();
     parse_file(&content)?;
     if read_file(path).map_err(|e| e.to_string())? != original {
@@ -351,7 +433,7 @@ fn modify(
 }
 
 fn save_statusline(path: &Path, layout: &StatusLine) -> Result<(), String> {
-    modify(path, |file| {
+    modify(path, |file, _| {
         let statusline = file
             .as_table_mut()
             .entry("statusline")
@@ -369,7 +451,7 @@ fn save_statusline(path: &Path, layout: &StatusLine) -> Result<(), String> {
 }
 
 fn save_notifications(path: &Path, settings: Notifications) -> Result<(), String> {
-    modify(path, |file| {
+    modify(path, |file, _| {
         let table = file
             .as_table_mut()
             .entry("notifications")
@@ -478,8 +560,45 @@ mod tests {
     }
 
     #[test]
+    fn main_model_and_service_tier_survive_restart_and_clear_independently() {
+        use super::{ModelChange, ModelChoice, ModelPreferences, save_model_preference};
+        let dir = TempDir::new().unwrap();
+        let local = ConnectionOptions {
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let remote = ConnectionOptions {
+            remote: Some("https://other.test".into()),
+            ..local.clone()
+        };
+        let route = kuku::config::ModelRef::new("lab.net", "org/model.v2");
+        let mut settings = ModelPreferences::default();
+        let mut save = |choice| {
+            let previous = settings.replace(&choice);
+            save_model_preference(&local, &ModelChange { previous, choice }).unwrap();
+        };
+        save(ModelChoice::Last(Some(route.clone())));
+        save(ModelChoice::Tier(route.clone(), Some("fast".into())));
+        save(ModelChoice::Thinking(route.clone(), Some("high".into())));
+        let loaded = Preferences::read(&local, None).models;
+        assert_eq!(loaded.last, Some(route.clone()));
+        assert_eq!(loaded.tiers["lab.net"]["org/model.v2"], "fast");
+        assert_eq!(loaded.thinking["lab.net"]["org/model.v2"], "high");
+        let other = Preferences::read(&remote, None).models;
+        assert!(other.last.is_none() && other.tiers.is_empty());
+        save(ModelChoice::Tier(route.clone(), None));
+        let loaded = Preferences::read(&local, None).models;
+        assert!(loaded.tiers.is_empty());
+        assert_eq!(loaded.last, Some(route));
+        save(ModelChoice::Last(None));
+        let loaded = Preferences::read(&local, None).models;
+        assert!(loaded.last.is_none());
+        assert_eq!(loaded.thinking["lab.net"]["org/model.v2"], "high");
+    }
+
+    #[test]
     fn thinking_is_scoped_by_service_and_exact_route_and_rejects_lost_updates() {
-        use super::{ThinkingChange, save_thinking};
+        use super::{ModelChange, ModelChoice, save_model_preference};
         use kuku::config::ModelRef;
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(FILE_NAME);
@@ -493,32 +612,33 @@ mod tests {
         };
         let original = "# do not discard\nlanguage = 'en'\n[theme]\nbase='light'\n";
         fs::write(&path, original).unwrap();
-        let mut change = ThinkingChange {
-            route: ModelRef::new("lab.a", "org/model.v2"),
-            previous: None,
-            choice: Some("low".into()),
+        let route = ModelRef::new("lab.a", "org/model.v2");
+        let level = |name: &str| ModelChoice::Thinking(route.clone(), Some(name.into()));
+        let mut change = ModelChange {
+            previous: ModelChoice::Thinking(route.clone(), None),
+            choice: level("low"),
         };
-        save_thinking(&local, &change).unwrap();
-        assert!(Preferences::read(&remote, None).thinking.is_empty());
-        change.choice = Some("medium".into());
-        save_thinking(&remote, &change).unwrap();
+        save_model_preference(&local, &change).unwrap();
+        assert!(Preferences::read(&remote, None).models.thinking.is_empty());
+        change.choice = level("medium");
+        save_model_preference(&remote, &change).unwrap();
         let saved = fs::read_to_string(&path).unwrap();
         assert!(
             saved.contains(original) && !saved.contains("remote.test"),
             "{saved}"
         );
-        assert!(save_thinking(&local, &change).is_err());
+        assert!(save_model_preference(&local, &change).is_err());
         assert_eq!(saved, fs::read_to_string(&path).unwrap());
         assert_eq!(
-            Preferences::read(&local, None).thinking["lab.a"]["org/model.v2"],
+            Preferences::read(&local, None).models.thinking["lab.a"]["org/model.v2"],
             "low"
         );
-        change.previous = Some("low".into());
-        change.choice = None;
-        save_thinking(&local, &change).unwrap();
-        assert!(Preferences::read(&local, None).thinking.is_empty());
+        change.previous = level("low");
+        change.choice = ModelChoice::Thinking(route.clone(), None);
+        save_model_preference(&local, &change).unwrap();
+        assert!(Preferences::read(&local, None).models.thinking.is_empty());
         assert_eq!(
-            Preferences::read(&remote, None).thinking["lab.a"]["org/model.v2"],
+            Preferences::read(&remote, None).models.thinking["lab.a"]["org/model.v2"],
             "medium"
         );
     }

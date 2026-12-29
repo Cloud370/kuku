@@ -1,8 +1,7 @@
-use crate::config::{ThinkingChange, ThinkingLevels};
+use crate::config::ModelChoice;
 use crate::i18n::ui;
 use kuku::config::{ModelRef, ThinkLevel};
 use kuku::{CapabilitySource, ProviderCapabilities, ProviderSettings};
-use std::collections::VecDeque;
 
 use crate::jobs::Job;
 use crate::menu::{Choice, ChoiceKind, PickerKind};
@@ -59,111 +58,7 @@ impl Pane {
     }
 }
 
-pub(super) struct Remembered {
-    levels: ThinkingLevels,
-    writes: VecDeque<ThinkingChange>,
-}
-
-impl Remembered {
-    pub(super) fn new(levels: ThinkingLevels) -> Self {
-        Self {
-            levels,
-            writes: VecDeque::new(),
-        }
-    }
-    fn set(&mut self, route: &ModelRef, choice: Option<String>) -> Option<String> {
-        if let Some(level) = choice {
-            self.levels
-                .entry(route.connection.clone())
-                .or_default()
-                .insert(route.model.clone(), level)
-        } else {
-            self.levels.get_mut(&route.connection)?.remove(&route.model)
-        }
-    }
-}
-
 impl App {
-    pub(super) fn saving_thinking(&self) -> bool {
-        self.thinking
-            .as_ref()
-            .is_some_and(|settings| !settings.writes.is_empty())
-    }
-
-    // Serialize changes from this window. A fresh draft sees the selected
-    // level immediately, even if the preferences file is on a slow disk.
-    pub(super) fn remember_thinking(&mut self, route: ModelRef, choice: Option<String>) {
-        let Some(settings) = &mut self.thinking else {
-            return;
-        };
-        let previous = settings.set(&route, choice.clone());
-        if previous == choice {
-            return;
-        }
-        let change = ThinkingChange {
-            route,
-            previous,
-            choice,
-        };
-        if settings.writes.is_empty() {
-            self.effects.push(Job::SaveThinking(change.clone()));
-        }
-        settings.writes.push_back(change);
-    }
-
-    pub(super) fn thinking_saved(&mut self, result: Result<(), String>) {
-        let Some(settings) = &mut self.thinking else {
-            return;
-        };
-        let Some(change) = settings.writes.pop_front() else {
-            return;
-        };
-        if result.is_err() {
-            settings
-                .writes
-                .retain(|queued| queued.route != change.route);
-            settings.set(&change.route, change.previous);
-        }
-        if let Some(next) = settings.writes.front() {
-            self.effects.push(Job::SaveThinking(next.clone()));
-        }
-        if let Err(error) = result {
-            self.quit_after_save = false;
-            self.problem(ui().app_effort_save(crate::text::single_line(&error)));
-        } else if self.quit_after_save {
-            self.exit();
-        }
-    }
-
-    pub(super) fn awaiting_draft_effort(&self) -> bool {
-        let pane = self.pane();
-        !pane.exists
-            && !self.is_subagent()
-            && pane.initial_model.is_none()
-            && pane.model_problem.is_none()
-            && self
-                .thinking
-                .as_ref()
-                .is_some_and(|prefs| !prefs.levels.is_empty())
-    }
-
-    pub(super) fn draft_effort(&self, model: &kuku_client::ModelSelection) -> Option<String> {
-        if self.is_subagent() || self.pane().initial_config.reasoning_effort.is_some() {
-            return None;
-        }
-        let choice = self
-            .thinking
-            .as_ref()?
-            .levels
-            .get(&model.connection)?
-            .get(&model.model)?;
-        model
-            .capabilities
-            .selectable_reasoning_efforts()
-            .any(|level| level == choice && level != ThinkLevel::ProviderDefault.as_str())
-            .then(|| choice.clone())
-    }
-
     pub(crate) fn open_thinking(&mut self) {
         if !self.require_service() {
             return;
@@ -314,7 +209,7 @@ impl App {
         if !self.is_subagent()
             && let Ok(route) = self.resolved_model_route()
         {
-            self.remember_thinking(route, effort.clone());
+            self.remember_model_choice(ModelChoice::Thinking(route, effort.clone()));
         }
         let mut config = self.pane().config().clone();
         if config.reasoning_effort != effort {

@@ -33,6 +33,14 @@ impl App {
         let same_model = self.resolved_model_route().is_ok_and(|current| {
             current.connection == model.connection && current.model == model.model
         });
+        if self.model_change_in_flight() {
+            self.problem(ui().models_wait_setting());
+            return;
+        }
+        let route = kuku::config::ModelRef::new(&model.connection, &model.model);
+        if !self.is_subagent() {
+            self.remember_model_choice(crate::config::ModelChoice::Last(Some(route.clone())));
+        }
         let current = self.pane().config();
         let mut config = if same_model {
             if current.connection.as_ref() == Some(&model.connection)
@@ -46,6 +54,9 @@ impl App {
         };
         config.connection = Some(model.connection.clone());
         config.model = Some(model.model.clone());
+        if !same_model && let Some(caps) = &model.capabilities {
+            self.apply_model_preferences(&mut config, &route, caps);
+        }
         self.configure(config);
     }
 

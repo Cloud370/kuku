@@ -8,7 +8,9 @@ use kuku_client::{
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
+use super::super::model_preferences::Remembered;
 use super::{App, Modal, PendingDefaultSave, PendingStage};
+use crate::config::ModelChoice;
 use crate::jobs::Job;
 use crate::menu::PickerKind;
 use kuku::config::ModelRef;
@@ -30,38 +32,50 @@ fn model() -> ModelSelection {
 #[test]
 fn the_main_drafts_remembered_level_never_overrides_other_routes_or_unsupported_levels() {
     let mut app = App::new(PathBuf::new(), None);
-    app.thinking = Some(super::super::thinking::Remembered::new(Default::default()));
+    app.remembered = Some(Remembered::new(Default::default()));
     let mut chosen = model();
     chosen.capabilities.reasoning_efforts = vec!["none".into(), "high".into()];
     let route = ModelRef::new(&chosen.connection, &chosen.model);
     app.effects.clear();
-    app.remember_thinking(route.clone(), Some("none".into()));
-    app.remember_thinking(route.clone(), Some("high".into()));
-    assert_eq!(app.draft_effort(&chosen).as_deref(), Some("high"));
+    app.remember_model_choice(ModelChoice::Thinking(route.clone(), Some("none".into())));
+    app.remember_model_choice(ModelChoice::Thinking(route.clone(), Some("high".into())));
+    let restored = |app: &App, choice: &ModelSelection| {
+        let mut config = app.pane().initial_config.clone();
+        app.apply_model_preferences(
+            &mut config,
+            &ModelRef::new(&choice.connection, &choice.model),
+            &choice.capabilities,
+        );
+        config.reasoning_effort
+    };
+    assert_eq!(restored(&app, &chosen).as_deref(), Some("high"));
     assert!(app.send_route_is_updating());
     app.pane_mut().initial_model = Some(chosen.clone());
     assert!(!app.send_route_is_updating());
-    assert!(matches!(app.effects.as_slice(), [Job::SaveThinking(_)]));
+    assert!(matches!(
+        app.effects.as_slice(),
+        [Job::SaveModelPreference(_)]
+    ));
     app.exit();
     assert!(!app.quit);
-    app.thinking_saved(Ok(()));
+    app.model_preference_saved(Ok(()));
     assert!(!app.quit);
-    app.thinking_saved(Ok(()));
+    app.model_preference_saved(Ok(()));
     assert!(app.quit);
     let mut other = chosen.clone();
     other.connection.push_str("-two");
-    assert_eq!(app.draft_effort(&other), None);
+    assert_eq!(restored(&app, &other), None);
     other = chosen.clone();
     other.capabilities.reasoning_efforts.pop();
-    assert_eq!(app.draft_effort(&other), None);
+    assert_eq!(restored(&app, &other), None);
     app.pane_mut().initial_config.reasoning_effort = Some("none".into());
-    assert_eq!(app.draft_effort(&chosen), None);
+    assert_eq!(restored(&app, &chosen).as_deref(), Some("none"));
     app.select(
         crate::app::Address::new("session".into(), "audit".into()),
         true,
         String::new(),
     );
-    assert_eq!(app.draft_effort(&chosen), None);
+    assert_eq!(restored(&app, &chosen), None);
 }
 
 fn selection(connection: &str, model: &str) -> AgentSelection {
@@ -386,4 +400,114 @@ fn escape_closes_prepared_default_confirmation_without_queuing_a_write() {
             .iter()
             .any(|job| matches!(job, Job::SaveDefault { .. }))
     );
+}
+
+#[test]
+fn new_drafts_restore_last_main_model_and_fast_across_subagent_changes() {
+    use crate::app::Address;
+    let mut app = App::new(PathBuf::new(), None);
+    app.connecting = false;
+    app.remembered = Some(Remembered::new(Default::default()));
+    let mut chosen = model();
+    chosen.capabilities.service_tiers = vec!["fast".into()];
+    let mut route = ModelSummary {
+        connection: chosen.connection.clone(),
+        model: chosen.model.clone(),
+        purpose: None,
+        settings: None,
+        output: None,
+        request_url: None,
+        capabilities: Some(chosen.capabilities.clone()),
+        error: None,
+    };
+    app.use_model_route(&route);
+    app.default_model_updated(app.model_version, Ok(chosen.clone()));
+    app.open_speed(Some("fast".into()));
+    assert_eq!(app.pane().config().service_tier.as_deref(), Some("fast"));
+    app.select(
+        Address::new("one".into(), "child".into()),
+        false,
+        String::new(),
+    );
+    route.model = "other".into();
+    app.use_model_route(&route);
+    let mut child = chosen.clone();
+    child.model = route.model.clone();
+    app.default_model_updated(app.model_version, Ok(child.clone()));
+    app.open_speed(Some("fast".into()));
+    assert_eq!(app.pane().config().service_tier.as_deref(), Some("fast"));
+    assert!(app.last_model().is_none());
+    app.effects.clear();
+    app.select(
+        Address::new("two".into(), "main".into()),
+        false,
+        String::new(),
+    );
+    assert!(app.send_route_is_updating());
+    assert!(app.effects.iter().any(|e| matches!(e, Job::Model(c, _)
+        if c.model.as_ref() == Some(&chosen.model) && c.connection.as_ref() == Some(&chosen.connection)
+        && c.service_tier.is_none())));
+    app.default_model_updated(app.model_version, Ok(chosen.clone()));
+    assert_eq!(app.pane().config().service_tier.as_deref(), Some("fast"));
+    assert!(app.send_route_is_updating());
+    chosen.settings.service_tier = Some("fast".into());
+    app.default_model_updated(app.model_version, Ok(chosen.clone()));
+    assert!(!app.send_route_is_updating());
+    app.use_model_route(&route);
+    assert!(
+        app.pane().config().service_tier.is_none(),
+        "subagent tier leaked"
+    );
+    route.model = chosen.model.clone();
+    app.default_model_updated(app.model_version, Ok(child));
+    app.use_model_route(&route);
+    app.default_model_updated(app.model_version, Ok(chosen));
+    app.open_speed(None);
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!("speed picker")
+    };
+    app.choose_speed(
+        picker.ticket.id,
+        crate::app::speed::SpeedAction::Apply(None),
+    );
+    app.select(
+        Address::new("three".into(), "main".into()),
+        false,
+        String::new(),
+    );
+    app.default_model_updated(app.model_version, Ok(model()));
+    assert!(app.pane().config().service_tier.is_none());
+    assert_eq!(app.pane().config().model, Some(route.model));
+}
+
+#[test]
+fn unavailable_recent_model_falls_back_only_for_automatic_selection() {
+    let mut app = App::new(PathBuf::new(), None);
+    app.connecting = false;
+    app.remembered = Some(Remembered::new(Default::default()));
+    app.remember_model_choice(ModelChoice::Last(Some(ModelRef::new("old", "missing"))));
+    app.preview_model();
+    let error = || kuku_client::Error::Service {
+        status: 400,
+        code: "model_configuration".into(),
+        error_message: "removed".into(),
+        parameters: Default::default(),
+    };
+    let version = app.model_version;
+    app.default_model_updated(version, Err(error()));
+    assert_ne!(version, app.model_version);
+    assert!(
+        matches!(app.effects.last(), Some(Job::Model(config,_)) if config.model.is_none() && config.connection.is_none())
+    );
+    app.default_model_updated(version, Ok(model()));
+    assert!(app.pane().initial_model.is_none(), "stale result");
+    app.default_model_updated(app.model_version, Ok(model()));
+    assert!(app.pane().initial_model.is_some());
+    app.pane_mut().initial_config.model = Some("specific".into());
+    app.pane_mut().initial_config.connection = Some("other".into());
+    app.preview_model();
+    let explicit = app.model_version;
+    app.default_model_updated(explicit, Err(error()));
+    assert_eq!(app.model_version, explicit);
+    assert!(app.pane().model_problem.is_some());
 }

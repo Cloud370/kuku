@@ -123,7 +123,7 @@ impl App {
         let Some(snapshot) = &self.pane().snapshot else {
             // The service must identify the exact connection and model before
             // we can apply the user's preference to the first request.
-            return self.awaiting_draft_effort();
+            return self.awaiting_draft_settings();
         };
         let settings_changed = |config: &AgentConfig| {
             let observed = &snapshot.agent.config;
