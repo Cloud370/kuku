@@ -74,6 +74,14 @@ impl WorkspaceScriptOperation {
         }
     }
 
+    /// These methods belong to run_js itself, independent of the selected tools.
+    pub(super) fn is_output_writer(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateOutput | Self::AppendOutput | Self::FinishOutput
+        )
+    }
+
     pub(crate) const ALL: &'static [Self] = &[
         Self::FindFiles,
         Self::ReadFile,

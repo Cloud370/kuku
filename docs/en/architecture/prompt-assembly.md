@@ -36,7 +36,7 @@ At the provider boundary, Kuku requests automatic prompt caching on OpenRouter C
 
 ## Conditional Prompt templates
 
-Use [MiniJinja](https://docs.rs/minijinja/latest/minijinja/syntax/) as the common runtime renderer for PromptCatalog assets. Built-in templates and host overrides use the same syntax in `system.md`, `agents/`, `blocks/`, `runtime/`, `tools/`, and `memory/`. Rust supplies structured facts and chooses where to place the result. The template owns model-facing wording, conditions, and layout.
+Use [MiniJinja](https://docs.rs/minijinja/latest/minijinja/syntax/) as the common runtime renderer for PromptCatalog assets. Built-in templates and host overrides use the same syntax in `system.md`, `agents/`, `blocks/`, `runtime/`, `tools/`, and `memory/`. Rust supplies structured facts and chooses where to place the result. The template owns model-facing wording, conditions, and layout. For `run_js`, append the available method signatures to the rendered `tools/run-js.md` introduction. A custom introduction changes the guidance without changing which actions the script can call.
 
 Render model capabilities, project policy, tool guidance, delegation and workspace permissions after resolving their inputs. For [context compaction](../how-it-works/sessions.md#model-context-and-compaction), separate the [summary instruction](../../../crates/kuku/prompts/runtime/compaction-instruction.md) from the [checkpoint presented to the Agent](../../../crates/kuku/prompts/runtime/compaction-context.md). An already committed segment reuses its recorded Prompt.
 

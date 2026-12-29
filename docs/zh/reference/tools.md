@@ -286,7 +286,7 @@ return {tracked, output_ref};
 | `out.line_records()` | 两条流的行记录，含 `text`、`stream`、字节偏移和截断标记。传入 `"stdout"` 或 `"stderr"` 可只看一条流。 |
 | `await tools.search_output({id, text})` | 查看 `matches`，按[字节偏移翻页](#保留的工具输出)。 |
 
-尽量返回小段 JSON。直接返回输出流时，只有完整空流或命令回执里已包含的完整无损文本会转成字符串。其他情况返回 `{stream, bytes, capture_complete, output_ref}`。如果 JSON 超过内联上限（默认 16 KiB），或数组与对象的嵌套深度超过 122 层，kuku 会在配额足够时保存完整值并返回 `output_ref`。脚本没有返回值时，使用 `console.log` 的限长文本。显式返回 `null` 也会优先采用返回值。脚本 Job 运行期间即可读取已写出的控制台日志，结果中包含 `console_output_ref`。
+尽量返回小段 JSON。`return run.stdout` 始终返回 `{stream, bytes, capture_complete, output_ref}`。要返回正文，用 `return await run.stdout.text()`。`stderr` 的用法相同。如果 JSON 超过内联上限（默认 16 KiB），或数组与对象的嵌套深度超过 122 层，kuku 会在配额足够时保存完整值并返回 `output_ref`。脚本没有返回值时，使用 `console.log` 的限长文本。显式返回 `null` 也会优先采用返回值。脚本 Job 运行期间即可读取已写出的控制台日志，结果中包含 `console_output_ref`。
 
 要分批生成大段输出，先用 `const {id} = await tools.create_output({})` 创建草稿，每批 UTF-8 文本调用一次 `await tools.append_output({id, text})`，最后在同一次脚本调用中用 `const saved = await tools.finish_output({id})` 收尾。检查 `saved.capture_complete` 后再使用 `saved.output_ref`。要保留某些结果，可用 `tools.save_value` 和 `tools.list_values`，参数与[直接调用](#命名会话值)相同。
 

@@ -22,6 +22,7 @@ const COMMAND_SIGNATURE: &str = concat!(
 const STREAM_SIGNATURE: &str = concat!(
     "stdout and stderr are readers. Use await r.stdout.text(), await r.stdout.json() ",
     "or r.stdout.lines(). Check capture_complete first. ",
+    "Returning a stream gives only {stream,bytes,capture_complete,output_ref}. ",
 );
 
 const CONFIG_CLI_GUIDANCE: &str = include_str!("../../../prompts/tools/config-cli.md");
@@ -60,15 +61,19 @@ pub(super) fn describe_script_command(definition: &mut ToolDefinition, can_read:
         properties.remove("background");
         properties.remove("title");
     }
+    definition.description = command_description(&definition.input_schema, can_read);
+}
+
+pub(super) fn command_description(schema: &Value, can_read: bool) -> String {
     let access = if can_read {
         "For raw pages iterate (await tools.read_output({id:r.output_ref.id})).chunks(). "
     } else {
         "Only inline data can be read here. Keep output_ref for larger captures. "
     };
-    let program = definition.input_schema["properties"]["program"]["description"]
+    let program = schema["properties"]["program"]["description"]
         .as_str()
         .unwrap_or_default();
-    definition.description = [COMMAND_SIGNATURE, STREAM_SIGNATURE, access, program, "\n"].concat();
+    [COMMAND_SIGNATURE, STREAM_SIGNATURE, access, program, "\n"].concat()
 }
 
 struct Draft {

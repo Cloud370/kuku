@@ -10,7 +10,7 @@ mod tests;
 mod vm;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::tool::ToolDefinition;
 
@@ -134,10 +134,9 @@ pub(crate) fn definition() -> ToolDefinition {
 pub(crate) fn method_definitions(
     mut lookup: impl FnMut(ScriptOperation) -> Option<ToolDefinition>,
 ) -> Vec<ToolDefinition> {
-    let derived = outputs::definitions();
     let mut methods: Vec<_> = ScriptOperation::ALL
         .iter()
-        .filter(|op| !derived.iter().any(|method| method.name == op.name()))
+        .filter(|op| !op.is_output_writer())
         .filter_map(|op| {
             let mut method = lookup(op.clone())?;
             if matches!(op, ScriptOperation::ReadFile | ScriptOperation::ReadOutput) {
@@ -147,7 +146,7 @@ pub(crate) fn method_definitions(
             Some(method)
         })
         .collect();
-    methods.extend(derived);
+    methods.extend(outputs::definitions());
     let can_read = methods.iter().any(|method| method.name == "read_output");
     if let Some(command) = methods
         .iter_mut()
@@ -180,41 +179,50 @@ pub(crate) fn describe_selected_tools(
     let Some(index) = tools.iter().position(|tool| tool.name == "run_js") else {
         return;
     };
-    let methods =
-        method_definitions(|op| tools.iter().find(|tool| tool.name == op.name()).cloned());
-    let mut description = SCRIPT_DESCRIPTION.to_owned();
-    if let Some(command) = methods.iter().find(|method| method.name == "run_command") {
-        description.push_str(&command.description);
+    tools[index].description = script_description(SCRIPT_DESCRIPTION, |name| {
+        tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| &tool.input_schema)
+    });
+}
+
+/// Only borrow the selected schemas. The VM builds its own callable definitions
+/// when a script runs, independently of the host's choice of introduction.
+pub(crate) fn script_description<'a>(
+    intro: &str,
+    schema: impl Fn(&str) -> Option<&'a Value>,
+) -> String {
+    let mut description = intro.trim().to_owned();
+    if !description.is_empty() {
+        description.push('\n');
     }
-    if methods.iter().any(|method| {
-        matches!(
-            method.name.as_str(),
-            "read_file" | "read_output" | "run_command"
-        )
-    }) {
+    let enabled = |name: &str| schema(name).is_some();
+    if let Some(command) = schema("run_command") {
+        description.push_str(&outputs::command_description(
+            command,
+            enabled("read_output"),
+        ));
+    }
+    if enabled("read_file") || enabled("read_output") || enabled("run_command") {
         description.push_str(concat!(
             "For whole inputs use await reader.text() or await reader.json() up to 1 MiB, ",
             "or for await (const line of reader.lines()) up to 128 KiB per line. ",
             "These readers throw on gaps or lossy data.\n",
         ));
     }
-    if methods.iter().any(|method| {
-        matches!(
-            method.name.as_str(),
-            "edit_file" | "write_file" | "remove_file"
-        )
-    }) {
+    if enabled("edit_file") || enabled("write_file") || enabled("remove_file") {
         description.push_str("Pass a verified content_hash as expected_version. Omit it only when no check is intended. Explicit expected_version:undefined is rejected.\n");
     }
     for op in ScriptOperation::ALL {
         let contract = method_result(op);
-        if !contract.is_empty() && methods.iter().any(|method| method.name == op.name()) {
+        if !contract.is_empty() && (op.is_output_writer() || enabled(op.name())) {
             description.push_str("tools.");
             description.push_str(contract);
             description.push('\n');
         }
     }
-    tools[index].description = description;
+    description
 }
 
 fn method_result(operation: &ScriptOperation) -> &'static str {

@@ -20,7 +20,7 @@ async fn command_readers_use_the_authorized_short_capture_and_keep_its_reference
         const lines = [];
         for await (const line of run.stderr.lines()) lines.push(line);
         return {exit:run.exit_code, output:await run.stdout.json(), lines, id:run.output_ref.id,
-            stdout:run.stdout, stderr:run.stderr};
+            stdout:run.stdout, stderr:run.stderr, text:await run.stdout.text()};
         "#,
         TestHost {
             operations: vec![ScriptOperation::RunCommand],
@@ -53,7 +53,9 @@ async fn command_readers_use_the_authorized_short_capture_and_keep_its_reference
     let facts = facts(&result);
     assert_eq!(
         json!({"exit":7, "output":{"value":7}, "lines":["note","last"], "id":"capture",
-                "stdout":"{\"value\":7}", "stderr":"note\r\nlast"}),
+            "stdout": {"stream":"stdout","bytes":11,"capture_complete":true,"output_ref":{"id":"capture","offset":0,"bytes":21}},
+            "stderr": {"stream":"stderr","bytes":10,"capture_complete":true,"output_ref":{"id":"capture","offset":0,"bytes":21}},
+            "text":"{\"value\":7}"}),
         facts.value
     );
     assert_eq!(1, facts.actions.len());
@@ -70,6 +72,43 @@ async fn command_readers_use_the_authorized_short_capture_and_keep_its_reference
     )
     .unwrap();
     assert_eq!(21, saved.total_bytes);
+}
+
+#[tokio::test]
+async fn returning_a_stream_does_not_depend_on_the_other_pipe_or_fetch_text() {
+    let result = run(
+        r#"
+        const small = await tools.run_command({program:'small'});
+        const large = await tools.run_command({program:'large'});
+        return [small.stdout, large.stdout, small.stdout.bytes, await small.stdout.text()];
+        "#,
+        TestHost {
+            operations: vec![ScriptOperation::RunCommand],
+            callback: |call: ScriptCall, _| async move {
+                match call.args["program"].as_str().unwrap() {
+                    "small" => command(2, 0, true, json!({"stdout":[111,107],"stderr":[]})),
+                    "large" => command(2, 65536, true, Value::Null),
+                    _ => panic!("unexpected action"),
+                }
+            },
+        },
+        WorkspaceScriptLimits::default(),
+    )
+    .await;
+    assert_eq!("ok", result.status, "{}", result.model_content);
+    let facts = facts(&result);
+    assert_eq!(2, facts.actions.len());
+    for (index, total) in [2, 65538].into_iter().enumerate() {
+        assert_eq!(
+            json!({
+                "stream":"stdout","bytes":2,"capture_complete":true,
+                "output_ref":{"id":"capture","offset":0,"bytes":total}
+            }),
+            facts.value[index]
+        );
+    }
+    assert_eq!(2, facts.value[2]);
+    assert_eq!("ok", facts.value[3]);
 }
 
 #[tokio::test]
@@ -222,7 +261,10 @@ async fn command_failures_throw_and_incomplete_or_invalid_captures_reject_reader
             returned[7][key]
         );
     }
-    assert_eq!("", returned[7]["empty"]);
+    assert_eq!(
+        json!({"stream":"stderr","bytes":0,"capture_complete":true,"output_ref":{"id":"capture","offset":0,"bytes":2500}}),
+        returned[7]["empty"]
+    );
     assert_eq!(6, facts(&result).actions.len());
 }
 
@@ -265,7 +307,7 @@ async fn uncaught_start_failure_keeps_its_program_after_compacting_host_facts() 
 #[tokio::test]
 async fn returned_inline_command_text_counts_against_the_script_result_budget() {
     let result = run(
-        r#"const run = await tools.run_command({}); return run.stdout;"#,
+        r#"const run = await tools.run_command({}); return await run.stdout.text();"#,
         TestHost {
             operations: vec![ScriptOperation::RunCommand],
             callback: |_, _| async {

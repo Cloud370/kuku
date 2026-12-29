@@ -424,6 +424,13 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
     let data = tempfile::tempdir().unwrap();
     let prompts = tempfile::tempdir().unwrap();
     std::fs::create_dir(prompts.path().join("blocks")).unwrap();
+    std::fs::create_dir(prompts.path().join("tools")).unwrap();
+    let script_template = prompts.path().join("tools/run-js.md");
+    std::fs::write(
+        &script_template,
+        r#"{% if "run_command" in tools %}CUSTOM_JS_INTRO{% endif %}"#,
+    )
+    .unwrap();
     std::fs::write(prompts.path().join("system.md"), "ORIGINAL_SYSTEM").unwrap();
     std::fs::write(
         prompts.path().join("blocks/project-policy.md"),
@@ -456,6 +463,7 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
     idle(&session, "main").await;
     original.session_id = Some(session.id().into());
     session.close().await.unwrap();
+    std::fs::write(&script_template, "CHANGED_JS_INTRO").unwrap();
     std::fs::remove_file(prompts.path().join("system.md")).unwrap();
     std::fs::write(
         prompts.path().join("blocks/project-policy.md"),
@@ -490,6 +498,25 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
         for expected in ["ORIGINAL_SYSTEM", "ORIGINAL_POLICY", "ORIGINAL_MEMORY"] {
             assert!(encoded.contains(expected));
         }
+        let js = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| &tool["function"])
+            .find(|tool| tool["name"] == "run_js")
+            .unwrap();
+        let description = js["description"].as_str().unwrap();
+        assert!(description.starts_with("CUSTOM_JS_INTRO\n"));
+        assert!(!description.contains("CHANGED_JS_INTRO"));
+        assert!(!description.contains("Compute, join or transform"));
+        for method in [
+            "tools.run_command(",
+            "tools.read_file(",
+            "tools.create_output(",
+        ] {
+            assert_eq!(1, description.matches(method).count(), "{description}");
+        }
+        assert!(!description.contains("tools.tool_search("));
         assert!(!encoded.contains("CHANGED_POLICY"));
         assert!(!encoded.contains("CHANGED_MEMORY"));
         if index > 0 {

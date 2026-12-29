@@ -166,21 +166,20 @@ pub(super) fn render_tool_descriptions(
     }
     if let Some(index) = tools.iter().position(|tool| tool.name == "run_js") {
         let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
-        let description = catalog.render(
+        let intro = catalog.render(
             "tools/run-js.md",
             minijinja::context! {
                 tools => minijinja::value::Serde(&names),
             },
         )?;
-        let description = description.trim();
-        let original = &mut tools[index].description;
-        if let Some(suffix) = original
-            .strip_prefix(crate::tool::run_js::SCRIPT_DESCRIPTION)
-            .filter(|suffix| !suffix.is_empty())
-        {
-            *original = format!("{description}\n{suffix}");
-        } else {
-            *original = description.to_owned();
+        // The registry already contains the complete built-in description.
+        if intro.trim() != crate::tool::run_js::SCRIPT_DESCRIPTION.trim() {
+            tools[index].description = crate::tool::run_js::script_description(&intro, |name| {
+                tools
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .map(|tool| &tool.input_schema)
+            });
         }
     }
     Ok(())

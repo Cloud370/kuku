@@ -365,19 +365,10 @@
             }
         }
 
-        function toJSON() {
-            if (captureComplete) {
-                if (size === 0) return "";
-                if (inline && inline.length === size) {
-                    const decoded = decode(Uint8Array.from(inline), true, true);
-                    if (!decoded.lossy_utf8) return decoded.text;
-                }
-            }
-            return {stream, bytes: size, capture_complete: captureComplete, output_ref: reference};
-        }
-
-        const readers = {text, json: async () => JSON.parse(await text()), lines};
-        return Object.freeze(Object.defineProperty(readers, "toJSON", {value: toJSON}));
+        return withReaders(
+            {stream, bytes: size, capture_complete: captureComplete, output_ref: reference},
+            text, lines,
+        );
     }
 
     function renderLine(stream, line, chunk, endedWithLf) {
