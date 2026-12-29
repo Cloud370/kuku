@@ -279,6 +279,19 @@ impl OutputWriter {
         self.metadata.complete = true;
         self.metadata.cleanup_incomplete = cleanup_incomplete;
         self.file.flush().await?;
+        if cleanup_incomplete {
+            // Cancellation can leave a frame header or a partial payload on
+            // disk. Trim that tail, but never pad a short write with zeros.
+            let persisted = self.file.metadata().await?.len();
+            if persisted < self.file_bytes {
+                return Err(invalid_output(
+                    "output ended before the last recorded frame",
+                ));
+            }
+            if persisted > self.file_bytes {
+                self.file.set_len(self.file_bytes).await?;
+            }
+        }
         self.file.seek(SeekFrom::Start(0)).await?;
         self.file.write_all(&encode_header(&self.metadata)?).await?;
         self.file.flush().await?;

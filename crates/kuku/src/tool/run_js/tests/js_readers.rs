@@ -88,6 +88,40 @@ async fn file_readers_use_one_complete_snapshot_and_keep_raw_page_metadata() {
 }
 
 #[tokio::test]
+async fn json_readers_locate_syntax_errors_and_preserve_stack_errors() {
+    let workspace = Arc::new(tempfile::tempdir().unwrap());
+    std::fs::write(workspace.path().join("bad.json"), "[}").unwrap();
+    let deep = format!("{}0{}", "[".repeat(32_768), "]".repeat(32_768));
+    std::fs::write(workspace.path().join("deep.json"), deep).unwrap();
+
+    let invalid = read_workspace(
+        workspace.clone(),
+        2 << 20,
+        "const file = await tools.read_file({path:'bad.json'});\nreturn file.json();",
+    )
+    .await;
+    assert_eq!("error", invalid.status);
+    assert!(
+        invalid.model_content.contains("Invalid JSON in bad.json")
+            && invalid.model_content.contains("script line 2, column "),
+        "{}",
+        invalid.model_content
+    );
+
+    let deep = read_workspace(
+        workspace,
+        2 << 20,
+        r#"
+        const file = await tools.read_file({path:"deep.json"});
+        try { await file.json(); } catch (error) { return error.name; }
+        "#,
+    )
+    .await;
+    assert_eq!("ok", deep.status, "{}", deep.model_content);
+    assert_eq!(facts(&deep).value, json!("RangeError"));
+}
+
+#[tokio::test]
 async fn default_reads_reject_truncation_and_explicit_ranges_never_offer_full_readers() {
     let workspace = Arc::new(tempfile::tempdir().unwrap());
     std::fs::write(workspace.path().join("data"), "1\n2").unwrap();

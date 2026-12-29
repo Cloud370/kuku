@@ -37,7 +37,20 @@
     function withReaders(value, text, lines) {
         return Object.freeze(Object.defineProperties(value, {
             text: {value: text},
-            json: {value: async (...args) => JSON.parse(await text(...args))},
+            json: {value: async (...args) => {
+                // Capture the caller before the first await loses the script stack.
+                const failure = new SyntaxError();
+                const raw = await text(...args);
+                try {
+                    return JSON.parse(raw);
+                } catch (error) {
+                    if (!(error instanceof SyntaxError)) throw error;
+                    const source = value.path ?? value.output_id ?? value.output_ref?.id;
+                    const stream = value.stream ?? args[0];
+                    failure.message = `Invalid JSON in ${source ?? "output"}${stream ? " (" + stream + ")" : ""}: ${error.message}`;
+                    throw failure;
+                }
+            }},
             lines: {value: lines},
         }));
     }

@@ -54,6 +54,43 @@ async fn output_round_trip_preserves_stream_order_and_byte_ranges() {
 }
 
 #[tokio::test]
+async fn interrupted_frame_cannot_hide_previously_stored_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = OutputWriter::create(dir.path(), "partial", OutputLimits::default())
+        .await
+        .unwrap();
+    writer.write(OutputStream::Stdout, b"first").await.unwrap();
+    // The next write was cancelled between its header and payload.
+    writer
+        .file
+        .write_all(&[OutputStream::Stdout.tag(), 7, 0, 0, 0])
+        .await
+        .unwrap();
+    writer.finish(true).await.unwrap();
+    let chunk = read_output(dir.path(), "partial", request(0, 100)).unwrap();
+    assert_eq!(text(&chunk), "first");
+    assert_eq!(chunk.total_bytes, 5);
+    assert!(chunk.cleanup_incomplete);
+}
+
+#[tokio::test]
+async fn interrupted_capture_never_zero_fills_a_short_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = OutputWriter::create(dir.path(), "short", OutputLimits::default())
+        .await
+        .unwrap();
+    writer.write(OutputStream::Stdout, b"first").await.unwrap();
+    writer.file.flush().await.unwrap();
+    let persisted = writer.file_bytes - 2;
+    writer.file.set_len(persisted).await.unwrap();
+    let path = writer.path.clone();
+
+    let error = writer.finish(true).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::metadata(path).unwrap().len(), persisted);
+}
+
+#[tokio::test]
 async fn output_quota_includes_headers_and_retains_observed_summary() {
     let dir = tempfile::tempdir().unwrap();
     let limits = OutputLimits {
