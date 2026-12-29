@@ -2,7 +2,7 @@ mod common;
 
 use common::session_events;
 use kuku::event::{EventPayload, EventStore};
-use kuku::session::{SessionStatus, list_sessions};
+use kuku::session::{Session, SessionOptions, SessionStatus, list_sessions, session_files};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tempfile::tempdir;
@@ -28,6 +28,29 @@ fn empty_workspace_returns_empty_list() {
 
     let sessions = list_sessions(home, Some(&workspace)).unwrap();
     assert!(sessions.is_empty());
+}
+
+#[tokio::test]
+async fn listing_uses_the_live_session_identity_for_a_relative_home() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let home = Path::new(root.path().file_name().unwrap());
+    let workspace = tempdir().unwrap();
+    let session = Session::open(SessionOptions::new(
+        workspace.path(),
+        home,
+        common::test_config(),
+    ))
+    .await
+    .unwrap();
+    for filter in [Some(workspace.path()), None] {
+        let files = session_files(home, filter).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].events_path(), session.events_path());
+        assert_eq!(files[0].read_summary().status, SessionStatus::Active);
+        let listing = files[0].listing(Some(&session)).unwrap();
+        assert_eq!(listing.summary.status, SessionStatus::Active);
+    }
+    session.close().await.unwrap();
 }
 
 #[test]

@@ -582,11 +582,11 @@ pub(crate) fn committed_frame(
     }
     if let EventPayload::Unknown(payload) = &event.payload {
         // A publication intent reserves a file change. Refresh observers only
-        // once the corresponding memory_updated receipt is durable.
+        // once the corresponding memory or mode receipt is durable.
         if kind == "runtime.operation"
             && !matches!(
                 payload["record"]["operation"].as_str(),
-                Some("session_closed" | "memory_publishing")
+                Some("session_closed" | "memory_publishing" | "memory_mode_publishing")
             )
         {
             value["state_changed"] = json!(true);
@@ -1034,11 +1034,16 @@ mod retry_tests {
     #[test]
     fn memory_publication_advances_the_cursor_but_only_the_receipt_refreshes_the_view() {
         let frame = |id, operation: &str| {
+            let record = if operation == "memory_mode_publishing" {
+                json!({"operation":operation,"command_id":"mode-change"})
+            } else {
+                json!({"operation":operation,"address":"reviewer"})
+            };
             let event = StoredEvent {
                 id,
-                payload: EventPayload::Unknown(json!({
-                    "kind":"runtime.operation", "record":{"operation":operation,"address":"reviewer"}
-                })),
+                payload: EventPayload::Unknown(
+                    json!({"kind":"runtime.operation", "record":record}),
+                ),
             };
             super::committed_frame(
                 &event,
@@ -1047,13 +1052,22 @@ mod retry_tests {
                 &TurnLookup::Closed(Arc::default()),
             )
         };
-        let intent = frame(10, "memory_publishing");
-        assert_eq!(10, intent["id"]);
-        assert_eq!("reviewer", intent["agent"]);
-        assert!(intent.get("state_changed").is_none());
-        let receipt = frame(11, "memory_updated");
-        assert_eq!("memory_updated", receipt["operation"]);
-        assert_eq!(true, receipt["state_changed"]);
+        for (start, finish) in [
+            ("memory_publishing", "memory_updated"),
+            ("memory_mode_publishing", "memory_mode"),
+        ] {
+            let intent = frame(10, start);
+            assert_eq!(10, intent["id"]);
+            if start == "memory_publishing" {
+                assert_eq!("reviewer", intent["agent"]);
+            } else {
+                assert!(intent.get("agent").is_none());
+            }
+            assert!(intent.get("state_changed").is_none());
+            let receipt = frame(11, finish);
+            assert_eq!(finish, receipt["operation"]);
+            assert_eq!(true, receipt["state_changed"]);
+        }
     }
 
     #[test]

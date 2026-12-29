@@ -476,7 +476,7 @@ fn replacing_a_bound_workspace_by_a_symlink_cannot_redirect_a_decision() {
     std::os::unix::fs::symlink(&f.store.workspace, &original).unwrap();
     let note = change(scope, "accept", None, Some("Use the first project only."));
     assert!(store.apply(&note, &version).is_err());
-    assert!(store.set_mode(MemoryMode::Off).is_err());
+    assert!(store.set_mode(MemoryMode::Off, || Ok(())).is_err());
     assert!(store.read(scope).is_err());
     assert!(!f.path(scope).exists());
     assert!(!f.store.mode_path().unwrap().exists());
@@ -522,6 +522,26 @@ fn recovery_receipts_distinguish_saved_skipped_and_undone_across_sessions() {
 }
 
 #[test]
+fn mode_publication_requires_a_durable_intent_and_the_observed_version() {
+    let f = Fixture::new();
+    let path = f.store.mode_path().unwrap();
+    assert!(
+        f.store
+            .set_mode(MemoryMode::Auto, || Err(invalid("journal unavailable")))
+            .is_err()
+    );
+    assert!(!path.exists());
+    fs::write(&path, "suggest\n").unwrap();
+    let result = f.store.set_mode(MemoryMode::Auto, || {
+        // An external editor need not take the SDK's project lock.
+        fs::write(&path, "off\n")?;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "off\n");
+}
+
+#[test]
 fn publication_checks_project_policy_after_waiting_for_the_document() {
     let f = Fixture::new();
     let scope = MemoryScope::Global;
@@ -547,7 +567,7 @@ fn publication_checks_project_policy_after_waiting_for_the_document() {
             reason: "Project policy requires review"
         }
     );
-    f.store.set_mode(MemoryMode::Auto).unwrap();
+    f.store.set_mode(MemoryMode::Auto, || Ok(())).unwrap();
     let lock = f.store.open(scope, true).unwrap();
     let barrier = Barrier::new(2);
     std::thread::scope(|threads| {
@@ -556,7 +576,7 @@ fn publication_checks_project_policy_after_waiting_for_the_document() {
             apply()
         });
         barrier.wait();
-        f.store.set_mode(MemoryMode::Off).unwrap();
+        f.store.set_mode(MemoryMode::Off, || Ok(())).unwrap();
         drop(lock);
         assert!(
             worker
@@ -581,7 +601,7 @@ fn publication_checks_project_policy_after_waiting_for_the_document() {
         ))
         .unwrap()
     );
-    f.store.set_mode(MemoryMode::Auto).unwrap();
+    f.store.set_mode(MemoryMode::Auto, || Ok(())).unwrap();
     assert_eq!(apply().unwrap(), WriteOutcome::Saved);
     assert_eq!(apply().unwrap(), WriteOutcome::Unchanged);
 }

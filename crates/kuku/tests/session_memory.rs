@@ -402,6 +402,83 @@ async fn corrupt_project_index_leaves_foreground_and_private_memory_available() 
 }
 
 #[tokio::test]
+async fn memory_reads_accept_the_original_workspace_and_data_directory_paths() {
+    let f = Fixture::new();
+    let session = f.open().await;
+    set_mode(&f, &session, MemoryMode::Suggest).await;
+    fs::write(f.project_path(), "- Project note\n").unwrap();
+    // Keep the original Windows drive paths. Exercise non-canonical inputs on Unix too.
+    let data = &f.options.data_dir;
+    let workspace = &f.options.workspace;
+    #[cfg(unix)]
+    let data = &data.join("../data");
+    assert_eq!(
+        MemoryMode::for_workspace(data, workspace).unwrap(),
+        MemoryMode::Suggest
+    );
+    #[cfg(unix)]
+    let workspace = &workspace.join("data/..");
+    let documents =
+        Session::read_memory_documents(data, workspace, &session.agent("main").unwrap()).unwrap();
+    assert_eq!(documents[0].entries[0].text, "Project note");
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unconfirmed_mode_command_cannot_overwrite_a_later_project_decision() {
+    let f = Fixture::new();
+    let session = f.open().await;
+    let auto = MemoryAction::SetMode {
+        workspace: f.options.workspace.canonicalize().unwrap(),
+        mode: MemoryMode::Auto,
+    };
+    session
+        .manage_memory("old", "main", auto.clone())
+        .await
+        .unwrap();
+    let session = crash_after(session, &f.options, "memory_mode_publishing").await;
+    assert!(session.receipt("old").unwrap().is_none());
+
+    let other = f.open().await;
+    set_mode(&f, &other, MemoryMode::Off).await;
+    other.close().await.unwrap();
+    let session = f.reopen(session).await;
+    let error = session
+        .manage_memory("old", "main", auto.clone())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unconfirmed"), "{error}");
+    assert!(matches!(
+        session.send(Input::new("old", "main", "different")),
+        Err(kuku::Error::CommandConflict(_))
+    ));
+    assert_eq!(
+        MemoryMode::for_workspace(&f.options.data_dir, &f.options.workspace).unwrap(),
+        MemoryMode::Off
+    );
+
+    let receipt = session
+        .manage_memory("new", "main", auto.clone())
+        .await
+        .unwrap();
+    let session = f.reopen(session).await;
+    set_mode(&f, &session, MemoryMode::Suggest).await;
+    assert_eq!(
+        session
+            .manage_memory("new", "main", auto.clone())
+            .await
+            .unwrap(),
+        receipt
+    );
+    assert!(session.manage_memory("old", "main", auto).await.is_err());
+    assert_eq!(
+        MemoryMode::for_workspace(&f.options.data_dir, &f.options.workspace).unwrap(),
+        MemoryMode::Suggest
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn manual_edits_survive_interrupted_receipts_even_with_agent_writes_off() {
     let mut f = Fixture::new();
     let session = f.open().await;

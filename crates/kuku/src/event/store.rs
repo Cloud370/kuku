@@ -106,7 +106,7 @@ impl WriterRelease {
 struct Writer {
     journal: Option<LockedJournal>,
     layout: Arc<Layout>,
-    file_lock: Option<fslock::LockFile>,
+    file_lock: Option<LockedJournal>,
     index: Vec<EventOffset>,
     event_count: usize,
     turn_count: u64,
@@ -121,7 +121,7 @@ struct Writer {
 
 impl Writer {
     fn open(path: &Path, visit: &mut Option<&mut ReplayVisitor<'_>>) -> Result<Self> {
-        let file_lock = acquire_file_lock(path)?;
+        let file_lock = lock_regular_file(&lock_path(path), true)?;
         let file = fs_sync::write_options()
             .read(true)
             .create(true)
@@ -633,6 +633,14 @@ impl EventStore {
         Self::visit_committed(path, after, |event| visit(event).map(|()| true))
     }
 
+    /// Another process owns the mutable tail. A packed prefix is immutable
+    /// for this file handle, even if the writer publishes a new archive.
+    pub(crate) fn sealed_prefix_summary(path: &Path) -> Option<JournalSummary> {
+        let file = fs::File::open(path).ok()?;
+        let layout = Layout::read(&file).ok()?;
+        recovery::load_summary(&layout, &file, path, |summary, _| Some(summary))
+    }
+
     pub(crate) fn journal_summary(path: &Path) -> Result<JournalSummary> {
         let Some(path) = existing_path(path)? else {
             return Ok(JournalSummary::default());
@@ -819,21 +827,95 @@ fn existing_path(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-pub(crate) fn acquire_file_lock(path: &Path) -> Result<fslock::LockFile> {
+fn lock_path(path: &Path) -> PathBuf {
     let mut lock_name = path.as_os_str().to_os_string();
     lock_name.push(".lock");
-    let mut lock = fslock::LockFile::open(&PathBuf::from(lock_name))?;
-    if !lock.try_lock()? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!(
-                "event store {} already has an active writer",
-                path.display()
-            ),
-        )
-        .into());
+    PathBuf::from(lock_name)
+}
+
+// The path lock spans journal replacement. Neither acquisition nor release
+// may modify an existing file, including one with other hard links.
+fn lock_regular_file(path: &Path, create: bool) -> Result<LockedJournal> {
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    Ok(lock)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    lock_open_file(options.open(path)?, path)
+}
+
+fn lock_open_file(file: fs::File, path: &Path) -> Result<LockedJournal> {
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Error::InvalidArgument(format!(
+                "refusing to lock a reparse point at {}",
+                path.display()
+            )));
+        }
+    }
+    if !metadata.is_file() {
+        return Err(Error::InvalidArgument(format!(
+            "expected a regular file at {}",
+            path.display()
+        )));
+    }
+    LockedJournal::writer(file, path)
+}
+
+pub(crate) struct DeletionLock {
+    _journal: LockedJournal,
+    _sidecar: Option<LockedJournal>,
+}
+
+// A copied journal may have no path lock. Always lock the journal itself to
+// exclude a first writer and hard-link aliases without creating any files.
+pub(crate) fn lock_for_deletion(
+    path: &Path,
+    #[cfg(unix)] directory: &fs::File,
+) -> Result<DeletionLock> {
+    #[cfg(unix)]
+    let lock = |path: &Path| {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+
+        let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let name = path.file_name().expect("journal and lock have file names");
+        let stat = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        if !FileType::from_raw_mode(stat.st_mode).is_file() {
+            return Err(Error::InvalidArgument(format!(
+                "expected a regular file at {}",
+                path.display()
+            )));
+        }
+        let file = openat(directory, name, flags, Mode::empty()).map_err(io::Error::from)?;
+        lock_open_file(file.into(), path)
+    };
+    #[cfg(windows)]
+    let lock = |path: &Path| lock_regular_file(path, false);
+    let sidecar = match lock(&lock_path(path)) {
+        Ok(lock) => Some(lock),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok(DeletionLock {
+        _journal: lock(path)?,
+        _sidecar: sidecar,
+    })
 }
 
 fn ids_exhausted() -> Error {

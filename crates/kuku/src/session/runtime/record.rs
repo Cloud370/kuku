@@ -326,6 +326,9 @@ pub(super) enum Record {
         updates: Vec<crate::memory::MemoryUpdate>,
         command: Option<Command>,
     },
+    MemoryModePublishing {
+        command_id: String,
+    },
     MemoryMode {
         address: String,
         mode: crate::memory::MemoryMode,
@@ -519,6 +522,8 @@ pub(super) struct State {
     pub(super) memory_mode: crate::memory::MemoryMode,
     pub(super) memory_publication: Option<Box<super::memory::Publication>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) unconfirmed_memory_modes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) memory_rewinds: BTreeSet<String>,
     #[serde(skip)]
     pub(super) memory_command: Option<String>,
@@ -630,12 +635,16 @@ impl State {
         }
         let wake = self.settle_delegations(event_id, ts, &record)?;
         match record {
+            Record::MemoryModePublishing { command_id } => {
+                self.unconfirmed_memory_modes.insert(command_id);
+            }
             Record::MemoryMode {
                 address,
                 workspace,
                 mode,
                 command,
             } => {
+                self.unconfirmed_memory_modes.remove(&command.command_id);
                 self.set_memory_mode(workspace.as_deref(), mode);
                 self.remember_command(command, event_id, address);
             }
@@ -1528,7 +1537,9 @@ impl State {
     }
 
     pub(super) fn retry(&self, command_id: &str, fingerprint: &str) -> Result<Option<Receipt>> {
-        if self.memory_command.as_deref() == Some(command_id) {
+        if self.memory_command.as_deref() == Some(command_id)
+            || self.unconfirmed_memory_modes.contains(command_id)
+        {
             return Err(Error::CommandConflict(command_id.into()));
         }
         match self.commands.get(command_id) {

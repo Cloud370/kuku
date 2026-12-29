@@ -2,10 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::paths::SESSIONS_DIR;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::event::EventStore;
 use crate::event::store::JournalSummary;
 use crate::session::{AgentStatus, Session, SessionStatus};
+use crate::util::bound_directory::BoundDirectory;
 
 #[derive(Debug, Clone)]
 /// Summary metadata for a session in a workspace.
@@ -40,13 +41,25 @@ impl SessionFile {
         &self.path
     }
 
-    /// Read the lightweight picker summary only for this entry.
+    /// Read the lightweight picker summary only for this entry. For a writer
+    /// in another process, only sealed metadata is available.
     pub fn read_summary(&self) -> SessionSummary {
-        self.summary(EventStore::journal_summary(self.events_path()).unwrap_or_default())
+        match EventStore::journal_summary(self.events_path()) {
+            Err(error) if writer_busy(&error) => self.busy_summary(),
+            facts => self.summary(facts.unwrap_or_default()),
+        }
     }
 
     pub fn listing(&self, open: Option<&Session>) -> Result<SessionListing> {
-        let (facts, agents, pending_title) = Session::listing(&self.path, open)?;
+        let (facts, agents, pending_title) = match Session::listing(&self.path, open) {
+            Err(error) if writer_busy(&error) => {
+                return Ok(SessionListing {
+                    summary: self.busy_summary(),
+                    waiting_agents: Vec::new(),
+                });
+            }
+            result => result?,
+        };
         let mut summary = self.summary(facts);
         if summary.title.is_empty() {
             summary.title = pending_title.unwrap_or_default();
@@ -77,6 +90,13 @@ impl SessionFile {
         })
     }
 
+    fn busy_summary(&self) -> SessionSummary {
+        let mut summary =
+            self.summary(EventStore::sealed_prefix_summary(&self.path).unwrap_or_default());
+        summary.status = SessionStatus::Active;
+        summary
+    }
+
     fn summary(&self, facts: JournalSummary) -> SessionSummary {
         SessionSummary {
             session_id: self.session_id.clone(),
@@ -104,13 +124,20 @@ pub fn list_sessions(kuku_home: &Path, workspace: Option<&Path>) -> Result<Vec<S
 /// Discover Sessions in newest-first order without reading their event records.
 pub fn session_files(kuku_home: &Path, workspace: Option<&Path>) -> Result<Vec<SessionFile>> {
     let mut files = Vec::new();
-
+    // Match the Session lease key even for a relative, linked or ordinary Windows home.
+    let home = match kuku_home.canonicalize() {
+        Ok(home) => home,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(error) => return Err(error.into()),
+    };
     if let Some(ws) = workspace {
-        let sessions_dir = super::paths::project_home(kuku_home, ws)?.join(SESSIONS_DIR);
-        collect_sessions(&mut files, &sessions_dir, ws)?;
+        let sessions_dir = super::paths::project_home(&home, ws)?.join(SESSIONS_DIR);
+        if let Ok(_bound) = BoundDirectory::open(&sessions_dir) {
+            collect_sessions(&mut files, &sessions_dir, ws)?;
+        }
     } else {
-        let p_dir = kuku_home.join("p");
-        if p_dir.is_dir() {
+        let p_dir = home.join("p");
+        if let Ok(_bound) = BoundDirectory::open(&p_dir) {
             find_sessions_dirs(&mut files, &p_dir, &p_dir)?;
         }
     };
@@ -130,7 +157,7 @@ fn collect_sessions(
     };
 
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if !super::entry_type(&entry).is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let events_path = entry.path().join("events.jsonl");
@@ -148,6 +175,10 @@ fn collect_sessions(
         });
     }
     Ok(())
+}
+
+fn writer_busy(error: &Error) -> bool {
+    matches!(error, Error::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 fn session_status(path: &Path, completed: bool) -> SessionStatus {
@@ -184,7 +215,7 @@ fn find_sessions_dirs(files: &mut Vec<SessionFile>, p_dir: &Path, current: &Path
         Err(_) => return Ok(()),
     };
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if !super::entry_type(&entry).is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let path = entry.path();

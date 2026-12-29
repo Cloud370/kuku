@@ -89,8 +89,14 @@ pub(crate) struct MemoryStore {
 impl MemoryMode {
     /// Read the current project preference, including the data directory default.
     pub fn for_workspace(data_dir: &Path, workspace: &Path) -> Result<Self> {
-        let path = project_home(data_dir, workspace)?.join("memory.mode");
-        Self::read_mode(data_dir, &path)
+        // StableFile requires a canonical parent, including the Windows volume prefix.
+        let home = match data_dir.canonicalize() {
+            Ok(home) => home,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::Auto),
+            Err(error) => return Err(error.into()),
+        };
+        let path = project_home(&home, workspace)?.join("memory.mode");
+        Self::read_mode(&home, &path)
     }
 
     fn read_mode(home: &Path, project: &Path) -> Result<Self> {
@@ -140,7 +146,11 @@ impl MemoryStore {
         Ok(bound_project_home(&self.home, &self.workspace)?.join("memory.mode"))
     }
 
-    pub(crate) fn set_mode(&self, mode: MemoryMode) -> Result<()> {
+    pub(crate) fn set_mode(
+        &self,
+        mode: MemoryMode,
+        intent: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let path = self.mode_path()?;
         let _gate = index::exclusive_lock(&path.with_extension("mode.lock"))?;
         let expected = index::read_optional(&path, MODE_LIMIT)?.map(|s| content_hash(s.as_bytes()));
@@ -149,6 +159,7 @@ impl MemoryStore {
             MemoryMode::Suggest => "suggest\n",
             MemoryMode::Off => "off\n",
         };
+        intent()?;
         index::publish(&path, expected.as_deref(), value.as_bytes(), MODE_LIMIT)
     }
 

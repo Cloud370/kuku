@@ -63,6 +63,68 @@ fn releasing_a_journal_reader_allows_writes_with_a_duplicate_handle_open() {
 }
 
 #[test]
+fn another_process_lists_busy_journals_without_reading_the_mutable_tail() {
+    const TEST: &str = "another_process_lists_busy_journals_without_reading_the_mutable_tail";
+    const HOME: &str = "KUKU_TEST_LIST_HOME";
+    if !crate::test_process::isolate_test(module_path!(), TEST, |command| {
+        let root = tempfile::tempdir().unwrap();
+        command.env(HOME, root.path());
+        let mut writers = Vec::new();
+        for id in ["plain", "packed"] {
+            let path = crate::session::session_events_path(root.path(), root.path(), id).unwrap();
+            let mut store = EventStore::open(&path).unwrap();
+            store
+                .append(EventPayload::MessageUser {
+                    ts: String::new(),
+                    conversation: "main".into(),
+                    turn: 1,
+                    text: "First message".into(),
+                    source: crate::InputSource::User,
+                    delivery: crate::event::types::MessageDelivery {
+                        command_id: "input".into(),
+                        channel: None,
+                        steering: false,
+                        values: Vec::new(),
+                    },
+                    images: Vec::new(),
+                })
+                .unwrap();
+            if id == "packed" {
+                store
+                    .append(EventPayload::Unknown(serde_json::json!({
+                        "kind": "runtime.test", "text": "a".repeat(8192),
+                    })))
+                    .unwrap();
+                assert!(store.inner.writer.lock().unwrap().pack(&path, &()).unwrap());
+            }
+            store
+                .append(EventPayload::TurnStarted {
+                    ts: String::new(),
+                    conversation: "main".into(),
+                    turn: 2,
+                })
+                .unwrap();
+            writers.push(store);
+        }
+        (writers, root)
+    }) {
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os(HOME).unwrap());
+    let files = crate::session::session_files(&root, Some(&root)).unwrap();
+    assert_eq!(files.len(), 2);
+    for file in files {
+        for summary in [file.read_summary(), file.listing(None).unwrap().summary] {
+            assert_eq!(summary.status, crate::SessionStatus::Active);
+            assert_eq!(summary.turn_count, 0);
+            if summary.session_id == "packed" {
+                assert_eq!(summary.title, "First message");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_closed_scan_can_overlap_reopen_and_only_sees_its_committed_prefix() {
     for packed in [false, true] {
         let temp = tempfile::tempdir().unwrap();

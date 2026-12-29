@@ -92,9 +92,19 @@ impl Session {
         workspace: &Path,
         agent: &AgentSnapshot,
     ) -> Result<Vec<MemoryDocument>> {
+        // Resolve the caller's initial path once. An Agent override is already
+        // bound and must still be rejected if it now names a different directory.
+        let resolved;
+        let workspace = match agent.config.workspace.as_deref() {
+            Some(bound) => bound,
+            None => {
+                resolved = workspace.canonicalize()?;
+                &resolved
+            }
+        };
         let store = MemoryStore::new(
             data_dir,
-            agent.config.workspace.as_deref().unwrap_or(workspace),
+            workspace,
             super::WorkspaceIoLimits::default().context_file_bytes,
         );
         let mut documents = vec![store.read(MemoryScope::Project)?];
@@ -146,6 +156,11 @@ impl Session {
         let (configured_workspace, current) = {
             let mut state = self.inner.state.lock().unwrap();
             ensure_open(&state)?;
+            if state.unconfirmed_memory_modes.contains(&key) {
+                return Err(invalid(
+                    "memory mode change unconfirmed. Check the current mode and use a new command ID",
+                ));
+            }
             if let Some(receipt) = state.retry(&key, &command.fingerprint)? {
                 return Ok(receipt);
             }
@@ -183,7 +198,19 @@ impl Session {
         };
         let update = match action {
             MemoryAction::SetMode { mode, .. } => {
-                store.set_mode(mode)?;
+                // A later Session may change the policy before a failed command
+                // is retried. The current file can never prove who published it.
+                store.set_mode(mode, || {
+                    let mut state = self.inner.state.lock().unwrap();
+                    ensure_open(&state)?;
+                    self.commit(
+                        &mut state,
+                        Record::MemoryModePublishing {
+                            command_id: key.clone(),
+                        },
+                    )?;
+                    Ok(())
+                })?;
                 let mut state = self.inner.state.lock().unwrap();
                 self.commit(
                     &mut state,
