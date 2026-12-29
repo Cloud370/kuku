@@ -14,7 +14,7 @@ use crate::tool::ToolResultEnvelope;
 use super::common::{
     FileCancellation, FileGlob, FileScope, IoLimit, ScanDeadline, WorkspaceFiles, charge_entry,
     ensure_active, file_read_error, is_cancellation, is_default_excluded_dir, is_io_limit,
-    optional_positive_usize, plural, relative_path, resolve_path, verify_directory,
+    optional_positive_usize, page_footer, plural, relative_path, resolve_path, verify_directory,
     workspace_path_blocked,
 };
 
@@ -193,7 +193,6 @@ impl SearchPage {
         unreadable: usize,
         scan_complete: bool,
         page_truncated: bool,
-        next_offset: Option<usize>,
     ) -> (String, String) {
         let mut summary = if scan_complete {
             String::from("Scan complete.")
@@ -227,13 +226,7 @@ impl SearchPage {
         if let Some(file) = &stats.unchecked {
             let _ = write!(text, " Unchecked file example: {}.", unchecked_path(file));
         }
-        if page_truncated || self.offset != 0 {
-            let shown = self.counts.len();
-            let _ = write!(text, " Showing {shown} file{}.", plural(shown));
-        }
-        if let Some(next) = next_offset {
-            let _ = write!(text, " Use offset={next} to continue.");
-        } else if !scan_complete || page_truncated {
+        if !scan_complete || (page_truncated && self.counts.is_empty()) {
             text.push_str(" Narrow path or include.");
         }
         for row in &self.counts {
@@ -450,7 +443,7 @@ pub(crate) fn search_text(
         );
     }
 
-    let (summary, model_content, context_truncated, context_lines) = if single_file
+    let (summary, mut model_content, context_truncated, context_lines) = if single_file
         && let Some(file) = &stats.unchecked
     {
         let text = format!(
@@ -466,7 +459,6 @@ pub(crate) fn search_text(
             unreadable_entries,
             scan_complete,
             page_truncated,
-            has_more.then_some(next_offset),
         );
         (summary, text, false, Vec::new())
     } else {
@@ -480,15 +472,6 @@ pub(crate) fn search_text(
                 SEARCH_MATCH_BYTES - page.progress.match_bytes,
             )
         };
-        if has_more {
-            let _ = write!(
-                text,
-                "\nShowing {page_size} of {total_rows} {unit}. Use offset={next_offset} to continue."
-            );
-            if !by_file {
-                text.push_str(" Use view=count for totals by file.");
-            }
-        }
         if context_truncated || sliced.iter().any(|hit| hit.line_truncated) {
             text.push_str(
                 "\nSome text was omitted. Use read_file with path and start_line for the original lines.",
@@ -537,6 +520,28 @@ pub(crate) fn search_text(
         }
         (summary, text, context_truncated, context_lines)
     };
+    if has_more {
+        let hint = if by_file {
+            ""
+        } else {
+            " Use view=count for totals by file."
+        };
+        page_footer(
+            &mut model_content,
+            format_args!(
+                "Showing {page_size} of {total_rows} {unit}. Use offset={next_offset} to continue.{hint}"
+            ),
+        );
+    } else if scan_complete
+        && !page_truncated
+        && page_size > 0
+        && (offset > 0 || page_size == limit)
+    {
+        page_footer(
+            &mut model_content,
+            format_args!("End of results. {total_rows} {unit} total."),
+        );
+    }
     let mut structured = serde_json::json!({
         "kind": "search_results",
         "pattern": pattern,
@@ -1011,7 +1016,7 @@ mod tests {
             if view == "files" {
                 assert_eq!(
                     first.model_content,
-                    "a.txt\nShowing 1 of 2 files. Use offset=1 to continue."
+                    "a.txt\n<kuku_page>Showing 1 of 2 files. Use offset=1 to continue.</kuku_page>"
                 );
             } else {
                 assert!(
@@ -1020,7 +1025,7 @@ mod tests {
                         .contains("12003 matching lines in 2 of 3 searched files")
                 );
                 assert!(first.model_content.contains("Use offset=1 to continue."));
-                assert!(first.model_content.ends_with("a.txt: 12001"));
+                assert!(first.model_content.ends_with("a.txt: 12001\n<kuku_page>Showing 1 of 2 files. Use offset=1 to continue.</kuku_page>"));
             }
             let facts = first.structured.unwrap();
             assert_eq!(
@@ -1046,9 +1051,16 @@ mod tests {
             let second = search_text(&args, dir.path());
             assert!(!second.truncated);
             if view == "files" {
-                assert_eq!(second.model_content, "b.txt");
+                assert_eq!(
+                    second.model_content,
+                    "b.txt\n<kuku_page>End of results. 2 files total.</kuku_page>"
+                );
             } else {
-                assert!(second.model_content.ends_with("b.txt: 2"));
+                assert!(
+                    second.model_content.ends_with(
+                        "b.txt: 2\n<kuku_page>End of results. 2 files total.</kuku_page>"
+                    )
+                );
             }
             let facts = second.structured.unwrap();
             assert_eq!(
@@ -1183,7 +1195,7 @@ mod tests {
             assert_eq!(facts["file_count"], facts["next_offset"]);
             assert_eq!(
                 facts["file_count"],
-                result.model_content.lines().count() - 1
+                result.model_content.lines().count() - 1 - usize::from(view == "count")
             );
         }
     }
@@ -1348,6 +1360,11 @@ mod tests {
         assert_eq!(page2.structured.as_ref().unwrap()["match_count"], 1);
         assert_eq!(page2.structured.as_ref().unwrap()["has_more"], false);
         assert!(page2.summary.contains("Showing 1 of 3 matches"));
+        assert!(
+            page2
+                .model_content
+                .ends_with("<kuku_page>End of results. 3 matches total.</kuku_page>")
+        );
 
         let end = search_text(
             &serde_json::json!({"pattern":"TODO","offset":3}),

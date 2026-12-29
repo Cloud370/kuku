@@ -359,13 +359,13 @@ mod tests {
         }
         for phrase in [
             r#"view:"count""#,
-            "total_match_count",
-            "scan_complete",
-            "next_after",
+            "incomplete scans and skipped files",
+            "final standalone `<kuku_page>`",
+            "trailing slash",
             "`after`",
             "short preview",
             "start_line:41,limit:20",
-            "next_start_line",
+            "suggested `start_line`",
             "tail:20",
             "reread:true",
             "several known replacements",
@@ -375,6 +375,8 @@ mod tests {
         }
         assert!(!direct.contains("run_js"));
         assert!(!direct.contains("await tools."));
+        assert!(!direct.contains("next_start_line"));
+        assert!(guidance(&["read_file", "run_js"], "linux").contains("f.next_start_line"));
     }
 
     #[test]

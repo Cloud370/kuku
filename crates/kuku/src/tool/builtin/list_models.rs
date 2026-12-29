@@ -6,7 +6,7 @@ use crate::AgentConfig;
 use crate::config::{Config, ModelInfo};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 
-use super::common::optional_positive_usize;
+use super::common::{optional_positive_usize, page_footer};
 
 const MAX_TEXT_BYTES: usize = 24 * 1024;
 const MAX_STRUCTURED_ROWS_BYTES: usize = 128 * 1024;
@@ -110,15 +110,19 @@ pub(crate) fn list_models(
     } else if oversized {
         text.push_str("One route was too large to display. See kuku config models for all configured pairs.\n");
     }
-    if has_more {
-        let _ = writeln!(
-            text,
-            "{} routes omitted from this page. Use offset={next} to continue.",
-            total - next
-        );
-    }
     if default_omitted || shortened > 0 {
         text.push_str("Some metadata was shortened to fit this result.\n");
+    }
+    if has_more {
+        page_footer(
+            &mut text,
+            format_args!(
+                "{} routes omitted from this page. Use offset={next} to continue.",
+                total - next
+            ),
+        );
+    } else if offset < total && (offset > 0 || rows.len() == limit) {
+        page_footer(&mut text, "End of model list.");
     }
     let summary = format!("{total} configured models");
     let structured = json!({

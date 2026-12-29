@@ -509,8 +509,16 @@ pub(super) fn project_result(mut result: Value) -> Option<Value> {
             return crate::execution::ModelImage::from_tool_result(&result)
                 .map(|image| image.model_facts());
         }
-        Some("file_content") if result["has_more"] == true => {
-            &["start_line", "end_line", "next_start_line", "has_more"]
+        Some("file_content")
+            if result["is_full_file_snapshot"] != true && result["has_more"].is_boolean() =>
+        {
+            &[
+                "start_line",
+                "end_line",
+                "total_lines",
+                "next_start_line",
+                "has_more",
+            ]
         }
         Some("file_content" | "file_tail") => return None,
         Some("file_list") => {

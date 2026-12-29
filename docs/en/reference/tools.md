@@ -96,7 +96,11 @@ Submit independent calls together. File reads can overlap. A read following a wo
 
 ### Continue to the next page
 
-Omit the cursor on the first call. Keep the same filters and view. While `has_more` is true, copy the returned value into the next call. A page can be shorter than `limit`.
+Omit the cursor on the first call. Keep the same filters and view. A page can be shorter than `limit`, and the last page can be exactly full.
+
+In a paged text result from `read_file`, `find_files`, `search_text` or `list_models`, look for the final `<kuku_page>` line. It gives the next argument or marks the end. A tag inside a numbered line belongs to the file. If a scan was incomplete, narrow the search before drawing conclusions.
+
+In JSON results and QuickJS, follow `has_more` and copy the returned value into the next call.
 
 | Tool | Pass back | Unit |
 |---|---|---|
@@ -132,7 +136,7 @@ For example, `search_text({path: "app.log", pattern: "ERROR", view: "count"})` g
 
 **Read by line.** `read_file({path: "app.log"})` shows a small file in full. For large files the first page previews up to 80 lines within about 4 KiB and may sample the end separately.
 
-- `read_file({path: "app.log", start_line: 41, limit: 20})` requests lines 41–60. Setting either option uses the larger page budget (32 KiB by default, including line numbers and notices). Continue with `next_start_line`. If the first preview shows only a line prefix, the next page tries that line with the larger budget. If a full page still cannot hold it, the result marks the gap and continues at the following line when available.
+- `read_file({path: "app.log", start_line: 41, limit: 20})` requests lines 41–60. Setting either option uses the larger page budget (32 KiB by default, including line numbers and notices). If there are more lines, the footer gives the next `start_line`. If the first preview shows only a line prefix, the next page tries that line with the larger budget. If a full page still cannot hold it, the result marks the gap and continues at the following line when available.
 - An empty file returns `[Empty file]`. Starting past the end reports the requested line and the total line count. In scripts, both cases have empty `raw_text` and no next page.
 - `read_file({path: "app.log", tail: 20})` previews the last 20 lines without numbers or a version. Omit `start_line` and `limit`.
 - If the same Agent can still see the requested lines from the same version, kuku can point to the earlier read (`cached: true`). Set `reread: true` to show them again.

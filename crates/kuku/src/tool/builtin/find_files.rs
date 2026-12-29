@@ -10,7 +10,7 @@ use crate::tool::ToolResultEnvelope;
 use super::common::{
     FileCancellation, FileGlob, FileScope, ReadBy, ScanDeadline, bounded_lines, charge_entry,
     ensure_active, file_read_error, is_default_excluded_dir, is_io_limit, optional_positive_usize,
-    plural, relative_path, resolve_path, verify_directory, workspace_path_blocked,
+    page_footer, plural, relative_path, resolve_path, verify_directory, workspace_path_blocked,
 };
 
 const FIND_FILES_MAX_BYTES: usize = 8_000;
@@ -180,7 +180,7 @@ fn render_listing(
     let file_count = entry_count - directory_count;
     let overview = !scan_complete
         || listing.after.is_some()
-        || limit == 1
+        || paths.len() == limit
         || entry_count == 0
         || paths.len() < entry_count
         || listing.first_bytes > FIND_FILES_MAX_BYTES + 1;
@@ -213,11 +213,21 @@ fn render_listing(
     };
     let model_content = if matches!(read_by, ReadBy::Executor) {
         summary.clone()
+    } else if !scan_complete {
+        let mut text = format!("{summary} Showing {page_count}. List a smaller folder with path.");
+        for path in visible {
+            text.push('\n');
+            text.push_str(path);
+        }
+        text
     } else if overview {
-        let hint = if !scan_complete {
-            " List a smaller folder with path.".to_owned()
-        } else if let Some(last) = next_after {
-            let cursor = serde_json::to_string(last).expect("serialize a path string");
+        let hint = if let Some(last) = next_after {
+            // The cursor is a copyable JSON string inside an XML notice.
+            let cursor = serde_json::to_string(last)
+                .expect("serialize a path string")
+                .replace('&', "\\u0026")
+                .replace('<', "\\u003c")
+                .replace('>', "\\u003e");
             if cursor.len() <= 128 {
                 format!(" Use after={cursor} to continue, or narrow path or pattern.")
             } else {
@@ -227,13 +237,13 @@ fn render_listing(
         } else if page_truncated {
             " Next path exceeds the preview limit. Narrow path or pattern.".to_owned()
         } else {
-            String::new()
+            " End of results.".to_owned()
         };
-        let mut text = format!("{summary} Showing {page_count}.{hint}");
-        for path in visible {
-            text.push('\n');
-            text.push_str(path);
-        }
+        let mut text = visible.join("\n");
+        page_footer(
+            &mut text,
+            format_args!("{summary} Showing {page_count}.{hint}"),
+        );
         text
     } else {
         visible.join("\n")
@@ -656,7 +666,11 @@ mod tests {
         let result = find_files(&serde_json::json!({"limit":1000}), dir.path());
         assert!(result.truncated);
         assert!(result.model_content.len() <= FIND_FILES_MAX_BYTES);
-        assert!(result.model_content.starts_with("Found 180 entries"));
+        assert!(
+            result
+                .model_content
+                .contains("\n<kuku_page>Found 180 entries")
+        );
         assert!(result.model_content.contains("narrow path or pattern"));
         let data = result.structured.unwrap();
         assert_eq!(data["entry_count"], 180);
@@ -674,6 +688,7 @@ mod tests {
             &serde_json::json!({"limit":1000,"after":data["next_after"]}),
             dir.path(),
         );
+        assert!(next.model_content.ends_with("End of results.</kuku_page>"));
         let facts = next.structured.unwrap();
         assert_eq!(facts["entry_count"], 180);
         assert_eq!(facts["next_after"], Value::Null);

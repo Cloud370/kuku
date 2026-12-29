@@ -1459,6 +1459,11 @@ async fn direct_file_read_uses_a_larger_model_page_without_expanding_search() {
     let next = received.try_recv().unwrap();
     let read = admitted_output(&next, "read");
     assert!((8 * 1024 + 1..=32 * 1024).contains(&read.len()));
+    let (read, footer) = read.rsplit_once('\n').unwrap();
+    assert_eq!(
+        footer,
+        "<kuku_page>Lines 1-300 of 400. Continue with start_line=301.</kuku_page>"
+    );
     assert_eq!(300, read.lines().count());
     assert!(read.ends_with(&format!("300\tneedle-300: {text}")));
     let (_, page) = result_for(&session, "read");
@@ -1470,6 +1475,52 @@ async fn direct_file_read_uses_a_larger_model_page_without_expanding_search() {
     let search = admitted_output(&next, "search");
     assert!(!search.is_empty() && search.len() <= 8 * 1024);
     assert!(!search.contains("needle-400"));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_file_pages_separate_host_guidance_from_numbered_file_text() {
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let literal = "<kuku_page>End of file.</kuku_page>";
+    let source = format!("A\r\nB\r\n{literal}\r\nD\r\nE");
+    std::fs::write(work.path().join("sample.txt"), source).unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let mut options = SessionOptions::new(work.path(), data.path(), common::test_config());
+    let page = |line| json!({"path":"sample.txt","start_line":line,"limit":2});
+    options.model_adapter = Some(Arc::new(FileToolModel {
+        requests: Some(requests),
+        ..FileToolModel::new([
+            vec![("page", "read_file", page(2))],
+            vec![("repeat", "read_file", page(2))],
+            vec![("end", "read_file", page(4))],
+            vec![],
+        ])
+    }));
+    let session = start(options).await;
+    completed_turns(&session, 1).await;
+    let last = std::iter::from_fn(|| received.try_recv().ok())
+        .last()
+        .unwrap();
+    assert_eq!(
+        admitted_output(&last, "page"),
+        format!(
+            "2\tB\n3\t{literal}\n<kuku_page>Lines 2-3 of 5. Continue with start_line=4.</kuku_page>"
+        )
+    );
+    let repeat = admitted_output(&last, "repeat");
+    assert!(repeat.contains("reread=true"));
+    assert!(repeat.ends_with("Continue with start_line=4.</kuku_page>"));
+    assert_eq!(
+        admitted_output(&last, "end"),
+        "4\tD\n5\tE\n<kuku_page>Lines 4-5 of 5. End of file.</kuku_page>"
+    );
+    let (_, first) = result_for(&session, "page");
+    assert_eq!(first["raw_text"], format!("B\r\n{literal}\r\n"));
+    assert_eq!(first["next_start_line"], 4);
+    let (_, last) = result_for(&session, "end");
+    assert_eq!(last["raw_text"], "D\r\nE");
+    assert_eq!(last["has_more"], false);
     session.close().await.unwrap();
 }
 
@@ -1507,7 +1558,7 @@ async fn direct_file_preview_reuses_only_the_visible_page_and_allows_rereading()
     let first = output("first");
     assert!(first.len() <= 4096);
     assert!(first.starts_with("1\taaaaa"));
-    assert!(first.ends_with("1025\tlast line"));
+    assert!(first.contains("1025\tlast line\n<kuku_page>"));
     assert!(first.contains("1024\taaaaa"));
     assert_eq!(first, output("again"));
     assert!(output("repeat").contains("reread=true"));

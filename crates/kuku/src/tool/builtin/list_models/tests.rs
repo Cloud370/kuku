@@ -110,7 +110,12 @@ fn model_pages_advance_past_a_route_too_large_to_show() {
     assert_eq!(skipped["has_more"], true);
     assert_eq!(skipped["next_offset"], 2);
     args["offset"] = skipped["next_offset"].clone();
-    let last = list_models(&args, &config, true, None).structured.unwrap();
+    let last = list_models(&args, &config, true, None);
+    assert!(
+        last.model_content
+            .ends_with("<kuku_page>End of model list.</kuku_page>")
+    );
+    let last = last.structured.unwrap();
     assert_eq!(last["models"][0]["model"], "last");
     assert_eq!(last["has_more"], false);
     assert!(last["next_offset"].is_null());

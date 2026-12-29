@@ -8,13 +8,14 @@ use crate::tool::ToolResultEnvelope;
 
 use super::common::{
     ExecutorObservation, ExecutorObservationSource, FileCancellation, FileScope, ReadBy,
-    file_read_error, find_covering_read, optional_positive_usize, requested_line_count,
-    required_path, resolve_path,
+    file_read_error, find_covering_read, optional_positive_usize, page_footer,
+    requested_line_count, required_path, resolve_path,
 };
 
 mod scan;
 
-const PAGE_NOTICE_BYTES: usize = 128;
+// Four decimal line numbers, the continuation and the enclosing tag.
+const PAGE_NOTICE_BYTES: usize = 144;
 const PREVIEW_BYTES: usize = 4 * 1024;
 const PREVIEW_LINES: usize = 80;
 
@@ -164,40 +165,44 @@ fn read_file_impl(
             .filter(|end| *end < view.total_lines)
             .map(|end| end + 1)
     };
-    if matches!(read_by, ReadBy::Model) && view.truncated {
-        use std::fmt::Write;
-        if let Some(line) = sampled_line {
-            let _ = write!(
-                view.model_content,
-                "\n[Line {line} of {} truncated to a prefix.",
-                view.total_lines
-            );
-            if retry_sample {
-                view.model_content.push_str(" A larger page is available.");
-            } else {
-                view.model_content.push_str(" Rest of line omitted.");
-            }
-        } else if let Some(end_line) = end_line {
-            let _ = write!(
-                view.model_content,
-                "\n[Showing lines {}-{end_line} of {}.",
-                request.start_line, view.total_lines
-            );
-        }
-        if let Some(next) = next_start_line {
-            let _ = write!(view.model_content, " Continue with start_line={next}.");
-        }
-        view.model_content.push(']');
+    if matches!(read_by, ReadBy::Model) {
         view.model_content.push_str(&view.end_sample);
-    } else if matches!(read_by, ReadBy::Model) && view.line_count == 0 {
-        view.model_content = if view.total_lines == 0 {
-            "[Empty file]".into()
+        if let Some(line) = sampled_line {
+            let detail = if retry_sample {
+                "A larger page is available."
+            } else {
+                "Rest of line omitted."
+            };
+            file_page_footer(
+                &mut view.model_content,
+                format_args!(
+                    "Line {line} of {} truncated to a prefix. {detail}",
+                    view.total_lines
+                ),
+                next_start_line,
+            );
+        } else if let Some(last) = end_line {
+            if !request.preview || view.truncated {
+                file_page_footer(
+                    &mut view.model_content,
+                    format_args!(
+                        "Lines {}-{last} of {}.",
+                        request.start_line, view.total_lines
+                    ),
+                    next_start_line,
+                );
+            }
+        } else if view.total_lines == 0 {
+            view.model_content = "[Empty file]".into();
         } else {
-            format!(
-                "[End of file. start_line={} exceeds total_lines={}.]",
-                request.start_line, view.total_lines
-            )
-        };
+            page_footer(
+                &mut view.model_content,
+                format_args!(
+                    "End of file. start_line={} exceeds total_lines={}.",
+                    request.start_line, view.total_lines
+                ),
+            );
+        }
     }
     let prior = model_history
         .filter(|_| !request.reread && view.line_count != 0)
@@ -238,12 +243,14 @@ fn read_file_impl(
     structured["raw_text"] = view.raw_text.into();
     let summary = if let Some((event_id, end_line)) = prior.zip(end_line) {
         structured["prior_read_event_id"] = event_id.into();
-        let continuation = next_start_line
-            .map(|next| format!(" Continue with start_line={next}."))
-            .unwrap_or_default();
-        view.model_content = format!(
-            "[Lines {}-{end_line} of {} unchanged since event {event_id}. Use reread=true to show again.{continuation}]",
-            request.start_line, view.total_lines,
+        view.model_content = String::new();
+        file_page_footer(
+            &mut view.model_content,
+            format_args!(
+                "Lines {}-{end_line} of {} unchanged since event {event_id}. Use reread=true to show again.",
+                request.start_line, view.total_lines
+            ),
+            next_start_line,
         );
         format!(
             "already read {}; unchanged since event {event_id}",
@@ -324,6 +331,16 @@ fn read_request(args: &Value, read_by: ReadBy) -> Result<ReadRequest<'_>, ToolRe
             && tail.is_none(),
         reread,
     })
+}
+
+fn file_page_footer(text: &mut String, range: std::fmt::Arguments<'_>, next: Option<usize>) {
+    match next {
+        Some(line) => page_footer(
+            text,
+            format_args!("{range} Continue with start_line={line}."),
+        ),
+        None => page_footer(text, format_args!("{range} End of file.")),
+    }
 }
 
 fn read_summary(
@@ -528,7 +545,10 @@ mod tests {
 
         assert_eq!(result.status, "ok");
         assert_eq!(result.summary, "read README.md, lines 2-3 of 3");
-        assert_eq!(result.model_content, "2\tsecond\n3\tthird");
+        assert_eq!(
+            result.model_content,
+            "2\tsecond\n3\tthird\n<kuku_page>Lines 2-3 of 3. End of file.</kuku_page>"
+        );
         let structured = result.structured.unwrap();
         assert_eq!(structured["kind"], "file_content");
         assert_eq!(structured["path"], "README.md");
@@ -612,7 +632,10 @@ mod tests {
             visible,
             &facts,
         );
-        assert_eq!(narrower.model_content, "2\tsecond");
+        assert_eq!(
+            narrower.model_content,
+            "2\tsecond\n<kuku_page>Lines 2-2 of 2. End of file.</kuku_page>"
+        );
         assert_eq!(narrower.structured.unwrap()["cached"], false);
 
         assert_eq!(repeat(&args, "shortened", &facts).model_content, *visible);
@@ -642,14 +665,12 @@ mod tests {
         let first = read_file(&args, dir.path(), &[], 1);
         assert!(first.truncated);
         assert!(first.model_content.len() <= TEST_PREVIEW_BYTES);
-        assert!(
-            first
-                .model_content
-                .contains("80\t界\n[Showing lines 1-80 of 102.")
-        );
+        assert!(first.model_content.contains("80\t界\n[End sample."));
         assert!(first.model_content.contains("Continue with start_line=81."));
         assert!(!first.model_content.contains("middle"));
-        assert!(first.model_content.ends_with("102\tlast"));
+        assert!(first.model_content.ends_with(
+            "102\tlast\n<kuku_page>Lines 1-80 of 102. Continue with start_line=81.</kuku_page>"
+        ));
         assert!(!first.model_content.contains('\r'));
         let facts = first.structured.unwrap();
         assert_eq!(facts["next_start_line"], 81);
@@ -884,7 +905,7 @@ mod tests {
         );
         assert_eq!(
             eof.model_content,
-            "[End of file. start_line=99 exceeds total_lines=1.]"
+            "<kuku_page>End of file. start_line=99 exceeds total_lines=1.</kuku_page>"
         );
         let page = eof.structured.unwrap();
         assert_eq!(page["cached"], false);
@@ -912,7 +933,7 @@ mod tests {
         assert!(
             result
                 .model_content
-                .ends_with("Continue with start_line=2.]")
+                .ends_with("Continue with start_line=2.</kuku_page>")
         );
         let structured = result.structured.unwrap();
         assert_eq!(structured["raw_text"], format!("{visible_line}\n"));
@@ -929,7 +950,10 @@ mod tests {
             18,
         );
         assert!(!next.truncated);
-        assert_eq!("2\thidden tail", next.model_content);
+        assert_eq!(
+            "2\thidden tail\n<kuku_page>Lines 2-2 of 2. End of file.</kuku_page>",
+            next.model_content
+        );
         let next = next.structured.unwrap();
         assert_eq!(structured["end_byte"], next["start_byte"]);
         assert_eq!(content.len(), next["end_byte"]);
@@ -955,7 +979,7 @@ mod tests {
         assert!(
             result
                 .model_content
-                .ends_with("Continue with start_line=2.]")
+                .ends_with("Continue with start_line=2.</kuku_page>")
         );
         assert!(result.model_content.contains("Rest of line omitted."));
         assert!(!result.model_content.contains("run_js"));

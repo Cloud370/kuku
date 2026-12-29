@@ -129,6 +129,7 @@ pub(crate) fn escape_user_tags(text: &str) -> Cow<'_, str> {
                     | "kuku_external_event"
                     | "kuku_job_result"
                     | "kuku_output_refs"
+                    | "kuku_page"
             )
         ) {
             escaped.push_str(&text[start..index]);

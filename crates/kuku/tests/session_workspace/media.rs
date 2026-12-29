@@ -1741,6 +1741,7 @@ async fn image_staging_validates_content_and_protects_each_attachment_until_enqu
 #[tokio::test]
 async fn current_images_can_trigger_compaction_before_inference() {
     const PATH: &str = "/image-compaction/responses";
+    const LIMIT: usize = 114_000;
     const REPLY: &str = concat!(
         "event: response.output_text.delta\ndata: {\"delta\":\"image check complete\"}\n\n",
         "event: response.completed\ndata: {\"response\":{\"id\":\"fixture\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":13000,\"output_tokens\":10}}}\n\n"
@@ -1750,7 +1751,9 @@ async fn current_images_can_trigger_compaction_before_inference() {
     let data = tempfile::tempdir().unwrap();
     let mock = server
         .mock_async(|when, then| {
-            when.method(POST).path(PATH);
+            when.method(POST)
+                .path(PATH)
+                .matches(common::capture_http_request);
             then.status(200)
                 .header("content-type", "text/event-stream")
                 .body(REPLY);
@@ -1764,7 +1767,7 @@ async fn current_images_can_trigger_compaction_before_inference() {
     config.handoff.enabled = true;
     config.handoff.threshold = 0.45;
     let mut options = SessionOptions::new(work.path(), data.path(), config);
-    options.limits.max_request_bytes = Some(104_000);
+    options.limits.max_request_bytes = Some(LIMIT);
     let session = Session::open(options).await.unwrap();
     session
         .create_agent("create", "main", AgentConfig::default())
@@ -1781,12 +1784,10 @@ async fn current_images_can_trigger_compaction_before_inference() {
         None
     );
     let mut input = Input::new("image", "main", "[Image #1]");
-    input.images.push(
-        session
-            .save_input_image("main", &png_with_comment(45_000, b'V'))
-            .await
-            .unwrap(),
-    );
+    let image = png_with_comment(45_000, b'V');
+    input
+        .images
+        .push(session.save_input_image("main", &image).await.unwrap());
     session.send(input).unwrap();
     let snapshot = session.wait_for_agent("main").await.unwrap();
     assert_eq!(snapshot.last_error, None);
@@ -1800,6 +1801,12 @@ async fn current_images_can_trigger_compaction_before_inference() {
             && value["trigger"] == "request_byte_budget"))
     );
     mock.assert_hits_async(3).await;
+    let [before, _, after]: [Value; 3] = common::take_http_requests(PATH).try_into().unwrap();
+    let encoded = STANDARD.encode(image);
+    assert!(before.to_string().len() + encoded.len() > LIMIT);
+    let compacted = after.to_string();
+    assert!(compacted.len() <= LIMIT);
+    assert!(compacted.contains(&encoded));
     session.close().await.unwrap();
 }
 

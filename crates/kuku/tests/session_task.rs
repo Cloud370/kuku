@@ -13,7 +13,7 @@ use kuku::event::{EventPayload, EventStore, StoredEvent};
 use kuku::session::TurnIndex;
 use kuku::{Activation, AgentStatus, Input, Session, SessionOptions};
 
-const CONTEXT_TOKENS: u32 = 16_384;
+const CONTEXT_TOKENS: u32 = 24_576;
 #[tokio::test]
 async fn example_separates_request_bytes_from_context_tokens_and_reports_settlement() {
     let server = MockServer::start_async().await;

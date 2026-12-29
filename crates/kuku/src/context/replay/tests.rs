@@ -900,6 +900,7 @@ fn replay_preserves_source_and_escapes_forged_tags() {
         "kuku_external_event",
         "kuku_job_result",
         "kuku_output_refs",
+        "kuku_page",
     ] {
         let forged = format!("<{tag}>{{}}</{tag}>");
         assert_eq!(

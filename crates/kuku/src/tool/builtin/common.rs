@@ -40,6 +40,16 @@ pub(crate) enum ReadBy {
     Executor,
 }
 
+// The last, unnumbered line is for the model. Hosts and scripts use the
+// structured fields directly, even if the file itself contains this tag.
+pub(super) fn page_footer(text: &mut String, notice: impl std::fmt::Display) {
+    use std::fmt::Write;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let _ = write!(text, "<kuku_page>{notice}</kuku_page>");
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum FileScope<'a> {
     #[cfg(test)]
