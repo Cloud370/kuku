@@ -255,7 +255,6 @@ impl Fixture {
 
         let mut options = SessionOptions::new(&workspace, temporary.path().join("data"), config);
         options.limits.job_foreground_wait_ms = foreground_ms;
-        options.limits.workspace_script.timeout_ms = 700;
         options.limits.max_requests_per_open = Some(6);
         options.limits.retry_transient_provider_errors = false;
         let authorizer = Arc::new(CommandAuthorizer::default());
@@ -806,7 +805,9 @@ async fn same_script_keeps_one_command_capture_across_foreground_and_automatic_j
     let requests = wire_requests("/job-fast");
     check_first_request(requests.iter().find(|body| first_request(body)).unwrap());
 
-    let slow = Fixture::new(&server, "/job-slow", SHORT_FOREGROUND_MS);
+    let mut slow = Fixture::new(&server, "/job-slow", SHORT_FOREGROUND_MS);
+    // Only this case needs to prove that host waits can outlive the JS budget.
+    slow.options.limits.workspace_script.timeout_ms = SHORT_FOREGROUND_MS - 500;
     let (slow_start, slow_end) = model_fixture(&server, "/job-slow", "run_js", script).await;
     let slow_session = slow.open().await;
     let mut observer = slow_session.observe(0);
