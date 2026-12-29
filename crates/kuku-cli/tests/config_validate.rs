@@ -28,6 +28,88 @@ fn config(home: &Path, arguments: &[&str]) -> Output {
         .unwrap()
 }
 
+#[test]
+fn discovery_uses_the_selected_home_and_keeps_compatible_neighbors() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let data = root.path().join("selected");
+    let workspace = root.path().join("workspace");
+    let config = root.path().join("config.toml");
+    let install = |parent: &Path, name: &str| {
+        let agents = parent.join("agents");
+        let skill = parent.join("skills").join(name);
+        fs::create_dir_all(&agents).unwrap();
+        fs::create_dir_all(&skill).unwrap();
+        let text = format!("---\ndescription: {name}\n---\nInstructions for {name}.");
+        fs::write(agents.join(format!("{name}.md")), &text).unwrap();
+        fs::write(skill.join("SKILL.md"), &text).unwrap();
+    };
+    install(&home.join(".kuku"), "old-default");
+    install(&home.join("other"), "unselected");
+    install(&data, "personal");
+    install(&workspace.join(".kuku"), "native");
+    let external = workspace.join(".unknown-editor");
+    install(&external, "neighbor");
+    fs::write(external.join("agents/AGENTS.md"), "Local rules only.").unwrap();
+    fs::write(
+        external.join("agents/foreign-example.md"),
+        "---\ntools: Read, Grep\n---\nRead docs.",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("KUKU_HOME", home.join("other"))
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--config")
+            .arg(&config)
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for enabled in [true, false] {
+        fs::write(
+            &config,
+            format!("{FIXTURE_CONFIG}\n[discovery]\nauto_discover = {enabled}\n"),
+        )
+        .unwrap();
+        for command in ["agents", "skills"] {
+            let output = run(&[command, "list"]);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let listing = String::from_utf8(output.stdout).unwrap();
+            let names: Vec<_> = listing
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .collect();
+            assert!(
+                names.contains(&"personal") && names.contains(&"native"),
+                "{listing}"
+            );
+            assert_eq!(names.contains(&"neighbor"), enabled, "{listing}");
+            for excluded in ["foreign-example", "AGENTS", "old-default", "unselected"] {
+                assert!(!names.contains(&excluded), "{listing}");
+            }
+            if enabled {
+                let show = run(&[command, "show", "neighbor"]);
+                assert!(show.status.success());
+                assert!(
+                    String::from_utf8_lossy(&show.stdout).contains("Instructions for neighbor.")
+                );
+            }
+        }
+    }
+    fs::write(&config, "[discovery]\nauto_discover = 'invalid'").unwrap();
+    assert!(!run(&["agents", "list"]).status.success());
+}
+
 #[track_caller]
 fn report(output: &Output, code: i32, path: &Path) -> Value {
     assert_eq!(

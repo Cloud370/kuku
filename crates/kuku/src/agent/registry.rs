@@ -66,20 +66,38 @@ impl AgentRegistryBuilder {
     }
 
     pub fn load_from_dir(mut self, dir: &Path, source: DefinitionSource) -> Result<Self> {
-        let defs = super::loader::load_from_dir(dir, source)?;
-        for def in defs {
-            self.add(def);
+        let entries = match super::loader::agent_entries(dir, source) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(self),
+            Err(error) => return Err(error.into()),
+        };
+        for def in entries {
+            self.add(def?);
         }
         Ok(self)
     }
 
+    /// External presets fill gaps in the catalog. Native directories can override it.
     pub fn build_with_discovery(
         mut self,
+        data_dir: &Path,
         workspace: &Path,
         config: &crate::config::DiscoveryConfig,
     ) -> Result<Self> {
-        let discovered = crate::discovery::discover(workspace, config);
-        for entry in &discovered.agents {
+        let dirs = crate::discovery::Resource::Agents.discover(data_dir, workspace, config);
+        let catalog = std::mem::take(&mut self.definitions);
+        for dir in dirs.external {
+            let Some(entries) =
+                dir.best_effort(super::loader::agent_entries(&dir.path, dir.scope.into()))
+            else {
+                continue;
+            };
+            for def in entries.filter_map(|entry| dir.best_effort(entry)) {
+                self.add(def);
+            }
+        }
+        self.definitions.extend(catalog);
+        for entry in dirs.native {
             self = self.load_from_dir(&entry.path, entry.scope.into())?;
         }
         Ok(self)

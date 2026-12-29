@@ -184,6 +184,9 @@ fn load_subdir_map(
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
+                if subdir == "agents" && super::is_project_instruction(&path) {
+                    continue;
+                }
                 if path.extension().and_then(|e| e.to_str()) == Some("md") {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                         let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -288,6 +291,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let custom_system = "<kuku_identity>Custom identity</kuku_identity>";
         std::fs::write(dir.path().join("system.md"), custom_system).unwrap();
+        let agents = dir.path().join("agents");
+        std::fs::create_dir(&agents).unwrap();
+        std::fs::write(agents.join("AGENTS.md"), "Rules for editing presets.").unwrap();
+        std::fs::write(agents.join("claude.md"), "A lowercase preset.").unwrap();
+        let blocks = dir.path().join("blocks");
+        std::fs::create_dir(&blocks).unwrap();
+        std::fs::write(blocks.join("AGENTS.md"), "Template fragment.").unwrap();
         let runtime = dir.path().join("runtime");
         std::fs::create_dir(&runtime).unwrap();
         std::fs::write(
@@ -297,6 +307,12 @@ mod tests {
         .unwrap();
 
         let catalog = PromptCatalog::load_from_dir(dir.path()).unwrap();
+        assert!(!catalog.agents.contains_key("AGENTS"));
+        assert_eq!(
+            catalog.agents.contains_key("claude"),
+            !agents.join("CLAUDE.md").is_file()
+        );
+        assert_eq!(catalog.blocks["AGENTS"].text, "Template fragment.");
         assert_eq!(catalog.system.text, custom_system);
         assert_eq!(
             catalog

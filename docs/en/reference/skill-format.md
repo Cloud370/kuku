@@ -2,7 +2,7 @@
 
 ## Locations and layout
 
-- User scope: `~/.kuku/skills/<name>/`
+- User scope: `<data-dir>/skills/<name>/` (default `~/.kuku/skills/<name>/`)
 - Project scope: `<workspace>/.kuku/skills/<name>/`
 
 ```text
@@ -14,7 +14,7 @@
 └── assets/
 ```
 
-Only `SKILL.md` is required. The other directories are not preloaded automatically; they stay on disk for instructions or tools to reference.
+Only `SKILL.md` is required. Supporting files stay on disk until needed. See [discovery](config.md#discovery) for matching directories in other tools and the order for resolving duplicate names.
 
 ## `SKILL.md` format
 

@@ -1,6 +1,8 @@
+use std::io;
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::prompt::is_project_instruction;
 use crate::util::yaml::split_yaml_frontmatter;
 
 use super::definition::{AgentDefinition, DefinitionSource};
@@ -21,31 +23,41 @@ const DEFAULT_TOOLS: &[&str] = &[
     "fetch_url",
 ];
 
-pub(super) fn load_from_dir(dir: &Path, source: DefinitionSource) -> Result<Vec<AgentDefinition>> {
-    let mut defs = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(defs),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "md") {
-            continue;
+pub(super) fn agent_entries(
+    dir: &Path,
+    source: DefinitionSource,
+) -> io::Result<impl Iterator<Item = Result<AgentDefinition>>> {
+    let mut files = std::fs::read_dir(dir)?
+        .map(|entry| entry.map(|item| item.path()))
+        .filter(|entry| match entry {
+            Err(_) => true,
+            Ok(path) => {
+                path.extension().is_some_and(|ext| ext == "md") && !is_project_instruction(path)
+            }
+        })
+        .collect::<Vec<_>>();
+    // Two different files can declare the same name in their frontmatter.
+    files.sort_unstable_by(|a, b| a.as_ref().ok().cmp(&b.as_ref().ok()));
+    Ok(files.into_iter().map(move |entry| {
+        let path = entry?;
+        if !path.metadata()?.is_file() {
+            return Err(Error::InvalidArgument(format!(
+                "expected a preset file at {}",
+                path.display()
+            )));
         }
-        let content = std::fs::read_to_string(&path)?;
+        let content = std::fs::read_to_string(&path).map_err(|error| {
+            Error::InvalidArgument(format!(
+                "cannot read Agent preset '{}': {error}",
+                path.display()
+            ))
+        })?;
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        defs.push(parse_definition(
-            name,
-            &content,
-            source,
-            &path.display().to_string(),
-        )?);
-    }
-    Ok(defs)
+        parse_definition(name, &content, source, &path.display().to_string())
+    }))
 }
 
 pub(super) fn parse_definition(
@@ -86,7 +98,7 @@ pub(super) fn parse_definition(
             .collect(),
     };
     let name = take_string(&mut fields, "name").unwrap_or_else(|| default_name.to_owned());
-    if name.is_empty() {
+    if name.trim().is_empty() {
         return Err(invalid("missing preset name"));
     }
     let description = if describe_from_body {
@@ -94,8 +106,25 @@ pub(super) fn parse_definition(
     } else {
         take_string(&mut fields, "description").unwrap_or_default()
     };
-    let connection = take_string(&mut fields, "connection");
-    let model = take_string(&mut fields, "model");
+    let (connection, model) = match (fields.remove("connection"), fields.remove("model")) {
+        (None, None) => (None, None),
+        (Some(serde_yaml::Value::String(connection)), Some(serde_yaml::Value::String(model)))
+            if !connection.trim().is_empty() && !model.trim().is_empty() =>
+        {
+            (Some(connection), Some(model))
+        }
+        _ => {
+            return Err(invalid(
+                "set both 'connection' and 'model' to nonempty strings or omit both",
+            ));
+        }
+    };
+    super::definition::validate_selection(
+        Some(body),
+        &[Some(&name), connection.as_deref(), model.as_deref()],
+        &tools,
+    )
+    .map_err(invalid)?;
     let metadata = if fields.is_empty() {
         serde_json::Value::Null
     } else {

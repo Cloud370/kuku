@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use common::assert_wire_prefix;
 use httpmock::prelude::{HttpMockRequest, MockServer, POST};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -138,24 +139,6 @@ fn assert_prepared_body(step: &Value, body: &Value) {
     let bytes = serde_json::to_vec(body).unwrap();
     assert_eq!(bytes.len(), step["request_bytes"]);
     assert_eq!(format!("{:x}", Sha256::digest(bytes)), step["body_hash"]);
-}
-
-fn assert_wire_prefix<'a>(before: &Value, after: &'a Value) -> &'a [Value] {
-    assert_eq!(before["model"], after["model"]);
-    assert!(
-        serde_json::to_vec(&before["tools"]).unwrap()
-            == serde_json::to_vec(&after["tools"]).unwrap(),
-        "ordered tool definitions changed"
-    );
-    let prefix = before["messages"].as_array().unwrap();
-    assert_eq!("system", prefix[0]["role"]);
-    let (retained, added) = after["messages"].as_array().unwrap().split_at(prefix.len());
-    assert!(
-        serde_json::to_vec(prefix).unwrap() == serde_json::to_vec(retained).unwrap(),
-        "previously submitted message bytes changed"
-    );
-    assert!(!added.is_empty());
-    added
 }
 
 fn assert_incremental_read(previous: &Value, next: &Value) {

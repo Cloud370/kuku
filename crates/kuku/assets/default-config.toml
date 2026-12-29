@@ -17,14 +17,15 @@
 # max_output_tokens = 8192  # required on native Anthropic Messages
 
 # ── Auto-discovery ────────────────────────────────────────────────────────────
-# Auto-scan for skills/, agents/ and agent/ subdirectories in:
+# Keep agents/ and skills/ in the selected data directory and <workspace>/.kuku/.
+# Also look for compatible skills/, agents/ and agent/ directories under:
 #   User-level:  ~/.config/*/ and ~/.* (dot dirs, excluding .cache/.cargo/.ssh etc.)
 #   Project-level: workspace/.* (e.g. .claude/skills, .opencode/agents)
 
 [discovery]
 auto_discover = true
 # extra_user_paths = ["/opt/shared"]    # additional user-level parent directories
-# extra_project_paths = [".custom"]     # additional project-level parent directories
+# extra_project_paths = ["/opt/project-tools"]  # also checked with auto_discover = false
 
 # ── Context compaction ────────────────────────────────────────────────────────
 # Try to compact earlier context when estimated input reaches the threshold.

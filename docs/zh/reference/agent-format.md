@@ -4,7 +4,9 @@ Agent 预设为新建 Session Agent 提供默认配置。预设名用于选择�
 
 ## 文件位置与格式
 
-用户级预设放在 `~/.kuku/agents/NAME.md`，项目级预设放在 `<workspace>/.kuku/agents/NAME.md`（同名时项目级优先；开启自动发现还会扫描其他目录）。[配置](config.md)
+个人预设放在 `<data-dir>/agents/NAME.md`（默认目录为 `~/.kuku/agents/`），项目预设放在 `<workspace>/.kuku/agents/NAME.md`。同名时项目预设优先。kuku 还会[发现其他工具目录中兼容的预设](config.md#discovery)。
+
+kuku 自己的预设有误时会报错，方便你修正。外部预设格式不兼容时会跳过，保留原有工具限制。`AGENTS.md` 等目录规则文件不会列为预设。
 
 ```markdown
 ---

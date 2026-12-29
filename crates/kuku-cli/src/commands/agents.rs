@@ -7,13 +7,12 @@ use crate::display::util::truncate;
 fn build_registry(target: &ConnectionArgs) -> Result<AgentRegistry, Box<dyn std::error::Error>> {
     let workspace = target.workspace()?;
     let config_path = super::config_path(target)?;
-    let discovery_config = kuku::config::load_config(&config_path)
-        .ok()
-        .and_then(|f| f.discovery)
+    let discovery_config = kuku::config::load_config(&config_path)?
+        .discovery
         .unwrap_or_default();
     let registry = AgentRegistry::builder()
         .builtins(&builtin_prompt_catalog())?
-        .build_with_discovery(&workspace, &discovery_config)?
+        .build_with_discovery(&target.data_dir()?, &workspace, &discovery_config)?
         .build();
     Ok(registry)
 }

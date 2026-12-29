@@ -72,7 +72,7 @@ Do not delete `.intent` files while SDK resources may be opening — subsequent 
 
 Conventional locations:
 
-- User: `~/.kuku/agents/`, `~/.kuku/skills/`, `~/.kuku/packages/`
+- User: `<data-dir>/agents/`, `<data-dir>/skills/`, `<data-dir>/packages/`
 - Project: `<workspace>/.kuku/agents/`, `<workspace>/.kuku/skills/`, `<workspace>/.kuku/packages/`
 
-With `auto_discover = true`, kuku also scans other user and project dot-directories for `skills/`, `agents/`, and `agent/` (such as `.claude/skills`, `.claude/agents`, and `.opencode/agent`).
+The data directory defaults to `~/.kuku/`. Select a different one with `KUKU_HOME` or `--data-dir`. See [discovery](config.md#discovery) for other tools' directories and name conflicts.

@@ -289,7 +289,18 @@ The Agent can call `list_models` to see configured models without contacting pro
 | `extra_user_paths` | string[] | `[]` |
 | `extra_project_paths` | string[] | `[]` |
 
-`auto_discover` scans common user and project dot-directories for `skills`, `agents` and `agent` subdirectories. Extra paths name parent directories and are scanned even when `auto_discover = false`. Use absolute paths to avoid depending on the service's working directory. [Package discovery](#plugin) has its own switch.
+By default, kuku looks for `agents/*.md`, `agent/*.md` and `skills/*/SKILL.md` under user and project dot-directories and the immediate children of `~/.config/`. The tool's name does not matter. For example, a compatible preset in `.my-editor/agents/` works without copying it. An invalid external file is skipped individually.
+
+Set `auto_discover = false` to stop that scan. kuku still reads `agents/` and `skills/` in the selected data directory (default `~/.kuku/`) and `<workspace>/.kuku/`, plus both lists of extra paths. Give each extra path as the parent of the resource directories. Use absolute paths to avoid depending on the service's working directory.
+
+For duplicate names, the first match in this list wins.
+
+1. Project `.kuku/`, then the user's selected data directory.
+2. Agent presets in the Prompt catalog, including the built-in presets.
+3. Extra project paths, then extra user paths. Later entries in each list win.
+4. Automatically discovered project directories, then user directories. kuku sorts directories and preset files by path and uses the last matching definition.
+
+[Packages](#plugin) have their own switch and take precedence over standalone Skills. The built-in `kuku-docs` Skill is reserved. [Project instructions](#prompt-files-and-project-instructions) such as `.my-editor/AGENTS.md` apply within their directory. Discovering a preset there leaves those rules local.
 
 ## `handoff`
 

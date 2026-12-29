@@ -156,30 +156,27 @@ impl SkillRegistryBuilder {
         Ok(self)
     }
 
-    /// Build the registry by scanning workspace and discovery config.
+    /// Load standalone Skills from external roots, then native user and project roots.
     pub fn build_with_discovery(
         self,
+        data_dir: &Path,
         workspace: &Path,
         config: &crate::config::DiscoveryConfig,
-    ) -> Result<Self> {
-        let discovered = crate::discovery::discover(workspace, config);
-        Ok(self.with_discovered(discovered.skills))
+    ) -> Self {
+        let dirs = crate::discovery::Resource::Skills.discover(data_dir, workspace, config);
+        self.with_discovered(dirs.external)
+            .with_discovered(dirs.native)
     }
 
     fn with_discovered(mut self, directories: Vec<crate::discovery::DiscoveredEntry>) -> Self {
         for directory in directories {
-            let warn = |error: &std::io::Error| {
-                eprintln!(
-                    "warning: skill discovery in {}: {error}",
-                    directory.path.display()
-                );
-            };
-            let Ok(entries) = super::loader::skill_entries(&directory.path, directory.scope.into())
-                .inspect_err(warn)
-            else {
+            let Some(entries) = directory.best_effort(super::loader::skill_entries(
+                &directory.path,
+                directory.scope.into(),
+            )) else {
                 continue;
             };
-            for definition in entries.filter_map(|entry| entry.inspect_err(warn).ok()) {
+            for definition in entries.filter_map(|entry| directory.best_effort(entry)) {
                 self.add(definition);
             }
         }

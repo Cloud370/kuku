@@ -289,7 +289,18 @@ Agent 可以调用 `list_models` 查看已配置的模型，无需访问服务�
 | `extra_user_paths` | string[] | `[]` |
 | `extra_project_paths` | string[] | `[]` |
 
-`auto_discover` 会在常见的用户级和项目级隐藏目录里查找 `skills`、`agents` 和 `agent` 子目录。额外路径填这些子目录的上级目录。即使 `auto_discover = false`，kuku 也会扫描额外路径。建议用绝对路径，以免受服务进程工作目录的影响。[包内 Skill](#plugin) 有独立开关。
+默认情况下，kuku 会在用户主目录和项目根目录的隐藏目录、`~/.config/` 的直接子目录里查找 `agents/*.md`、`agent/*.md` 和 `skills/*/SKILL.md`。工具叫什么都可以。例如，`.my-editor/agents/` 里格式兼容的预设可以直接用，无需复制。外部文件格式有误时只跳过该文件。
+
+设为 `auto_discover = false` 可关闭这部分扫描。kuku 仍会读取所选数据目录（默认 `~/.kuku/`）和 `<workspace>/.kuku/` 下的 `agents/`、`skills/`，以及上表两项额外路径。额外路径填资源目录的上级目录。建议用绝对路径，避免受服务进程工作目录的影响。
+
+同名时，按以下顺序优先选用排在前面的定义。
+
+1. 项目里的 `.kuku/`，其次是用户所选的数据目录。
+2. Prompt 目录中的 Agent 预设，包括内置预设。
+3. 额外项目路径，其次是额外用户路径。同一列表里后写的优先。
+4. 自动发现的项目目录，其次是用户目录。kuku 按路径排序目录和预设文件，取最后一个同名定义。
+
+[包](#plugin)有独立开关，包内 Skill 优先于独立 Skill。内置的 `kuku-docs` 始终保留。`.my-editor/AGENTS.md` 这样的[项目指令](#prompt-文件与项目指令)只在对应目录及其子目录生效。发现其中的预设不会把局部规则应用到整个项目。
 
 ## `handoff`
 

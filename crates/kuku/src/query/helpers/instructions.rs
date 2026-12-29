@@ -5,12 +5,11 @@ use std::sync::{Arc, LazyLock};
 use crate::context::runtime::InstructionState;
 use crate::context::{InstructionSource, ToolSchema};
 use crate::permission::{AuthorizationDecision, ToolAuthorization, ToolAuthorizer};
+use crate::prompt::{INSTRUCTION_OVERRIDE as OVERRIDE, PROJECT_INSTRUCTIONS};
 use crate::query::types::TurnState;
 use crate::tool::builtin::common::{
     content_hash, context_directory, context_file_target, is_io_limit, read_file_as_utf8_bounded,
 };
-
-const OVERRIDE: &str = "AGENTS.override.md";
 
 // Context reads use the built-in definition even for an Agent that cannot
 // invoke read_file itself. This does not add anything to the Agent's tools.
@@ -84,12 +83,7 @@ impl InstructionReader {
         let mut targets = Vec::new();
         let mut unavailable_override = false;
         let mut issue = None;
-        for (name, kind) in [
-            (OVERRIDE, "agents"),
-            ("AGENTS.md", "agents"),
-            ("CLAUDE.md", "claude"),
-            ("GEMINI.md", "gemini"),
-        ] {
+        for (name, kind) in PROJECT_INSTRUCTIONS {
             let path = directory.join(name);
             let content = match self.load(&path, &mut targets, max_bytes) {
                 Ok(Some(content)) => content,

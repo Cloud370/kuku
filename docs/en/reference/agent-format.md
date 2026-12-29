@@ -4,7 +4,9 @@ An Agent preset defines defaults for creating a Session Agent. The preset name s
 
 ## Location and shape
 
-Put user presets in `~/.kuku/agents/NAME.md` and project presets in `<workspace>/.kuku/agents/NAME.md` (project wins on name conflict; auto-discovery can add extra directories). [Config](config.md)
+Put personal presets in `<data-dir>/agents/NAME.md` (default `~/.kuku/agents/`) and project presets in `<workspace>/.kuku/agents/NAME.md`. Project presets win. kuku also finds [compatible presets in other tools' directories](config.md#discovery).
+
+An invalid native preset reports an error so you can fix it. An incompatible external preset is skipped without changing its tool restrictions. Directory rules such as `AGENTS.md` stay out of the preset list.
 
 ```markdown
 ---

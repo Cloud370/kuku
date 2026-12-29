@@ -72,7 +72,7 @@ SDK 资源可能正在打开时不要手动删除 `.intent` 文件——后续�
 
 约定目录：
 
-- 用户级：`~/.kuku/agents/`、`~/.kuku/skills/`、`~/.kuku/packages/`
+- 用户级：`<data-dir>/agents/`、`<data-dir>/skills/`、`<data-dir>/packages/`
 - 项目级：`<workspace>/.kuku/agents/`、`<workspace>/.kuku/skills/`、`<workspace>/.kuku/packages/`
 
-开启 `auto_discover = true` 后，kuku 还会扫描其他用户级和项目级点目录下的 `skills/`、`agents/` 和 `agent/`（如 `.claude/skills`、`.claude/agents`、`.opencode/agent`）。
+数据目录默认为 `~/.kuku/`。可以通过 `KUKU_HOME` 或 `--data-dir` 更改。其他工具的目录和同名优先级见[自动发现](config.md#discovery)。

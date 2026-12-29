@@ -1,5 +1,6 @@
 use kuku::agent::definition::{AgentDefinition, DefinitionSource};
 use kuku::agent::registry::AgentRegistry;
+use kuku::config::DiscoveryConfig;
 use kuku::prompt::builtin_prompt_catalog;
 
 fn builtins() -> AgentRegistry {
@@ -124,6 +125,78 @@ fn registry_hash_is_stable() {
     let r2 = builtins();
     assert_eq!(r1.hash(), r2.hash());
     assert_eq!(r1.names(), r2.names());
+}
+
+#[test]
+fn discovery_resolves_valid_presets_by_layer_then_by_path() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path();
+    let data = workspace.join("data");
+    let project = workspace.join(".kuku");
+    let first = workspace.join("first");
+    let last = workspace.join("last");
+    for root in [&data, &project, &first, &last] {
+        fs::create_dir_all(root.join("agents")).unwrap();
+    }
+    let extra = last.join("agents");
+    fs::write(first.join("agents/reader.md"), "first").unwrap();
+    for (file, text) in [
+        ("z.md", "---\nname: reader\ntools: []\n---\nlast"),
+        ("a.md", "---\nname: reader\n---\nother"),
+        (
+            "zz.md",
+            "---\nname: reader\ntools: [\"\"]\n---\ninvalid override",
+        ),
+        ("review.md", "external"),
+        ("broken.md", "---\ntools: [\n---\nBad YAML"),
+        ("invalid.md", "---\ntools: Read, Grep\n---\nBad tools"),
+        (
+            "half.md",
+            "---\nmodel: missing-connection\n---\nIncomplete model selection",
+        ),
+        ("AGENTS.md", "Project rules"),
+        ("AGENTS.override.md", "Project override"),
+        ("CLAUDE.md", "Companion rules"),
+        ("GEMINI.md", "Other companion rules"),
+    ] {
+        fs::write(extra.join(file), text).unwrap();
+    }
+    fs::write(extra.join("binary.md"), [0xff]).unwrap();
+    let config = DiscoveryConfig {
+        auto_discover: false,
+        extra_user_paths: vec![first],
+        extra_project_paths: vec![last],
+    };
+    let discover = || {
+        AgentRegistry::builder()
+            .builtins(&builtin_prompt_catalog())?
+            .build_with_discovery(&data, workspace, &config)
+            .map(|builder| builder.build())
+    };
+    let registry = discover().unwrap();
+    assert_eq!(registry.names(), ["explore", "reader", "review"]);
+    let reader = registry.get("reader").unwrap();
+    assert_eq!(reader.instructions, "last");
+    assert!(reader.tools.is_empty());
+    assert_eq!(
+        registry.get("review").unwrap().source,
+        DefinitionSource::Builtin
+    );
+
+    fs::write(data.join("agents/review.md"), "personal").unwrap();
+    assert_eq!(
+        discover().unwrap().get("review").unwrap().instructions,
+        "personal"
+    );
+    let native = project.join("agents/review.md");
+    fs::write(&native, "project").unwrap();
+    assert_eq!(
+        discover().unwrap().get("review").unwrap().instructions,
+        "project"
+    );
+    fs::write(&native, "---\ntools: invalid\n---\nBroken restrictions").unwrap();
+    assert!(discover().unwrap_err().to_string().contains("review.md"));
 }
 
 #[test]

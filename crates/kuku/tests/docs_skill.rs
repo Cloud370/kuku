@@ -726,6 +726,122 @@ async fn thousand_plus_skills_are_discovered_on_demand_and_revision_reuse_surviv
 }
 
 #[tokio::test]
+async fn local_rules_and_shadowed_definitions_preserve_the_request_prefix_on_reopen() {
+    use std::fs;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let other = workspace.path().join(".unknown-editor");
+    let native = workspace.path().join(".kuku");
+    let write_skill = |parent: &Path, label: &str| {
+        let dir = parent.join("skills/project-task");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\ndescription: {label}\n---\nUNREQUESTED_BODY"),
+        )
+        .unwrap();
+    };
+    write_skill(&native, "PROJECT_REVISION_ONE");
+    write_skill(data.path(), "PERSONAL_REVISION");
+    write_skill(&other, "FOREIGN_REVISION");
+    fs::create_dir_all(data.path().join("agents")).unwrap();
+    fs::write(
+        data.path().join("agents/reader.md"),
+        "---\ntools: [read_file, use_skill]\n---\nPERSONAL_PRESET",
+    )
+    .unwrap();
+    fs::create_dir_all(other.join("agents")).unwrap();
+    fs::write(other.join("AGENTS.md"), "EDITOR_LOCAL_RULE").unwrap();
+    fs::write(other.join("agents/AGENTS.md"), "PRESET_LOCAL_RULE").unwrap();
+    fs::write(
+        other.join("agents/reader.md"),
+        "---\ntools: Bad\n---\nUNRELATED",
+    )
+    .unwrap();
+    fs::write(other.join("agents/example.md"), "READ_PAYLOAD").unwrap();
+
+    let model = Model::new(
+        data.path(),
+        [
+            Reply::Call(
+                "open",
+                "read_file",
+                json!({"path":".unknown-editor/agents/example.md"}),
+            ),
+            Reply::Text,
+            Reply::Text,
+            Reply::Text,
+        ],
+    );
+    let mut settings = options(
+        workspace.path(),
+        data.path(),
+        model.clone(),
+        Arc::new(Gate::default()),
+    );
+    settings.config.discovery.extra_project_paths = vec![other.clone()];
+    let session = Session::open(settings.clone()).await.unwrap();
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                preset: Some("reader".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    session
+        .send(Input::new("first", "main", "Inspect example."))
+        .unwrap();
+    settled(&session, AgentStatus::Idle).await;
+    settings.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    write_skill(&other, "FOREIGN_REVISION_CHANGED");
+    fs::write(other.join("agents/reader.md"), "UNRELATED").unwrap();
+    let session = Session::open(settings).await.unwrap();
+    session
+        .send(Input::new("second", "main", "Continue."))
+        .unwrap();
+    settled(&session, AgentStatus::Idle).await;
+    write_skill(&native, "PROJECT_REVISION_TWO");
+    session
+        .send(Input::new("third", "main", "Continue again."))
+        .unwrap();
+    settled(&session, AgentStatus::Idle).await;
+    session.close().await.unwrap();
+
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for pair in requests.windows(2) {
+        common::assert_wire_prefix(&pair[0].0, &pair[1].0);
+    }
+    let first = requests[0].0.to_string();
+    assert!(first.contains("PERSONAL_PRESET") && first.contains("PROJECT_REVISION_ONE"));
+    assert!(!first.contains("_LOCAL_RULE"));
+    let after_read = requests[1].0.to_string();
+    let reopened = requests[2].0.to_string();
+    assert!(after_read.contains("READ_PAYLOAD"));
+    for marker in ["EDITOR_LOCAL_RULE", "PRESET_LOCAL_RULE"] {
+        assert_eq!(after_read.matches(marker).count(), 1);
+        assert_eq!(reopened.matches(marker).count(), 1);
+    }
+    assert!(!reopened.contains("<kuku_skill_changes>"));
+    let updated = requests[3].0.to_string();
+    assert_eq!(updated.matches("<kuku_skill_changes>").count(), 1);
+    assert!(updated.contains("PROJECT_REVISION_TWO"));
+    for hidden in [
+        "UNREQUESTED_BODY",
+        "UNRELATED",
+        "PERSONAL_REVISION",
+        "FOREIGN_REVISION",
+    ] {
+        assert!(!updated.contains(hidden), "{hidden}");
+    }
+}
+
+#[tokio::test]
 async fn catalog_announces_a_relocated_skill_without_changing_the_frozen_prefix() {
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();

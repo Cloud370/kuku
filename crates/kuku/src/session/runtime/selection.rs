@@ -288,32 +288,19 @@ impl Session {
         address: &str,
         mut config: AgentConfig,
     ) -> Result<AgentConfig> {
-        if config
-            .instructions
-            .as_ref()
-            .is_some_and(|value| value.len() > 65_536)
-            || [
-                &config.preset,
-                &config.connection,
-                &config.model,
-                &config.reasoning_effort,
-                &config.service_tier,
-                &config.bootstrap_skill,
-            ]
-            .iter()
-            .any(|value| value.as_ref().is_some_and(|value| value.len() > 512))
-        {
-            return Err(Error::InvalidArgument(
-                "agent instructions or model selection exceeds its byte limit".into(),
-            ));
-        }
-        if config.tools.as_ref().is_some_and(|tools| {
-            tools.len() > 128 || tools.iter().any(|name| name.is_empty() || name.len() > 200)
-        }) {
-            return Err(Error::InvalidArgument(
-                "tool selection exceeds its supported bounds".into(),
-            ));
-        }
+        crate::agent::definition::validate_selection(
+            config.instructions.as_deref(),
+            &[
+                config.preset.as_deref(),
+                config.connection.as_deref(),
+                config.model.as_deref(),
+                config.reasoning_effort.as_deref(),
+                config.service_tier.as_deref(),
+                config.bootstrap_skill.as_deref(),
+            ],
+            config.tools.as_deref().unwrap_or_default(),
+        )
+        .map_err(|message| Error::InvalidArgument(message.into()))?;
         if config.max_output_tokens == Some(0) {
             return Err(Error::InvalidArgument(
                 "max_output_tokens must be positive".into(),
@@ -351,6 +338,7 @@ fn resolve_defaults(
     let registry = crate::agent::registry::AgentRegistry::builder()
         .builtins(&catalog)?
         .build_with_discovery(
+            &options.data_dir,
             config.workspace.as_ref().unwrap_or(&options.workspace),
             &options.config.discovery,
         )?

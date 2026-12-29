@@ -26,7 +26,7 @@ pub(super) fn skill_entries(
 
 fn read_skill(skill_dir: &Path, source: &SkillSource) -> Option<SkillDefinition> {
     let skill_md = skill_dir.join("SKILL.md");
-    if !skill_dir.is_dir() || !skill_md.exists() {
+    if !skill_md.is_file() {
         return None;
     }
     std::fs::read_to_string(skill_md)

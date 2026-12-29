@@ -384,6 +384,8 @@ kuku skills list
 kuku skills show <name>
 ```
 
+两组命令都使用所选工作区、数据目录和[自动发现设置](config.md#discovery)。遇到同名资源，用 `show` 查看最终选中了哪个文件。
+
 `agents list` 显示每个[预设](agent-format.md)的工具数量。`agents show` 列出具体工具名和指令。启用包发现后，`skills list` 会列出[包内的 Skill](package-format.md)。`skills show` 显示所选 Skill 的来源和指令。两个 `show` 命令都会在有元数据时一并显示。
 
 ## `kuku server`

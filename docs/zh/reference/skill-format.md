@@ -2,7 +2,7 @@
 
 ## 目录位置与结构
 
-- 用户级：`~/.kuku/skills/<name>/`
+- 用户级：`<data-dir>/skills/<name>/`（默认为 `~/.kuku/skills/<name>/`）
 - 项目级：`<workspace>/.kuku/skills/<name>/`
 
 ```text
@@ -14,7 +14,7 @@
 └── assets/
 ```
 
-只有 `SKILL.md` 是必需的。其余目录不会自动预加载，保留在 Skill 目录下供指令或工具按需引用。
+只有 `SKILL.md` 是必需的。其他文件留在磁盘上，按需读取。其他工具的目录和同名优先级见[自动发现](config.md#discovery)。
 
 ## `SKILL.md` 格式
 

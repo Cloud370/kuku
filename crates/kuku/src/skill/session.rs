@@ -17,7 +17,7 @@ pub fn build_registry_snapshot_for_host(
     config: &crate::config::Config,
 ) -> crate::error::Result<SkillRegistry> {
     let mut builder =
-        SkillRegistry::builder().build_with_discovery(workspace, &config.discovery)?;
+        SkillRegistry::builder().build_with_discovery(kuku_home, workspace, &config.discovery);
     if config.plugin.enabled {
         for dir in super::package::discover(kuku_home, workspace)? {
             builder = builder.load_from_dir(&dir.path, dir.scope.into())?;

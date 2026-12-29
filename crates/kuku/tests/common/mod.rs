@@ -42,6 +42,29 @@ fn captured_http_requests() -> &'static Mutex<BTreeMap<String, Vec<Value>>> {
     REQUESTS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Compare the selected model, ordered tools and all previously sent messages.
+#[allow(
+    dead_code,
+    reason = "shared by tests that inspect model request prefixes"
+)]
+pub fn assert_wire_prefix<'a>(before: &Value, after: &'a Value) -> &'a [Value] {
+    assert_eq!(before["model"], after["model"]);
+    assert!(
+        serde_json::to_vec(&before["tools"]).unwrap()
+            == serde_json::to_vec(&after["tools"]).unwrap(),
+        "ordered tool definitions changed"
+    );
+    let prefix = before["messages"].as_array().unwrap();
+    assert_eq!("system", prefix[0]["role"]);
+    let (retained, added) = after["messages"].as_array().unwrap().split_at(prefix.len());
+    assert!(
+        serde_json::to_vec(prefix).unwrap() == serde_json::to_vec(retained).unwrap(),
+        "previously submitted message bytes changed"
+    );
+    assert!(!added.is_empty());
+    added
+}
+
 /// Record model wire bodies for assertions against committed context views.
 #[allow(
     dead_code,

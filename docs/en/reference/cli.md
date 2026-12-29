@@ -385,6 +385,8 @@ kuku skills list
 kuku skills show <name>
 ```
 
+Both commands use the selected workspace, data directory and [discovery settings](config.md#discovery). Use `show` to see which file won a name conflict.
+
 `agents list` includes the tool count for each [preset](agent-format.md). `agents show` lists the exact tool names and instructions. `skills list` includes [packaged Skills](package-format.md) when enabled. `skills show` prints the selected Skill's source and instructions. Both `show` commands include metadata when present.
 
 ## `kuku server`

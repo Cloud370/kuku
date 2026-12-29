@@ -1,5 +1,27 @@
 use serde::{Deserialize, Serialize};
 
+/// Check the same static bounds before a preset can shadow another definition
+/// and when a Session applies overrides. Only the host knows which tools exist.
+pub(crate) fn validate_selection(
+    instructions: Option<&str>,
+    fields: &[Option<&str>],
+    tools: &[String],
+) -> Result<(), &'static str> {
+    if instructions.is_some_and(|text| text.len() > 65_536)
+        || fields.iter().flatten().any(|value| value.len() > 512)
+    {
+        return Err("agent instructions or model selection exceeds its byte limit");
+    }
+    if tools.len() > 128
+        || tools
+            .iter()
+            .any(|name| name.trim().is_empty() || name.len() > 200)
+    {
+        return Err("tool selection exceeds its supported bounds");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DefinitionSource {
     #[serde(rename = "builtin")]
