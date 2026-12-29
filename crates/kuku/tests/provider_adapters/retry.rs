@@ -526,7 +526,7 @@ async fn retry_without_credentials_preserves_the_remaining_dispatch_budget() {
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let key = data.path().join("fixture-key");
-    std::fs::write(&key, "fixture").unwrap();
+    common::write_fixture_key(&key);
     let mut options = anthropic_options(&server, workspace.path(), data.path());
     options
         .config
@@ -569,7 +569,7 @@ async fn retry_without_credentials_preserves_the_remaining_dispatch_budget() {
                 })));
         })
         .await;
-    std::fs::write(&key, "fixture").unwrap();
+    common::write_fixture_key(&key);
     session.advance("main").unwrap();
     let done = settle(&session).await;
     assert_eq!(AgentStatus::Idle, done.status, "{:?}", done.last_error);

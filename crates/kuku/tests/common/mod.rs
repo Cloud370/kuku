@@ -27,6 +27,22 @@ pub const SESSION_EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 #[allow(
     dead_code,
+    reason = "shared by tests that remove and restore credentials"
+)]
+pub fn write_fixture_key(path: &Path) {
+    use std::io::Write;
+
+    // Match private credential publication even when the test runner uses umask 022.
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    #[cfg(windows)]
+    kuku::util::set_config_temp_security(None, file.path(), file.as_file()).unwrap();
+    file.write_all(b"fixture").unwrap();
+    file.persist_noclobber(path).unwrap();
+    assert!(kuku::util::is_valid_private_key(path));
+}
+
+#[allow(
+    dead_code,
     reason = "this shared fixture is used by a subset of integration binaries"
 )]
 pub fn shell_args(command: &str) -> Value {

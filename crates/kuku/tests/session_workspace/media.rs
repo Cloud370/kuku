@@ -1509,7 +1509,7 @@ async fn local_auth_failure_keeps_an_unsent_image_required_on_retry() {
             session.close().await.unwrap();
             session = Session::open(options).await.unwrap();
         }
-        std::fs::write(key, "test-units-only").unwrap();
+        common::write_fixture_key(&key);
         let follow = "x".repeat(40_000);
         session.send(Input::new("follow", "main", &follow)).unwrap();
         let done = session.wait_for_agent("main").await.unwrap();

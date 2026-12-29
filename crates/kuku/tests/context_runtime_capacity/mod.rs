@@ -675,7 +675,7 @@ async fn manual_compaction_auth_failure_preserves_the_last_request() {
     let data = tempfile::tempdir().unwrap();
     let (mut config, path) = options(&server, workspace.path(), data.path());
     let key = data.path().join("fixture-key");
-    std::fs::write(&key, "fixture").unwrap();
+    common::write_fixture_key(&key);
     config.config.providers.get_mut("openai").unwrap().api_key =
         kuku::config::ApiKey::File(key.clone());
     config.limits.max_requests_per_open = Some(3);
@@ -727,7 +727,7 @@ async fn manual_compaction_auth_failure_preserves_the_last_request() {
         assert!(facts(&events, kind, "main").is_empty(), "{kind}");
     }
 
-    std::fs::write(&key, "fixture").unwrap();
+    common::write_fixture_key(&key);
     let retry = session.compact_command("restored-key", "main").unwrap();
     idle(&session, "main").await;
     let done = session.agent("main").unwrap();
