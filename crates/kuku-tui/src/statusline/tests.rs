@@ -78,8 +78,8 @@ fn measured_usage() -> UsageTotals {
         },
         "cache_measured_input_tokens": 129_000_000,
         "cache_measured_read_tokens": 96_750_000,
-        "generation_output_tokens": 920,
-        "generation_elapsed_us": 50_000_000,
+        "measured_output_tokens": 920,
+        "measured_elapsed_us": 50_000_000,
         "latest_context": {
             "input_tokens": 89_000,
             "input_limit_tokens": 100_000,

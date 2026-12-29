@@ -55,7 +55,7 @@ pub(super) struct AgentUsage {
 #[derive(Default)]
 struct RequestTiming {
     elapsed_us: Option<u64>,
-    generation_us: Option<u64>,
+    ttft_us: Option<u64>,
     thinking_duration_ms: u64,
 }
 
@@ -142,9 +142,11 @@ impl AgentUsage {
         attempt.finished = true;
         let RequestTiming {
             elapsed_us,
-            generation_us,
+            ttft_us,
             thinking_duration_ms,
         } = timing;
+        let elapsed_us = elapsed_us.filter(|us| !attempt.compaction && *us > 0);
+        let ttft_us = ttft_us.filter(|first| elapsed_us.is_some_and(|end| *first <= end));
         self.thinking_duration_ms = checked_add(self.thinking_duration_ms, thinking_duration_ms)?;
         if self.latest_request.as_deref() == Some(request) {
             let latest = ModelUsageSample {
@@ -153,6 +155,7 @@ impl AgentUsage {
                 context_window_tokens: attempt.context_window_tokens,
                 input_limit_tokens: attempt.input_limit_tokens,
                 elapsed_us,
+                ttft_us,
             };
             if !attempt.compaction
                 && let Some(input_tokens) = report.input_tokens
@@ -173,14 +176,9 @@ impl AgentUsage {
         let complete = report.input_tokens.is_some() && report.output_tokens.is_some();
         let (measured_output_tokens, measured_elapsed_us) = match (report.output_tokens, elapsed_us)
         {
-            (Some(output), Some(elapsed)) if elapsed > 0 => (output, elapsed),
+            (Some(output), Some(elapsed)) => (output, elapsed),
             _ => (0, 0),
         };
-        let (generation_output_tokens, generation_elapsed_us) =
-            match (report.output_tokens, generation_us) {
-                (Some(output), Some(elapsed)) if output > 0 && elapsed > 0 => (output, elapsed),
-                _ => (0, 0),
-            };
         let (cache_measured_read_tokens, cache_measured_input_tokens) =
             report.cache_input_counts().unwrap_or_default();
         let costs = match cost {
@@ -207,8 +205,8 @@ impl AgentUsage {
             cache_measured_read_tokens,
             measured_output_tokens,
             measured_elapsed_us,
-            generation_output_tokens,
-            generation_elapsed_us,
+            ttft_total_us: ttft_us.unwrap_or_default(),
+            ttft_requests: u64::from(ttft_us.is_some()),
             costs,
             ..UsageTotals::default()
         };
@@ -618,7 +616,7 @@ fn reduce_model_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
                 report,
                 RequestTiming {
                     elapsed_us: value["elapsed_us"].as_u64(),
-                    generation_us: value["generation_us"].as_u64(),
+                    ttft_us: value["ttft_us"].as_u64(),
                     thinking_duration_ms: value["thinking_duration_ms"]
                         .as_u64()
                         .unwrap_or_default(),
@@ -710,14 +708,8 @@ fn add_totals(total: &mut UsageTotals, delta: &UsageTotals) -> Result<()> {
             delta.measured_output_tokens,
         ),
         (&mut total.measured_elapsed_us, delta.measured_elapsed_us),
-        (
-            &mut total.generation_output_tokens,
-            delta.generation_output_tokens,
-        ),
-        (
-            &mut total.generation_elapsed_us,
-            delta.generation_elapsed_us,
-        ),
+        (&mut total.ttft_total_us, delta.ttft_total_us),
+        (&mut total.ttft_requests, delta.ttft_requests),
         (
             &mut total.costs.reported_nanodollars,
             delta.costs.reported_nanodollars,
@@ -966,7 +958,7 @@ mod tests {
             let turn = begin_turn(&mut store, agent);
             let measurement = json!({
                 "kind": "runtime.model_usage", "elapsed_us": 1_000_000,
-                "generation_us": 500_000,
+                "ttft_us": (output > 0).then_some(500_000),
                 "usage": {"output_tokens": output}
             });
             model_fact(&mut store, agent, turn, "req_1", measurement.clone());
@@ -990,14 +982,18 @@ mod tests {
         let running = Session::read_view(&path, "main").unwrap().snapshot.usage;
         assert_eq!(None, running.output_tokens_per_second());
         assert_eq!(Some(40.0), running.average_output_tokens_per_second());
-        assert_eq!(Some(80.0), running.average_generation_tokens_per_second());
+        assert_eq!(
+            Some(std::time::Duration::from_millis(500)),
+            running.average_ttft()
+        );
 
-        for (request, output, elapsed, generation) in [
+        for (request, output, elapsed, ttft) in [
             ("req_1", Some(8), Some(3_000_000), Some(2_000_000)),
-            ("req_2", Some(0), Some(2_000_000), Some(2_000_000)),
+            ("req_2", Some(0), Some(2_000_000), None),
             ("req_3", Some(50), None, None),
             ("req_4", Some(50), Some(0), Some(0)),
-            ("req_5", None, Some(5_000_000), Some(4_000_000)),
+            ("req_5", None, Some(5_000_000), Some(5_000_001)),
+            ("req_6", None, Some(5_000_000), Some(5_000_000)),
         ] {
             model_fact(
                 &mut store,
@@ -1006,7 +1002,7 @@ mod tests {
                 request,
                 json!({
                     "kind": "runtime.model_usage", "elapsed_us": elapsed,
-                    "generation_us": generation,
+                    "ttft_us": ttft,
                     "usage": {"output_tokens": output}
                 }),
             );
@@ -1016,14 +1012,22 @@ mod tests {
         assert_eq!(48, main.measured_output_tokens);
         assert_eq!(6_000_000, main.measured_elapsed_us);
         assert_eq!(Some(8.0), main.average_output_tokens_per_second());
-        assert_eq!(Some(19.2), main.average_generation_tokens_per_second());
+        assert_eq!((3, 7_500_000), (main.ttft_requests, main.ttft_total_us));
+        assert_eq!(
+            Some(std::time::Duration::from_millis(2500)),
+            main.average_ttft()
+        );
+        assert_eq!(
+            Some(5_000_000),
+            main.latest_request.as_ref().unwrap().ttft_us
+        );
         assert_eq!(None, main.output_tokens_per_second());
         let reviewer = Session::read_view(&path, "reviewer")
             .unwrap()
             .snapshot
             .usage;
         assert_eq!(Some(0.0), reviewer.average_output_tokens_per_second());
-        assert_eq!(None, reviewer.average_generation_tokens_per_second());
+        assert_eq!(None, reviewer.average_ttft());
     }
 
     #[test]
@@ -1076,10 +1080,15 @@ mod tests {
             turn,
             "compact_1",
             json!({
-                "kind": "runtime.model_usage", "usage": {"input_tokens": 300}
+                "kind": "runtime.model_usage", "usage": {"input_tokens": 300, "output_tokens": 40},
+                "elapsed_us": 250_000, "ttft_us": 100_000
             }),
         );
-        assert_eq!(Some(10.0), read_usage().context_percent());
+        let compacted = read_usage();
+        assert_eq!(Some(10.0), compacted.context_percent());
+        assert_eq!(Some(45), compacted.output_tokens);
+        assert_eq!(None, compacted.average_output_tokens_per_second());
+        assert_eq!(None, compacted.average_ttft());
 
         store
             .append(EventPayload::Unknown(json!({
@@ -1101,6 +1110,7 @@ mod tests {
                 context_window_tokens: Some(0),
                 input_limit_tokens: None,
                 elapsed_us: Some(0),
+                ttft_us: None,
             }),
             ..UsageTotals::default()
         };

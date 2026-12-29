@@ -124,15 +124,15 @@ pub(super) async fn finish_streaming(
     };
     let execution = pending.execution;
     let session = pending.session.clone();
-    let timing = request_timing.filter(|_| valid_terminal);
+    let timing = request_timing.filter(|_| is_success);
     let elapsed_us = timing.as_ref().and_then(|timing| timing.elapsed_us);
-    let generation_us = timing.and_then(|timing| timing.generation.elapsed_us());
+    let ttft_us = timing.and_then(|timing| timing.ttft_us);
     let cost = accounting.cost(usage.as_ref().filter(|_| valid_terminal));
     let measurement = EventPayload::Unknown(serde_json::json!({
         "kind": "runtime.model_usage", "ts": now_timestamp()?,
         "agent": pending.conversation.as_str(), "turn": pending.turn,
         "request_id": request_id, "attempt": provider_attempt, "usage": usage, "elapsed_us": elapsed_us, "cost": cost,
-        "generation_us": generation_us, "thinking_duration_ms": thinking_duration_ms,
+        "ttft_us": ttft_us, "thinking_duration_ms": thinking_duration_ms,
     }));
     let facts = provider_replay
         .into_iter()

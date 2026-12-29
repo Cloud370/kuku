@@ -927,12 +927,12 @@ pub struct UsageTotals {
     /// Total microseconds spent on the requests counted in measured output tokens.
     #[serde(default)]
     pub measured_elapsed_us: u64,
-    /// Provider-reported output tokens from completed requests with observed generation time.
+    /// Sum of observed waits for first output, in microseconds.
     #[serde(default)]
-    pub generation_output_tokens: u64,
-    /// Observed generation time in microseconds for those same requests.
+    pub ttft_total_us: u64,
+    /// Completed requests with a measured first output, even if token usage is unknown.
     #[serde(default)]
-    pub generation_elapsed_us: u64,
+    pub ttft_requests: u64,
     /// Provider measurement for the most recently prepared request, once available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_request: Option<ModelUsageSample>,
@@ -1004,14 +1004,18 @@ impl UsageTotals {
         output_rate(latest.output_tokens?, latest.elapsed_us?)
     }
 
-    /// Return total measured output tokens divided by total measured request duration.
+    /// Effective output speed, including the wait for first output. Divide the
+    /// total reported tokens by the total duration of those same requests.
     pub fn average_output_tokens_per_second(&self) -> Option<f64> {
         output_rate(self.measured_output_tokens, self.measured_elapsed_us)
     }
 
-    /// Return provider-reported output tokens per second of observed stream generation.
-    pub fn average_generation_tokens_per_second(&self) -> Option<f64> {
-        output_rate(self.generation_output_tokens, self.generation_elapsed_us)
+    /// Mean time from dispatch to the first observed output of a successful
+    /// model request. Requests without an observable first output are omitted.
+    pub fn average_ttft(&self) -> Option<std::time::Duration> {
+        self.ttft_total_us
+            .checked_div(self.ttft_requests)
+            .map(std::time::Duration::from_micros)
     }
 
     fn complete(&self, tokens: Option<u64>, reported: u64) -> bool {
@@ -1042,6 +1046,9 @@ pub struct ModelUsageSample {
     pub input_limit_tokens: Option<u32>,
     /// Microseconds from dispatch of the serving attempt to its terminal stream marker.
     pub elapsed_us: Option<u64>,
+    /// Microseconds to the first nonempty text, reasoning text or tool output fragment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_us: Option<u64>,
 }
 
 /// Statistics for one completed or interrupted Agent Turn.

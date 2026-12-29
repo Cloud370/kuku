@@ -281,11 +281,7 @@ async fn dispatch(
                 stream_ended: false,
                 provider_request_id: None,
                 usage: None,
-                request_timing: Some(RequestTiming {
-                    started,
-                    elapsed_us: None,
-                    generation: Default::default(),
-                }),
+                request_timing: Some(RequestTiming::new(started)),
                 thinking_start: None,
                 thinking_duration_ms: 0,
                 model_permit: Some(capacity),

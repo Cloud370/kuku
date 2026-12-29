@@ -68,14 +68,20 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) -> bool {
     let count = if filtered { waiting } else { total };
     let overlay = app.sidebar.overlay;
     let spacious = area.width >= 26 && area.height >= 25;
+    let gap = u16::from(area.height >= 14);
+    // Keep up to ten agents visible before adding timing rows.
+    let spare = area
+        .height
+        .saturating_sub(2 + gap + count.clamp(1, 10) as u16);
     let facts = if area.height >= 31 {
+        6
+    } else if area.height >= 10 && spare >= 5 {
         5
-    } else if area.height >= 12 {
+    } else if spare >= 3 {
         3
     } else {
         2
     };
-    let gap = u16::from(area.height >= 14);
     let height = area.height - facts - gap - 2;
     // A single line per conversation takes precedence over scrolling to see
     // the tenth collaborator. On taller screens expose the model and address.

@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     app::App,
     i18n::ui,
-    statusline::{compact_cost, tokens_per_second},
+    statusline::{compact_cost, rate_value},
     text::compact_token_count,
     theme::{ACCENT, MUTED, SURFACE_TEXT, TURN_RULE, USAGE, WARNING, emphasis},
 };
@@ -62,26 +62,33 @@ fn draw(buffer: &mut Buffer, area: Rect, usage: Option<&UsageTotals>) {
     }
     if let Some(row) = rows.next() {
         let hit = usage.and_then(UsageTotals::cache_hit_percent);
-        let counts = usage.filter(|_| hit.is_some()).map(|u| {
-            (
-                u.cache_measured_read_tokens,
-                Some(u.cache_measured_input_tokens),
-            )
-        });
         metric(
             buffer,
             row,
-            ui().shell_hit(),
-            counts,
+            ui().shell_cache_rate(),
+            None,
             hit.map(percentage),
             SURFACE_TEXT,
         );
     }
     if let Some(row) = rows.next() {
         let speed = usage
-            .and_then(UsageTotals::average_generation_tokens_per_second)
-            .map(tokens_per_second);
-        metric(buffer, row, ui().sidebar_usage_speed(), None, speed, USAGE);
+            .and_then(UsageTotals::average_output_tokens_per_second)
+            .map(rate_value);
+        metric(buffer, row, ui().shell_rate(), None, speed, USAGE);
+    }
+    if let Some(row) = rows.next() {
+        let t = ui();
+        let (wait, color) = if let Some(wait) = usage.and_then(UsageTotals::average_ttft) {
+            (first_output_wait(wait), USAGE)
+        } else if usage.is_some_and(|u| {
+            u.latest_request.is_some() || u.latest_context.is_some() || u.measured_elapsed_us > 0
+        }) {
+            (t.sidebar_ttft_unrecorded().to_owned(), MUTED)
+        } else {
+            (t.sidebar_ttft_pending().to_owned(), MUTED)
+        };
+        metric(buffer, row, t.sidebar_usage_ttft(), None, Some(wait), color);
     }
     if let Some(row) = rows.next() {
         let cost = usage
@@ -97,6 +104,14 @@ fn draw(buffer: &mut Buffer, area: Rect, usage: Option<&UsageTotals>) {
 
 fn percentage(percent: f64) -> String {
     format!("{percent:.0}%")
+}
+
+fn first_output_wait(wait: std::time::Duration) -> String {
+    match wait.as_millis() {
+        0 => "<1 ms".into(),
+        1..=999 => format!("{:.0} ms", wait.as_secs_f64() * 1000.0),
+        _ => format!("{:.2} s", wait.as_secs_f64()),
+    }
 }
 
 fn metric(
@@ -154,8 +169,10 @@ mod tests {
             input_tokens: Some(80_000),
             cache_measured_read_tokens: 30_000,
             cache_measured_input_tokens: 40_000,
-            generation_output_tokens: 369,
-            generation_elapsed_us: 3_000_000,
+            measured_output_tokens: 369,
+            measured_elapsed_us: 3_000_000,
+            ttft_total_us: 1_234_000,
+            ttft_requests: 2,
             ..UsageTotals::default()
         }
     }
@@ -174,7 +191,8 @@ mod tests {
                 let mut buffer = Buffer::empty(Rect::new(0, 0, 28, 4));
                 draw(&mut buffer, area, Some(&measured()));
                 assert!(row(&buffer, 1).ends_with("12K / 128K  9%  "));
-                assert!(row(&buffer, 2).ends_with("30K / 40K  75%  "));
+                assert!(row(&buffer, 2).ends_with(" 75%  "));
+                assert!(!row(&buffer, 2).contains('/'));
                 assert_eq!(
                     buffer[(2, 1)].symbol(),
                     if locale == Locale::En { "C" } else { "上" }
@@ -211,7 +229,7 @@ mod tests {
 
     #[test]
     fn narrow_panel_tightens_counts_and_does_not_infer_missing_measurements() {
-        let area = Rect::new(0, 0, 24, 4);
+        let area = Rect::new(0, 0, 24, 5);
         let mut usage = measured();
         usage.latest_context = Some(kuku::ContextUsage {
             input_tokens: 98_765,
@@ -220,29 +238,72 @@ mod tests {
         usage.cache_measured_input_tokens = 0;
         usage.cache_measured_read_tokens = 0;
         usage.cache_read_input_tokens = Some(40_000);
-        usage.generation_elapsed_us = 0;
+        usage.measured_elapsed_us = 0;
+        usage.ttft_requests = 0;
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, Some(&usage));
         assert!(row(&buffer, 0).ends_with("98.7K/99.9K  99%"));
         assert!(row(&buffer, 2).ends_with('—'));
         assert!(row(&buffer, 3).ends_with('—'));
+        assert!(row(&buffer, 4).ends_with("Not recorded"));
     }
 
     #[test]
-    fn tall_panel_uses_generation_time_and_only_reported_agent_cost() {
-        let area = Rect::new(0, 0, 32, 5);
+    fn first_output_wait_distinguishes_pending_unrecorded_and_measured_history() {
+        for locale in [Locale::En, Locale::Zh] {
+            locale.using(|| {
+                let area = Rect::new(0, 0, 24, 5);
+                let display = |usage: &UsageTotals| {
+                    let mut buffer = Buffer::empty(area);
+                    draw(&mut buffer, area, Some(usage));
+                    row(&buffer, 4).replace(' ', "")
+                };
+                let mut usage = UsageTotals {
+                    model_requests: 1,
+                    ..UsageTotals::default()
+                };
+                let (pending, unrecorded) = if locale == Locale::Zh {
+                    ("待测", "未记录")
+                } else {
+                    ("Pending", "Notrecorded")
+                };
+                assert!(display(&usage).ends_with(pending));
+                usage.measured_elapsed_us = 9_966_906;
+                assert!(display(&usage).ends_with(unrecorded));
+                usage.model_requests += 1;
+                usage.ttft_requests = 1;
+                usage.ttft_total_us = 355_000;
+                assert!(display(&usage).ends_with("355ms"));
+            });
+        }
+    }
+
+    #[test]
+    fn tall_panel_shows_effective_speed_mean_wait_and_only_reported_agent_cost() {
+        let area = Rect::new(0, 0, 32, 6);
         let mut usage = measured();
         usage.costs.estimated_requests = 2;
         usage.costs.estimated_nanodollars = 5_000_000;
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, Some(&usage));
         assert_eq!(row(&buffer, 1), format!("━━━{}", "─".repeat(29)));
-        assert!(row(&buffer, 3).ends_with("123.0 TPS"));
-        assert!(row(&buffer, 4).ends_with('—'));
+        assert!(row(&buffer, 3).contains("TPS"));
+        assert!(row(&buffer, 3).ends_with("123.0"));
+        assert!(row(&buffer, 4).contains("TTFT"));
+        assert!(row(&buffer, 4).ends_with("617 ms"));
+        assert!(row(&buffer, 5).ends_with('—'));
 
         usage.costs.reported_requests = 1;
         usage.costs.reported_nanodollars = 12_000_000;
         draw(&mut buffer, area, Some(&usage));
-        assert!(row(&buffer, 4).ends_with("≥$0.012"));
+        assert!(row(&buffer, 5).ends_with("≥$0.012"));
+        assert_eq!(
+            "<1 ms",
+            first_output_wait(std::time::Duration::from_micros(23))
+        );
+        assert_eq!(
+            "1.23 s",
+            first_output_wait(std::time::Duration::from_millis(1234))
+        );
     }
 }

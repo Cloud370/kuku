@@ -303,6 +303,13 @@ def configure_statusline(client):
             footer(restored, lambda line: "Ctx 92%" in line and "Cache 75%" in line)
             restored.request("resize", rows=32, cols=140)
             footer(restored, lambda line: "Context 92% used" in line and "Cache hit 75%" in line)
+            first = client.snapshot(workspace, client.session(workspace))["usage"]
+            assert first["ttft_requests"] == 1, first
+            assert first["ttft_total_us"] == first["latest_request"]["ttft_us"], first
+            assert first["ttft_total_us"] <= first["measured_elapsed_us"], first
+            sidebar = restored.expect("Avg. TTFT")["screen"]
+            assert re.search(r"Cache hit rate +75%", sidebar), sidebar
+            assert "Effective TPS" in sidebar, sidebar
             restored.press("/sidebar\r")  # Give the status line the full terminal width.
             footer(restored, lambda line: "Context 178K/193K (92%)" in line and "Cache hit 75%" in line)
             followup = "Measure a second request."
@@ -317,14 +324,19 @@ def configure_statusline(client):
             }):
                 live = restored.expect(prefix)["screen"].splitlines()[-1]
                 assert "Context 178K/193K (92%)" in live, live
+                # Keep the stream open after first output to distinguish TTFT from total time.
+                time.sleep(0.15)
             restored.expect(tail, state="Finished")
-            footer(restored, lambda line: "Context 106K/193K (55%)" in line and bool(
-                re.search(r"\b[0-9]+(?:\.[0-9]+)?[KMB]? TPS\b", line)
-            ))
+            footer(restored, lambda line: "Context 106K/193K (55%)" in line)
             usage = client.snapshot(workspace, client.session(workspace))["usage"]
-            assert usage["generation_output_tokens"] == 120, usage
-            request_elapsed = usage["latest_request"]["elapsed_us"]
-            assert 0 < usage["generation_elapsed_us"] < request_elapsed - 350_000, usage
+            last = usage["latest_request"]
+            assert 350_000 < last["ttft_us"] < last["elapsed_us"] - 100_000, usage
+            assert usage["ttft_requests"] == 2, usage
+            assert usage["ttft_total_us"] == first["ttft_total_us"] + last["ttft_us"], usage
+            assert usage["measured_output_tokens"] == 325, usage
+            elapsed = first["measured_elapsed_us"] + last["elapsed_us"]
+            assert usage["measured_elapsed_us"] == elapsed, usage
+            footer(restored, lambda line: f"{325_000_000 / elapsed:.1f} TPS" in line)
             restored.request("resize", rows=24, cols=42)
             footer(restored, lambda line: "Ctx 55%" in line and "Cache 47%" in line)
             restored.exit_cleanly()
@@ -332,7 +344,7 @@ def configure_statusline(client):
         client.provider.assert_idle()
     finally:
         settings.unlink(missing_ok=True)
-    print("Status line preserved measured context during generation and timed TPS without the first-output wait.")
+    print("Verified effective TPS, first-output timing, and paired cache usage across two requests.")
 
 
 def preserve_draft_after_interrupt(client):

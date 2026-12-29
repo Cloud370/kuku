@@ -443,37 +443,48 @@ pub(super) struct ModelStreamState {
 }
 
 pub(super) struct RequestTiming {
-    pub(super) started: Instant,
+    started: Instant,
+    pub(super) ttft_us: Option<u64>,
     pub(super) elapsed_us: Option<u64>,
-    pub(super) generation: StreamGeneration,
 }
 
-#[derive(Default)]
-pub(super) struct StreamGeneration {
-    first: Option<Instant>,
-    last: Option<Instant>,
-}
-
-impl StreamGeneration {
-    pub(super) fn observe(&mut self, chunk: &ProviderChunk, received_at: Instant) {
-        let output = match chunk {
-            ProviderChunk::TextDelta { text } | ProviderChunk::ThinkingDelta { text } => {
-                !text.is_empty()
-            }
-            ProviderChunk::ToolCallStart { name, .. } => !name.is_empty(),
-            ProviderChunk::ToolCallArgDelta { fragment, .. } => !fragment.is_empty(),
-            ProviderChunk::Reasoning => true,
-            _ => false,
-        };
-        if output {
-            self.first.get_or_insert(received_at);
-            self.last = Some(received_at);
+impl RequestTiming {
+    pub(super) fn new(started: Instant) -> Self {
+        Self {
+            started,
+            ttft_us: None,
+            elapsed_us: None,
         }
     }
 
-    pub(super) fn elapsed_us(&self) -> Option<u64> {
-        let elapsed = self.last?.checked_duration_since(self.first?)?;
-        u64::try_from(elapsed.as_micros()).ok().filter(|us| *us > 0)
+    pub(super) fn observe(&mut self, chunk: &ProviderChunk, received_at: Instant) {
+        // Use arrival time even if the consumer is delayed. Multiple SSE events
+        // can arrive in one read, including the first output and terminal marker.
+        let since_dispatch = || {
+            u64::try_from(
+                received_at
+                    .checked_duration_since(self.started)?
+                    .as_micros(),
+            )
+            .ok()
+        };
+        if matches!(chunk, ProviderChunk::StreamEnd) {
+            self.elapsed_us = since_dispatch();
+            return;
+        }
+        if self.ttft_us.is_some() {
+            return;
+        }
+        // Reasoning alone can be an empty item announcement, before any token.
+        let output = match chunk {
+            ProviderChunk::TextDelta { text } | ProviderChunk::ThinkingDelta { text } => text,
+            ProviderChunk::ToolCallStart { name, .. } => name,
+            ProviderChunk::ToolCallArgDelta { fragment, .. } => fragment,
+            _ => return,
+        };
+        if !output.is_empty() {
+            self.ttft_us = since_dispatch();
+        }
     }
 }
 
@@ -543,41 +554,71 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn generation_timing_uses_output_arrivals_and_ignores_metadata() {
+    fn first_output_ignores_empty_content_and_progress_signals() {
         let started = Instant::now();
-        let first = started + Duration::from_secs(2);
-        let mut generation = StreamGeneration::default();
-        generation.observe(
-            &ProviderChunk::StreamStart {
+        let mut timing = RequestTiming::new(started);
+        for chunk in [
+            ProviderChunk::StreamStart {
                 request_id: "id".into(),
             },
-            started,
+            ProviderChunk::Reasoning,
+            ProviderChunk::ThinkingDelta {
+                text: String::new(),
+            },
+            ProviderChunk::TextDelta {
+                text: String::new(),
+            },
+            ProviderChunk::ToolCallStart {
+                id: "a".into(),
+                index: 0,
+                name: String::new(),
+            },
+            ProviderChunk::ToolCallArgDelta {
+                index: 0,
+                fragment: String::new(),
+            },
+        ] {
+            timing.observe(&chunk, started + Duration::from_millis(17));
+        }
+        timing.observe(
+            &ProviderChunk::StreamEnd,
+            started + Duration::from_millis(80),
         );
-        generation.observe(&ProviderChunk::Reasoning, first);
-        generation.observe(
-            &ProviderChunk::ThinkingDelta {
+        assert_eq!(timing.ttft_us, None);
+        assert_eq!(timing.elapsed_us, Some(80_000));
+    }
+
+    #[test]
+    fn one_response_burst_counts_the_wait_and_keeps_the_first_output() {
+        let started = Instant::now();
+        for chunk in [
+            ProviderChunk::ThinkingDelta {
                 text: "reasoning".into(),
             },
-            first,
-        );
-        assert_eq!(None, generation.elapsed_us());
-
-        generation.observe(
-            &ProviderChunk::ToolCallArgDelta {
+            ProviderChunk::TextDelta {
+                text: "answer".into(),
+            },
+            ProviderChunk::ToolCallStart {
+                id: "a".into(),
+                index: 0,
+                name: "read_file".into(),
+            },
+            ProviderChunk::ToolCallArgDelta {
                 index: 0,
                 fragment: "{}".into(),
             },
-            first + Duration::from_millis(500),
-        );
-        assert_eq!(Some(500_000), generation.elapsed_us());
-        generation.observe(
-            &ProviderChunk::TextDelta {
-                text: "answer".into(),
-            },
-            first + Duration::from_secs(1),
-        );
-        generation.observe(&ProviderChunk::StreamEnd, first + Duration::from_secs(10));
-        assert_eq!(Some(1_000_000), generation.elapsed_us());
+        ] {
+            let mut timing = RequestTiming::new(started);
+            let first = started + Duration::from_micros(9_964_576);
+            timing.observe(&chunk, first);
+            timing.observe(&chunk, first + Duration::from_micros(2_330));
+            timing.observe(
+                &ProviderChunk::StreamEnd,
+                first + Duration::from_micros(2_330),
+            );
+            assert_eq!(timing.ttft_us, Some(9_964_576));
+            assert_eq!(timing.elapsed_us, Some(9_966_906));
+        }
     }
 
     #[test]

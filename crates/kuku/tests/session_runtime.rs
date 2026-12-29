@@ -277,6 +277,11 @@ async fn provider_measurements_are_request_bound_and_replay_per_agent() {
         rate
     );
     assert_eq!(rate, main.output_tokens_per_second());
+    let first = sample.ttft_us.unwrap();
+    assert!(first <= sample.elapsed_us.unwrap());
+    assert_eq!(1, main.ttft_requests);
+    assert_eq!(first, main.ttft_total_us);
+    assert_eq!(1, reviewer.ttft_requests);
     assert_eq!(None, reviewer.context_percent());
     assert_eq!(None, reviewer.input_tokens);
     assert_eq!(Some(30), reviewer.output_tokens);
@@ -305,6 +310,12 @@ async fn provider_measurements_are_request_bound_and_replay_per_agent() {
     assert_eq!(Some(20_000.0 / 89_760.0 * 100.0), main.context_percent());
     assert_eq!(None, main.output_tokens_per_second());
     assert_eq!(rate, main.average_output_tokens_per_second());
+    // The second route reports no output count, but still streams text.
+    assert_eq!(2, main.ttft_requests);
+    assert_eq!(
+        first + main.latest_request.as_ref().unwrap().ttft_us.unwrap(),
+        main.ttft_total_us
+    );
     assert_eq!(Some(0.0), main.cache_hit_percent());
     assert_eq!(10_000, main.cache_measured_input_tokens);
     assert_eq!(0, main.cache_measured_read_tokens);

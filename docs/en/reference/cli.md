@@ -164,7 +164,7 @@ On wide terminals the sidebar starts at about a quarter of the window width. Dra
 
 Click an Agent to switch recipients, or use `/agents` with ↑/↓ and `Enter`. Titles can repeat, so check the address. Each Agent keeps its own draft and reading position.
 
-The sidebar shows the selected Agent's latest context use and [cache hit rate](#status-and-usage), along with the Session's [background Jobs](#background-jobs).
+The sidebar shows the selected Agent’s context use and cache hit percentage. With enough space it also shows [effective TPS and average TTFT](#status-and-usage). [Background Jobs](#background-jobs) belong to the Session.
 
 The file list covers confirmed writes, edits and removals in the loaded history of this Session's Agents, including operations inside `run_js`. Click a change to inspect the recorded result. The list can change as you load older messages.
 
@@ -194,7 +194,7 @@ Open `/jobs` or select a Job in the sidebar. The preview puts the task name, sta
 
 ### Status and usage
 
-The default bottom status bar shows the active model, resolved thinking level, and configured service tier, for example `gpt-6.2-sol xhigh ultrafast`, connection notices, Agent, workspace, context usage, cache hit rate, average TPS, total input and output tokens, and request cost. Pending settings show under **Next model request**.
+The default bottom status bar shows the active model, resolved thinking level, and configured service tier, for example `gpt-6.2-sol xhigh ultrafast`, connection notices, Agent, workspace, context usage, cache hit rate, effective TPS, total input and output tokens, and request cost. Pending settings show under **Next model request**.
 
 If the next message would use a different model route or effective service tier from this Agent’s last request, the composer shows the change and warns that the cached prefix may miss. Press Enter again to send using the original send timing. Esc closes the notice and keeps the draft.
 
@@ -211,8 +211,11 @@ Customize fields interactively with `/statusline` (writes `tui.toml`) or per-lau
 | `Context` | The most recent reported input token count in the current context. The percentage uses that request’s input limit when known. The reading stays visible while the next request runs. The wide default layout shows both counts. |
 | `in`, `out` | Cumulative input (including cache) and output tokens across the Agent's requests. `≥` means only some requests reported usage. |
 | `Cache hit …%` | Cumulative cache-read tokens divided by cumulative input tokens across requests reporting both. `0%` is measured zero; `—` means no positive measured input yet. |
-| `TPS` | Total provider-reported output tokens divided by the observed generation time across completed requests with both measurements. Generation time runs from the first reasoning, tool-call, or text output to the last observed output. Output totals include reasoning and tool-call tokens when counted by the provider. A request without a measurable stream interval contributes no sample. |
+| `TPS` | Effective output speed. Divide total reported output tokens by total request time for the same completed requests. This includes the wait for the first token, network time and any reasoning tokens the provider counts. |
+| `TTFT` | Average wait from dispatch to the first nonempty reply, reasoning text or tool name or arguments received by kuku. A busy signal alone does not count. Requests without observable output contribute no sample. |
 | Request cost | Session request cost in USD. `~` marks a total that includes estimates. `≥` marks a lower bound. |
+
+Both timings use the selected Agent’s successful model attempts. They exclude local queueing, retry delays, tool execution and compaction. The provider may buffer output, so these are client observations. TTFT shows **Pending** before the first result and **Not recorded** when the history has no first-output timing. Once a sample is available, the average uses only measured requests and survives reopening the Session.
 
 ## `kuku run`
 

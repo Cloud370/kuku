@@ -402,9 +402,9 @@ impl Field {
                 Segment::metric(costs.flatten(), "—")
             }
             Self::Throughput => Segment::measurement(
-                usage.and_then(UsageTotals::average_generation_tokens_per_second),
+                usage.and_then(UsageTotals::average_output_tokens_per_second),
                 "— TPS",
-                tokens_per_second,
+                |rate| format!("{} TPS", rate_value(rate)),
             ),
         };
         Some(segment)
@@ -950,13 +950,13 @@ pub(crate) fn compact_cost(reported: u64, estimated: u64, unknown: u64) -> Optio
     ))
 }
 
-pub(crate) fn tokens_per_second(rate: f64) -> String {
+pub(crate) fn rate_value(rate: f64) -> String {
     if rate == 0.0 {
-        "0 TPS".into()
+        "0".into()
     } else if rate < 0.1 {
-        "<0.1 TPS".into()
+        "<0.1".into()
     } else {
-        format!("{rate:.1} TPS")
+        format!("{rate:.1}")
     }
 }
 

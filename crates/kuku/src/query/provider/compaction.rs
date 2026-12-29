@@ -18,7 +18,7 @@ use crate::provider::types::{
 use crate::query::frozen::{ContextCommit, PreparedContext};
 use crate::query::helpers::now_timestamp;
 use crate::query::request::OwnedRequestBase;
-use crate::query::types::{StreamGeneration, TurnState};
+use crate::query::types::TurnState;
 
 use super::dispatch::prepare_request;
 
@@ -280,11 +280,6 @@ pub(super) async fn compact(
     };
     pending.model_request_count += 1;
     let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-    let generation_us = if completed && summary.end {
-        summary.generation.elapsed_us()
-    } else {
-        None
-    };
     let pricing = RequestPricing::new(
         &resolved.options,
         &prepared.model,
@@ -292,11 +287,14 @@ pub(super) async fn compact(
         prepared.settings.service_tier.as_deref(),
     );
     let cost = pricing.cost(summary.usage.as_ref(), summary.report.as_ref());
-    session.commit_compaction_accounting(&agent, execution, EventPayload::Unknown(json!({
+    session.commit_compaction_accounting(
+        &agent,
+        execution,
+        EventPayload::Unknown(json!({
             "kind":"runtime.model_usage", "ts":now_timestamp()?, "agent":agent, "turn":pending.turn,
-            "request_id":request_id, "attempt":1, "usage":summary.usage, "elapsed_us":elapsed_us, "cost":cost,
-            "generation_us":generation_us,
-        })))?;
+            "request_id":request_id, "attempt":1, "usage":summary.usage, "cost":cost,
+        })),
+    )?;
     if let Some(usage) = &summary.usage {
         crate::query::step::accumulate_usage(&mut pending.cumulative, usage)?;
     }
@@ -466,7 +464,6 @@ struct Summary {
     end: bool,
     stop: Option<ModelStopReason>,
     problem: Option<String>,
-    generation: StreamGeneration,
 }
 
 impl Summary {
@@ -489,8 +486,6 @@ impl Summary {
                 self.problem = Some("The provider sent summary events out of order".into());
                 break;
             }
-            self.generation
-                .observe(&received.chunk, received.received_at);
             match received.chunk {
                 ProviderChunk::StreamStart { .. } => started = true,
                 ProviderChunk::TextDelta { text } => {

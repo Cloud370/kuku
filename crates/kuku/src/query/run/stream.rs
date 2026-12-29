@@ -39,9 +39,7 @@ impl TurnWorker {
             }
 
             if let Some(timing) = &mut streaming.request_timing {
-                timing
-                    .generation
-                    .observe(&received.chunk, received.received_at);
+                timing.observe(&received.chunk, received.received_at);
             }
             match received.chunk {
                 ProviderChunk::StreamStart { request_id: rid } => {
@@ -211,13 +209,7 @@ impl TurnWorker {
                     let failure = crate::provider::classify_stream_error(&code, &message);
                     return Err(stream_failure(pending, streaming, failure));
                 }
-                ProviderChunk::StreamEnd => {
-                    streaming.stream_ended = true;
-                    if let Some(timing) = &mut streaming.request_timing {
-                        timing.elapsed_us =
-                            u64::try_from(timing.started.elapsed().as_micros()).ok();
-                    }
-                }
+                ProviderChunk::StreamEnd => streaming.stream_ended = true,
             }
         }
     }
