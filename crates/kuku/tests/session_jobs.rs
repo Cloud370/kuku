@@ -104,7 +104,10 @@ async fn promoted_commands_and_scripts_expire_and_deliver_once_without_polling()
         ("/expires-command", "run_command", command_args(false)),
         ("/expires-script", "run_js", script_args(false)),
     ] {
-        let fixture = Fixture::new(&server, route, 180);
+        let mut fixture = Fixture::new(&server, route, 180);
+        // The deadline includes admission. Other tests can occupy both shared
+        // workers for longer than this job's entire lifetime.
+        fixture.options.workspace_host = kuku::WorkspaceExecutionHost::new(1, 1).unwrap();
         args["timeout"] = json!(2);
         let (marker, partial) = if cfg!(windows) {
             (
