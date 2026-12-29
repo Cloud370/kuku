@@ -45,7 +45,7 @@ fn answer_option(
     } else {
         Style::new().fg(MUTED)
     };
-    let number = format!(" {}  ", index + 1);
+    let number = format!("{}  ", index + 1);
     let indent = " ".repeat(number.len());
     let mut line = Line::from(vec![
         Span::styled(number, number_style),
@@ -57,7 +57,7 @@ fn answer_option(
             Style::new().fg(ACCENT),
         ));
     }
-    wrap_with_indent(vec![line], width.saturating_sub(1), usize::MAX, &indent)
+    wrap_with_indent(vec![line], width.saturating_sub(2), usize::MAX, &indent)
         .into_iter()
         .enumerate()
         .map(move |(i, row)| option_row(row, width, active, i == 0))
@@ -342,7 +342,7 @@ pub(super) fn panel(app: &mut App, width: usize, limit: u16) -> Option<QuestionP
         panel.lines.resize(row + editor_rows, Line::default());
         if prefix > 0 {
             let custom = Line::from(Span::styled(
-                " +  ",
+                "+  ",
                 if editing { emphasis(ACCENT) } else { muted },
             ));
             panel.lines[row] = option_row(custom, width, editing, true);

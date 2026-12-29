@@ -42,26 +42,27 @@ pub(super) fn render(
                         .as_ref()
                         .is_some_and(|thinking| thinking.declared.is_some()),
                 ) + picker.header.lines().count().min(3) as u16;
-                let height = items
+                items
                     + 4
                     + extra
                     + u16::from(
                         picker.kind == PickerKind::Models && !app.remote && editor.width < 82,
-                    );
-                // Taller panels also have outer padding. Leave room for the same
-                // separation between choices, search and keyboard hints.
-                height + 2 * u16::from(height >= 9 && editor.y >= height + 6)
+                    )
             }
         },
         _ => unreachable!("the modal is anchored to the composer"),
     };
-    let height = height.min(editor.y.saturating_sub(frame.area().y));
+    let available = editor.y.saturating_sub(frame.area().y);
+    // Keep the same inset for short confirmations and long lists. Give up
+    // decoration before clipping choices or hiding the conversation.
+    let padded = available >= height + 4;
+    let height = (height + 2 * u16::from(padded)).min(available);
     let area = Rect::new(editor.x, editor.y - height, editor.width, height);
     let max_width = match modal {
         Modal::Picker(picker) if picker.kind == PickerKind::Models => area.width,
         _ => MAX_WIDTH,
     };
-    let inner = render_panel(frame, area, text_x, max_width);
+    let inner = render_panel(frame, area, text_x, max_width, padded);
     match modal {
         Modal::Language(picker) => picker.render(frame, inner),
         Modal::ExitConfirmation => {
@@ -108,7 +109,7 @@ pub(super) fn render(
                 render_confirmation(frame, inner, thinking, effort);
                 picker.set_rows(Rect::ZERO, 0..0, 1);
             } else {
-                let (page, width) = render_choices(frame, inner, picker, app.remote);
+                let (page, width) = render_choices(frame, inner, area.x, picker, app.remote);
                 app.modal_page = page;
                 app.modal_editor_width = width;
             }
@@ -135,9 +136,15 @@ pub(super) fn render_alias_hint(
     frame.render_widget(Paragraph::new(text).style(Style::new().fg(MUTED)), area);
 }
 
-pub(super) fn render_panel(frame: &mut Frame<'_>, area: Rect, text_x: u16, max_width: u16) -> Rect {
+pub(super) fn render_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    text_x: u16,
+    max_width: u16,
+    padded: bool,
+) -> Rect {
     let indent = text_x.saturating_sub(area.x).min(area.width);
-    let mut padding = compact_padding(2, area.height >= 9);
+    let mut padding = compact_padding(2, padded);
     let mut block = Block::new().style(surface());
     let border = area.width >= 4 && indent > 0;
     if border {
@@ -174,6 +181,7 @@ fn render_confirmation(frame: &mut Frame<'_>, area: Rect, thinking: &ThinkingPic
 fn render_choices(
     frame: &mut Frame<'_>,
     area: Rect,
+    panel_x: u16,
     picker: &mut Picker,
     remote: bool,
 ) -> (usize, usize) {
@@ -282,19 +290,13 @@ fn render_choices(
     } else {
         None
     };
-    // Include the marker in the hit area, without moving the search field.
-    let gutter = u16::from(list.x > 0);
+    // Align the cursor with the heading. Include the highlighted inset in mouse hits.
+    let gutter = u16::from(list.x.saturating_sub(panel_x) > 1);
     let rows = Rect::new(list.x - gutter, list.y, list.width + gutter, list.height);
-    let row_width = usize::from(rows.width);
     let mut lines = Vec::new();
     for (index, choice) in choices.iter().enumerate().take(range.end).skip(range.start) {
-        let content = choice_line(picker, choice, row_width.saturating_sub(1), model_column);
-        lines.push(option_row(
-            content,
-            row_width,
-            index == picker.selected,
-            true,
-        ));
+        let content = choice_line(picker, choice, width.saturating_sub(3), model_column);
+        lines.push(option_row(content, width, index == picker.selected, true));
     }
     if choices.is_empty() && picker.problem.is_none() {
         let status = if picker.loading {
@@ -303,6 +305,11 @@ fn render_choices(
             ui().label_no_matches()
         };
         lines.push(Line::styled(status, Style::new().fg(MUTED)));
+    }
+    if gutter != 0 {
+        for line in &mut lines {
+            line.spans.insert(0, Span::raw(" "));
+        }
     }
     frame.render_widget(Paragraph::new(lines), rows);
     picker.set_rows(rows, range, 1);
@@ -482,7 +489,7 @@ pub(super) fn option_row(
     selected: bool,
     first: bool,
 ) -> Line<'static> {
-    let marker = if selected && first { "›" } else { " " };
+    let marker = if selected && first { "› " } else { "  " };
     content
         .spans
         .insert(0, Span::styled(marker, emphasis(ACCENT)));

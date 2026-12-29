@@ -12,6 +12,17 @@ mod commands;
 
 pub(crate) use commands::{CommandInput, CommandMenu};
 
+/// Match a short spelling from the first letter, e.g. "uf" or "ih".
+/// Both names and queries are already lowercased by the picker.
+pub(crate) fn abbreviated_by(name: &str, query: &str) -> bool {
+    let mut letters = name.chars();
+    let mut typed = query.chars();
+    let Some(first) = typed.next() else {
+        return false;
+    };
+    letters.next() == Some(first) && typed.all(|ch| letters.any(|letter| letter == ch))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ChoiceKind {
     Command(CommandMenu),
@@ -536,9 +547,11 @@ impl Picker {
                     exact_command == Some(*command)
                 }
                 (ChoiceKind::Command(command), Some(input)) => exact_command.map_or_else(
-                    || command.starts_with(input.name) || choice.matches(query),
+                    || command.matches_name(input.name) || choice.matches(query),
                     |exact| exact == *command,
                 ),
+                // SpeedTarget already filtered the list and added the custom tier action.
+                (ChoiceKind::Speed(_), _) if self.kind == PickerKind::Speed => true,
                 _ => choice.matches(query),
             });
         let remote = self.remote.iter().filter(|choice| {
@@ -553,6 +566,11 @@ impl Picker {
                     if command_query.is_some_and(|input| command.starts_with(input.name)) =>
                 {
                     1
+                }
+                ChoiceKind::Command(command)
+                    if command_query.is_some_and(|input| command.matches_name(input.name)) =>
+                {
+                    2
                 }
                 ChoiceKind::Agent { ref target, .. } if target.agent == address => 0,
                 ChoiceKind::Agent { ref target, .. } if target.agent.starts_with(address) => 1,
@@ -736,6 +754,38 @@ mod tests {
             assert!(labels.contains(&retained));
         }
         assert!(!labels.contains(&"/rewind") && !labels.contains(&"/tree"));
+    }
+
+    #[test]
+    fn command_abbreviations_rank_after_prefixes_and_only_complete_in_the_picker() {
+        let mut picker = Picker::new(PickerKind::Commands, 1, Choice::commands());
+        for (query, expected) in [
+            ("/UF", "/ultrafast"),
+            ("/ultrfast", "/ultrafast"),
+            ("/ih", "/input-history"),
+            ("/mdl", "/model"),
+            ("/ntf", "/notifications"),
+            ("/jb  cancel JOB-8", "/jobs  cancel JOB-8"),
+        ] {
+            picker.query.set_text(query.to_owned());
+            let input = CommandInput::draft(query).unwrap();
+            assert!(input.command().is_none(), "{query}");
+            let Some(super::ChoiceKind::Command(command)) = picker.selected_choice() else {
+                panic!("no match for {query}")
+            };
+            assert_eq!(input.complete(command), expected);
+        }
+        picker.query.set_text("/mo".into());
+        let results = picker.visible_choices();
+        assert_eq!(results[0].label, "/model");
+        assert!(results.iter().any(|choice| choice.label == "/memory"));
+        picker.query.set_text("/rw".into());
+        assert!(
+            !picker
+                .visible_choices()
+                .iter()
+                .any(|choice| choice.label == "/rewind")
+        );
     }
 
     #[test]

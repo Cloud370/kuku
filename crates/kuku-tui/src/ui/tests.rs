@@ -488,7 +488,7 @@ fn blank_welcome_scales_down_and_active_session_uses_one_branded_row() {
         let rows: Vec<_> = buffer_rows(frame.buffer).collect();
         let x = usize::from(app.composer_area.x);
         assert_eq!("", rows[0].trim());
-        let heading = format!("{}⢎⡱  kuku · New session", " ".repeat(x));
+        let heading = format!("{}⢎⡱ kuku · New session", " ".repeat(x));
         assert!(
             rows[1].starts_with(&heading) && rows[1].trim_end().ends_with("Workspace"),
             "{}",
@@ -630,7 +630,7 @@ fn ten_conversations_fit_and_switch_by_address_with_separate_drafts() {
             );
         }
         assert!(rows.iter().any(|row| row.contains("Cachehit")));
-        assert!(!rows[0].contains("/agents") && !rows[0].contains("/previous"));
+        assert!(!rows[1].contains("/agents") && !rows[1].contains("/previous"));
         if width == 166 {
             assert!(
                 rows.iter()
@@ -735,11 +735,11 @@ fn switching_agent_keeps_drafts_and_read_position_and_ignores_old_observer() {
     app.select(main, true, "Example".into());
     let after = screen(&mut app, 79, 22);
     assert_eq!(
-        before.lines().skip(1).take(11).collect::<Vec<_>>(),
-        after.lines().skip(1).take(11).collect::<Vec<_>>()
+        before.lines().skip(2).take(11).collect::<Vec<_>>(),
+        after.lines().skip(2).take(11).collect::<Vec<_>>()
     );
     assert!(before.contains("Reading history · ↑↓ scroll"), "{before}");
-    assert!(after.lines().next().unwrap().contains("/agents"));
+    assert!(after.lines().nth(1).unwrap().contains("/agents"));
     assert!(after.contains("main-draft"));
     app.select(review, true, "Example".into());
     key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
@@ -898,6 +898,9 @@ fn reading_arrows_and_clicks_keep_pending_input_drafts_and_live_content_scoped()
         .unwrap()
         .buffer;
     let jump = (app.reading_area.x, app.reading_area.y);
+    let left = crate::theme::session_area(buffer.area).left();
+    assert_eq!(" ", buffer[(left, jump.1)].symbol());
+    assert_eq!("│", buffer[(left, app.composer_area.y)].symbol());
     click(&mut app, buffer, jump);
     let latest = screen(&mut app, 105, 24);
     assert!(latest.contains("fresh output") && !latest.contains("Reading history"));

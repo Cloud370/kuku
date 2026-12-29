@@ -169,7 +169,7 @@ fn command_and_model_lists_wrap_and_stay_above_the_composer() {
         position(&buffer, "Actions and Skills").1,
         position(&buffer, "Actions and Skills   /").1
     );
-    assert!(lines(&buffer).iter().any(|line| line.contains("›/new")));
+    assert!(lines(&buffer).iter().any(|line| line.contains("› /new")));
     press(&mut app, KeyCode::Esc);
 
     app.pane_mut().draft.set_text("keep this draft".into());
@@ -266,7 +266,9 @@ fn bare_exit_words_only_open_local_confirmation_on_both_submit_keys() {
             let buffer = frame(&mut app, width);
             let (x, y) = position(&buffer, "Exit kuku? Enter exit · Esc edit");
             assert_eq!(app.composer_area.x, x);
-            assert!(y < app.composer_area.y && app.composer_area.y - y <= 4);
+            assert_eq!(buffer[(x, y - 1)].bg, crate::theme::INPUT);
+            assert_eq!(buffer[(x, y + 1)].bg, crate::theme::INPUT);
+            assert!(y < app.composer_area.y && app.composer_area.y - y <= 5);
         }
         press(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none());
@@ -370,13 +372,13 @@ fn composer_lists_keep_alignment_draft_selection_and_reading_position() {
         let suggestions = frame(&mut app, width);
         let label = lines(&suggestions)
             .into_iter()
-            .find(|line| line.contains("›/model "))
+            .find(|line| line.contains("› /model "))
             .unwrap();
         assert_eq!(
             (column, row),
             position(&suggestions, "draft stays in place")
         );
-        assert_eq!(column, position(&suggestions, "›/model ").0 + 1);
+        assert_eq!(column, position(&suggestions, "› /model ").0);
         assert!(label.trim_end().width() <= 76 + usize::from(column));
         let menu_row = position(&suggestions, "Actions and Skills").1;
         let right = width - crate::theme::horizontal_gutter(width) - 1;
@@ -409,8 +411,9 @@ fn composer_lists_keep_alignment_draft_selection_and_reading_position() {
         press(&mut app, KeyCode::Down);
         let thinking = frame(&mut app, width);
         let text = lines(&thinking).join("\n");
+        assert_eq!(column, position(&thinking, "Thinking · gemini-4-neon").0);
         assert_eq!(
-            column,
+            column + 2,
             position(&thinking, "Use default · Model default · Low").0
         );
         assert!(text.contains("Medium ✓ · Agent override"), "{text}");
@@ -598,6 +601,7 @@ fn speed_commands_configure_the_selected_agent() {
         ("fast", "fast"),
         ("ultrafast", "ultrafast"),
         ("ultra", "ultrafast"),
+        ("uf", "ultrafast"),
     ] {
         let mut app = reviewer_speed_fixture();
         action_picker(&mut app, command);
@@ -605,7 +609,7 @@ fn speed_commands_configure_the_selected_agent() {
         if command == "speed" {
             assert!(matches!(&app.modal, Some(Modal::Picker(picker))
                 if picker.kind == PickerKind::Speed && picker.header == "reviewer · reviewer-model"));
-            app.paste("ul");
+            app.paste("uf");
             assert!(matches!(&app.modal, Some(Modal::Picker(picker))
                 if matches!(picker.selected_choice(),
                     Some(ChoiceKind::Speed(crate::app::speed::SpeedAction::Apply(Some(ref tier))))
@@ -639,6 +643,22 @@ fn custom_speed_can_be_saved_without_probing_and_then_applied() {
     press(&mut app, KeyCode::Enter);
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
         if picker.kind == PickerKind::CustomSpeed && picker.kind.compact_list()));
+    for width in [60, 120] {
+        let buffer = frame(&mut app, width);
+        let (text_x, heading_y) = position(&buffer, "Custom service tier");
+        let (cursor_x, first_y) = position(&buffer, "› Probe and use");
+        assert_eq!(text_x, cursor_x);
+        assert_eq!(buffer[(text_x, heading_y - 1)].bg, crate::theme::INPUT);
+        assert_eq!(buffer[(text_x, heading_y - 1)].symbol(), " ");
+        assert_eq!(buffer[(cursor_x + 1, first_y)].bg, crate::theme::FOCUS);
+        assert_eq!(buffer[(cursor_x + 1, first_y)].symbol(), " ");
+        assert_eq!(buffer[(cursor_x - 1, first_y)].bg, crate::theme::FOCUS);
+        assert_eq!(buffer[(cursor_x - 1, first_y)].symbol(), " ");
+        assert_eq!(
+            position(&buffer, "Skip probe and use"),
+            (text_x + 2, first_y + 1)
+        );
+    }
     assert!(
         app.effects
             .iter()

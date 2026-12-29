@@ -67,7 +67,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) -> bool {
     let filtered = app.sidebar.pending;
     let count = if filtered { waiting } else { total };
     let overlay = app.sidebar.overlay;
-    let spacious = area.width >= 38 && area.height >= 25;
+    let spacious = area.width >= 26 && area.height >= 25;
     let facts = if area.height >= 31 {
         5
     } else if area.height >= 12 {

@@ -231,8 +231,10 @@ fn sidebar_drag_and_job_click_leave_the_composer_intact() {
     press(&mut app, KeyCode::Esc);
     let buffer = draw(&mut app, &mut terminal);
     let original = app.composer_area.width;
+    let divider = 132 - 132 / 4;
+    assert_eq!(buffer[(divider, 3)].bg, crate::theme::SIDEBAR);
     for (kind, column) in [
-        (MouseEventKind::Down(MouseButton::Left), 88),
+        (MouseEventKind::Down(MouseButton::Left), divider),
         (MouseEventKind::Drag(MouseButton::Left), 78),
         (MouseEventKind::Up(MouseButton::Left), 78),
     ] {
@@ -257,6 +259,35 @@ fn sidebar_drag_and_job_click_leave_the_composer_intact() {
     draw(&mut app, &mut terminal);
     assert!(app.composer_area.width > original);
     assert_eq!(app.pane().draft.text(), "work in progress");
+}
+
+#[test]
+fn job_preview_highlights_the_task_and_keeps_literal_arguments_for_expansion() {
+    let mut app = connected_app();
+    app.pane_mut().exists = true;
+    app.paste("unsent draft");
+    command_from_help(&mut app, "jobs");
+    let mut job = running("main", "job-17");
+    job.title = "Verify background output".into();
+    job.command = Some(
+        serde_json::from_value(json!({
+            "program": "sh", "args": ["-c", "printf 'ready'; sleep 6; git status --short"]
+        }))
+        .unwrap(),
+    );
+    listed(&mut app, vec![job]);
+    let mut terminal = Terminal::new(TestBackend::new(144, 42)).unwrap();
+    let buffer = draw(&mut app, &mut terminal);
+    let (x, y) = screen_position(&buffer, "Verify background output");
+    let (sx, sy) = screen_position(&buffer, "◌ Running");
+    assert_eq!(y, sy);
+    assert!(sx > x + 26);
+    assert_eq!(screen_position(&buffer, "job-17  @main"), (x, y + 1));
+    assert_eq!(screen_position(&buffer, "sh -c printf").1, y + 2);
+    screen_position(&buffer, "unsent draft");
+    press(&mut app, KeyCode::Enter);
+    let expanded = draw(&mut app, &mut terminal);
+    screen_position(&expanded, r#"sh ["-c","printf"#);
 }
 
 #[test]

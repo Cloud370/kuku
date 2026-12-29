@@ -142,9 +142,9 @@ def agent_setup(client):
         terminal.press("/speed\r")
         terminal.expect("reviewer · review-model", also=("Follow model default", "flex"))
         terminal.press("fl")
-        terminal.expect("›flex", also=("Tab Complete",))
+        terminal.expect("› flex", also=("Tab Complete",))
         terminal.press("\t")
-        terminal.expect("/ flex", also=("›flex",))
+        terminal.expect("/ flex", also=("› flex",))
         terminal.press("\r")
         terminal.expect("review-model high flex", absent=("Cache may miss",))
         assert client.snapshot(workspace, session)["config"].get("service_tier") == original_main_tier
@@ -193,25 +193,29 @@ def composer_actions(client):
 
     def reached_builtin_skill(terminal):
         terminal.press("\x1b[6~")
-        return "›/skill:kuku-docs" in terminal.request("screen")["screen"]
+        return "› /skill:kuku-docs" in terminal.request("screen")["screen"]
 
     with client.terminal(workspace) as terminal:
         terminal.request("resize", rows=28, cols=60)
         terminal.expect("Enter sends your first prompt", state="Ready", also=(f"{model} none",))
         terminal.press("/")
-        terminal.expect("›/new", also=("Actions and Skills",))
+        terminal.expect("› /new", also=("Actions and Skills",))
         eventually("the built-in Skill at the end of the action menu", lambda: reached_builtin_skill(terminal))
         terminal.press("\x1b[B")
-        terminal.expect("›/new")
+        terminal.expect("› /new")
         terminal.press("\x1b[A")
-        terminal.expect("›/skill:kuku-docs")
+        terminal.expect("› /skill:kuku-docs")
         terminal.press("\x1b[B")
-        terminal.expect("›/new")
+        terminal.expect("› /new")
         terminal.press("\x7f")
         terminal.expect("New session", absent=("Actions and Skills",))
+        terminal.press("/uf")
+        terminal.expect("› /ultrafast", also=("Actions and Skills",))
+        terminal.press("\x7f\x7f\x7f")
+        terminal.expect("New session", absent=("Actions and Skills",))
         terminal.press("/models")
-        suggestions = terminal.expect("Actions and Skills", also=("›/model ",))["screen"]
-        assert suggestions.count("›/model ") == 1, suggestions
+        suggestions = terminal.expect("Actions and Skills", also=("› /model ",))["screen"]
+        assert suggestions.count("› /model ") == 1, suggestions
         screens.append(("Commands at 60 columns", suggestions))
         terminal.press("\t")
         terminal.expect("/model", absent=("Actions and Skills", "/models"))
@@ -240,7 +244,7 @@ def composer_actions(client):
             assert position(screen, "Use default")[1] == position(screen, draft)[1], screen
             assert position(screen, "Esc Close")[0] < position(screen, draft)[0], screen
             terminal.press("\x1b[B\x1b[B\x1b[B")
-            screen = terminal.expect("›Medium", also=("Low ✓", draft))["screen"]
+            screen = terminal.expect("› Medium", also=("Low ✓", draft))["screen"]
             screens.append((f"Thinking at {width} columns", screen))
             terminal.press("\x1b")
             terminal.expect(draft, absent=("Use default",))
@@ -299,6 +303,8 @@ def composer_actions(client):
 
         action(terminal, "/speed turbo")
         custom_speed = terminal.expect("Custom service tier", also=("Probe and use", "Skip probe and use", draft))["screen"]
+        assert position(custom_speed, "Custom service tier")[1] == position(custom_speed, "› Probe and use")[1], custom_speed
+        screens.append(("Custom tier choices", custom_speed))
         assert position(custom_speed, "Skip probe and use")[0] < position(custom_speed, draft)[0], custom_speed
         terminal.press("\x1b[B\r")
         terminal.expect("Next service tier · Turbo", also=(draft,))

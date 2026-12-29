@@ -127,7 +127,7 @@ The TUI stores acknowledged inputs in the local client data directory in `input-
 
 ### Slash commands
 
-Search matches both primary names and aliases; `Tab` completes the primary name and preserves arguments. `/reload` is reserved for config reload.
+Type a command or alias, or just a few letters in order. For example, `/uf` finds `/ultrafast` and `/ih` finds `/input-history`. Exact names and prefixes come first. Press `Tab` to complete the selected command and keep its arguments, or `Enter` to run it. `/reload` is reserved for config reload.
 
 | Command | Aliases | Behavior |
 |---|---|---|
@@ -158,7 +158,7 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 
 ### Sidebar
 
-Wide terminals show the sidebar beside the conversation. Drag the dividers to resize the panes. On narrow terminals, click `≡` or use `/sidebar` to open it over the conversation.
+On wide terminals the sidebar starts at about a quarter of the window width. Drag the dividers to resize the panes. On narrow terminals, click `≡` or use `/sidebar` to open it over the conversation.
 
 Click an Agent to switch recipients, or use `/agents` with ↑/↓ and `Enter`. Titles can repeat, so check the address. Each Agent keeps its own draft and reading position.
 
@@ -168,7 +168,7 @@ The file list covers confirmed writes, edits and removals in the loaded history 
 
 ### Background Jobs
 
-Open `/jobs` or select a Job in the sidebar. The preview shows the owner, command, status and latest output. Your recipient and draft stay in place.
+Open `/jobs` or select a Job in the sidebar. The preview puts the task name, status and latest output first. Press `Enter` to expand the preview and see more of a long command. Your recipient and draft stay in place.
 
 | Control | Action |
 |---|---|
@@ -188,7 +188,7 @@ Open `/jobs` or select a Job in the sidebar. The preview shows the owner, comman
 - **Delegation & inbox** — **Pending inputs**, live messages and reopened history identify the source. For example, `Agent main · Message` marks an ordinary message. A task and its result show the same request ID, and the result includes the outcome. Host inputs, external events and Job feedback have their own labels. Use **Open agent →** on the delegation card to follow the recipient.
 - **Streaming & Markdown**: Markdown renders incrementally (including unclosed fences, task lists, nested quotes/lists, inline `<sup>`/`<sub>`/`<br>`, clickable HTTP/HTTPS links, and rendered `md`/`markdown` code fences). Interrupting a stream preserves a bounded preview in that Turn.
 - **Thinking**: While the model reasons, a short excerpt shows the beginning of the published text above the reply. Click **View thinking** (or choose **Thinking** in **Messages**) to open a scrollable 5-line inline reader; pre-tool reasoning is available via **Messages**.
-- **Navigation & Turn stats**: Click **Jump to latest** to resume following; a per-Turn summary at the end of the reply shows elapsed time, tokens, cache hit rate, and tool count.
+- **Navigation & Turn stats**: While reading history, click **Jump to latest** above the input to resume following. A per-Turn summary at the end of the reply shows elapsed time, tokens, cache hit rate, and tool count.
 
 ### Status and usage
 

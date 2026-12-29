@@ -3,7 +3,7 @@ use kuku::config::CustomServiceTier;
 use kuku_client::{AgentConfig, ModelSelection, Snapshot};
 
 use crate::jobs::{Job, Selection};
-use crate::menu::{Choice, ChoiceKind, PickerKind};
+use crate::menu::{Choice, ChoiceKind, PickerKind, abbreviated_by};
 use crate::setup::service_tier::{SpeedResult, SpeedWork, valid_tier};
 
 use super::{App, Modal};
@@ -137,7 +137,7 @@ impl SpeedTarget {
                         .split_whitespace()
                         .all(|part| label.split_whitespace().any(|word| word.starts_with(part)))
                 } else {
-                    label.contains(&search)
+                    label.contains(&search) || abbreviated_by(&label, &search)
                 }
             });
             choices.sort_by_key(|choice| {

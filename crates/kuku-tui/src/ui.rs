@@ -392,16 +392,8 @@ fn render_workspace(
         Layout::horizontal([Constraint::Min(0), Constraint::Length(hint_width as u16)])
             .areas(dock_inner);
     if dock.is_some() || reading.is_some() {
-        let edge = if area.width >= 4 {
-            Borders::LEFT
-        } else {
-            Borders::NONE
-        };
         frame.render_widget(
-            Block::new()
-                .borders(edge)
-                .border_style(Style::new().fg(if focused { ACCENT } else { MUTED }))
-                .style(Style::new().bg(crate::theme::TURN_CARD)),
+            Block::new().style(Style::new().bg(crate::theme::TURN_CARD)),
             dock_area,
         );
     }
@@ -409,10 +401,7 @@ fn render_workspace(
         frame.render_widget(Paragraph::new(line), stats_area);
     }
     if let Some(line) = reading {
-        frame.render_widget(
-            Paragraph::new(line).style(Style::new().bg(crate::theme::TURN_CARD)),
-            reading_area,
-        );
+        frame.render_widget(Paragraph::new(line), reading_area);
     }
     app.request_hit = if let Some(panel) = question {
         let hit = panel.hit.clone();
@@ -633,7 +622,8 @@ fn render_transcript(
         app.transcript_area = (usize::from(area.width).max(1), 1);
         return (area, Vec::new(), None);
     }
-    let [header, _, body] = Layout::vertical([
+    let [_, header, _, body] = Layout::vertical([
+        Constraint::Length(u16::from(area.height >= 12)),
         Constraint::Length(header::session_rows(app, area.height)),
         Constraint::Length(u16::from(area.height >= 8)),
         Constraint::Min(0),
@@ -967,7 +957,8 @@ fn render_modal(
     let anchored = modal.composer_anchored();
     let panel = |frame: &mut Frame<'_>, title: &str| {
         if anchored {
-            let inner = composer_panel::render_panel(frame, area, text_x, area.width);
+            let inner =
+                composer_panel::render_panel(frame, area, text_x, area.width, area.height >= 9);
             panel_heading(frame, inner, title)
         } else {
             reading_panel(frame, area, title)

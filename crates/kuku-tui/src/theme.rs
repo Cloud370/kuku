@@ -75,7 +75,8 @@ pub(crate) fn composer_padding(area: Rect) -> Padding {
     if area.width < 4 {
         return Padding::ZERO;
     }
-    compact_padding(horizontal_gutter(area.width).max(1), area.height >= 26)
+    // Leave space for the picker cursor and its gap beside the shared text column.
+    compact_padding(if area.width >= 44 { 3 } else { 1 }, area.height >= 26)
 }
 
 pub(crate) fn panel_padding(area: Rect) -> Padding {

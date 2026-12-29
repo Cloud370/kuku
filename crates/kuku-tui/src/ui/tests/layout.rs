@@ -211,8 +211,10 @@ fn spacious_composer_and_picker_use_responsive_insets() {
     app.picker(PickerKind::Commands, Choice::commands());
     let frame = wide.draw(|frame| render(frame, &mut app)).unwrap();
     let (x, y) = cell(frame.buffer, "›");
-    assert_eq!(x + 1, wide_x);
-    assert_ne!(frame.buffer[(x, y)].bg, frame.buffer[(x - 1, y)].bg);
+    assert_eq!(x, wide_x);
+    assert_eq!(" ", frame.buffer[(x + 1, y)].symbol());
+    assert_eq!(frame.buffer[(x, y)].bg, frame.buffer[(x - 1, y)].bg);
+    assert_ne!(frame.buffer[(x, y)].bg, frame.buffer[(x - 2, y)].bg);
     assert!(!frame.buffer[(x, y)].modifier.contains(Modifier::DIM));
     assert!(!frame.buffer[(0, 0)].modifier.contains(Modifier::DIM));
 }

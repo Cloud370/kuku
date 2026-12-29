@@ -623,7 +623,7 @@ def shared_model_editor(binary, bridge, directory):
             terminal.press("\x1b[A\r")
             terminal.expect("gamma", state="Model route")
             terminal.press("gamma")
-            terminal.expect("/ gamma", also=("›gamma",))
+            terminal.expect("/ gamma", also=("› gamma",))
             terminal.expect("Alt+E Edit")
             terminal.press("\x1be")
             terminal.expect("Set up a model")
@@ -662,13 +662,13 @@ def shared_model_editor(binary, bridge, directory):
             terminal.press("\r")
             terminal.expect("Confirm removal", also=("› Cancel", "gamma", "external credentials"))
             terminal.press("\x1b[A\r")
-            terminal.expect("delta", state="Model route", also=("alpha", "beta"), absent=("›gamma", "Confirm removal"))
+            terminal.expect("delta", state="Model route", also=("alpha", "beta"), absent=("› gamma", "Confirm removal"))
             assert "gamma" not in config.read_text(encoding="utf-8")
             assert {item["model"] for item in client.request("GET", "/models").as_json()["models"]} == {"alpha", "beta", "delta"}
             assert len(list((client.home / "credentials").iterdir())) == 1
             terminal.press("delta")
-            match = terminal.expect("/ delta", also=("›delta",))["screen"]
-            terminal.click_text(match, "›delta")
+            match = terminal.expect("/ delta", also=("› delta",))["screen"]
+            terminal.click_text(match, "› delta")
             terminal.expect(draft, also=("delta",), absent=("Model route", "Model settings"))
             terminal.press("\r")
             terminal.expect("Model route changed", also=("beta → delta", "Enter Send", draft))
@@ -936,7 +936,7 @@ def provider_removal(client):
         terminal.request("resize", rows=32, cols=110)
         terminal.expect("New session", state="Ready")
         terminal.press("/model\rclaude")
-        terminal.expect("›claude-sonnet-4-6")
+        terminal.expect("› claude-sonnet-4-6")
         terminal.press("\x1bx\x1b[B\r")
         terminal.expect("Use Alt+D", also=("test-anthropic", "› Cancel"), absent=("Confirm removal",))
         terminal.press("\r")
@@ -946,7 +946,7 @@ def provider_removal(client):
         terminal.press("\x1b")
         terminal.expect("New session", absent=("Model route", "Remove entire provider"))
         terminal.press("/model\rbackup-model")
-        terminal.expect("›backup-model", state="Model route")
+        terminal.expect("› backup-model", state="Model route")
         terminal.press("\r")
         terminal.expect("backup-model", state="Ready", absent=("Model route",))
         prompt = "Keep this Session after removing a provider"
@@ -961,7 +961,7 @@ def provider_removal(client):
         draft = "unsent text"
         terminal.type(draft)
         terminal.press("\x0cbackup-model")
-        terminal.expect("›backup-model", state="Model route")
+        terminal.expect("› backup-model", state="Model route")
         terminal.press("\x1bx\x1b[B\r")
         terminal.expect("Confirm removal", also=("backup.host", "backup-model", "› Cancel", "external credentials"),
                         absent=("test-key",))
@@ -971,7 +971,7 @@ def provider_removal(client):
         terminal.press("\r")
         terminal.expect("Confirm removal", also=("› Cancel",))
         terminal.press("\x1b[A\r")
-        terminal.expect("Model route", also=("›claude-sonnet-4-6",), absent=("›backup-model", "Confirm removal",))
+        terminal.expect("Model route", also=("› claude-sonnet-4-6",), absent=("› backup-model", "Confirm removal",))
         saved = config.read_text(encoding="utf-8")
         assert "backup.host" not in saved and "backup-model" not in saved and original.strip() in saved
         assert {item["connection"] for item in client.request("GET", "/models").as_json()["models"]} == {"test-anthropic"}
@@ -1008,7 +1008,7 @@ max_output_tokens = 4096
         terminal.expect("New session", state="Ready")
         # One write to the PTY: no wait for the async model catalog.
         terminal.press("/model\rdeepseek")
-        terminal.expect("/ deepseek", state="Model route", also=("›fixture-deepseek",),
+        terminal.expect("/ deepseek", state="Model route", also=("› fixture-deepseek",),
                         absent=("fixture-ember", "fixture-quartz", "Model settings"))
         terminal.press("\x1b")
         terminal.expect("Ready", absent=("Model route",))
@@ -1016,13 +1016,13 @@ max_output_tokens = 4096
         terminal.press("/model\r")
         terminal.expect("Search models…", state="Model route", also=names)
         terminal.press("ember")
-        terminal.expect("/ ember", state="Model route", also=("›fixture-ember",),
+        terminal.expect("/ ember", state="Model route", also=("› fixture-ember",),
                         absent=("fixture-deepseek", "fixture-quartz", "Model settings"))
         terminal.press("\x1b")
         terminal.expect("Ready", absent=("Model route",))
 
         terminal.press("/model\r\x1b[200~quartz\x1b[201~")
-        terminal.expect("/ quartz", state="Model route", also=("›fixture-quartz",),
+        terminal.expect("/ quartz", state="Model route", also=("› fixture-quartz",),
                         absent=("fixture-deepseek", "fixture-ember", "Model settings"))
         terminal.press("\x1b")
         terminal.expect("Ready", absent=("Model route",))
@@ -1030,11 +1030,11 @@ max_output_tokens = 4096
         assert client.request("GET", "/models").as_json()["default_model"] == original
 
         terminal.press("/model\r")
-        terminal.expect("Search models…", also=(f"›{original['model']}", *names))
+        terminal.expect("Search models…", also=(f"› {original['model']}", *names))
         terminal.press("\x1b[B")
-        terminal.expect("›fixture-deepseek", state="Model route")
+        terminal.expect("› fixture-deepseek", state="Model route")
         terminal.press("\x1b[A")
-        terminal.expect(f"›{original['model']}", state="Model route")
+        terminal.expect(f"› {original['model']}", state="Model route")
         terminal.press("\x1b[B\r")
         terminal.expect("fixture-deepseek", state="Ready", absent=("Model route",))
         assert config_path.read_text(encoding="utf-8") == config
@@ -1061,7 +1061,7 @@ def persistent_model_default(client):
         screen = terminal.expect(model, state="Model route",
                                  also=(original["connection"], alternate["connection"]))["screen"]
         terminal.press(route['connection'])
-        terminal.expect(f"/ {route['connection']}", also=(f"›{model}",))
+        terminal.expect(f"/ {route['connection']}", also=(f"› {model}",))
         return screen
 
     def reply(terminal, prompt, answer, *, limit, confirm_switch=False):

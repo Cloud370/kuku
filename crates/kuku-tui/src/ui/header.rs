@@ -396,7 +396,7 @@ fn wordmark(mark: bool) -> Line<'static> {
     let mut line = Line::default();
     if mark {
         line.push_span(Span::styled(KUKU_MARK, Style::default().fg(ACCENT)));
-        line.push_span("  ");
+        line.push_span(" ");
     }
     line.push_span(Span::styled(BRAND, emphasis(Color::Reset)));
     line

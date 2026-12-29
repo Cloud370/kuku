@@ -133,7 +133,7 @@ impl Sidebar {
             screen.width
         } else {
             self.width
-                .unwrap_or_else(|| (screen.width / 3).clamp(MIN_WIDTH, 48))
+                .unwrap_or_else(|| (screen.width / 4).clamp(MIN_WIDTH, 40))
                 .clamp(MIN_WIDTH, screen.width - MAIN_WIDTH)
         };
         self.area = Rect::new(screen.right() - width, screen.y, width, screen.height);

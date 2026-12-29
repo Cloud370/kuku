@@ -589,7 +589,7 @@ mod tests {
                 .unwrap()
                 .buffer;
             let header = (0..width)
-                .map(|x| buffer.cell((x, 1)).unwrap().symbol())
+                .map(|x| buffer.cell((x, 2)).unwrap().symbol())
                 .collect::<String>();
             assert!(header.contains("Retry audit · @audit"), "{width}: {header}");
         }

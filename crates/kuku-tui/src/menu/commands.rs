@@ -81,8 +81,12 @@ impl CommandMenu {
         )
     }
 
-    pub(crate) fn starts_with(self, prefix: &str) -> bool {
+    pub(super) fn starts_with(self, prefix: &str) -> bool {
         self.names().any(|name| name.starts_with(prefix))
+    }
+
+    pub(super) fn matches_name(self, query: &str) -> bool {
+        query.is_empty() || self.names().any(|name| super::abbreviated_by(name, query))
     }
 
     fn names(self) -> impl Iterator<Item = &'static str> {
@@ -213,7 +217,7 @@ impl<'a> CommandInput<'a> {
     }
 
     pub(crate) fn arguments_for(self, command: CommandMenu) -> &'a str {
-        if command.starts_with(&self.name.to_ascii_lowercase()) {
+        if command.matches_name(&self.name.to_ascii_lowercase()) {
             self.arguments
         } else {
             ""

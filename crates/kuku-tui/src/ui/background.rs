@@ -48,6 +48,32 @@ fn command(job: &JobSnapshot) -> String {
         .unwrap_or_else(|| title(job))
 }
 
+// The preview is a one-line label. Expansion and confirmation use the
+// exact argument boundaries from the recorded invocation.
+fn command_preview(job: &JobSnapshot, width: usize) -> String {
+    let Some(cmd) = &job.command else {
+        return String::new();
+    };
+    let mut text = String::new();
+    let limit = width.saturating_mul(4);
+    for part in std::iter::once(&cmd.program).chain(&cmd.args) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        if part.is_empty() {
+            text.push_str("\"\"");
+        } else {
+            let prefix = crate::text::cap(part, limit.saturating_sub(text.len()));
+            text.push_str(&single_line(prefix));
+            if prefix.len() < part.len() {
+                text.push('…');
+                break;
+            }
+        }
+    }
+    shorten(&text, width)
+}
+
 pub(crate) fn elapsed(fetched_at: Option<std::time::Instant>, job: &JobSnapshot) -> String {
     let Some(ms) = job.elapsed_ms else {
         return String::new();
@@ -76,7 +102,11 @@ fn metadata(job: &JobSnapshot) -> Line<'static> {
             } else if let Some(code) = data["exit_code"].as_i64() {
                 info.push_span(Span::styled(
                     t.job_exit(code),
-                    emphasis(if code == 0 { SUCCESS } else { ERROR }),
+                    if code == 0 {
+                        Style::new().fg(MUTED)
+                    } else {
+                        emphasis(ERROR)
+                    },
                 ));
             }
         }
@@ -185,7 +215,7 @@ pub(crate) fn preview(
     let w = area.width.saturating_sub(indent * 2).max(1);
     let width = usize::from(w);
     let mut y = area.y;
-    let bottom = area.bottom() - 1;
+    let bottom = area.bottom() - 1 - u16::from(area.height >= 16);
     if area.height >= 10 {
         y += 1;
     }
@@ -264,7 +294,7 @@ pub(crate) fn preview(
         .matching()
         .position(|j| b.selected.as_ref().is_some_and(|k| k.matches(j)));
     let mut header = Line::from(vec![
-        Span::styled(t.jobs_title(), emphasis(ACCENT)),
+        Span::styled(t.jobs_title(), Style::new().fg(MUTED)),
         Span::styled(
             format!(
                 "   {}   ",
@@ -278,7 +308,10 @@ pub(crate) fn preview(
         ),
     ]);
     if let Some(i) = index {
-        header.push_span(format!("{} / {count}", i + 1));
+        header.push_span(Span::styled(
+            format!("{} / {count}", i + 1),
+            Style::new().fg(MUTED),
+        ));
     }
     if b.previous() || b.next_before.is_some() {
         header.push_span(Span::styled(
@@ -310,55 +343,64 @@ pub(crate) fn preview(
             color = WARNING;
         }
         let duration = elapsed(b.observed_at.or(b.fetched_at), job);
-        let identity = format!("{}  @{}", single_line(&job.id), single_line(&job.agent));
         if y < bottom {
-            let mut line = Line::from(vec![
-                Span::styled(format!("{symbol} "), emphasis(color)),
-                Span::styled(
-                    shorten(&identity, width.saturating_sub(2)),
-                    emphasis(SURFACE_TEXT),
-                ),
-            ]);
-            let state_width = state.width() + 2;
-            let time_width = duration.width() + 2;
-            let name = title(job);
-            let room = width.saturating_sub(line.width() + state_width + time_width + 3);
-            if room >= 8 && !name.is_empty() {
-                line.push_span(Span::styled(" · ", Style::new().fg(MUTED)));
-                line.push_span(Span::styled(shorten(&name, room), emphasis(SURFACE_TEXT)));
+            y += u16::from(bottom - y >= 13);
+            let mut status_line = Line::styled(format!("{symbol} {state}"), emphasis(color));
+            if !duration.is_empty() && status_line.width() + duration.width() + 12 <= width {
+                status_line.push_span(Span::styled(
+                    format!("  {duration}"),
+                    Style::new().fg(MUTED),
+                ));
             }
-            if line.width() + state_width <= width {
-                line.push_span(Span::styled(format!("  {state}"), emphasis(color)));
-                if !duration.is_empty() && line.width() + time_width <= width {
-                    line.push_span(Span::styled(
-                        format!("  {duration}"),
-                        Style::new().fg(MUTED),
-                    ));
-                }
-            }
+            let mut line = Line::styled(
+                shorten(&title(job), width.saturating_sub(status_line.width() + 2)),
+                emphasis(SURFACE_TEXT),
+            );
+            line.push_span(" ".repeat(width.saturating_sub(line.width() + status_line.width())));
+            line.spans.extend(status_line.spans);
             frame.render_widget(line, row(y));
             y += 1;
         }
         let clean = job.result.as_ref().is_some_and(|r| r.cleanup_incomplete)
             || job.status == JobStatus::Interrupted && job.finished_at.is_none();
+        let identity = format!("{}  @{}", single_line(&job.id), single_line(&job.agent));
         let detail = metadata(job);
-        if job.command.is_some() {
-            let command = command(job);
+        if y < bottom {
+            let mut line = Line::styled(shorten(&identity, width), Style::new().fg(MUTED));
+            if detail.width() > 0 && line.width() + 3 + detail.width() <= width {
+                line.push_span(" · ");
+                line.spans.extend(detail.spans);
+            } else if detail.width() > 0 && y + 1 < bottom {
+                frame.render_widget(line, row(y));
+                y += 1;
+                line = detail;
+            }
+            frame.render_widget(line, row(y));
+            y += 1;
+        }
+        if clean && y < bottom {
+            frame.render_widget(Line::styled(t.job_cleanup(), emphasis(WARNING)), row(y));
+            y += 1;
+        }
+        if job.command.is_some() && y + 2 < bottom {
             let prefix = if width > 30 {
                 format!("{}  ", t.job_command_label())
             } else {
                 String::new()
             };
             let command_width = width.saturating_sub(prefix.width()).max(1);
-            let mut heading = wrap(
-                render_literal(&command, Style::new().fg(EXECUTE)),
-                command_width,
-            );
-            let max_title = if b.zoom {
-                usize::from(area.height / 3).max(1)
+            let mut heading = if b.zoom {
+                wrap(
+                    render_literal(&command(job), Style::new().fg(EXECUTE)),
+                    command_width,
+                )
             } else {
-                2
+                vec![Line::styled(
+                    command_preview(job, command_width),
+                    Style::new().fg(MUTED),
+                )]
             };
+            let max_title = usize::from((area.height / 3).max(1).min(bottom - y - 2));
             if heading.len() > max_title {
                 heading.truncate(max_title);
                 if let Some(line) = heading.last_mut() {
@@ -372,9 +414,6 @@ pub(crate) fn preview(
                 }
             }
             for (index, mut line) in heading.into_iter().enumerate() {
-                if y + 2 >= bottom {
-                    break;
-                }
                 line.spans.insert(
                     0,
                     Span::styled(
@@ -389,14 +428,6 @@ pub(crate) fn preview(
                 frame.render_widget(line, row(y));
                 y += 1;
             }
-        }
-        if clean && y < bottom {
-            frame.render_widget(Line::styled(t.job_cleanup(), emphasis(WARNING)), row(y));
-            y += 1;
-        }
-        if detail.width() > 0 && y + 1 < bottom {
-            frame.render_widget(detail, row(y));
-            y += 1;
         }
         if job.agent != *active {
             help = t.jobs_owner(job.agent.as_str());
@@ -445,7 +476,8 @@ pub(crate) fn preview(
             frame.render_widget(Line::styled(t.job_log_label(), emphasis(MUTED)), row(y));
             y += 1;
         }
-        let log = Rect::new(x, y, w, bottom.saturating_sub(y));
+        let gap = u16::from(bottom.saturating_sub(y) >= 6);
+        let log = Rect::new(x, y, w, bottom.saturating_sub(y + gap));
         frame.buffer_mut().set_style(log, code_surface());
         render_log(frame, b, log);
     }
