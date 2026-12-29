@@ -726,9 +726,11 @@ async fn command_output_failure_after_a_side_effect_stops_model_dispatch() {
         next.assert_hits_async(0).await;
         let events = session.events(0, 256).unwrap();
         assert!(events.iter().any(|event| matches!(&event.payload,
-            EventPayload::ToolResult { tool_call_id, status, summary, structured: Some(value), .. }
+            EventPayload::ToolResult { tool_call_id, status, summary, model_content, structured: Some(value), .. }
                 if tool_call_id == "command" && status == "error" && summary.starts_with(&format!("failed: output {operation}:"))
                     && value["output_persistence_failed"] == true && value["cleanup_incomplete"] == false
+                    && value["started"] == true && value["termination"] == "exited" && value["exit_code"] == 0
+                    && model_content.contains("\"exit_code\":0") && model_content.contains("\"started\":true")
                     && value.get("output_id").is_none() && value.get("output_ref").is_none()
         )), "{operation} failure must leave a durable result without an output reference");
 

@@ -435,7 +435,7 @@ fn selected_facts(structured: &Value) -> Value {
             facts["change"] = Value::Object(summary);
         }
     }
-    if structured["termination"].as_str().is_some() {
+    if structured["termination"].as_str().is_some() || structured["started"].is_boolean() {
         super::recovery::add_process_observations(&mut facts, structured);
     }
     facts

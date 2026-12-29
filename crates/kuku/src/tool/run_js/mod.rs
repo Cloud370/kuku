@@ -23,7 +23,8 @@ pub use facts::{
 };
 pub(crate) use host::{ScriptCall, ScriptExecution, ScriptFuture, ScriptHost};
 pub(crate) use recovery::{
-    add_process_observations, append_recovery_evidence, project_recovery_evidence,
+    add_process_observations, append_recovery_evidence, command_failure_evidence,
+    project_recovery_evidence,
 };
 pub(crate) use runtime::execute;
 

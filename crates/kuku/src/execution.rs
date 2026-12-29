@@ -24,6 +24,11 @@ pub struct CommandInvocation {
     pub args: Vec<String>,
 }
 
+/// Bounded program identity shared by failed captures and script receipts.
+pub(crate) fn command_program_label(program: &str) -> &str {
+    &program[..program.floor_char_boundary(128)]
+}
+
 /// The observed termination of a requested program invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

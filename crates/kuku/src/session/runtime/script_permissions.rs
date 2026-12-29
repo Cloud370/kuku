@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::oneshot;
 
 use crate::conversation::address::ConversationAddress;
@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::record::{AgentState, Record, State};
-use super::{AgentStatus, JobSnapshot, Receipt, Session, ensure_open};
+use super::{AgentStatus, JobResult, JobSnapshot, Receipt, Session, ensure_open};
 
 const MAX_PENDING_SCRIPT_APPROVALS: usize = 64;
 pub(super) const RESTARTED_SCRIPT: &str = "The service restarted before the script settled. Verify host effects first. Restart the remaining script steps only if needed.";
@@ -150,27 +150,34 @@ impl InterruptedScripts {
         Ok(())
     }
 
-    pub(super) fn take_job_result(
+    pub(super) fn recover_job(
         &mut self,
         job: &JobSnapshot,
+        result: &mut JobResult,
         content: &mut String,
-    ) -> Result<Option<Value>> {
+    ) -> Result<()> {
         if job.tool != "run_js" {
-            return Ok(None);
+            return Ok(());
         }
         let script = self
             .turns
             .get_mut(&(job.turn, job.agent.clone()))
             .and_then(|group| group.calls.remove(&job.tool_call_id))
             .ok_or_else(|| Error::InvalidEventStream("missing interrupted script Job".into()))?;
+        // Derive the Job fault from the original receipts before bounding action details.
+        result.output_persistence_failed = script
+            .actions
+            .values()
+            .any(|(receipt, _)| receipt.facts.output_persistence_failed == Some(true));
         let (mut facts, dirs) = script.recover(content)?;
         // A command or external action can have a receipt without a file write.
         if facts.actions.is_empty() && dirs.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         // Acknowledged writes establish access, never completion of the Job.
         facts.cleanup_incomplete = true;
-        Ok(Some(facts.into_structured(dirs)?))
+        result.structured = Some(facts.into_structured(dirs)?);
+        Ok(())
     }
 }
 

@@ -102,7 +102,7 @@ Submit independent calls together. File reads can overlap. A read following a wo
 
 Omit the cursor on the first call. Keep the same filters and view. A page can be shorter than `limit`, and the last page can be exactly full.
 
-In a paged text result from `read_file`, `find_files`, `search_text` or `list_models`, look for the final `<kuku_page>` line. It gives the next argument or marks the end. A tag inside a numbered line belongs to the file. If a scan was incomplete, narrow the search before drawing conclusions.
+In a paged text result from `read_file`, `find_files`, `search_text` or `list_models`, look for the final `<kuku_page>` line. It gives the next argument or marks the end. A tag inside a numbered line belongs to the file. Quoted paths are JSON strings. Copy the structured path or cursor directly. If a scan was incomplete, narrow the search before drawing conclusions.
 
 In JSON results and QuickJS, follow `has_more` and copy the returned value into the next call.
 
@@ -141,7 +141,7 @@ For example, `search_text({path: "app.log", pattern: "ERROR", view: "count"})` g
 **Read by line.** `read_file({path: "app.log"})` shows a small file in full. For large files the first page previews up to 80 lines within about 4 KiB and may sample the end separately.
 
 - `read_file({path: "app.log", start_line: 41, limit: 20})` requests lines 41–60. Setting either option uses the larger page budget (32 KiB by default, including line numbers and notices). If there are more lines, the footer gives the next `start_line`. If the first preview shows only a line prefix, the next page tries that line with the larger budget. If a full page still cannot hold it, the result marks the gap and continues at the following line when available.
-- An empty file returns `[Empty file]`. Starting past the end reports the requested line and the total line count. In scripts, both cases have empty `raw_text` and no next page.
+- An empty file returns `[Empty file]`. Starting past the end reports the requested line and the total line count. In scripts, both cases have empty `raw_text` and no next page. If a page cannot fit its first line, the script gets an error with the line number. Try `tools.read_file({path, stream: true})` and `.lines()` for lines up to 128 KiB.
 - `read_file({path: "app.log", tail: 20})` previews the last 20 lines without numbers or a version. Omit `start_line` and `limit`.
 - If the same Agent can still see the requested lines from the same version, kuku can point to the earlier read (`cached: true`). Set `reread: true` to show them again.
 
@@ -155,6 +155,8 @@ Numbered pages covering the current version without gaps count as a full read fo
 | Replace all occurrences | `edit_file` with `replace_all: true` requires a full read or the Agent's own confirmed full write of this version. |
 | Create or overwrite | `write_file` creates missing parent directories in the workspace. Overwriting requires the same full-file knowledge as `replace_all`. A partial edit alone cannot establish it. |
 | Remove a regular file | Supply `expected_version`, or use a version the Agent has already seen or written in full. For a binary file, use `stat_file({path, version: true})` and pass its `content_hash`. A final symlink is rejected. |
+
+A clipped line or an evicted page can hide a second match. If kuku cannot rule that out, use a longer, unique `old_text` or read the complete current version before retrying.
 
 For example, `edit_file({path: "settings.toml", old_text: "retries = 2", new_text: "retries = 3"})` preserves unrelated changes. To require an unchanged file, add `expected_version` from a read or confirmed write. Use the returned `sha256:` string or all 64 hexadecimal digits. For edits and overwrites this check is additional to the requirements above.
 
@@ -179,7 +181,7 @@ Check `structured.reason_code` in the [result](#reading-a-tool-result). For `sna
 - `cwd` defaults to the Agent's workspace and accepts absolute or workspace-relative paths. Use `./` for executables relative to `cwd` on any platform. Bare names use the service's `PATH`. If the local service missed a `PATH` change, run `kuku server restart` from the updated environment once it is idle.
 - Commands inherit the environment of the kuku process that runs them. A shell variable such as `$HOME` stays literal in `args`. To set a variable for one command, use the target platform's interpreter, for example `{"program":"bash","args":["-c","RUST_LOG=debug cargo test"]}`. Later calls start with the host environment again. On Windows with PowerShell 7, use `{"program":"pwsh","args":["-NoProfile","-NonInteractive","-Command","$env:RUST_LOG='debug'; cargo test; exit $LASTEXITCODE"]}`.
 - For shell syntax or a script, pass the interpreter explicitly, for example `{"program":"sh","args":["./verify.sh"]}`. Windows batch files also need an interpreter, for example `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`.
-- **Check `termination`, `exit_code` and `capture_complete`.** Tool status `ok` can accompany a nonzero exit code. A shell reports its own exit code, so preserve failures when combining checks. Output on stderr alone does not indicate failure.
+- **Check `termination`, `exit_code` and `capture_complete`.** Tool status `ok` can accompany a nonzero exit code. A shell reports its own exit code, so preserve failures when combining checks. Output on stderr alone does not indicate failure. If saving the output fails, check the recorded process result before retrying. The program may already have changed files.
 
 With `read_output` available, commands returning more than 2 KiB or 40 lines give the Agent a preview and an output ID. The default preview budget is 8 KiB, including the reference. A shortened preview can still point to a complete capture.
 

@@ -16,7 +16,9 @@ use crate::{Error, Result};
 
 use super::record::{Record, State};
 use super::recovery::read_state;
-use super::retention::{OutputStore, open_retained_output, output_dir};
+use super::retention::{
+    OutputStore, ScriptOutputPin, ScriptOutputPins, open_retained_output, output_dir,
+};
 use super::{Input, OutputChunk, OutputRead, Session, ensure_open, load_state};
 use capture::Material;
 
@@ -228,6 +230,41 @@ impl Session {
         state.check_output_access(agent, &id)?;
         self.pin_outputs(&mut state, agent, turn, [id.as_str()])?;
         Ok(id)
+    }
+
+    pub(crate) fn pin_script_output(
+        &self,
+        agent: &str,
+        selector: OutputSelector<'_>,
+        require_complete: bool,
+    ) -> Result<ScriptOutputPin> {
+        let mut state = self.inner.state.lock().unwrap();
+        ensure_open(&state)?;
+        let id = state.select_output(agent, selector)?.to_owned();
+        if require_complete {
+            self.output_reference(&state, agent, &id)?;
+        } else {
+            state.check_output_access(agent, &id)?;
+        }
+        state.outputs.pin_for_script(id)
+    }
+
+    pub(crate) fn retain_script_read(
+        &self,
+        agent: &str,
+        turn: u64,
+        pins: &ScriptOutputPins,
+        pin: ScriptOutputPin,
+    ) -> Result<()> {
+        let mut state = self.inner.state.lock().unwrap();
+        ensure_open(&state)?;
+        // A detached script has no Turn to pin after its owner moves on.
+        if state.turn_is_running(agent, turn)? {
+            self.pin_outputs(&mut state, agent, turn, [pin.id.as_str()])?;
+        }
+        drop(state);
+        pins.retain(pin);
+        Ok(())
     }
 
     pub(crate) fn pin_output_selectors(

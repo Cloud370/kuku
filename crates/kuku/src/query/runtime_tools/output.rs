@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::query::adapters::View;
-use crate::session::runtime::{OutputSelector, ToolIoObserver};
+use crate::session::runtime::{OutputSelector, ScriptOutputPin, ToolIoObserver};
 use crate::tool::builtin::run_command::output::search::{
     DEFAULT_MATCHES, MAX_LITERAL_BYTES, MAX_MATCHES, OutputSearch,
 };
@@ -258,39 +258,36 @@ fn execute_with_bounds(
 }
 
 pub(super) fn prepare(
-    session: &Session,
-    agent: &str,
-    turn: u64,
+    context: &super::ActionContext<'_>,
     name: &str,
     args: &mut Value,
-    view: View,
-) -> Result<()> {
+) -> Result<Option<ScriptOutputPin>> {
     let selector = if name == "search_output" {
         search_request(args)?.0
     } else {
-        request(args, page_bounds(view))?.0
+        request(args, page_bounds(context.view))?.0
     };
-    let pinned = pin_name(session, agent, turn, selector)?;
-    apply_pinned_name(args, pinned);
-    Ok(())
-}
-
-fn pin_name(
-    session: &Session,
-    agent: &str,
-    turn: u64,
-    selector: OutputSelector<'_>,
-) -> Result<Option<String>> {
-    let id = session.pin_readable_output(agent, turn, selector)?;
-    Ok(matches!(selector, OutputSelector::Name(_)).then_some(id))
-}
-
-fn apply_pinned_name(args: &mut Value, pinned: Option<String>) {
-    if let Some(id) = pinned {
+    let by_name = matches!(selector, OutputSelector::Name(_));
+    let (resolved, pin) = match context.view {
+        View::Model => {
+            let id = context
+                .session
+                .pin_readable_output(context.agent, context.turn, selector)?;
+            (by_name.then_some(id), None)
+        }
+        View::Script { .. } => {
+            let pin = context
+                .session
+                .pin_script_output(context.agent, selector, false)?;
+            (by_name.then(|| pin.id.clone()), Some(pin))
+        }
+    };
+    if let Some(id) = resolved {
         let object = args.as_object_mut().expect("validated output arguments");
         object.remove("name");
         object.insert("id".into(), id.into());
     }
+    Ok(pin)
 }
 
 fn selection(

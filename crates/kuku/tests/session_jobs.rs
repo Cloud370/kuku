@@ -1266,6 +1266,8 @@ async fn explicit_background_returns_before_foreground_deadline_and_can_be_cance
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn detached_script_keeps_its_original_output_during_zero_retention_collection() {
+    use kuku::NamedValueSource;
+
     let server = MockServer::start_async().await;
     let route = "/job-retention";
     let mut fixture = Fixture::new(&server, route, 20_000);
@@ -1275,12 +1277,14 @@ async fn detached_script_keeps_its_original_output_during_zero_retention_collect
     let command = command_args(false);
     let code = format!(
         r#"
+const source = await tools.read_output({{name:"baseline"}});
 const command = await tools.run_command({command});
 const draft = await tools.create_output({{}});
 await tools.append_output({{id:draft.id, text:"independent derived output"}});
 const derived = await tools.finish_output({{id:draft.id}});
 const text = await command.stdout.text();
-return {{length:text.length, original:command.output_ref, derived:derived.output_ref}};"#
+const tail = (await source.text()).slice(-8);
+return {{tail, length:text.length, original:command.output_ref, derived:derived.output_ref}};"#
     );
     let (first, continuation) = model_fixture(
         &server,
@@ -1290,18 +1294,43 @@ return {{length:text.length, original:command.output_ref, derived:derived.output
     )
     .await;
     let session = fixture.open().await;
+    // The reader only has the first page when the gated command starts.
+    let baseline = session
+        .save_named_value(
+            AGENT,
+            "baseline",
+            NamedValueSource::Text(format!("{}lastpage", "x".repeat(96 * 1024))),
+            false,
+        )
+        .await
+        .unwrap();
     let mut observer = session.observe(0);
     submit(&session);
     let (_, published) = first_result(&mut observer).await;
     let id = job_id(&published);
-    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    wait_until(|| {
+        session.agent(AGENT).unwrap().status == AgentStatus::Idle
+            && fixture.workspace.join("attempts.txt").is_file()
+    })
+    .await;
     assert_eq!(JobStatus::Running, session.job(AGENT, id).unwrap().status);
+    // Remove the name's protection. The script's create_output will collect expired IDs.
+    session
+        .save_named_value(
+            AGENT,
+            "baseline",
+            NamedValueSource::Text("replacement".into()),
+            true,
+        )
+        .await
+        .unwrap();
     fixture.release();
     committed(&mut observer, |event| job_completed_event(event, id)).await;
     let completed = session.job(AGENT, id).unwrap();
     assert_eq!(JobStatus::Completed, completed.status, "{completed:?}");
     let result = completed.result.unwrap();
     let facts = WorkspaceScriptFacts::from_structured(result.structured.as_ref().unwrap()).unwrap();
+    assert_eq!("lastpage", facts.value["tail"]);
     assert_eq!(
         stdout.len(),
         facts.value["length"].as_u64().unwrap() as usize
@@ -1343,6 +1372,170 @@ return {{length:text.length, original:command.output_ref, derived:derived.output
     .await;
     first.assert_hits_async(1).await;
     continuation.assert_hits_async(2).await;
+    session
+        .save_named_value(
+            AGENT,
+            "baseline",
+            NamedValueSource::Text("after job".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.read_agent_output(AGENT, &baseline.reference.id, &OutputRead::default()),
+        Err(kuku::Error::OutputUnavailable(_))
+    ));
+    session.close().await.unwrap();
+    wire_requests(route);
+}
+
+#[derive(Debug)]
+struct OutputApproval;
+
+impl ToolAuthorizer for OutputApproval {
+    fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+        Ok(match action.tool.name.as_str() {
+            "save_value" | "write_file" => AuthorizationDecision::Defer,
+            "read_output" => AuthorizationDecision::Deny,
+            _ => AuthorizationDecision::Allow,
+        })
+    }
+}
+
+#[tokio::test]
+async fn detached_save_holds_the_selected_output_through_approval_and_binding() {
+    use kuku::NamedValueSource;
+
+    let server = MockServer::start_async().await;
+    let route = "/job-save-approval";
+    let mut fixture = Fixture::new(&server, route, 20_000);
+    fixture.options.limits.output_retention_secs = 0;
+    fixture.options.authorizer = Arc::new(OutputApproval);
+    let session = fixture.open().await;
+    let baseline = session
+        .save_named_value(
+            AGENT,
+            "baseline",
+            NamedValueSource::Text("old".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    // No earlier read in this script can keep the source alive.
+    let code = format!(
+        r#"await tools.save_value({{name:"snapshot",output_id:"{}"}});"#,
+        baseline.reference.id
+    );
+    let (_start, _finish) = model_fixture(
+        &server,
+        route,
+        "run_js",
+        json!({"code":code,"background":true}),
+    )
+    .await;
+    submit(&session);
+    wait_until(|| {
+        session.agent(AGENT).unwrap().status == AgentStatus::Idle
+            && !session.pending_approvals().is_empty()
+    })
+    .await;
+    let approval = session.pending_approvals().pop().unwrap();
+    assert_eq!("save_value", approval.request.tool);
+    let id = approval.job_id.unwrap();
+    // Release the old binding, then trigger another collection before approval.
+    for text in ["replacement", "collect"] {
+        session
+            .save_named_value(AGENT, "baseline", NamedValueSource::Text(text.into()), true)
+            .await
+            .unwrap();
+    }
+    session
+        .reply_permission("approve", AGENT, &approval.request.id, true)
+        .unwrap();
+    let job = session.wait_job(AGENT, &id).await.unwrap();
+    assert_eq!(JobStatus::Completed, job.status, "{job:?}");
+    assert_eq!(
+        baseline.reference,
+        session.named_value(AGENT, "snapshot").unwrap().reference
+    );
+    session.close().await.unwrap();
+    wire_requests(route);
+}
+
+#[tokio::test]
+async fn denied_and_failed_lookups_release_quota_while_the_script_is_still_running() {
+    use kuku::{NamedValueSource, WorkspaceScriptActionStatus};
+
+    let server = MockServer::start_async().await;
+    let route = "/job-lookup-release";
+    let mut fixture = Fixture::new(&server, route, 20_000);
+    fixture.options.limits.output_retention_secs = 0;
+    fixture.options.limits.max_retained_output_bytes = 16 * 1024;
+    fixture.options.authorizer = Arc::new(OutputApproval);
+    let code = r#"
+        try { await tools.read_output({name:"baseline"}); } catch {}
+        try { await tools.search_output({name:"baseline",text:"x"}); } catch {}
+        await tools.write_file({path:"guarded.txt",content:"done"});
+    "#;
+    let (_start, _finish) = model_fixture(
+        &server,
+        route,
+        "run_js",
+        json!({"code":code,"background":true}),
+    )
+    .await;
+    let session = fixture.open().await;
+    let baseline = session
+        .save_named_value(
+            AGENT,
+            "baseline",
+            NamedValueSource::Text("x".repeat(6000)),
+            false,
+        )
+        .await
+        .unwrap();
+    // Keep the output registered and selectable, but fail the authorized file open.
+    let path = session
+        .events_path()
+        .parent()
+        .unwrap()
+        .join("outputs")
+        .join(format!("{}.output", baseline.reference.id));
+    let hidden = path.with_extension("hidden");
+    fs::rename(&path, &hidden).unwrap();
+    submit(&session);
+    wait_until(|| {
+        session.agent(AGENT).unwrap().status == AgentStatus::Idle
+            && !session.pending_approvals().is_empty()
+    })
+    .await;
+    let approval = session.pending_approvals().pop().unwrap();
+    assert_eq!("write_file", approval.request.tool);
+    let id = approval.job_id.unwrap();
+    fs::rename(hidden, path).unwrap();
+    // The third allocation fits only if the old 6000-byte value can be collected.
+    for name in ["baseline", "next"] {
+        session
+            .save_named_value(AGENT, name, NamedValueSource::Text("r".into()), true)
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        session.read_agent_output(AGENT, &baseline.reference.id, &OutputRead::default()),
+        Err(kuku::Error::OutputUnavailable(_))
+    ));
+    session
+        .reply_permission("approve", AGENT, &approval.request.id, true)
+        .unwrap();
+    let job = session.wait_job(AGENT, &id).await.unwrap();
+    assert_eq!(JobStatus::Completed, job.status, "{job:?}");
+    let data = job.result.unwrap().structured.unwrap();
+    let facts = WorkspaceScriptFacts::from_structured(&data).unwrap();
+    assert_eq!(
+        WorkspaceScriptActionStatus::Blocked,
+        facts.actions[0].status
+    );
+    assert_eq!(WorkspaceScriptActionStatus::Error, facts.actions[1].status);
     session.close().await.unwrap();
     wire_requests(route);
 }
@@ -1504,6 +1697,153 @@ impl ToolAuthorizer for DeferredWrite {
             },
         )
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_capture_keeps_command_exit_in_job_delivery_and_interrupted_replay() {
+    check_failed_capture_delivery("/job-capture-failure", None, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn short_job_preview_preserves_command_exit_after_capture_failure_and_restart() {
+    check_failed_capture_delivery("/job-capture-short", Some(256), false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn short_job_preview_keeps_prior_command_when_a_later_capture_fails() {
+    check_failed_capture_delivery("/job-capture-prior", Some(416), true).await;
+}
+
+#[cfg(unix)]
+async fn check_failed_capture_delivery(route: &str, budget: Option<usize>, prior_command: bool) {
+    let server = MockServer::start_async().await;
+    let mut fixture = Fixture::new(&server, route, 20_000);
+    if let Some(limit) = budget {
+        fixture.options.limits.max_input_bytes = limit;
+    }
+    fs::write(
+        fixture.workspace.join(GATE_FILE),
+        GATE_SCRIPT.replace("exit 7", "exit 0"),
+    )
+    .unwrap();
+    let prior = if prior_command {
+        r#"await tools.run_command({program:"sh",args:["-c","printf x >> sentinel"]});"#
+    } else {
+        ""
+    };
+    let code = format!("{prior}await tools.run_command({});", command_args(false));
+    let (_start, _finish) = model_fixture(
+        &server,
+        route,
+        "run_js",
+        json!({"code":code, "background":true}),
+    )
+    .await;
+    let session = fixture.open().await;
+    let mut observer = session.observe(0);
+    submit(&session);
+    let (_, published) = first_result(&mut observer).await;
+    let id = job_id(&published);
+    wait_until(|| {
+        session.agent(AGENT).unwrap().status == AgentStatus::Idle
+            && fixture.workspace.join("attempts.txt").is_file()
+    })
+    .await;
+    // Keep the open file writable but make the final directory sync fail after exit.
+    let dir = session.events_path().parent().unwrap();
+    fs::rename(dir.join("outputs"), dir.join("retired")).unwrap();
+    fixture.release();
+    let finished = committed(&mut observer, |event| job_completed_event(event, id)).await;
+    let check = |session: &Session, status| {
+        let job = session.job(AGENT, id).unwrap();
+        assert_eq!(job.status, status);
+        let result = job.result.unwrap();
+        assert!(result.output_persistence_failed);
+        let facts =
+            WorkspaceScriptFacts::from_structured(result.structured.as_ref().unwrap()).unwrap();
+        assert_eq!(facts.actions.len(), 1 + usize::from(prior_command));
+        let delivery = assert_one_completion(session, id);
+        if let Some(limit) = budget {
+            assert!(result.truncated);
+            assert!(delivery.len() <= limit, "{delivery}");
+            assert!(delivery.contains("Job preview truncated."), "{delivery}");
+            if status == JobStatus::Interrupted {
+                assert!(delivery.contains("Cleanup unconfirmed."), "{delivery}");
+            }
+        }
+        let rows: Vec<Value> = delivery
+            .lines()
+            .filter(|line| line.starts_with('{'))
+            .map(|line| serde_json::from_str(line).expect("whole command receipt"))
+            .collect();
+        assert_eq!(rows.len(), facts.actions.len(), "{delivery}");
+        if prior_command {
+            assert_eq!(
+                rows[0],
+                json!({"action":"action_1","tool":"run_command","program":"sh",
+                    "termination":"exited","exit_code":0})
+            );
+        }
+        let action = facts.actions.last().unwrap();
+        let row = rows.last().unwrap();
+        assert_eq!(
+            if prior_command {
+                "action_2"
+            } else {
+                "action_1"
+            },
+            row["action"]
+        );
+        assert_eq!("run_command", row["tool"]);
+        for evidence in [&action.result, row] {
+            assert_eq!("sh", evidence["program"]);
+            assert_eq!(true, evidence["started"]);
+            assert_eq!("exited", evidence["termination"]);
+            assert_eq!(0, evidence["exit_code"]);
+            assert_eq!(true, evidence["output_persistence_failed"]);
+            assert!(evidence.get("output_ref").is_none());
+        }
+    };
+    check(&session, JobStatus::Failed);
+    // Simulate interruption between the durable workspace.action and Job settlement.
+    let destination = tempfile::tempdir().unwrap();
+    let mut options = fixture.options.clone();
+    options.data_dir = destination.path().to_owned();
+    options.session_id = Some(session.id().to_owned());
+    let journal =
+        kuku::session::session_events_path(&options.data_dir, &fixture.workspace, session.id())
+            .unwrap();
+    let mut writer = kuku::event::EventStore::open(journal).unwrap();
+    for event in session
+        .events(0, 256)
+        .unwrap()
+        .into_iter()
+        .take_while(|event| event.id < finished.id)
+    {
+        assert_eq!(event.id, writer.append(event.payload).unwrap().id);
+    }
+    drop(writer);
+    session.close().await.unwrap();
+    let restored = Session::open(options).await.unwrap();
+    check(&restored, JobStatus::Interrupted);
+    restored.close().await.unwrap();
+    if prior_command {
+        assert_eq!(
+            fs::read_to_string(fixture.workspace.join("sentinel")).unwrap(),
+            "x"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.workspace.join("attempts.txt")).unwrap(),
+            "started\n"
+        );
+        assert_eq!(fixture.authorizer.0.lock().unwrap().len(), 2);
+    } else {
+        fixture.assert_launch();
+    }
+    wire_requests(route);
 }
 
 #[tokio::test]

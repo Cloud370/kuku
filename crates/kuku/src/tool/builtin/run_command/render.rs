@@ -63,14 +63,11 @@ pub(super) fn render_command_result(
         "{observed}, stdout {} lines, stderr {} lines",
         metadata.stdout_lines, metadata.stderr_lines
     );
-    let termination = if outcome.cancelled {
-        CommandTermination::Cancelled
-    } else if outcome.timed_out {
-        CommandTermination::TimedOut
-    } else if let Some((termination, _)) = &outcome.start_error {
-        *termination
-    } else {
-        CommandTermination::Exited
+    let Some(termination) = outcome.termination() else {
+        return outcome.annotate_failure(
+            request,
+            super::cleanup_error(std::io::Error::other("command exit was not observed")),
+        );
     };
     if termination == CommandTermination::ProgramMissing {
         summary.push_str(". ");
@@ -715,11 +712,11 @@ fn outcome_summary(request: &CommandRequest, outcome: &CommandOutcome, duration_
 fn output_read_error(error: std::io::Error, facts: &CommandExecutionFacts) -> ToolResultEnvelope {
     super::annotate_command_failure(
         output_error("read", error, facts.cleanup_incomplete),
+        &facts.invocation.program,
         facts.started,
+        Some(facts.termination),
         facts.exit_code,
         facts.signal,
-        facts.cancelled,
-        facts.timed_out,
     )
 }
 

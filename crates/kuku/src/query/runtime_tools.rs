@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::context::ToolSchema;
 use crate::event::EventPayload;
 use crate::permission::{ActionAuthorization, DispatchAccess, ToolAuthorization, authorize_action};
-use crate::session::runtime::{AskUser, JobControl};
+use crate::session::runtime::{AskUser, JobControl, ScriptOutputPin};
 use crate::tool::builtin::common::{changed_workspace_target, prepare_file_target};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Error, Result};
@@ -114,8 +114,8 @@ pub(super) async fn advance(
             home: &pending.kuku_home,
             view: View::Model,
         };
-        let workspace = match action.prepare(&definition, &mut queued.tool_call.args) {
-            Ok(workspace) => workspace,
+        let (workspace, _) = match action.prepare(&definition, &mut queued.tool_call.args) {
+            Ok(prepared) => prepared,
             Err(result) => return finish_inline(pending, queued, result),
         };
         let prepared = match prepare_session_call(pending, &mut queued, workspace).await {
@@ -753,7 +753,7 @@ impl ActionContext<'_> {
         &self,
         definition: &ToolDefinition,
         args: &mut serde_json::Value,
-    ) -> std::result::Result<PathBuf, ToolResultEnvelope> {
+    ) -> std::result::Result<(PathBuf, Option<ScriptOutputPin>), ToolResultEnvelope> {
         use crate::tool::run_js::file_stream;
 
         let invalid =
@@ -771,25 +771,26 @@ impl ActionContext<'_> {
                     .remove("stream");
             }
         }
-        match name {
+        let pin = match name {
             "run_command" => {
                 return crate::tool::builtin::run_command::prepare_command_args(
                     args,
                     self.workspace,
                     definition,
-                );
+                )
+                .map(|workspace| (workspace, None));
             }
             "read_output" | "search_output" => {
-                output::prepare(self.session, self.agent, self.turn, name, args, self.view)
-                    .map_err(invalid)?;
+                output::prepare(self, name, args).map_err(invalid)?
             }
-            "save_value" => {
-                values::prepare_save(self.session, self.agent, self.turn, args).map_err(invalid)?;
+            "save_value" => values::prepare_save(self, args).map_err(invalid)?,
+            _ if adapter.is_none() => {
+                prepare_file_target(name, args, self.workspace, self.home)?;
+                None
             }
-            _ if adapter.is_none() => prepare_file_target(name, args, self.workspace, self.home)?,
-            _ => {}
-        }
-        Ok(self.workspace.to_owned())
+            _ => None,
+        };
+        Ok((self.workspace.to_owned(), pin))
     }
 }
 

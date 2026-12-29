@@ -9,7 +9,7 @@ use crate::execution::{
 use crate::tool::builtin::run_command::output::validate_output_id;
 
 use super::directories::{ScriptDirectories, file_access};
-use super::host::{bound_action_facts, bounded_json, cap_str};
+use super::host::{bound_action_facts, bounded_json};
 use super::{
     MAX_SCRIPT_ACTIONS, ScriptOperation, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus,
     WorkspaceScriptFacts, WorkspaceScriptResultKind,
@@ -17,7 +17,6 @@ use super::{
 
 const MAX_RECOVERY_ROWS: usize = 4;
 const MAX_RECOVERY_ROW_BYTES: usize = 1024;
-const MAX_PROGRAM_LABEL_BYTES: usize = 128;
 
 impl WorkspaceScriptFacts {
     pub(crate) fn recovered(
@@ -190,24 +189,140 @@ fn recovery_row(
     Some(row)
 }
 
+/// Prefer the observed process outcome over generic diagnostics in a short Job
+/// preview. Only the host action list can attest to execution inside a script.
+pub(crate) fn command_failure_evidence(tool: &str, data: &Value, budget: usize) -> Option<String> {
+    use WorkspaceScriptActionStatus::{Blocked, Error, Unknown};
+
+    if tool == "run_command" && data["kind"] == "error" {
+        return compact_failure(None, data, budget);
+    }
+    if tool != "run_js" || data["kind"] != "workspace_script_result" {
+        return None;
+    }
+    let actions = data["actions"].as_array()?;
+    let mut remaining = budget.min(MAX_RECOVERY_ROW_BYTES);
+    let mut rows = Vec::new();
+    // Reserve space for the most recent persistence failure. Every additional
+    // receipt must fit in full, including its separator, in the same preview.
+    for failure in [true, false] {
+        if !failure && rows.is_empty() {
+            return None;
+        }
+        for (index, action) in actions.iter().enumerate().rev() {
+            if rows.len() == MAX_RECOVERY_ROWS || remaining <= 1 {
+                break;
+            }
+            let facts = &action["result"];
+            if action["tool"] != "run_command"
+                || (facts["output_persistence_failed"] == true) != failure
+                || facts["outcome_unknown"] == true
+            {
+                continue;
+            }
+            let (Some(id), Ok(status)) = (
+                action["id"].as_str(),
+                WorkspaceScriptActionStatus::deserialize(&action["status"]),
+            ) else {
+                continue;
+            };
+            if matches!(status, Blocked | Unknown) || (failure && status != Error) {
+                continue;
+            }
+            let line = if rows.is_empty() {
+                compact_failure(Some(id), facts, remaining)
+            } else {
+                recovery_row(id, &ScriptOperation::RunCommand, status, facts)
+                    .and_then(|row| bounded_json(&row, remaining - 1).ok())
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+            };
+            if let Some(line) = line {
+                remaining -= line.len() + usize::from(!rows.is_empty());
+                rows.push((index, line));
+            }
+        }
+    }
+    rows.sort_unstable_by_key(|(index, _)| *index);
+    Some(
+        rows.into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn compact_failure(action: Option<&str>, facts: &Value, budget: usize) -> Option<String> {
+    if facts["output_persistence_failed"] != true || facts["outcome_unknown"] == true {
+        return None;
+    }
+    facts["started"].as_bool()?;
+    let mut row = Value::Null;
+    add_command(&mut row, facts)?;
+    if let Some(id) = action {
+        row["action"] = id.into();
+        row["tool"] = "run_command".into();
+    }
+    // Keep each fact whole even when the escaped program label alone is too long.
+    for field in ["program", "tool"] {
+        if let Ok(bytes) = bounded_json(&row, budget) {
+            return String::from_utf8(bytes).ok();
+        }
+        row.as_object_mut()?.remove(field);
+    }
+    if let Ok(bytes) = bounded_json(&row, budget) {
+        return String::from_utf8(bytes).ok();
+    }
+    let mut line = action.unwrap_or_default().to_owned();
+    let prefix = line.len();
+    // An observed exit code or signal is more specific than the start flag.
+    for field in ["exit_code", "signal", "started", "termination"] {
+        if let Some(value) = row.get(field) {
+            let separator = if line.is_empty() { "" } else { " " };
+            let fact = format!("{separator}{field}={value}");
+            if line.len() + fact.len() <= budget {
+                line.push_str(&fact);
+            }
+        }
+    }
+    if line.len() == prefix {
+        return None;
+    }
+    let failure = " output save failed";
+    if line.len() + failure.len() <= budget {
+        line.push_str(failure);
+    }
+    Some(line)
+}
+
 fn add_command(row: &mut Value, facts: &Value) -> Option<()> {
     let details = WorkspaceActionDetails::deserialize(facts).ok()?;
-    let termination = details.termination?;
-    match termination {
-        CommandTermination::Exited
-        | CommandTermination::ProgramMissing
-        | CommandTermination::StartFailed => {}
-        CommandTermination::TimedOut | CommandTermination::Cancelled
-            if details.started == Some(true) => {}
-        CommandTermination::TimedOut | CommandTermination::Cancelled => return None,
+    if matches!(
+        details.termination,
+        Some(CommandTermination::TimedOut | CommandTermination::Cancelled) | None
+    ) && details.started != Some(true)
+    {
+        return None;
     }
-    row["termination"] = json!(termination);
+    if let Some(termination) = details.termination {
+        row["termination"] = json!(termination);
+    }
+    if details.output_persistence_failed == Some(true) {
+        row["output_persistence_failed"] = true.into();
+    }
+    if details.cleanup_incomplete == Some(true) {
+        row["cleanup_incomplete"] = true.into();
+    }
+    if (details.termination.is_none() || details.output_persistence_failed == Some(true))
+        && let Some(started) = details.started
+    {
+        row["started"] = started.into();
+    }
     if let Some(program) = command_program(facts) {
         row["program"] = json!(program);
     }
     if matches!(
-        termination,
-        CommandTermination::ProgramMissing | CommandTermination::StartFailed
+        details.termination,
+        Some(CommandTermination::ProgramMissing | CommandTermination::StartFailed)
     ) {
         row["started"] = json!(false);
         return Some(());
@@ -234,7 +349,7 @@ pub(super) fn command_program(facts: &Value) -> Option<&str> {
     let program = facts["program"]
         .as_str()
         .or_else(|| facts["invocation"]["program"].as_str())?;
-    Some(cap_str(program, MAX_PROGRAM_LABEL_BYTES)).filter(|program| !program.is_empty())
+    Some(crate::execution::command_program_label(program)).filter(|program| !program.is_empty())
 }
 
 /// Keep the same bounded process observations in compact actions and durable receipts.
@@ -314,6 +429,84 @@ mod tests {
             recovered.into_structured(directories).unwrap()["instruction_dirs"],
             json!({"workspace_hash":crate::execution::InstructionDirs::workspace_hash(&root),"writes":["changed",directory],"reads":[],"omitted":false})
         );
+    }
+
+    #[test]
+    fn short_job_evidence_only_uses_confirmed_command_facts() {
+        use super::command_failure_evidence;
+
+        let command = json!({
+            "kind":"error", "program":"长".repeat(80), "started":true,
+            "termination":"exited", "exit_code":0, "output_persistence_failed":true
+        });
+        let direct = command_failure_evidence("run_command", &command, 100).unwrap();
+        let row: Value = serde_json::from_str(&direct).unwrap();
+        assert!(direct.len() <= 100);
+        assert_eq!(row["exit_code"], 0);
+        assert_eq!(row["output_persistence_failed"], true);
+        assert!(row.get("program").is_none());
+        let mut script = json!({
+            "kind":"workspace_script_result", "value":command,
+            "actions":[
+                {"id":"action_1","tool":"run_command","status":"unknown","result":command},
+                {"id":"action_2","tool":"remote","status":"error","result":command}
+            ]
+        });
+        assert!(command_failure_evidence("run_js", &script, 256).is_none());
+        script["actions"][0]["status"] = "error".into();
+        let short = command_failure_evidence("run_js", &script, 64).unwrap();
+        assert!(short.len() <= 64 && short.contains("action_1") && short.contains("exit_code=0"));
+        assert_eq!(
+            command_failure_evidence("run_js", &script, 20).as_deref(),
+            Some("action_1 exit_code=0")
+        );
+        assert!(command_failure_evidence("run_js", &script, 1).is_none());
+        script["actions"][0]["result"] = json!({"started":true, "output_persistence_failed":true});
+        let observed = command_failure_evidence("run_js", &script, 256).unwrap();
+        let row: Value = serde_json::from_str(&observed).unwrap();
+        assert_eq!(row["started"], true);
+        assert!(row.get("termination").is_none());
+        assert!(row.get("exit_code").is_none());
+        assert!(row.get("signal").is_none());
+    }
+
+    #[test]
+    fn short_job_evidence_reserves_the_failure_before_fitting_other_whole_receipts() {
+        use super::command_failure_evidence;
+
+        let observed = json!({"program":"sh","started":true,"termination":"exited","exit_code":0});
+        let mut failed = observed.clone();
+        failed["output_persistence_failed"] = true.into();
+        let mut large = observed.clone();
+        large["program"] = "长".repeat(40).into();
+        let mut uncertain = observed.clone();
+        uncertain["outcome_unknown"] = true.into();
+        let script = json!({
+            "kind":"workspace_script_result",
+            "actions":[
+                {"id":"action_1","tool":"run_command","status":"ok","result":observed},
+                {"id":"action_2","tool":"run_command","status":"error","result":failed},
+                {"id":"action_3","tool":"run_command","status":"ok","result":large},
+                {"id":"action_4","tool":"run_command","status":"unknown","result":observed},
+                {"id":"action_5","tool":"run_command","status":"ok","result":uncertain},
+                {"id":"action_6","tool":"run_command","status":"blocked","result":observed},
+                {"id":"action_7","tool":"remote","status":"ok","result":observed}
+            ]
+        });
+        let first = json!({"action":"action_1","tool":"run_command","program":"sh",
+            "termination":"exited","exit_code":0});
+        failed["action"] = "action_2".into();
+        failed["tool"] = "run_command".into();
+        let exact = first.to_string().len() + 1 + failed.to_string().len();
+        let lines = |budget| {
+            let text = command_failure_evidence("run_js", &script, budget).unwrap();
+            assert!(text.len() <= budget);
+            text.lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines(exact - 1), [failed.clone()]);
+        assert_eq!(lines(exact), [first, failed]);
     }
 
     #[test]

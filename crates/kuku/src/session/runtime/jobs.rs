@@ -712,11 +712,12 @@ impl Session {
                 stop_source: Some(crate::StopSource::Unknown),
                 status: "interrupted".into(),
                 summary: summary.into(),
-                structured: scripts.take_job_result(&job, &mut evidence)?,
+                structured: None,
                 truncated: false,
                 output_persistence_failed: false,
                 cleanup_incomplete: true,
             };
+            scripts.recover_job(&job, &mut result, &mut evidence)?;
             let delivery = self.job_delivery(
                 &job,
                 JobStatus::Interrupted,
@@ -931,7 +932,27 @@ impl Session {
         if text.len() > limit {
             result.truncated = true;
             let suffix = bounded("\n\nJob preview truncated.", limit);
-            text.truncate(text.floor_char_boundary(limit - suffix.len()));
+            let budget = limit - suffix.len();
+            text.truncate(text.floor_char_boundary(budget));
+            if result.output_persistence_failed
+                && let Some(data) = &result.structured
+            {
+                let mut header = format!("Job {} ({}): {status:?}.", job.id, job.tool);
+                if let Some(source) = result.stop_source {
+                    header.push_str(&format!("\nStop source: {}.", source.as_str()));
+                }
+                if result.cleanup_incomplete {
+                    header.push_str("\nCleanup unconfirmed.");
+                }
+                if let Some(rows) = crate::tool::run_js::command_failure_evidence(
+                    &job.tool,
+                    data,
+                    budget.saturating_sub(header.len() + 1),
+                ) && !rows.lines().all(|row| text.lines().any(|line| line == row))
+                {
+                    text = format!("{header}\n{rows}");
+                }
+            }
             text.push_str(suffix);
         }
         Input {

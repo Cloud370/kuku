@@ -102,7 +102,7 @@ return "data" in reply ? reply.data : reply;
 
 第一次调用省略翻页参数，后续保持筛选条件和视图不变。每页可能少于 `limit`，最后一页也可能刚好读满。
 
-直接调用 `read_file`、`find_files`、`search_text` 或 `list_models` 翻页时，看文本末尾单独一行的 `<kuku_page>`。它会给出下一页的参数或说明已到末尾。带行号的内容里出现同名标签，仍是文件原文。扫描未完成时，先缩小搜索范围再下结论。
+直接调用 `read_file`、`find_files`、`search_text` 或 `list_models` 翻页时，看文本末尾单独一行的 `<kuku_page>`。它会给出下一页的参数或说明已到末尾。带行号的内容里出现同名标签，仍是文件原文。带引号的路径是 JSON 字符串。脚本直接使用结构化结果里的路径或游标。扫描未完成时，先缩小搜索范围再下结论。
 
 在 JSON 结果和 QuickJS 中，只要 `has_more` 为真，就把返回的值原样传入下一次调用。
 
@@ -141,7 +141,7 @@ return "data" in reply ? reply.data : reply;
 **按行读取。** `read_file({path: "app.log"})` 直接显示小文件全文。大文件默认用约 4 KiB 预览开头最多 80 行，有时还会另附末尾片段。
 
 - `read_file({path: "app.log", start_line: 41, limit: 20})` 读取第 41 至 60 行。指定其中任一参数即可使用较大的分页预算，默认 32 KiB，包含行号和提示。还有内容时，末尾会给出下一页的 `start_line`。如果首屏只能显示一行的开头，下一页会用更大的预算重读这一行。如果仍然放不下，结果会标明缺口，有后续行时从下一行继续。
-- 空文件显示 `[Empty file]`。起始行超过文件末尾时，会提示请求的行号和文件总行数。在脚本中，两种情况的 `raw_text` 都为空，也都没有下一页。
+- 空文件显示 `[Empty file]`。起始行超过文件末尾时，会提示请求的行号和文件总行数。在脚本中，两种情况的 `raw_text` 都为空，也都没有下一页。如果一页连首行都放不下，脚本会收到带行号的错误。单行不超过 128 KiB 时，可以改用 `tools.read_file({path, stream: true})` 配合 `.lines()`。
 - `read_file({path: "app.log", tail: 20})` 预览最后 20 行，不带行号或版本。省略 `start_line` 和 `limit`。
 - 如果当前 Agent 仍能看到同一版本中所需的原文，kuku 可以直接指出上次的读取记录（`cached: true`）。要再次显示原文，加上 `reread: true`。
 
@@ -155,6 +155,8 @@ return "data" in reply ? reply.data : reply;
 | 替换全部匹配 | `edit_file` 使用 `replace_all: true` 时，Agent 必须完整读过当前版本，或曾自行写入这个完整版本且写入已确认。 |
 | 新建或覆盖 | `write_file` 新建文件时会在工作区内补齐缺失的父目录。覆盖已有文件的条件与 `replace_all` 相同。只做过局部修改还不够。 |
 | 删除普通文件 | 提供 `expected_version`，或确保 Agent 已经看过或写入过这一版本的全文。对于二进制文件，用 `stat_file({path, version: true})` 获取并传入 `content_hash`。末级路径为符号链接时会拒绝删除。 |
+
+被截断的行或已淘汰的页面可能藏着另一处匹配。若无法排除这种情况，请提供更长且唯一的 `old_text`，或读完当前版本再重试。
 
 例如，`edit_file({path: "settings.toml", old_text: "retries = 2", new_text: "retries = 3"})` 会保留文件其他部分的改动。若文件任何位置发生变化都应停止修改，就把之前读取或确认写入时得到的版本传给 `expected_version`。可以使用返回的 `sha256:` 版本串或完整的 64 位十六进制摘要。编辑和覆盖时，这项附加检查不能代替上表的要求。
 
@@ -179,7 +181,7 @@ kuku 会在写入时再次校验版本。在 CRLF 文件中用 LF 文本匹配�
 - `cwd` 默认为 Agent 的工作区，也可指定绝对路径或工作区相对路径。在任何平台上，执行相对 `cwd` 的程序都用 `./` 开头。只给程序名时，服务通过自己的 `PATH` 查找。若本地服务尚未读到新的 `PATH`，可在它空闲时从更新后的环境运行 `kuku server restart`。
 - 命令继承执行它的 kuku 进程的环境。`args` 中的 `$HOME` 会原样传给程序。要临时设置变量，可以调用目标平台的解释器，例如 `{"program":"bash","args":["-c","RUST_LOG=debug cargo test"]}`。下一次调用仍从宿主继承环境。Windows 安装了 PowerShell 7 时，可以用 `{"program":"pwsh","args":["-NoProfile","-NonInteractive","-Command","$env:RUST_LOG='debug'; cargo test; exit $LASTEXITCODE"]}`。
 - 需要 shell 语法或运行脚本时，显式指定解释器，例如 `{"program":"sh","args":["./verify.sh"]}`。Windows 批处理文件也需要解释器，例如 `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`。
-- **检查 `termination`、`exit_code` 和 `capture_complete`。** 即便工具状态为 `ok`，程序退出码也可能非零。shell 返回自身的退出码，组合多项检查时要保留各项失败状态。仅凭 stderr 有输出无法断定命令失败。
+- **检查 `termination`、`exit_code` 和 `capture_complete`。** 即便工具状态为 `ok`，程序退出码也可能非零。shell 返回自身的退出码，组合多项检查时要保留各项失败状态。仅凭 stderr 有输出无法断定命令失败。保存输出失败时，先检查已记录的进程结果再决定是否重试。程序可能已经修改了文件。
 
 Agent 有 `read_output` 时，超过 2 KiB 或 40 行的命令输出会以预览和输出 ID 的形式返回。预览默认最多 8 KiB，包含输出引用。预览被截短时，原始输出仍可能完整。
 

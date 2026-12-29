@@ -9,7 +9,7 @@ use tokio::sync::{Notify, oneshot};
 use crate::adapter::RegisteredTool;
 use crate::event::EventPayload;
 use crate::permission::{ActionAuthorization, ToolAuthorization};
-use crate::session::runtime::ScriptOwner;
+use crate::session::runtime::{ScriptOutputPins, ScriptOwner};
 use crate::tool::builtin::common::{ExecutorObservation, changed_workspace_target};
 use crate::tool::builtin::run_command::ModelOutputAccess;
 use crate::tool::run_js::{
@@ -63,6 +63,7 @@ pub(super) fn spawn(
             execution_id,
         }),
         host_result_limit: limits.host_bytes / 2,
+        output_pins: ScriptOutputPins::default(),
         actions: WorkspaceActions {
             session,
             agent: pending.conversation.as_str().into(),
@@ -148,6 +149,7 @@ struct WorkspaceHost {
     owner: Arc<ScriptOwner>,
     actions: WorkspaceActions,
     host_result_limit: usize,
+    output_pins: ScriptOutputPins,
     methods: Vec<ToolDefinition>,
     registry: Arc<[ToolDefinition]>,
     home: PathBuf,
@@ -286,8 +288,8 @@ impl WorkspaceHost {
                 inline_bytes: self.host_result_limit,
             },
         };
-        let workspace = match context.prepare(definition, &mut args) {
-            Ok(workspace) => workspace,
+        let (workspace, output_pin) = match context.prepare(definition, &mut args) {
+            Ok(prepared) => prepared,
             Err(result) => return Ok(result),
         };
         let target = action_target(&call.op, &args)?;
@@ -419,6 +421,22 @@ impl WorkspaceHost {
                 file_io,
             )
             .await?;
+        // A successful save is now protected by its binding. Only successful
+        // reads need to retain their source for subsequent script pages.
+        if let Some(pin) = output_pin
+            && result.status == "ok"
+            && matches!(
+                call.op,
+                ScriptOperation::ReadOutput | ScriptOperation::SearchOutput
+            )
+        {
+            session.retain_script_read(
+                &self.actions.agent,
+                self.owner.turn,
+                &self.output_pins,
+                pin,
+            )?;
+        }
         if supplied_full_write {
             if let Some(observation) = ExecutorObservation::committed_write(&result) {
                 execution.stage_observation(&call.id, observation);

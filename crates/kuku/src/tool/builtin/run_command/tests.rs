@@ -56,6 +56,39 @@ fn read_marker_command() -> &'static str {
     "type cwd-marker.txt"
 }
 
+#[test]
+fn failed_capture_does_not_invent_an_exit_when_only_start_was_observed() {
+    let request = super::CommandRequest {
+        invocation: CommandInvocation {
+            program: "fixture".into(),
+            args: vec!["private".into()],
+        },
+        cwd: ".".into(),
+        timeout_seconds: None,
+    };
+    let outcome = super::CommandOutcome {
+        started: true,
+        cleanup_incomplete: true,
+        ..Default::default()
+    };
+    let result = outcome.annotate_failure(
+        &request,
+        super::output_error("capture", std::io::Error::other("failed"), true),
+    );
+    assert!(!result.model_content.contains("private"));
+    let mut actions = [serde_json::json!({
+        "id":"action_1", "tool":"run_command","status":"error","result":result.structured
+    })];
+    let rows = crate::tool::run_js::project_recovery_evidence(&mut actions).unwrap();
+    assert_eq!(
+        rows[0],
+        serde_json::json!({
+            "action":"action_1","tool":"run_command","program":"fixture","started":true,
+            "cleanup_incomplete":true,"output_persistence_failed":true
+        })
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn run_command_captures_stdout_from_workspace() {
     let dir = workspace();

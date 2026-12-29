@@ -35,7 +35,7 @@ pub(crate) use observe::ToolIoObserver;
 pub(crate) use questions::{AskUser, TextBoundary};
 pub(crate) use receipts::validate_agent_title;
 pub(crate) use record::task_preview;
-pub(crate) use retention::OutputReservation;
+pub(crate) use retention::{OutputReservation, ScriptOutputPin, ScriptOutputPins};
 pub use script_permissions::PendingApproval;
 pub(crate) use script_permissions::ScriptOwner;
 pub(crate) use selection::resolve_agent_model;

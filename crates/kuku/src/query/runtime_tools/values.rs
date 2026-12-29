@@ -1,7 +1,8 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::session::runtime::OutputSelector;
+use crate::query::adapters::View;
+use crate::session::runtime::{OutputSelector, ScriptOutputPin};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{
     Error, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValueSource, OutputReference, Result,
@@ -105,12 +106,24 @@ pub(crate) fn list(session: &Session, agent: &str, args: &Value) -> Result<ToolR
     ))
 }
 
-pub(crate) fn prepare_save(session: &Session, agent: &str, turn: u64, args: &Value) -> Result<()> {
+pub(super) fn prepare_save(
+    context: &super::ActionContext<'_>,
+    args: &Value,
+) -> Result<Option<ScriptOutputPin>> {
     let (_, source, _) = save_request(args)?;
     if let NamedValueSource::Output(id) = source {
-        session.pin_output_selectors(agent, turn, &[OutputSelector::Id(&id)])?;
+        let selector = OutputSelector::Id(&id);
+        if matches!(context.view, View::Script { .. }) {
+            return context
+                .session
+                .pin_script_output(context.agent, selector, true)
+                .map(Some);
+        }
+        context
+            .session
+            .pin_output_selectors(context.agent, context.turn, &[selector])?;
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn prepare_handoff(

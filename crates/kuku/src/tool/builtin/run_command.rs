@@ -11,7 +11,7 @@ use tokio::process::Child;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Duration, Instant as TokioInstant, sleep_until, timeout};
 
-use crate::execution::CommandTermination;
+use crate::execution::{CommandTermination, command_program_label};
 use crate::tool::ToolResultEnvelope;
 
 use crate::util::ProcessTree;
@@ -300,11 +300,10 @@ pub(crate) async fn run_command_to(
     {
         Ok(result) => result,
         Err(error) => {
-            return outcome.annotate_failure(output_error(
-                "sync",
-                error,
-                outcome.cleanup_incomplete,
-            ));
+            return outcome.annotate_failure(
+                &request,
+                output_error("sync", error, outcome.cleanup_incomplete),
+            );
         }
     };
     let memory_bytes = output.memory_bytes;
@@ -436,38 +435,62 @@ async fn execute_command(
             if let Some(data) = result.structured.as_mut() {
                 data["cleanup_incomplete"] = serde_json::json!(outcome.cleanup_incomplete);
             }
-            Err(outcome.annotate_failure(result))
+            Err(outcome.annotate_failure(request, result))
         }
     }
 }
 
 impl CommandOutcome {
-    fn annotate_failure(&self, result: ToolResultEnvelope) -> ToolResultEnvelope {
+    fn termination(&self) -> Option<CommandTermination> {
+        if self.cancelled {
+            Some(CommandTermination::Cancelled)
+        } else if self.timed_out {
+            Some(CommandTermination::TimedOut)
+        } else if let Some((termination, _)) = &self.start_error {
+            Some(*termination)
+        } else {
+            self.exit_status.map(|_| CommandTermination::Exited)
+        }
+    }
+
+    fn annotate_failure(
+        &self,
+        request: &CommandRequest,
+        result: ToolResultEnvelope,
+    ) -> ToolResultEnvelope {
         annotate_command_failure(
             result,
+            &request.invocation.program,
             self.started,
+            self.termination(),
             self.exit_status.and_then(|status| status.code()),
             render::exit_signal(self.exit_status),
-            self.cancelled,
-            self.timed_out,
         )
     }
 }
 
 fn annotate_command_failure(
     mut result: ToolResultEnvelope,
+    program: &str,
     started: bool,
+    termination: Option<CommandTermination>,
     exit_code: Option<i32>,
     signal: Option<i32>,
-    cancelled: bool,
-    timed_out: bool,
 ) -> ToolResultEnvelope {
     if let Some(data) = result.structured.as_mut() {
+        data["program"] = command_program_label(program).into();
         data["started"] = serde_json::json!(started);
+        if let Some(termination) = termination {
+            data["termination"] = serde_json::json!(termination);
+        }
         data["exit_code"] = serde_json::json!(exit_code);
         data["signal"] = serde_json::json!(signal);
-        data["cancelled"] = serde_json::json!(cancelled);
-        data["timed_out"] = serde_json::json!(timed_out);
+        data["cancelled"] = (termination == Some(CommandTermination::Cancelled)).into();
+        data["timed_out"] = (termination == Some(CommandTermination::TimedOut)).into();
+        // A failed capture does not undo the process or acknowledge an output ID.
+        result
+            .model_content
+            .insert_str(0, &format!("Observed command facts\n{data}\n"));
     }
     result
 }
