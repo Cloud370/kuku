@@ -162,11 +162,11 @@ impl App {
         self.navigate_history(ReadingTarget::Rows(amount));
     }
 
-    pub(crate) fn navigate_history(&mut self, target: ReadingTarget) {
+    pub(crate) fn navigate_history(&mut self, mut target: ReadingTarget) {
         let (width, height) = self.transcript_area;
         let pane = self.pane_mut();
         pane.turn_jump = None;
-        let request = pane.transcript.navigate(target, width, height);
+        let request = pane.transcript.navigate(&mut target, width, height);
         let pane = self.pane();
         if !pane.transcript.browsing_edits() && pane.original_message().is_none() {
             if pane.transcript.is_reading() {

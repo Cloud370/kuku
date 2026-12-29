@@ -470,6 +470,17 @@ def reading_activity_history(client):
         terminal.request("resize", cols=140, rows=14)
         short = wait_for_resized_transcript(terminal, 14, ("Reading history", "8 tools", first_prompt))
 
+        # Reach the current boundary, then cross to the adjacent Turn at the
+        # very same mouse position. No wheel or keyboard event between clicks.
+        bottom = terminal.click_text(short, "↓ Turn 1")
+        end = terminal.expect(checkpoints[-1], also=("↓ Turn 1", "Reading history"))["screen"]
+        assert terminal.click_text(end, "↓ Turn 1") == bottom
+        latest = terminal.expect("Final file verified.", also=("↓ Turn 2", "Reading history"))["screen"]
+        top = terminal.click_text(latest, "↑ Turn 2")
+        start = terminal.expect(second_prompt, also=("↑ Turn 2", "Click for previous turn"))["screen"]
+        assert terminal.click_text(start, "↑ Turn 2") == top
+        short = terminal.expect(first_prompt, also=("↑ Turn 1", "Reading history", "8 tools"))["screen"]
+
         def scroll(previous, key):
             terminal.press(key)
             return eventually("the history viewport to scroll", lambda: screen if (

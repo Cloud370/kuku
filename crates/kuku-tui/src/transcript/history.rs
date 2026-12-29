@@ -2,7 +2,7 @@ use kuku_client::{ForwardHistoryPage, HistoryPage};
 
 use super::{
     Anchor, AnchorLine, Block, HISTORY_PAGE, HistoryRequest, MAX_RECORDS, Reading, Transcript,
-    Window,
+    TurnAction, TurnEdge, Window,
 };
 
 const MAX_READING_RECORDS: usize = MAX_RECORDS + 2 * HISTORY_PAGE;
@@ -130,11 +130,8 @@ pub(super) fn viewport(blocks: &[Block<'_>], start: usize, height: usize) -> Vie
         if top < bottom
             && let Some(turn) = block.turn
         {
-            view.edges[0].get_or_insert(super::TurnEdge {
-                turn,
-                bottom: false,
-            });
-            view.edges[1] = Some(super::TurnEdge { turn, bottom: true });
+            view.edges[0].get_or_insert(TurnEdge::new(turn, false));
+            view.edges[1] = Some(TurnEdge::new(turn, true));
         }
         visible = Some(index);
         if end >= bottom {
@@ -156,21 +153,95 @@ pub(super) fn viewport(blocks: &[Block<'_>], start: usize, height: usize) -> Vie
     view
 }
 
-impl super::TurnEdge {
-    // Resolve the target again after each page. The next page can extend the
-    // same Turn and can change the height of a group at the join.
-    pub(super) fn locate(self, blocks: &[Block<'_>], height: usize) -> Option<(usize, bool)> {
+struct Boundary {
+    row: usize,
+    adjacent: Option<u64>,
+    at_edge: bool,
+}
+
+impl TurnEdge {
+    pub(super) fn new(turn: u64, bottom: bool) -> Self {
+        Self {
+            turn,
+            bottom,
+            action: TurnAction::Boundary,
+        }
+    }
+
+    // A turn may span several pages. Resolve by record identity, never by
+    // adding or subtracting one from its id or its displayed number.
+    fn locate(self, blocks: &[Block<'_>], height: usize) -> Option<Boundary> {
         let matches = |block: &Block<'_>| block.turn == Some(self.turn) && block.height() > 0;
+        let visible = |block: &Block<'_>| block.height() > 0;
         if self.bottom {
             let end = blocks.iter().rposition(matches)? + 1;
-            let row = Block::row_count(&blocks[..end]).saturating_sub(height);
-            Some((row, blocks[end..].iter().all(|block| block.height() == 0)))
+            let rest = &blocks[end..];
+            Some(Boundary {
+                row: Block::row_count(&blocks[..end]).saturating_sub(height),
+                adjacent: rest.iter().filter(|b| visible(b)).find_map(|b| b.turn),
+                at_edge: !rest.iter().any(visible),
+            })
         } else {
             let first = blocks.iter().position(matches)?;
-            let before = Block::row_count(&blocks[..first]);
+            let previous = &blocks[..first];
+            let before = Block::row_count(previous);
             let gap = blocks[first].gap == Some(super::window::BlockGap::Turn);
-            Some((before + usize::from(gap), before == 0))
+            Some(Boundary {
+                row: before + usize::from(gap),
+                adjacent: previous
+                    .iter()
+                    .rev()
+                    .filter(|b| visible(b))
+                    .find_map(|b| b.turn),
+                at_edge: before == 0,
+            })
         }
+    }
+
+    fn aligned(self, start: usize, row: usize) -> bool {
+        if self.bottom {
+            row <= start
+        } else {
+            row >= start
+        }
+    }
+
+    pub(super) fn label_action(
+        &mut self,
+        blocks: &[Block<'_>],
+        start: usize,
+        height: usize,
+        more: bool,
+    ) {
+        if let Some(boundary) = self.locate(blocks, height)
+            && self.aligned(start, boundary.row)
+        {
+            self.action = if boundary.adjacent.is_some() || (more && boundary.at_edge) {
+                TurnAction::Adjacent
+            } else {
+                TurnAction::Limit
+            };
+        }
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        blocks: &[Block<'_>],
+        start: usize,
+        height: usize,
+    ) -> Option<(usize, bool)> {
+        let mut boundary = self.locate(blocks, height)?;
+        if self.action == TurnAction::Adjacent {
+            if !self.aligned(start, boundary.row) {
+                // The page extended this Turn. Finish it before moving on.
+                self.action = TurnAction::Boundary;
+            } else if let Some(turn) = boundary.adjacent {
+                // Further page loads must finish this exact destination.
+                *self = Self::new(turn, self.bottom);
+                boundary = self.locate(blocks, height)?;
+            }
+        }
+        Some((boundary.row, boundary.at_edge))
     }
 }
 

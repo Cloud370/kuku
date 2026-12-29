@@ -233,6 +233,28 @@ fn clicking_the_top_and_bottom_turns_moves_to_their_own_boundaries() {
             );
             assert_eq!(app.pane().draft.text(), "pending draft");
         }
+        // No wheel input between clicks. The lower row goes to the next
+        // end, then the upper row walks backward through all three starts.
+        let mut positions = [None; 2];
+        for (edge, expected) in [
+            (1, "Reply 3 row 22"),
+            (0, "Task 3"),
+            (0, "Task 2"),
+            (0, "Task 1"),
+        ] {
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let (area, _) = app.text_selection.turn_hits[edge].unwrap();
+            let point = *positions[edge].get_or_insert((area.x, area.y));
+            assert_eq!(point, (area.x, area.y));
+            click(&mut app, terminal.backend().buffer(), point);
+            let painted = screen(&mut app, width, 25);
+            assert!(painted.contains(expected), "{painted}");
+            assert_eq!(app.pane().draft.text(), "pending draft");
+            if edge == 1 {
+                assert!(app.text_selection.turn_hits[1].is_none());
+            }
+        }
+        assert!(app.text_selection.turn_hits[0].is_none());
         app.jump_latest();
         screen(&mut app, width, 25);
         assert_eq!(app.text_selection.turn_hits, [None; 2]);
@@ -274,10 +296,16 @@ fn a_turn_jump_follows_pages_in_both_directions_until_the_next_turn() {
     screen(&mut app, 90, 26);
     app.scroll(-34);
     let mut terminal = Terminal::new(TestBackend::new(90, 26)).unwrap();
-    for (edge, expected) in [(0, "Step #11."), (1, "Step #229.")] {
+    for (edge, turn, expected, paged) in [
+        (0, 2, "Step #11.", true),
+        (0, 2, "Step #1.", false),
+        (1, 1, "Step #10.", false),
+        (1, 1, "Step #229.", true),
+        (1, 2, "Step #240.", false),
+    ] {
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let (area, target) = app.text_selection.turn_hits[edge].unwrap();
-        assert_eq!(target.turn, 2);
+        assert_eq!(target.turn, turn);
         click(&mut app, terminal.backend().buffer(), (area.x, area.y));
         let mut pages = 0;
         while let Some(Job::History(selection, request)) = app.effects.pop() {
@@ -298,12 +326,14 @@ fn a_turn_jump_follows_pages_in_both_directions_until_the_next_turn() {
         }
         let text = screen(&mut app, 90, 26);
         assert!(
-            pages >= 2 && text.contains(expected),
+            (!paged || pages >= 2) && text.contains(expected),
             "pages={pages}: {text}"
         );
-        assert!(
-            !text.contains("Step #10.") && !text.contains("Step #230."),
-            "{text}"
-        );
+        if paged {
+            assert!(
+                !text.contains("Step #10.") && !text.contains("Step #230."),
+                "{text}"
+            );
+        }
     }
 }

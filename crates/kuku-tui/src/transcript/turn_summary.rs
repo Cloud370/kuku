@@ -29,15 +29,21 @@ impl Transcript {
                 .rev()
                 .find_map(|record| record.turn)?
         };
-        Some(self.turn_label(TurnEdge { turn, bottom: true }, width, true))
+        Some(self.turn_label(TurnEdge::new(turn, true), width, true))
     }
 
     pub(crate) fn turn_label(&self, edge: TurnEdge, width: usize, metrics: bool) -> Line<'static> {
         let t = ui();
-        let (arrow, action, short) = if edge.bottom {
-            ("↓ ", t.history_turn_end(), t.history_end())
-        } else {
-            ("↑ ", t.history_turn_start(), t.history_start())
+        use super::TurnAction;
+        let (arrow, action, short) = match (edge.bottom, edge.action) {
+            (false, TurnAction::Boundary) => ("↑ ", t.history_turn_start(), t.history_start()),
+            (true, TurnAction::Boundary) => ("↓ ", t.history_turn_end(), t.history_end()),
+            (false, TurnAction::Adjacent) => {
+                ("↑ ", t.history_turn_previous(), t.history_previous_short())
+            }
+            (true, TurnAction::Adjacent) => ("↓ ", t.history_turn_next(), t.history_next_short()),
+            (false, TurnAction::Limit) => ("↑ ", t.history_first(), t.history_first()),
+            (true, TurnAction::Limit) => ("↓ ", t.history_last(), t.history_last()),
         };
         let window = self
             .reading
@@ -85,7 +91,10 @@ impl Transcript {
             short
         };
         line.push_span("  ");
-        line.push_span(Span::styled(hint, Style::new().fg(ACCENT)));
+        line.push_span(Span::styled(
+            hint,
+            Style::new().fg(if edge.clickable() { ACCENT } else { MUTED }),
+        ));
         if needed > 0 {
             line.push_span("   ");
             line.extend(stats.spans);

@@ -413,12 +413,12 @@ impl Transcript {
         width: usize,
         height: usize,
     ) -> Option<HistoryRequest> {
-        self.navigate(ReadingTarget::Rows(amount), width, height)
+        self.navigate(&mut ReadingTarget::Rows(amount), width, height)
     }
 
     pub(crate) fn navigate(
         &mut self,
-        target: ReadingTarget,
+        target: &mut ReadingTarget,
         width: usize,
         height: usize,
     ) -> Option<HistoryRequest> {
@@ -435,7 +435,7 @@ impl Transcript {
             notes: self.notes.as_ref(),
         };
         if self.reading.is_none() {
-            if !matches!(target, ReadingTarget::Rows(amount) if amount <= 0)
+            if !matches!(*target, ReadingTarget::Rows(amount) if amount <= 0)
                 || (self.recent.records.is_empty() && self.recent.rewind_groups.is_empty())
             {
                 return None;
@@ -467,12 +467,12 @@ impl Transcript {
         let bottom = Block::row_count(&blocks).saturating_sub(height);
         let (next, older, at_edge) = match target {
             ReadingTarget::Rows(amount) => (
-                start.saturating_add_signed(amount).min(bottom.max(start)),
-                amount < 0,
+                start.saturating_add_signed(*amount).min(bottom.max(start)),
+                *amount < 0,
                 true,
             ),
             ReadingTarget::Turn(edge) => {
-                let (row, at_edge) = edge.locate(&blocks, height)?;
+                let (row, at_edge) = edge.resolve(&blocks, start, height)?;
                 (row, !edge.bottom, at_edge)
             }
         };
@@ -501,7 +501,10 @@ impl Transcript {
                     return Some(HistoryRequest::Newer(after));
                 }
             }
-            if next >= bottom && self.rewind_view.is_none() {
+            if next >= bottom
+                && self.rewind_view.is_none()
+                && matches!(target, ReadingTarget::Rows(_))
+            {
                 self.show_latest();
             }
         }
@@ -513,6 +516,20 @@ impl Transcript {
 pub(crate) struct TurnEdge {
     pub(crate) turn: u64,
     bottom: bool,
+    action: TurnAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnAction {
+    Boundary,
+    Adjacent,
+    Limit,
+}
+
+impl TurnEdge {
+    pub(crate) fn clickable(self) -> bool {
+        self.action != TurnAction::Limit
+    }
 }
 
 #[derive(Clone, Copy)]

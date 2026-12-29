@@ -412,7 +412,7 @@ fn render_workspace(
     {
         // Keep the return-to-latest control independent of the end-of-turn jump.
         let hit = Rect::new(dock_area.x, dock_area.y, reading_area.x - dock_area.x, 1);
-        app.text_selection.turn_hits[1] = Some((hit, edge));
+        app.text_selection.turn_hits[1] = edge.clickable().then_some((hit, edge));
         frame.render_widget(Paragraph::new(line), stats_area);
     }
     if let Some(line) = reading {
@@ -722,7 +722,7 @@ fn render_transcript(
                 .transcript
                 .turn_label(edge, usize::from(composer_content.width), false);
         let inner = Rect::new(composer_content.x, turn_row.y, composer_content.width, 1);
-        app.text_selection.turn_hits[0] = Some((turn_row, edge));
+        app.text_selection.turn_hits[0] = edge.clickable().then_some((turn_row, edge));
         frame.render_widget(Block::new().style(panel()), turn_row);
         frame.render_widget(Paragraph::new(line), inner);
     }
