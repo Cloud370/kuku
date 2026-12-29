@@ -139,6 +139,7 @@ pub(crate) enum Job {
     Discard(Command),
     Pending,
     Model(AgentConfig, u64),
+    CheckRememberedModel(u64, String),
     StartupSkills(u64),
     Output(Selection, u64, String, u64, usize),
     PrepareRestart(u64),
@@ -172,7 +173,8 @@ pub(crate) enum Update {
     ModelEditorOpened(u64, Result<Box<crate::setup::ModelEditor>, String>),
     ModelEditorSaved(u64, Box<crate::setup::ModelEditor>, Result<bool, String>),
     ModelSettingSaved(kuku::config::ModelRef, Result<bool, String>),
-    ModelPreferenceSaved(Result<(), String>),
+    ModelService(String),
+    ModelPreferenceSaved(crate::config::ModelSave),
     PreparedCredentialRepair(u64, Selection, Result<PreparedCredentialRepair, String>),
     SavedCredentialRepair(u64, Selection, Result<CredentialRepairApplied, String>),
     Connected {
@@ -243,6 +245,7 @@ pub(crate) enum Update {
     Discarded(String, Result<(), Error>),
     Pending(Result<Vec<Command>, Error>),
     DefaultModel(u64, Result<ModelSelection, Error>),
+    RememberedModelChecked(u64, String, Result<ModelCatalog, Error>),
     StartupSkills(u64, Result<Vec<String>, Error>),
     Output(Selection, u64, Result<OutputChunk, Error>),
     RestartPrepared(u64, Result<kuku_client::local::ServiceIdentity, Error>),
@@ -256,6 +259,7 @@ pub(crate) enum Restarted {
 }
 
 enum Message {
+    ModelService(String, Option<PathBuf>),
     Connection(Box<Result<Connection, Error>>),
     View(Box<Update>),
 }
@@ -264,6 +268,7 @@ pub(crate) struct Jobs {
     options: ConnectionOptions,
     build: BuildPolicy<'static>,
     connection: Option<Connection>,
+    model_service: Option<String>,
     tasks: JoinSet<()>,
     connector: Option<AbortHandle>,
     observer: Option<AbortHandle>,
@@ -281,6 +286,7 @@ impl Jobs {
             options,
             build: BuildPolicy::Start(build),
             connection: None,
+            model_service: None,
             tasks: JoinSet::new(),
             connector: None,
             observer: None,
@@ -355,12 +361,13 @@ impl Jobs {
             }
             Job::SaveModelPreference(change) => {
                 let options = self.options.clone();
+                let service = self.model_service.clone().expect("bound model service");
                 self.spawn(async move {
                     let result = crate::i18n::blocking(move || {
-                        crate::config::save_model_preference(&options, &change)
+                        crate::config::save_model_preference(&options, &service, &change)
                     })
                     .await
-                    .unwrap_or_else(|error| Err(error.to_string()));
+                    .unwrap_or_else(|error| Err((None, error.to_string())));
                     Update::ModelPreferenceSaved(result)
                 });
             }
@@ -656,6 +663,13 @@ impl Jobs {
 
     fn apply(&mut self, message: Message) -> Update {
         match message {
+            Message::ModelService(service, config) => {
+                // Pin the authenticated file before the next onboarding check
+                // or managed launch, even if the original service has stopped.
+                self.options.config = config;
+                self.model_service = Some(service.clone());
+                Update::ModelService(service)
+            }
             Message::Connection(result) => match *result {
                 Ok(connection) => {
                     self.build = self.build.for_reconnect();
@@ -850,6 +864,9 @@ async fn run_connected(
         Job::Model(config, version) => {
             Update::DefaultModel(version, client.resolve_model(&config).await)
         }
+        Job::CheckRememberedModel(version, problem) => {
+            Update::RememberedModelChecked(version, problem, client.models().await)
+        }
         Job::AgentModels(ticket) => Update::AgentModels(ticket, client.models().await),
         Job::StartupSkills(generation) => {
             let result = client
@@ -1014,9 +1031,40 @@ fn disk_result<T>(result: Result<Result<T, Error>, tokio::task::JoinError>) -> R
 mod tests {
     use std::path::PathBuf;
 
-    use kuku_client::{HistoryEntry, HistoryKind, HistoryPage, Target};
+    use kuku_client::{ConnectionOptions, HistoryEntry, HistoryKind, HistoryPage, Target};
 
-    use super::history_entry_text;
+    use super::{Jobs, Message, Update, history_entry_text};
+
+    #[tokio::test]
+    async fn reconnect_uses_the_authenticated_config_for_onboarding_and_launch() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("custom.toml");
+        std::fs::write(
+            &config,
+            r#"
+default_model = { connection = "fixture", model = "first-model" }
+[provider.fixture]
+format = "openai-responses"
+base_url = "https://fixture.invalid/v1"
+api_key = "fixture-only-not-a-real-key"
+"#,
+        )
+        .unwrap();
+        let config = config.canonicalize().unwrap();
+        let options = ConnectionOptions {
+            data_dir: Some(home.path().join("data")),
+            ..Default::default()
+        };
+        let local = options.local_service().unwrap();
+        assert_ne!(local.config_path(), config);
+        assert!(crate::onboarding::required(&options).await.unwrap());
+        let key = crate::config::local_model_service(local.data_dir(), &config);
+        let mut jobs = Jobs::new(options, "test");
+        let bound = jobs.apply(Message::ModelService(key.clone(), Some(config.clone())));
+        assert!(matches!(bound, Update::ModelService(service) if service == key));
+        assert!(!crate::onboarding::required(&jobs.options).await.unwrap());
+        assert_eq!(jobs.options.local_service().unwrap().config_path(), config);
+    }
 
     #[test]
     fn message_source_requires_the_exact_event_agent_and_role_and_keeps_the_full_text() {

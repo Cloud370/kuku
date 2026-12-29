@@ -23,6 +23,7 @@ service-bytes = Bytes
 service-output = Saved output
 service-not-running = No managed local kuku service is running. Use Ctrl+R to connect.
 service-changed = The kuku service changed. Use Ctrl+R to reconnect.
+service-config-switched = The local service is using a different configuration file. Open a new kuku window to use it.
 service-draining = Draining work
 service-read-output = Reading saved output…
 service-retry = Retry decision recorded

@@ -271,7 +271,11 @@ impl Pane {
     }
 
     pub(crate) fn waiting_for_configuration(&self) -> bool {
-        self.config_receipt.is_some() || self.model_preview == model_default::Preview::Refresh
+        self.config_receipt.is_some()
+            || (!self.exists
+                && (self.sending
+                    || self.value_saving
+                    || self.model_preview == model_default::Preview::Refresh))
     }
 
     pub(crate) fn effective_model_identity(&self) -> Option<(&str, &str, Option<&str>)> {
@@ -488,6 +492,7 @@ pub(crate) struct App {
     pub(crate) generation: u64,
     next_modal: u64,
     model_version: u64,
+    startup_models: std::collections::BTreeMap<String, crate::config::ModelPreferences>,
     remembered: Option<model_preferences::Remembered>,
     pending_model_default: Option<PendingDefaultSave>,
     saving_model_default: Option<(u64, Selection)>,
@@ -500,6 +505,7 @@ pub(crate) struct App {
     agent_picker: Option<AgentPickerState>,
     pub(crate) rewind_armed: Option<Instant>,
     pub(crate) wait_for_enter_release: bool,
+    pub(crate) agent_enter_guard: bool,
 }
 
 #[derive(Debug, Default)]
@@ -586,6 +592,7 @@ impl App {
             generation: 0,
             next_modal: 0,
             model_version: 0,
+            startup_models: Default::default(),
             remembered: None,
             pending_model_default: None,
             saving_model_default: None,
@@ -597,6 +604,7 @@ impl App {
             agent_picker: None,
             rewind_armed: None,
             wait_for_enter_release: false,
+            agent_enter_guard: false,
         }
     }
 
@@ -922,12 +930,24 @@ impl App {
             Update::ModelEditorSaved(ticket, editor, result) => {
                 self.model_editor_saved(ticket, editor, result)
             }
+            Update::ModelService(service) => {
+                let choices = std::mem::take(&mut self.startup_models)
+                    .remove(&service)
+                    .unwrap_or_default();
+                self.remembered = Some(model_preferences::Remembered::new(choices));
+            }
             Update::ModelPreferenceSaved(result) => self.model_preference_saved(result),
             Update::ModelSettingSaved(route, result) => {
-                if result.is_ok() {
-                    self.remember_model_choice(crate::config::ModelChoice::Thinking(route, None));
+                let current = self.finish_default_save(
+                    crate::config::ModelChoice::Thinking(route, None),
+                    result.is_ok(),
+                );
+                if current
+                    || result.is_err()
+                    || !self.notice.as_ref().is_some_and(|notice| notice.error)
+                {
+                    self.model_setting_saved(result);
                 }
-                self.model_setting_saved(result)
             }
             Update::PreparedCredentialRepair(ticket, selection, result) => {
                 self.credential_repair_prepared(ticket, selection, result)
@@ -964,6 +984,9 @@ impl App {
                 Err(error) => self.problem(ui().app_storage(crate::feedback::message(&error))),
             },
             Update::DefaultModel(version, result) => self.default_model_updated(version, result),
+            Update::RememberedModelChecked(version, problem, result) => {
+                self.remembered_model_checked(version, problem, result)
+            }
             Update::StartupSkills(generation, result)
                 if generation == self.generation && !self.pane().exists =>
             {

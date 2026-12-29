@@ -8,13 +8,44 @@ use super::{Address, App, SubmissionStatus};
 
 const MAX_CHECKING: usize = 4;
 
-impl super::Pane {
-    pub(super) fn session_creation_config(&self) -> Option<kuku_client::AgentConfig> {
-        (!self.exists).then(|| self.initial_config.clone())
-    }
-}
-
 impl App {
+    // A failed transport clears pane.sending before we know whether the
+    // command created main. Reserve its target through receipt recovery.
+    pub(super) fn has_pending_send(&self) -> bool {
+        let target = self.target(&self.active);
+        self.pending.values().any(|item| {
+            item.command.target == target
+                && matches!(item.command.action, Action::Send { .. })
+                && !matches!(item.stage, PendingStage::Rejected(_))
+        })
+    }
+
+    // Sending and naming a value can both create main. Never let an
+    // unresolved preference become an implicit request for another route.
+    pub(super) fn session_creation_config(
+        &mut self,
+    ) -> Result<Option<kuku_client::AgentConfig>, ()> {
+        let pane = self.pane();
+        if pane.exists {
+            return Ok(None);
+        }
+        if pane.model_problem.is_some() {
+            self.preview_model();
+            self.problem(ui().app_model_pending());
+            return Err(());
+        }
+        if self.awaiting_draft_settings() {
+            self.problem(ui().app_model_pending());
+            return Err(());
+        }
+        let mut config = pane.initial_config.clone();
+        if let Some(model) = &pane.initial_model {
+            config.connection = Some(model.connection.clone());
+            config.model = Some(model.model.clone());
+        }
+        Ok(Some(config))
+    }
+
     pub(crate) fn send(&mut self, timing: Timing) {
         self.send_with_route(timing, None);
     }
@@ -45,12 +76,7 @@ impl App {
             self.problem(ui().app_wait_receipt());
             return;
         }
-        let target = self.target(&self.active);
-        if self.pending.values().any(|item| {
-            item.command.target == target
-                && matches!(item.command.action, Action::Send { .. })
-                && !matches!(item.stage, PendingStage::Rejected(_))
-        }) {
+        if self.has_pending_send() {
             self.problem(ui().app_check_send());
             return;
         }
@@ -58,6 +84,9 @@ impl App {
             self.problem(ui().app_model_pending());
             return;
         }
+        let Ok(create) = self.session_creation_config() else {
+            return;
+        };
         let change = self.send_route_change();
         if change.as_ref() != confirmed {
             if let Some(change) = change {
@@ -81,7 +110,6 @@ impl App {
             .and_then(|skill| skill.split(char::is_whitespace).next())
             .filter(|skill| !skill.is_empty())
             .map(str::to_owned);
-        let create = pane.session_creation_config().map(Box::new);
         let values = pane.take_values();
         let images = std::mem::take(&mut pane.encoded_images);
         pane.clear_draft_images();
@@ -94,7 +122,7 @@ impl App {
                 timing,
                 values,
                 images,
-                create,
+                create: create.map(Box::new),
                 original_message,
                 create_agent_if_missing: false,
                 config_patch: None,
@@ -295,6 +323,15 @@ impl App {
         } = item.command.action
         {
             let address = Address::from_target(&target);
+            if let Some(config) = &create {
+                // A recovered command owns its route even after a restart
+                // with different TUI preferences.
+                let pane = self.panes.entry(address.clone()).or_default();
+                if !pane.exists {
+                    pane.initial_config = (**config).clone();
+                    pane.model_preview = super::model_default::Preview::Current;
+                }
+            }
             self.select(address, create.is_none(), String::new());
             let pane = self.pane_mut();
             pane.deliveries.remove(id);

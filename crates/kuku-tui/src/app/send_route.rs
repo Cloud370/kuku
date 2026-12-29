@@ -121,9 +121,7 @@ impl App {
 
     pub(super) fn send_route_is_updating(&self) -> bool {
         let Some(snapshot) = &self.pane().snapshot else {
-            // The service must identify the exact connection and model before
-            // we can apply the user's preference to the first request.
-            return self.awaiting_draft_settings();
+            return false;
         };
         let settings_changed = |config: &AgentConfig| {
             let observed = &snapshot.agent.config;

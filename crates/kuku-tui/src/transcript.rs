@@ -465,15 +465,20 @@ impl Transcript {
         }
         let start = Block::position_of(&blocks, &reading.anchor);
         let bottom = Block::row_count(&blocks).saturating_sub(height);
-        let (next, older, at_edge) = match target {
-            ReadingTarget::Rows(amount) => (
-                start.saturating_add_signed(*amount).min(bottom.max(start)),
-                *amount < 0,
-                true,
-            ),
+        let (next, older, load_more) = match target {
+            ReadingTarget::Rows(amount) => {
+                let next = start.saturating_add_signed(*amount).min(bottom.max(start));
+                let older = *amount < 0;
+                let near_edge = if older {
+                    next == 0
+                } else {
+                    next.saturating_add((height / 4).max(3)) >= bottom
+                };
+                (next, older, near_edge)
+            }
             ReadingTarget::Turn(edge) => {
-                let (row, at_edge) = edge.resolve(&blocks, start, height)?;
-                (row, !edge.bottom, at_edge)
+                let (row, load_more) = edge.resolve(&blocks, height)?;
+                (row, !edge.bottom, load_more)
             }
         };
         if let Some(anchor) = Block::anchor_at(&blocks, next) {
@@ -481,32 +486,19 @@ impl Transcript {
         }
         reading.visible_through = history::viewport(&blocks, next, height).through;
         drop(blocks);
-        if !at_edge {
+        if !load_more {
             return None;
         }
-        if older && next == 0 {
+        if older {
             return reading.window.older.map(HistoryRequest::Older);
         }
-        if !older {
-            let lookahead = (height / 4).max(3);
-            if next.saturating_add(lookahead) >= bottom {
-                if reading.newer.is_none() && reading.unseen {
-                    reading.newer = reading.window.last_position().filter(|after| {
-                        self.recent
-                            .last_position()
-                            .is_some_and(|recent| recent > *after)
-                    });
-                }
-                if let Some(after) = reading.newer {
-                    return Some(HistoryRequest::Newer(after));
-                }
-            }
-            if next >= bottom
-                && self.rewind_view.is_none()
-                && matches!(target, ReadingTarget::Rows(_))
-            {
-                self.show_latest();
-            }
+        reading.newer = reading.forward_cursor(&self.recent);
+        if let Some(after) = reading.newer {
+            return Some(HistoryRequest::Newer(after));
+        }
+        if next >= bottom && self.rewind_view.is_none() && matches!(target, ReadingTarget::Rows(_))
+        {
+            self.show_latest();
         }
         None
     }
@@ -515,6 +507,7 @@ impl Transcript {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TurnEdge {
     pub(crate) turn: u64,
+    position: u64,
     bottom: bool,
     action: TurnAction,
 }
@@ -561,6 +554,16 @@ struct Reading {
 }
 
 impl Reading {
+    // Unseen changes also include live text and updates to existing cards.
+    // Only a later durable position can extend this window by paging.
+    fn forward_cursor(&self, recent: &Window) -> Option<u64> {
+        if self.newer.is_some() || !self.unseen {
+            return self.newer;
+        }
+        let after = self.window.last_position()?;
+        (recent.last_position()? > after).then_some(after)
+    }
+
     fn restore_at(self, items: &mut Details) -> Option<(u64, Anchor, AutoActivity)> {
         let mut activity = self.window.saved_activity();
         let positions = self.window.positions();

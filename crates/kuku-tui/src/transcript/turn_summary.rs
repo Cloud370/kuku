@@ -15,21 +15,21 @@ use crate::text::shorten;
 impl Transcript {
     #[cfg(test)]
     pub(crate) fn turn_dock(&self, width: usize) -> Option<Line<'static>> {
-        let turn = if let Some(reading) = &self.reading {
+        let record = if let Some(reading) = &self.reading {
             reading
                 .window
                 .records
                 .iter()
                 .find(|record| record.key == reading.anchor.key)?
-                .turn?
         } else {
             self.recent
                 .records
                 .iter()
                 .rev()
-                .find_map(|record| record.turn)?
+                .find(|record| record.turn.is_some())?
         };
-        Some(self.turn_label(TurnEdge::new(turn, true), width, true))
+        let edge = TurnEdge::new(record.turn?, record.position.unwrap_or(u64::MAX), true);
+        Some(self.turn_label(edge, width, true))
     }
 
     pub(crate) fn turn_label(&self, edge: TurnEdge, width: usize, metrics: bool) -> Line<'static> {

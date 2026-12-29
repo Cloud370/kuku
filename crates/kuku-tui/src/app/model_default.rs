@@ -1,6 +1,7 @@
+use crate::config::ModelChoice;
 use crate::i18n::ui;
 use kuku::config::ModelRef;
-use kuku_client::{Action, AgentConfig, Error, ModelSelection};
+use kuku_client::{Action, AgentConfig, Error, ModelCatalog, ModelSelection};
 
 use crate::jobs::{Job, Selection};
 use crate::menu::PickerKind;
@@ -151,6 +152,9 @@ impl App {
             self.problem(ui().models_route_stale());
             return;
         }
+        if !self.begin_default_save(ModelChoice::Last(None)) {
+            return;
+        }
         self.saving_model_default = Some((ticket, pending.selection.clone()));
         self.effects.push(Job::SaveDefault {
             ticket,
@@ -255,12 +259,11 @@ impl App {
             return;
         }
         self.saving_model_default = None;
-        if result.is_ok() {
-            self.remember_model_choice(crate::config::ModelChoice::Last(None));
-        }
+        let current = self.finish_default_save(ModelChoice::Last(None), result.is_ok());
         match result {
+            Ok(_) if !current && self.notice.as_ref().is_some_and(|notice| notice.error) => {}
             Ok(true) => {
-                if !self.pane().exists {
+                if current && !self.pane().exists {
                     self.preview_model();
                 }
                 self.confirmation(ui().models_default_applied());
@@ -280,7 +283,7 @@ impl App {
             })
     }
 
-    pub(crate) fn configure(&mut self, config: AgentConfig) {
+    pub(crate) fn configure(&mut self, mut config: AgentConfig) {
         if self.pane().exists {
             if self.model_change_in_flight() {
                 self.problem(ui().models_wait_setting());
@@ -297,6 +300,15 @@ impl App {
             let keep = pane.initial_model.is_some()
                 && !pane.model_route_changed(&config)
                 && pane.initial_config.reasoning_effort != config.reasoning_effort;
+            // Changing settings on a draft that follows the shared default
+            // targets the route displayed when the user made that choice.
+            if config.connection.is_none()
+                && config.model.is_none()
+                && let Some(model) = &pane.initial_model
+            {
+                config.connection = Some(model.connection.clone());
+                config.model = Some(model.model.clone());
+            }
             pane.initial_config = config;
             self.request_model_preview(if keep {
                 Preview::Refresh
@@ -307,26 +319,28 @@ impl App {
     }
 
     pub(super) fn preview_model(&mut self) {
-        let config = &self.pane().initial_config;
-        let prefer_last =
-            config.model.is_none() && config.connection.is_none() && self.last_model().is_some();
-        self.request_model_preview(if prefer_last {
-            Preview::Remembered
+        let pane = self.pane();
+        if pane.model_preview == Preview::Remembered {
+            // A retry belongs to the draft, even if a preference write
+            // failed or another window changed the saved selection.
+            self.request_model_preview(Preview::Remembered);
+        } else if pane.initial_config.model.is_none()
+            && pane.initial_config.connection.is_none()
+            && let Some(route) = self.last_model().cloned()
+        {
+            let config = &mut self.pane_mut().initial_config;
+            config.connection = Some(route.connection);
+            config.model = Some(route.model);
+            self.request_model_preview(Preview::Remembered);
         } else {
-            Preview::Current
-        });
+            self.request_model_preview(Preview::Current);
+        }
     }
 
     fn request_model_preview(&mut self, preview: Preview) {
         if self.require_service() {
             self.model_version = self.model_version.wrapping_add(1);
-            let mut config = self.pane().initial_config.clone();
-            if preview == Preview::Remembered
-                && let Some(route) = self.last_model()
-            {
-                config.connection = Some(route.connection.clone());
-                config.model = Some(route.model.clone());
-            }
+            let config = self.pane().initial_config.clone();
             let pane = self.pane_mut();
             pane.model_preview = preview;
             if preview != Preview::Refresh {
@@ -345,35 +359,35 @@ impl App {
         if version != self.model_version || self.pane().exists {
             return;
         }
-        let preview = std::mem::take(&mut self.pane_mut().model_preview);
-        if preview == Preview::Remembered
-            && let Err(error) = &result
-            && matches!(
-                error.code(),
-                Some("model_configuration" | "invalid_request")
-            )
+        if self.pane().model_preview == Preview::Remembered
+            && let Err(
+                error @ Error::Service {
+                    status: 400, code, ..
+                },
+            ) = &result
+            && matches!(code.as_str(), "model_configuration" | "invalid_request")
         {
-            // A removed route must not strand new drafts. Never substitute
-            // a route for explicit selections or for transport failures.
-            self.message(ui().models_last_unavailable());
-            self.request_model_preview(Preview::Current);
+            // A registered model with invalid settings can fail the same way
+            // as a deleted one. Keep the draft pinned until the catalog answers.
+            self.effects.push(Job::CheckRememberedModel(
+                version,
+                crate::feedback::message(error),
+            ));
             return;
         }
+        let preview = std::mem::take(&mut self.pane_mut().model_preview);
         if let Ok(model) = &result
             && preview != Preview::Refresh
         {
             let mut config = self.pane().initial_config.clone();
             let route = ModelRef::new(&model.connection, &model.model);
             self.apply_model_preferences(&mut config, &route, &model.capabilities);
-            let settings_changed = config != self.pane().initial_config;
-            if preview == Preview::Remembered || settings_changed {
+            if config != self.pane().initial_config {
                 config.connection = Some(route.connection);
                 config.model = Some(route.model);
                 self.pane_mut().initial_config = config;
-                if settings_changed {
-                    self.request_model_preview(Preview::Refresh);
-                    return;
-                }
+                self.request_model_preview(Preview::Refresh);
+                return;
             }
         }
         let pane = self.pane_mut();
@@ -383,9 +397,44 @@ impl App {
                 pane.model_problem = None;
             }
             Err(error) => {
+                if preview == Preview::Remembered {
+                    pane.model_preview = preview;
+                }
                 pane.initial_model = None;
                 pane.model_problem = Some(crate::feedback::message(&error));
             }
+        }
+    }
+
+    pub(super) fn remembered_model_checked(
+        &mut self,
+        version: u64,
+        problem: String,
+        result: Result<ModelCatalog, Error>,
+    ) {
+        let pane = self.pane();
+        if version != self.model_version
+            || pane.exists
+            || pane.model_preview != Preview::Remembered
+            || !self.available()
+        {
+            return;
+        }
+        let config = &pane.initial_config;
+        if let Ok(catalog) = result
+            && let (Some(connection), Some(model)) = (&config.connection, &config.model)
+            && !catalog
+                .models
+                .iter()
+                .any(|entry| &entry.connection == connection && &entry.model == model)
+        {
+            self.message(ui().models_last_unavailable());
+            let config = &mut self.pane_mut().initial_config;
+            config.connection = None;
+            config.model = None;
+            self.request_model_preview(Preview::Current);
+        } else {
+            self.pane_mut().model_problem = Some(problem);
         }
     }
 }

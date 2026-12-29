@@ -1,10 +1,14 @@
 use crossterm::event::{KeyCode, KeyModifiers};
-use kuku_client::{Action, HistoryEntry, HistoryKind, HistoryPage};
+use kuku_client::{
+    Action, ForwardHistoryPage, HistoryEntry, HistoryKind, HistoryPage, RewindGroup,
+};
+use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
 
-use super::{app, key, screen, snapshot};
+use super::{app, click, key, render, screen, snapshot};
 use crate::app::App;
-use crate::jobs::{Job, Update};
+use crate::jobs::{Job, LoadedHistory, Update};
+use crate::transcript::HistoryRequest;
 
 fn load_snapshot(app: &mut App, status: &str) {
     let state = snapshot(app, status, json!(null), json!(null));
@@ -164,8 +168,7 @@ fn history_metrics_dock_tracks_the_actual_visible_summary_row_across_scroll_and_
 
 #[test]
 fn clicking_the_top_and_bottom_turns_moves_to_their_own_boundaries() {
-    use super::{buffer_rows, click, render};
-    use ratatui::{Terminal, backend::TestBackend};
+    use super::buffer_rows;
     let mut app = app();
     load_snapshot(&mut app, "idle");
     app.pane_mut().draft.set_text("pending draft".into());
@@ -261,41 +264,50 @@ fn clicking_the_top_and_bottom_turns_moves_to_their_own_boundaries() {
     }
 }
 
+fn page(first: u64, end: u64) -> HistoryPage {
+    HistoryPage {
+        entries: (first..end)
+            .map(|id| {
+                let turn = if id < 11 {
+                    1
+                } else if id < 230 {
+                    2
+                } else {
+                    3
+                };
+                serde_json::from_value(json!({"id":id, "agent":"main", "type":"assistant",
+                "turn":turn, "turn_number":turn, "text":format!("Step #{id}.")}))
+                .unwrap()
+            })
+            .collect(),
+        rewind_groups: vec![],
+        next_before: (first > 1).then_some(first),
+    }
+}
+
+fn click_turn(app: &mut App, edge: usize, turn: u64) {
+    let mut terminal = Terminal::new(TestBackend::new(90, 26)).unwrap();
+    let buffer = terminal.draw(|frame| render(frame, app)).unwrap().buffer;
+    let (area, target) = app.text_selection.turn_hits[edge].expect("clickable turn");
+    assert_eq!(target.turn, turn);
+    click(app, buffer, (area.x, area.y));
+}
+
+fn finish_page(app: &mut App, expected: HistoryRequest, loaded: LoadedHistory) {
+    let Some(Job::History(selection, request)) = app.effects.pop() else {
+        panic!("missing page request {expected:?}");
+    };
+    assert_eq!(request, expected);
+    app.update(Update::History(selection, request, Ok(loaded)));
+}
+
 #[test]
 fn a_turn_jump_follows_pages_in_both_directions_until_the_next_turn() {
-    use super::{click, render};
-    use crate::jobs::LoadedHistory;
-    use crate::transcript::HistoryRequest;
-    use kuku_client::ForwardHistoryPage;
-    use ratatui::{Terminal, backend::TestBackend};
-
-    fn page(first: u64, end: u64) -> HistoryPage {
-        HistoryPage {
-            entries: (first..end)
-                .map(|id| {
-                    let turn = if id < 11 {
-                        1
-                    } else if id < 230 {
-                        2
-                    } else {
-                        3
-                    };
-                    serde_json::from_value(json!({"id":id, "agent":"main", "type":"assistant",
-                    "turn":turn, "turn_number":turn, "text":format!("Step #{id}.")}))
-                    .unwrap()
-                })
-                .collect(),
-            rewind_groups: vec![],
-            next_before: (first > 1).then_some(first),
-        }
-    }
-
     let mut app = app();
     load_snapshot(&mut app, "idle");
     app.pane_mut().transcript.replace_recent(page(193, 241));
     screen(&mut app, 90, 26);
     app.scroll(-34);
-    let mut terminal = Terminal::new(TestBackend::new(90, 26)).unwrap();
     for (edge, turn, expected, paged) in [
         (0, 2, "Step #11.", true),
         (0, 2, "Step #1.", false),
@@ -303,10 +315,7 @@ fn a_turn_jump_follows_pages_in_both_directions_until_the_next_turn() {
         (1, 1, "Step #229.", true),
         (1, 2, "Step #240.", false),
     ] {
-        terminal.draw(|frame| render(frame, &mut app)).unwrap();
-        let (area, target) = app.text_selection.turn_hits[edge].unwrap();
-        assert_eq!(target.turn, turn);
-        click(&mut app, terminal.backend().buffer(), (area.x, area.y));
+        click_turn(&mut app, edge, turn);
         let mut pages = 0;
         while let Some(Job::History(selection, request)) = app.effects.pop() {
             pages += 1;
@@ -336,4 +345,182 @@ fn a_turn_jump_follows_pages_in_both_directions_until_the_next_turn() {
             );
         }
     }
+}
+
+#[test]
+fn consecutive_turn_clicks_visit_a_late_answer_in_display_order() {
+    let reply = |turn| {
+        (0..30)
+            .map(|row| format!("Reply {turn} row {row}"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let entries = [
+        json!({"id":1,"agent":"main","turn":3,"turn_number":1,"type":"question",
+            "request":{"id":"q1","tool_call_id":"ask"},"text":"Future language?"}),
+        json!({"id":2,"agent":"main","turn":3,"turn_number":1,"type":"assistant","text":reply(1)}),
+        json!({"id":3,"agent":"main","turn":8,"turn_number":2,"type":"assistant","text":reply(2)}),
+        json!({"id":4,"agent":"main","turn":3,"turn_number":1,"type":"question_reply",
+            "request_id":"q1","text":"English","question_text":"Future language?"}),
+        json!({"id":5,"agent":"main","turn":12,"turn_number":3,"type":"assistant","text":reply(3)}),
+    ]
+    .map(|entry| serde_json::from_value(entry).unwrap());
+    for paged in [false, true] {
+        let mut app = app();
+        load_snapshot(&mut app, "idle");
+        let mut history = HistoryPage {
+            entries: entries.to_vec(),
+            rewind_groups: vec![],
+            next_before: None,
+        };
+        let older = paged.then(|| HistoryPage {
+            entries: history.entries.drain(..3).collect(),
+            rewind_groups: vec![],
+            next_before: None,
+        });
+        history.next_before = paged.then_some(4);
+        app.pane_mut().transcript.replace_recent(history);
+        screen(&mut app, 90, 26);
+        app.scroll(-2);
+        click_turn(&mut app, 0, 12);
+        assert!(screen(&mut app, 90, 26).contains("Reply 3 row 0"));
+        click_turn(&mut app, 0, 12);
+        if let Some(older) = older {
+            finish_page(
+                &mut app,
+                HistoryRequest::Older(4),
+                LoadedHistory::Before(older),
+            );
+        }
+        for (edge, turn, expected) in [
+            (0, 3, "English"),
+            (0, 8, "Reply 2 row 0"),
+            (1, 3, "Reply 1 row 0"),
+            (1, 3, "Reply 1 row 29"),
+            (1, 8, "Reply 2 row 29"),
+            (1, 3, "English"),
+        ] {
+            let text = screen(&mut app, 90, 26);
+            assert!(text.contains(expected), "{text}");
+            click_turn(&mut app, edge, turn);
+        }
+        assert!(screen(&mut app, 90, 26).contains("Reply 3 row 29"));
+        assert!(app.text_selection.turn_hits[1].is_none());
+    }
+}
+
+#[test]
+fn editing_during_a_turn_jump_keeps_the_draft_focus_and_viewport() {
+    for edge in [0, 1] {
+        let mut app = app();
+        load_snapshot(&mut app, "idle");
+        app.pane_mut().transcript.replace_recent(page(80, 101));
+        screen(&mut app, 90, 26);
+        app.scroll(-4);
+        let incoming = page(101, 102);
+        app.pane_mut()
+            .transcript
+            .apply(incoming.entries[0].clone(), None);
+        click_turn(&mut app, edge, 2);
+        let mut terminal = Terminal::new(TestBackend::new(90, 26)).unwrap();
+        let buffer = terminal
+            .draw(|frame| render(frame, &mut app))
+            .unwrap()
+            .buffer;
+        let area = app.composer_area;
+        click(&mut app, buffer, (area.x, area.y));
+        assert!(app.composer_focused());
+        key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        let anchor = app.pane().transcript.reading_anchor().cloned().unwrap();
+        if edge == 0 {
+            finish_page(
+                &mut app,
+                HistoryRequest::Older(80),
+                LoadedHistory::Before(page(32, 80)),
+            );
+        } else {
+            finish_page(
+                &mut app,
+                HistoryRequest::Newer(100),
+                LoadedHistory::After(ForwardHistoryPage {
+                    page: incoming,
+                    next_after: None,
+                }),
+            );
+        }
+        screen(&mut app, 90, 26);
+        assert_eq!(app.pane().transcript.reading_anchor(), Some(&anchor));
+        assert!(app.composer_focused());
+        assert_eq!(app.pane().draft.text(), "x");
+        assert!(
+            !app.effects
+                .iter()
+                .any(|job| matches!(job, Job::History(..)))
+        );
+    }
+}
+
+#[test]
+fn turn_jumps_cross_rewind_cards_and_stop_at_the_last_committed_page() {
+    let group = |target_event_id| RewindGroup {
+        rewind_event_id: target_event_id + 1,
+        target_event_id,
+        agent: "main".into(),
+        turn_number: None,
+    };
+    let mut app = app();
+    load_snapshot(&mut app, "idle");
+    let mut history = page(212, 230);
+    history.rewind_groups.push(group(210));
+    history.next_before = Some(210);
+    app.pane_mut().transcript.replace_recent(history);
+    screen(&mut app, 90, 26);
+    app.scroll(-4);
+    click_turn(&mut app, 0, 2);
+    finish_page(
+        &mut app,
+        HistoryRequest::Older(210),
+        LoadedHistory::Before(page(1, 11)),
+    );
+    assert!(screen(&mut app, 90, 26).contains("Step #212."));
+    click_turn(&mut app, 0, 2);
+    assert!(screen(&mut app, 90, 26).contains("Step #1."));
+
+    click_turn(&mut app, 1, 1);
+    click_turn(&mut app, 1, 1);
+    assert!(screen(&mut app, 90, 26).contains("Step #229."));
+    assert!(app.text_selection.turn_hits[1].is_none());
+    app.pane_mut().transcript.live(
+        231,
+        Some(3),
+        Some(3),
+        &json!({"type":"text","content":"streaming"}),
+    );
+    screen(&mut app, 90, 26);
+    assert!(app.text_selection.turn_hits[1].is_none());
+    let last = page(232, 233);
+    app.pane_mut()
+        .transcript
+        .apply(last.entries[0].clone(), Some(231));
+    click_turn(&mut app, 1, 2);
+    let group_only = HistoryPage {
+        entries: vec![],
+        rewind_groups: vec![group(230)],
+        next_before: None,
+    };
+    for (after, page, next_after) in [(229, group_only, Some(230)), (230, last, None)] {
+        finish_page(
+            &mut app,
+            HistoryRequest::Newer(after),
+            LoadedHistory::After(ForwardHistoryPage { page, next_after }),
+        );
+    }
+    assert!(screen(&mut app, 90, 26).contains("Step #232."));
+    assert!(app.text_selection.turn_hits[1].is_none());
+    assert!(app.pane().transcript.is_reading());
+    assert!(
+        !app.effects
+            .iter()
+            .any(|job| matches!(job, Job::History(..)))
+    );
 }

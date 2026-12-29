@@ -362,7 +362,9 @@ For both local and remote connections, the TUI reads `tui.toml` from the client�
 
 Choose a model with `/model` on the main Agent to use it again on restart or `/new`. If the connection or model disappears, the TUI warns you and uses the configured default. Setting a shared default with `Alt+D` clears the last selection. Switching a subagent or opening an existing Session leaves new Session preferences alone.
 
-In `tui.toml`, `[last_model]` stores the connection and model per service. The main Agent’s thinking level and service tier (including Fast) are stored by exact model ID in `[thinking.<service>.<connection>]` and `[service_tiers.<service>.<connection>]`. Only supported choices are restored. **Follow model default** clears the saved tier. The default local service uses `local`. Remote endpoints and custom configuration paths have separate hashed identifiers. The CLI and SDK ignore these preferences.
+In `tui.toml`, `[last_model]` stores the connection and model per service. The main Agent’s thinking level and service tier (including Fast) are stored by exact model ID in `[thinking.<service>.<connection>]` and `[service_tiers.<service>.<connection>]`. Only supported choices are restored. If the TUI cannot verify the saved model, it keeps your draft. Retry or choose a model before sending or using `/save`. **Follow model default** clears the saved tier. The CLI and SDK ignore these preferences.
+
+The TUI groups local preferences by the configuration file the service actually uses. The default file uses `local`. Custom paths and remote endpoints use separate hashed identifiers. If the service switches files, reopen the TUI. If another window changed the same preference, check its choice before saving again.
 
 The first interactive launch asks for a language before model setup. `/language` previews a change in this window and saves it on Enter. `auto` follows the system locale, with Simplified Chinese for mainland Chinese locales and English as the fallback. Use `zh-CN` or `en` for a fixed language. Agent instructions, replies, tool IDs, paths and logs keep their original text.
 

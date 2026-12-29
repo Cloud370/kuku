@@ -190,7 +190,7 @@ Open `/jobs` or select a Job in the sidebar. The preview puts the task name, sta
 - **Delegation & inbox** — **Pending inputs**, live messages and reopened history identify the source. For example, `Agent main · Message` marks an ordinary message. A task and its result show the same request ID, and the result includes the outcome. Host inputs, external events and Job feedback have their own labels. Use **Open agent →** on the delegation card to follow the recipient.
 - **Streaming & Markdown**: Markdown renders incrementally (including unclosed fences, task lists, nested quotes/lists, inline `<sup>`/`<sub>`/`<br>`, clickable HTTP/HTTPS links, and rendered `md`/`markdown` code fences). If the browser fails to open, kuku displays the link. Click **Copy link** or press Enter to copy it. Ctrl-click a link to see the same options without launching a browser. Interrupting a stream preserves a bounded preview in that Turn.
 - **Thinking**: While the model reasons, a short excerpt shows the beginning of the published text above the reply. Click **View thinking** (or choose **Thinking** in **Messages**) to open a scrollable 5-line inline reader; pre-tool reasoning is available via **Messages**.
-- **Navigation & Turn stats**. While reading history, click just below the Session title to reach the start of the first visible Turn. Keep clicking there to step back one Turn at a time. The Turn area above the input works the same way toward newer Turn endings. Click **Jump to latest** to resume following. Each reply ends with elapsed time, tokens, cache hit rate and tool count.
+- **Navigation & Turn stats**. While reading history, click just below the Session title to reach the start of the first visible Turn. Keep clicking there to step back one Turn at a time. The Turn area above the input works the same way toward newer Turn endings. Jumps follow the order on screen, including late replies. Returning to the composer cancels a jump that is still loading. Click **Jump to latest** to resume following. Each reply ends with elapsed time, tokens, cache hit rate and tool count.
 
 ### Status and usage
 
@@ -291,7 +291,7 @@ kuku events <SESSION_ID> [--agent <name>] [--kind <kind>] [--after <id> | --befo
 kuku events --file <EVENTS_JSONL> [--agent <name>] [--kind <kind>] [--after <id> | --before <id>] [--limit <n>] [--all] [--json]
 ```
 
-Prints durable Session events. `--json` writes one record per line to `stdout` and prints pagination flags to `stderr`. `--file` inspects a local journal offline (transparently reading sealed history and open tails). [Session events](events.md)
+Prints durable Session events. `--agent` includes approval requests and decisions for that Agent’s Turns, even when the original request is on another page. `--json` writes one record per line to `stdout` and prints pagination flags to `stderr`. `--file` inspects a local journal offline (transparently reading sealed history and open tails). [Session events](events.md)
 
 ## `kuku list`
 

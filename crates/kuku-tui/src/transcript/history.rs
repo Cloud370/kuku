@@ -130,8 +130,8 @@ pub(super) fn viewport(blocks: &[Block<'_>], start: usize, height: usize) -> Vie
         if top < bottom
             && let Some(turn) = block.turn
         {
-            view.edges[0].get_or_insert(TurnEdge::new(turn, false));
-            view.edges[1] = Some(TurnEdge::new(turn, true));
+            view.edges[0].get_or_insert(TurnEdge::new(turn, block.position, false));
+            view.edges[1] = Some(TurnEdge::new(turn, block.position, true));
         }
         visible = Some(index);
         if end >= bottom {
@@ -155,47 +155,61 @@ pub(super) fn viewport(blocks: &[Block<'_>], start: usize, height: usize) -> Vie
 
 struct Boundary {
     row: usize,
-    adjacent: Option<u64>,
-    at_edge: bool,
+    position: u64,
+    adjacent: Option<TurnEdge>,
 }
 
 impl TurnEdge {
-    pub(super) fn new(turn: u64, bottom: bool) -> Self {
+    pub(super) fn new(turn: u64, position: u64, bottom: bool) -> Self {
         Self {
             turn,
+            position,
             bottom,
             action: TurnAction::Boundary,
         }
     }
 
-    // A turn may span several pages. Resolve by record identity, never by
-    // adding or subtracting one from its id or its displayed number.
+    // A late answer can repeat an earlier Turn after another one. Walk from
+    // the clicked record only as far as the next distinct visible Turn.
+    // Rewind cards occupy rows but are not destinations or page boundaries.
     fn locate(self, blocks: &[Block<'_>], height: usize) -> Option<Boundary> {
-        let matches = |block: &Block<'_>| block.turn == Some(self.turn) && block.height() > 0;
-        let visible = |block: &Block<'_>| block.height() > 0;
-        if self.bottom {
-            let end = blocks.iter().rposition(matches)? + 1;
-            let rest = &blocks[end..];
-            Some(Boundary {
-                row: Block::row_count(&blocks[..end]).saturating_sub(height),
-                adjacent: rest.iter().filter(|b| visible(b)).find_map(|b| b.turn),
-                at_edge: !rest.iter().any(visible),
-            })
-        } else {
-            let first = blocks.iter().position(matches)?;
-            let previous = &blocks[..first];
-            let before = Block::row_count(previous);
-            let gap = blocks[first].gap == Some(super::window::BlockGap::Turn);
-            Some(Boundary {
-                row: before + usize::from(gap),
-                adjacent: previous
-                    .iter()
-                    .rev()
-                    .filter(|b| visible(b))
-                    .find_map(|b| b.turn),
-                at_edge: before == 0,
-            })
+        let mut records = blocks.iter().enumerate().filter_map(|(index, block)| {
+            let turn = block.turn?;
+            let in_direction = if self.bottom {
+                block.position >= self.position
+            } else {
+                block.position <= self.position
+            };
+            (in_direction && block.height() > 0).then_some((index, turn))
+        });
+        let mut next = || {
+            if self.bottom {
+                records.next()
+            } else {
+                records.next_back()
+            }
+        };
+        let mut last = None;
+        let mut adjacent = None;
+        while let Some((index, turn)) = next() {
+            if turn != self.turn {
+                adjacent = Some(Self::new(turn, blocks[index].position, self.bottom));
+                break;
+            }
+            last = Some(index);
         }
+        let index = last?;
+        let row = if self.bottom {
+            Block::row_count(&blocks[..=index]).saturating_sub(height)
+        } else {
+            let gap = blocks[index].gap == Some(super::window::BlockGap::Turn);
+            Block::row_count(&blocks[..index]) + usize::from(gap)
+        };
+        Some(Boundary {
+            row,
+            position: blocks[index].position,
+            adjacent,
+        })
     }
 
     fn aligned(self, start: usize, row: usize) -> bool {
@@ -216,7 +230,8 @@ impl TurnEdge {
         if let Some(boundary) = self.locate(blocks, height)
             && self.aligned(start, boundary.row)
         {
-            self.action = if boundary.adjacent.is_some() || (more && boundary.at_edge) {
+            self.position = boundary.position;
+            self.action = if boundary.adjacent.is_some() || more {
                 TurnAction::Adjacent
             } else {
                 TurnAction::Limit
@@ -224,24 +239,21 @@ impl TurnEdge {
         }
     }
 
-    pub(super) fn resolve(
-        &mut self,
-        blocks: &[Block<'_>],
-        start: usize,
-        height: usize,
-    ) -> Option<(usize, bool)> {
+    pub(super) fn resolve(&mut self, blocks: &[Block<'_>], height: usize) -> Option<(usize, bool)> {
         let mut boundary = self.locate(blocks, height)?;
         if self.action == TurnAction::Adjacent {
-            if !self.aligned(start, boundary.row) {
-                // The page extended this Turn. Finish it before moving on.
+            if self.position != boundary.position {
+                // The page extended this Turn. A rewrap or a new heading alone
+                // does not change the record at its boundary.
                 self.action = TurnAction::Boundary;
-            } else if let Some(turn) = boundary.adjacent {
-                // Further page loads must finish this exact destination.
-                *self = Self::new(turn, self.bottom);
+            } else if let Some(adjacent) = boundary.adjacent {
+                *self = adjacent;
                 boundary = self.locate(blocks, height)?;
             }
         }
-        Some((boundary.row, boundary.at_edge))
+        // Advance the anchor before the next page trims the old window.
+        self.position = boundary.position;
+        Some((boundary.row, boundary.adjacent.is_none()))
     }
 }
 

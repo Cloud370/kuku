@@ -50,6 +50,7 @@ impl App {
                     let kind = picker.kind.clone();
                     let ticket = picker.ticket.id;
                     let recalled = matches!(&choice, ChoiceKind::InputDraft(_));
+                    let agent = matches!(&choice, ChoiceKind::Agent { .. });
                     let branches = matches!(&choice, ChoiceKind::HistoryJumpReview(_));
                     let editing = matches!(
                         &choice,
@@ -59,7 +60,10 @@ impl App {
                         }
                     );
                     self.choose(kind, choice, ticket);
-                    if recalled || editing && self.pane().loading_message_edit() || branches {
+                    if agent {
+                        self.guard_agent_enter();
+                    } else if recalled || editing && self.pane().loading_message_edit() || branches
+                    {
                         self.wait_for_enter_release = true;
                     }
                 }

@@ -182,7 +182,7 @@ impl App {
         let state = AgentPickerState {
             id: picker.ticket.id,
             cursor: snapshot.map(|snapshot| snapshot.cursor),
-            related_revision: self.related_agents.revision(),
+            related_revision: self.related_agents.picker_revision(),
             activity: pane.activity(),
             service: self.service_status(),
         };

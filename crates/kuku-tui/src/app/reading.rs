@@ -27,6 +27,7 @@ impl App {
     }
 
     pub(crate) fn toggle_transcript_detail(&mut self, key: &crate::transcript::DetailKey) -> bool {
+        self.pane_mut().turn_jump = None;
         if let Some((rewind_event_id, action)) = key.rewind_group_action() {
             return self.activate_readonly_rewind_group(rewind_event_id, action);
         }
@@ -121,16 +122,18 @@ impl App {
     pub(crate) fn focus_composer(&mut self) {
         self.cancel_queue_action();
         let pane = self.pane_mut();
+        pane.turn_jump = None;
         pane.keyboard_focus = KeyboardFocus::Composer;
         pane.transcript.set_focused_rewind_group(None);
     }
 
     pub(crate) fn focus_history(&mut self) {
-        self.pane_mut().keyboard_focus = KeyboardFocus::Transcript;
+        let pane = self.pane_mut();
+        pane.turn_jump = None;
+        pane.keyboard_focus = KeyboardFocus::Transcript;
     }
 
     pub(crate) fn jump_latest(&mut self) {
-        self.pane_mut().turn_jump = None;
         self.pane_mut().transcript.show_latest();
         self.focus_composer();
     }

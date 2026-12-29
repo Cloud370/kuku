@@ -59,11 +59,20 @@ impl App {
             self.problem(ui().app_wait());
             return false;
         }
+        if !pane.exists && self.has_pending_send() {
+            self.problem(ui().app_check_send());
+            return false;
+        }
+        let Ok(create) = self.session_creation_config() else {
+            return false;
+        };
+        if create.is_some() && self.pane().creation_rejected {
+            self.renew_draft_identity();
+        }
         let source = output_id.map_or_else(
-            || NamedValueSource::Text(pane.draft.text().to_owned()),
+            || NamedValueSource::Text(self.pane().draft.text().to_owned()),
             NamedValueSource::Output,
         );
-        let create = pane.session_creation_config();
         self.pane_mut().value_saving = true;
         self.effects.push(Job::SaveValue(
             self.selection(),

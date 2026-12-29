@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use kuku_client::{
     Action, AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, AgentSummary, ApiError,
-    Command, ModelSelection, ModelSummary, Snapshot, UsageTotals,
+    Command, ModelCatalog, ModelSelection, ModelSummary, Snapshot, UsageTotals,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -11,7 +11,7 @@ use ratatui::layout::Rect;
 use super::super::model_preferences::Remembered;
 use super::{App, Modal, PendingDefaultSave, PendingStage};
 use crate::config::ModelChoice;
-use crate::jobs::Job;
+use crate::jobs::{Job, Update};
 use crate::menu::PickerKind;
 use kuku::config::ModelRef;
 
@@ -49,9 +49,9 @@ fn the_main_drafts_remembered_level_never_overrides_other_routes_or_unsupported_
         config.reasoning_effort
     };
     assert_eq!(restored(&app, &chosen).as_deref(), Some("high"));
-    assert!(app.send_route_is_updating());
+    assert!(app.awaiting_draft_settings());
     app.pane_mut().initial_model = Some(chosen.clone());
-    assert!(!app.send_route_is_updating());
+    assert!(!app.awaiting_draft_settings());
     assert!(matches!(
         app.effects.as_slice(),
         [Job::SaveModelPreference(_)]
@@ -443,16 +443,16 @@ fn new_drafts_restore_last_main_model_and_fast_across_subagent_changes() {
         false,
         String::new(),
     );
-    assert!(app.send_route_is_updating());
+    assert!(app.awaiting_draft_settings());
     assert!(app.effects.iter().any(|e| matches!(e, Job::Model(c, _)
         if c.model.as_ref() == Some(&chosen.model) && c.connection.as_ref() == Some(&chosen.connection)
         && c.service_tier.is_none())));
     app.default_model_updated(app.model_version, Ok(chosen.clone()));
     assert_eq!(app.pane().config().service_tier.as_deref(), Some("fast"));
-    assert!(app.send_route_is_updating());
+    assert!(app.awaiting_draft_settings());
     chosen.settings.service_tier = Some("fast".into());
     app.default_model_updated(app.model_version, Ok(chosen.clone()));
-    assert!(!app.send_route_is_updating());
+    assert!(!app.awaiting_draft_settings());
     app.use_model_route(&route);
     assert!(
         app.pane().config().service_tier.is_none(),
@@ -480,21 +480,56 @@ fn new_drafts_restore_last_main_model_and_fast_across_subagent_changes() {
     assert_eq!(app.pane().config().model, Some(route.model));
 }
 
+fn model_configuration_error() -> kuku_client::Error {
+    kuku_client::Error::Service {
+        status: 400,
+        code: "model_configuration".into(),
+        error_message: "cannot resolve route".into(),
+        parameters: Default::default(),
+    }
+}
+
+fn catalog_with_unresolved_model() -> ModelCatalog {
+    let chosen = model();
+    ModelCatalog {
+        default_model: ModelRef::new("shared", "default"),
+        connections: Vec::new(),
+        models: vec![ModelSummary {
+            connection: chosen.connection,
+            model: chosen.model,
+            purpose: None,
+            settings: None,
+            output: None,
+            request_url: None,
+            capabilities: None,
+            error: Some(ApiError {
+                code: "model_configuration".into(),
+                message: "output limit required".into(),
+                parameters: Default::default(),
+            }),
+        }],
+    }
+}
+
 #[test]
 fn unavailable_recent_model_falls_back_only_for_automatic_selection() {
     let mut app = App::new(PathBuf::new(), None);
     app.connecting = false;
     app.remembered = Some(Remembered::new(Default::default()));
-    app.remember_model_choice(ModelChoice::Last(Some(ModelRef::new("old", "missing"))));
+    app.remember_model_choice(ModelChoice::Last(Some(ModelRef::new("old", model().model))));
     app.preview_model();
-    let error = || kuku_client::Error::Service {
-        status: 400,
-        code: "model_configuration".into(),
-        error_message: "removed".into(),
-        parameters: Default::default(),
-    };
     let version = app.model_version;
-    app.default_model_updated(version, Err(error()));
+    app.default_model_updated(version, Err(model_configuration_error()));
+    let Some(Job::CheckRememberedModel(check, problem)) = app.effects.pop() else {
+        panic!("missing catalog check");
+    };
+    assert_eq!(check, version);
+    assert!(app.awaiting_draft_settings());
+    app.update(Update::RememberedModelChecked(
+        check,
+        problem,
+        Ok(catalog_with_unresolved_model()),
+    ));
     assert_ne!(version, app.model_version);
     assert!(
         matches!(app.effects.last(), Some(Job::Model(config,_)) if config.model.is_none() && config.connection.is_none())
@@ -507,7 +542,338 @@ fn unavailable_recent_model_falls_back_only_for_automatic_selection() {
     app.pane_mut().initial_config.connection = Some("other".into());
     app.preview_model();
     let explicit = app.model_version;
-    app.default_model_updated(explicit, Err(error()));
+    app.effects.clear();
+    app.default_model_updated(explicit, Err(model_configuration_error()));
+    assert!(app.effects.is_empty());
     assert_eq!(app.model_version, explicit);
     assert!(app.pane().model_problem.is_some());
+}
+
+fn remembered_draft() -> App {
+    let mut app = App::new(PathBuf::new(), None);
+    app.connecting = false;
+    app.complete_test_permissions();
+    let chosen = model();
+    app.startup_models.insert(
+        "local".into(),
+        crate::config::ModelPreferences {
+            last: Some(ModelRef::new(chosen.connection, chosen.model)),
+            ..Default::default()
+        },
+    );
+    app.update(Update::ModelService("local".into()));
+    app.preview_model();
+    app.pane_mut().draft.insert("Keep the draft");
+    app.effects.clear();
+    app
+}
+
+#[test]
+fn registered_or_unverified_model_keeps_the_draft_and_retries_the_exact_route() {
+    for result in [
+        Ok(catalog_with_unresolved_model()),
+        Err(kuku_client::Error::Options("catalog unavailable".into())),
+    ] {
+        let mut app = remembered_draft();
+        let pinned = app.pane().initial_config.clone();
+        app.default_model_updated(app.model_version, Err(model_configuration_error()));
+        let Some(Job::CheckRememberedModel(version, problem)) = app.effects.pop() else {
+            panic!("missing catalog check");
+        };
+        assert!(!app.save_value("sample", None));
+        app.send(kuku_client::Timing::Steer);
+        assert!(app.effects.is_empty());
+        app.update(Update::RememberedModelChecked(version, problem, result));
+        assert_eq!(app.pane().initial_config, pinned);
+        assert!(app.pane().model_problem.is_some());
+        assert!(!app.save_value("sample", None));
+        app.send(kuku_client::Timing::Steer);
+        assert_eq!(app.pane().draft.text(), "Keep the draft");
+        assert!(matches!(app.effects.as_slice(), [Job::Model(config, _)] if config == &pinned));
+    }
+}
+
+#[test]
+fn late_missing_model_check_cannot_clear_a_new_selection() {
+    let mut app = remembered_draft();
+    app.default_model_updated(app.model_version, Err(model_configuration_error()));
+    let Some(Job::CheckRememberedModel(version, problem)) = app.effects.pop() else {
+        panic!("missing catalog check");
+    };
+    app.configure(AgentConfig {
+        connection: Some("other".into()),
+        model: Some("new".into()),
+        ..Default::default()
+    });
+    let mut catalog = catalog_with_unresolved_model();
+    catalog.models.clear();
+    app.update(Update::RememberedModelChecked(
+        version,
+        problem,
+        Ok(catalog),
+    ));
+    assert_eq!(
+        app.pane().initial_config.connection.as_deref(),
+        Some("other")
+    );
+    assert_eq!(app.pane().initial_config.model.as_deref(), Some("new"));
+    assert!(matches!(app.effects.as_slice(), [Job::Model(_, _)]));
+}
+
+#[test]
+fn failed_remembered_preview_retries_the_same_route_before_first_send() {
+    let mut app = remembered_draft();
+    let chosen = model();
+    let failed = app.model_version;
+    app.default_model_updated(
+        failed,
+        Err(kuku_client::Error::Service {
+            status: 500,
+            code: "internal_error".into(),
+            error_message: "temporarily unavailable".into(),
+            parameters: Default::default(),
+        }),
+    );
+    assert!(app.pane().model_problem.is_some());
+    app.send(kuku_client::Timing::Steer);
+    assert_eq!(app.pane().draft.text(), "Keep the draft");
+    assert!(
+        matches!(app.effects.as_slice(), [Job::Model(config, version)]
+        if *version != failed && config.connection.as_ref() == Some(&chosen.connection)
+            && config.model.as_ref() == Some(&chosen.model))
+    );
+    app.default_model_updated(failed, Ok(chosen.clone()));
+    assert!(!app.save_value("sample", None));
+    app.default_model_updated(app.model_version, Ok(chosen.clone()));
+    app.send(kuku_client::Timing::Steer);
+    assert!(matches!(app.effects.last(), Some(Job::Save(command))
+        if matches!(&command.action, Action::Send { create: Some(config), .. }
+            if config.connection.as_ref() == Some(&chosen.connection)
+                && config.model.as_ref() == Some(&chosen.model))));
+}
+
+#[test]
+fn unresolved_first_send_reserves_the_target_until_discard_finishes() {
+    let mut app = remembered_draft();
+    app.default_model_updated(app.model_version, Ok(model()));
+    app.send(kuku_client::Timing::Steer);
+    let Some(Job::Save(command)) = app.effects.pop() else {
+        panic!("missing initial submission");
+    };
+    let id = command.command_id.clone();
+    app.update(Update::Saved(command, Ok(())));
+    assert!(matches!(app.effects.pop(), Some(Job::Send(_))));
+    app.update(Update::Sent(
+        id.clone(),
+        Err(kuku_client::Error::Service {
+            status: 503,
+            code: "unavailable".into(),
+            error_message: "no receipt".into(),
+            parameters: Default::default(),
+        }),
+    ));
+    assert!(!app.pane().sending);
+    app.pane_mut().draft.insert("second draft");
+    assert!(!app.save_value("sample", None));
+    app.pending_check(&id);
+    assert!(matches!(app.effects.pop(), Some(Job::Check(_))));
+    app.update(Update::Checked(id.clone(), Ok(None)));
+    assert!(!app.save_value("sample", None));
+    app.pending_discard(&id);
+    assert!(matches!(app.effects.pop(), Some(Job::Discard(_))));
+    assert!(!app.save_value("sample", None));
+    assert_eq!(app.pane().draft.text(), "second draft");
+    assert!(app.effects.is_empty());
+    app.update(Update::Discarded(id, Ok(())));
+    assert!(app.save_value("sample", None));
+    assert!(matches!(app.effects.pop(), Some(Job::SaveValue(_, value)) if value.create.is_some()));
+}
+
+#[test]
+fn saving_a_first_value_waits_for_both_route_and_tier_resolution() {
+    let mut app = remembered_draft();
+    let mut chosen = model();
+    chosen.capabilities.service_tiers = vec!["fast".into()];
+    let route = ModelRef::new(&chosen.connection, &chosen.model);
+    app.remember_model_choice(ModelChoice::Tier(route, Some("fast".into())));
+    app.effects.clear();
+    assert!(!app.save_value("sample", None));
+    assert!(app.effects.is_empty());
+    app.default_model_updated(app.model_version, Ok(chosen.clone()));
+    assert!(!app.save_value("sample", None));
+    assert!(!app.pane().value_saving);
+    assert_eq!(app.pane().draft.text(), "Keep the draft");
+    chosen.settings.service_tier = Some("fast".into());
+    app.default_model_updated(app.model_version, Ok(chosen.clone()));
+    assert!(app.save_value("sample", None));
+    assert!(app.model_change_in_flight());
+    let Some(Job::SaveValue(_, save)) = app.effects.pop() else {
+        panic!("expected the first named value");
+    };
+    let config = save.create.unwrap();
+    assert_eq!(config.connection, Some(chosen.connection));
+    assert_eq!(config.model, Some(chosen.model));
+    assert_eq!(config.service_tier.as_deref(), Some("fast"));
+}
+
+fn confirm_default(app: &mut App, ticket: u64) -> crate::jobs::Selection {
+    let selection = app.selection();
+    app.pending_model_default = Some(PendingDefaultSave {
+        ticket,
+        selection: selection.clone(),
+        follow_current: false,
+        plan: crate::model_default::test_plan(ModelRef::new("shared", "default")),
+    });
+    app.confirm_model_default(ticket);
+    assert!(matches!(app.effects.last(), Some(Job::SaveDefault { .. })));
+    selection
+}
+
+#[test]
+fn late_shared_default_preserves_a_newer_main_choice_for_new_drafts() {
+    let mut app = remembered_draft();
+    let selection = confirm_default(&mut app, 41);
+    app.use_model_route(&ModelSummary {
+        connection: "other".into(),
+        model: "later".into(),
+        purpose: None,
+        settings: None,
+        output: None,
+        request_url: None,
+        capabilities: Some(Default::default()),
+        error: None,
+    });
+    app.model_preference_saved(Ok(()));
+    app.effects.clear();
+    app.saved_model_default(41, selection, Ok(true));
+    assert!(app.effects.is_empty());
+    app.new_draft();
+    assert!(app.effects.iter().any(|effect| matches!(effect, Job::Model(config, _)
+        if config.connection.as_deref() == Some("other") && config.model.as_deref() == Some("later"))));
+}
+
+#[test]
+fn exit_waits_for_shared_default_and_its_preference_clear() {
+    let mut app = remembered_draft();
+    let selection = confirm_default(&mut app, 42);
+    app.exit();
+    assert!(!app.quit);
+    app.saved_model_default(42, selection, Ok(false));
+    assert!(!app.quit);
+    assert!(app.last_model().is_none());
+    app.model_preference_saved(Ok(()));
+    assert!(app.quit);
+}
+
+#[test]
+fn conflict_during_shared_save_cancels_the_clear_and_pending_exit() {
+    let mut app = remembered_draft();
+    app.remember_model_choice(ModelChoice::Last(Some(ModelRef::new("here", "local"))));
+    let selection = confirm_default(&mut app, 44);
+    app.effects.clear();
+    app.exit();
+    let other = ModelRef::new("other", "external");
+    app.update(Update::ModelPreferenceSaved(Err((
+        Some(ModelChoice::Last(Some(other.clone()))),
+        "conflict".into(),
+    ))));
+    app.update(Update::SavedDefault(44, selection, Ok(true)));
+    assert!(!app.quit && !app.quit_after_save);
+    assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+    assert_eq!(app.last_model(), Some(&other));
+    assert!(app.effects.is_empty());
+    assert!(!app.saving_model_preferences());
+}
+
+#[test]
+fn stale_window_detects_external_choice_on_clear_and_can_retry() {
+    use crate::config::{ModelChange, save_model_preference};
+    let home = tempfile::tempdir().unwrap();
+    let options = kuku_client::ConnectionOptions {
+        data_dir: Some(home.path().to_owned()),
+        ..Default::default()
+    };
+    let mut app = App::new(PathBuf::new(), None);
+    app.update(Update::ModelService("local".into()));
+    let other = ModelRef::new("other", "external");
+    save_model_preference(
+        &options,
+        "local",
+        &ModelChange {
+            previous: ModelChoice::Last(None),
+            choice: ModelChoice::Last(Some(other.clone())),
+        },
+    )
+    .unwrap();
+    for expected in [Some(&other), None] {
+        let selection = confirm_default(&mut app, 43);
+        app.saved_model_default(43, selection, Ok(false));
+        let Some(Job::SaveModelPreference(change)) = app.effects.pop() else {
+            panic!("even a locally empty preference needs a disk check");
+        };
+        let result = save_model_preference(&options, "local", &change);
+        assert_eq!(result.is_err(), expected.is_some());
+        app.model_preference_saved(result);
+        assert_eq!(app.last_model(), expected);
+    }
+}
+
+#[test]
+fn failed_write_rebases_a_later_choice_on_the_stored_route() {
+    let mut app = remembered_draft();
+    let stored = app.last_model().cloned();
+    let later = ModelChoice::Last(Some(ModelRef::new("other", "later")));
+    app.remember_model_choice(ModelChoice::Last(None));
+    app.remember_model_choice(later.clone());
+    app.model_preference_saved(Err((None, "busy".into())));
+    let Some(Job::SaveModelPreference(change)) = app.effects.pop() else {
+        panic!("lost the later selection");
+    };
+    assert_eq!(change.previous, ModelChoice::Last(stored));
+    assert_eq!(change.choice, later);
+    app.model_preference_saved(Err((None, "busy".into())));
+    assert_eq!(
+        ModelChoice::Last(app.last_model().cloned()),
+        change.previous
+    );
+}
+
+#[test]
+fn restoring_a_rejected_first_send_uses_the_commands_route() {
+    let mut app = remembered_draft();
+    let chosen = model();
+    app.default_model_updated(app.model_version, Ok(chosen.clone()));
+    app.send(kuku_client::Timing::Steer);
+    let Some(Job::Save(command)) = app.effects.pop() else {
+        panic!("missing first send");
+    };
+    let old = app.active.clone();
+    app.remember_model_choice(ModelChoice::Last(Some(ModelRef::new("other", "new"))));
+    app.new_draft();
+    app.panes.remove(&old);
+    app.effects.clear();
+    app.restore_rejected(&command.command_id);
+    assert_eq!(app.pane().draft.text(), "Keep the draft");
+    assert!(app.effects.iter().any(|effect| matches!(effect, Job::Model(config, _)
+        if config.model.as_ref() == Some(&chosen.model) && config.connection.as_ref() == Some(&chosen.connection))));
+    assert_eq!(app.last_model().unwrap().model, "new");
+}
+
+#[test]
+fn late_shared_thinking_save_keeps_the_newer_choice_for_that_route() {
+    let mut app = remembered_draft();
+    let route = app.last_model().unwrap().clone();
+    let clear = ModelChoice::Thinking(route.clone(), None);
+    assert!(app.begin_default_save(clear.clone()));
+    app.remember_model_choice(ModelChoice::Thinking(route, Some("high".into())));
+    app.model_preference_saved(Ok(()));
+    assert!(!app.finish_default_save(clear, true));
+    let mut chosen = model();
+    chosen.capabilities.reasoning_efforts = vec!["high".into()];
+    app.default_model_updated(app.model_version, Ok(chosen));
+    assert_eq!(
+        app.pane().config().reasoning_effort.as_deref(),
+        Some("high")
+    );
+    assert!(!app.saving_model_preferences());
 }

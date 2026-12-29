@@ -38,6 +38,9 @@ impl App {
             &mut self.text_selection
         };
         let action = selection.mouse(mouse, screen, click);
+        if matches!(&action, Some(MouseAction::Click(_))) {
+            self.clear_agent_enter_guard();
+        }
         let focus = &self.pane().contextual_focus;
         let dismiss_cache_warning = matches!(&action,
             Some(MouseAction::Click(ClickTarget::Contextual(control @ ContextControl::CacheWarning { .. })))

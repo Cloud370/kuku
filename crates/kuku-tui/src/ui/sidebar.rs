@@ -234,7 +234,12 @@ impl App {
                     KeyCode::Esc => self.sidebar.overlay = false,
                     _ if self.sidebar.area.is_empty() => {}
                     KeyCode::Enter => match self.sidebar.tabs[0] {
-                        Tab::Agents => agents::select(self),
+                        Tab::Agents => {
+                            agents::select(self);
+                            if !self.sidebar.overlay {
+                                self.guard_agent_enter();
+                            }
+                        }
                         Tab::Jobs => self.sidebar_action(Action::Browse),
                         Tab::Changes => self.sidebar.overlay = !changes::open_selected(self),
                     },
@@ -321,6 +326,7 @@ impl App {
                 }
                 if let Some(action) = s.pressed.take() {
                     if s.hit(at) == Some(&action) {
+                        self.clear_agent_enter_guard();
                         self.sidebar_action(action);
                     }
                     return true;

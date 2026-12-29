@@ -126,7 +126,14 @@ impl App {
         let jump = pane.turn_jump.take();
         if let Some(older) = pane.transcript.edit_page_direction() {
             self.navigate_message_edits(older);
-        } else if let Some(edge) = jump {
+        } else if let Some(edge) = jump
+            && pane.keyboard_focus == super::KeyboardFocus::Transcript
+            && pane.transcript.is_reading()
+            && !pane.contextual_focus.active
+            && self.modal.is_none()
+        {
+            // A late page may extend the cache, but only the reader that
+            // requested the jump still owns the viewport and keyboard.
             self.navigate_history(crate::transcript::ReadingTarget::Turn(edge));
         }
     }

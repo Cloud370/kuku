@@ -165,7 +165,9 @@ impl App {
                 target: target.clone(),
                 effort: effort.clone(),
             };
-            self.effects.push(Job::SaveModelSetting(change));
+            if self.begin_default_save(ModelChoice::Thinking(change.target.route.clone(), None)) {
+                self.effects.push(Job::SaveModelSetting(change));
+            }
         } else {
             self.problem(ui().app_route_changed());
         }

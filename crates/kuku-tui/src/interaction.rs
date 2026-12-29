@@ -32,6 +32,17 @@ mod thinking;
 const MOUSE_SCROLL_LINES: isize = 3;
 
 impl App {
+    pub(crate) fn guard_agent_enter(&mut self) {
+        self.wait_for_enter_release = true;
+        self.agent_enter_guard = true;
+    }
+
+    pub(crate) fn clear_agent_enter_guard(&mut self) {
+        if std::mem::take(&mut self.agent_enter_guard) {
+            self.wait_for_enter_release = false;
+        }
+    }
+
     pub(crate) fn event(&mut self, event: Event, screen: &Buffer) {
         self.locale()
             .using(|| self.handle_event(event, screen, crate::open_browser));
@@ -47,8 +58,33 @@ impl App {
         {
             if key.code == KeyCode::Enter {
                 self.wait_for_enter_release = false;
+                self.agent_enter_guard = false;
             }
             return;
+        }
+        // Plain terminals report held Enter as successive presses. An Agent
+        // selection can expose a request before the composer sees the key.
+        // Only guard physical input here, never a button's synthetic Enter.
+        if self.agent_enter_guard {
+            match &event {
+                Event::Key(key)
+                    if Shortcut::ENTER.matches(*key) || Shortcut::NEXT_TURN.matches(*key) =>
+                {
+                    if self.modal.is_some() || !self.composer_focused() {
+                        return;
+                    }
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if self.modal.is_none() && Shortcut::TAB.matches(*key) && self.guarded_draft() {
+                        // Let the composer consume its advertised Tab before sending.
+                        self.agent_enter_guard = false;
+                    } else {
+                        self.clear_agent_enter_guard();
+                    }
+                }
+                Event::Paste(_) => self.clear_agent_enter_guard(),
+                _ => {}
+            }
         }
         if matches!(self.modal, Some(Modal::Language(_))) {
             self.language_event(event);

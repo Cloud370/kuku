@@ -26,6 +26,7 @@ pub(crate) struct AgentActivities {
     roster: BTreeMap<u64, AgentSummary>,
     roster_cursor: Option<u64>,
     revision: u64,
+    picker_revision: u64,
     minimum_cursor: u64,
 }
 
@@ -62,6 +63,10 @@ impl AgentActivities {
 
     pub(crate) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(super) fn picker_revision(&self) -> u64 {
+        self.picker_revision
     }
 
     pub(super) fn status(&self, address: &str) -> Option<Activity> {
@@ -201,7 +206,17 @@ impl AgentActivities {
 
     fn observe_live(&mut self, address: &str, execution: u64, cursor: u64, event: &Value) -> bool {
         if let Some(agent) = self.agents.get_mut(address) {
-            return agent.live(execution, cursor, event);
+            let before = agent.activity();
+            let preview_changed = agent.live(execution, cursor, event);
+            if before != agent.activity() {
+                return true;
+            }
+            // Only the transcript displays live previews. Keep an in-progress
+            // picker click valid while the same Agent continues streaming.
+            if preview_changed {
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return false;
         }
         if execution <= self.minimum_cursor || self.agents.len() >= MAX_AGENTS {
             return false;
@@ -239,6 +254,7 @@ impl AgentActivities {
 
     fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.picker_revision = self.revision;
     }
 }
 
@@ -382,7 +398,6 @@ impl TrackedAgent {
         if cursor < self.phase_cursor {
             return false;
         }
-        let before = self.activity();
         let mut preview_changed = false;
         if self.execution != Some(execution) {
             if execution <= self.state_cursor {
@@ -411,7 +426,7 @@ impl TrackedAgent {
             Some("model_request" | "model_recovery") => preview_changed |= self.clear_preview(),
             _ => {}
         }
-        preview_changed || before != self.activity()
+        preview_changed
     }
 
     fn clear_preview(&mut self) -> bool {

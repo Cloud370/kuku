@@ -758,6 +758,88 @@ fn question_reply_restores_composer_after_request_clears() {
     assert_eq!("existing draftx", app.pane().draft.text());
 }
 
+fn drawer_request(question: serde_json::Value, permission: serde_json::Value) -> App {
+    let mut app = app();
+    app.permission_mode = Some(kuku_client::PermissionMode::Ask);
+    let mut state = snapshot(&app, "waiting", question, permission);
+    state.agents.push(
+        serde_json::from_value(json!({
+            "address":"main", "creation_event_id":1, "status":"waiting", "pending_inputs":0,
+            "permission":state.agent.permission, "questions":state.agent.questions
+        }))
+        .unwrap(),
+    );
+    load(&mut app, state);
+    app.pane_mut().draft.insert("unsent main");
+    app.effects.clear();
+    app
+}
+
+fn enter_from_drawer(app: &mut App) {
+    screen(app, 80, 26);
+    app.toggle_sidebar();
+    screen(app, 80, 26);
+    key(app, KeyCode::Enter, KeyModifiers::NONE);
+}
+
+#[test]
+fn drawer_enter_cannot_apply_the_default_approval() {
+    for mouse in [false, true] {
+        let request = json!({
+            "id":"p-main", "conversation":"main", "turn":1, "tool_call_id":"write",
+            "tool":"write_file", "risk":"high", "summary":"Change file",
+            "candidate":"diff", "source":"permission_mode"
+        });
+        let mut app = drawer_request(json!(null), request.clone());
+        let list = serde_json::from_value(json!([
+            {"request":request,"job_id":null,"blocks_turn":true}
+        ]))
+        .unwrap();
+        app.update(Update::PendingApprovals(app.selection(), Ok(list)));
+        app.effects.clear();
+        enter_from_drawer(&mut app);
+        assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+        assert!(screen(&mut app, 80, 26).contains("y  Allow once"));
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.modal, Some(Modal::Approvals(_))));
+        assert!(app.effects.is_empty());
+        if mouse {
+            let mut terminal = Terminal::new(TestBackend::new(80, 26)).unwrap();
+            let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let point = super::text_position(frame.buffer, "Enter Apply");
+            click(&mut app, frame.buffer, point);
+        } else {
+            key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        }
+        assert!(matches!(saved_input(&app).action,
+            Action::ReplyPermission { request_id, allow } if request_id == "p-main" && allow == mouse));
+        assert_eq!(app.pane().draft.text(), "unsent main");
+    }
+}
+
+#[test]
+fn drawer_enter_cannot_submit_a_restored_question_answer() {
+    let question = json!({
+        "id":"q", "agent":"main", "turn":1, "tool_call_id":"ask", "text":"Which target?"
+    });
+    let mut app = drawer_request(question, json!(null));
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    event(&mut app, Event::Paste("workspace".into()));
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.effects.clear();
+    enter_from_drawer(&mut app);
+    assert_eq!(app.question_prompt().unwrap().editor.text(), "workspace");
+    screen(&mut app, 80, 26);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.effects.is_empty() && app.question_prompt().is_some());
+    key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(saved_input(&app).action,
+        Action::ReplyQuestion { request_id, text } if request_id == "q" && text == "workspace!"));
+    assert_eq!(app.pane().draft.text(), "unsent main");
+}
+
 #[test]
 fn repeated_enter_after_question_reply_cannot_submit_the_main_draft() {
     use crossterm::event::{KeyEvent, KeyEventKind};

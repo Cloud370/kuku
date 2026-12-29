@@ -23,6 +23,7 @@ service-bytes = 字节
 service-output = 已保存的输出
 service-not-running = 本地 kuku 服务未运行，按 Ctrl+R 连接。
 service-changed = kuku 服务已变化，按 Ctrl+R 重连。
+service-config-switched = 本地服务已切换配置文件。请另开一个 kuku 窗口使用新配置。
 service-draining = 正在等待任务结束
 service-read-output = 正在读取已保存的输出…
 service-retry = 记录了重试决定

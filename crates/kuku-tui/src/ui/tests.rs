@@ -688,6 +688,71 @@ fn drawer_keeps_keyboard_focus_through_resize_and_cannot_edit_hidden_input() {
 }
 
 #[test]
+fn agent_selection_enter_cannot_send_the_restored_draft() {
+    use crossterm::event::KeyEventKind;
+
+    for drawer in [false, true] {
+        let mut app = team();
+        key(&mut app, KeyCode::Right, KeyModifiers::ALT);
+        assert_eq!(app.active.agent, "reviewer01");
+        screen(&mut app, 80, 30);
+        if drawer {
+            app.toggle_sidebar();
+        } else {
+            app.open_agents();
+        }
+        screen(&mut app, 80, 30);
+        key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        screen(&mut app, 80, 30);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.active.agent, "main");
+        assert!(app.modal.is_none() && app.composer_focused());
+        app.effects.clear();
+        screen(&mut app, 80, 30);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert!(app.effects.is_empty());
+        assert_eq!(app.pane().draft.text(), "unsent main");
+        if drawer {
+            key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        } else {
+            event(
+                &mut app,
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                    KeyEventKind::Release,
+                )),
+            );
+        }
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let command = saved_input(&app);
+        assert_eq!(command.target.agent, "main");
+        assert!(matches!(command.action, Action::Send { text, .. } if text == "unsent main"));
+    }
+}
+
+#[test]
+fn path_completion_enter_keeps_the_next_send_available() {
+    let mut app = team();
+    app.pane_mut().draft.set_text("inspect Car".into());
+    app.picker(
+        PickerKind::Paths(8..11),
+        vec![Choice::new(
+            "Cargo.toml",
+            "",
+            ChoiceKind::Path("Cargo.toml".into()),
+        )],
+    );
+    screen(&mut app, 80, 26);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.pane().draft.text(), "inspect Cargo.toml ");
+    assert!(app.modal.is_none() && !app.wait_for_enter_release);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(saved_input(&app).action, Action::Send { .. }));
+}
+
+#[test]
 fn switching_agent_keeps_drafts_and_read_position_and_ignores_old_observer() {
     let mut app = app();
     let main = app.active.clone();
@@ -1293,6 +1358,51 @@ fn picker_drag_copies_and_click_switches_to_the_scrolled_model_row() {
         app.effects.as_slice(),
         [Job::ClosePicker, Job::Model(..)]
     ));
+}
+
+#[test]
+fn agent_picker_click_survives_another_agents_live_preview() {
+    let mut app = team();
+    app.update(Update::WatchConnected(app.selection()));
+    let stream = |app: &mut App, content: &str| {
+        app.update(Update::Observation(
+            app.selection(),
+            Observation::Live {
+                agent: "reviewer01".into(),
+                execution_id: 53,
+                cursor: 54,
+                turn: Some(1),
+                turn_number: Some(1),
+                event: json!({"type":"text","content":content}),
+            },
+        ));
+    };
+    stream(&mut app, "first");
+    app.open_agents();
+    let mut terminal = Terminal::new(TestBackend::new(84, 32)).unwrap();
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let point = text_position(frame.buffer, "@reviewer02");
+    let left = MouseButton::Left;
+    app.event(
+        mouse(MouseEventKind::Down(left), point, KeyModifiers::NONE),
+        frame.buffer,
+    );
+    let revision = app.related_agents.revision();
+    stream(&mut app, " second");
+    assert_ne!(app.related_agents.revision(), revision);
+    assert!(
+        app.related_agents.iter().any(|agent| {
+            agent.address == "reviewer01" && agent.preview == Some("first second")
+        })
+    );
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    assert_eq!(point, text_position(frame.buffer, "@reviewer02"));
+    app.event(
+        mouse(MouseEventKind::Up(left), point, KeyModifiers::NONE),
+        frame.buffer,
+    );
+    assert_eq!(app.active.agent, "reviewer02");
+    assert!(app.modal.is_none() && !app.wait_for_enter_release);
 }
 
 #[test]

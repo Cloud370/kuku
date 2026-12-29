@@ -73,7 +73,7 @@ impl NotificationSettings {
 pub(crate) struct Preferences {
     pub(crate) language: Option<Language>,
     pub(crate) palette: Palette,
-    pub(crate) models: ModelPreferences,
+    pub(crate) models: BTreeMap<String, ModelPreferences>,
     pub(crate) notifications: NotificationSettings,
     pub(crate) statusline: StatusLineSettings,
     pub(crate) problem: Option<String>,
@@ -95,12 +95,21 @@ impl Preferences {
             ..Default::default()
         };
         let mut language = None;
-        let mut models = ModelPreferences::default();
+        let mut models = BTreeMap::<String, ModelPreferences>::new();
         let mut palette = None;
         let mut problem = None;
         match path.as_deref().map_err(Clone::clone).and_then(load_file) {
-            Ok(mut file) => {
-                models = file.take_models(&service_key(options));
+            Ok(file) => {
+                // Startup precedes discovery of the managed service's actual config.
+                for (service, last) in file.last_model {
+                    models.entry(service).or_default().last = Some(last);
+                }
+                for (service, thinking) in file.thinking {
+                    models.entry(service).or_default().thinking = thinking;
+                }
+                for (service, tiers) in file.service_tiers {
+                    models.entry(service).or_default().tiers = tiers;
+                }
                 language = file.language;
                 notifications.active = file.notifications.unwrap_or_default();
                 let locale = language
@@ -291,20 +300,24 @@ impl ModelPreferences {
     }
 }
 
-fn service_key(options: &ConnectionOptions) -> String {
+pub(crate) fn remote_model_service(endpoint: &str) -> String {
     use sha2::{Digest, Sha256};
-    if let Some(endpoint) = &options.remote {
-        format!(
-            "remote-{:x}",
-            Sha256::digest(endpoint.trim_end_matches('/').as_bytes())
-        )
-    } else if let Some(config) = &options.config {
+    format!(
+        "remote-{:x}",
+        Sha256::digest(endpoint.trim_end_matches('/').as_bytes())
+    )
+}
+
+// Both paths come from the authenticated managed service, after path resolution.
+pub(crate) fn local_model_service(data_dir: &Path, config: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    if config == data_dir.join("config.toml") {
+        "local".into()
+    } else {
         format!(
             "config-{:x}",
             Sha256::digest(config.as_os_str().as_encoded_bytes())
         )
-    } else {
-        "local".into()
     }
 }
 
@@ -316,16 +329,18 @@ pub(crate) struct ModelChange {
 
 pub(crate) fn save_model_preference(
     options: &ConnectionOptions,
+    service: &str,
     change: &ModelChange,
-) -> Result<(), String> {
-    let path = preferences_path(options)?;
-    let service = service_key(options);
+) -> ModelSave {
+    let path = preferences_path(options).map_err(|error| (None, error))?;
+    let mut observed = None;
     modify(&path, |file, mut parsed| {
-        let current = parsed.take_models(&service).replace(&change.choice);
+        let current = parsed.take_models(service).replace(&change.choice);
         if current == change.choice {
             return Ok(());
         }
         if current != change.previous {
+            observed = Some(current);
             return Err(ui().preferences_conflict().into());
         }
         let root = file.as_table_mut();
@@ -337,7 +352,7 @@ pub(crate) fn save_model_preference(
                     entry.insert("model", route.model.as_str().into());
                     value(entry)
                 });
-                set_preference(root, &["last_model", &service], item)
+                set_preference(root, &["last_model", service], item)
             }
             ModelChoice::Thinking(route, setting) | ModelChoice::Tier(route, setting) => {
                 let group = if matches!(change.choice, ModelChoice::Thinking(..)) {
@@ -347,14 +362,16 @@ pub(crate) fn save_model_preference(
                 };
                 set_preference(
                     root,
-                    &[group, &service, &route.connection, &route.model],
+                    &[group, service, &route.connection, &route.model],
                     setting.as_deref().map(value),
                 )
             }
         }
     })
-    .map_err(|error| file_problem(&path, error))
+    .map_err(|error| (observed, file_problem(&path, error)))
 }
+
+pub(crate) type ModelSave = Result<(), (Option<ModelChoice>, String)>;
 
 // Only edit the selected leaf. Keep other services and hand-written comments.
 fn set_preference(
@@ -428,6 +445,9 @@ fn modify(
     parse_file(&content)?;
     if read_file(path).map_err(|e| e.to_string())? != original {
         return Err(ui().preferences_conflict().into());
+    }
+    if original == content {
+        return Ok(());
     }
     replace_file(path, &content).map_err(|e| e.to_string())
 }
@@ -559,6 +579,42 @@ mod tests {
         assert_eq!(crate::i18n::ui(), Locale::En);
     }
 
+    fn read_models(options: &ConnectionOptions, service: &str) -> super::ModelPreferences {
+        Preferences::read(options, None)
+            .models
+            .remove(service)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn managed_preferences_follow_the_resolved_config_not_its_argument() {
+        use super::local_model_service;
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let config = |folder: &str| {
+            let dir = root.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("config.toml");
+            fs::write(&file, "").unwrap();
+            file
+        };
+        let a = config("project-a");
+        let b = config("project-b");
+        let service = |path: &std::path::Path| {
+            let local = kuku_client::local::LocalService::resolve(&root, Some(path)).unwrap();
+            local_model_service(local.data_dir(), local.config_path())
+        };
+        assert_ne!(service(&a), service(&b));
+        let alias = root
+            .join("project-b")
+            .join("..")
+            .join("project-a")
+            .join("config.toml");
+        assert_eq!(service(&alias), service(&a));
+        assert_eq!(service(&a), local_model_service(&root, &a));
+        assert_eq!(service(&config(".")), "local");
+    }
+
     #[test]
     fn main_model_and_service_tier_survive_restart_and_clear_independently() {
         use super::{ModelChange, ModelChoice, ModelPreferences, save_model_preference};
@@ -571,27 +627,28 @@ mod tests {
             remote: Some("https://other.test".into()),
             ..local.clone()
         };
+        let remote_service = super::remote_model_service(remote.remote.as_deref().unwrap());
         let route = kuku::config::ModelRef::new("lab.net", "org/model.v2");
         let mut settings = ModelPreferences::default();
         let mut save = |choice| {
             let previous = settings.replace(&choice);
-            save_model_preference(&local, &ModelChange { previous, choice }).unwrap();
+            save_model_preference(&local, "local", &ModelChange { previous, choice }).unwrap();
         };
         save(ModelChoice::Last(Some(route.clone())));
         save(ModelChoice::Tier(route.clone(), Some("fast".into())));
         save(ModelChoice::Thinking(route.clone(), Some("high".into())));
-        let loaded = Preferences::read(&local, None).models;
+        let loaded = read_models(&local, "local");
         assert_eq!(loaded.last, Some(route.clone()));
         assert_eq!(loaded.tiers["lab.net"]["org/model.v2"], "fast");
         assert_eq!(loaded.thinking["lab.net"]["org/model.v2"], "high");
-        let other = Preferences::read(&remote, None).models;
+        let other = read_models(&remote, &remote_service);
         assert!(other.last.is_none() && other.tiers.is_empty());
         save(ModelChoice::Tier(route.clone(), None));
-        let loaded = Preferences::read(&local, None).models;
+        let loaded = read_models(&local, "local");
         assert!(loaded.tiers.is_empty());
         assert_eq!(loaded.last, Some(route));
         save(ModelChoice::Last(None));
-        let loaded = Preferences::read(&local, None).models;
+        let loaded = read_models(&local, "local");
         assert!(loaded.last.is_none());
         assert_eq!(loaded.thinking["lab.net"]["org/model.v2"], "high");
     }
@@ -610,6 +667,7 @@ mod tests {
             remote: Some("https://remote.test/api".into()),
             ..local.clone()
         };
+        let remote_service = super::remote_model_service(remote.remote.as_deref().unwrap());
         let original = "# do not discard\nlanguage = 'en'\n[theme]\nbase='light'\n";
         fs::write(&path, original).unwrap();
         let route = ModelRef::new("lab.a", "org/model.v2");
@@ -618,27 +676,27 @@ mod tests {
             previous: ModelChoice::Thinking(route.clone(), None),
             choice: level("low"),
         };
-        save_model_preference(&local, &change).unwrap();
-        assert!(Preferences::read(&remote, None).models.thinking.is_empty());
+        save_model_preference(&local, "local", &change).unwrap();
+        assert!(read_models(&remote, &remote_service).thinking.is_empty());
         change.choice = level("medium");
-        save_model_preference(&remote, &change).unwrap();
+        save_model_preference(&remote, &remote_service, &change).unwrap();
         let saved = fs::read_to_string(&path).unwrap();
         assert!(
             saved.contains(original) && !saved.contains("remote.test"),
             "{saved}"
         );
-        assert!(save_model_preference(&local, &change).is_err());
+        assert!(save_model_preference(&local, "local", &change).is_err());
         assert_eq!(saved, fs::read_to_string(&path).unwrap());
         assert_eq!(
-            Preferences::read(&local, None).models.thinking["lab.a"]["org/model.v2"],
+            read_models(&local, "local").thinking["lab.a"]["org/model.v2"],
             "low"
         );
         change.previous = level("low");
         change.choice = ModelChoice::Thinking(route.clone(), None);
-        save_model_preference(&local, &change).unwrap();
-        assert!(Preferences::read(&local, None).models.thinking.is_empty());
+        save_model_preference(&local, "local", &change).unwrap();
+        assert!(read_models(&local, "local").thinking.is_empty());
         assert_eq!(
-            Preferences::read(&remote, None).models.thinking["lab.a"]["org/model.v2"],
+            read_models(&remote, &remote_service).thinking["lab.a"]["org/model.v2"],
             "medium"
         );
     }

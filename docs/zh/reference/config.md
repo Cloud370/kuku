@@ -362,7 +362,9 @@ custom = "https://example.com/latest.json"
 
 在主 Agent 用 `/model` 选过模型后，重启 TUI 或执行 `/new` 会优先用它。连接或模型已删除时会提示并回到配置的默认模型。用 `Alt+D` 设定公共默认模型也会清除上次选择。子 Agent 的选择只对自己生效，打开已有会话也不会改变新会话的偏好。
 
-`tui.toml` 的 `[last_model]` 按服务保存连接和模型。主 Agent 的思考等级、服务档位（含 Fast）分别保存在 `[thinking.<service>.<connection>]` 和 `[service_tiers.<service>.<connection>]`，按精确模型 ID 匹配，只恢复仍受支持的选项。选“跟随模型默认值”会清除对应档位。默认本机服务使用 `local`，远程地址和自定义配置路径按摘要隔离。CLI 和 SDK 不读取这些偏好。
+`tui.toml` 的 `[last_model]` 按服务保存连接和模型。主 Agent 的思考等级、服务档位（含 Fast）分别保存在 `[thinking.<service>.<connection>]` 和 `[service_tiers.<service>.<connection>]`，按精确模型 ID 匹配，只恢复仍受支持的选项。如果无法核实上次选择的模型，TUI 会保留草稿。请重试或重选模型，再发送或执行 `/save`。选“跟随模型默认值”会清除对应档位。CLI 和 SDK 不读取这些偏好。
+
+TUI 按本机服务实际使用的配置文件区分偏好。默认文件使用 `local`，自定义路径和远程地址各有独立的标识。重连时如果服务换了配置文件，请重新打开 TUI。如果其他窗口刚改过同一个选项，请核对后再保存。
 
 首次交互启动先选语言，再配置模型。通过 `/language` 在当前窗口预览，按 Enter 保存。`auto` 跟随系统，简体中文区域显示中文，其他语言回退到英文。也可指定 `zh-CN` 或 `en`。Agent 指令、回复、工具 ID、路径和日志保持原文。
 

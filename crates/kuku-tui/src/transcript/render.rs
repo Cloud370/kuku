@@ -34,7 +34,7 @@ impl Transcript {
         let (blocks, start, following, edges) = if let Some(reading) = &mut self.reading {
             let more = [
                 reading.window.older.is_some(),
-                reading.newer.is_some() || reading.unseen,
+                reading.forward_cursor(&self.recent).is_some(),
             ];
             let blocks = reading.window.blocks(layout);
             if std::mem::take(&mut reading.rebase_after_page) {
