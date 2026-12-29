@@ -229,7 +229,7 @@ fn tools_have_paired_bounded_updates_without_arguments_or_results() {
     let call = stored(json!({
         "id": 3, "ts": "t", "turn": 1, "kind": "tool.call", "conversation": "main",
         "tool_call_id": id, "request_id": "private", "index": 0,
-        "tool": "run_command", "args": {"command": "private"},
+        "tool": "run_command", "args": {"program": "private", "args": ["private"]},
     }));
     let start = updates.event(&call, true);
     assert_eq!(start, updates.event(&call, false));

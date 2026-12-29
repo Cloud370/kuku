@@ -13,10 +13,9 @@ pub use http::{Client, Error};
 pub use kuku::adapter::ModelSelection;
 pub use kuku::event::StoredEvent;
 pub use kuku::execution::{
-    CommandExecutionFacts, CommandInvocation, CommandResultKind, CommandShell, CommandStdin,
-    CommandTermination, FileCommitState, FileMutationFacts, FileMutationKind, ImageMarker,
-    InputImage, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES, OutputReference, ReportedTests,
-    TestReportFormat,
+    CommandExecutionFacts, CommandInvocation, CommandResultKind, CommandStdin, CommandTermination,
+    FileCommitState, FileMutationFacts, FileMutationKind, ImageMarker, InputImage,
+    MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES, OutputReference, ReportedTests, TestReportFormat,
 };
 pub use kuku::memory::{
     MemoryAction, MemoryChange, MemoryDocument, MemoryEdit, MemoryEntry, MemoryMode, MemoryOrigin,

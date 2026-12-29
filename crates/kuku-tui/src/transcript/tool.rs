@@ -132,18 +132,12 @@ impl Tool {
         };
         let agent_request = AgentRequest::from_call(&name, args);
         let request_title = if matches!(name.as_str(), "run_command" | "run_js") {
-            capped(
-                args["title"]
-                    .as_str()
-                    .or_else(|| args["brief"].as_str())
-                    .map(str::trim),
-                MAX_LABEL_BYTES,
-            )
+            capped(args["title"].as_str().map(str::trim), MAX_LABEL_BYTES)
         } else {
             String::new()
         };
         let command_subject = if name == "run_command" {
-            capped(Some(command::subject(args)), MAX_LABEL_BYTES)
+            capped(args["program"].as_str(), MAX_LABEL_BYTES)
         } else {
             String::new()
         };
@@ -877,8 +871,7 @@ impl Tool {
             }
             let command = outcome.command_preview.as_deref();
             if let Some(exit) = outcome.exit_code {
-                let label = command.map_or("exit", command::CommandPreview::exit_label);
-                status.extend(command::exit_metric(label, exit).spans);
+                status.extend(command::exit_metric(exit).spans);
             } else if let Some(signal) = command.and_then(command::CommandPreview::signal) {
                 status.extend(
                     Row::metric(
@@ -1122,6 +1115,10 @@ fn arguments_json(args: &Value) -> String {
     if args.is_null() || args.as_object().is_some_and(Map::is_empty) {
         return String::new();
     }
+    bounded_json(args)
+}
+
+fn bounded_json<T: serde::Serialize + ?Sized>(args: &T) -> String {
     let mut bytes = [0; MAX_DETAIL_BYTES];
     let mut room = bytes.as_mut_slice();
     let incomplete = serde_json::to_writer(&mut room, args).is_err();

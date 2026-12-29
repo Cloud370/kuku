@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::context::ToolSchema;
-use crate::execution::CommandShell;
 
 use super::builtin;
 
@@ -157,7 +156,7 @@ pub(crate) fn session_registry(skills_enabled: bool) -> Vec<ToolDefinition> {
             false,
             "edit",
         ),
-        run_command_definition(&[], true),
+        run_command_definition(),
         tool(
             "fetch_url",
             "Download a URL. Use read_output with the returned output ID when available.",
@@ -194,81 +193,38 @@ pub(crate) fn to_tool_schemas(registry: &[ToolDefinition]) -> Vec<ToolSchema> {
         .collect()
 }
 
-pub(crate) fn run_command_definition(shells: &[CommandShell], session: bool) -> ToolDefinition {
-    let mut schema = serde_json::json!({
+pub(crate) fn run_command_definition() -> ToolDefinition {
+    let schema = serde_json::json!({
         "type": "object",
         "additionalProperties": false,
         "properties": {
             "program": {"type": "string", "description": "Executable name on the service PATH or a path. Prefix cwd-relative paths with './'."},
             "args": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Literal arguments to program."},
             "timeout": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Optional deadline in seconds. The Session budget includes time spent waiting to start."},
-            "cwd": {"type": "string", "default": ".", "description": "Optional absolute or workspace-relative working directory."}
+            "cwd": {"type": "string", "default": ".", "description": "Optional absolute or workspace-relative working directory."},
+            "background": {
+                "type":"boolean",
+                "description":"After the command starts, return a Job handle if it is still running after one second."
+            },
+            "title": action_title_schema()
         },
         "required": ["program"]
     });
-    if session {
-        schema["properties"]["background"] = serde_json::json!({
-            "type":"boolean",
-            "description":"After the command starts, return a Job handle if it is still running after one second."
-        });
-        schema["properties"]["title"] = action_title_schema();
-        return tool(
-            "run_command",
-            r#"Run a program directly, e.g. {"program":"git","args":["status"]}. The default deadline is 300 seconds including admission. Check the exit code and reuse the output ID for more data."#,
-            schema,
-            false,
-            "command",
-        );
-    }
-    let mut description = "Run a command in the Agent workspace.".to_string();
-    schema["properties"]["timeout"] = serde_json::json!({
-        "type":"integer","minimum":1,"maximum":u32::MAX,
-        "description":"Optional process deadline in seconds."
-    });
-    schema["properties"]["brief"] = serde_json::json!({
-        "type":"string","description":"Optional short description of the action."
-    });
-    if !shells.is_empty() {
-        description.push_str(
-            " Use shell command text only when shell syntax is needed or explicitly requested.",
-        );
-        let platform_shell = if cfg!(windows) {
-            CommandShell::Powershell
-        } else {
-            CommandShell::Sh
-        };
-        let mut command_fields = vec!["command"];
-        schema["properties"]["shell"] = serde_json::json!({
-            "type": "string", "enum": shells, "description": "Interpreter for command text."
-        });
-        if shells.contains(&platform_shell) {
-            let default = serde_json::json!(platform_shell);
-            description.push_str(&format!(" When omitted, shell defaults to {default}."));
-            schema["properties"]["shell"]["default"] = default;
-        } else {
-            description.push_str(" For shell syntax, supply command and a listed shell.");
-            command_fields.push("shell");
-        }
-        if shells.contains(&CommandShell::Cmd) {
-            description.push_str(" Use shell='cmd' for .bat or .cmd files.");
-        }
-        schema["properties"]["command"] = serde_json::json!({
-            "type": "string", "description": "Shell text evaluated by the selected interpreter. The result reports the outer shell's exit code."
-        });
-        schema.as_object_mut().unwrap().remove("required");
-        schema["oneOf"] = serde_json::json!([
-            {"required": ["program"], "not": {"anyOf": [{"required": ["shell"]}, {"required": ["command"]}]}},
-            {"required": command_fields, "not": {"required": ["program"]}, "properties": {"args": {"maxItems": 0}}}
-        ]);
-    }
-    description.push_str(r#" For literal arguments use {"program":"git","args":["status"]}. Prefix a workspace-relative program with './'. Reports exit status, elapsed time and the retained output ID."#);
-    tool("run_command", &description, schema, false, "command")
+    tool(
+        "run_command",
+        r#"Run a program directly, e.g. {"program":"git","args":["status"]}. The default deadline is 300 seconds including admission. Check the exit code and reuse the output ID for more data."#,
+        schema,
+        false,
+        "command",
+    )
 }
+
+pub(crate) const MAX_ACTION_TITLE_CHARS: usize = 80;
 
 pub(crate) fn action_title_schema() -> Value {
     serde_json::json!({
         "type":"string",
-        "maxLength":80,
+        "maxLength":MAX_ACTION_TITLE_CHARS,
         "description":"Optional short purpose shown to the user. Omit when the action is self-explanatory."
     })
 }
@@ -293,8 +249,7 @@ fn tool(
 mod tests {
     use serde_json::json;
 
-    use super::{ToolDefinition, run_command_definition, session_registry};
-    use crate::execution::CommandShell;
+    use super::{ToolDefinition, session_registry};
     use crate::tool::builtin::run_command::{command_permission_candidate, prepare_command_args};
     use crate::tool::run_js::{ScriptOperation, method_definitions};
 
@@ -314,7 +269,7 @@ mod tests {
             command_permission_candidate(&resolved),
             json!({
                 "cwd": workspace.path().canonicalize().unwrap(),
-                "invocation": {"mode":"program", "program":"git", "args":[]}
+                "invocation": {"program":"git", "args":[]}
             })
             .to_string()
         );
@@ -336,9 +291,17 @@ mod tests {
         assert!(prepare_command_args(&mut bounded, workspace.path(), &session).is_ok());
         background["background"] = json!("yes");
         assert!(prepare_command_args(&mut background, workspace.path(), &session).is_err());
+        for title in [
+            json!(false),
+            json!("界".repeat(super::MAX_ACTION_TITLE_CHARS + 1)),
+        ] {
+            let mut invalid = json!({"program":"git","title":title});
+            assert!(prepare_command_args(&mut invalid, workspace.path(), &session).is_err());
+        }
         for (field, value) in [
             ("command", json!("git status")),
             ("shell", json!("sh")),
+            ("env", json!({"RUST_LOG":"debug"})),
             ("brief", json!("Git status")),
         ] {
             let mut args = minimal.clone();
@@ -349,40 +312,8 @@ mod tests {
                     .model_content
                     .contains(&format!("does not accept {field:?}"))
             );
-        }
-    }
-
-    #[test]
-    fn shell_text_requires_a_listed_interpreter_when_the_platform_default_is_absent() {
-        let workspace = tempfile::tempdir().unwrap();
-        let definition = run_command_definition(&[CommandShell::Bash], false);
-        assert!(
-            definition
-                .description
-                .contains("only when shell syntax is needed")
-        );
-        assert!(
-            definition
-                .description
-                .contains(r#"{"program":"git","args":["status"]}"#)
-        );
-        let schema = &definition.input_schema;
-        assert!(schema["properties"]["shell"].get("default").is_none());
-        assert_eq!(schema["oneOf"][1]["required"], json!(["command", "shell"]));
-        let mut args = json!({"command":"echo ready", "cwd":".", "timeout":5});
-        assert!(prepare_command_args(&mut args, workspace.path(), &definition).is_err());
-        args["shell"] = json!("bash");
-        assert!(prepare_command_args(&mut args, workspace.path(), &definition).is_ok());
-        for conflict in [
-            json!({"args":["-c", "other"]}),
-            json!({"program":"other","args":[]}),
-        ] {
-            let mut mixed = args.clone();
-            mixed
-                .as_object_mut()
-                .unwrap()
-                .extend(conflict.as_object().unwrap().clone());
-            assert!(prepare_command_args(&mut mixed, workspace.path(), &definition).is_err());
+            assert!(result.model_content.contains("program"));
+            assert!(result.model_content.contains("args"));
         }
     }
 

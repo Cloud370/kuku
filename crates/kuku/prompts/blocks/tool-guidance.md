@@ -115,11 +115,12 @@ return {id, errors};
 - To aggregate fresh output, run once inside `run_js` with `const run = await tools.run_command({program,args})`. Check `run.exit_code` and `run.capture_complete`. Use `for await (const text of run.stdout.lines())`. Keep `run.output_ref.id`.
 {% endif %}
 {% endif %}
-- Use a shell only for shell-specific features or an explicit request.
+- Use bare program names on the host PATH. Each call inherits the host environment. Use a shell only for shell-specific features or an explicit request.
 {% if platform is defined and "windows" in platform %}
-- Reserve PowerShell for its scripts and cmdlets. For .cmd/.bat set `program` to `cmd.exe`, e.g. `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`.
+- Reserve PowerShell for its scripts and cmdlets. Prefer `pwsh` when installed. Use `powershell.exe` for Windows PowerShell 5.1. For a one-off variable with PowerShell 7, use `{"program":"pwsh","args":["-NoProfile","-NonInteractive","-Command","$env:RUST_LOG='debug'; cargo test; exit $LASTEXITCODE"]}`.
+- For .cmd/.bat set `program` to `cmd.exe`, e.g. `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`.
 {% elif platform is defined and "linux" in platform %}
-- On Linux, pass each path as one argument without shell quoting. Allow CRLF in whole-line matches.
+- On Linux, to set a variable for one command, use `{"program":"sh","args":["-c","RUST_LOG=debug cargo test"]}`. Otherwise pass each path as one argument without shell quoting. Allow CRLF in whole-line matches.
 {% endif %}
 {% endif %}
 {% if "run_command" in tools or "run_js" in tools %}

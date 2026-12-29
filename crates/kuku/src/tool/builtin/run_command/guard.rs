@@ -35,14 +35,8 @@ const GUARDED_COMMANDS: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn blocked_command_reason(invocation: &CommandInvocation) -> Option<&'static str> {
-    match invocation {
-        CommandInvocation::Program { program, args } => native_guard_reason(program, args),
-        CommandInvocation::Shell { command, .. } => shell_guard_reason(command),
-    }
-}
-
-fn native_guard_reason(program: &str, args: &[String]) -> Option<&'static str> {
-    let program = command_name(program)?;
+    let program = command_name(&invocation.program)?;
+    let args = invocation.args.as_slice();
     let (program, args) = if program == "sudo" {
         let (program, args) = args.split_first()?;
         (command_name(program)?, args)

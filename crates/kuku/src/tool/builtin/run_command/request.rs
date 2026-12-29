@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use tokio::process::Command;
 
-use crate::execution::{CommandInvocation, CommandShell};
+use crate::execution::CommandInvocation;
+use crate::tool::registry::MAX_ACTION_TITLE_CHARS;
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 
-use super::shell::shell_command;
 use crate::util::bound_directory::BoundDirectory;
 
 pub(super) struct PreparedCommand {
@@ -39,50 +39,27 @@ impl CommandRequest {
     ) -> io::Result<PreparedCommand> {
         #[cfg(not(unix))]
         let _ = (directory, memory_bytes);
-        match &self.invocation {
-            CommandInvocation::Program { program, args } => {
-                #[cfg(windows)]
-                let program = if Path::new(program).file_name() == Some(OsStr::new(program)) {
-                    PathBuf::from(program)
-                } else {
-                    self.cwd.join(program)
-                };
-                let mut command = Command::new(program);
-                command.args(args);
-                #[cfg(unix)]
-                super::directory::configure(directory, &mut command)?;
-                #[cfg(unix)]
-                super::native::configure_memory(&mut command, memory_bytes)?;
-                #[cfg(unix)]
-                let executable_paths = super::native::configure(&mut command)?;
-                #[cfg(not(unix))]
-                let executable_paths = vec![PathBuf::from(command.as_std().get_program())];
-                Ok(PreparedCommand {
-                    command,
-                    executable_paths,
-                })
-            }
-            CommandInvocation::Shell { shell, command } => {
-                let command = shell_command(*shell, command).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("selected interpreter {shell:?} was not found"),
-                    )
-                })?;
-                #[cfg(unix)]
-                let command = {
-                    let mut command = command;
-                    super::directory::configure(directory, &mut command)?;
-                    super::native::configure_memory(&mut command, memory_bytes)?;
-                    command
-                };
-                let executable_paths = vec![PathBuf::from(command.as_std().get_program())];
-                Ok(PreparedCommand {
-                    command,
-                    executable_paths,
-                })
-            }
-        }
+        let CommandInvocation { program, args } = &self.invocation;
+        #[cfg(windows)]
+        let program = if Path::new(program).file_name() == Some(OsStr::new(program)) {
+            PathBuf::from(program)
+        } else {
+            self.cwd.join(program)
+        };
+        let mut command = Command::new(program);
+        command.args(args);
+        #[cfg(unix)]
+        super::directory::configure(directory, &mut command)?;
+        #[cfg(unix)]
+        super::native::configure_memory(&mut command, memory_bytes)?;
+        #[cfg(unix)]
+        let executable_paths = super::native::configure(&mut command)?;
+        #[cfg(not(unix))]
+        let executable_paths = vec![PathBuf::from(command.as_std().get_program())];
+        Ok(PreparedCommand {
+            command,
+            executable_paths,
+        })
     }
 }
 
@@ -124,41 +101,20 @@ fn apply_command_defaults(
         .as_object_mut()
         .ok_or_else(|| invalid("run_command expects an object"))?;
     let properties = &definition.input_schema["properties"];
-    if let Some(field) = fields
-        .keys()
-        .find(|field| properties.get(field.as_str()).is_none())
-    {
-        if field == "background" {
-            return Err(invalid(
-                "Set background on the outer run_js call or a direct Session run_command call.",
-            ));
-        }
-        if field == "title" {
-            return Err(invalid(
-                "Set title on the outer run_js({title, code}) call or on a direct Session run_command call.",
-            ));
-        }
-        if field == "timeout" {
-            return Err(invalid(
-                "run_command does not accept \"timeout\". Omit it. The host controls process deadlines.",
-            ));
-        }
-        return Err(invalid(format!("run_command does not accept {field:?}")));
+    if fields.contains_key("background") && properties.get("background").is_none() {
+        return Err(invalid(
+            "Set background on the outer run_js call or a direct Session run_command call.",
+        ));
     }
-    let shell_text = fields.contains_key("command");
-    let mode_field = if shell_text { "shell" } else { "args" };
-    for key in ["cwd", mode_field] {
+    if fields.contains_key("title") && properties.get("title").is_none() {
+        return Err(invalid(
+            "Set title on the outer run_js({title, code}) call or on a direct Session run_command call.",
+        ));
+    }
+    for key in ["cwd", "args"] {
         if let Some(default) = properties[key].get("default") {
             fields.entry(key).or_insert_with(|| default.clone());
         }
-    }
-    if shell_text
-        && fields
-            .get("args")
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-    {
-        fields.remove("args");
     }
     Ok(())
 }
@@ -180,18 +136,21 @@ pub(super) fn run_command_request(
     if let Some(field) = fields.keys().find(|field| {
         !matches!(
             field.as_str(),
-            "program"
-                | "args"
-                | "shell"
-                | "command"
-                | "cwd"
-                | "timeout"
-                | "brief"
-                | "background"
-                | "title"
+            "program" | "args" | "cwd" | "timeout" | "background" | "title"
         )
     }) {
-        return Err(invalid(format!("run_command does not accept {field:?}")));
+        return Err(invalid(format!(
+            "run_command does not accept {field:?}. Pass program and literal args. For variable assignments or shell syntax, use an interpreter as program."
+        )));
+    }
+    if let Some(title) = fields.get("title")
+        && title
+            .as_str()
+            .is_none_or(|title| title.chars().nth(MAX_ACTION_TITLE_CHARS).is_some())
+    {
+        return Err(invalid(format!(
+            "title must be a string of at most {MAX_ACTION_TITLE_CHARS} characters"
+        )));
     }
     let invocation = invocation(args)?;
     let cwd = args
@@ -240,10 +199,8 @@ pub(super) fn run_command_request(
 pub(crate) fn job_invocation(args: &Value) -> Option<CommandInvocation> {
     const LIMIT: usize = 2048;
     let mut remaining = LIMIT;
-    for value in [args.get("program"), args.get("command")]
-        .into_iter()
-        .flatten()
-        .chain(args["args"].as_array().into_iter().flatten())
+    for value in
+        std::iter::once(&args["program"]).chain(args["args"].as_array().into_iter().flatten())
     {
         remaining = remaining.checked_sub(value.as_str()?.len() + 1)?;
     }
@@ -251,29 +208,6 @@ pub(crate) fn job_invocation(args: &Value) -> Option<CommandInvocation> {
 }
 
 fn invocation(args: &Value) -> Result<CommandInvocation, ToolResultEnvelope> {
-    if let Some(shell) = args.get("shell") {
-        if args.get("program").is_some() || args.get("args").is_some() {
-            return Err(invalid(
-                "select either program/args or shell/command, not both",
-            ));
-        }
-        let shell = serde_json::from_value::<CommandShell>(shell.clone())
-            .map_err(|error| invalid(format!("invalid command shell: {error}")))?;
-        let command = args
-            .get("command")
-            .and_then(Value::as_str)
-            .filter(|command| !command.trim().is_empty())
-            .ok_or_else(|| invalid("explicit shell execution requires a nonempty command"))?;
-        return Ok(CommandInvocation::Shell {
-            shell,
-            command: command.to_string(),
-        });
-    }
-    if args.get("command").is_some() {
-        return Err(invalid(
-            "No default shell is advertised. Supply a listed shell with command, or use program and literal args.",
-        ));
-    }
     let program = args
         .get("program")
         .and_then(Value::as_str)
@@ -297,7 +231,7 @@ fn invocation(args: &Value) -> Result<CommandInvocation, ToolResultEnvelope> {
             "Windows batch files require an explicit cmd.exe invocation with /D /C before the batch file and its arguments",
         ));
     }
-    Ok(CommandInvocation::Program {
+    Ok(CommandInvocation {
         program: program.to_string(),
         args,
     })

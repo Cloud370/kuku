@@ -168,6 +168,7 @@ kuku 会在写入时再次校验版本。在 CRLF 文件中用 LF 文本匹配�
 ```
 
 - `cwd` 默认为 Agent 的工作区，也可指定绝对路径或工作区相对路径。在任何平台上，执行相对 `cwd` 的程序都用 `./` 开头。只给程序名时，服务通过自己的 `PATH` 查找。若本地服务尚未读到新的 `PATH`，可在它空闲时从更新后的环境运行 `kuku server restart`。
+- 命令继承执行它的 kuku 进程的环境。`args` 中的 `$HOME` 会原样传给程序。要临时设置变量，可以调用目标平台的解释器，例如 `{"program":"bash","args":["-c","RUST_LOG=debug cargo test"]}`。下一次调用仍从宿主继承环境。Windows 安装了 PowerShell 7 时，可以用 `{"program":"pwsh","args":["-NoProfile","-NonInteractive","-Command","$env:RUST_LOG='debug'; cargo test; exit $LASTEXITCODE"]}`。
 - 需要 shell 语法或运行脚本时，显式指定解释器，例如 `{"program":"sh","args":["./verify.sh"]}`。Windows 批处理文件也需要解释器，例如 `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`。
 - **检查 `termination`、`exit_code` 和 `capture_complete`。** 即便工具状态为 `ok`，程序退出码也可能非零。shell 返回自身的退出码，组合多项检查时要保留各项失败状态。仅凭 stderr 有输出无法断定命令失败。
 

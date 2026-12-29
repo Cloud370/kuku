@@ -19,7 +19,7 @@ pub enum WorkspaceScriptOperation {
     StatFile,
     /// Remove a workspace file.
     RemoveFile,
-    /// Start a native program or selected shell.
+    /// Start a program with literal arguments.
     RunCommand,
     /// Read a bounded portion of a retained output.
     ReadOutput,

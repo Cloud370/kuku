@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::execution::{
-    CommandExecutionFacts, CommandInvocation, CommandOutputSummary, CommandResultKind,
-    CommandStdin, CommandTermination, OutputReference, ReportedTests,
+    CommandExecutionFacts, CommandOutputSummary, CommandResultKind, CommandStdin,
+    CommandTermination, OutputReference, ReportedTests,
 };
 use crate::tool::ToolResultEnvelope;
 
@@ -691,9 +691,9 @@ fn outcome_summary(request: &CommandRequest, outcome: &CommandOutcome, duration_
     } else if let Some((termination, error)) = &outcome.start_error {
         let kind = if *termination == CommandTermination::ProgramMissing {
             #[cfg(windows)]
-            if let CommandInvocation::Program { program, .. } = &request.invocation
-                && std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new(program))
-            {
+            let program = &request.invocation.program;
+            #[cfg(windows)]
+            if std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new(program)) {
                 return format!(
                     "command program missing: {error}. Check the service PATH or use an executable path. For a .cmd or .bat entry point use cmd.exe /D /C explicitly."
                 );
@@ -706,12 +706,8 @@ fn outcome_summary(request: &CommandRequest, outcome: &CommandOutcome, duration_
     } else if let Some(signal) = exit_signal(outcome.exit_status) {
         format!("command terminated by signal {signal} in {duration_ms}ms")
     } else {
-        let process = match &request.invocation {
-            CommandInvocation::Program { .. } => "command",
-            CommandInvocation::Shell { .. } => "shell",
-        };
         format!(
-            "{process} exited {} in {duration_ms}ms",
+            "command exited {} in {duration_ms}ms",
             outcome
                 .exit_status
                 .and_then(|status| status.code())

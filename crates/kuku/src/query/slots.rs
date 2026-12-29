@@ -248,7 +248,7 @@ pub(super) fn spawn_command_slot(
     mut output: RetainedOutputSpec,
     capacity: crate::WorkspaceExecutionHost,
 ) -> ExecSlot {
-    use crate::tool::builtin::run_command::{CommandCwd, run_command_to};
+    use crate::tool::builtin::run_command::run_command_to;
 
     let (job, completion) = ForegroundJob::start(pending, queued, Some(output.id.clone()));
     let execution = job.execution();
@@ -300,14 +300,8 @@ pub(super) fn spawn_command_slot(
                 &notify_started,
                 worker.output_activity.clone(),
             );
-            let result = run_command_to(
-                &args,
-                CommandCwd::prepared(&workspace),
-                Some(tool_tx),
-                Some(cancel_cmd),
-                capture,
-            )
-            .await;
+            let result =
+                run_command_to(&args, &workspace, Some(tool_tx), Some(cancel_cmd), capture).await;
             output.keep_if_referenced(&result);
             let _ = forward_handle.await;
             result

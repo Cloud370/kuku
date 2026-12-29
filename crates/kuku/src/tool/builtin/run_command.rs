@@ -24,8 +24,6 @@ pub(crate) use request::{
     changed_command_directory, command_permission_candidate, job_invocation, prepare_command_args,
     prepared_command_guard,
 };
-#[cfg(test)]
-use shell::available_shells;
 
 #[cfg(unix)]
 mod directory;
@@ -39,7 +37,6 @@ mod reports;
 mod request;
 
 use guard::blocked_command_reason;
-mod shell;
 mod summary;
 
 #[cfg(all(test, windows))]
@@ -160,23 +157,15 @@ async fn run_command(
     event_tx: Option<mpsc::Sender<CommandEvent>>,
     cancel: Option<Arc<Notify>>,
 ) -> ToolResultEnvelope {
-    let definition = crate::tool::registry::run_command_definition(&available_shells(), false);
-    let mut args = args.clone();
-    if let Err(result) = prepare_command_args(&mut args, workspace, &definition) {
-        return result;
-    }
     let output_id = uuid::Uuid::new_v4().to_string();
-    run_command_to(
-        &args,
-        CommandCwd::prepared(workspace),
+    run_command_with_output(
+        args,
+        workspace,
         event_tx,
         cancel,
-        CommandCapture::model(
-            &workspace.join(".kuku").join("outputs"),
-            &output_id,
-            OutputLimits::default(),
-            ModelOutputAccess::Unavailable,
-        ),
+        &workspace.join(".kuku").join("outputs"),
+        &output_id,
+        OutputLimits::default(),
     )
     .await
 }
@@ -191,9 +180,14 @@ pub(crate) async fn run_command_with_output(
     output_id: &str,
     limits: OutputLimits,
 ) -> ToolResultEnvelope {
+    let mut args = args.clone();
+    let definition = crate::tool::registry::run_command_definition();
+    if let Err(result) = prepare_command_args(&mut args, workspace, &definition) {
+        return result;
+    }
     run_command_to(
-        args,
-        CommandCwd::unprepared(workspace),
+        &args,
+        workspace,
         event_tx,
         cancel,
         CommandCapture::model(
@@ -206,31 +200,9 @@ pub(crate) async fn run_command_with_output(
     .await
 }
 
-pub(crate) struct CommandCwd<'a> {
-    workspace: &'a Path,
-    prepared: bool,
-}
-
-impl<'a> CommandCwd<'a> {
-    pub(crate) fn prepared(workspace: &'a Path) -> Self {
-        Self {
-            workspace,
-            prepared: true,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unprepared(workspace: &'a Path) -> Self {
-        Self {
-            workspace,
-            prepared: false,
-        }
-    }
-}
-
 pub(crate) async fn run_command_to(
     args: &Value,
-    cwd: CommandCwd<'_>,
+    workspace: &Path,
     event_tx: Option<mpsc::Sender<CommandEvent>>,
     cancel: Option<Arc<Notify>>,
     output: CommandCapture<'_>,
@@ -239,11 +211,11 @@ pub(crate) async fn run_command_to(
     let cancelled = cancel.notified();
     tokio::pin!(cancelled);
     cancelled.as_mut().enable();
-    let mut request = match run_command_request(args, cwd.workspace) {
+    let mut request = match run_command_request(args, workspace) {
         Ok(request) => request,
         Err(result) => return result,
     };
-    if cwd.prepared && args["cwd"].as_str().map(Path::new) != Some(request.cwd.as_path()) {
+    if args["cwd"].as_str().map(Path::new) != Some(request.cwd.as_path()) {
         return command_directory_changed();
     }
     if let Some(seconds) = output.max_seconds.map(NonZeroU32::get) {

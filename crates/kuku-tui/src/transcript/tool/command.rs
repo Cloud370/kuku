@@ -1,5 +1,5 @@
 use crate::i18n::ui;
-use kuku_client::{CommandExecutionFacts, CommandInvocation, CommandShell, CommandTermination};
+use kuku_client::{CommandExecutionFacts, CommandInvocation, CommandTermination};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -14,7 +14,7 @@ use crate::transcript::MAX_VISUAL_ROWS;
 use super::super::details::{InlineOutput, InlineOutputAction, OutputTarget};
 use super::{
     MAX_DETAIL_BYTES, MAX_INVOCATION_ROWS, MAX_PREVIEW_BYTES, MAX_RESULT_ROWS, MAX_WARNING_ROWS,
-    Row, Tool, ToolDetails, ToolView, arguments_json, capped, finish_card, render_excerpt,
+    Row, Tool, ToolDetails, ToolView, bounded_json, capped, finish_card, render_excerpt,
     render_preview, render_rows,
 };
 
@@ -84,21 +84,11 @@ impl CommandPreview {
     }
 
     pub(super) fn title(&self) -> &str {
-        match &self.facts.invocation {
-            CommandInvocation::Program { program, .. } => program,
-            CommandInvocation::Shell { shell, .. } => shell_name(*shell),
-        }
+        &self.facts.invocation.program
     }
 
     pub(super) fn exit_code(&self) -> Option<i64> {
         self.facts.exit_code.map(i64::from)
-    }
-
-    pub(super) fn exit_label(&self) -> &'static str {
-        match self.facts.invocation {
-            CommandInvocation::Program { .. } => "exit",
-            CommandInvocation::Shell { .. } => ui().tool_shell_exit(),
-        }
     }
 
     pub(super) fn elapsed_metric(&self) -> Line<'static> {
@@ -319,29 +309,21 @@ impl CommandPreview {
                 Span::styled(value, TranscriptTone::Text.style()),
             ])
         };
-        let mut rows =
-            match &self.facts.invocation {
-                CommandInvocation::Program { program, args } => {
-                    let mut rows = vec![field(ui().tool_program(), display_argument(program))];
-                    rows.extend(args.iter().take(MAX_VISUAL_ROWS).enumerate().map(
-                        |(index, arg)| {
-                            field(
-                                if index == 0 {
-                                    ui().tool_arguments()
-                                } else {
-                                    ""
-                                },
-                                display_argument(arg),
-                            )
-                        },
-                    ));
-                    rows
-                }
-                CommandInvocation::Shell { shell, command } => vec![
-                    field("Shell", shell_name(*shell).to_owned()),
-                    field(ui().tool_command_label(), display_argument(command)),
-                ],
-            };
+        let CommandInvocation { program, args } = &self.facts.invocation;
+        let mut rows = vec![field(ui().tool_program(), display_argument(program))];
+        rows.extend(
+            args.iter()
+                .take(MAX_VISUAL_ROWS)
+                .enumerate()
+                .map(|(index, arg)| {
+                    let label = if index == 0 {
+                        ui().tool_arguments()
+                    } else {
+                        ""
+                    };
+                    field(label, display_argument(arg))
+                }),
+        );
         rows.push(field(ui().tool_dir(), single_line(&self.facts.cwd)));
         rows
     }
@@ -665,13 +647,6 @@ pub(super) fn elapsed_metric(ms: u64) -> Line<'static> {
     Row::metric(" · ", value, unit, TranscriptTone::Label)
 }
 
-pub(super) fn subject(args: &Value) -> &str {
-    args["program"]
-        .as_str()
-        .or_else(|| args["shell"].as_str())
-        .unwrap_or_default()
-}
-
 fn display_argument(argument: &str) -> String {
     if argument.is_empty()
         || argument
@@ -685,59 +660,35 @@ fn display_argument(argument: &str) -> String {
 }
 
 pub(super) fn invocation(args: &Value) -> String {
-    if let Some(program) = args["program"].as_str() {
-        render_program(program, &args["args"])
-    } else if let (Some(shell), Some(command)) = (args["shell"].as_str(), args["command"].as_str())
-    {
-        render_shell(shell, command)
-    } else {
-        capped(args["command"].as_str(), MAX_DETAIL_BYTES)
-    }
+    let Some(program) = args["program"].as_str() else {
+        return String::new();
+    };
+    render_program(
+        program,
+        args["args"].as_array().map_or(&[][..], Vec::as_slice),
+    )
 }
 
-pub(super) fn exit_metric(label: &str, code: i64) -> Line<'static> {
+pub(super) fn exit_metric(code: i64) -> Line<'static> {
     let tone = if code == 0 {
         TranscriptTone::Label
     } else {
         TranscriptTone::Error
     };
-    Row::metric(format!(" · {label} "), code.to_string(), "", tone)
+    Row::metric(" · exit ", code.to_string(), "", tone)
 }
 
 pub(crate) fn render_invocation(invocation: &CommandInvocation) -> String {
-    match invocation {
-        CommandInvocation::Program { program, args } => {
-            let args = serde_json::to_value(args).unwrap_or_default();
-            render_program(program, &args)
-        }
-        CommandInvocation::Shell { shell, command } => render_shell(shell_name(*shell), command),
-    }
+    render_program(&invocation.program, &invocation.args)
 }
 
-fn render_program(program: &str, args: &Value) -> String {
+fn render_program(program: &str, args: &[impl serde::Serialize]) -> String {
     let program = capped(Some(program), MAX_DETAIL_BYTES);
-    if !args.as_array().is_some_and(|args| !args.is_empty()) {
+    if args.is_empty() {
         return program;
     }
     capped(
-        Some(&format!("{program} {}", arguments_json(args))),
+        Some(&format!("{program} {}", bounded_json(args))),
         MAX_DETAIL_BYTES,
     )
-}
-
-fn render_shell(shell: &str, command: &str) -> String {
-    let shell = single_line(&capped(Some(shell), MAX_DETAIL_BYTES / 2));
-    let command = capped(Some(command), MAX_DETAIL_BYTES / 2);
-    format!("{shell} · {command}")
-}
-
-fn shell_name(shell: CommandShell) -> &'static str {
-    match shell {
-        CommandShell::Sh => "sh",
-        CommandShell::Bash => "bash",
-        CommandShell::Zsh => "zsh",
-        CommandShell::Cmd => "cmd",
-        CommandShell::Powershell => "powershell",
-        CommandShell::Pwsh => "pwsh",
-    }
 }

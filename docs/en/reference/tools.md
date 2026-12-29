@@ -168,6 +168,7 @@ Check `structured.reason_code` in the [result](#reading-a-tool-result). For `sna
 ```
 
 - `cwd` defaults to the Agent's workspace and accepts absolute or workspace-relative paths. Use `./` for executables relative to `cwd` on any platform. Bare names use the service's `PATH`. If the local service missed a `PATH` change, run `kuku server restart` from the updated environment once it is idle.
+- Commands inherit the environment of the kuku process that runs them. A shell variable such as `$HOME` stays literal in `args`. To set a variable for one command, use the target platform's interpreter, for example `{"program":"bash","args":["-c","RUST_LOG=debug cargo test"]}`. Later calls start with the host environment again. On Windows with PowerShell 7, use `{"program":"pwsh","args":["-NoProfile","-NonInteractive","-Command","$env:RUST_LOG='debug'; cargo test; exit $LASTEXITCODE"]}`.
 - For shell syntax or a script, pass the interpreter explicitly, for example `{"program":"sh","args":["./verify.sh"]}`. Windows batch files also need an interpreter, for example `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`.
 - **Check `termination`, `exit_code` and `capture_complete`.** Tool status `ok` can accompany a nonzero exit code. A shell reports its own exit code, so preserve failures when combining checks. Output on stderr alone does not indicate failure.
 

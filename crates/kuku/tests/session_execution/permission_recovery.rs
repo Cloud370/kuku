@@ -88,7 +88,6 @@ async fn successive_approvals_reopen_with_the_original_actions_and_continue_one_
         json!({
             "cwd": cwd,
             "invocation": {
-                "mode": "program",
                 "program": command["program"],
                 "args": command["args"]
             }

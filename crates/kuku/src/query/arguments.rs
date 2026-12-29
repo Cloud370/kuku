@@ -16,7 +16,7 @@ const MAX_DEPTH: usize = 32;
 const MAX_CHECKS: usize = 65_536;
 
 /// Validate the caller's arguments before defaults, path resolution or authorization.
-/// Commands and output lookups have strict parsers that explain their alternative forms.
+/// Commands and output lookups validate their arguments during preparation.
 pub(super) fn check(
     definition: &ToolDefinition,
     args: &Value,

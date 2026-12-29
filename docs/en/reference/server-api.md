@@ -208,7 +208,7 @@ Observation frames report the operations `job_started`, `job_output_published`, 
 
 The snapshot keeps the original display `title` across status changes. The `summary` describes the current execution state or terminal result.
 
-Host Job snapshots may include `command`, a bounded `CommandInvocation` with the original program and literal arguments or an explicitly selected shell and its command. Treat it like the owner’s tool input. Omit it for scripts and oversized invocations. Display it as data, never as an executable string. Model receipts and the Agent-scoped list do not include this extra field.
+Host Job snapshots may include `command`, a bounded `CommandInvocation` with the original `program` and literal `args`. Treat it like the owner’s tool input. Omit it for scripts and oversized invocations. Display it as data, never as an executable string. Model receipts and the Agent-scoped list do not include this extra field.
 
 `elapsed_ms` measures from dispatch. A live lookup shows the elapsed time at observation. A terminal lookup returns the measured duration through settlement when available. `started_at` and `finished_at` are event cursors. `timeout_ms` gives the original total lifetime when recorded. A Job that reached its deadline and confirmed cleanup has status `timed_out`.
 

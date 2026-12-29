@@ -37,8 +37,10 @@ fn command_invocations_display_literal_arguments_and_an_explicit_interpreter() {
         ),
     );
     assert_eq!(
-        "cmd · echo first & echo second",
-        super::command::invocation(&json!({"shell":"cmd","command":"echo first & echo second"})),
+        r#"cmd.exe ["/D","/C","echo first & echo second"]"#,
+        super::command::invocation(
+            &json!({"program":"cmd.exe","args":["/D","/C","echo first & echo second"]})
+        ),
     );
 }
 
@@ -76,7 +78,8 @@ fn loaded_skill_keeps_its_instructions_out_of_the_transcript() {
 fn detached_command_keeps_receipt_and_parameters_out_of_ordinary_reading() {
     let marker = "distinct-long-argument";
     let command = format!("poll {marker} {}", "long-parameter ".repeat(30));
-    let args = json!({"shell":"bash","command":command,"title":"Poll status","cwd":"/workspace"});
+    let args =
+        json!({"program":"bash","args":["-c",command],"title":"Poll status","cwd":"/workspace"});
     let call = serde_json::from_value(json!({
         "id":1,"agent":"main","turn":1,"type":"tool_call","tool":"run_command",
         "tool_call_id":"poll","args":args,
@@ -144,7 +147,7 @@ fn mixed_workspace_activity_preserves_detached_job_identity_and_elapsed() {
             "structured":{"kind":"file_content","path":"notes.txt","start_line":1,
                           "line_count":1,"total_lines":1}}),
         json!({"type":"tool_call","tool":"run_command","tool_call_id":"poll",
-            "args":{"shell":"bash","command":"poll status","title":"Poll status"}}),
+            "args":{"program":"bash","args":["-c","poll status"],"title":"Poll status"}}),
         json!({"type":"tool_result","tool":"run_command","tool_call_id":"poll","status":"ok",
             "summary":"job-23 running: Poll status","model_content":"raw job receipt",
             "structured":{"kind":"job","job_id":"job-23","status":"running","tool":"run_command",
@@ -280,14 +283,14 @@ fn grouped_unlabelled_commands_keep_distinct_invocations_and_readable_diagnostic
     .enumerate()
     {
         let mut facts = command_facts("bash", id, preview.len() as u64, preview);
-        facts["invocation"] = json!({"mode":"shell","shell":"bash","command":command});
+        facts["invocation"] = json!({"program":"bash","args":["-c",command]});
         facts["exit_code"] = json!(exit);
         facts["duration_ms"] = json!(161877);
-        let summary = format!("shell exited {exit} in 161877ms, stdout 1 lines, stderr 0 lines");
+        let summary = format!("process exited {exit} in 161877ms, stdout 1 lines, stderr 0 lines");
         let model_content = format!("{summary}\n\nstdout:\n{preview}");
         for (offset, mut event) in [
             json!({"type":"tool_call","tool":"run_command","tool_call_id":id,
-                "args":{"shell":"bash","command":command}}),
+                "args":{"program":"bash","args":["-c",command]}}),
             json!({"type":"tool_result","tool_call_id":id,"status":"ok",
                 "summary":summary,"model_content":model_content,"structured":facts}),
         ]
@@ -308,8 +311,8 @@ fn grouped_unlabelled_commands_keep_distinct_invocations_and_readable_diagnostic
         .collect::<Vec<_>>()
         .join("\n");
     for expected in [
-        "bash · echo first",
-        "bash · echo second",
+        r#"bash ["-c","echo first"]"#,
+        r#"bash ["-c","echo second"]"#,
         "missing input",
         "2m 42s",
     ] {
@@ -318,13 +321,13 @@ fn grouped_unlabelled_commands_keep_distinct_invocations_and_readable_diagnostic
             "{expected} missing\n{rendered}"
         );
     }
-    for raw in ["161877ms", "stdout 1 lines", "shell exited 7"] {
+    for raw in ["161877ms", "stdout 1 lines", "process exited 7"] {
         assert!(!rendered.contains(raw), "{rendered}");
     }
     let second = view
         .lines
         .iter()
-        .position(|line| line.to_string().contains("bash · echo second"))
+        .position(|line| line.to_string().contains(r#"bash ["-c","echo second"]"#))
         .unwrap();
     let detail = transcript.detail_at(second).unwrap().clone();
     assert!(transcript.toggle_detail(&detail));
@@ -336,7 +339,7 @@ fn grouped_unlabelled_commands_keep_distinct_invocations_and_readable_diagnostic
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(
-        inspected.matches("bash · echo second").count(),
+        inspected.matches(r#"bash ["-c","echo second"]"#).count(),
         1,
         "{inspected}"
     );
@@ -1212,19 +1215,20 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
 fn shell_card_distinguishes_stderr_from_the_outer_exit_status() {
     let mut transcript = Transcript::default();
     let mut facts = command_facts("sh", "saved", 0, "stderr:\ncheck failed");
-    facts["invocation"] = json!({"mode":"shell","shell":"sh","command":"check; echo done"});
+    facts["invocation"] = json!({"program":"sh","args":["-c","check; echo done"]});
     facts["duration_ms"] = json!(5_900);
     facts["stderr_bytes"] = json!(12);
     facts["stderr_lines"] = json!(1);
     transcript.apply(serde_json::from_value(json!({
         "id":1,"agent":"main","turn":1,"type":"tool_result","tool":"run_command","tool_call_id":"cmd",
-        "status":"ok","summary":"shell exited 0","model_content":"check failed","structured":facts
+        "status":"ok","summary":"process exited 0","model_content":"check failed","structured":facts
     })).unwrap(),None);
     let view = transcript.project(80, 16);
-    assert!(view.lines.iter().any(|line| {
-        line.to_string()
-            .contains("ok · shell exit 0 · stderr · 5.9s")
-    }));
+    assert!(
+        view.lines
+            .iter()
+            .any(|line| { line.to_string().contains("ok · exit 0 · stderr · 5.9s") })
+    );
 }
 
 #[test]
@@ -1281,7 +1285,7 @@ fn command_card_labels_selected_evidence_and_exposes_its_capture() {
 fn command_facts(program: &str, id: &str, bytes: u64, preview: &str) -> Value {
     json!({
         "kind":"command_result",
-        "invocation":{"mode":"program","program":program,"args":[]},
+        "invocation":{"program":program,"args":[]},
         "cwd":"/workspace",
         "stdin":"null",
         "termination":"exited",

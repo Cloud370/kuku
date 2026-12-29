@@ -209,7 +209,7 @@ Job 路由均要求 `workspace`。已认证的宿主通过 `GET /sessions/{id}/j
 
 快照中的 `title` 在状态变化后仍保留原始显示标题。`summary` 描述当前执行状态或终态结果。
 
-Host 的 Job 快照可包含 `command`，结构沿用 `CommandInvocation`，记录原程序与逐项参数，或显式选择的解释器与命令。它与所属 Agent 的工具输入具有相同的可见范围。脚本和过长的命令省略此字段。仅用于展示，不可拼接后执行。模型回执和 Agent 的任务清单不增加该字段。
+Host 的 Job 快照可包含 `command`，结构沿用 `CommandInvocation`，保留原始的 `program` 和逐项参数 `args`。它与所属 Agent 的工具输入具有相同的可见范围。脚本和过长的命令省略此字段。仅用于展示，不可拼接后执行。模型回执和 Agent 的任务清单不增加该字段。
 
 `elapsed_ms` 从派发开始计时。查询运行中的任务会返回观察时的用时，查询终态任务会在有测量记录时返回截至结束的用时。`started_at` 和 `finished_at` 是事件游标。`timeout_ms` 给出已记录的原执行总期限。到期且确认清理的 Job 状态为 `timed_out`。
 

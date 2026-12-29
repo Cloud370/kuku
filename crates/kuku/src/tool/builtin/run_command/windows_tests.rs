@@ -19,6 +19,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::tool::ToolResultEnvelope;
 
 use super::super::test_helpers::workspace;
+use super::tests::install_binary;
 use super::{
     CommandEvent, OutputLimits, OutputRead, OutputStream, read_output, run_command,
     run_command_with_output,
@@ -29,41 +30,16 @@ const PROCESS_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const DETACHED_PROBE_ENV: &str = "KUKU_TEST_DETACHED_COMMAND";
 
 #[tokio::test]
-async fn windows_system_interpreters_are_found_without_path_entries() {
-    let mut fixture = tokio::process::Command::new(std::env::current_exe().unwrap());
-    fixture
-        .env("PATH", "")
-        .args([
-            "--ignored",
-            "--exact",
-            "tool::builtin::run_command::windows_tests::system_shell_fixture",
-            "--nocapture",
-        ])
-        .kill_on_drop(true);
-    let output = timeout(Duration::from_secs(30), fixture.output())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"));
-}
-
-#[tokio::test]
-#[ignore = "subprocess fixture for Windows system shells with a controlled PATH"]
-async fn system_shell_fixture() {
-    let tool = crate::tool::registry::run_command_definition(&super::available_shells(), false);
-    let shells = tool.input_schema["properties"]["shell"]["enum"]
-        .as_array()
-        .unwrap();
-    assert!(shells.contains(&serde_json::json!("cmd")));
+async fn windows_cmd_runs_without_path_entries() {
+    const TEST: &str = "windows_cmd_runs_without_path_entries";
+    if !crate::test_process::isolate_test(module_path!(), TEST, |command| {
+        command.env("PATH", "");
+    }) {
+        return;
+    }
     let dir = workspace();
     let result = run_command(
-        &serde_json::json!({"shell":"cmd","command":"echo system cmd","cwd":".","timeout":CHILD_START_TIMEOUT.as_secs()}),
+        &serde_json::json!({"program":"cmd.exe","args":["/D","/S","/C","echo system cmd"],"timeout":CHILD_START_TIMEOUT.as_secs()}),
         dir.path(),
         None,
         None,
@@ -71,8 +47,6 @@ async fn system_shell_fixture() {
     .await;
     assert_eq!("ok", result.status, "{result:?}");
     assert!(result.model_content.contains("system cmd"));
-    assert!(shells.contains(&serde_json::json!("powershell")));
-    windows_large_output_is_bounded_and_reopens_without_event_consumers().await;
 }
 
 #[tokio::test]
@@ -113,13 +87,13 @@ async fn detached_command_fixture() {
     assert_eq!((false, 0), (window, attached));
 
     let dir = workspace();
-    place_test_executable(&dir.path().join("console-fixture.exe"));
+    install_binary(&dir.path().join("console-fixture.exe"));
     let outputs = dir.path().join("outputs");
     let result = run_command_with_output(
         &serde_json::json!({
             "program":"./console-fixture.exe",
             "args":["--ignored","--exact","tool::builtin::run_command::windows_tests::command_console_fixture","--nocapture"],
-            "cwd":".","timeout":CHILD_START_TIMEOUT.as_secs(),"brief":"observe the background command console"
+            "cwd":".","timeout":CHILD_START_TIMEOUT.as_secs()
         }),
         dir.path(),
         None,
@@ -268,7 +242,7 @@ impl RunningTree {
     async fn start(timeout_seconds: u64) -> Self {
         let dir = workspace();
         let local_exe = dir.path().join("tree-fixture.exe");
-        place_test_executable(&local_exe);
+        install_binary(&local_exe);
         let workspace = dir.path().to_path_buf();
         let cancel = Arc::new(Notify::new());
         let worker_cancel = cancel.clone();
@@ -277,7 +251,7 @@ impl RunningTree {
                 &serde_json::json!({
                     "program":"./tree-fixture.exe",
                     "args":["--ignored","--exact","tool::builtin::run_command::windows_tests::command_tree_fixture"],
-                    "cwd":".","timeout":timeout_seconds,"brief":"verify Windows Job cleanup"
+                    "cwd":".","timeout":timeout_seconds
                 }),
                 &workspace, None, Some(worker_cancel), &workspace.join("outputs"), "windows-tree", OutputLimits::default(),
             ).await
@@ -332,15 +306,17 @@ async fn wait_for_pid(path: &Path, worker: &JoinHandle<ToolResultEnvelope>) -> u
     .unwrap_or_else(|_| panic!("command did not write {} in time", path.display()))
 }
 
-fn place_test_executable(path: &Path) {
-    let test_exe = std::env::current_exe().unwrap();
-    if std::fs::hard_link(&test_exe, path).is_err() {
-        std::fs::copy(test_exe, path).unwrap();
-    }
+fn powershell_args(command: &str) -> serde_json::Value {
+    serde_json::json!({
+        "program": "powershell.exe",
+        "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+        "cwd": ".",
+        "timeout": CHILD_START_TIMEOUT.as_secs(),
+    })
 }
 
 #[tokio::test]
-async fn windows_shell_runs_quoted_powershell_in_the_workspace() {
+async fn windows_runs_quoted_powershell_in_the_workspace() {
     let dir = workspace();
     let path = dir.path().join("工作区 with spaces");
     std::fs::create_dir(&path).unwrap();
@@ -353,8 +329,9 @@ Write-Error -Message ('fixture PowerShell ' + 'error')
 exit 7
 "#;
     let output_dir = path.join("outputs");
+    let args = powershell_args(command);
     let result = run_command_with_output(
-        &serde_json::json!({"shell":"powershell","command":command,"cwd":".","timeout":CHILD_START_TIMEOUT.as_secs(),"brief":"write a marker with PowerShell"}),
+        &args,
         &path,
         None,
         None,
@@ -364,7 +341,9 @@ exit 7
     )
     .await;
     assert_eq!("ok", result.status, "{}", result.model_content);
-    assert_eq!(7, result.structured.unwrap()["exit_code"]);
+    let facts = result.structured.unwrap();
+    assert_eq!(7, facts["exit_code"]);
+    assert_eq!(args["args"], facts["invocation"]["args"]);
     assert_eq!(
         "ready with spaces",
         std::fs::read_to_string(path.join("gate started.txt"))
@@ -395,31 +374,26 @@ exit 7
 }
 
 #[tokio::test]
-async fn windows_powershell_bare_dash_is_evaluated_as_script_text() {
+async fn windows_cmd_runs_a_quoted_executable_and_the_next_command() {
     let dir = workspace();
-    let result = run_command(
-        &serde_json::json!({"shell":"powershell","command":"-","cwd":".","timeout":CHILD_START_TIMEOUT.as_secs()}),
-        dir.path(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!("ok", result.status, "{result:?}");
-    assert_eq!(1, result.structured.unwrap()["exit_code"]);
-}
-
-#[tokio::test]
-async fn windows_shell_runs_a_quoted_executable_and_the_next_command() {
-    let dir = workspace();
-    place_test_executable(&dir.path().join("quoted executable.exe"));
+    install_binary(&dir.path().join("quoted executable.exe"));
     std::fs::write(
         dir.path().join("workspace marker.txt"),
         "workspace marker\r\n",
     )
     .unwrap();
     let command = r#"".\quoted executable.exe" --list --exact "tool::builtin::run_command::windows_tests::command_tree_fixture" && type "workspace marker.txt""#;
+    // Put cmd's quoting in the script itself. The caller supplies ordinary argv.
+    std::fs::write(
+        dir.path().join("quoted.cmd"),
+        format!("@echo off\r\n{command}\r\n"),
+    )
+    .unwrap();
     let result = run_command(
-        &serde_json::json!({"shell":"cmd","command":command,"cwd":".","timeout":CHILD_START_TIMEOUT.as_secs(),"brief":"list a test and read a marker"}),
+        &serde_json::json!({
+            "program":"cmd.exe", "args":["/D","/S","/C","quoted.cmd"],
+            "timeout":CHILD_START_TIMEOUT.as_secs()
+        }),
         dir.path(),
         None,
         None,
@@ -489,14 +463,30 @@ async fn windows_dropped_command_future_stops_children_and_grandchildren() {
     tree.assert_descendants_exited().await;
 }
 
+#[tokio::test]
 async fn windows_large_output_is_bounded_and_reopens_without_event_consumers() {
     let dir = workspace();
     let outputs = dir.path().join("outputs");
     let (tx, _rx) = mpsc::channel::<CommandEvent>(1);
-    let result = timeout(Duration::from_secs(15), run_command_with_output(
-        &serde_json::json!({"shell":"powershell","cwd":".","command":"[Console]::Out.Write('x' * 2097152); [Console]::Error.Write('e' * 4096)","timeout":CHILD_START_TIMEOUT.as_secs(),"brief":"verify bounded Windows output"}),
-        dir.path(), Some(tx), None, &outputs, "large", OutputLimits { max_output_bytes: 8192, max_preview_bytes: 1024 },
-    )).await.unwrap();
+    let result = timeout(
+        Duration::from_secs(15),
+        run_command_with_output(
+            &powershell_args(
+                "[Console]::Out.Write('x' * 2097152); [Console]::Error.Write('e' * 4096)",
+            ),
+            dir.path(),
+            Some(tx),
+            None,
+            &outputs,
+            "large",
+            OutputLimits {
+                max_output_bytes: 8192,
+                max_preview_bytes: 1024,
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!("ok", result.status, "{result:?}");
     assert!(result.truncated);
     assert!(result.model_content.len() <= 1024);

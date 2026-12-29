@@ -13,42 +13,13 @@ pub(crate) use media::{ImageMime, ModelImage, decode_image, has_transparency, va
 
 pub use file::{FileCommitState, FileMutationFacts, FileMutationKind};
 
-/// An interpreter for platform-specific command syntax.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandShell {
-    /// The POSIX shell selected by the host's executable search path.
-    Sh,
-    /// Bash without login or interactive startup flags.
-    Bash,
-    /// Zsh without login or interactive startup flags.
-    Zsh,
-    /// Windows command processor with automatic startup commands disabled.
-    Cmd,
-    /// Windows PowerShell without user profiles or interactive prompts.
-    Powershell,
-    /// PowerShell Core without user profiles or interactive prompts.
-    Pwsh,
-}
-
-/// The requested native program or explicit interpreter invocation.
+/// A native program and its literal arguments, including explicit interpreter calls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum CommandInvocation {
-    /// Launch a program with literal arguments and no shell expansion.
-    Program {
-        /// Executable name or path supplied by the caller.
-        program: String,
-        /// Literal argument values, including empty strings.
-        args: Vec<String>,
-    },
-    /// Evaluate the original command text with one selected interpreter.
-    Shell {
-        /// Interpreter selected without fallback to another interpreter.
-        shell: CommandShell,
-        /// Original command text passed to the interpreter.
-        command: String,
-    },
+pub struct CommandInvocation {
+    /// Executable name or path supplied by the caller.
+    pub program: String,
+    /// Literal argument values, including empty strings.
+    pub args: Vec<String>,
 }
 
 /// The observed termination of a requested program invocation.

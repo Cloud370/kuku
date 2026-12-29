@@ -421,11 +421,8 @@ def is_replay(command):
     if not isinstance(command, dict):
         return False
     invocation = command.get("invocation", {})
-    if invocation.get("mode") == "program":
-        return Path(invocation["program"]).name == Path(PROGRAM).name and invocation.get("args") == ARGS
-    if invocation.get("mode") == "shell":
-        return Path(PROGRAM).name in invocation["command"] and ARGS[0] in invocation["command"]
-    return False
+    program = invocation.get("program")
+    return isinstance(program, str) and Path(program).name == Path(PROGRAM).name and invocation.get("args") == ARGS
 
 
 def script_failures(tools):
@@ -444,7 +441,7 @@ def verify_analysis(turn, workspace, evidence):
     actions = list(tool_actions(tools))
     commands = [action["result"] for action in actions if isinstance(action["result"], dict)
                 and action["result"].get("kind") == "command_result"]
-    replay = [row for row in commands if row["invocation"]["mode"] == "program" and is_replay(row)]
+    replay = [row for row in commands if is_replay(row)]
     scripts = [tool for tool in tools if tool["name"] == "run_js"]
     named_reference = saved_report_reference(turn)
     named = [action["result"] for action in actions if action.get("name", action.get("tool")) == "save_value"

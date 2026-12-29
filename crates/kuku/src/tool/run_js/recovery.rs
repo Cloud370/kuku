@@ -211,8 +211,7 @@ fn add_command(row: &mut Value, facts: &Value) -> Option<()> {
 pub(super) fn command_program(facts: &Value) -> Option<&str> {
     let program = facts["program"]
         .as_str()
-        .or_else(|| facts["invocation"]["program"].as_str())
-        .or_else(|| facts["invocation"]["shell"].as_str())?;
+        .or_else(|| facts["invocation"]["program"].as_str())?;
     Some(cap_str(program, MAX_PROGRAM_LABEL_BYTES)).filter(|program| !program.is_empty())
 }
 
@@ -276,7 +275,7 @@ mod tests {
         super::add_process_observations(
             &mut cancelled,
             &json!({
-                "invocation":{"shell":"sh","command":"private"},
+                "invocation":{"program":"sh","args":["-c","private"]},
                 "started":"yes","signal":u64::MAX
             }),
         );

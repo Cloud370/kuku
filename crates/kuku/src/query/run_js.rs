@@ -579,7 +579,7 @@ impl WorkspaceHost {
                 .await
             }
             ScriptOperation::RunCommand => {
-                use crate::tool::builtin::run_command::{CommandCwd, run_command_to};
+                use crate::tool::builtin::run_command::run_command_to;
 
                 let mut output = command.expect("reserved command output");
                 let capture = output.command_capture(Some(
@@ -593,7 +593,7 @@ impl WorkspaceHost {
                 ));
                 let result = run_command_to(
                     &action.args,
-                    CommandCwd::prepared(&self.actions.workspace),
+                    &self.actions.workspace,
                     None,
                     Some(execution.cancellation()),
                     capture,

@@ -3,7 +3,6 @@ tool-run = 运行
 tool-find = 查找
 tool-warning = 成功，有警告
 tool-exit-missing = 退出状态未知
-tool-shell-exit = Shell 退出码
 tool-retained = 保留了原始输出
 tool-output-truncated = 输出预览已截断
 tool-byte-limit = 达到字节上限，输出已截断

@@ -4,9 +4,7 @@ use serde_json::{Value, json};
 
 use crate::OutputRead;
 use crate::tool::ToolResultEnvelope;
-use crate::tool::builtin::run_command::{
-    CommandCapture, CommandCwd, output::OutputLimits, run_command_to,
-};
+use crate::tool::builtin::run_command::{CommandCapture, output::OutputLimits, run_command_to};
 
 use super::{
     ScriptCall, ScriptExecution, ScriptOperation, TestHost, WorkspaceScriptLimits, facts, run,
@@ -29,14 +27,14 @@ async fn command_readers_use_the_authorized_short_capture_and_keep_its_reference
             callback: move |_, execution: Arc<ScriptExecution>| {
                 let workspace = workspace.clone();
                 async move {
-                    let (shell, command) = if cfg!(windows) {
-                        ("powershell", r#"[Console]::Out.Write('{"value":7}'); [Console]::Error.Write("note`r`nlast"); exit 7"#)
+                    let (program, args) = if cfg!(windows) {
+                        ("powershell.exe", vec!["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", r#"[Console]::Out.Write('{"value":7}'); [Console]::Error.Write("note`r`nlast"); exit 7"#])
                     } else {
-                        ("sh", r#"printf '{"value":7}'; printf 'note\r\nlast' >&2; exit 7"#)
+                        ("sh", vec!["-c", r#"printf '{"value":7}'; printf 'note\r\nlast' >&2; exit 7"#])
                     };
                     run_command_to(
-                        &json!({"shell":shell, "command":command, "cwd":".", "timeout":5}),
-                        CommandCwd::unprepared(workspace.path()),
+                        &json!({"program":program, "args":args, "cwd":workspace.path().canonicalize().unwrap(), "timeout":10}),
+                        workspace.path(),
                         None,
                         Some(execution.cancellation()),
                         CommandCapture::script(
@@ -344,7 +342,7 @@ async fn complete_readers_reject_oversized_text_and_lines() {
 #[test]
 fn nested_command_title_rejection_points_to_the_outer_tool_call() {
     let workspace = tempfile::tempdir().unwrap();
-    let direct = crate::tool::registry::run_command_definition(&[], true);
+    let direct = crate::tool::registry::run_command_definition();
     let methods = super::super::method_definitions(|op| {
         (op == ScriptOperation::RunCommand).then(|| direct.clone())
     });
@@ -422,7 +420,7 @@ fn managed_cli_prefix_survives_direct_and_script_command_descriptions() {
     let program = root.path().join("CLI path 空格").join("kuku");
     let definitions = |cli| {
         let mut tools = vec![
-            crate::tool::registry::run_command_definition(&[], true),
+            crate::tool::registry::run_command_definition(),
             super::super::definition(),
         ];
         super::super::describe_selected_tools(&mut tools, cli, &data_dir);

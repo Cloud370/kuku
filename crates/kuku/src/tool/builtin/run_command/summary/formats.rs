@@ -23,9 +23,7 @@ pub(super) enum Observation {
 
 impl Format {
     pub(super) fn select(invocation: &CommandInvocation) -> Option<(Self, &'static Rule)> {
-        let CommandInvocation::Program { program, args } = invocation else {
-            return None;
-        };
+        let CommandInvocation { program, args } = invocation;
         let basename = Path::new(program).file_name()?.to_str()?;
         let basename = if cfg!(windows) {
             Cow::Owned(basename.to_ascii_lowercase())

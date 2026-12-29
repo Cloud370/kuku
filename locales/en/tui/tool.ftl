@@ -3,7 +3,6 @@ tool-run = Run
 tool-find = Find
 tool-warning = ok with warnings
 tool-exit-missing = exit status unavailable
-tool-shell-exit = shell exit
 tool-retained = Raw output retained
 tool-output-truncated = Output preview truncated
 tool-byte-limit = Capture truncated at the byte limit
