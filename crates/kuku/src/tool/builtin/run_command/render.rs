@@ -15,7 +15,7 @@ use super::encoding::display_text;
 use super::output::{
     CaptureMetadata, FinishedCapture, OutputChunk, OutputSegment, read_output_tails,
 };
-use super::summary::Summary;
+use super::summary::{Summary, missing_program_hint};
 use super::{
     CommandCapture, CommandOutcome, CommandRequest, CommandView, ModelOutputAccess, OutputRead,
     OutputStream, output_error, read_output,
@@ -59,7 +59,7 @@ pub(super) fn render_command_result(
             observed.push_str(&format!(", exit code {code}"));
         }
     }
-    let summary = format!(
+    let mut summary = format!(
         "{observed}, stdout {} lines, stderr {} lines",
         metadata.stdout_lines, metadata.stderr_lines
     );
@@ -72,6 +72,10 @@ pub(super) fn render_command_result(
     } else {
         CommandTermination::Exited
     };
+    if termination == CommandTermination::ProgramMissing {
+        summary.push_str(". ");
+        summary.push_str(missing_program_hint(&request.invocation.program));
+    }
     let status = match termination {
         CommandTermination::Exited => "ok",
         CommandTermination::Cancelled => "cancelled",
@@ -690,14 +694,6 @@ fn outcome_summary(request: &CommandRequest, outcome: &CommandOutcome, duration_
         )
     } else if let Some((termination, error)) = &outcome.start_error {
         let kind = if *termination == CommandTermination::ProgramMissing {
-            #[cfg(windows)]
-            let program = &request.invocation.program;
-            #[cfg(windows)]
-            if std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new(program)) {
-                return format!(
-                    "command program missing: {error}. Check the service PATH or use an executable path. For a .cmd or .bat entry point use cmd.exe /D /C explicitly."
-                );
-            }
             "program missing"
         } else {
             "program could not start"

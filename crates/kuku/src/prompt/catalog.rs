@@ -134,6 +134,7 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
         tools: {
             let mut m = BTreeMap::new();
             m.insert("ask-user".into(), p!("tools", "ask-user"));
+            m.insert("config-cli".into(), p!("tools", "config-cli"));
             m.insert("run-js".into(), p!("tools", "run-js"));
             m.insert("update-memory".into(), p!("tools", "update-memory"));
             m

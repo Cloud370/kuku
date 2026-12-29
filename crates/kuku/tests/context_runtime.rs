@@ -426,6 +426,8 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
     std::fs::create_dir(prompts.path().join("blocks")).unwrap();
     std::fs::create_dir(prompts.path().join("tools")).unwrap();
     let script_template = prompts.path().join("tools/run-js.md");
+    let cli_template = prompts.path().join("tools/config-cli.md");
+    std::fs::write(&cli_template, "ORIGINAL_CLI_GUIDANCE").unwrap();
     std::fs::write(
         &script_template,
         r#"{% if "run_command" in tools %}CUSTOM_JS_INTRO{% endif %}"#,
@@ -464,6 +466,7 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
     original.session_id = Some(session.id().into());
     session.close().await.unwrap();
     std::fs::write(&script_template, "CHANGED_JS_INTRO").unwrap();
+    std::fs::write(&cli_template, "CHANGED_CLI_GUIDANCE").unwrap();
     std::fs::remove_file(prompts.path().join("system.md")).unwrap();
     std::fs::write(
         prompts.path().join("blocks/project-policy.md"),
@@ -507,6 +510,21 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
             .unwrap();
         let description = js["description"].as_str().unwrap();
         assert!(description.starts_with("CUSTOM_JS_INTRO\n"));
+        assert!(description.contains("ORIGINAL_CLI_GUIDANCE"));
+        let command = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| &tool["function"])
+            .find(|tool| tool["name"] == "run_command")
+            .unwrap();
+        assert!(
+            command["parameters"]["properties"]["program"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("ORIGINAL_CLI_GUIDANCE")
+        );
+        assert!(!encoded.contains("CHANGED_CLI_GUIDANCE"));
         assert!(!description.contains("CHANGED_JS_INTRO"));
         assert!(!description.contains("Compute, join or transform"));
         for method in [

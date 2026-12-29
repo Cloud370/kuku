@@ -25,16 +25,8 @@ impl Format {
     pub(super) fn select(invocation: &CommandInvocation) -> Option<(Self, &'static Rule)> {
         let CommandInvocation { program, args } = invocation;
         let basename = Path::new(program).file_name()?.to_str()?;
-        let basename = if cfg!(windows) {
-            Cow::Owned(basename.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(basename)
-        };
-        let name = if cfg!(windows) {
-            basename.strip_suffix(".exe").unwrap_or(&basename)
-        } else {
-            &basename
-        };
+        let normalized = program_name(basename);
+        let name = normalized.as_ref();
         let format = match name {
             "cargo" if cargo_human_args(args) => Self::Cargo,
             "pytest" if pytest_human_args(args) => Self::Pytest,
@@ -221,7 +213,18 @@ fn pytest_human_args(args: &[String]) -> bool {
     })
 }
 
-fn python_launcher(program: &str) -> bool {
+pub(super) fn program_name(basename: &str) -> Cow<'_, str> {
+    if !cfg!(windows) {
+        return Cow::Borrowed(basename);
+    }
+    let mut name = basename.to_ascii_lowercase();
+    if name.ends_with(".exe") {
+        name.truncate(name.len() - 4);
+    }
+    Cow::Owned(name)
+}
+
+pub(super) fn python_launcher(program: &str) -> bool {
     matches!(program, "python" | "python3" | "py")
         || program.strip_prefix("python3.").is_some_and(|version| {
             !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())

@@ -61,7 +61,7 @@ impl TurnSetup {
             config,
             workspace,
             selection,
-            resolved,
+            mut resolved,
             input_source,
             input_skills,
             resume_input_turn,
@@ -81,6 +81,23 @@ impl TurnSetup {
             }
             _ => VecDeque::new(),
         };
+        // A submitted batch can resume before the next model Step. Restore the
+        // same descriptions before checking its reviewed definition digests.
+        if queue
+            .iter()
+            .any(|call| matches!(call.tool_call.name.as_str(), "run_command" | "run_js"))
+            && resolved
+                .registry
+                .iter()
+                .any(|tool| tool.name == "run_command")
+            && let Some(catalog) =
+                crate::context::runtime::read_frozen_catalog(&events_path, address)?
+        {
+            session
+                .inner
+                .options
+                .bind_config_cli(&mut resolved.registry, &catalog)?;
+        }
         let kuku_home = session.inner.options.data_dir.clone();
         let session_id = session.id().to_owned();
         let context_cursor = match session.inner.take_recent_context(address, turn) {

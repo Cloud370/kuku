@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
 
 use crate::adapter::{AgentSelection, RegisteredTool};
 use crate::provider::config::{ResolveConfigInput, resolve_config};
@@ -87,6 +89,45 @@ pub(super) fn validate_initial_model(
         super::media::require_image_input(&resolved, options.model_adapter.is_none())?;
     }
     Ok(())
+}
+
+impl SessionOptions {
+    /// Bind the selected catalog before declaring or dispatching a command.
+    /// A running script Job can still own the same registry on later Steps.
+    pub(crate) fn bind_config_cli(
+        &self,
+        registry: &mut Arc<[ToolDefinition]>,
+        catalog: &PromptCatalog,
+    ) -> Result<()> {
+        use crate::tool::registry::COMMAND_PROGRAM_DESCRIPTION;
+
+        let Some(index) = registry.iter().position(|tool| tool.name == "run_command") else {
+            return Ok(());
+        };
+        let program = &registry[index].input_schema["properties"]["program"];
+        if program["description"] != COMMAND_PROGRAM_DESCRIPTION {
+            return Ok(());
+        }
+        let invocation = self
+            .managed_cli
+            .as_deref()
+            .filter(|path| path.is_absolute() && self.data_dir.is_absolute())
+            .and_then(Path::to_str)
+            .zip(self.data_dir.to_str())
+            .map(|(program, data_dir)| {
+                serde_json::json!({
+                    "program": program,
+                    "args": ["--require-build", crate::BUILD_VERSION, "--data-dir", data_dir]
+                })
+                .to_string()
+            });
+        let guidance = catalog.render("tools/config-cli.md", minijinja::context! { invocation })?;
+        let tools = Arc::make_mut(registry);
+        tools[index].input_schema["properties"]["program"]["description"] =
+            format!("{COMMAND_PROGRAM_DESCRIPTION}\n{}", guidance.trim()).into();
+        crate::tool::run_js::describe_selected_tools(tools);
+        Ok(())
+    }
 }
 
 impl Session {
@@ -226,11 +267,7 @@ impl Session {
             selected_tools.retain(|tool| tool.name != "update_memory");
         }
         crate::query::discovery::install(self, &mut selected_tools);
-        crate::tool::run_js::describe_selected_tools(
-            &mut selected_tools,
-            self.inner.options.managed_cli.as_deref(),
-            &self.inner.options.data_dir,
-        );
+        crate::tool::run_js::describe_selected_tools(&mut selected_tools);
         Ok(selected_tools)
     }
 

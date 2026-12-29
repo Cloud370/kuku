@@ -415,7 +415,7 @@ fn model_definition_advertises_only_selected_script_methods() {
     let mut tools = crate::tool::registry::session_registry(false);
     tools.retain(|tool| tool.name == "read_file");
     tools.push(super::super::definition());
-    super::super::describe_selected_tools(&mut tools, None, std::path::Path::new("."));
+    super::super::describe_selected_tools(&mut tools);
     let script = tools.iter().find(|tool| tool.name == "run_js").unwrap();
     for phrase in ["No import, require", "setTimeout", "clearTimeout", "tail:N"] {
         assert!(script.description.contains(phrase), "{phrase}");
@@ -448,11 +448,20 @@ fn model_definition_advertises_only_selected_script_methods() {
     );
 
     let mut script_only = [super::super::definition()];
-    super::super::describe_selected_tools(&mut script_only, None, std::path::Path::new("."));
+    super::super::describe_selected_tools(&mut script_only);
     let description = &script_only[0].description;
     assert!(description.contains("If a single action has a matching direct tool"));
     assert!(description.contains("tools.create_output("));
     assert!(!description.contains("read_file("));
+}
+
+fn command_registry() -> Arc<[crate::tool::ToolDefinition]> {
+    let mut tools = vec![
+        crate::tool::registry::run_command_definition(),
+        super::super::definition(),
+    ];
+    super::super::describe_selected_tools(&mut tools);
+    tools.into()
 }
 
 #[test]
@@ -460,12 +469,13 @@ fn managed_cli_prefix_survives_direct_and_script_command_descriptions() {
     let root = tempfile::tempdir().unwrap();
     let data_dir = root.path().join("service data");
     let program = root.path().join("CLI path 空格").join("kuku");
-    let definitions = |cli| {
-        let mut tools = vec![
-            crate::tool::registry::run_command_definition(),
-            super::super::definition(),
-        ];
-        super::super::describe_selected_tools(&mut tools, cli, &data_dir);
+    let catalog = crate::builtin_prompt_catalog();
+    let definitions = |cli: Option<&std::path::Path>| {
+        let mut options =
+            crate::SessionOptions::new(root.path(), &data_dir, crate::config::test_config());
+        options.managed_cli = cli.map(std::path::Path::to_owned);
+        let mut tools = command_registry();
+        options.bind_config_cli(&mut tools, &catalog).unwrap();
         tools
     };
     let managed = definitions(Some(program.as_path()));
@@ -520,6 +530,81 @@ fn managed_cli_prefix_survives_direct_and_script_command_descriptions() {
         assert!(script.contains("No managed kuku CLI is declared."));
         assert!(script.contains("do not guess a binary from PATH"));
     }
+}
+
+#[test]
+fn frozen_config_cli_guidance_is_shared_across_steps_jobs_and_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let mut options =
+        crate::SessionOptions::new(root.path(), root.path(), crate::config::test_config());
+    options.managed_cli = Some(root.path().join("{{ literal }}").join("kuku.exe"));
+    options.prompts_dir = Some(root.path().to_owned());
+    let tools_dir = root.path().join("tools");
+    std::fs::create_dir(&tools_dir).unwrap();
+    let template = tools_dir.join("config-cli.md");
+    std::fs::write(
+        &template,
+        "Host guidance\n\n{% if invocation %}Exact {{ invocation }}{% else %}Unavailable{% endif %}",
+    ).unwrap();
+    let catalog = crate::PromptCatalog::load_from_dir(root.path()).unwrap();
+    let mut registry = command_registry();
+    options.bind_config_cli(&mut registry, &catalog).unwrap();
+    let job = Arc::clone(&registry);
+    options.bind_config_cli(&mut registry, &catalog).unwrap();
+    assert!(Arc::ptr_eq(&registry, &job));
+    let methods = super::super::method_definitions(|op| {
+        registry.iter().find(|tool| tool.name == op.name()).cloned()
+    });
+    let command = methods
+        .iter()
+        .find(|tool| tool.name == "run_command")
+        .unwrap();
+    let program = &registry[0].input_schema["properties"]["program"];
+    assert_eq!(program, &command.input_schema["properties"]["program"]);
+    for text in [
+        program["description"].as_str().unwrap(),
+        registry[1].description.as_str(),
+        command.description.as_str(),
+    ] {
+        assert_eq!(1, text.matches("Host guidance").count());
+        assert!(text.contains("Exact {") && text.contains("{{ literal }}"));
+        assert!(!text.contains("Kuku config invocation prefix"));
+    }
+
+    let frozen = serde_json::to_value(&catalog).unwrap();
+    std::fs::write(template, "{{ undefined_after_reopen }}").unwrap();
+    let mut restored = command_registry();
+    let reopened = serde_json::from_value(frozen).unwrap();
+    options.bind_config_cli(&mut restored, &reopened).unwrap();
+    for (reviewed, resumed) in job.iter().zip(restored.iter()) {
+        assert_eq!(
+            crate::util::json::fingerprint(reviewed).unwrap(),
+            crate::util::json::fingerprint(resumed).unwrap(),
+        );
+    }
+    options.data_dir = "relative".into();
+    let mut unavailable = command_registry();
+    options.bind_config_cli(&mut unavailable, &catalog).unwrap();
+    assert!(unavailable[1].description.contains("Unavailable"));
+    assert!(!unavailable[1].description.contains("{{ literal }}"));
+    for (reviewed, changed) in job.iter().zip(unavailable.iter()) {
+        assert_ne!(
+            crate::util::json::fingerprint(reviewed).unwrap(),
+            crate::util::json::fingerprint(changed).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn config_cli_template_is_checked_only_when_run_command_is_selected() {
+    let options = crate::SessionOptions::new(".", ".", crate::config::test_config());
+    let mut catalog = crate::builtin_prompt_catalog();
+    catalog.tools.get_mut("config-cli").unwrap().text = "{{ unknown }}".into();
+    let mut script_only: Arc<[_]> = vec![super::super::definition()].into();
+    options.bind_config_cli(&mut script_only, &catalog).unwrap();
+    let mut direct: Arc<[_]> = vec![crate::tool::registry::run_command_definition()].into();
+    let error = options.bind_config_cli(&mut direct, &catalog).unwrap_err();
+    assert!(error.to_string().contains("tools/config-cli.md"));
 }
 
 #[tokio::test]

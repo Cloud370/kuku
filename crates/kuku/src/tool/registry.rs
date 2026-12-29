@@ -193,12 +193,15 @@ pub(crate) fn to_tool_schemas(registry: &[ToolDefinition]) -> Vec<ToolSchema> {
         .collect()
 }
 
+pub(crate) const COMMAND_PROGRAM_DESCRIPTION: &str =
+    "Executable name on the service PATH or a path. Prefix cwd-relative paths with './'.";
+
 pub(crate) fn run_command_definition() -> ToolDefinition {
     let schema = serde_json::json!({
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "program": {"type": "string", "description": "Executable name on the service PATH or a path. Prefix cwd-relative paths with './'."},
+            "program": {"type": "string", "description": COMMAND_PROGRAM_DESCRIPTION},
             "args": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Literal arguments to program."},
             "timeout": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Optional deadline in seconds. The Session budget includes time spent waiting to start."},
             "cwd": {"type": "string", "default": ".", "description": "Optional absolute or workspace-relative working directory."},
@@ -212,7 +215,7 @@ pub(crate) fn run_command_definition() -> ToolDefinition {
     });
     tool(
         "run_command",
-        r#"Run a program directly, e.g. {"program":"git","args":["status"]}. The default deadline is 300 seconds including admission. Check the exit code and reuse the output ID for more data."#,
+        r#"Run a program directly, e.g. {"program":"git","args":["status"]}. The default deadline is 300 seconds including admission. Check the exit code and whether capture completed."#,
         schema,
         false,
         "command",

@@ -66,7 +66,6 @@ pub(super) async fn prepare(
     compact_only: bool,
 ) -> Result<PreparedContext> {
     let started = Instant::now();
-    let mut tools = super::discovery::declarations(&pending.session, &pending.resolved.registry);
     let mut cursor = pending.context_cursor.take().unwrap_or_default();
     let read_before = cursor.events_read;
     cursor.refresh(
@@ -107,6 +106,12 @@ pub(super) async fn prepare(
         None => Cow::Owned(load_catalog(pending)?),
     };
     let current_date = current_date_string();
+    pending
+        .session
+        .inner
+        .options
+        .bind_config_cli(&mut pending.resolved.registry, &catalog)?;
+    let mut tools = super::discovery::declarations(&pending.session, &pending.resolved.registry);
     super::provider::render_tool_descriptions(&mut tools, &catalog)?;
     let behavior = super::provider::render_agent_behavior(pending, &tools, &catalog, resolved)?;
     let current_signature = signature(

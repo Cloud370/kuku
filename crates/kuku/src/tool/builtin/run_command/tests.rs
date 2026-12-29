@@ -95,6 +95,7 @@ async fn run_command_treats_nonzero_exit_as_command_evidence() {
 
     assert_eq!(result.status, "ok", "{result:?}");
     assert!(result.summary.contains("command exited 7"));
+    assert!(!result.model_content.contains("Verify the executable name"));
     assert!(result.model_content.contains("stderr:"));
     assert!(result.model_content.contains("bad"));
     assert_eq!(result.structured.as_ref().unwrap()["exit_code"], 7);
@@ -395,6 +396,33 @@ fn argument_fixture() {
     println!("{}", serde_json::to_string(&args).unwrap());
 }
 
+#[test]
+fn missing_program_diagnostics_use_the_requested_entry_point() {
+    use super::summary::missing_program_hint;
+
+    let python = missing_program_hint("python3.12");
+    assert!(python.contains("if configured"));
+    assert_eq!(python, missing_program_hint("python"));
+    assert!(missing_program_hint("./python").contains("cwd"));
+    let absolute = if cfg!(windows) {
+        r"C:\tools\python.exe"
+    } else {
+        "/opt/bin/python"
+    };
+    assert!(missing_program_hint(absolute).contains("absolute executable path"));
+    assert!(missing_program_hint("node").contains("runtime and package manager"));
+    assert!(missing_program_hint("python-helper").contains("Verify the executable name"));
+    assert!(!missing_program_hint("git").contains("cmd.exe"));
+    if cfg!(windows) {
+        assert_eq!(python, missing_program_hint("PYTHON.EXE"));
+        assert!(python.contains(r".venv\Scripts\python.exe"));
+        assert!(missing_program_hint("npm").contains("cmd.exe /D /C"));
+    } else {
+        assert!(python.contains(".venv/bin/python"));
+        assert!(!missing_program_hint("npm").contains("cmd.exe"));
+    }
+}
+
 #[tokio::test]
 async fn native_program_missing_and_invalid_executable_have_distinct_facts() {
     let dir = workspace();
@@ -425,6 +453,12 @@ async fn native_program_missing_and_invalid_executable_have_distinct_facts() {
         let facts =
             CommandExecutionFacts::from_structured(result.structured.as_ref().unwrap()).unwrap();
         assert_eq!(termination, facts.termination, "{result:?}");
+        assert_eq!(
+            termination == CommandTermination::ProgramMissing,
+            result
+                .model_content
+                .contains("relative to the command's cwd")
+        );
         assert_eq!(None, facts.exit_code);
         assert!(!facts.started);
         assert!(facts.start_error.is_some());
@@ -488,6 +522,8 @@ async fn explicit_interpreter_missing_from_path_is_not_substituted() {
         "{result:?}"
     );
     assert!(!facts.started);
+    assert!(result.model_content.contains("Verify the executable name"));
+    assert!(!result.model_content.contains("should-not-run"));
     assert!(!dir.path().join("marker").exists());
 }
 

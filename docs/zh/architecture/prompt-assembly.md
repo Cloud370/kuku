@@ -38,6 +38,8 @@
 
 采用 [MiniJinja](https://docs.rs/minijinja/latest/minijinja/syntax/) 作为 PromptCatalog 资源共用的运行时渲染器。`system.md`、`agents/`、`blocks/`、`runtime/`、`tools/` 和 `memory/` 中的内置模板和宿主覆盖模板使用同一种语法。Rust 提供结构化事实并决定渲染结果放在哪一层。模板负责发给模型的措辞、条件和排版。`run_js` 在渲染后的 `tools/run-js.md` 引言后列出可用方法。自定义引言只改变模型看到的说明，不改变脚本能调用的动作。
 
+命令参数说明与 QuickJS 方法列表共用 `tools/config-cli.md`。宿主提供托管 CLI 时，`invocation` 为 JSON 格式的命令前缀，否则为 `none`。恢复待审批的调用时，使用已记录的模板目录还原审批时的工具说明。
+
 解析相关输入后再渲染模型能力、项目策略、工具指引、委派和工作区权限。[上下文压缩](../how-it-works/sessions.md#模型上下文与压缩)时，将[生成摘要的指令](../../../crates/kuku/prompts/runtime/compaction-instruction.md)与[交给 Agent 的检查点](../../../crates/kuku/prompts/runtime/compaction-context.md)分开。已提交的上下文段继续使用记录中的 Prompt。
 
 MiniJinja 支持从字符串加载模板，并且可以限制一次渲染的工作量。Tera 也支持运行时模板。Askama 在构建时生成 Rust 代码，适合打包的模板，运行时覆盖需要单独的实现。kuku 保持一套渲染器。 [MiniJinja 环境](https://docs.rs/minijinja/latest/minijinja/struct.Environment.html) · [Tera](https://docs.rs/tera/latest/tera/) · [Askama](https://askama.rs/en/stable/)

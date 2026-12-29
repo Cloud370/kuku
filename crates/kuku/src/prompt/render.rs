@@ -379,36 +379,40 @@ mod tests {
 
     #[test]
     fn command_guidance_matches_platform_and_output_access() {
-        let shell_guidance = "only for shell-specific features or an explicit request";
-        let tools = ["run_command", "run_js", "read_output"];
-        let linux = guidance(&tools, "linux (x86_64)");
-        assert!(linux.contains("call `run_command` directly"));
-        assert!(linux.contains("each literal argument separately in `args`"));
-        assert!(linux.contains("for await (const text of run.stdout.lines())"));
-        assert!(linux.contains("run.capture_complete"));
-        assert!(linux.contains("run.output_ref.id"));
-        assert!(linux.contains(shell_guidance));
-        assert!(linux.contains("On Linux"));
-        assert!(linux.contains("RUST_LOG=debug cargo test"));
-        assert!(linux.contains("inherits the host environment"));
-        assert!(!linux.contains("PowerShell"));
-        assert!(!linux.contains("tools.read_file"));
-        let windows = guidance(&tools, "windows (x86_64)");
-        assert!(windows.contains("Reserve PowerShell"));
-        assert!(windows.contains("Prefer `pwsh` when installed"));
-        assert!(windows.contains("$env:RUST_LOG"));
-        assert!(!linux.contains("$env:"));
-        assert!(windows.contains("npm.cmd"));
-        assert!(windows.contains(r#"program:"node""#));
-        assert!(!windows.contains("On Linux"));
-        assert!(!windows.contains("RUST_LOG=debug cargo test"));
-        let command = guidance(&["run_command"], "windows");
-        assert!(command.contains(shell_guidance));
+        let command = guidance(&["run_command"], "windows (x86_64)");
+        for phrase in [
+            "call `run_command` directly",
+            r#"{"program":"git","args":["diff","--","notes 1.txt"]}"#,
+            r#"{"program":"cargo","args":["test"]}"#,
+            "each literal argument separately in `args` without shell quoting",
+            "project's runtime and package manager",
+            r#"{"program":"node","args":["script.js"]}"#,
+            "project's virtual environment",
+            "inherits the host environment",
+            "only for shell-specific features or an explicit request",
+            "prefer `pwsh` when installed",
+            "$env:RUST_LOG='debug'; cargo test; exit $LASTEXITCODE",
+            r#"{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}"#,
+        ] {
+            assert!(command.contains(phrase), "{phrase}");
+        }
         assert!(!command.contains("run_js"));
-        let limited = guidance(&["run_command", "run_js"], "macos");
-        assert!(!limited.contains("run.stdout"));
-        assert!(!limited.contains("On Linux"));
-        assert!(!limited.contains("PowerShell"));
+        assert!(!command.contains("RUST_LOG=debug cargo test"));
+        let tools = ["run_command", "run_js", "read_output"];
+        for platform in ["linux (x86_64, ubuntu 24.04)", "macos (aarch64)"] {
+            let text = guidance(&tools, platform);
+            assert!(text.contains(r#"{"program":"sh","args":["-c","RUST_LOG=debug cargo test"]}"#));
+            assert!(text.contains("for await (const text of run.stdout.lines())"));
+            assert!(text.contains("run.capture_complete"));
+            assert!(text.contains("run.output_ref.id"));
+            for absent in ["PowerShell", "$env:", "cmd.exe", "tools.read_file"] {
+                assert!(!text.contains(absent), "{platform}: {absent}");
+            }
+        }
+        let limited = guidance(&["run_command", "run_js"], "unknown");
+        for absent in ["run.stdout", "read_output", "PowerShell", "RUST_LOG"] {
+            assert!(!limited.contains(absent), "{absent}");
+        }
     }
 
     #[test]
@@ -418,6 +422,8 @@ mod tests {
         assert!(read_only.contains("Use `read_file` directly"));
         assert!(!read_only.contains("offset"));
         assert!(script_only.contains("Use `run_js` for computation"));
+        assert!(script_only.contains("no Node.js APIs"));
+        assert!(!script_only.contains("combine scriptable calls"));
         assert!(!script_only.contains("out.chunks()"));
         let saved_only = guidance(&["read_output", "run_js"], "linux");
         let file_script = guidance(&["read_file", "run_js"], "linux");
@@ -449,6 +455,7 @@ mod tests {
         );
         assert!(!saved_only.contains("run.stdout"));
         assert!(!saved_only.contains("tools.read_file"));
+        assert!(file_script.contains("combine scriptable calls"));
         assert!(file_script.contains("start with one `run_js`"));
         assert!(file_script.contains("Pass the path straight to `tools.read_file`"));
         let stream =
