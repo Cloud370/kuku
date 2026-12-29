@@ -173,6 +173,7 @@ async fn workspace_override_is_recorded_and_keeps_the_frozen_prefix_on_reopen() 
     let override_path = root.join("AGENTS.override.md");
     fs::write(root.join("AGENTS.md"), "BASE_AGENTS").unwrap();
     fs::write(root.join("CLAUDE.md"), "BASE_CLAUDE").unwrap();
+    fs::write(root.join("GEMINI.md"), "BASE_GEMINI").unwrap();
     fs::write(root.join(".gitignore"), "AGENTS.override.md\n").unwrap();
     fs::write(&override_path, "FIRST_OVERRIDE").unwrap();
     let (options, path) = options(&server, &root, data.path());
@@ -215,7 +216,11 @@ async fn workspace_override_is_recorded_and_keeps_the_frozen_prefix_on_reopen() 
     let updated = active(&root, &[("AGENTS.override.md", "UPDATED_OVERRIDE")]);
     let fallback = active(
         &root,
-        &[("AGENTS.md", "BASE_AGENTS"), ("CLAUDE.md", "BASE_CLAUDE")],
+        &[
+            ("AGENTS.md", "BASE_AGENTS"),
+            ("CLAUDE.md", "BASE_CLAUDE"),
+            ("GEMINI.md", "BASE_GEMINI"),
+        ],
     );
     assert_root_history(
         &events,
@@ -232,7 +237,7 @@ async fn workspace_override_is_recorded_and_keeps_the_frozen_prefix_on_reopen() 
         let encoded = body.to_string();
         assert_eq!(encoded.contains("FIRST_OVERRIDE"), index < 5);
         assert_eq!(encoded.contains("UPDATED_OVERRIDE"), index > 0);
-        for marker in ["BASE_AGENTS", "BASE_CLAUDE"] {
+        for marker in ["BASE_AGENTS", "BASE_CLAUDE", "BASE_GEMINI"] {
             assert_eq!(encoded.contains(marker), matches!(index, 2..=4));
         }
     }
@@ -244,8 +249,62 @@ async fn workspace_override_is_recorded_and_keeps_the_frozen_prefix_on_reopen() 
         .map(|message| message["content"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert!(rules[2].find("BASE_AGENTS").unwrap() < rules[2].find("BASE_CLAUDE").unwrap());
+    assert!(rules[2].find("BASE_CLAUDE").unwrap() < rules[2].find("BASE_GEMINI").unwrap());
+    assert!(rules[2].contains("first file"));
     assert!(rules[3].contains("UPDATED_OVERRIDE"));
+    assert!(!rules[3].contains("BASE_GEMINI"));
     assert!(!rules[3].contains("BASE_AGENTS") && !rules[3].contains("BASE_CLAUDE"));
+}
+
+#[tokio::test]
+async fn companion_failures_preserve_readable_rules_and_the_request_prefix() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let companion = root.join("GEMINI.md");
+    fs::write(root.join("AGENTS.md"), "KEEP_PRIMARY").unwrap();
+    fs::write(root.join("CLAUDE.md"), "KEEP_PRIMARY").unwrap();
+    fs::write(&companion, "TOO_LARGE".repeat(32 * 1024)).unwrap();
+    let (options, path) = options(&server, root, data.path());
+    let model = capture(&server, &path).await;
+    let session = Session::open(options).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    // The byte limit and the JSON record limit produce the same visible omission.
+    let escaped = vec![1; 180 * 1024];
+    let turns = [
+        ("oversized", None, Some("omitted")),
+        ("escaped", Some(escaped.as_slice()), None),
+        ("unreadable", Some([0xff].as_slice()), Some("unavailable")),
+        ("unchanged", None, None),
+        ("fixed", Some(b"NEW_GEMINI".as_slice()), Some("active")),
+    ];
+    for (id, contents, _) in turns {
+        if let Some(contents) = contents {
+            fs::write(&companion, contents).unwrap();
+        }
+        session.send(Input::new(id, "main", id)).unwrap();
+        idle(&session, "main").await;
+    }
+    session.close().await.unwrap();
+    model.assert_hits_async(turns.len()).await;
+    let bodies = common::take_http_requests(&path);
+    for (index, (id, _, expected)) in turns.into_iter().enumerate() {
+        let added = if index == 0 {
+            bodies[0]["messages"].as_array().unwrap().as_slice()
+        } else {
+            assert_wire_prefix(&bodies[index - 1], &bodies[index])
+        };
+        let mut rules = added.iter().filter(|message| is_rule(message));
+        if let Some(state) = expected {
+            let text = rules.next().unwrap()["content"].as_str().unwrap();
+            assert!(text.contains(&format!(r#"state="{state}""#)));
+            assert_eq!(text.matches("KEEP_PRIMARY").count(), 1);
+            assert!(!text.contains("TOO_LARGE"));
+            assert_eq!(text.contains("NEW_GEMINI"), id == "fixed");
+        }
+        assert!(rules.next().is_none());
+    }
 }
 
 #[tokio::test]

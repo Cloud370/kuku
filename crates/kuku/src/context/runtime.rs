@@ -116,6 +116,13 @@ pub(crate) struct InstructionNotice {
     pub(crate) state: InstructionState,
 }
 
+impl InstructionNotice {
+    /// An omission or read failure may affect just one of several files.
+    pub(crate) fn has_rules(&self) -> bool {
+        !self.sources.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum InstructionState {

@@ -14,11 +14,10 @@ use crate::context::runtime::{
 };
 use crate::context::{FileSource, InstructionSource};
 use crate::execution::InstructionDirs;
-use crate::query::helpers::{InstructionError, InstructionReader};
+use crate::query::helpers::InstructionReader;
 
 // Depth zero belongs to the root, which is never released.
 const MAX_SCOPES: usize = u64::BITS as usize;
-const NESTED_BYTES: usize = 32 * 1024;
 
 fn recent_dirs(
     dirs: &InstructionDirs,
@@ -150,7 +149,7 @@ struct Update {
     files: Vec<InstructionSource>,
     written: bool,
     source: Option<u64>,
-    was_omitted: bool,
+    previous: Option<Arc<InstructionNotice>>,
 }
 
 impl Update {
@@ -176,20 +175,20 @@ impl Update {
         fallback: u64,
     ) -> Result<Option<AdmittedMessage>> {
         let mut text = self.text(catalog)?;
-        // JSON escaping can make a valid UTF-8 file too large for one journal
-        // record. The common case fits even with the worst-case escape factor.
+        // The record includes JSON escapes and metadata. Give up whole files
+        // in reverse priority order only if the final record would overflow.
         let limit = super::commit::BLOCK_BUDGET;
-        if text.len() > limit / 8
-            && self.notice.state == InstructionState::Active
+        while text.len() > limit / 8
+            && !self.files.is_empty()
             && serde_json::to_vec(&text)?.len() + serde_json::to_vec(&self.notice)?.len() + 128
                 > limit
         {
-            if self.was_omitted {
+            self.notice.state = InstructionState::Omitted;
+            self.notice.sources.pop();
+            self.files.pop();
+            if self.previous.as_deref() == Some(&self.notice) {
                 return Ok(None);
             }
-            self.notice.state = InstructionState::Omitted;
-            self.notice.sources.clear();
-            self.files.clear();
             text = self.text(catalog)?;
         }
         Ok(Some(AdmittedMessage {
@@ -203,23 +202,14 @@ impl Update {
 }
 
 fn changes(reader: &InstructionReader, limit: usize, scopes: Scopes) -> Vec<Update> {
-    let mut remaining = NESTED_BYTES;
+    let limit = limit.min(super::commit::BLOCK_BUDGET);
     let mut updates = Vec::new();
     for (index, scope) in scopes.entries.into_iter().enumerate() {
-        let old = scope.previous.as_deref();
-        let root = scope.name == ".";
-        let read = reader.read(
-            &scope.name,
-            if root { limit } else { limit.min(NESTED_BYTES) },
-        );
-        let (state, mut files) = match read {
-            Ok(files) if !files.is_empty() => (InstructionState::Active, files),
-            Ok(_) if old.is_none() => continue,
-            Ok(_) => (InstructionState::Removed, Vec::new()),
-            Err(InstructionError::Unavailable) => (InstructionState::Unavailable, Vec::new()),
-            Err(InstructionError::TooLarge) => (InstructionState::Omitted, Vec::new()),
-        };
-        let mut notice = InstructionNotice {
+        let (state, files) = reader.read(&scope.name, limit);
+        if state == InstructionState::Removed && scope.previous.is_none() {
+            continue;
+        }
+        let notice = InstructionNotice {
             scope: scope.name,
             state,
             sources: files
@@ -230,32 +220,15 @@ fn changes(reader: &InstructionReader, limit: usize, scopes: Scopes) -> Vec<Upda
                 })
                 .collect(),
         };
-        if old == Some(&notice) {
+        if scope.previous.as_deref() == Some(&notice) {
             continue;
-        }
-        // Reading unchanged files must not spend the space for new rules.
-        let bytes = files.iter().map(|file| file.content.len()).sum::<usize>();
-        let available = if root {
-            super::commit::BLOCK_BUDGET
-        } else {
-            remaining
-        };
-        if bytes > available {
-            notice.state = InstructionState::Omitted;
-            notice.sources.clear();
-            files.clear();
-            if old == Some(&notice) {
-                continue;
-            }
-        } else if !root {
-            remaining -= bytes;
         }
         updates.push(Update {
             notice,
             files,
             written: index < scopes.written,
             source: scope.source,
-            was_omitted: old.is_some_and(|prior| prior.state == InstructionState::Omitted),
+            previous: scope.previous,
         });
     }
     if scopes.omitted {
@@ -268,7 +241,7 @@ fn changes(reader: &InstructionReader, limit: usize, scopes: Scopes) -> Vec<Upda
             files: Vec::new(),
             written: false,
             source: None,
-            was_omitted: false,
+            previous: None,
         });
     }
     updates

@@ -12,7 +12,7 @@ pub struct EnvironmentSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// A project instruction file (AGENTS.md, CLAUDE.md) with its content and hash.
+/// A project instruction file with its content and hash.
 pub struct InstructionSource {
     pub path: String,
     pub kind: String,

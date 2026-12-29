@@ -2,6 +2,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
+use crate::context::runtime::InstructionState;
 use crate::context::{InstructionSource, ToolSchema};
 use crate::permission::{AuthorizationDecision, ToolAuthorization, ToolAuthorizer};
 use crate::query::types::TurnState;
@@ -22,7 +23,7 @@ static READ_FILE: LazyLock<ToolSchema> = LazyLock::new(|| {
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::query) enum InstructionError {
+enum InstructionError {
     Unavailable,
     TooLarge,
 }
@@ -60,17 +61,34 @@ impl InstructionReader {
         &self,
         scope: &str,
         max_bytes: usize,
-    ) -> Result<Vec<InstructionSource>, InstructionError> {
-        let Some(directory) = context_directory(&self.workspace, scope)? else {
-            return Ok(Vec::new());
+    ) -> (InstructionState, Vec<InstructionSource>) {
+        let mut sources = Vec::new();
+        let state = match self.collect(scope, max_bytes, &mut sources) {
+            Ok(()) if sources.is_empty() => InstructionState::Removed,
+            Ok(()) => InstructionState::Active,
+            Err(InstructionError::Unavailable) => InstructionState::Unavailable,
+            Err(InstructionError::TooLarge) => InstructionState::Omitted,
         };
-        let mut sources = Vec::<InstructionSource>::new();
+        (state, sources)
+    }
+
+    fn collect(
+        &self,
+        scope: &str,
+        max_bytes: usize,
+        sources: &mut Vec<InstructionSource>,
+    ) -> Result<(), InstructionError> {
+        let Some(directory) = context_directory(&self.workspace, scope)? else {
+            return Ok(());
+        };
         let mut targets = Vec::new();
         let mut unavailable_override = false;
+        let mut issue = None;
         for (name, kind) in [
             (OVERRIDE, "agents"),
             ("AGENTS.md", "agents"),
             ("CLAUDE.md", "claude"),
+            ("GEMINI.md", "gemini"),
         ] {
             let path = directory.join(name);
             let content = match self.load(&path, &mut targets, max_bytes) {
@@ -80,7 +98,12 @@ impl InstructionReader {
                     unavailable_override = true;
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) if name == OVERRIDE => return Err(error),
+                // A bad companion file must not suppress readable instructions.
+                Err(error) => {
+                    issue.get_or_insert(error);
+                    continue;
+                }
             };
             if content.trim().is_empty() || sources.iter().any(|source| source.content == content) {
                 continue;
@@ -103,7 +126,7 @@ impl InstructionReader {
         if unavailable_override && sources.is_empty() {
             return Err(InstructionError::Unavailable);
         }
-        Ok(sources)
+        issue.map_or(Ok(()), Err)
     }
 
     fn load(
@@ -154,6 +177,7 @@ mod tests {
 
     use super::*;
     use crate::permission::TrustedLocal;
+    use InstructionState::{Active, Omitted, Removed, Unavailable};
 
     fn reader(workspace: &Path) -> InstructionReader {
         InstructionReader {
@@ -220,7 +244,7 @@ mod tests {
         let result = tokio::task::spawn_blocking(move || reader.read(".", 128))
             .await
             .unwrap();
-        assert_eq!(result, Err(InstructionError::Unavailable));
+        assert_eq!(result, (Unavailable, Vec::new()));
         let actions = policy.actions.lock().unwrap();
         assert_eq!(actions.len(), 1);
         let action = &actions[0];
@@ -251,14 +275,14 @@ mod tests {
         ] {
             let policy = Policy::new(decision);
             reader.authorizer = policy.clone();
-            assert_eq!(reader.read(".", 0), Ok(Vec::new()));
-            assert_eq!(reader.read("gone/sub", 0), Ok(Vec::new()));
+            assert_eq!(reader.read(".", 0), (Removed, Vec::new()));
+            assert_eq!(reader.read("gone/sub", 0), (Removed, Vec::new()));
             assert!(policy.actions.lock().unwrap().is_empty());
             fs::write(&file, "private").unwrap();
-            assert_eq!(reader.read(".", 0), Err(InstructionError::Unavailable));
+            assert_eq!(reader.read(".", 0), (Unavailable, Vec::new()));
             assert_eq!(policy.actions.lock().unwrap().len(), 1);
             fs::remove_file(&file).unwrap();
-            assert_eq!(reader.read(".", 0), Ok(Vec::new()));
+            assert_eq!(reader.read(".", 0), (Removed, Vec::new()));
         }
     }
 
@@ -271,27 +295,30 @@ mod tests {
         fs::write(reader.workspace.join("AGENTS.md"), "root").unwrap();
         fs::write(nested.join("AGENTS.md"), "agents baseline").unwrap();
         fs::write(nested.join("CLAUDE.md"), "claude baseline").unwrap();
+        fs::write(nested.join("GEMINI.md"), "gemini baseline").unwrap();
         let override_path = nested.join(OVERRIDE);
         for body in [None, Some(b" \n".as_slice()), Some(b"\xff".as_slice())] {
             if let Some(body) = body {
                 fs::write(&override_path, body).unwrap();
             }
-            let sources = reader.read("./src", 128).unwrap();
+            let (state, sources) = reader.read("./src", 128);
+            assert_eq!(state, Active);
             assert_eq!(
                 sources
                     .iter()
                     .map(|source| source.content.as_str())
                     .collect::<Vec<_>>(),
-                ["agents baseline", "claude baseline"]
+                ["agents baseline", "claude baseline", "gemini baseline"]
             );
             assert_eq!(sources[0].kind, "agents");
             assert_eq!(sources[1].kind, "claude");
+            assert_eq!(sources[2].kind, "gemini");
         }
         let policy = Policy::new(Some(AuthorizationDecision::Allow));
         reader.authorizer = policy.clone();
         fs::write(&override_path, "  local\n").unwrap();
         assert_eq!(
-            reader.read("src", 8).unwrap(),
+            reader.read("src", 8).1,
             [InstructionSource {
                 path: override_path.to_str().unwrap().into(),
                 kind: "agents".into(),
@@ -300,10 +327,10 @@ mod tests {
             }]
         );
         assert_eq!(policy.actions.lock().unwrap().len(), 1);
-        assert_eq!(reader.read("src", 7), Err(InstructionError::TooLarge));
-        assert_eq!(reader.read(".", 4).unwrap()[0].content, "root");
+        assert_eq!(reader.read("src", 7), (Omitted, Vec::new()));
+        assert_eq!(reader.read(".", 4).1[0].content, "root");
         fs::remove_dir_all(&nested).unwrap();
-        assert_eq!(reader.read("src", 128), Ok(Vec::new()));
+        assert_eq!(reader.read("src", 128), (Removed, Vec::new()));
     }
 
     #[test]
@@ -314,18 +341,21 @@ mod tests {
         let claude = dir.path().join("CLAUDE.md");
         fs::write(&agents, "好").unwrap();
         fs::write(&claude, "好").unwrap();
-        let sources = reader.read(".", 3).unwrap();
+        let sources = reader.read(".", 3).1;
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].kind, "agents");
         fs::write(&claude, "abc").unwrap();
-        assert_eq!(reader.read(".", 6).unwrap().len(), 2);
-        assert_eq!(reader.read(".", 3).unwrap().len(), 2);
-        assert_eq!(reader.read(".", 2), Err(InstructionError::TooLarge));
+        assert_eq!(reader.read(".", 6).1.len(), 2);
+        assert_eq!(reader.read(".", 3).1.len(), 2);
+        assert_eq!(reader.read(".", 2), (Omitted, Vec::new()));
         fs::write(&claude, [0xff]).unwrap();
-        assert_eq!(reader.read(".", 128), Err(InstructionError::Unavailable));
+        let (state, sources) = reader.read(".", 128);
+        assert_eq!(state, Unavailable);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].content, "好");
         fs::remove_file(&agents).unwrap();
         fs::rename(&claude, dir.path().join(OVERRIDE)).unwrap();
-        assert_eq!(reader.read(".", 128), Err(InstructionError::Unavailable));
+        assert_eq!(reader.read(".", 128), (Unavailable, Vec::new()));
     }
 
     #[test]
@@ -344,7 +374,7 @@ mod tests {
         ] {
             assert_eq!(
                 reader.read(invalid, 128),
-                Err(InstructionError::Unavailable),
+                (Unavailable, Vec::new()),
                 "{invalid}"
             );
         }
@@ -365,7 +395,8 @@ mod tests {
         fs::write(root.join("policy.md"), "shared").unwrap();
         symlink("../policy.md", root.join("src/AGENTS.md")).unwrap();
         symlink("AGENTS.md", root.join("src/CLAUDE.md")).unwrap();
-        let sources = reader.read("alias", 6).unwrap();
+        symlink("CLAUDE.md", root.join("src/GEMINI.md")).unwrap();
+        let sources = reader.read("alias", 6).1;
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].content, "shared");
         assert_eq!(Path::new(&sources[0].path), root.join("alias/AGENTS.md"));
@@ -385,7 +416,7 @@ mod tests {
         reader.authorizer = policy.clone();
         fs::write(dir.path().join("AGENTS.md"), "private").unwrap();
         symlink("AGENTS.md", dir.path().join(OVERRIDE)).unwrap();
-        assert_eq!(reader.read(".", 128), Err(InstructionError::Unavailable));
+        assert_eq!(reader.read(".", 128), (Unavailable, Vec::new()));
         assert_eq!(policy.actions.lock().unwrap().len(), 1);
     }
 
@@ -408,7 +439,7 @@ mod tests {
         symlink(".git", root.join("protected")).unwrap();
         symlink("missing", root.join("dangling")).unwrap();
         for scope in ["external", "protected", "dangling/sub"] {
-            assert_eq!(reader.read(scope, 128), Err(InstructionError::Unavailable));
+            assert_eq!(reader.read(scope, 128), (Unavailable, Vec::new()));
         }
         let file = root.join("AGENTS.md");
         for target in [
@@ -418,7 +449,7 @@ mod tests {
             root.join("dangling"),
         ] {
             symlink(target, &file).unwrap();
-            assert_eq!(reader.read(".", 128), Err(InstructionError::Unavailable));
+            assert_eq!(reader.read(".", 128), (Unavailable, Vec::new()));
             fs::remove_file(&file).unwrap();
         }
         assert!(policy.actions.lock().unwrap().is_empty());
@@ -451,7 +482,7 @@ mod tests {
         fs::write(dir.path().join("permitted.md"), "permitted").unwrap();
         fs::write(dir.path().join("private.md"), "private").unwrap();
         symlink("permitted.md", dir.path().join("AGENTS.md")).unwrap();
-        assert_eq!(reader.read(".", 128), Err(InstructionError::Unavailable));
+        assert_eq!(reader.read(".", 128), (Unavailable, Vec::new()));
     }
 
     #[cfg(unix)]

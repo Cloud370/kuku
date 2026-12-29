@@ -1,6 +1,14 @@
 <kuku_project_instructions scope="{{ scope }}" state="{{ state }}">
-{% if state == "active" %}
+{% if files %}
 Use these rules for this directory and its descendants. They replace any earlier rules for this scope.
+{% if files | length > 1 %}
+If these files conflict, follow the first file that addresses the issue.
+{% endif %}
+{% if state == "unavailable" %}
+Some other instructions here could not be verified. Do not rely on earlier versions.
+{% elif state == "omitted" %}
+Some other instructions here were too large to include. Check the relevant files if needed.
+{% endif %}
 {% if written %}
 Review the changes just made here against these rules and correct any conflicts.
 {% endif %}

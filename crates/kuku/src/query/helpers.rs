@@ -11,7 +11,7 @@ use crate::session::{global_memory_path, project_memory_path};
 use super::types::{PermissionRequest, ToolCall, TurnState};
 
 mod instructions;
-pub(super) use instructions::{InstructionError, InstructionReader};
+pub(super) use instructions::InstructionReader;
 
 /// Keep data in runtime notices and Agent tool results from introducing markup.
 pub(super) fn model_json(value: &serde_json::Value) -> String {

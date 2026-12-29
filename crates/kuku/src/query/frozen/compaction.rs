@@ -386,8 +386,7 @@ impl ContextCommit {
                 && notice.scope != "."
             {
                 // Later admissions supersede earlier ones, including removals.
-                let released = notice.state == crate::context::runtime::InstructionState::Active
-                    && !retained.contains(&index);
+                let released = notice.has_rules() && !retained.contains(&index);
                 for dir in Arc::make_mut(&mut self.recent_dirs) {
                     dir.set_released(&notice.scope, released);
                 }

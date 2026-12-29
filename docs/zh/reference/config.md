@@ -262,7 +262,9 @@ cache_control = { type = "ephemeral", ttl = "1h" }
 
 ## Prompt 文件与项目指令
 
-通用约定写在工作区根目录的 `AGENTS.md`。只对部分文件生效的约定，写在对应子目录里。例如，Agent 打开 `src/auth/login.rs` 时，kuku 会沿途检查 `src/` 和 `src/auth/`。规则适用于所在目录及其子目录，冲突时以离目标文件最近的为准。每层先读 `AGENTS.md`，再读 `CLAUDE.md`。如果这一层有可读且非空白的 `AGENTS.override.md`，只读这一个文件。
+通用约定写在工作区根目录的 `AGENTS.md`。只对部分文件生效的约定，写在对应子目录里。例如，Agent 打开 `src/auth/login.rs` 时，kuku 会沿途检查 `src/` 和 `src/auth/`。规则适用于所在目录及其子目录，冲突时以离目标文件最近的为准。你在对话中明确提出的要求优先于项目规则。
+
+在同一目录里，kuku 依次读取 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`。内容相同的只保留一份，规则冲突时排在前面的文件优先。如果有可读且非空白的 `AGENTS.override.md`，这一层只用它。文件系统区分大小写时，请按这里的写法命名。kuku 按原文读取，不会继续加载 `@` 引用的文件。
 
 第一次请求就会带上根目录规则。Agent 通过原生工具或 QuickJS 读取或修改文件后，新发现的规则随下一次请求送达。如果第一次操作就是写入，kuku 会提醒 Agent 按规则复核刚才的改动。必须强制执行的限制请放在权限策略里。搜索命中和 Shell 命令不会触发目录规则加载。
 

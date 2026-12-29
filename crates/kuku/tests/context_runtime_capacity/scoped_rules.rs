@@ -282,7 +282,16 @@ async fn rejected_batch_keeps_unseen_rules_until_delivery_then_reopens_and_redis
 }
 
 #[tokio::test]
+async fn a_deep_path_keeps_all_ancestors_across_compaction_and_reopen() {
+    compact_nested_rules(false).await;
+}
+
+#[tokio::test]
 async fn released_parent_waits_for_real_access_but_retained_child_still_refreshes() {
+    compact_nested_rules(true).await;
+}
+
+async fn compact_nested_rules(tight_budget: bool) {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -291,7 +300,16 @@ async fn released_parent_waits_for_real_access_but_retained_child_still_refreshe
     for name in ["a", "b", "c", "d", "e"] {
         leaf.push(name);
         fs::create_dir(&leaf).unwrap();
-        fs::write(leaf.join("AGENTS.md"), format!("ACTIVE_RULE_{name}")).unwrap();
+        // The parent fills the default per-file allowance. The other files
+        // together exceed 32 KiB even without it.
+        let bytes = if name == "a" { 256 * 1024 } else { 12 * 1024 };
+        let marker = format!("ACTIVE_RULE_{name}");
+        let rule = "x".repeat(bytes - marker.len()) + &marker;
+        fs::write(leaf.join("AGENTS.md"), rule).unwrap();
+        if name == "b" {
+            // A failed companion read must not remove the valid rule at compaction.
+            fs::write(leaf.join("GEMINI.md"), [0xff]).unwrap();
+        }
     }
     fs::write(leaf.join("file"), "Contents.").unwrap();
     let (mut config, path) = options(&server, root, data.path());
@@ -342,9 +360,19 @@ async fn released_parent_waits_for_real_access_but_retained_child_still_refreshe
             .count(),
         5
     );
+    if tight_budget {
+        session
+            .set_context_limit("tight", "main", false, std::num::NonZeroU32::new(32_000))
+            .unwrap();
+    }
     session.compact_command("compact", "main").unwrap();
     idle(&session, "main").await;
     summary.assert_hits_async(1).await;
+    if tight_budget {
+        session
+            .set_context_limit("restore", "main", false, None)
+            .unwrap();
+    }
     config.session_id = Some(session.id().into());
     session.close().await.unwrap();
 
@@ -353,9 +381,13 @@ async fn released_parent_waits_for_real_access_but_retained_child_still_refreshe
     send_and_settle(&reopened, "next", "Continue.").await;
     let continuation = common::take_http_requests(&path);
     let before = continuation.last().unwrap();
-    assert!(before.to_string().contains("<kuku_checkpoint>"));
-    assert!(before.to_string().contains("NEW_CHILD"));
-    assert!(!before.to_string().contains("ACTIVE_RULE_a"));
+    let content = before.to_string();
+    assert!(content.contains("<kuku_checkpoint>"));
+    assert!(content.contains("NEW_CHILD"));
+    assert_eq!(content.contains("ACTIVE_RULE_a"), !tight_budget);
+    for name in ["b", "c", "d"] {
+        assert_eq!(content.matches(&format!("ACTIVE_RULE_{name}")).count(), 1);
+    }
     finish.delete_async().await;
     let revisit = propose_reads(
         &server,
@@ -380,14 +412,17 @@ async fn released_parent_waits_for_real_access_but_retained_child_still_refreshe
     complete.assert_hits_async(1).await;
     let after = common::take_http_requests(&path);
     assert_eq!(after.len(), 2);
-    assert!(!after[0].to_string().contains("ACTIVE_RULE_a"));
+    assert_eq!(
+        after[0].to_string().contains("ACTIVE_RULE_a"),
+        !tight_budget
+    );
     let appended = assert_wire_prefix(&after[0], &after[1]);
     assert_eq!(
         serde_json::to_string(appended)
             .unwrap()
             .matches("ACTIVE_RULE_a")
             .count(),
-        1
+        usize::from(tight_budget)
     );
 }
 

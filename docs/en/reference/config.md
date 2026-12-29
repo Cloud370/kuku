@@ -262,7 +262,9 @@ A subscription connection uses its saved account in place of `api_key`. `channel
 
 ## Prompt files and project instructions
 
-Put shared rules in `AGENTS.md` at the workspace root. Put narrower rules next to the files they govern. For example, when an Agent opens `src/auth/login.rs`, kuku checks `src/` and `src/auth/`. Rules apply to each directory and its descendants. The closest directory wins on conflicts. In each directory, kuku reads `AGENTS.md` followed by `CLAUDE.md`. A readable, nonblank `AGENTS.override.md` replaces both there.
+Put shared rules in `AGENTS.md` at the workspace root. Put narrower rules next to the files they govern. For example, when an Agent opens `src/auth/login.rs`, kuku checks `src/` and `src/auth/`. Rules apply to each directory and its descendants. When rules conflict, the closest directory wins. Your explicit instructions take precedence over project rules.
+
+Within one directory, kuku reads `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` in that order. The first file wins on conflicts. Identical content appears once. A readable, nonblank `AGENTS.override.md` replaces all three in that directory. Use the spellings shown here on case-sensitive filesystems. kuku reads the files as text and does not follow `@` imports.
 
 The first request includes root rules. A file read or change through a built-in tool or QuickJS brings new local rules into the next request. If the first action was a write, the Agent is asked to check its edit. Put mandatory restrictions in your permission policy. Search hits and shell commands do not trigger directory discovery.
 

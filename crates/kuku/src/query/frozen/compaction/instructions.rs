@@ -4,9 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::{AdmittedMessage, ContextCommit, OwnedRequestBase, model_history};
-use crate::context::runtime::{
-    InstructionNotice, InstructionState, RECENT_SCOPES, RecentDirectory,
-};
+use crate::context::runtime::{InstructionNotice, RECENT_SCOPES, RecentDirectory};
+
+#[cfg(test)]
+use crate::context::runtime::InstructionState;
 
 /// Only already delivered directory rules can give way to a tight budget.
 #[derive(Default)]
@@ -25,16 +26,14 @@ impl RecentInstructions {
             return recent;
         };
         let mut seen = HashSet::new();
-        let mut available = RECENT_SCOPES;
+        let mut recent_slots = RECENT_SCOPES;
+        let mut applicable = 0;
         let mut ranked = Vec::new();
         for (index, entry) in messages.iter().enumerate().skip(first).rev() {
             let Some(notice) = &entry.instructions else {
                 continue;
             };
             let pending = last_response.is_none_or(|response| index > response);
-            if !pending && available == 0 && notice.scope != "." {
-                continue;
-            }
             // A removal, failed read or omission supersedes the earlier
             // text just as a new version does. The empty scope is a single
             // batch overflow notice, never an active directory.
@@ -44,7 +43,7 @@ impl RecentInstructions {
             if pending {
                 retained.insert(index);
             }
-            if notice.state != InstructionState::Active || notice.scope.is_empty() {
+            if !notice.has_rules() || notice.scope.is_empty() {
                 continue;
             }
             if notice.scope == "." {
@@ -54,7 +53,7 @@ impl RecentInstructions {
             if pending {
                 // The reverse scan visits every pending notice before the
                 // first delivered one. Even an oversized pending set survives.
-                available = available.saturating_sub(1);
+                recent_slots = recent_slots.saturating_sub(1);
                 continue;
             }
 
@@ -62,12 +61,18 @@ impl RecentInstructions {
             // by actual access first, with the nearest applicable scope first.
             // Equal ranks retain the reverse admission order.
             let scope = Path::new(&notice.scope);
-            let priority = recent_dirs
+            let priority = match recent_dirs
                 .iter()
                 .position(|dir| Path::new(&dir.path).starts_with(scope))
-                .map_or((recent_dirs.len(), Reverse(0)), |position| {
+            {
+                Some(position) => {
+                    applicable += 1;
                     (position, Reverse(scope.components().count()))
-                });
+                }
+                None => (recent_dirs.len(), Reverse(0)),
+            };
+            // The recency limit counts paths, not levels in their ancestry.
+            let available = recent_slots.max(applicable);
             let slot = ranked.partition_point(|(other, _, _)| *other <= priority);
             if slot < available {
                 ranked.insert(slot, (priority, index, notice));
@@ -122,7 +127,14 @@ fn rule(scope: &str, state: InstructionState) -> AdmittedMessage {
         message: super::CanonicalMessage::user_text(format!("{scope} {state:?}")),
         instructions: Some(Arc::new(InstructionNotice {
             scope: scope.to_owned(),
-            sources: Vec::new(),
+            sources: if state == InstructionState::Active {
+                vec![crate::context::FileSource {
+                    path: format!("{scope}/AGENTS.md"),
+                    hash: "sha256:example".into(),
+                }]
+            } else {
+                Vec::new()
+            },
             state,
         })),
         admitted_at: 1,
