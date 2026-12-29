@@ -189,6 +189,15 @@ fn read_file_impl(
         }
         view.model_content.push(']');
         view.model_content.push_str(&view.end_sample);
+    } else if matches!(read_by, ReadBy::Model) && view.line_count == 0 {
+        view.model_content = if view.total_lines == 0 {
+            "[Empty file]".into()
+        } else {
+            format!(
+                "[End of file. start_line={} exceeds total_lines={}.]",
+                request.start_line, view.total_lines
+            )
+        };
     }
     let prior = model_history
         .filter(|_| !request.reread && view.line_count != 0)
@@ -843,7 +852,8 @@ mod tests {
             1,
         );
         assert_eq!(empty.summary, "read empty.txt, 0 lines of 0");
-        assert_eq!(empty.model_content, "");
+        assert_eq!(empty.model_content, "[Empty file]");
+        assert_eq!(empty.structured.unwrap()["raw_text"], "");
 
         let canonical = dir.path().join("README.md").canonicalize().unwrap();
         let prior = stored_read_event(
@@ -872,8 +882,15 @@ mod tests {
             eof.summary,
             "read README.md, no lines at start_line=99 of 1"
         );
-        assert_eq!(eof.model_content, "");
-        assert_eq!(eof.structured.unwrap()["cached"], false);
+        assert_eq!(
+            eof.model_content,
+            "[End of file. start_line=99 exceeds total_lines=1.]"
+        );
+        let page = eof.structured.unwrap();
+        assert_eq!(page["cached"], false);
+        assert_eq!(page["raw_text"], "");
+        assert_eq!(page["has_more"], false);
+        assert!(page["next_start_line"].is_null());
     }
 
     #[test]

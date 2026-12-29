@@ -944,7 +944,10 @@ async fn console_log_returns_text_after_host_actions() {
         r#"
         const read = await tools.read_file({path: "input"});
         console.log("rows", {found: read.count});
-        console.log("中文 🦉");
+        console.info("中文 🦉");
+        console.debug(3);
+        console.warn("partial");
+        console.error("retry", false);
         "#,
         TestHost {
             operations: vec![ScriptOperation::ReadFile],
@@ -955,7 +958,10 @@ async fn console_log_returns_text_after_host_actions() {
     .await;
     assert_eq!("ok", result.status, "{}", result.model_content);
     let recorded = facts(&result);
-    assert_eq!("rows {\"found\":3}\n中文 🦉", recorded.value);
+    assert_eq!(
+        "rows {\"found\":3}\n[info] 中文 🦉\n[debug] 3\n[warn] partial\n[error] retry false",
+        recorded.value
+    );
     assert_eq!(1, recorded.actions.len());
     assert_eq!(WorkspaceScriptActionStatus::Ok, recorded.actions[0].status);
 }
@@ -963,7 +969,7 @@ async fn console_log_returns_text_after_host_actions() {
 #[tokio::test]
 async fn console_log_respects_the_result_bound_and_explicit_returns() {
     for (source, expected) in [
-        (r#"console.log("\u0000".repeat(1024));"#, None),
+        (r#"console.warn("\u0000".repeat(1024));"#, None),
         (
             r#"console.log("large payload".repeat(1024)); return null;"#,
             Some(Value::Null),
@@ -988,7 +994,7 @@ async fn console_log_respects_the_result_bound_and_explicit_returns() {
             assert_eq!(expected, value);
         } else {
             let text = value.as_str().unwrap();
-            assert!(text.starts_with('\0'));
+            assert!(text.starts_with("[warn] \0"));
             assert!(text.ends_with("[console output truncated]"));
         }
     }

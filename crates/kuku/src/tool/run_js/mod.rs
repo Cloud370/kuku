@@ -228,8 +228,9 @@ fn method_result(operation: &ScriptOperation) -> &'static str {
         ),
         Op::ReadFile => concat!(
             "read_file({path,start_line?,limit?,tail?,stream?}) with path alone returns full raw_text, content_hash and whole-file readers. ",
-            "Oversized snapshots throw. Use {path,stream:true} for the same readers without raw_text, hash or edit evidence. ",
-            "Setting start_line, limit or tail:N returns a page with raw_text and no whole-file readers. Continue at next_start_line when available.",
+            "With start_line or limit, raw_text covers the page and content_hash covers the entire file. A page alone may be a partial read. Continue at next_start_line. ",
+            "A tail:N preview has raw_text but no hash. Pages and tails have no whole-file readers. ",
+            "Oversized snapshots throw. Use {path,stream:true} for whole-file readers without raw_text, hash or edit evidence.",
         ),
         Op::SearchText => concat!(
             "search_text({pattern,path?,include?,view?,offset?,limit?,context?}) returns matches (path,line_number,line,line_truncated), scan_complete, has_more and next_offset. ",
@@ -255,6 +256,7 @@ fn method_result(operation: &ScriptOperation) -> &'static str {
         ),
         Op::ReadOutput => concat!(
             "read_output({id or name,offset?,limit?}) with offset or limit returns a byte page with segments, next_offset and has_more, without whole-output readers. ",
+            "Byte pages can split UTF-8 characters. Use line_records() for text or reassemble segments using raw_bytes when present. ",
             "With just {id} or {name}, out.text(), out.json() and out.lines() default to stdout and accept 'stderr'. ",
             "Iterate out.chunks() for raw pages or out.line_records() for text, stream, offset, next_offset and flags from both streams (optionally pass 'stdout' or 'stderr'). ",
             "On pages, complete means the writer finished. Check capture_truncated and cleanup_incomplete separately.",

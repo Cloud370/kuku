@@ -50,7 +50,7 @@ pub(crate) fn definition_local() -> ToolDefinition {
 fn definition_with_bounds(bounds: PageBounds) -> ToolDefinition {
     ToolDefinition {
         name: "read_output".into(),
-        description: "Read a byte range of saved output by ID or name. Use next_offset to continue. A running command can add more output later.".into(),
+        description: "Read a byte range of saved output by ID or name. Use next_offset to continue. Pages can split UTF-8 characters. For exact bytes use each segment's raw_bytes when present, otherwise encode its text as UTF-8. A running command can add more output later.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{

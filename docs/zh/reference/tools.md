@@ -133,6 +133,7 @@ return "data" in reply ? reply.data : reply;
 **按行读取。** `read_file({path: "app.log"})` 直接显示小文件全文。大文件默认用约 4 KiB 预览开头最多 80 行，有时还会另附末尾片段。
 
 - `read_file({path: "app.log", start_line: 41, limit: 20})` 读取第 41 至 60 行。指定其中任一参数即可使用较大的分页预算，默认 32 KiB，包含行号和提示。用 `next_start_line` 续读。如果首屏只能显示一行的开头，下一页会用更大的预算重读这一行。如果仍然放不下，结果会标明缺口，有后续行时从下一行继续。
+- 空文件显示 `[Empty file]`。起始行超过文件末尾时，会提示请求的行号和文件总行数。在脚本中，两种情况的 `raw_text` 都为空，也都没有下一页。
 - `read_file({path: "app.log", tail: 20})` 预览最后 20 行，不带行号或版本。省略 `start_line` 和 `limit`。
 - 如果当前 Agent 仍能看到同一版本中所需的原文，kuku 可以直接指出上次的读取记录（`cached: true`）。要再次显示原文，加上 `reread: true`。
 
@@ -209,7 +210,9 @@ kuku 能从识别出的 Cargo 和 pytest 报告中挑出诊断和失败用例，
 
 **核实输出是否完整。** 读取结果中的 `complete` 表示写入已经结束。若 `has_more` 和 `complete` 都为假，可稍后用同一 `next_offset` 获取新增内容。`capture_truncated` 表示配额不足导致部分字节丢失，`cleanup_incomplete` 表示管道清理超时。搜索结果的 `capture_complete` 说明原始捕获是否完整，与是否还有下一页无关。
 
-`segments` 保留顺序、偏移和字节长度。显示文本会移除 ANSI 颜色码。Windows 还可以用宿主的 OEM 代码页解码完整文本行。`lossy_utf8` 标明是否出现字符替换。显示文本与原始字节不同时，用 `raw_bytes` 获取原文，否则取 `text` 的 UTF-8 字节即可。
+按字节翻页可能把一个 UTF-8 字符拆到两页。脚本里读文本用 `out.line_records()` 或 `await out.text()`。要拼回原始字节，优先取每个片段的 `raw_bytes`，没有这个字段时取 `text` 的 UTF-8 字节。
+
+`segments` 保留顺序、偏移和字节长度。显示文本会移除 ANSI 颜色码。Windows 还可以用宿主的 OEM 代码页解码完整文本行。`lossy_utf8` 标明是否出现字符替换。
 
 ## 命名会话值
 
@@ -280,13 +283,15 @@ return {tracked, output_ref};
 
 | `run_js` 中的写法 | 返回内容 |
 |---|---|
-| `await tools.read_file({path, start_line: 41, limit: 20})` | 指定范围的 `raw_text` 和分页字段，例如还有后续行时的 `next_start_line`。 |
+| `await tools.read_file({path, start_line: 41, limit: 20})` | 本页的 `raw_text` 和整个文件的 `content_hash`，有后续行时还会返回 `next_start_line`。拿到哈希不代表读完了全文。`tail` 预览不返回哈希。 |
 | `await tools.read_output({id, offset, limit})` | 一页字节数据，片段在 `segments` 中。脚本每页默认读取 65,536 字节，最多 80,000 字节。 |
 | `out.chunks()` | 逐页读取原始片段，捕获不完整时也可查看。`complete` 表示写入已结束，还要单独检查 `capture_truncated` 和 `cleanup_incomplete`。 |
 | `out.line_records()` | 两条流的行记录，含 `text`、`stream`、字节偏移和截断标记。传入 `"stdout"` 或 `"stderr"` 可只看一条流。 |
 | `await tools.search_output({id, text})` | 查看 `matches`，按[字节偏移翻页](#保留的工具输出)。 |
 
-尽量返回小段 JSON。`return run.stdout` 始终返回 `{stream, bytes, capture_complete, output_ref}`。要返回正文，用 `return await run.stdout.text()`。`stderr` 的用法相同。如果 JSON 超过内联上限（默认 16 KiB），或数组与对象的嵌套深度超过 122 层，kuku 会在配额足够时保存完整值并返回 `output_ref`。脚本没有返回值时，使用 `console.log` 的限长文本。显式返回 `null` 也会优先采用返回值。脚本 Job 运行期间即可读取已写出的控制台日志，结果中包含 `console_output_ref`。
+尽量返回小段 JSON。`return run.stdout` 始终返回 `{stream, bytes, capture_complete, output_ref}`。要返回正文，用 `return await run.stdout.text()`。`stderr` 的用法相同。如果 JSON 超过内联上限（默认 16 KiB），或数组与对象的嵌套深度超过 122 层，kuku 会在配额足够时保存完整值并返回 `output_ref`。
+
+`console.log`、`info`、`debug`、`warn` 和 `error` 共用一份限长日志。记录错误不会抛出异常。脚本返回 `undefined` 时，模型看到日志。其他返回值优先，包括 `null`。要同时展示结论和调试信息，可以返回 `{answer, notes}`。脚本 Job 运行期间，写出首条日志后可从 `list_jobs` 取得 `output_id`，作为 `id` 传给 `read_output`。Job 结束后，结构化结果里的 `console_output_ref` 指向已保存的日志。
 
 脚本报错时，如果已经保存了控制台日志，错误旁会给出日志 ID。启用了 `read_output` 时可按 ID 读取。当前微任务执行完后，未处理的 Promise 拒绝会让脚本失败，异步定时器回调也一样。可以用 `await` 配合 `try/catch`、`.catch()` 或 `Promise.allSettled()` 处理错误。
 

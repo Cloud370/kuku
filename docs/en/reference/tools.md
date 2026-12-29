@@ -133,6 +133,7 @@ For example, `search_text({path: "app.log", pattern: "ERROR", view: "count"})` g
 **Read by line.** `read_file({path: "app.log"})` shows a small file in full. For large files the first page previews up to 80 lines within about 4 KiB and may sample the end separately.
 
 - `read_file({path: "app.log", start_line: 41, limit: 20})` requests lines 41–60. Setting either option uses the larger page budget (32 KiB by default, including line numbers and notices). Continue with `next_start_line`. If the first preview shows only a line prefix, the next page tries that line with the larger budget. If a full page still cannot hold it, the result marks the gap and continues at the following line when available.
+- An empty file returns `[Empty file]`. Starting past the end reports the requested line and the total line count. In scripts, both cases have empty `raw_text` and no next page.
 - `read_file({path: "app.log", tail: 20})` previews the last 20 lines without numbers or a version. Omit `start_line` and `limit`.
 - If the same Agent can still see the requested lines from the same version, kuku can point to the earlier read (`cached: true`). Set `reread: true` to show them again.
 
@@ -209,7 +210,9 @@ Both start at byte **0** by default. Literals must be 1–4,096 UTF-8 bytes. Off
 
 **Check what was captured.** On a read, `complete` means the writer has finished. When `has_more` and `complete` are both false, use `next_offset` later for new data. `capture_truncated` means the quota discarded bytes. `cleanup_incomplete` means pipe cleanup reached its deadline. On a search, `capture_complete` describes the capture independently of pagination.
 
-`segments` preserve order, offsets and byte lengths. Display text strips ANSI colors. Windows can also decode intact lines using the host OEM code page. `lossy_utf8` flags replacement characters. Where display text differs from the original, `raw_bytes` holds the bytes. Otherwise use the UTF-8 bytes of `text`.
+A byte page can split a UTF-8 character. For text in scripts, use `out.line_records()` or `await out.text()`. To reassemble bytes, use `raw_bytes` where present and the UTF-8 bytes of `text` elsewhere.
+
+`segments` preserve order, offsets and byte lengths. Display text strips ANSI colors. Windows can also decode intact lines using the host OEM code page. `lossy_utf8` flags replacement characters.
 
 ## Named Session values
 
@@ -280,13 +283,15 @@ Start at the beginning without filters. These readers throw on gaps, incomplete 
 
 | Inside `run_js` | What you get |
 |---|---|
-| `await tools.read_file({path, start_line: 41, limit: 20})` | `raw_text` for the requested range and page fields such as `next_start_line` when more lines are available. |
+| `await tools.read_file({path, start_line: 41, limit: 20})` | The page’s `raw_text`, the entire file’s `content_hash` and, if more lines are available, `next_start_line`. A hash alone does not count as a full read. A `tail` preview has no hash. |
 | `await tools.read_output({id, offset, limit})` | One byte page with `segments`. Script pages default to 65,536 bytes, at most 80,000. |
 | `out.chunks()` | Pages with raw segments, even for partial captures. `complete` means writing ended. Check `capture_truncated` and `cleanup_incomplete` separately. |
 | `out.line_records()` | Records with `text`, `stream`, byte offsets and truncation flags for both streams. Pass `"stdout"` or `"stderr"` to select one. |
 | `await tools.search_output({id, text})` | Inspect `matches` and [continue by byte offset](#retained-tool-output). |
 
-Return a small JSON value. `return run.stdout` always gives `{stream, bytes, capture_complete, output_ref}`. To return the text, use `return await run.stdout.text()`. The same applies to `stderr`. If JSON exceeds the inline limit (16 KiB by default) or nests more than 122 arrays and objects, kuku saves it under `output_ref` when quota permits. Without a return value, `console.log` supplies bounded text. An explicit `null` takes precedence. A script Job's published console output can be read as it runs and the result includes `console_output_ref`.
+Return a small JSON value. `return run.stdout` always gives `{stream, bytes, capture_complete, output_ref}`. To return the text, use `return await run.stdout.text()`. The same applies to `stderr`. If JSON exceeds the inline limit (16 KiB by default) or nests more than 122 arrays and objects, kuku saves it under `output_ref` when quota permits.
+
+`console.log`, `info`, `debug`, `warn` and `error` share one bounded log. Logging an error does not throw. If the script returns `undefined`, the model receives the log. Any other return value, including `null`, takes priority. Return `{answer, notes}` to show both. While the script Job runs, get its `output_id` from `list_jobs` after the first log entry. Pass it as `id` to `read_output`. When the Job finishes, its structured result identifies the saved log in `console_output_ref`.
 
 If a script fails after logging, the error includes the saved console ID when available. Read it with `read_output` if enabled. A rejected promise left unhandled after the current microtasks run fails the script, including a rejection in an async timer callback. Use `await`, `.catch()` or `Promise.allSettled()` to handle failures explicitly.
 

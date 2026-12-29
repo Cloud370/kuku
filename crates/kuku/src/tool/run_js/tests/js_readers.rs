@@ -141,6 +141,8 @@ async fn default_reads_reject_truncation_and_explicit_ranges_never_offer_full_re
             hint:full.reason.message,
             pages:pages.map(p => [p.raw_text,p.start_byte,p.end_byte,p.truncated]),
             next:pages[0].next_start_line,
+            version:pages[1].content_hash,
+            full:pages[1].is_full_file_snapshot,
             tailHash:"content_hash" in pages[2],
             readers:pages.some(p => "text" in p || "json" in p || "lines" in p),
         };
@@ -162,6 +164,8 @@ async fn default_reads_reject_truncation_and_explicit_ranges_never_offer_full_re
         value["pages"]
     );
     assert_eq!(2, value["next"]);
+    assert_eq!(content_hash(b"1\n2"), value["version"]);
+    assert_eq!(false, value["full"]);
     assert_eq!(false, value["tailHash"]);
     assert_eq!(false, value["readers"]);
     assert_eq!(5, recorded.actions.len());
