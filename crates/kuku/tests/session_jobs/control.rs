@@ -365,12 +365,13 @@ async fn explicit_wait_yields_to_steering_before_the_job_is_released() {
             .iter()
             .any(|m| m["content"].to_string().contains(super::STEERING))
     );
-    assert!(messages.iter().any(|m| {
-        m["tool_call_id"] == "silent-rewait"
-            && m["content"]
-                .as_str()
-                .is_some_and(|body| body.contains("wait_snapshot"))
-    }));
+    let snapshot = messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "silent-rewait")
+        .unwrap();
+    let status: Value = serde_json::from_str(snapshot["content"].as_str().unwrap()).unwrap();
+    assert_eq!("wait_snapshot", status["kind"]);
+    assert_eq!("job-1", status["target"]["job_id"]);
     let observed = messages
         .iter()
         .find(|m| m["tool_call_id"] == CONTROL)
@@ -456,7 +457,10 @@ async fn another_job_settling_yields_the_wait_without_acknowledging_its_target()
         .as_str()
         .unwrap();
     let facts: Value = serde_json::from_str(receipt).unwrap();
-    assert_eq!("job-2", facts["incoming_job"]);
+    assert_eq!(
+        json!({"kind":"job","identity":"job-2"}),
+        facts["incoming_source"]
+    );
     assert_eq!("job-1", facts["target"]["job_id"]);
     assert_eq!(
         1,

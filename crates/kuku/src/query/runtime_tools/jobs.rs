@@ -92,10 +92,10 @@ pub(in crate::query) async fn control(
                 _ = cancel.notified() => return Ok(ToolResultEnvelope::cancelled("Job wait cancelled")),
                 result = session.wait_job_observation(&owner, id) => result?,
                 input = session.wait_for_step_input(&owner, &skills, crate::session::runtime::StepWait::ExplicitJob(id)) => {
-                    let (source, job) = input?;
+                    let source = input?;
                     let observed = session.job(&owner, id)?;
                     return Ok(wait_yielded(serde_json::json!({"job_id":id,"status":observed.status,"elapsed_ms":observed.elapsed_ms}),
-                        source, job));
+                        source));
                 }
             },
         };
@@ -128,20 +128,10 @@ pub(in crate::query) async fn control(
 
 fn wait_snapshot(target: Value) -> ToolResultEnvelope {
     let facts = json!({"kind":"wait_snapshot","target":target});
-    ToolResultEnvelope::ok(
-        "Current status for the user's follow-up",
-        format!(
-            "The user is waiting for a reply. Answer with the facts available now. If further work depends on completion, you can wait after replying.\n{facts}"
-        ),
-        facts,
-    )
+    ToolResultEnvelope::ok("Current Job status", facts.to_string(), facts)
 }
 
-fn wait_yielded(
-    target: Value,
-    source: crate::InputSource,
-    completed_job: Option<String>,
-) -> ToolResultEnvelope {
-    let facts = json!({"kind":"wait_yielded","target":target,"incoming_source":source,"incoming_job":completed_job});
+fn wait_yielded(target: Value, source: crate::InputSource) -> ToolResultEnvelope {
+    let facts = json!({"kind":"wait_yielded","target":target,"incoming_source":source});
     ToolResultEnvelope::ok("Wait ended for incoming input", facts.to_string(), facts)
 }

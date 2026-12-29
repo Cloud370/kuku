@@ -188,7 +188,7 @@ A top-level `run_command` or `run_js` can return either a finished result or a *
 If `structured.kind` is `"job"`, keep `job_id`. The handle records the original `timeout_ms` and may include an `output_id` for reading progress. The Agent can continue other work. kuku delivers the outcome automatically, even if the initiating Turn has ended.
 
 - `list_jobs({limit: 5})` lists this Agent's five newest Jobs. Pages default to 25 Jobs, which is also the maximum.
-- `wait_job({job_id: "job-7"})` waits when the next step depends on that Job. A new message or another Job's outcome can return `wait_yielded`. If a user follow-up needs a reply, the first pending wait can return `wait_snapshot`. Check the target's status, respond, then wait again if necessary.
+- `wait_job({job_id: "job-7"})` waits when the next step depends on that Job. If new input interrupts the wait, `wait_yielded` identifies the source in `incoming_source`. For a Job, `identity` is its ID. The first wait after a follow-up can return `wait_snapshot` with the current status. Check the message before deciding whether to reply or keep waiting.
 - `cancel_job({job_id: "job-7"})` requests cancellation and waits for cleanup. Both control tools return a completion receipt once the Job settles, with status, available timing and result details.
 
 Disconnecting a client leaves Jobs running. Closing the Session cancels them (`on_session_close: "cancel"`). A stop request identifies who asked to stop. Check the actual outcome separately, including `timed_out`, exit code or signal. If cleanup is unconfirmed, review the Job and its effects before retrying. [Job lifetime and delivery](../how-it-works/sessions.md#background-jobs)
@@ -313,7 +313,7 @@ delegate({to: "reviewer", task: "Review the fix"})
 - **Follow-up.** Set `to` to the returned address. Supply only `task` and optional `values` alongside it. Omit `title` and all other creation options. The recipient uses its own context and settings in a new Turn.
 - **One-way update.** `send_message` returns a delivery receipt and normally wakes an eligible idle recipient. Set `wake: false` to queue for a later Turn. Use `delegate` when you need a reply.
 
-`list_agents({})` returns up to 32 Agents per page in address order. It shows `status` and, when available, `title`, the active `assignment` and its `assignment_task` excerpt. A delegation receipt includes the recipient's state, address, request ID and a `task_preview` of the work just delivered. The recipient may still be working on an earlier assignment.
+`list_agents({})` returns up to 32 Agents per page in address order. It shows `status` and, when available, `title`, the active `assignment` and its `assignment_task` excerpt. A delegation receipt includes the recipient's state, address, request ID and a `task_preview` of the work just delivered. The recipient may still be working on an earlier assignment. Match a reply by request ID. An idle Agent may have finished unrelated work.
 
 The recipient can reply normally, even with `tools: []`. The [matching result](../how-it-works/sessions.md#delegated-work) arrives automatically. To wait, the Agent can give a short progress reply without calling tools. `wait_job` accepts only a Job ID. Long answers have a preview capped at the smaller of `max_preview_bytes` and `max_input_bytes` (8 KiB by default), including the notice. Use the attached ID with `read_output` for the rest. The notice says if the full answer is unavailable.
 

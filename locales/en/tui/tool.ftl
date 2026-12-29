@@ -105,7 +105,6 @@ tool-list-agents = List Agents
 tool-memory = Update memory
 tool-agents = { $count } agents
 tool-agent-attention = { $caption } · { $count } need attention
-tool-agent-reply = reply available
 tool-query-count = { $count } events matched
 tool-check = Agent check
 tool-truncated = Preview incomplete

@@ -3,8 +3,8 @@ use serde_json::json;
 use crate::transcript::{HISTORY_PAGE, MAX_RECORDS};
 
 use super::{
-    HistoryPage, HistoryRequest, Journal, Transcript, TranscriptView, collapse_auto_group, line,
-    text,
+    HistoryPage, HistoryRequest, Journal, Transcript, TranscriptView, agent_page,
+    collapse_auto_group, line, text,
 };
 
 #[test]
@@ -178,7 +178,7 @@ fn oversized_inspections_show_the_latest_bounded_result_for_every_read_only_tool
                     json!({}),
                     json!({
                         "status":"ok", "summary":"session operation committed",
-                        "structured":[{"address":"main","status":"idle"}]
+                        "structured":agent_page(json!([{"address":"main","status":"idle"}]))
                     }),
                 );
             }
@@ -189,7 +189,7 @@ fn oversized_inspections_show_the_latest_bounded_result_for_every_read_only_tool
                     "read_file" => journal.read(7, "main", &expected),
                     "list_agents" => journal.tool(tool, json!({}), json!({
                         "status":"ok", "summary":"session operation committed",
-                        "structured":[{"address":expected,"status":"idle","reply_available":true}]
+                        "structured":agent_page(json!([{"address":expected,"status":"idle"}]))
                     })),
                     "query_session" => {
                         expected = format!("{index} events matched");

@@ -188,7 +188,7 @@ kuku 能从识别出的 Cargo 和 pytest 报告中挑出诊断和失败用例，
 当 `structured.kind` 为 `"job"` 时，记下 `job_id`。句柄会记录原有时限 `timeout_ms`，也可能带有可用于查看进度的 `output_id`。Agent 可以继续做其他事。即使发起调用的 Turn 已经结束，kuku 也会自动投递结果。
 
 - `list_jobs({limit: 5})` 列出当前 Agent 最新的五个 Job。每页默认列出 25 个，也是上限。
-- 下一步依赖某个 Job 时，用 `wait_job({job_id: "job-7"})` 等待。新消息或另一个 Job 的结果可能使等待提前返回 `wait_yielded`。若用户的追问还需要回复，第一次等待尚未结束的 Job 时可能返回 `wait_snapshot`。先查看目标状态并回复，必要时再继续等待。
+- 下一步依赖某个 Job 时，用 `wait_job({job_id: "job-7"})` 等待。新输入打断等待时，`wait_yielded` 的 `incoming_source` 标明来源。若来自另一个 Job，`identity` 就是它的 ID。收到追问后的第一次等待可能返回当前状态 `wait_snapshot`。先看对方说了什么，再决定回复还是继续等待。
 - `cancel_job({job_id: "job-7"})` 请求取消并等待清理。目标结束时，等待和取消工具都会返回完成回执，包含状态、已知耗时和可用的结果详情。
 
 断开客户端连接后，Job 会继续运行。关闭 Session 则会取消它们（`on_session_close: "cancel"`）。停止请求说明了谁要求停止，还要单独核对实际结果，包括是否超时（`timed_out`）、退出码或信号。若清理尚未确认，重试前请先复核 Job 及其影响。[Job 生命周期与投递](../how-it-works/sessions.md#后台-job)
@@ -313,7 +313,7 @@ delegate({to: "reviewer", task: "复核修复结果"})
 - **继续委派。** `to` 填返回的地址，只能另传 `task` 和可选的 `values`。省略 `title` 和其他创建选项。接收方在新 Turn 中沿用自己的上下文和设置。
 - **单向通知。** `send_message` 返回投递回执，默认唤醒可运行的空闲接收方。`wake: false` 只把消息排到后续 Turn。需要回复时用 `delegate`。
 
-`list_agents({})` 按地址顺序列出 Agent，每页最多 32 项。除 `status` 外，有标题时显示 `title`，有当前委派时显示 `assignment` 和任务摘录 `assignment_task`。委派回执包含接收方的状态、地址、请求 ID 以及刚投递的任务摘录 `task_preview`。此时接收方可能还在处理上一次委派。
+`list_agents({})` 按地址顺序列出 Agent，每页最多 32 项。除 `status` 外，有标题时显示 `title`，有当前委派时显示 `assignment` 和任务摘录 `assignment_task`。委派回执包含接收方的状态、地址、请求 ID 以及刚投递的任务摘录 `task_preview`。此时接收方可能还在处理上一次委派。请按请求 ID 核对答复，Agent 空闲时刚完成的也可能是别的任务。
 
 即使设置了 `tools: []`，接收方也能正常回答。[对应的结果](../how-it-works/sessions.md#委派的工作)会自动送达。需要等待时，Agent 可以简短说明进度，不再调用工具。`wait_job` 只接受 Job ID。较长的回答会提供预览，连同提示在内的上限取 `max_preview_bytes` 和 `max_input_bytes` 中较小的值，默认为 8 KiB。用附带的 ID 调用 `read_output` 查看其余部分。若无法获取全文，提示中也会说明。
 

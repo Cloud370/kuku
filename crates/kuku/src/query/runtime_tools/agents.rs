@@ -8,7 +8,7 @@ use crate::query::types::ToolCall;
 use crate::session::runtime::{MAX_AGENT_TITLE_CHARS, task_preview, validate_agent_title};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{
-    Activation, AgentConfig, AgentSnapshot, AgentStatus, Error, Input, InputSource, InputTiming,
+    Activation, AgentConfig, AgentSnapshot, Error, Input, InputSource, InputTiming,
     OutputReference, Result, Session,
 };
 
@@ -17,7 +17,7 @@ use super::{definition, values};
 pub(super) fn delegate_definition() -> ToolDefinition {
     definition(
         "delegate",
-        "Assign a task in one call. Omit `to` for a new Agent. Use the returned address in `to` for follow-ups. Results resume you automatically. To wait, reply in plain text without calling tools.",
+        "Assign a task in one call. Omit `to` for a new Agent. Use the returned address in `to` for follow-ups. Matching results arrive automatically. To wait, reply in plain text without calling tools.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -242,7 +242,6 @@ pub(super) fn delegate(
     let mut summary = json!({
         "agent": receipt.agent, "request": receipt.command_id,
         "created": created, "result_delivery": "automatic", "task_preview": delivered_task,
-        "next": "Delivered. Do independent work or reply with a short progress sentence and no tools. Each result resumes you. Do not reassign, poll, sleep or use wait_job.",
     });
     add_state(&mut summary, &recipient);
     let config = recipient.config;
@@ -390,8 +389,6 @@ fn add_state(item: &mut Value, agent: &AgentSnapshot) {
         if end < error.len() {
             item["error_truncated"] = true.into();
         }
-    } else if agent.status == AgentStatus::Idle && agent.last_output.is_some() {
-        item["reply_available"] = true.into();
     }
 }
 
@@ -415,6 +412,9 @@ mod tests {
                 .unwrap();
         }
         let page = list(&session, &json!({"limit":2})).unwrap();
+        let mut amy = session.agent("amy").unwrap();
+        amy.last_output = Some("Result of an earlier task".into());
+        assert_eq!(listing(&amy), json!({"address":"amy","status":"idle"}));
         assert_eq!(page["agents"][0]["address"], "amy");
         assert_eq!(page["next_after"], "main");
         assert_eq!(page["has_more"], true);

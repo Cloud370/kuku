@@ -38,7 +38,7 @@ impl Observation {
                 truncated,
             });
         }
-        listing(structured.as_array()?)
+        listing(structured)
     }
 
     pub(super) fn attention(&self) -> bool {
@@ -129,7 +129,8 @@ pub(super) fn is_session_read(tool: &str) -> bool {
     matches!(tool, "list_agents" | "query_session")
 }
 
-fn listing(agents: &[Value]) -> Option<Observation> {
+fn listing(page: &Value) -> Option<Observation> {
+    let agents = page.get("agents")?.as_array()?;
     let mut shown = Vec::new();
     let mut attention = 0;
     for entry in agents.iter().take(MAX_AGENTS_SCANNED) {
@@ -145,7 +146,6 @@ fn listing(agents: &[Value]) -> Option<Observation> {
                 AgentFact {
                     address: clip(address, 22),
                     state,
-                    reply: entry["reply_available"] == true,
                     queued: entry["pending_inputs"].as_u64().unwrap_or_default(),
                 },
             );
@@ -156,7 +156,7 @@ fn listing(agents: &[Value]) -> Option<Observation> {
         count: agents.len(),
         attention,
         shown,
-        participants: if agents.len() <= 2 {
+        participants: if agents.len() <= 2 && page["has_more"] == false {
             agents
                 .iter()
                 .filter_map(|agent| agent["address"].as_str().map(str::to_owned))
@@ -230,17 +230,12 @@ impl AgentState {
 pub(super) struct AgentFact {
     address: String,
     state: AgentState,
-    reply: bool,
     queued: u64,
 }
 
 impl AgentFact {
     fn label(&self) -> String {
         let mut facts = self.state.label().to_owned();
-        if self.reply {
-            facts.push_str(", ");
-            facts.push_str(ui().tool_agent_reply());
-        }
         if self.queued > 0 {
             facts.push_str(&format!(", {}", ui().shell_queue(self.queued)));
         }

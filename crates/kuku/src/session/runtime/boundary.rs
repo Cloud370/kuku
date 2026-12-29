@@ -534,7 +534,7 @@ impl Session {
         address: &str,
         skill_names: &[String],
         wait: StepWait<'_>,
-    ) -> Result<(InputSource, Option<String>)> {
+    ) -> Result<InputSource> {
         let changed = self
             .inner
             .writer
@@ -553,11 +553,7 @@ impl Session {
                 self.ensure_journal_healthy()?;
                 let agent = state.agent(address)?;
                 if let Some(input) = agent.admissible_step_input(skill_names, wait) {
-                    let job = match &input.source {
-                        InputSource::Job(id) => Some(id.clone()),
-                        _ => None,
-                    };
-                    return Ok((input.source.clone(), job));
+                    return Ok(input.source.clone());
                 }
             }
             notified.await;

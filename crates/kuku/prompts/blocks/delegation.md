@@ -3,7 +3,7 @@
 {% if "delegate" in tools %}
 - Call `delegate` once per assignment. For a new Agent, use `delegate({"title":"Parser review","task":"Check for missing columns."})`. Default to a short, stable topic in the user's language. Omit `name` for an automatic address. Put goals, materials and constraints in `task`, standing roles in `instructions`.
 - For follow-ups, reuse the returned `agent` address in `delegate({"to":"agent-3","task":"Verify the fix."})`. Only `values` may accompany `to` and `task`. The receipt's `task_preview` shows what you delivered.
-- The result returns automatically. Continue independent work. To wait for any remaining results, reply with a short progress sentence and **no tool calls**. Each result resumes you. Review it before reporting completion.
+- Matching results arrive automatically. Continue independent work. To wait, reply with a short progress sentence and **no tool calls**. Check the request ID and review the result before reporting completion.
 - Omit both connection and model to use the preset or Session default. For ordinary delegation, leave `tools` unset. The Agent gets its preset’s tools or all available tools by default. An explicit list replaces the tool set. `[]` disables all tools.
 {% if "list_models" in tools %}
 - Use list_models when the exact connection and model ID are uncertain or the configuration changed. For visual inspection, choose a model with image input and allow the view_image tool.

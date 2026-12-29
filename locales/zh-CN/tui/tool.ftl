@@ -105,7 +105,6 @@ tool-list-agents = 列出 Agent
 tool-memory = 更新记忆
 tool-agents = { $count } 个 Agent
 tool-agent-attention = { $caption } · { $count } 个需关注
-tool-agent-reply = 有回复
 tool-query-count = 匹配 { $count } 个事件
 tool-check = 检查 Agent
 tool-truncated = 预览不完整

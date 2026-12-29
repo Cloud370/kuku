@@ -613,7 +613,7 @@ mod tests {
             json!({
                 "type": "tool_result", "tool_call_id": "check", "status": "ok",
                 "summary": "session operation committed",
-                "structured": [{"address": "reviewer", "status":"running"}]
+                "structured":{"agents":[{"address": "reviewer", "status":"running"}],"has_more":false,"next_after":null}
             }),
         );
         transcript
