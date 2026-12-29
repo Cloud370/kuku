@@ -125,7 +125,10 @@ impl ToolAdapter for FileTool {
             self.calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!("host_file", action.tool.name);
             assert_eq!("main", action.agent);
-            assert_eq!(InputSource::External("test-input".into()), action.source);
+            assert_eq!(
+                &[InputSource::External("test-input".into())],
+                action.sources.as_ref()
+            );
             let path = action.workspace.join(action.args["name"].as_str().unwrap());
             std::fs::write(&path, "actual host tool output")?;
             self.started.notify_one();

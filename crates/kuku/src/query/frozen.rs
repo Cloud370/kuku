@@ -11,7 +11,7 @@ use crate::context::runtime::{
     AdmittedMessage, CheckpointFileChanges, FrozenSegment, MessageOrigin, RecentDirectory,
     RouteSelectors, budget_new_evidence,
 };
-use crate::context::{CanonicalMessage, ContextInput, EnvironmentSource};
+use crate::context::{CanonicalMessage, ContextInput, EnvironmentSource, MessageBlock};
 use crate::prompt::PromptCatalog;
 use crate::provider::prepare::adapt_new_segment_tools;
 use crate::provider::types::{
@@ -58,12 +58,61 @@ pub(super) struct ContextCommit {
     input_skills: Vec<String>,
 }
 
+pub(super) enum Preparation {
+    Step { pending_image: bool },
+    ManualCompaction,
+}
+
+impl Preparation {
+    // A Harness can accept a dependency reply after an unsent image. The
+    // provider must include media from this input onwards even at its byte limit.
+    fn current_input(
+        &self,
+        messages: &[AdmittedMessage],
+        turn: u64,
+        accepted: &std::collections::HashSet<u64>,
+    ) -> Result<usize> {
+        messages
+            .iter()
+            .rposition(|entry| {
+                entry.origin.is_input()
+                    && match self {
+                        Self::ManualCompaction => true,
+                        Self::Step { pending_image } => {
+                            (entry.turn == turn || accepted.contains(&entry.turn))
+                                && (!pending_image
+                                    || entry
+                                        .message
+                                        .blocks
+                                        .iter()
+                                        .any(|block| matches!(block, MessageBlock::InputImage(_))))
+                        }
+                    }
+            })
+            .ok_or_else(|| match self {
+                Self::ManualCompaction => Error::InvalidArgument(
+                    "there is no remaining conversation history to compact".into(),
+                ),
+                Self::Step { .. } => Error::InvalidEventStream(
+                    "prepared context has no admitted current input".into(),
+                ),
+            })
+    }
+}
+
 pub(super) async fn prepare(
     pending: &mut TurnState,
     resolved: &ResolvedProvider,
     title: Option<&str>,
-    compact_only: bool,
+    preparation: Preparation,
 ) -> Result<PreparedContext> {
+    let compact_only = matches!(preparation, Preparation::ManualCompaction);
+    let pending_image = matches!(
+        preparation,
+        Preparation::Step {
+            pending_image: true
+        }
+    );
     let started = Instant::now();
     let mut cursor = pending.context_cursor.take().unwrap_or_default();
     let read_before = cursor.events_read;
@@ -179,7 +228,7 @@ pub(super) async fn prepare(
         });
     }
     let handoff = route_changed || workspace_changed;
-    let accepted = if handoff || pending.resume_input_turn.is_some() {
+    let accepted = if handoff || pending.resume_input_turn.is_some() || pending_image {
         pending
             .session
             .accepted_input_turns(pending.conversation.as_str(), pending.execution)?
@@ -287,21 +336,7 @@ pub(super) async fn prepare(
     }
     // Admission repairs torn deliveries. Only the visible projection knows
     // which inputs survived rewinds and compaction.
-    let mut current_input = messages
-        .iter()
-        .rposition(|entry| {
-            entry.origin.is_input()
-                && (compact_only || entry.turn == pending.turn || accepted.contains(&entry.turn))
-        })
-        .ok_or_else(|| {
-            if compact_only {
-                Error::InvalidArgument(
-                    "there is no remaining conversation history to compact".into(),
-                )
-            } else {
-                Error::InvalidEventStream("prepared context has no admitted current input".into())
-            }
-        })?;
+    let mut current_input = preparation.current_input(&messages, pending.turn, &accepted)?;
     let notice = skill_catalog::append_notice(pending, &segment, &mut messages, frozen_head)?;
     if notice.is_some_and(|index| index <= current_input) {
         current_input += 1;
@@ -591,10 +626,15 @@ fn builtin_media_adapter_upgraded(old: &ProviderCapabilities, resolved: &Resolve
     let new = &resolved.capabilities;
     let adapter = new.media_adapter;
     if old.media_adapter == MediaAdapterSupport::ResponsesImageInput {
+        // The catalog may confirm an earlier image probe at the same time as
+        // the adapter gains tool images. Only the evidence source may change.
         return resolved.kind == ProviderKind::OpenAiResponses
             && adapter == MediaAdapterSupport::ResponsesImageToolResults
+            && old.input_modalities.as_ref().map(|input| &input.value)
+                == new.input_modalities.as_ref().map(|input| &input.value)
             && (ProviderCapabilities {
                 media_adapter: adapter,
+                input_modalities: new.input_modalities.clone(),
                 ..old.clone()
             }) == *new;
     }
@@ -924,8 +964,35 @@ mod snapshot_tests {
         segment.endpoint_hash = resolved_endpoint_hash(&route).unwrap();
         segment.capabilities.media_adapter = MediaAdapterSupport::ResponsesImageInput;
         route.capabilities.media_adapter = MediaAdapterSupport::ResponsesImageToolResults;
+        segment.capabilities.subscription_channel =
+            Some(crate::config::SubscriptionChannel::ChatGpt);
+        route.capabilities.subscription_channel = segment.capabilities.subscription_channel;
+        segment.capabilities.input_modalities = Some(crate::DeclaredCapability {
+            value: vec!["text".into(), "image".into()],
+            source: crate::CapabilitySource::ImageProbe,
+        });
+        route.capabilities.input_modalities = segment.capabilities.input_modalities.clone();
         assert!(!check(&segment, 5, &route, &selectors).unwrap());
 
+        route.capabilities.input_modalities.as_mut().unwrap().source =
+            crate::CapabilitySource::ModelList;
+        assert!(!check(&segment, 5, &route, &selectors).unwrap());
+
+        route
+            .capabilities
+            .input_modalities
+            .as_mut()
+            .unwrap()
+            .value
+            .push("audio".into());
+        assert!(check(&segment, 5, &route, &selectors).is_err());
+        route
+            .capabilities
+            .input_modalities
+            .as_mut()
+            .unwrap()
+            .value
+            .pop();
         route.options.endpoint_url = Some("https://other.example.test/responses".into());
         assert!(check(&segment, 5, &route, &selectors).is_err());
         route.options.endpoint_url = None;

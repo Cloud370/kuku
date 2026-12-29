@@ -15,12 +15,13 @@ use crate::event::EventPayload;
 use crate::log::{LogLevel, LogRecord, LogScope};
 use crate::provider::types::{ProviderCorrelation, ResolvedProvider};
 
+use super::frozen::Preparation;
 use super::helpers::now_timestamp;
 use super::types::{StepOutcome, TurnState, UiEvent};
 
 pub(super) async fn call_provider_step(pending: &mut TurnState) -> Result<StepOutcome> {
     pending.request_num += 1;
-    let (resolved, title) = apply_runtime_boundary(pending)?;
+    let (resolved, title, preparation) = apply_runtime_boundary(pending)?;
     if pending
         .input_skills
         .iter()
@@ -28,7 +29,7 @@ pub(super) async fn call_provider_step(pending: &mut TurnState) -> Result<StepOu
     {
         pending.verify_bundled_skill().await?;
     }
-    let context = super::frozen::prepare(pending, &resolved, title.as_deref(), false).await?;
+    let context = super::frozen::prepare(pending, &resolved, title.as_deref(), preparation).await?;
     dispatch_provider_step(pending, resolved, context).await
 }
 
@@ -58,7 +59,13 @@ pub(super) async fn compact_context(pending: &mut TurnState, closed_turn: bool) 
         return Ok(());
     };
     let title = pending.session.agent(pending.conversation.as_str())?.title;
-    let mut context = super::frozen::prepare(pending, &resolved, title.as_deref(), true).await?;
+    let mut context = super::frozen::prepare(
+        pending,
+        &resolved,
+        title.as_deref(),
+        Preparation::ManualCompaction,
+    )
+    .await?;
     let correlation = request_correlation(pending, &resolved);
     let before_bytes =
         match dispatch::prepare_request(pending, &resolved, &correlation, &context.request) {
@@ -98,13 +105,14 @@ fn commit_model_fact(pending: &TurnState, payload: EventPayload) -> Result<()> {
     session.commit_model_facts(pending.conversation.as_str(), execution, [payload])
 }
 
-fn apply_runtime_boundary(pending: &mut TurnState) -> Result<(ResolvedProvider, Option<String>)> {
+fn apply_runtime_boundary(
+    pending: &mut TurnState,
+) -> Result<(ResolvedProvider, Option<String>, Preparation)> {
     let (session, execution) = (pending.session.clone(), pending.execution);
     let boundary = session.prepare_step_boundary(
         pending.conversation.as_str(),
         execution,
         pending.turn,
-        pending.request_num == 1,
         pending.skill_registry.as_ref(),
     )?;
     if let Some(input) = boundary.admission {
@@ -125,9 +133,23 @@ fn apply_runtime_boundary(pending: &mut TurnState) -> Result<(ResolvedProvider, 
     if let Some(routes) = boundary.route_config {
         crate::provider::config::refresh_context_capacity(&mut resolved, &routes);
     }
+    // Input admission sees live catalog updates, but this Turn can still
+    // be pinned to a text-only route. Never silently drop a new attachment.
+    if boundary.pending_image {
+        crate::session::runtime::require_image_input(
+            &resolved,
+            session.inner.options.model_adapter.is_none(),
+        )?;
+    }
     #[cfg(feature = "test_support")]
     crate::test_support::wait_after_runtime_boundary(&pending.events_path);
-    Ok((resolved, boundary.title))
+    Ok((
+        resolved,
+        boundary.title,
+        Preparation::Step {
+            pending_image: boundary.pending_image,
+        },
+    ))
 }
 
 pub(super) fn emit_runtime_log(

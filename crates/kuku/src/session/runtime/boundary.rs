@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub(super) use crate::context::replay::input_model_text;
 use crate::event::types::MessageDelivery;
@@ -8,7 +9,7 @@ use crate::permission::DispatchAccess;
 use crate::skill::registry::SkillRegistry;
 use crate::{Error, Result};
 
-use super::record::{AgentState, InputWait, QueuedDelivery, Record, State, timestamp};
+use super::record::{AgentState, InputWait, PendingWait, QueuedDelivery, Record, State, timestamp};
 use super::{
     AgentConfig, AgentStatus, Input, InputSource, InputStatus, InputTiming, RuntimeLimits, Session,
 };
@@ -17,7 +18,8 @@ pub(super) struct TurnWork {
     pub(super) config: AgentConfig,
     pub(super) resume_turn: bool,
     pub(super) resume_input_turn: Option<u64>,
-    pub(super) source: InputSource,
+    pub(super) sources: Arc<[InputSource]>,
+    pub(super) feedback_before_wait: bool,
     pub(super) reply: Option<(String, bool)>,
     pub(super) execution: u64,
     pub(super) turn: u64,
@@ -26,12 +28,15 @@ pub(super) struct TurnWork {
 
 /// Input admitted while the current Turn is running, before another decision.
 pub(crate) struct Admission {
-    pub(crate) source: InputSource,
+    pub(crate) sources: Arc<[InputSource]>,
+    pub(crate) has_feedback: bool,
     pub(crate) skills: Vec<String>,
+    has_image: bool,
 }
 
 pub(crate) struct StepBoundary {
     pub(crate) admission: Option<Admission>,
+    pub(crate) pending_image: bool,
     pub(crate) title: Option<String>,
     pub(crate) config: Option<AgentConfig>,
     pub(crate) context_limit: Option<u32>,
@@ -41,23 +46,71 @@ pub(crate) struct StepBoundary {
 #[derive(Clone, Copy)]
 pub(crate) enum StepWait<'a> {
     Foreground,
-    ForegroundJob(&'a str),
     ExplicitJob(&'a str),
 }
 
 impl StepWait<'_> {
     fn admits(self, source: &InputSource) -> bool {
-        // A question reply can end wait_job. It never interrupts foreground
-        // work, including a command or script already handed off to a Job.
-        if matches!(source, InputSource::QuestionReply { .. }) {
-            return matches!(self, Self::ExplicitJob(_));
-        }
         match self {
-            Self::Foreground => true,
-            Self::ForegroundJob(target) | Self::ExplicitJob(target) => {
-                !matches!(source, InputSource::Job(id) if id == target)
+            // Results are ready for the next decision. They do not steer an
+            // in-flight command or cancel the rest of a foreground script.
+            Self::Foreground => !source.is_outcome(),
+            Self::ExplicitJob(target) => !matches!(source, InputSource::Job(id) if id == target),
+        }
+    }
+}
+
+impl PendingWait {
+    pub(super) fn accepts(&self, entry: &QueuedDelivery) -> bool {
+        self.reason.accepts(&entry.input) && !self.deferred.contains(&entry.queued_at)
+    }
+
+    // Recompute this at wake and admission. The queue can change after pausing,
+    // and reopening can change the limit without changing the frozen catalog.
+    pub(super) fn admission(
+        &self,
+        agent: &AgentState,
+        limits: &RuntimeLimits,
+    ) -> WaitAdmission<'_> {
+        let mut preceding = agent.pending_input_bytes();
+        if preceding != Some(0)
+            && let Some(first) = agent.inbox.iter().find(|entry| self.accepts(entry))
+        {
+            if first.admitted_bytes(0, limits).is_none() {
+                // A delivery too large even on its own remains a hard blocker.
+                // The normal preflight reports it for replacement or withdrawal.
+                preceding = Some(0);
+            } else if first.needs_own_batch(false)
+                || preceding.is_some_and(|bytes| first.admitted_bytes(bytes, limits).is_none())
+            {
+                preceding = None;
             }
         }
+        WaitAdmission {
+            wait: self,
+            preceding,
+        }
+    }
+}
+
+pub(super) struct WaitAdmission<'a> {
+    wait: &'a PendingWait,
+    // None leaves room only for a reply needed to unblock a model-free Harness.
+    preceding: Option<usize>,
+}
+
+impl WaitAdmission<'_> {
+    pub(super) fn accepts(&self, entry: &QueuedDelivery) -> bool {
+        self.wait.accepts(entry)
+            && (self.preceding.is_some()
+                || matches!(
+                    (&self.wait.reason, &entry.input.source),
+                    (InputWait::Delegation(_), InputSource::Result { .. })
+                        | (
+                            InputWait::Question,
+                            InputSource::QuestionReply { required: true, .. }
+                        )
+                ))
     }
 }
 
@@ -85,6 +138,39 @@ impl InputWait {
 }
 
 impl AgentState {
+    // Admissions form a suffix until a task request is dispatched. Replaying
+    // that fact also covers pauses, retries and a new owner of the Session.
+    pub(super) fn mark_inputs_sent(&mut self, event: u64) {
+        for entry in self
+            .accepted
+            .iter_mut()
+            .rev()
+            .take_while(|entry| entry.dispatched_at.is_none())
+        {
+            entry.dispatched_at = Some(event);
+        }
+    }
+
+    // None reserves this request for a newly admitted image. In particular,
+    // resuming a wait is not necessarily the first Step of the Turn.
+    fn pending_input_bytes(&self) -> Option<usize> {
+        let mut bytes = 0;
+        for entry in self
+            .accepted
+            .iter()
+            .rev()
+            .take_while(|entry| entry.dispatched_at.is_none())
+        {
+            if !entry.input.images.is_empty() {
+                return None;
+            }
+            if !self.inbox.is_empty() {
+                bytes += entry.model_bytes() + INPUT_SEPARATOR_BYTES;
+            }
+        }
+        Some(bytes)
+    }
+
     pub(super) fn admissible_step_input(
         &self,
         skill_names: &[String],
@@ -115,7 +201,7 @@ impl AgentState {
         let next = if let Some(wait) = &self.waiting_for {
             self.inbox
                 .iter()
-                .find(|entry| wait.accepts(&entry.input))
+                .find(|entry| wait.accepts(entry))
                 .filter(blocked)
         } else if self.continuing_turn() && self.stopped_at.is_none() {
             if self.has_resumable_work(&state.turns) {
@@ -132,6 +218,20 @@ impl AgentState {
     }
 }
 
+// Several admissions can reach the same request. Bind its entire input
+// suffix to every action until the next input batch replaces it.
+pub(super) fn input_sources(entries: &[QueuedDelivery]) -> Arc<[InputSource]> {
+    let latest = entries.last().expect("admitted input").dispatched_at;
+    let start = entries
+        .iter()
+        .rposition(|entry| entry.dispatched_at != latest)
+        .map_or(0, |i| i + 1);
+    entries[start..]
+        .iter()
+        .map(|entry| entry.input.source.clone())
+        .collect()
+}
+
 fn skill_is_eligible(input: &Input, skill_names: &[String]) -> bool {
     input
         .bootstrap_skill
@@ -139,10 +239,26 @@ fn skill_is_eligible(input: &Input, skill_names: &[String]) -> bool {
         .is_none_or(|name| skill_names.binary_search(name).is_ok())
 }
 
+const INPUT_SEPARATOR_BYTES: usize = 2;
+
 impl QueuedDelivery {
+    fn needs_own_batch(&self, starting_turn: bool) -> bool {
+        // One assignment owns the reply, and an image has a separate route budget.
+        // Before discovery only the head may require a Skill. It must still
+        // report a missing selection. Check later inputs against the frozen
+        // catalog before committing them, in order, at the first Step.
+        !self.input.images.is_empty()
+            || matches!(self.input.source, InputSource::Delegation { .. })
+            || starting_turn && self.input.bootstrap_skill.is_some()
+    }
+
+    fn model_bytes(&self) -> usize {
+        input_model_text(&self.input.text, &self.values).len()
+    }
+
     // Runtime outcomes are bounded at production and must fit alone even under a tiny limit.
     fn admitted_bytes(&self, preceding: usize, limits: &RuntimeLimits) -> Option<usize> {
-        let bytes = preceding + input_model_text(&self.input.text, &self.values).len();
+        let bytes = preceding + self.model_bytes();
         (bytes <= limits.max_input_bytes || preceding == 0 && self.input.source.is_outcome())
             .then_some(bytes)
     }
@@ -179,18 +295,13 @@ impl Session {
                 "The current Turn has not prepared its Skill catalog; try again after it starts or send in a new Turn".into(),
             ));
         };
-        let events = self.read_agent_events(&input.target)?;
-        let snapshot = crate::skill::session::restore_turn_snapshot(
-            self.events_path(),
-            &events,
-            &input.target,
-            turn,
-        )?;
+        let catalog = self.turn_skill_registry(&input.target, turn)?;
         if skill_is_eligible(
             input,
-            snapshot
+            catalog
                 .as_ref()
-                .map_or(&[], |snapshot| snapshot.registry.names()),
+                .map(SkillRegistry::names)
+                .unwrap_or_default(),
         ) {
             Ok(())
         } else {
@@ -200,12 +311,22 @@ impl Session {
         }
     }
 
+    fn turn_skill_registry(&self, address: &str, turn: u64) -> Result<Option<SkillRegistry>> {
+        let events = self.read_agent_events(address)?;
+        Ok(crate::skill::session::restore_turn_snapshot(
+            self.events_path(),
+            &events,
+            address,
+            turn,
+        )?
+        .map(|snapshot| snapshot.registry))
+    }
+
     pub(crate) fn prepare_step_boundary(
         &self,
         address: &str,
         execution: u64,
         turn: u64,
-        first_step: bool,
         catalog: Option<&SkillRegistry>,
     ) -> Result<StepBoundary> {
         let mut state = self.inner.state.lock().unwrap();
@@ -218,39 +339,41 @@ impl Session {
             .map(|updates| updates.load_full());
         let agent = self.executing_turn(&state, address, execution, turn)?;
         let title = agent.snapshot.title.clone();
-        // Give the Turn's first image delivery its own request before admitting steering.
-        if first_step
-            && agent
-                .accepted
-                .iter()
-                .any(|entry| !entry.input.images.is_empty())
-        {
-            return Ok(StepBoundary {
-                admission: None,
-                title,
-                config: None,
-                context_limit,
-                route_config,
-            });
-        }
-        let skill_names = catalog.map(SkillRegistry::names).unwrap_or_default();
+        let preceding = agent.pending_input_bytes();
         let config = update_model_selection(&agent.snapshot);
-        let config = config
-            .map(|config| -> Result<_> {
-                self.resolve_model(&config)?;
-                self.commit(
-                    &mut state,
-                    Record::StepConfigured {
-                        address: address.into(),
-                        config: config.clone(),
-                    },
-                )?;
-                Ok(config)
-            })
-            .transpose()?;
-        let admission =
-            self.admit_step_input(&mut state, address, turn, Some(skill_names), None)?;
+        // A wait may have admitted an image together with a new model selection.
+        // Check the route for this request before recording the switch.
+        if config.is_some() || preceding.is_none() {
+            let options = &self.inner.options;
+            let resolved = super::resolve_agent_model(
+                route_config.as_deref().unwrap_or(&options.config),
+                config.as_ref().unwrap_or(&agent.snapshot.config),
+                options.limits.max_output_tokens_per_request,
+            )?;
+            if preceding.is_none() {
+                super::media::require_image_input(&resolved, options.model_adapter.is_none())?;
+            }
+        }
+        if let Some(config) = &config {
+            self.commit(
+                &mut state,
+                Record::StepConfigured {
+                    address: address.into(),
+                    config: config.clone(),
+                },
+            )?;
+        }
+        let admission = if let Some(preceding) = preceding {
+            let skill_names = catalog.map(SkillRegistry::names).unwrap_or_default();
+            self.admit_step_input(&mut state, address, turn, preceding, |entry| {
+                skill_is_eligible(&entry.input, skill_names)
+            })?
+        } else {
+            None
+        };
         Ok(StepBoundary {
+            pending_image: preceding.is_none()
+                || admission.as_ref().is_some_and(|input| input.has_image),
             admission,
             title,
             config,
@@ -339,19 +462,55 @@ impl Session {
         skills: Option<&[String]>,
         wait: InputWait,
     ) -> Result<Option<Admission>> {
-        let admitted = self.admit_step_input(state, address, turn, skills, Some(&wait))?;
+        // A resumed worker has no in-memory registry yet. Resolve the original
+        // Turn's catalog only when a queued selection could satisfy this wait.
+        let catalog =
+            if skills.is_none()
+                && state.agent(address)?.inbox.iter().any(|entry| {
+                    entry.input.bootstrap_skill.is_some() && wait.accepts(&entry.input)
+                })
+            {
+                self.turn_skill_registry(address, turn)?
+            } else {
+                None
+            };
+        let skills = skills
+            .or_else(|| catalog.as_ref().map(SkillRegistry::names))
+            .unwrap_or_default();
+        let agent = state.agent(address)?;
+        let deferred = agent
+            .inbox
+            .iter()
+            .filter(|entry| wait.accepts(&entry.input) && !skill_is_eligible(&entry.input, skills))
+            .map(|entry| entry.queued_at)
+            .collect();
+        let wait = PendingWait {
+            reason: wait,
+            deferred,
+        };
+        let admission = wait.admission(agent, &self.inner.options.limits);
+        let admitted = self.admit_step_input(
+            state,
+            address,
+            turn,
+            admission.preceding.unwrap_or(0),
+            |entry| admission.accepts(entry),
+        )?;
         if admitted.is_some() {
             return Ok(admitted);
         }
-        let record = match wait {
+        let PendingWait { reason, deferred } = wait;
+        let record = match reason {
             InputWait::Question => Record::QuestionWaiting {
                 address: address.into(),
                 turn,
+                deferred,
             },
             InputWait::Delegation(request) => Record::DelegationWaiting {
                 address: address.into(),
                 turn,
                 request,
+                deferred,
             },
         };
         self.commit(state, record)?;
@@ -368,24 +527,26 @@ impl Session {
         state: &mut State,
         address: &str,
         turn: u64,
-        skills: Option<&[String]>,
-        wait: Option<&InputWait>,
+        preceding: usize,
+        eligible: impl Fn(&QueuedDelivery) -> bool,
     ) -> Result<Option<Admission>> {
         let agent = state.agent(address)?;
-        let inputs = self.select_inputs(agent, Some(InputTiming::NextStep), |input| {
-            skills.is_none_or(|names| skill_is_eligible(input, names))
-                && wait.is_none_or(|wait| wait.admits(&input.source))
-        });
-        let Some(latest) = inputs.last() else {
+        let inputs = self.select_inputs(agent, Some(InputTiming::NextStep), preceding, eligible);
+        if inputs.is_empty() {
             return Ok(None);
         };
-        if inputs.iter().any(|entry| !entry.input.images.is_empty()) {
+        let has_image = inputs.iter().any(|entry| !entry.input.images.is_empty());
+        if has_image {
             self.validate_image_route(&agent.snapshot.config)?;
         }
         let fresh = unwritten_messages(self.events_path(), address, &inputs)?;
         self.accept(state, address, &inputs, Some(turn), &fresh)?;
         Ok(Some(Admission {
-            source: latest.input.source.clone(),
+            sources: input_sources(&state.agent(address)?.accepted),
+            has_image,
+            has_feedback: inputs.iter().any(|entry| {
+                matches!(entry.input.source, InputSource::User | InputSource::Host(_))
+            }),
             skills: input_skills(&inputs),
         }))
     }
@@ -413,20 +574,22 @@ impl Session {
             .snapshot
             .execution_id
             .expect("running agent has a durable execution ID");
-        if let Some(wait) = agent.waiting_for.clone() {
-            let turn = agent
-                .snapshot
-                .turn
-                .ok_or_else(|| Error::InvalidEventStream("wait has no Turn".into()))?;
-            // Scheduling and admission are separate. If the triggering input
-            // was withdrawn, restore the original wait before releasing the lock.
-            if self
-                .admit_or_pause(&mut state, address, turn, None, wait)?
-                .is_none()
-            {
-                return Ok(None);
-            }
-        }
+        let feedback_before_wait =
+            if let Some(wait) = agent.waiting_for.as_ref().map(|w| w.reason.clone()) {
+                let turn = agent
+                    .snapshot
+                    .turn
+                    .ok_or_else(|| Error::InvalidEventStream("wait has no Turn".into()))?;
+                // Scheduling and admission are separate. If the triggering input
+                // was withdrawn, restore the original wait before releasing the lock.
+                let Some(admission) = self.admit_or_pause(&mut state, address, turn, None, wait)?
+                else {
+                    return Ok(None);
+                };
+                admission.has_feedback
+            } else {
+                false
+            };
         let agent = state.agent(address)?;
         let config = agent
             .snapshot
@@ -443,7 +606,8 @@ impl Session {
                 config,
                 resume_turn: true,
                 resume_input_turn: latest.accepted_turn.or(Some(turn)),
-                source: latest.input.source.clone(),
+                sources: input_sources(&agent.accepted),
+                feedback_before_wait,
                 skills: input_skills(&agent.accepted),
                 reply: agent.permission_reply.clone(),
                 execution,
@@ -462,7 +626,7 @@ impl Session {
                 Vec::new()
             }
         } else {
-            self.select_inputs(agent, None, |_| true)
+            self.select_inputs(agent, None, 0, |_| true)
         };
         let Some(latest) = inputs.last() else {
             // Withdrawal can change the head between scheduling and admission.
@@ -504,7 +668,8 @@ impl Session {
             config,
             resume_turn: false,
             resume_input_turn: latest.accepted_turn.filter(|_| fresh.is_empty()),
-            source: latest.input.source.clone(),
+            sources: input_sources(&inputs),
+            feedback_before_wait: false,
             skills: input_skills(&inputs),
             reply: None,
             execution,
@@ -574,50 +739,39 @@ impl Session {
             .collect())
     }
 
-    // Include the separator before the next entry.
-    fn input_batch_bytes(&self, preceding: usize, entry: &QueuedDelivery) -> Option<usize> {
-        Some(entry.admitted_bytes(preceding, &self.inner.options.limits)? + 2)
-    }
-
     fn select_inputs(
         &self,
         agent: &AgentState,
         timing: Option<InputTiming>,
-        eligible_input: impl Fn(&Input) -> bool,
+        mut bytes: usize,
+        eligible_input: impl Fn(&QueuedDelivery) -> bool,
     ) -> Vec<QueuedDelivery> {
         let mut eligible = agent
             .inbox
             .iter()
             .filter(|entry| timing.is_none_or(|timing| entry.input.timing == timing))
-            .filter(|entry| agent.can_admit(&entry.input) && eligible_input(&entry.input))
+            .filter(|entry| agent.can_admit(&entry.input) && eligible_input(entry))
             .peekable();
-        let first = eligible.peek().copied();
-        let mut bytes = 0;
+        let starting_turn = timing.is_none();
+        let batch_timing = eligible
+            .peek()
+            .filter(|first| !first.needs_own_batch(starting_turn))
+            .map(|first| first.input.timing);
         eligible
-            .enumerate()
-            .take_while(|(index, entry)| {
-                let Some(next) = self.input_batch_bytes(bytes, entry) else {
+            .take_while(|entry| {
+                if bytes != 0
+                    && (batch_timing != Some(entry.input.timing)
+                        || entry.needs_own_batch(starting_turn))
+                {
+                    return false;
+                }
+                let Some(next) = entry.admitted_bytes(bytes, &self.inner.options.limits) else {
                     return false;
                 };
-                bytes = next;
-                *index == 0
-                    || first.is_some_and(|first| {
-                        first.input.images.is_empty()
-                            && entry.input.images.is_empty()
-                            && !matches!(first.input.source, InputSource::Delegation { .. })
-                            && (entry.input.source == first.input.source
-                                || timing.is_some()
-                                    && matches!(
-                                        (&first.input.source, &entry.input.source),
-                                        (InputSource::Result { .. }, InputSource::Result { .. })
-                                            | (
-                                                InputSource::QuestionReply { .. },
-                                                InputSource::QuestionReply { .. }
-                                            )
-                                    ))
-                    })
+                bytes = next + INPUT_SEPARATOR_BYTES;
+                true
             })
-            .map(|(_, entry)| entry.clone())
+            .cloned()
             .collect()
     }
 
@@ -965,6 +1119,336 @@ mod tests {
         epoch
     }
 
+    fn dispatched(session: &Session, work: &TurnWork, request: &str) {
+        session
+            .commit_model_facts(
+                "main",
+                work.execution,
+                [EventPayload::Unknown(serde_json::json!({
+                    "kind": "runtime.model_dispatched",
+                    "agent": "main",
+                    "turn": work.turn,
+                    "request_id": request,
+                }))],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retry_before_dispatch_keeps_old_and_new_input_sources_together() {
+        let root = tempfile::tempdir().unwrap();
+        let mut options = SessionOptions::new(
+            root.path(),
+            root.path().join("data"),
+            crate::config::test_config(),
+        );
+        let session = Session::open(options.clone()).await.unwrap();
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        options.session_id = Some(session.id().into());
+        let external = InputSource::External("inbox".into());
+        enqueue(&session, "external", external.clone());
+        let epoch = begin_execution(&session);
+        let first = session.accept_turn("main", epoch).unwrap().unwrap();
+        let path = session.events_path().to_owned();
+        let original = EventStore::latest_visible_batch(&path, "main")
+            .unwrap()
+            .unwrap();
+        drop(session);
+
+        let session = Session::open(options).await.unwrap();
+        enqueue(&session, "followup", InputSource::User);
+        let epoch = begin_execution(&session);
+        let retry = session.accept_turn("main", epoch).unwrap().unwrap();
+        assert_ne!(first.turn, retry.turn);
+        let step = session
+            .prepare_step_boundary("main", epoch, retry.turn, None)
+            .unwrap();
+        let admitted = step.admission.unwrap();
+        assert_eq!(admitted.sources.as_ref(), &[external, InputSource::User]);
+        dispatched(&session, &retry, "retry");
+        let batch = EventStore::latest_visible_batch(&path, "main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(original, batch[..1]);
+    }
+
+    #[tokio::test]
+    async fn a_retry_keeps_the_pending_byte_budget_until_dispatch() {
+        let root = tempfile::tempdir().unwrap();
+        let mut options = SessionOptions::new(
+            root.path(),
+            root.path().join("data"),
+            crate::config::test_config(),
+        );
+        options.limits.max_input_bytes = "same text\n\nsame text".len();
+        let session = Session::open(options.clone()).await.unwrap();
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        options.session_id = Some(session.id().into());
+        enqueue(&session, "first", InputSource::User);
+        enqueue(&session, "second", InputSource::Host("host".into()));
+        enqueue(&session, "third", InputSource::Agent("peer".into()));
+        let epoch = begin_execution(&session);
+        let work = session.accept_turn("main", epoch).unwrap().unwrap();
+        assert!(!work.feedback_before_wait);
+        assert_eq!(session.agent("main").unwrap().pending_inputs, 1);
+        let first = session
+            .prepare_step_boundary("main", epoch, work.turn, None)
+            .unwrap();
+        assert!(first.admission.is_none());
+        drop(session);
+
+        let session = Session::open(options).await.unwrap();
+        let epoch = begin_execution(&session);
+        let retry = session.accept_turn("main", epoch).unwrap().unwrap();
+        let prepare = || {
+            session
+                .prepare_step_boundary("main", epoch, retry.turn, None)
+                .unwrap()
+        };
+        assert!(prepare().admission.is_none());
+        assert_eq!(
+            session.input_status("main", "third").unwrap(),
+            InputStatus::Queued
+        );
+        dispatched(&session, &retry, "retry");
+        assert!(prepare().admission.is_some());
+        assert_eq!(
+            session.input_status("main", "third").unwrap(),
+            InputStatus::Accepted
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wait_resumes_with_one_image_and_keeps_the_next_for_another_request() {
+        check_question_image_route(true).await;
+    }
+
+    #[tokio::test]
+    async fn an_image_admitted_before_question_pause_uses_the_new_connection() {
+        check_question_image_route(false).await;
+    }
+
+    async fn check_question_image_route(paused: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = crate::config::test_config();
+        let mut provider = config.providers["test"].clone();
+        provider.format = crate::config::ProviderFormat::OpenAiResponses;
+        let mut manual = crate::config::ModelCapabilityDeclaration::default();
+        manual
+            .protocols
+            .entry("responses".into())
+            .or_default()
+            .input_modalities = Some(vec!["text".into(), "image".into()]);
+        provider
+            .options
+            .model_capabilities
+            .entry("vision-model".into())
+            .or_default()
+            .manual = Some(manual);
+        config.providers.insert("vision".into(), provider);
+        config
+            .models
+            .entry(crate::config::ModelRef::new("vision", "vision-model"))
+            .or_default();
+        let routes = Arc::new(arc_swap::ArcSwap::from_pointee(config.clone()));
+        let mut options = SessionOptions::new(root.path(), root.path().join("data"), config);
+        options.model_config_updates = Some(routes.clone());
+        let session = Session::open(options).await.unwrap();
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        enqueue(&session, "first", InputSource::User);
+        let epoch = begin_execution(&session);
+        let work = session.accept_turn("main", epoch).unwrap().unwrap();
+        dispatched(&session, &work, "first-request");
+        let question = serde_json::from_value(serde_json::json!({
+            "question": "Which image?", "options": ["first", "second"], "required": true
+        }))
+        .unwrap();
+        session
+            .request_question("main", epoch, work.turn, "ask", question, "")
+            .unwrap();
+        if paused {
+            assert!(matches!(
+                session
+                    .text_boundary("main", epoch, work.turn, &[])
+                    .unwrap(),
+                super::super::questions::TextBoundary::Wait(None)
+            ));
+        }
+
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let image = session
+            .save_input_image("main", bytes.get_ref())
+            .await
+            .unwrap();
+        let vision = AgentConfig {
+            connection: Some("vision".into()),
+            model: Some("vision-model".into()),
+            ..Default::default()
+        };
+        let with_image = |id: &str| Input {
+            activation: Activation::Enqueue,
+            images: vec![image.clone()],
+            ..Input::new(id, "main", id)
+        };
+        let mut first = with_image("first-image");
+        first.correlation = Some("switch-to-vision".into());
+        session.send_configured(first, vision.clone()).unwrap();
+        session.send(with_image("second-image")).unwrap();
+        let work = if paused {
+            let epoch = begin_execution(&session);
+            let resumed = session.accept_turn("main", epoch).unwrap().unwrap();
+            assert!(resumed.feedback_before_wait);
+            assert_eq!(resumed.turn, work.turn);
+            // The Harness may need the answer before its first model request
+            // with the image. The second image must stay queued in the meantime.
+            let request = session.agent("main").unwrap().questions[0].id.clone();
+            session
+                .reply_question("answer", "main", &request, "first")
+                .unwrap();
+            let super::super::questions::TextBoundary::Wait(Some(answer)) = session
+                .text_boundary("main", epoch, work.turn, &[])
+                .unwrap()
+            else {
+                panic!("the required answer should release the wait");
+            };
+            assert!(matches!(
+                answer.sources.as_ref(),
+                [
+                    InputSource::User,
+                    InputSource::QuestionReply { required: true, .. }
+                ]
+            ));
+            assert_eq!(
+                session.input_status("main", "second-image").unwrap(),
+                InputStatus::Queued
+            );
+            resumed
+        } else {
+            assert!(matches!(
+                session
+                    .text_boundary("main", epoch, work.turn, &[])
+                    .unwrap(),
+                super::super::questions::TextBoundary::Wait(Some(_))
+            ));
+            work
+        };
+        let prepare = || session.prepare_step_boundary("main", work.execution, work.turn, None);
+        assert_eq!(work.config.connection.as_deref(), Some("test"));
+        // A host update can revoke image support between admission and dispatch.
+        let mut unavailable = (**routes.load()).clone();
+        unavailable
+            .providers
+            .get_mut("vision")
+            .unwrap()
+            .options
+            .model_capabilities
+            .clear();
+        let supported = routes.swap(Arc::new(unavailable));
+        assert!(matches!(prepare(), Err(Error::InvalidArgument(_))));
+        assert_eq!(
+            session.agent("main").unwrap().active_config.as_ref(),
+            Some(&work.config)
+        );
+        routes.store(supported);
+        let step = prepare().unwrap();
+        assert!(step.admission.is_none());
+        assert!(step.pending_image);
+        assert_eq!(step.config.as_ref(), Some(&vision));
+        assert_eq!(session.agent("main").unwrap().active_config, step.config);
+        assert_eq!(session.agent("main").unwrap().pending_inputs, 1);
+        dispatched(&session, &work, "image-request");
+        let step = prepare().unwrap();
+        assert!(step.admission.is_some());
+        assert!(step.pending_image);
+        assert!(step.config.is_none());
+        assert_eq!(session.agent("main").unwrap().pending_inputs, 0);
+    }
+
+    #[tokio::test]
+    async fn finished_jobs_join_the_next_decision_without_steering_foreground_work() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, _) = open_session(root.path()).await;
+        enqueue(&session, "start", InputSource::User);
+        let epoch = begin_execution(&session);
+        let work = session.accept_turn("main", epoch).unwrap().unwrap();
+        let finish = |id: &str| {
+            let mut state = session.inner.state.lock().unwrap();
+            session
+                .commit(
+                    &mut state,
+                    Record::InputDelivered {
+                        input: Input {
+                            source: InputSource::Job(id.into()),
+                            ..Input::new(format!("job-completion:{id}"), "main", "done")
+                        },
+                        config: None,
+                        fingerprint: id.into(),
+                        values: Vec::new(),
+                    },
+                )
+                .unwrap();
+        };
+        finish("job-3");
+        finish("job-4");
+        {
+            let state = session.inner.state.lock().unwrap();
+            let agent = state.agent("main").unwrap();
+            assert!(
+                agent
+                    .admissible_step_input(&[], StepWait::Foreground)
+                    .is_none()
+            );
+            let other = agent
+                .admissible_step_input(&[], StepWait::ExplicitJob("job-3"))
+                .unwrap();
+            assert_eq!(other.source, InputSource::Job("job-4".into()));
+        }
+        enqueue(&session, "user", InputSource::User);
+        enqueue(&session, "peer", InputSource::Agent("peer".into()));
+        finish("job-5");
+        let boundary = session
+            .prepare_step_boundary("main", epoch, work.turn, None)
+            .unwrap();
+        let admission = boundary.admission.unwrap();
+        assert!(admission.has_feedback);
+        assert_eq!(
+            admission.sources.last(),
+            Some(&InputSource::Job("job-5".into()))
+        );
+        assert_eq!(session.agent("main").unwrap().pending_inputs, 0);
+        let state = session.inner.state.lock().unwrap();
+        let agent = state.agent("main").unwrap();
+        let ids: Vec<_> = agent
+            .accepted
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry.accepted_turn, Some(work.turn));
+                entry.input.command_id.as_str()
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "start",
+                "job-completion:job-3",
+                "job-completion:job-4",
+                "user",
+                "peer",
+                "job-completion:job-5"
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn assignment_task_survives_steering_queued_work_and_reopen_until_cancelled() {
         let root = tempfile::tempdir().unwrap();
@@ -992,7 +1476,7 @@ mod tests {
         enqueue(&session, "steer", InputSource::User);
         session.rename_agent("rename", "main", "审查 Rust").unwrap();
         let boundary = session
-            .prepare_step_boundary("main", epoch, work.turn, true, None)
+            .prepare_step_boundary("main", epoch, work.turn, None)
             .unwrap();
         assert_eq!(boundary.title.as_deref(), Some("审查 Rust"));
         assert!(boundary.config.is_none());
@@ -1087,7 +1571,7 @@ mod tests {
         let work = session.accept_turn("main", epoch).unwrap().unwrap();
         enqueue(&session, "peer", InputSource::Agent("peer".into()));
         session
-            .prepare_step_boundary("main", epoch, work.turn, true, None)
+            .prepare_step_boundary("main", epoch, work.turn, None)
             .unwrap();
         let events = session.events(0, 64).unwrap();
         let messages: Vec<_> = events
@@ -1123,9 +1607,12 @@ mod tests {
         enqueue(&session, "second", host.clone());
         enqueue(&session, "third", host.clone());
         let boundary = session
-            .prepare_step_boundary("main", epoch, work.turn, true, None)
+            .prepare_step_boundary("main", epoch, work.turn, None)
             .unwrap();
-        assert_eq!(boundary.admission.unwrap().source, host);
+        assert_eq!(
+            &*boundary.admission.unwrap().sources,
+            &[InputSource::User, host.clone(), host.clone()]
+        );
         let continued = session.accept_turn("main", epoch).unwrap().unwrap();
         assert!(continued.resume_turn);
         assert_eq!(continued.turn, work.turn);
@@ -1142,7 +1629,10 @@ mod tests {
         let retried = session.accept_turn("main", epoch).unwrap().unwrap();
         assert_ne!(retried.turn, work.turn);
         assert_eq!(retried.resume_input_turn, Some(work.turn));
-        assert_eq!(retried.source, host);
+        assert_eq!(
+            &*retried.sources,
+            &[InputSource::User, host.clone(), host.clone()]
+        );
         assert_eq!(
             session
                 .inner
@@ -1156,7 +1646,7 @@ mod tests {
             3
         );
         let boundary = session
-            .prepare_step_boundary("main", epoch, retried.turn, true, None)
+            .prepare_step_boundary("main", epoch, retried.turn, None)
             .unwrap();
         assert!(boundary.admission.is_none());
         let events = session.events(0, 128).unwrap();
@@ -1250,7 +1740,7 @@ mod tests {
             ));
         }
         session
-            .prepare_step_boundary("main", epoch, turn, false, None)
+            .prepare_step_boundary("main", epoch, turn, None)
             .unwrap();
         let path = session.events_path().to_owned();
         drop(session);
@@ -1329,7 +1819,7 @@ mod tests {
             let turn = session.accept_turn("main", epoch).unwrap().unwrap().turn;
             // Restore the retry first. Only the next boundary admits new steering.
             session
-                .prepare_step_boundary("main", epoch, turn, true, None)
+                .prepare_step_boundary("main", epoch, turn, None)
                 .unwrap();
             turn
         };

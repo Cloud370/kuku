@@ -328,22 +328,32 @@ pub(super) fn spawn_job_control(
     pending: &mut TurnState,
     queued: &QueuedToolCall,
     control: JobControl,
-    event_tx: mpsc::Sender<(String, SlotEvent)>,
+    batch: &mut super::batch::ToolBatch,
 ) -> ExecSlot {
     let cancel = Arc::new(Notify::new());
     let stop = cancel.clone();
     let id = queued.tool_call.id.clone();
     let args = queued.tool_call.args.clone();
     let owner = pending.conversation.as_str().to_owned();
-    let feedback =
-        matches!(control, JobControl::Wait) && std::mem::take(&mut pending.feedback_before_wait);
+    let event_tx = batch.slot_event_tx.clone();
+    let controls = batch
+        .job_controls
+        .get_or_insert_with(|| super::batch::JobControls {
+            snapshot_waits: false,
+            completed: tokio::sync::watch::channel(None).0,
+        });
+    // A single blocking sibling would keep every snapshot from reaching the model.
+    if matches!(control, JobControl::Wait) {
+        controls.snapshot_waits |= std::mem::take(&mut pending.feedback_before_wait);
+    }
+    let controls = controls.clone();
     let skills = pending
         .skill_registry
         .as_ref()
         .map_or_else(Vec::new, |registry| registry.names().to_vec());
     tokio::spawn(async move {
         let result = super::runtime_tools::jobs::control(
-            session, owner, args, stop, control, skills, feedback,
+            session, owner, args, stop, control, skills, controls,
         )
         .await;
         let event = if result

@@ -28,7 +28,7 @@ kuku reply SESSION_ID REQUEST_ID --agent reviewer --deny
 
 - 打开时用 `SessionOptions.permission_mode` 设定权限，运行中用 `Session::set_permission_mode` 切换。即使宿主已经允许，派发前切到只读仍会拦截写入。切换到询问时，先前自动放行但未经审批的写入也会被拦截。
 - Harness 可以在准备任何调用之前[拒绝整批计划](../reference/sdk.md#审查整批工具调用)。每项调用都会得到被拦截的结果。审查出错还会中断 Turn。
-- 提交计划时会绑定每个工具的定义。即使名称和 schema 相同，从读改为写也需要重新提议。宿主通过 `SessionOptions.authorizer` 检查每项操作的 Session、Agent、可信来源、调用 ID、工具定义、最终参数和工作目录，决定允许、拒绝或等待审批。
+- 提交计划时会绑定每个工具的定义。即使名称和 schema 相同，从读改为写也需要重新提议。宿主通过 `SessionOptions.authorizer` 检查每项操作的 Session、Agent、可信来源、调用 ID、工具定义、最终参数和工作目录，决定允许、拒绝或等待审批。如果权限取决于谁发起请求，请检查 `ToolAuthorization.sources` 中的每个来源。这里按投递顺序列出最近一批输入，也包括首次请求前一起送达的消息。
 
 ## MCP 服务
 

@@ -237,6 +237,7 @@ async fn queued_input_wins_at_script_dispatch_and_stays_latched_after_transfer()
     };
     assert!(!dispatch());
     assert!(owner.steered.load(Ordering::Acquire));
+    assert_eq!(owner.stop.get(), Some(&crate::StopSource::NewInput));
     owner.detached.store(true, Ordering::Release);
     session.withdraw_input("withdraw", "main", "stop").unwrap();
     assert!(!dispatch());

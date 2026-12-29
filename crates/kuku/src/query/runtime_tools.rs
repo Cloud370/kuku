@@ -100,7 +100,7 @@ pub(super) async fn advance(
         if let Some(reason) = preparation_rejection(
             &prepared,
             &queued.tool_call,
-            &pending.input_source,
+            pending.source_fingerprint(),
             &pending.workspace,
         ) {
             return deny(pending, queued, "active_policy", reason);
@@ -134,11 +134,14 @@ pub(super) async fn advance(
         record_preparation(pending, &queued.tool_call, &prepared)?;
         prepared
     };
-    let action = prepared.into_authorization(
+    let action = tool_authorization(
         &pending.session,
         pending.conversation.as_str(),
         queued.tool_call.id.clone(),
         &definition,
+        pending.input_sources.clone(),
+        prepared.workspace,
+        prepared.args,
     );
     if grant.is_some_and(|approved| approved.binding != action.binding) {
         return deny(
@@ -176,7 +179,7 @@ pub(super) async fn advance(
             // Remember this decision while any peers finish. The Session only
             // exposes the request after we have released every foreground slot.
             queued.preparation = Some(ToolPreparation {
-                source: action.source,
+                source_fingerprint: prepared.source_fingerprint,
                 workspace: action.workspace.clone(),
                 args: action.args.clone(),
             });
@@ -389,7 +392,7 @@ async fn dispatch(
             tx.clone(),
         ),
         Target::Control(control) => {
-            super::slots::spawn_job_control(session, pending, &queued, control, tx.clone())
+            super::slots::spawn_job_control(session, pending, &queued, control, batch)
         }
         Target::Command(output) => super::slots::spawn_command_slot(
             pending,
@@ -485,28 +488,38 @@ fn action_workspace<'a>(workspace: &'a Path, call: &'a ToolCall) -> &'a Path {
     workspace
 }
 
-impl ToolPreparation {
-    pub(super) fn into_authorization(
-        self,
-        session: &crate::Session,
-        agent: &str,
-        id: String,
-        definition: &ToolDefinition,
-    ) -> ToolAuthorization {
-        ToolAuthorization {
-            session_id: session.id().into(),
-            agent: agent.into(),
-            source: self.source,
-            tool_call_id: id,
-            tool: schema(definition),
-            binding: session
-                .inner
-                .tool_adapters
-                .get(&definition.name)
-                .and_then(|registered| registered.spec.binding.clone()),
-            args: self.args,
-            workspace: self.workspace,
-        }
+impl TurnState {
+    // A large batch can exceed one journal event. Bind each prepared action
+    // to its ordered sources once, without copying identities into each event.
+    fn source_fingerprint(&self) -> &str {
+        self.source_fingerprint.get_or_init(|| {
+            crate::util::fingerprint(&self.input_sources.as_ref()).expect("input sources serialize")
+        })
+    }
+}
+
+pub(super) fn tool_authorization(
+    session: &crate::Session,
+    agent: &str,
+    id: String,
+    definition: &ToolDefinition,
+    sources: std::sync::Arc<[crate::InputSource]>,
+    workspace: PathBuf,
+    args: serde_json::Value,
+) -> ToolAuthorization {
+    ToolAuthorization {
+        session_id: session.id().into(),
+        agent: agent.into(),
+        sources,
+        tool_call_id: id,
+        tool: schema(definition),
+        binding: session
+            .inner
+            .tool_adapters
+            .get(&definition.name)
+            .and_then(|registered| registered.spec.binding.clone()),
+        args,
+        workspace,
     }
 }
 
@@ -537,13 +550,13 @@ pub(super) fn authorize_prepared(
 fn preparation_rejection(
     prepared: &ToolPreparation,
     call: &ToolCall,
-    source: &crate::InputSource,
+    source_fingerprint: &str,
     workspace: &Path,
 ) -> Option<&'static str> {
     if prepared.args != call.args {
         return Some("pending action no longer matches its prepared arguments");
     }
-    if &prepared.source != source {
+    if prepared.source_fingerprint != source_fingerprint {
         return Some("input source changed after preparation");
     }
     if prepared.workspace != action_workspace(workspace, call) {
@@ -805,7 +818,7 @@ async fn prepare_session_call(
         _ => {}
     }
     Ok(ToolPreparation {
-        source: pending.input_source.clone(),
+        source_fingerprint: pending.source_fingerprint().to_owned(),
         workspace,
         args: queued.tool_call.args.clone(),
     })
@@ -821,7 +834,7 @@ fn record_preparation(
     let mut record = serde_json::json!({
         "kind":crate::event::tool::PREPARED, "ts":now_timestamp()?, "agent":agent,
         "turn":pending.turn, "tool_call_id":call.id,
-        "source":preparation.source, "workspace":workspace, "args":preparation.args,
+        "source_fingerprint":preparation.source_fingerprint, "workspace":workspace, "args":preparation.args,
     });
     if let Some(binding) = pending
         .session
@@ -939,12 +952,17 @@ mod tests {
             index: 0,
         };
         let prepared = ToolPreparation {
-            source: InputSource::User,
+            source_fingerprint: crate::util::fingerprint(&[InputSource::User]).unwrap(),
             workspace: root.to_owned(),
             args: call.args.clone(),
         };
         let check = |source: &InputSource, workspace: &Path| {
-            preparation_rejection(&prepared, &call, source, workspace)
+            preparation_rejection(
+                &prepared,
+                &call,
+                &crate::util::fingerprint(&[source]).unwrap(),
+                workspace,
+            )
         };
         assert_eq!(check(&InputSource::User, root), None);
         assert_eq!(
@@ -958,7 +976,8 @@ mod tests {
         let mut changed_call = call.clone();
         changed_call.args["content"] = json!("replacement");
         assert!(
-            preparation_rejection(&prepared, &changed_call, &InputSource::User, root).is_some()
+            preparation_rejection(&prepared, &changed_call, &prepared.source_fingerprint, root)
+                .is_some()
         );
     }
 
@@ -975,12 +994,18 @@ mod tests {
             index: 0,
         };
         let prepared = ToolPreparation {
-            source: InputSource::User,
+            source_fingerprint: crate::util::fingerprint(&[InputSource::User]).unwrap(),
             workspace: cwd.clone(),
             args: call.args.clone(),
         };
-        let check =
-            || preparation_rejection(&prepared, &call, &InputSource::User, workspace.path());
+        let check = || {
+            preparation_rejection(
+                &prepared,
+                &call,
+                &prepared.source_fingerprint,
+                workspace.path(),
+            )
+        };
         assert_eq!(check(), None);
         std::fs::remove_dir(&cwd).unwrap();
         assert_eq!(check(), Some("command directory changed after preparation"));

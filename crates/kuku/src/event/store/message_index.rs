@@ -26,6 +26,7 @@ pub(super) struct MessageIndex {
 struct IndexedMessage {
     id: u64,
     turn: u64,
+    batch: u64,
     preview_index: Option<usize>,
 }
 
@@ -33,11 +34,12 @@ struct IndexedMessage {
 struct SavedMessage<'a> {
     id: u64,
     turn: u64,
+    batch: u64,
     preview: Option<Cow<'a, str>>,
 }
 
 impl MessageIndex {
-    pub(super) fn push(&mut self, id: u64, turn: u64, preview: Option<String>) {
+    pub(super) fn push(&mut self, id: u64, turn: u64, batch: u64, preview: Option<String>) {
         let preview_index = preview.map(|text| {
             let preview = UserMessagePreview { event_id: id, text };
             if let Some(turn_previews) = self.previews.get_mut(&turn) {
@@ -53,6 +55,7 @@ impl MessageIndex {
         self.ordered.push(IndexedMessage {
             id,
             turn,
+            batch,
             preview_index,
         });
     }
@@ -63,12 +66,22 @@ impl MessageIndex {
             .is_ok()
     }
 
-    pub(super) fn latest_visible(&self, hidden: &[Range<u64>]) -> Option<u64> {
+    pub(super) fn latest_visible_batch(&self, hidden: &[Range<u64>]) -> Option<Vec<u64>> {
         let mut messages = self.ordered.as_slice();
         loop {
-            let id = messages.last()?.id;
-            let Some(range) = hidden_range(hidden, id) else {
-                return Some(id);
+            let last = messages.last()?;
+            let Some(range) = hidden_range(hidden, last.id) else {
+                let start = messages
+                    .iter()
+                    .rposition(|m| m.batch != last.batch)
+                    .map_or(0, |i| i + 1);
+                return Some(
+                    messages[start..]
+                        .iter()
+                        .filter(|m| hidden_range(hidden, m.id).is_none())
+                        .map(|m| m.id)
+                        .collect(),
+                );
             };
             // Skip the whole discarded branch, even for a long conversation.
             messages = &messages[..messages.partition_point(|message| message.id < range.start)];
@@ -82,6 +95,7 @@ impl Serialize for MessageIndex {
             SavedMessage {
                 id: message.id,
                 turn: message.turn,
+                batch: message.batch,
                 preview: message
                     .preview_index
                     .map(|index| Cow::Borrowed(self.previews[&message.turn][index].text.as_str())),
@@ -99,6 +113,7 @@ impl<'de> Deserialize<'de> for MessageIndex {
             index.push(
                 message.id,
                 message.turn,
+                message.batch,
                 message.preview.map(Cow::into_owned),
             );
         }

@@ -300,10 +300,14 @@ pub(super) enum Record {
         address: String,
         turn: u64,
         request: String,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        deferred: BTreeSet<u64>,
     },
     QuestionWaiting {
         address: String,
         turn: u64,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        deferred: BTreeSet<u64>,
     },
     QuestionReplied {
         turn: u64,
@@ -360,6 +364,8 @@ pub(super) struct QueuedDelivery {
     pub(super) input: Input,
     pub(super) values: Vec<OutputReference>,
     pub(super) accepted_turn: Option<u64>,
+    /// Survives re-admission of an interrupted Turn without rewriting its messages.
+    pub(super) dispatched_at: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -377,10 +383,18 @@ pub(super) enum InputWait {
     Delegation(String),
 }
 
+/// Only queued Skill selections absent from the frozen catalog need a marker.
+/// Queue identities survive draft edits and keep wake checks free of disk I/O.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct PendingWait {
+    pub(super) reason: InputWait,
+    pub(super) deferred: BTreeSet<u64>,
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct AgentState {
     pub(super) external_harness: bool,
-    pub(super) waiting_for: Option<InputWait>,
+    pub(super) waiting_for: Option<PendingWait>,
     // Replaying a wait restores its correlation, not a Host activation grant.
     #[serde(skip)]
     pub(super) wake_on_result: bool,
@@ -396,6 +410,9 @@ pub(super) struct AgentState {
     #[serde(skip)]
     pub(super) tool_io: HashMap<String, crate::query::ToolIoPhase>,
     pub(super) permission_reply: Option<(String, bool)>,
+    // Only the live Session can still have running Jobs on approval resume.
+    #[serde(skip)]
+    pub(super) paused_job_waits: crate::query::PausedJobWaits,
     pub(super) batch: Option<super::recovery::Batch>,
     #[serde(skip)]
     pub(super) active_epoch: Option<u64>,
@@ -720,6 +737,7 @@ impl State {
                         reply_preview: None,
                         tool_io: HashMap::new(),
                         permission_reply: None,
+                        paused_job_waits: Default::default(),
                         batch: None,
                         active_epoch: None,
                         stopped_at: None,
@@ -1014,7 +1032,7 @@ impl State {
                     if agent
                         .waiting_for
                         .as_ref()
-                        .is_some_and(|wait| wait.admits(&input.input.source))
+                        .is_some_and(|wait| wait.accepts(&input))
                     {
                         agent.waiting_for = None;
                     }
@@ -1117,6 +1135,7 @@ impl State {
                 }
                 agent.snapshot.permission = None;
                 agent.permission_reply = None;
+                agent.paused_job_waits = Default::default();
                 agent.batch = None;
             }
             Record::AgentStopped {
@@ -1157,6 +1176,7 @@ impl State {
                 agent.update_inbox();
                 agent.snapshot.permission = None;
                 agent.permission_reply = None;
+                agent.paused_job_waits = Default::default();
                 agent.batch = None;
                 agent.stopped_at = Some(event_id);
                 agent.continue_queued = mode == StopMode::Interrupt;
@@ -1340,6 +1360,7 @@ impl State {
                 address,
                 turn,
                 request,
+                deferred,
             } => {
                 let agent = self.agent_mut(&address)?;
                 if agent.snapshot.turn != Some(turn)
@@ -1351,9 +1372,16 @@ impl State {
                 }
                 agent.reply_preview = None;
                 agent.snapshot.status = AgentStatus::Waiting;
-                agent.waiting_for = Some(InputWait::Delegation(request));
+                agent.waiting_for = Some(PendingWait {
+                    reason: InputWait::Delegation(request),
+                    deferred,
+                });
             }
-            Record::QuestionWaiting { address, turn } => {
+            Record::QuestionWaiting {
+                address,
+                turn,
+                deferred,
+            } => {
                 let agent = self.agent_mut(&address)?;
                 if agent.snapshot.turn != Some(turn) {
                     return Err(Error::InvalidEventStream(
@@ -1365,7 +1393,10 @@ impl State {
                 agent.permission_reply = None;
                 agent.batch = None;
                 agent.snapshot.status = AgentStatus::Waiting;
-                agent.waiting_for = Some(InputWait::Question);
+                agent.waiting_for = Some(PendingWait {
+                    reason: InputWait::Question,
+                    deferred,
+                });
             }
             Record::QuestionReplied {
                 fingerprint,
@@ -1554,6 +1585,7 @@ impl State {
             input,
             values,
             accepted_turn: None,
+            dispatched_at: None,
         };
         agent.inbox.push_back(delivery);
         agent.update_inbox();

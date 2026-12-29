@@ -288,6 +288,8 @@ return {tracked, output_ref};
 
 尽量返回小段 JSON。`return run.stdout` 始终返回 `{stream, bytes, capture_complete, output_ref}`。要返回正文，用 `return await run.stdout.text()`。`stderr` 的用法相同。如果 JSON 超过内联上限（默认 16 KiB），或数组与对象的嵌套深度超过 122 层，kuku 会在配额足够时保存完整值并返回 `output_ref`。脚本没有返回值时，使用 `console.log` 的限长文本。显式返回 `null` 也会优先采用返回值。脚本 Job 运行期间即可读取已写出的控制台日志，结果中包含 `console_output_ref`。
 
+脚本报错时，如果已经保存了控制台日志，错误旁会给出日志 ID。启用了 `read_output` 时可按 ID 读取。当前微任务执行完后，未处理的 Promise 拒绝会让脚本失败，异步定时器回调也一样。可以用 `await` 配合 `try/catch`、`.catch()` 或 `Promise.allSettled()` 处理错误。
+
 要分批生成大段输出，先用 `const {id} = await tools.create_output({})` 创建草稿，每批 UTF-8 文本调用一次 `await tools.append_output({id, text})`，最后在同一次脚本调用中用 `const saved = await tools.finish_output({id})` 收尾。检查 `saved.capture_complete` 后再使用 `saved.output_ref`。要保留某些结果，可用 `tools.save_value` 和 `tools.list_values`，参数与[直接调用](#命名会话值)相同。
 
 ## Session 协作工具

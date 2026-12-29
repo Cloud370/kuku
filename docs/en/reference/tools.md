@@ -288,6 +288,8 @@ Start at the beginning without filters. These readers throw on gaps, incomplete 
 
 Return a small JSON value. `return run.stdout` always gives `{stream, bytes, capture_complete, output_ref}`. To return the text, use `return await run.stdout.text()`. The same applies to `stderr`. If JSON exceeds the inline limit (16 KiB by default) or nests more than 122 arrays and objects, kuku saves it under `output_ref` when quota permits. Without a return value, `console.log` supplies bounded text. An explicit `null` takes precedence. A script Job's published console output can be read as it runs and the result includes `console_output_ref`.
 
+If a script fails after logging, the error includes the saved console ID when available. Read it with `read_output` if enabled. A rejected promise left unhandled after the current microtasks run fails the script, including a rejection in an async timer callback. Use `await`, `.catch()` or `Promise.allSettled()` to handle failures explicitly.
+
 To build a large output, start with `const {id} = await tools.create_output({})`, call `await tools.append_output({id, text})` for each UTF-8 batch, then `const saved = await tools.finish_output({id})` in the same script. Check `saved.capture_complete` before using `saved.output_ref`. To keep selected results, use `tools.save_value` and `tools.list_values` with the [same arguments](#named-session-values) as the direct tools.
 
 ## Session Coordination Tools

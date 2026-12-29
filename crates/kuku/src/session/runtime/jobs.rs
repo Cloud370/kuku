@@ -57,7 +57,7 @@ impl JobControl {
 
 pub(crate) struct JobObservation {
     pub(crate) snapshot: JobSnapshot,
-    pub(crate) model_content: Option<String>,
+    pub(crate) delivery: Option<Box<Input>>,
 }
 
 pub(crate) struct JobRequest {
@@ -626,7 +626,7 @@ impl Session {
                 }
                 Ok(())
             },
-            input = self.wait_for_step_input(agent, skill_names, super::StepWait::ForegroundJob(job_id)) => {
+            input = self.wait_for_step_input(agent, skill_names, super::StepWait::Foreground) => {
                 input?;
                 // Steering releases this wait even if the Job keeps running.
                 let mut state = self.inner.state.lock().unwrap();
@@ -707,16 +707,23 @@ impl Session {
         let jobs = self.inner.state.lock().unwrap().jobs.unsettled();
         for job in jobs {
             let summary = "Job interrupted before a durable terminal outcome; inspect side effects before rerunning";
+            let mut evidence = String::new();
             let mut result = JobResult {
                 stop_source: Some(crate::StopSource::Unknown),
                 status: "interrupted".into(),
                 summary: summary.into(),
-                structured: scripts.take_job_result(&job)?,
+                structured: scripts.take_job_result(&job, &mut evidence)?,
                 truncated: false,
                 output_persistence_failed: false,
                 cleanup_incomplete: true,
             };
-            let delivery = self.job_delivery(&job, JobStatus::Interrupted, &mut result, "", None);
+            let delivery = self.job_delivery(
+                &job,
+                JobStatus::Interrupted,
+                &mut result,
+                evidence.trim_start(),
+                None,
+            );
             self.commit(
                 &mut self.inner.state.lock().unwrap(),
                 Record::JobFinished {
@@ -1262,7 +1269,7 @@ fn interrupted_job(id: &str) -> Error {
 }
 
 fn hydrate_job(events_path: &Path, mut snapshot: JobSnapshot) -> Result<JobObservation> {
-    let model_content = if let Some(cursor) = snapshot.finished_at {
+    let delivery = if let Some(cursor) = snapshot.finished_at {
         let events = EventStore::read_page(events_path, cursor - 1, 1)?;
         let event = events
             .first()
@@ -1275,14 +1282,11 @@ fn hydrate_job(events_path: &Path, mut snapshot: JobSnapshot) -> Result<JobObser
             return Err(missing_job_result(&snapshot.id));
         };
         snapshot.result = Some(result);
-        Some(delivery.text)
+        Some(delivery)
     } else {
         None
     };
-    Ok(JobObservation {
-        snapshot,
-        model_content,
-    })
+    Ok(JobObservation { snapshot, delivery })
 }
 
 fn offline_snapshot(mut snapshot: JobSnapshot) -> JobSnapshot {

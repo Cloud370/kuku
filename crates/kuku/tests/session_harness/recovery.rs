@@ -382,6 +382,78 @@ async fn an_enqueued_review_requires_its_harness_and_wakes_once_after_reopen() {
 }
 
 #[tokio::test]
+async fn a_full_undispatched_batch_waits_only_for_the_matching_review_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(&root);
+    options.limits.max_input_bytes = TASK.len();
+    options.background_activation = Activation::Enqueue;
+    options.message_activation = Activation::Enqueue;
+    let session = create_pair(options.clone()).await;
+    let enqueue = |id: &str, text: &str| {
+        session
+            .send(Input {
+                activation: Activation::Enqueue,
+                ..Input::new(id, "main", text)
+            })
+            .unwrap()
+    };
+    let task = enqueue("review", TASK);
+    let early = enqueue("early", "Check names.");
+    session.advance("main").unwrap();
+    let (_, reply) = next(&mut calls, "reviewer").await;
+    let InputOutcome::Waiting { turn } = wait(&session, &task).await else {
+        panic!("main must wait for review");
+    };
+    assert_eq!(session.input_outcome(&early).unwrap(), InputOutcome::Queued);
+    let late = session
+        .send(Input {
+            source: InputSource::Agent("reviewer".into()),
+            ..Input::new("late", "main", "More context.")
+        })
+        .unwrap();
+    assert!(session.pending_wakes().is_empty());
+    assert!(!session.wake_input(&late).unwrap());
+    assert!(!session.advance_needs_capacity("main").unwrap());
+    let direct = session
+        .send(Input::new("direct", "main", "Another question."))
+        .unwrap();
+    assert_eq!(session.agent("main").unwrap().status, AgentStatus::Waiting);
+    assert!(!session.input_retry_needs_capacity(&direct).unwrap());
+    session
+        .withdraw_input("withdraw-direct", "main", "direct")
+        .unwrap();
+
+    reply.send(Reply::Text(FINDING)).unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    let result = session.pending_inputs("main").unwrap().pop().unwrap();
+    assert!(matches!(result.input.source, InputSource::Result { .. }));
+    session.close().await.unwrap();
+
+    let session = Session::open(options.with_harness("main", Arc::new(Coordinator::default())))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.pending_wakes(),
+        std::slice::from_ref(&result.receipt)
+    );
+    assert!(!session.wake_input(&late).unwrap());
+    assert!(session.wake_input(&result.receipt).unwrap());
+    assert_eq!(wait(&session, &task).await, completed(turn, FINDING));
+    assert_eq!(
+        session.input_outcome(&result.receipt).unwrap(),
+        completed(turn, FINDING)
+    );
+    for receipt in [early, late] {
+        assert_eq!(
+            session.input_outcome(&receipt).unwrap(),
+            InputOutcome::Queued
+        );
+    }
+    assert!(calls.try_recv().is_err());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_oversized_steer_blocks_only_its_own_wake_after_reopen() {
     let root = tempfile::tempdir().unwrap();
     let (mut options, mut calls) = options(&root);

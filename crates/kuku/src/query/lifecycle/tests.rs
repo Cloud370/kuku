@@ -32,7 +32,7 @@ fn submit(ids: &[&str]) -> EventPayload {
 fn prepare(id: &str) -> EventPayload {
     EventPayload::Unknown(json!({
         "kind":"runtime.tool_prepared", "agent":"main", "turn":4, "tool_call_id":id,
-        "source":crate::InputSource::External("ticket".into()), "workspace":"project",
+        "source_fingerprint":crate::util::fingerprint(&[crate::InputSource::External("ticket".into())]).unwrap(), "workspace":"project",
         "args":{"path":format!("project/{id}")},
     }))
 }
@@ -160,8 +160,8 @@ fn prepared_identity_and_pending_approval_survive_without_granting_the_sibling()
     assert_eq!(queued.reviewed_definition.as_deref(), Some("reviewed"));
     assert_eq!(prepared.workspace, Path::new("project"));
     assert_eq!(
-        prepared.source,
-        crate::InputSource::External("ticket".into())
+        prepared.source_fingerprint,
+        crate::util::fingerprint(&[crate::InputSource::External("ticket".into())]).unwrap()
     );
     assert!(batch[2].preparation.is_none());
 }
@@ -205,7 +205,7 @@ fn invalid_or_replaced_preparations_cannot_consume_approval() {
     };
     receipt.as_object_mut().unwrap().remove("definitions");
     assert!(resume(&[propose("a", 0), EventPayload::Unknown(receipt)]).is_err());
-    for key in ["source", "workspace", "args"] {
+    for key in ["source_fingerprint", "workspace", "args"] {
         let EventPayload::Unknown(mut action) = prepare("a") else {
             unreachable!()
         };

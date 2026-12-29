@@ -592,7 +592,7 @@ mod tests {
                 .append(EventPayload::Unknown(json!({
                     "kind":"runtime.tool_prepared", "agent":"main", "turn":1, "tool_call_id":id,
                     "args":{"path":id,"content":"y".repeat(6_000)},
-                    "workspace":"project", "source":crate::InputSource::User
+                    "workspace":"project", "source_fingerprint":crate::util::fingerprint(&[crate::InputSource::User]).unwrap()
                 })))
                 .unwrap();
         }

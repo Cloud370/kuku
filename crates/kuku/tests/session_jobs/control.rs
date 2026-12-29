@@ -400,6 +400,244 @@ fn first(request: &HttpMockRequest) -> bool {
     first_request(&wire_body(request))
 }
 
+fn batch_response(calls: &[Value]) -> String {
+    common::openai_sse_response(json!({
+        "choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]
+    }))
+}
+
+async fn mock_reply(
+    server: &MockServer,
+    route: &str,
+    matcher: fn(&HttpMockRequest) -> bool,
+    response: String,
+) {
+    let path = format!("{route}/chat/completions");
+    server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(matcher)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(response);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn resumed_feedback_covers_all_silent_waits_in_only_the_first_wait_batch() {
+    check_resumed_feedback("/resumed-parallel-waits", false).await;
+}
+
+#[tokio::test]
+async fn approvals_before_and_between_waits_preserve_only_the_first_feedback_batch() {
+    check_resumed_feedback("/resumed-waits-with-approvals", true).await;
+}
+
+async fn reply_to_listing(session: &Session, call: &str, allow: bool) {
+    wait_until(|| !session.pending_approvals().is_empty()).await;
+    let approval = session.pending_approvals().pop().unwrap();
+    assert!(approval.blocks_turn);
+    assert_eq!(approval.request.tool_call_id, call);
+    session
+        .reply_permission(&format!("reply-{call}"), AGENT, &approval.request.id, allow)
+        .unwrap();
+}
+
+async fn check_resumed_feedback(route: &str, approvals: bool) {
+    let server = MockServer::start_async().await;
+    let mut fixture = Fixture::new(&server, route, 20_000);
+    let calls = [
+        super::tool_call("start-a", "run_command", command_args(true)),
+        super::tool_call("start-b", "run_command", command_args(true)),
+        super::tool_call(
+            "ask",
+            "ask_user",
+            json!({"question":"Which report?", "options":["first","second"], "required":true}),
+        ),
+    ];
+    let mut waits = vec![
+        super::tool_call("wait-a", "wait_job", json!({"job_id":"job-1"})),
+        super::tool_call("wait-b", "wait_job", json!({"job_id":"job-2"})),
+    ];
+    if approvals {
+        fixture.options.authorizer = std::sync::Arc::new(super::foreground::DeferListing);
+        waits.insert(0, super::tool_call("before", "list_models", json!({})));
+        waits.insert(2, super::tool_call("between", "list_models", json!({})));
+    }
+    let answer = common::openai_sse_response(json!({
+        "choices":[{"message":{"content":ACKNOWLEDGED},"finish_reason":"stop"}]
+    }));
+    for (matcher, response) in [
+        (
+            first as fn(&HttpMockRequest) -> bool,
+            batch_response(&calls),
+        ),
+        (
+            |r| {
+                !first(r)
+                    && !wire_body(r)["messages"]
+                        .to_string()
+                        .contains(super::STEERING)
+            },
+            answer.clone(),
+        ),
+        (
+            |r| {
+                let messages = wire_body(r)["messages"].to_string();
+                messages.contains(super::STEERING) && !messages.contains("wait-a")
+            },
+            batch_response(&waits),
+        ),
+        (
+            |r| last_tool_is(r, "wait-a") || last_tool_is(r, "wait-b"),
+            tool_response("later-wait", "wait_job", json!({"job_id":"job-1"})),
+        ),
+        (|r| last_tool_is(r, "later-wait"), answer),
+    ] {
+        mock_reply(&server, route, matcher, response).await;
+    }
+    let session = fixture.open().await;
+    let mut observer = session.observe(0);
+    submit(&session);
+    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Waiting).await;
+    let question = session.agent(AGENT).unwrap().questions.pop().unwrap();
+    // On this single-threaded runtime both inputs arrive before the resumed worker runs.
+    session
+        .reply_question("answer", AGENT, &question.id, "second")
+        .unwrap();
+    session
+        .send(kuku::Input::new("progress", AGENT, super::STEERING))
+        .unwrap();
+    if approvals {
+        // The first pause precedes any wait. At the second pause the first
+        // wait has consumed the feedback and handed it to its siblings.
+        reply_to_listing(&session, "before", true).await;
+        reply_to_listing(&session, "between", false).await;
+    }
+    committed(&mut observer, |event| {
+        matches!(event, EventPayload::Unknown(v)
+        if v["kind"] == "runtime.tool_dispatched" && v["tool_call_id"] == "later-wait")
+    })
+    .await;
+    assert_eq!(session.agent(AGENT).unwrap().running_jobs, 2);
+    session
+        .send(kuku::Input::new("again", AGENT, "Report now"))
+        .unwrap();
+    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    let requests = wire_requests(route);
+    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+    for (call, kind, job) in [
+        ("wait-a", "wait_snapshot", "job-1"),
+        ("wait-b", "wait_snapshot", "job-2"),
+        ("later-wait", "wait_yielded", "job-1"),
+    ] {
+        let receipt = messages.iter().find(|m| m["tool_call_id"] == call).unwrap();
+        let facts: Value = serde_json::from_str(receipt["content"].as_str().unwrap()).unwrap();
+        assert_eq!(facts["kind"], kind);
+        assert_eq!(facts["target"]["job_id"], job);
+        assert_eq!(facts["target"]["status"], "running");
+    }
+    assert_eq!(
+        requests.last().unwrap()["messages"]
+            .to_string()
+            .matches(super::STEERING)
+            .count(),
+        1
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_sibling_wait_observes_a_completion_even_after_its_receipt_was_consumed() {
+    check_sibling_completion("/sibling-consumed-completion", false).await;
+}
+
+#[tokio::test]
+async fn a_sibling_wait_observes_a_consumed_completion_across_approval() {
+    check_sibling_completion("/sibling-completion-before-approval", true).await;
+}
+
+async fn check_sibling_completion(route: &str, approval: bool) {
+    let server = MockServer::start_async().await;
+    let mut fixture = Fixture::new(&server, route, 20_000);
+    // The third control cannot start until one of the first two consumes job-1.
+    fixture.options.limits.max_tools_per_agent = 2;
+    let starts =
+        ["start-a", "start-b"].map(|id| super::tool_call(id, "run_command", command_args(true)));
+    let mut controls = vec![
+        super::tool_call("wait-a", "wait_job", json!({"job_id":"job-1"})),
+        super::tool_call("cancel-a", "cancel_job", json!({"job_id":"job-1"})),
+        super::tool_call("wait-b", "wait_job", json!({"job_id":"job-2"})),
+    ];
+    if approval {
+        fixture.options.authorizer = std::sync::Arc::new(super::foreground::DeferListing);
+        controls.insert(
+            2,
+            super::tool_call("after-cancel", "list_models", json!({})),
+        );
+    }
+    mock_reply(&server, route, first, batch_response(&starts)).await;
+    mock_reply(
+        &server,
+        route,
+        |r| last_tool_is(r, "start-b"),
+        batch_response(&controls),
+    )
+    .await;
+    mock_reply(
+        &server,
+        route,
+        |r| {
+            wire_body(r)["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["tool_call_id"] == "wait-b")
+        },
+        common::openai_sse_response(json!({
+            "choices":[{"message":{"content":ACKNOWLEDGED},"finish_reason":"stop"}]
+        })),
+    )
+    .await;
+    let session = fixture.open().await;
+    submit(&session);
+    if approval {
+        reply_to_listing(&session, "after-cancel", true).await;
+    }
+    wait_until(|| session.agent(AGENT).unwrap().last_output.as_deref() == Some(ACKNOWLEDGED)).await;
+    let agent = session.agent(AGENT).unwrap();
+    assert_eq!(agent.pending_inputs, 0);
+    assert_eq!(
+        session.job(AGENT, "job-1").unwrap().status,
+        JobStatus::Cancelled
+    );
+    assert_eq!(
+        session.job(AGENT, "job-2").unwrap().status,
+        JobStatus::Running
+    );
+    let requests = wire_requests(route);
+    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+    let receipt = messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "wait-b")
+        .unwrap();
+    let facts: Value = serde_json::from_str(receipt["content"].as_str().unwrap()).unwrap();
+    assert_eq!(facts["kind"], "wait_yielded");
+    assert_eq!(
+        facts["incoming_source"],
+        json!({"kind":"job","identity":"job-1"})
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"].to_string().contains("Job job-1 "))
+    );
+    session.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn another_job_settling_yields_the_wait_without_acknowledging_its_target() {
     let server = MockServer::start_async().await;

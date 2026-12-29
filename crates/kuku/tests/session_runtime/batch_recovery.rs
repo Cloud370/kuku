@@ -24,7 +24,10 @@ struct Probe {
 impl ToolAuthorizer for Probe {
     fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
         assert_eq!(action.agent, "main");
-        assert_eq!(action.source, InputSource::External("ticket".into()));
+        assert_eq!(
+            action.sources.as_ref(),
+            &[InputSource::External("ticket".into())]
+        );
         assert_eq!(action.args["key"], action.tool_call_id);
         self.checks
             .lock()

@@ -17,7 +17,7 @@ use super::turns::TurnProgress;
 use super::{InputStatus, Session, reduce_event, retention};
 
 // Packed projections are rebuilt from the journal when their derived fields change.
-const PROJECTION_VERSION: u8 = 2;
+const PROJECTION_VERSION: u8 = 3;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Projection {

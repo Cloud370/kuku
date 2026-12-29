@@ -459,7 +459,7 @@ struct Host(AuthorizationDecision);
 impl ToolAuthorizer for Host {
     fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
         assert_eq!(action.agent, "main");
-        assert_eq!(action.source, InputSource::User);
+        assert_eq!(action.sources.as_ref(), &[InputSource::User]);
         assert_eq!(action.tool.name, UPDATE);
         assert_eq!(action.tool_call_id, "write");
         assert_eq!(action.args["text"], MEDIAN);

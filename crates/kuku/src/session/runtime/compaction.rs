@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use tokio::sync::watch;
 
 use crate::event::{EventPayload, EventStore};
@@ -92,14 +93,14 @@ impl Session {
         )
     }
 
-    async fn compaction_source(&self, address: &str, epoch: u64) -> Result<InputSource> {
+    async fn compaction_sources(&self, address: &str, epoch: u64) -> Result<Arc<[InputSource]>> {
         {
             let state = self.inner.state.lock().unwrap();
             let agent = self.executing_agent(&state, address, epoch)?;
             // An interrupted Turn may have admitted inputs whose message
             // records were never written. Use the same source as resume.
-            if let Some(latest) = agent.accepted.last() {
-                return Ok(latest.input.source.clone());
+            if !agent.accepted.is_empty() {
+                return Ok(super::boundary::input_sources(&agent.accepted));
             }
         }
 
@@ -108,21 +109,25 @@ impl Session {
         let path = self.events_path().to_owned();
         let address = address.to_owned();
         tokio::task::spawn_blocking(move || {
-            let id = EventStore::latest_visible_input(&path, &address)?.ok_or_else(|| {
+            let ids = EventStore::latest_visible_batch(&path, &address)?.ok_or_else(|| {
                 Error::InvalidArgument(
                     "there is no remaining conversation history to compact".into(),
                 )
             })?;
-            match crate::context::runtime::read_indexed_event(&path, id)?.payload {
-                EventPayload::MessageUser {
-                    conversation,
-                    source,
-                    ..
-                } if conversation == address => Ok(source),
-                _ => Err(Error::InvalidEventStream(format!(
-                    "input event {id} does not belong to agent '{address}'"
-                ))),
-            }
+            ids.into_iter()
+                .map(
+                    |id| match crate::context::runtime::read_indexed_event(&path, id)?.payload {
+                        EventPayload::MessageUser {
+                            conversation,
+                            source,
+                            ..
+                        } if conversation == address => Ok(source),
+                        _ => Err(Error::InvalidEventStream(format!(
+                            "input event {id} does not belong to agent '{address}'"
+                        ))),
+                    },
+                )
+                .collect()
         })
         .await
         .map_err(std::io::Error::other)?
@@ -141,7 +146,7 @@ impl Session {
             if cancel.borrow().is_some() {
                 return Ok(());
             }
-            setup.input_source = self.compaction_source(address, epoch).await?;
+            setup.input_sources = self.compaction_sources(address, epoch).await?;
             setup
                 .compact_context(epoch, turn, status == AgentStatus::Idle, &cancel)
                 .await

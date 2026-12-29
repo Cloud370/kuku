@@ -1187,7 +1187,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
         writer
             .append(EventPayload::Unknown(serde_json::json!({
                 "kind":"runtime.tool_prepared","ts":ts,"agent":"main","turn":turn,
-                "tool_call_id":"old-tool","source":InputSource::User,"workspace":root.path(),"args":{},
+                "tool_call_id":"old-tool","source_fingerprint":kuku::util::fingerprint(&[InputSource::User]).unwrap(),"workspace":root.path(),"args":{},
             })))
             .unwrap();
         writer

@@ -253,7 +253,10 @@ fn assert_remote(action: &ToolAuthorization, workspace: &std::path::Path, args: 
     let spec = remote();
     assert_eq!(action.session_id, "external");
     assert_eq!(action.agent, "main");
-    assert_eq!(action.source, InputSource::External("ticket".into()));
+    assert_eq!(
+        action.sources.as_ref(),
+        &[InputSource::External("ticket".into())]
+    );
     assert_eq!(action.tool.name, REMOTE);
     assert_eq!(action.tool.description, spec.description);
     assert_eq!(action.tool.input_schema, spec.input_schema);

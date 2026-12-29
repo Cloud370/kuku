@@ -108,7 +108,7 @@ struct BatchPolicy;
 impl ToolAuthorizer for BatchPolicy {
     fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
         assert_eq!("main", action.agent);
-        assert_eq!(InputSource::User, action.source);
+        assert_eq!(&[InputSource::User], action.sources.as_ref());
         if matches!(action.tool_call_id.as_str(), "first-auto" | "second-auto") {
             assert!(action.args["name"].as_str().unwrap().starts_with("agent-"));
         }

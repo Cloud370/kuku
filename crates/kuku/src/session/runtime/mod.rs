@@ -30,6 +30,7 @@ pub use workspace_host::{WorkspaceExecutionHost, WorkspaceExecutionMetrics};
 
 pub(crate) use boundary::{Admission, StepWait};
 pub(crate) use jobs::{JobControl, JobRequest};
+pub(crate) use media::require_image_input;
 pub(crate) use observe::ToolIoObserver;
 pub(crate) use questions::{AskUser, TextBoundary};
 pub(crate) use receipts::validate_agent_title;

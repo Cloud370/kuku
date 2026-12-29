@@ -54,7 +54,7 @@ Check `outcome_unknown`, `cleanup_incomplete` and `output_persistence_failed` se
 | `runtime.compaction_started`, `runtime.compaction_finished`, `runtime.checkpoint_file_changes` | Trigger and outcome. A successful finish includes the new `segment`, `summary` and estimated input tokens before and after compaction. File changes link to the segment. After failure, check `continues_with_previous_context`. |
 | `tool.call` | A proposal with `tool`, original `args`, `request_id`, `index` and `tool_call_id`. |
 | `runtime.tool_batch_submitted` | `origin` (`model` or `harness`), `request_id`, ordered `tool_call_ids` and `definitions` mapping each target name to a fingerprint or `null` for an unknown tool. |
-| `runtime.tool_prepared` | Final `args`, input `source` and target `workspace`, plus `binding` for MCP. |
+| `runtime.tool_prepared` | Final `args`, a `source_fingerprint` binding the ordered input sources and target `workspace`, plus `binding` for MCP. |
 | `permission.requested`, `permission.allow`, `permission.deny` | Request or decision for a tool and call ID. Decisions include `source`. Denials include `reason`. |
 | `runtime.tool_dispatched`, `tool.result` | Pre-execution dispatch marker and [paired result](tools.md#reading-a-tool-result). A Harness decline produces one `blocked` result per call with `structured.kind` set to `not_dispatched` and `structured.source` set to `harness`. |
 | `workspace.action` | An operation inside `run_js`. Match `action_id` within `tool_call_id` and inspect `tool`, `target`, `status` and `facts`. |

@@ -406,7 +406,8 @@ impl ContextCommit {
                     history.push(notice);
                     self.checkpointed_messages -= 1;
                 }
-                if entry.origin.is_input() {
+                // A later dependency reply must not make a required image optional.
+                if entry.origin.is_input() && index <= self.current_input {
                     current_input = history.len();
                 }
                 history.push(entry.clone());
@@ -722,6 +723,55 @@ fn checkpoint_fixture(messages: Vec<AdmittedMessage>) -> ContextCommit {
         events_read: 0,
         input_skills: vec![],
     }
+}
+
+#[test]
+fn a_dependency_reply_keeps_the_unsent_image_required_through_compaction() {
+    let input = |id, origin, text: &str| AdmittedMessage {
+        turn: id,
+        origin,
+        instructions: None,
+        admitted_at: id,
+        message: CanonicalMessage::user_text(text),
+    };
+    let mut image = input(2, MessageOrigin::Input, "Describe this.");
+    image.message.blocks.push(MessageBlock::InputImage(
+        serde_json::from_value(
+            serde_json::json!({"mime":"image/png","digest":"fixture","bytes":8}),
+        )
+        .unwrap(),
+    ));
+    let mut context = checkpoint_fixture(vec![
+        input(1, MessageOrigin::Input, "old"),
+        image,
+        input(3, MessageOrigin::Delivery, "review result"),
+    ]);
+    let selection = super::Preparation::Step {
+        pending_image: true,
+    };
+    let index = selection
+        .current_input(&context.messages, 3, &HashSet::from([2]))
+        .unwrap();
+    assert_eq!(index, 1);
+    context.current_input = index;
+    let mut request = OwnedRequestBase::new(
+        Arc::clone(&context.segment),
+        model_history(&context.messages, 3),
+        &context.messages[index].message,
+        None,
+        index,
+    )
+    .unwrap();
+    context.apply_checkpoint(&mut request, 3, "summary".into(), &HashSet::from([1, 2]), 3);
+    assert_eq!(request.current_user_index(), 1);
+    assert!(matches!(
+        request.request().history[1].blocks.last(),
+        Some(MessageBlock::InputImage(_))
+    ));
+    assert_eq!(
+        request.request().history[2],
+        CanonicalMessage::user_text("review result")
+    );
 }
 
 #[test]

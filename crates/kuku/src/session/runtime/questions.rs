@@ -54,12 +54,16 @@ impl AgentState {
         {
             return None;
         }
+        let wait = wait.map(|wait| match options {
+            Some(options) => wait.admission(self, &options.limits),
+            None => wait.admission(self, &RuntimeLimits::default()),
+        });
         self.inbox.iter().find_map(|entry| {
             let input = &entry.input;
             if event.is_some_and(|id| entry.receipt.event_id != id)
                 || entry.accepted_turn.is_some()
                 || input.activation != Activation::Wake
-                || wait.is_some_and(|wait| !wait.accepts(input))
+                || wait.as_ref().is_some_and(|wait| !wait.accepts(entry))
             {
                 return None;
             }

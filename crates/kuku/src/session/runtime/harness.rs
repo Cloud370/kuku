@@ -482,6 +482,7 @@ mod tests {
                     Record::QuestionWaiting {
                         address: "main".into(),
                         turn,
+                        deferred: Default::default(),
                     },
                 )
                 .unwrap();

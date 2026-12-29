@@ -9,7 +9,7 @@ async fn wait_for_input(session: &Session, receipt: &Receipt) -> InputOutcome {
 }
 
 #[derive(Debug)]
-struct DeferListing;
+pub(super) struct DeferListing;
 
 impl ToolAuthorizer for DeferListing {
     fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
@@ -19,6 +19,50 @@ impl ToolAuthorizer for DeferListing {
             AuthorizationDecision::Allow
         })
     }
+}
+
+#[tokio::test]
+async fn a_background_completion_does_not_promote_or_cancel_an_unrelated_script() {
+    let server = MockServer::start_async().await;
+    let route = "/background-during-script";
+    let fixture = Fixture::new(&server, route, 20_000);
+    let second = format!("foreground-{GATE_FILE}");
+    fs::write(
+        fixture.workspace.join(&second),
+        GATE_SCRIPT
+            .replace("attempts.txt", "foreground.txt")
+            .replace("release.txt", "resume.txt"),
+    )
+    .unwrap();
+    let mut script = script_args(false);
+    script["code"] = json!(script["code"].as_str().unwrap().replace(GATE_FILE, &second));
+    let calls = [
+        tool_call("detached", "run_command", command_args(true)),
+        tool_call(CALL, "run_js", script),
+    ];
+    let (_start, finish) = batch_fixture(&server, route, &calls, Duration::ZERO).await;
+    let session = fixture.open().await;
+    let mut observer = session.observe(0);
+    submit(&session);
+    wait_until(|| fixture.workspace.join("foreground.txt").is_file()).await;
+    fixture.release();
+    wait_until(|| session.agent(AGENT).unwrap().pending_inputs == 1).await;
+    fs::write(fixture.workspace.join("resume.txt"), []).unwrap();
+    let (_, result) = first_result(&mut observer).await;
+    assert_eq!(result["kind"], "workspace_script_result", "{result}");
+    assert_eq!(result["value"]["parsed"]["checks"], 2);
+    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    assert_eq!(session.jobs(Some(AGENT), None).unwrap().jobs.len(), 1);
+    finish.assert_hits_async(1).await;
+    let requests = wire_requests(route);
+    assert_eq!(
+        requests[1]["messages"]
+            .to_string()
+            .matches("Job job-1 ")
+            .count(),
+        1
+    );
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

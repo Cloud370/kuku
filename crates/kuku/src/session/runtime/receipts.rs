@@ -100,7 +100,7 @@ impl Session {
                 }
                 return Ok(Some(ForegroundWait::Wake(receipt.clone())));
             }
-            match &agent.waiting_for {
+            match agent.waiting_for.as_ref().map(|wait| &wait.reason) {
                 Some(InputWait::Delegation(request)) => {
                     let Some(target) = snapshot.pending_delegations.get(request) else {
                         return Ok(None);

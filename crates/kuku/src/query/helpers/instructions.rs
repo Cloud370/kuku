@@ -41,7 +41,7 @@ pub(in crate::query) struct InstructionReader {
     workspace: PathBuf,
     session_id: String,
     agent: String,
-    source: crate::InputSource,
+    sources: Arc<[crate::InputSource]>,
     authorizer: Arc<dyn ToolAuthorizer>,
 }
 
@@ -51,7 +51,7 @@ impl InstructionReader {
             workspace: pending.workspace.clone(),
             session_id: pending.session_id.clone(),
             agent: pending.conversation.as_str().to_owned(),
-            source: pending.input_source.clone(),
+            sources: pending.input_sources.clone(),
             authorizer: pending.session.inner.options.authorizer.clone(),
         }
     }
@@ -140,7 +140,7 @@ impl InstructionReader {
         let action = ToolAuthorization {
             session_id: self.session_id.clone(),
             agent: self.agent.clone(),
-            source: self.source.clone(),
+            sources: self.sources.clone(),
             tool_call_id: format!("instruction-{}", uuid::Uuid::new_v4().simple()),
             tool: READ_FILE.clone(),
             binding: None,
@@ -178,7 +178,7 @@ mod tests {
             workspace: workspace.canonicalize().unwrap(),
             session_id: "session".into(),
             agent: "worker".into(),
-            source: crate::InputSource::User,
+            sources: Arc::from([crate::InputSource::User]),
             authorizer: Arc::new(TrustedLocal),
         }
     }
@@ -226,7 +226,7 @@ mod tests {
                 },
             )
             .unwrap();
-        setup.input_source = crate::InputSource::External("trigger".into());
+        setup.input_sources = Arc::from([crate::InputSource::External("trigger".into())]);
         let (_stop, cancel) = tokio::sync::watch::channel(None);
         let pending = setup
             .start_turn(execution, turn, &cancel)
@@ -244,7 +244,7 @@ mod tests {
         let action = &actions[0];
         assert_eq!(action.session_id, session.id());
         assert_eq!(action.agent, "main");
-        assert_eq!(action.source, pending.input_source);
+        assert_eq!(action.sources, pending.input_sources);
         assert_eq!(action.workspace, root);
         assert_eq!(action.tool.name, "read_file");
         assert_eq!(

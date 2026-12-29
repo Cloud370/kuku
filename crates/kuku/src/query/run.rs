@@ -26,6 +26,14 @@ pub(crate) enum WorkerExit {
     Cancelled,
 }
 
+/// A top-level approval releases the worker, but the same submitted batch
+/// continues on reply. Keep its wait signals separate from the approval grant.
+#[derive(Debug, Default)]
+pub(crate) struct PausedJobWaits {
+    feedback_before_wait: bool,
+    controls: Option<super::batch::JobControls>,
+}
+
 #[derive(Debug)]
 pub(crate) enum DriveFailure {
     Execution(Error),
@@ -83,6 +91,19 @@ impl TurnState {
 }
 
 impl TurnWorker {
+    pub(crate) fn take_job_waits(&mut self) -> PausedJobWaits {
+        debug_assert!(self.batch.slots.is_empty());
+        PausedJobWaits {
+            feedback_before_wait: std::mem::take(&mut self.work.feedback_before_wait),
+            controls: self.batch.job_controls.take(),
+        }
+    }
+
+    pub(crate) fn restore_job_waits(&mut self, waits: PausedJobWaits) {
+        self.work.feedback_before_wait |= waits.feedback_before_wait;
+        self.batch.job_controls = waits.controls;
+    }
+
     pub(crate) async fn drive(&mut self) -> std::result::Result<WorkerExit, DriveFailure> {
         let mut cancel = self.work.stop.clone();
         let outcome = loop {
@@ -166,6 +187,7 @@ impl TurnWorker {
             StepOutcome::Batch(queue) => {
                 debug_assert!(self.batch.slots.is_empty() && self.batch.queue.is_empty());
                 self.batch.queue = queue;
+                self.batch.job_controls = None;
                 self.phase = WorkerPhase::Ready;
             }
             StepOutcome::Ready => self.phase = WorkerPhase::Ready,

@@ -294,7 +294,7 @@ impl Session {
     }
 }
 
-pub(super) fn require_image_input(
+pub(crate) fn require_image_input(
     resolved: &crate::provider::types::ResolvedProvider,
     builtin_adapter: bool,
 ) -> Result<()> {

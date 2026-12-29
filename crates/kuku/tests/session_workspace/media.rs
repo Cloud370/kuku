@@ -487,6 +487,79 @@ fn tool_response(calls: &[(&str, &str)]) -> String {
     stream
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_enabling_images_cannot_strip_an_attachment_on_a_frozen_text_route() {
+    let server = MockServer::start_async().await;
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let first = server.mock_async(|when, then| {
+        when.method(POST).path(CHAT_ENDPOINT).matches(|req| {
+            !body(req)["messages"].as_array().unwrap().iter().any(|m| m["role"]=="tool")
+        });
+        then.status(200).body(common::openai_sse_response(json!({"choices":[{
+            "message":{"tool_calls":[{"id":"before","type":"function","function":{"name":"list_models","arguments":"{}"}}]},
+            "finish_reason":"tool_calls"
+        }]})));
+    }).await;
+    let later = server
+        .mock_async(|when, then| {
+            when.method(POST).path(CHAT_ENDPOINT);
+            then.status(200).body(chat_done());
+        })
+        .await;
+    let vision = chat_fixture(&server);
+    let mut text = vision.clone();
+    let caps = &mut text
+        .providers
+        .get_mut("openai")
+        .unwrap()
+        .options
+        .model_capabilities;
+    caps.insert("vision-fixture".into(), caps["text-fixture"].clone());
+    let routes = Arc::new(arc_swap::ArcSwap::from_pointee(text.clone()));
+    let mut options = SessionOptions::new(work.path(), data.path(), text);
+    options.model_config_updates = Some(routes.clone());
+    options.limits.retry_transient_provider_errors = false;
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    let image = session
+        .save_input_image("main", &STANDARD.decode(PNG).unwrap())
+        .await
+        .unwrap();
+    let pause = kuku::test_support::RuntimeBoundaryPause::install(session.events_path());
+    session
+        .send(Input::new("start", "main", "Check the model list"))
+        .unwrap();
+    pause.wait_until_reached();
+    routes.store(Arc::new(vision));
+    let sent = session.send(Input {
+        images: vec![image],
+        timing: kuku::InputTiming::NextStep,
+        ..Input::new("next", "main", "Describe this attachment")
+    });
+    pause.release();
+    sent.unwrap();
+    let snapshot = session.wait_for_agent("main").await.unwrap();
+    first.assert_hits_async(1).await;
+    assert_eq!(
+        snapshot.status,
+        AgentStatus::Interrupted,
+        "{:?}",
+        snapshot.last_error
+    );
+    assert!(
+        snapshot
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("cannot receive images")
+    );
+    later.assert_hits_async(0).await;
+    session.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn chat_completions_sends_attachments_and_preserves_image_tool_batches() {
     let server = MockServer::start_async().await;

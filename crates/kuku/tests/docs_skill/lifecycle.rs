@@ -469,6 +469,131 @@ async fn an_ineligible_queued_skill_does_not_interrupt_a_workspace_script() {
 }
 
 #[tokio::test]
+async fn queued_selections_share_the_first_request_and_keep_the_turn_catalog_after_a_wait() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let project = workspace.path().join(".fixture");
+    std::fs::create_dir(&project).unwrap();
+    let model = Model::new(
+        data.path(),
+        [
+            Reply::Call(
+                "ask",
+                "ask_user",
+                json!({"question":"Which zone?", "options":["local", "UTC"], "required":true}),
+            ),
+            Reply::Text,
+            Reply::Text,
+        ],
+    );
+    let mut settings = options(
+        workspace.path(),
+        data.path(),
+        model.clone(),
+        Arc::new(Gate::default()),
+    );
+    settings.message_activation = Activation::Enqueue;
+    settings.config.discovery.extra_project_paths = vec![project.clone()];
+    let session = Session::open(settings.clone()).await.unwrap();
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                tools: Some(vec!["ask_user".into(), "read_file".into()]),
+                ..AgentConfig::default()
+            },
+        )
+        .unwrap();
+    for (id, source, skill) in [
+        ("first-input", InputSource::User, None),
+        (
+            "deferred-input",
+            InputSource::Agent("peer".into()),
+            Some("added-later"),
+        ),
+        (
+            "selected-input",
+            InputSource::Host("host".into()),
+            Some(NAME),
+        ),
+        ("last-input", InputSource::User, None),
+    ] {
+        session
+            .send(Input {
+                activation: if id == "deferred-input" {
+                    Activation::Wake
+                } else {
+                    Activation::Enqueue
+                },
+                source,
+                bootstrap_skill: skill.map(str::to_owned),
+                ..Input::new(
+                    id,
+                    "main",
+                    if id == "deferred-input" {
+                        id.repeat(64)
+                    } else {
+                        id.to_owned()
+                    },
+                )
+            })
+            .unwrap();
+    }
+    session.advance("main").unwrap();
+    let waiting = settled(&session, AgentStatus::Waiting).await;
+    assert_eq!(waiting.pending_inputs, 1);
+    assert!(session.pending_wakes().is_empty());
+    assert!(matches!(
+        session.foreground_wait("main").unwrap(),
+        Some(kuku::ForegroundWait::Question { .. })
+    ));
+    assert!(!session.advance_needs_capacity("main").unwrap());
+    settings.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    let added = project.join("skills/added-later");
+    std::fs::create_dir_all(&added).unwrap();
+    std::fs::write(
+        added.join("SKILL.md"),
+        "---\nname: added-later\ndescription: Local fixture.\n---\nNew instructions.\n",
+    )
+    .unwrap();
+    // Even under a smaller limit, the selection missing from the frozen
+    // catalog must not prevent the answer from reaching the waiting Turn.
+    settings.limits.max_input_bytes = 512;
+    let reopened = Session::open(settings).await.unwrap();
+    assert!(reopened.pending_wakes().is_empty());
+    assert!(matches!(
+        reopened.foreground_wait("main").unwrap(),
+        Some(kuku::ForegroundWait::Question { .. })
+    ));
+    reopened
+        .reply_question("answer", "main", &waiting.questions[0].id, "UTC")
+        .unwrap();
+    let done = settled(&reopened, AgentStatus::Idle).await;
+    assert_eq!(done.turn, waiting.turn);
+    assert_eq!(done.pending_inputs, 1);
+    reopened
+        .withdraw_input("withdraw", "main", "deferred-input")
+        .unwrap();
+    reopened.close().await.unwrap();
+
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let first = requests[0].0["messages"].to_string();
+    assert!(first.contains(SKILL_BODY));
+    let directory = json!(model.skill_dir().canonicalize().unwrap()).to_string();
+    assert!(first.contains(directory.trim_matches('"')));
+    let offsets =
+        ["first-input", "selected-input", "last-input"].map(|text| first.find(text).unwrap());
+    assert!(offsets[0] < offsets[1] && offsets[1] < offsets[2]);
+    for (body, _) in requests.iter() {
+        assert!(!body["messages"].to_string().contains("deferred-input"));
+    }
+}
+
+#[tokio::test]
 async fn admitted_skill_body_survives_source_removal_and_a_new_turn_after_reopen() {
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();

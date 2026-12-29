@@ -31,6 +31,8 @@ pub enum StopSource {
     Agent,
     /// The embedding host stopped the work.
     Host,
+    /// A new message stopped the script at an action boundary.
+    NewInput,
     /// An execution deadline expired.
     Timeout,
     /// The Session shut down while the work was still active.
@@ -55,6 +57,7 @@ impl StopSource {
             Self::User => "user",
             Self::Agent => "agent",
             Self::Host => "host",
+            Self::NewInput => "new_input",
             Self::Timeout => "timeout",
             Self::SessionClosed => "session_closed",
             Self::Unknown => "unknown",

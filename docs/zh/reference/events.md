@@ -54,7 +54,7 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 | `runtime.compaction_started`、`runtime.compaction_finished`、`runtime.checkpoint_file_changes` | 压缩的触发原因和结果。成功时包含新上下文段 `segment`、摘要 `summary` 和压缩前后的输入 token 估算值。文件变更与该上下文段关联。压缩失败时查看 `continues_with_previous_context`。 |
 | `tool.call` | 调用提议，含 `tool`、原始 `args`、`request_id`、`index` 和 `tool_call_id`。 |
 | `runtime.tool_batch_submitted` | `origin`（`model` 或 `harness`）、`request_id`、按顺序排列的 `tool_call_ids`，以及从目标工具名映射到定义指纹的 `definitions`。未知工具的指纹为 `null`。 |
-| `runtime.tool_prepared` | 调用的最终参数 `args`、输入来源 `source` 和目标工作目录 `workspace`。MCP 调用还带有 `binding`。 |
+| `runtime.tool_prepared` | 调用的最终参数 `args`、按投递顺序计算的输入来源指纹 `source_fingerprint` 和目标工作目录 `workspace`。MCP 调用还带有 `binding`。 |
 | `permission.requested`、`permission.allow`、`permission.deny` | 与工具和调用 ID 对应的请求或决定。决定含 `source`，拒绝时还有 `reason`。 |
 | `runtime.tool_dispatched`、`tool.result` | 执行前的派发标记与[配对结果](tools.md#看懂工具结果)。Harness 拒绝整批时，每项调用都有一条 `blocked` 结果，`structured.kind` 为 `not_dispatched`，`structured.source` 为 `harness`。 |
 | `workspace.action` | `run_js` 内的操作。在 `tool_call_id` 内匹配 `action_id`，查看 `tool`、`target`、`status` 和 `facts`。 |

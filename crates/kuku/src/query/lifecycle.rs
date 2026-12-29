@@ -379,7 +379,10 @@ impl Call<'_> {
                 return Err(invalid());
             }
             Some(ToolPreparation {
-                source: serde_json::from_value(data["source"].clone()).map_err(|_| invalid())?,
+                source_fingerprint: data["source_fingerprint"]
+                    .as_str()
+                    .ok_or_else(invalid)?
+                    .to_owned(),
                 workspace: serde_json::from_value(data["workspace"].clone())
                     .map_err(|_| invalid())?,
                 args: data["args"].clone(),

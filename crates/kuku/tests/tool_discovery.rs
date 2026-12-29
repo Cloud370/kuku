@@ -248,7 +248,10 @@ fn discovered(body: &Value, id: &str, spec: &ToolSpec) -> String {
 
 fn assert_target(action: &ToolAuthorization, id: &str, spec: &ToolSpec, root: &std::path::Path) {
     assert_eq!(action.agent, "main");
-    assert_eq!(action.source, InputSource::External("triage".into()));
+    assert_eq!(
+        action.sources.as_ref(),
+        &[InputSource::External("triage".into())]
+    );
     assert_eq!(action.tool_call_id, id);
     assert_eq!(action.tool.name, spec.name);
     assert_eq!(action.tool.description, spec.description);

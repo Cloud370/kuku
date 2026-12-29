@@ -151,6 +151,7 @@ pub(super) struct JournalIndex {
 struct AgentFacts {
     turns: HashMap<u64, (bool, Option<u64>)>,
     messages: MessageIndex,
+    input_batch: u64,
     turn: Option<u64>,
     #[serde(with = "crate::event::checkpoint_map")]
     configurations: HashMap<RouteSelectors, u64>,
@@ -246,9 +247,10 @@ impl JournalIndex {
                 ..
             } => {
                 let preview = source.is_user().then(|| text.chars().take(160).collect());
-                self.agent(conversation)
+                let agent = self.agent(conversation);
+                agent
                     .messages
-                    .push(event.id, *turn, preview);
+                    .push(event.id, *turn, agent.input_batch, preview);
             }
             EventPayload::Unknown(value) => self.observe_runtime(event.id, value),
             _ => {}
@@ -315,9 +317,9 @@ impl JournalIndex {
         self.agents.get(address)?.turn
     }
 
-    pub(super) fn latest_visible_input(&self, address: &str) -> Option<u64> {
+    pub(super) fn latest_visible_batch(&self, address: &str) -> Option<Vec<u64>> {
         let messages = &self.agents.get(address)?.messages;
-        messages.latest_visible(&hidden_history(self.rewinds.iter(), address))
+        messages.latest_visible_batch(&hidden_history(self.rewinds.iter(), address))
     }
 
     pub(super) fn turn_terminal(&self, address: &str, turn: u64) -> (bool, Option<u64>) {
@@ -394,6 +396,11 @@ impl JournalIndex {
 
     fn observe_runtime(&mut self, id: u64, value: &serde_json::Value) {
         match value["kind"].as_str() {
+            Some("runtime.model_dispatched") => {
+                if let Some(address) = value["agent"].as_str() {
+                    self.agent(address).input_batch = id;
+                }
+            }
             Some("runtime.operation") => self.observe_operation(id, &value["record"]),
             Some("runtime.context_segment") => {
                 if let Some(address) = value["agent"].as_str() {
@@ -491,6 +498,12 @@ impl JournalIndex {
             // A new Turn takes the admission event ID. Steering reuses that Turn.
             "inputs_accepted" if record["turn"].is_null() => {
                 self.turn_owners.insert_mut(id, address.into());
+                // A retry inherits messages written by the previous Turn. Keep
+                // their batch open until dispatch. A wholly fresh Turn starts
+                // a new batch even when a Harness never contacted a model.
+                if record["input_ids"] == record["message_input_ids"] {
+                    self.agent(address).input_batch = id;
+                }
             }
             "message_rewind" | "history_jump" => {
                 let target = record["target_event_id"].as_u64();
@@ -665,10 +678,10 @@ mod tests {
         let saved = serde_json::to_value(&index).unwrap();
         assert_eq!(
             json!([
-                {"id":3,"turn":1,"preview":"First message"},
-                {"id":6,"turn":4,"preview":"Second message"},
-                {"id":8,"turn":4,"preview":null},
-                {"id":10,"turn":4,"preview":"Follow-up"}
+                {"id":3,"turn":1,"batch":1,"preview":"First message"},
+                {"id":6,"turn":4,"batch":4,"preview":"Second message"},
+                {"id":8,"turn":4,"batch":4,"preview":null},
+                {"id":10,"turn":4,"batch":4,"preview":"Follow-up"}
             ]),
             saved["agents"]["main"]["messages"]
         );
@@ -677,5 +690,20 @@ mod tests {
         assert_eq!("peer", history.turn_owners[&11]);
         assert_eq!("Follow-up", history.editable["main"][&4][1].text);
         assert!(restored.agents["main"].messages.contains(8));
+        assert_eq!(Some(vec![6, 8, 10]), restored.latest_visible_batch("main"));
+        index.observe_runtime(
+            12,
+            &json!({"kind":"runtime.model_dispatched", "agent":"main", "turn":4}),
+        );
+        admit_message(
+            &mut index,
+            13,
+            Some(4),
+            "Next step",
+            crate::InputSource::User,
+        );
+        let saved = serde_json::to_value(&index).unwrap();
+        let restored: JournalIndex = serde_json::from_value(saved).unwrap();
+        assert_eq!(Some(vec![14]), restored.latest_visible_batch("main"));
     }
 }

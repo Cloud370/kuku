@@ -25,6 +25,8 @@ Suppose you ask an Agent to fix a test, then add “Keep the public API unchange
 - Use `InputTiming::NextTurn` for a separate task. Later `NextStep` messages can join the current Turn ahead of it.
 - Withdraw a queued message by command ID. Once the Agent has admitted it, send a correction. Several messages admitted to one Turn share its outcome.
 
+Before the next request, kuku delivers the ready messages for that Agent together, in queue order. User input, messages from different Agents, replies and completed Jobs can share a request. Each keeps its sender and receipt. The host sees every source in that batch when it authorizes a tool. A follow-up from you cannot hide the origin of another request. A new assignment or an image gets its own delivery. If the batch reaches the input budget, the rest stays queued. kuku never waits for more results to fill a batch. Background results do not interrupt foreground commands or scripts.
+
 In the SDK, retry a lost acknowledgement with the same `command_id` and payload. Conflicting reuse fails. `Activation::Wake` wakes an eligible idle Agent. `Activation::Enqueue` leaves activation to the host. A running Agent can still accept queued input. Each Agent works on one Turn at a time. Different Agents can run concurrently.
 
 Targeted cancellation pauses the queue. Resume explicitly or send a new waking input from the user or host. Targeted interruption lets eligible queued work continue after cleanup. [Unconfirmed effects](permissions.md#recovery-and-side-effects) can block both paths.

@@ -3,7 +3,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use crate::session::runtime::JobControl;
+use crate::query::batch::JobControls;
+use crate::session::runtime::{JobControl, StepWait};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Error, Result, Session};
 
@@ -75,11 +76,11 @@ pub(in crate::query) async fn control(
     cancel: Arc<Notify>,
     control: JobControl,
     skills: Vec<String>,
-    feedback: bool,
+    batch: JobControls,
 ) -> ToolResultEnvelope {
     let result = async {
         let id = super::required(&args, "job_id")?;
-        if feedback {
+        if matches!(control, JobControl::Wait) && batch.snapshot_waits {
             let job = session.job(&owner, id)?;
             if job.status == crate::JobStatus::Running {
                 return Ok(wait_snapshot(json!({"job_id":id,"status":job.status,"elapsed_ms":job.elapsed_ms,"output_bytes":job.output_bytes})));
@@ -91,7 +92,7 @@ pub(in crate::query) async fn control(
                 biased;
                 _ = cancel.notified() => return Ok(ToolResultEnvelope::cancelled("Job wait cancelled")),
                 result = session.wait_job_observation(&owner, id) => result?,
-                input = session.wait_for_step_input(&owner, &skills, crate::session::runtime::StepWait::ExplicitJob(id)) => {
+                input = wait_input(&session, &owner, &skills, id, &batch) => {
                     let source = input?;
                     let observed = session.job(&owner, id)?;
                     return Ok(wait_yielded(serde_json::json!({"job_id":id,"status":observed.status,"elapsed_ms":observed.elapsed_ms}),
@@ -101,8 +102,13 @@ pub(in crate::query) async fn control(
         };
         let mut job = observation.snapshot;
         let missing = || Error::InvalidEventStream(format!("Job '{id}' has no completion receipt"));
-        let model_content = observation.model_content.ok_or_else(missing)?;
+        let delivery = observation.delivery.ok_or_else(missing)?;
         let result = job.result.as_mut().ok_or_else(missing)?;
+        // A sibling can miss this delivery if the worker commits our receipt
+        // first. Keep just its ID for this batch, never a previously read result.
+        if session.input_status(&owner, &delivery.command_id)? == crate::InputStatus::Queued {
+            batch.completed.send_replace(Some(job.id.clone()));
+        }
         let truncated = result.truncated;
         // This control consumes the automatic delivery. Keep its attachments,
         // without copying the returned value or the script's action history.
@@ -116,7 +122,7 @@ pub(in crate::query) async fn control(
             retained.insert("instruction_dirs".into(), json!(dirs));
         }
         result.structured = (!retained.is_empty()).then(|| retained.into());
-        let model_content = crate::context::replay::input_model_text(&model_content, &outputs);
+        let model_content = crate::context::replay::input_model_text(&delivery.text, &outputs);
         job.command = None;
         let mut value = serde_json::to_value(&job)?;
         value["kind"] = json!(control.result_kind());
@@ -127,6 +133,24 @@ pub(in crate::query) async fn control(
     result.unwrap_or_else(|err: Error| {
         ToolResultEnvelope::error("Job operation failed", err.to_string())
     })
+}
+
+async fn wait_input(
+    session: &Session,
+    owner: &str,
+    skills: &[String],
+    id: &str,
+    batch: &JobControls,
+) -> Result<crate::InputSource> {
+    let mut completed = batch.completed.subscribe();
+    tokio::select! {
+        biased;
+        input = session.wait_for_step_input(owner, skills, StepWait::ExplicitJob(id)) => input,
+        other = completed.wait_for(|job| job.as_deref().is_some_and(|other| other != id)) => {
+            let job = other.expect("the batch owns the sender");
+            Ok(crate::InputSource::Job(job.as_ref().expect("other Job completed").clone()))
+        }
+    }
 }
 
 fn wait_snapshot(target: Value) -> ToolResultEnvelope {

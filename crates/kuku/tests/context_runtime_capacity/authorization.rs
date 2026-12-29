@@ -11,8 +11,8 @@ struct UserOnlyRules(Mutex<Vec<InputSource>>);
 impl ToolAuthorizer for UserOnlyRules {
     fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
         if action.tool.name == "read_file" && action.args["path"] == "AGENTS.md" {
-            self.0.lock().unwrap().push(action.source.clone());
-            if !action.source.is_user() {
+            self.0.lock().unwrap().extend_from_slice(&action.sources);
+            if !action.sources.iter().all(InputSource::is_user) {
                 return Ok(AuthorizationDecision::Deny);
             }
         }
@@ -38,15 +38,20 @@ impl Harness for DelegateOnce {
 
 #[tokio::test]
 async fn manual_compaction_authorizes_as_the_visible_delegation_after_rewind() {
-    check_compaction_source(AgentStatus::Idle).await;
+    check_compaction_source(AgentStatus::Idle, false).await;
 }
 
 #[tokio::test]
 async fn manual_compaction_authorizes_as_the_interrupted_external_input() {
-    check_compaction_source(AgentStatus::Interrupted).await;
+    check_compaction_source(AgentStatus::Interrupted, false).await;
 }
 
-async fn check_compaction_source(status: AgentStatus) {
+#[tokio::test]
+async fn manual_compaction_preserves_all_origins_in_the_last_visible_batch() {
+    check_compaction_source(AgentStatus::Interrupted, true).await;
+}
+
+async fn check_compaction_source(status: AgentStatus, mixed: bool) {
     const PRIVATE: &str = "RULE_FOR_INTERACTIVE_USERS_ONLY";
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
@@ -98,7 +103,7 @@ async fn check_compaction_source(status: AgentStatus) {
             .rewind_message("undo", "main", messages[0].id, "Discard me.", false)
             .unwrap();
         ordinary.delete_async().await;
-        delegated
+        vec![delegated]
     } else {
         ordinary.delete_async().await;
         let failure = server
@@ -112,14 +117,26 @@ async fn check_compaction_source(status: AgentStatus) {
         let source = InputSource::External("inbox".into());
         session
             .send(Input {
+                activation: Activation::Enqueue,
                 source: source.clone(),
                 ..Input::new("external", "main", "External review")
             })
             .unwrap();
+        let mut expected = vec![source];
+        if mixed {
+            session
+                .send(Input {
+                    activation: Activation::Enqueue,
+                    ..Input::new("user", "main", "Please also check this.")
+                })
+                .unwrap();
+            expected.push(InputSource::User);
+        }
+        session.advance("main").unwrap();
         assert_eq!(status, session.wait_for_agent("main").await.unwrap().status);
         failure.assert_hits_async(1).await;
         failure.delete_async().await;
-        source
+        expected
     };
     config.session_id = Some(session.id().into());
     session.close().await.unwrap();
@@ -141,7 +158,7 @@ async fn check_compaction_source(status: AgentStatus) {
     let state = reopened.wait_for_agent("main").await.unwrap();
     assert_eq!(status, state.status);
     assert_eq!(None, state.last_error);
-    assert_eq!(*policy.0.lock().unwrap(), [expected]);
+    assert_eq!(*policy.0.lock().unwrap(), expected);
     summary.assert_hits_async(1).await;
     summary.delete_async().await;
     let events = EventStore::replay(reopened.events_path()).unwrap();

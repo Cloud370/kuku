@@ -728,6 +728,103 @@ fn wire_requests(route: &str) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn failed_script_reports_its_source_and_console_handle_without_inlining_logs() {
+    let server = MockServer::start_async().await;
+    let route = "/failed-script-console";
+    let fixture = Fixture::new(&server, route, 10_000);
+    let code = "console.log('private log');\nconst file = await tools.read_file({path:'stderr.txt'});\nreturn file.json();";
+    let (_start, finish) = model_fixture(&server, route, "run_js", json!({"code":code})).await;
+    let session = fixture.open().await;
+    let mut observer = session.observe(0);
+    submit(&session);
+    let result = committed(&mut observer, |event| {
+        matches!(event, EventPayload::ToolResult { .. })
+    })
+    .await;
+    let EventPayload::ToolResult {
+        status, structured, ..
+    } = result.payload
+    else {
+        unreachable!()
+    };
+    assert_eq!(status, "error");
+    let facts = structured.unwrap();
+    let id = facts["console_output_ref"]["id"].as_str().unwrap();
+    let output = session.read_output(id, &OutputRead::default()).unwrap();
+    assert!(output.segments[0].text.contains("private log"));
+    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    session.close().await.unwrap();
+    finish.assert_hits_async(1).await;
+    let requests = wire_requests(route);
+    let response = &requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap()["content"];
+    let text = response.as_str().unwrap();
+    assert!(
+        text.contains("Invalid JSON in stderr.txt") && text.contains("line 3"),
+        "{text}"
+    );
+    assert!(text.contains("read_output") && text.contains(id), "{text}");
+    assert!(!text.contains("private log"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn queued_jobs_peers_and_user_reach_the_model_in_one_request() {
+    let server = MockServer::start_async().await;
+    let route = "/queued-feedback";
+    let mut fixture = Fixture::new(&server, route, 20_000);
+    fixture.options.background_activation = kuku::Activation::Enqueue;
+    let calls = ["gated-a", "gated-b"].map(|id| tool_call(id, "run_command", command_args(true)));
+    let (_start, finish) = batch_fixture(&server, route, &calls, Duration::ZERO).await;
+    let session = fixture.open().await;
+    submit(&session);
+    wait_until(|| {
+        let agent = session.agent(AGENT).unwrap();
+        agent.usage.model_requests == 2 && agent.status == AgentStatus::Idle
+    })
+    .await;
+    fixture.release();
+    wait_until(|| session.agent(AGENT).unwrap().pending_inputs == 2).await;
+    for peer in ["alice", "bob"] {
+        session
+            .send(Input {
+                source: kuku::InputSource::Agent(peer.into()),
+                activation: kuku::Activation::Enqueue,
+                ..Input::new(peer, AGENT, format!("ready from {peer}"))
+            })
+            .unwrap();
+    }
+    session
+        .send(Input::new("user", AGENT, "Review all together"))
+        .unwrap();
+    wait_until(|| session.agent(AGENT).unwrap().status == AgentStatus::Idle).await;
+    let agent = session.agent(AGENT).unwrap();
+    assert_eq!(agent.pending_inputs, 0);
+    assert_eq!(agent.usage.model_requests, 3);
+    session.close().await.unwrap();
+    finish.assert_hits_async(2).await;
+    let requests = wire_requests(route);
+    let before = requests[1]["messages"].as_array().unwrap();
+    let after = requests[2]["messages"].as_array().unwrap();
+    assert!(after.starts_with(before));
+    let added = json!(&after[before.len()..]).to_string();
+    for marker in [
+        "Job job-1 ",
+        "Job job-2 ",
+        "ready from alice",
+        "ready from bob",
+        "Review all together",
+    ] {
+        assert_eq!(added.matches(marker).count(), 1, "{marker} in {added}");
+    }
+    assert!(added.find("ready from alice") < added.find("ready from bob"));
+    assert!(added.find("ready from bob") < added.find("Review all together"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn background_script_rules_arrive_with_the_job_once_even_on_partial_failure() {
     let server = MockServer::start_async().await;
     let route = "/delivered-script-rule";
@@ -1406,6 +1503,96 @@ impl ToolAuthorizer for DeferredWrite {
     }
 }
 
+#[tokio::test]
+async fn interrupted_script_job_keeps_command_evidence_without_file_writes() {
+    let server = MockServer::start_async().await;
+    let route = "/interrupted-script-command";
+    let mut fixture = Fixture::new(&server, route, 20_000);
+    fixture.options.authorizer = Arc::new(DeferredWrite);
+    let command = command_args(false);
+    let code = format!(
+        r#"await tools.run_command({command});
+        await tools.write_file({{path:"guarded.txt",content:"pending"}});"#
+    );
+    let (_start, _finish) = model_fixture(
+        &server,
+        route,
+        "run_js",
+        json!({"code":code,"background":true}),
+    )
+    .await;
+    let session = fixture.open().await;
+    submit(&session);
+    wait_until(|| {
+        let agent = session.agent(AGENT).unwrap();
+        agent.usage.model_requests == 2 && agent.status == AgentStatus::Idle
+    })
+    .await;
+    fixture.release();
+    wait_until(|| !session.pending_approvals().is_empty()).await;
+    let id = session.pending_approvals().pop().unwrap().job_id.unwrap();
+
+    // Reopen just the journal as it stood before the approval or Job could settle.
+    let destination = tempfile::tempdir().unwrap();
+    let mut options = fixture.options.clone();
+    options.data_dir = destination.path().to_owned();
+    options.session_id = Some(session.id().to_owned());
+    let journal =
+        kuku::session::session_events_path(&options.data_dir, &fixture.workspace, session.id())
+            .unwrap();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::copy(session.events_path(), &journal).unwrap();
+    session.close().await.unwrap();
+
+    let restored = Session::open(options).await.unwrap();
+    let job = restored.job(AGENT, &id).unwrap();
+    assert_eq!(job.status, JobStatus::Interrupted);
+    let result = job.result.unwrap();
+    assert_eq!(result.stop_source, Some(kuku::StopSource::Unknown));
+    assert!(result.cleanup_incomplete);
+    let facts = result.structured.unwrap();
+    assert!(facts.get("instruction_dirs").is_none());
+    let script = WorkspaceScriptFacts::from_structured(&facts).unwrap();
+    assert!(script.cleanup_incomplete);
+    let [action] = script.actions.as_slice() else {
+        panic!("expected one command receipt: {script:?}");
+    };
+    assert_eq!(action.tool, WorkspaceScriptOperation::RunCommand);
+    assert_eq!(action.result["exit_code"], 7);
+    assert!(action.result["output_ref"]["id"].is_string());
+    assert_eq!(
+        restored.agent(AGENT).unwrap().job_needing_review(),
+        Some(id.as_str())
+    );
+    let delivery = assert_one_completion(&restored, &id);
+    let row: Value = delivery
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .expect("the interrupted Job should report its observed command");
+    assert_eq!(row["action"], "action_1");
+    assert_eq!(row["exit_code"], 7);
+    assert_eq!(row["output_ref"], action.result["output_ref"]);
+    assert!(!delivery.contains("read_output("));
+    restored.review_job_cleanup("review", AGENT, &id).unwrap();
+    wait_until(|| {
+        let agent = restored.agent(AGENT).unwrap();
+        agent.usage.model_requests == 3 && agent.status == AgentStatus::Idle
+    })
+    .await;
+    let wire = wire_requests(route);
+    assert_eq!(wire.len(), 3);
+    let messages = wire[2]["messages"].as_array().unwrap();
+    let delivered = messages
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .filter(|text| text.starts_with("<kuku_job_result id="))
+        .collect::<Vec<_>>();
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].contains(&delivery));
+    assert!(!fixture.workspace.join("guarded.txt").exists());
+    restored.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn interrupted_script_job_delivers_confirmed_write_rules_once_after_cleanup_review() {
     let server = MockServer::start_async().await;
@@ -1637,9 +1824,13 @@ await tools.write_file({{path:"later.txt",content:"resumed"}});
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn steering_during_the_foreground_window_returns_the_running_command_or_script() {
     let server = MockServer::start_async().await;
+    let command = command_args(false);
+    let code = format!(
+        r#"await tools.run_command({command}); return await tools.stat_file({{path:"stdout.txt"}});"#
+    );
     for (route, tool, args) in [
         ("/early-steer-command", "run_command", command_args(false)),
-        ("/early-steer-script", "run_js", script_args(false)),
+        ("/early-steer-script", "run_js", json!({"code": code})),
     ] {
         let fixture = Fixture::new(&server, route, 60_000);
         let (_start, reply) = model_fixture(&server, route, tool, args).await;
@@ -1661,7 +1852,14 @@ async fn steering_during_the_foreground_window_returns_the_running_command_or_sc
         assert!(messages.to_string().contains("latest_user_input_age_ms"));
         assert!(messages.to_string().contains(STEERING));
         fixture.release();
-        session.wait_job(AGENT, "job-1").await.unwrap();
+        let completed = session.wait_job(AGENT, "job-1").await.unwrap();
+        let result = completed.result.unwrap();
+        if tool == "run_js" {
+            assert_eq!(completed.status, JobStatus::Cancelled, "{result:?}");
+            assert_eq!(result.stop_source, Some(kuku::StopSource::NewInput));
+        } else {
+            assert_eq!(result.stop_source, None);
+        }
         fixture.assert_launch();
         session.close().await.unwrap();
     }

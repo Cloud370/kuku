@@ -26,8 +26,9 @@ pub struct ToolAuthorization {
     pub session_id: String,
     /// Acting agent address.
     pub agent: String,
-    /// Trusted origin of the accepted work.
-    pub source: InputSource,
+    /// Trusted sources in delivery order for the latest input batch.
+    /// Check the entire batch when applying an origin-based policy.
+    pub sources: std::sync::Arc<[InputSource]>,
     /// Stable identity of this exact tool invocation.
     pub tool_call_id: String,
     /// Actual tool definition bound to the prepared step.

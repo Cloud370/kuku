@@ -2,7 +2,6 @@ mod console;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
@@ -25,8 +24,7 @@ use super::job_slots::{ForegroundJob, JobExecution};
 use super::runtime_tools::{self, ActionContext, authorize_prepared, output};
 use super::slots::{self, WorkspaceIo};
 use super::types::{
-    ExecSlot, PermissionRequest, QueuedToolCall, SlotEvent, ToolKind, ToolPreparation, TurnState,
-    WorkspaceAccess,
+    ExecSlot, PermissionRequest, QueuedToolCall, SlotEvent, ToolKind, TurnState, WorkspaceAccess,
 };
 
 pub(super) fn spawn(
@@ -74,7 +72,7 @@ pub(super) fn spawn(
             io_limits: pending.session.inner.options.limits.workspace_io,
         },
         home: pending.kuku_home.clone(),
-        source: pending.input_source.clone(),
+        sources: pending.input_sources.clone(),
         methods: selected_methods(pending),
         registry: pending.resolved.registry.clone(),
     });
@@ -94,7 +92,11 @@ pub(super) fn spawn(
                         let mut outcome =
                             run_js::execute(code, host.clone(), worker, host_capacity, script_stop)
                                 .await;
-                        host.console.finish(&mut outcome).await;
+                        let can_read = host
+                            .methods
+                            .iter()
+                            .any(|method| method.name == "read_output");
+                        host.console.finish(&mut outcome, can_read).await;
                         outcome
                     })
                     .await;
@@ -149,7 +151,7 @@ struct WorkspaceHost {
     methods: Vec<ToolDefinition>,
     registry: Arc<[ToolDefinition]>,
     home: PathBuf,
-    source: crate::InputSource,
+    sources: Arc<[crate::InputSource]>,
 }
 
 impl ScriptHost for WorkspaceHost {
@@ -219,7 +221,7 @@ impl WorkspaceHost {
         if self.actions.session.script_can_dispatch(&self.owner)? {
             return Ok(true);
         }
-        if self.owner.steered.load(Ordering::Acquire) {
+        if self.owner.stop.get() == Some(&crate::StopSource::NewInput) {
             execution.stop_for_new_input();
         } else {
             execution.stop();
@@ -290,12 +292,15 @@ impl WorkspaceHost {
             Err(result) => return Ok(result),
         };
         let target = action_target(&call.op, &args)?;
-        let action = ToolPreparation {
-            source: self.source.clone(),
-            args,
+        let action = runtime_tools::tool_authorization(
+            session,
+            &self.actions.agent,
+            id,
+            definition,
+            self.sources.clone(),
             workspace,
-        }
-        .into_authorization(session, &self.actions.agent, id, definition);
+            args,
+        );
         let receipt = ScriptReceipt {
             id: action.tool_call_id.clone(),
             definition,
@@ -540,7 +545,7 @@ impl WorkspaceHost {
         {
             Ok(true) => {}
             Ok(false) => {
-                if self.owner.steered.load(Ordering::Acquire) {
+                if self.owner.stop.get() == Some(&crate::StopSource::NewInput) {
                     execution.stop_for_new_input();
                 }
                 return Ok(ToolResultEnvelope::cancelled(

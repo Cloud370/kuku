@@ -723,8 +723,8 @@ impl EventStore {
         Self::with_index(path, |facts, _| Ok(facts.latest_agent_turn(address)))
     }
 
-    pub(crate) fn latest_visible_input(path: &Path, address: &str) -> Result<Option<u64>> {
-        Self::with_index(path, |facts, _| Ok(facts.latest_visible_input(address)))
+    pub(crate) fn latest_visible_batch(path: &Path, address: &str) -> Result<Option<Vec<u64>>> {
+        Self::with_index(path, |facts, _| Ok(facts.latest_visible_batch(address)))
     }
 
     pub(crate) fn history_marks(path: &Path, include_owners: bool) -> Result<HistoryMarks> {

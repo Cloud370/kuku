@@ -526,6 +526,7 @@ fn reduce_model_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
     }
     let Some(
         kind @ ("runtime.step_prepared"
+        | "runtime.model_dispatched"
         | "runtime.compaction_started"
         | "runtime.compaction_finished"
         | "runtime.model_retry"
@@ -574,6 +575,10 @@ fn reduce_model_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
         _ => {}
     }
     if agent.snapshot.turn != Some(turn) {
+        return Ok(());
+    }
+    if kind == "runtime.model_dispatched" {
+        agent.mark_inputs_sent(event.id);
         return Ok(());
     }
     let ledger = &mut agent.model_usage;

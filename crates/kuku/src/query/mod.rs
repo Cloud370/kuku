@@ -25,7 +25,7 @@ pub(crate) use runtime_tools::{
 
 pub(crate) use budget::ModelBudget;
 pub(crate) use lifecycle::{last_completed_batch, validate_submission};
-pub(crate) use run::{DriveFailure, WorkerExit};
+pub(crate) use run::{DriveFailure, PausedJobWaits, WorkerExit};
 pub use types::{
     ModelPhase, PermissionRequest, ToolEvent, ToolIoPhase, ToolKind, ToolSummary, TurnOutput,
     UiEvent,

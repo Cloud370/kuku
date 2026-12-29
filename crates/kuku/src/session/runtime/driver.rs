@@ -10,7 +10,8 @@ use super::record::{AgentState, Record, State, timestamp};
 use super::turns::TurnProgress;
 use super::usage::UnfinishedSummary;
 use super::{
-    Activation, AgentStatus, Input, InputSource, InputStatus, Receipt, Session, Worker, ensure_open,
+    Activation, AgentStatus, Input, InputSource, InputStatus, Receipt, RuntimeLimits, Session,
+    Worker, ensure_open,
 };
 
 pub(super) enum Trigger<'a> {
@@ -26,12 +27,11 @@ pub(super) enum Work {
 }
 
 impl AgentState {
-    fn queued_wake(&self, receipt: &Receipt) -> Option<&Input> {
+    fn queued_wake(&self, receipt: &Receipt) -> Option<&super::record::QueuedDelivery> {
         self.inbox
             .iter()
             .rev()
             .find(|entry| entry.receipt == *receipt && entry.input.activation == Activation::Wake)
-            .map(|entry| &entry.input)
     }
 
     pub(super) fn resumes_on_delivery(&self, receipt: &Receipt, new_input: bool) -> bool {
@@ -41,29 +41,30 @@ impl AgentState {
             && !self.snapshot.resume_blocked
             && self.snapshot.job_needing_review().is_none()
             && self.stopped_at.is_none_or(|stop| receipt.event_id > stop)
-            && self.queued_wake(receipt).is_some_and(|input| {
-                matches!(input.source, InputSource::User | InputSource::Host(_))
+            && self.queued_wake(receipt).is_some_and(|entry| {
+                matches!(entry.input.source, InputSource::User | InputSource::Host(_))
             })
     }
 
-    fn ready(&self, state: &State, trigger: Trigger<'_>) -> bool {
+    fn ready(&self, state: &State, trigger: Trigger<'_>, limits: &RuntimeLimits) -> bool {
         match (self.snapshot.status, trigger) {
             (AgentStatus::Stopped | AgentStatus::Interrupted, _) => false,
             (AgentStatus::Waiting, trigger) => {
                 let Some(wait) = &self.waiting_for else {
                     return false;
                 };
+                let wait = wait.admission(self, limits);
                 // A delivery can only wake its own wait. Another queued reply
                 // may still be waiting for the host to reserve capacity.
                 self.snapshot.permission.is_none()
                     && match trigger {
                         Trigger::Delivery(receipt) => self
                             .queued_wake(receipt)
-                            .is_some_and(|input| wait.accepts(input)),
+                            .is_some_and(|entry| wait.accepts(entry)),
                         Trigger::Released | Trigger::Advance => self.inbox.iter().any(|entry| {
                             (matches!(trigger, Trigger::Advance)
                                 || entry.input.activation == Activation::Wake)
-                                && wait.accepts(&entry.input)
+                                && wait.accepts(entry)
                         }),
                     }
             }
@@ -106,7 +107,7 @@ impl Session {
                 || self.ready_to_start(&state, agent, Trigger::Delivery(receipt)))
             && agent
                 .queued_wake(receipt)
-                .is_some_and(|input| self.wakes_inline(input));
+                .is_some_and(|entry| self.wakes_inline(&entry.input));
         // The receipt is already durable. A blocked queue needs no execution slot.
         Ok(ready
             && agent
@@ -129,7 +130,7 @@ impl Session {
                 AgentStatus::Interrupted | AgentStatus::Stopped => {
                     !agent.inbox.is_empty() || agent.continuing_turn()
                 }
-                _ => agent.ready(state, Trigger::Advance),
+                _ => agent.ready(state, Trigger::Advance, &self.inner.options.limits),
             };
         if ready && agent.snapshot.job_needing_review().is_none() {
             self.check_next_input(state, agent)?;
@@ -155,7 +156,7 @@ impl Session {
                     .options
                     .harnesses
                     .contains_key(&agent.snapshot.address))
-            && agent.ready(state, trigger)
+            && agent.ready(state, trigger, &self.inner.options.limits)
     }
 
     pub(super) fn start_ready(
@@ -243,8 +244,9 @@ impl Session {
             let turn = work.turn;
             let reply = work.reply.take();
             let mut setup = self.turn_setup(address, work.config)?;
-            setup.input_source = work.source;
+            setup.input_sources = work.sources;
             setup.input_skills = work.skills;
+            setup.feedback_before_wait = work.feedback_before_wait;
             if !setup.selection.no_skills {
                 setup
                     .input_skills
@@ -269,6 +271,11 @@ impl Session {
                 return settle_cancelled();
             }
             if let Some((request_id, allow)) = reply {
+                let waits = {
+                    let mut state = self.inner.state.lock().unwrap();
+                    std::mem::take(&mut state.agent_mut(address)?.paused_job_waits)
+                };
+                run.restore_job_waits(waits);
                 if let Err(error) = run.reply_permission(&request_id, allow).await {
                     run.cleanup(crate::StopSource::Unknown)
                         .await
@@ -284,7 +291,8 @@ impl Session {
                     return Ok(());
                 }
                 Ok(WorkerExit::Permission(request)) => {
-                    let pause = self.wait_for_permission(address, epoch, request);
+                    let pause =
+                        self.wait_for_permission(address, epoch, request, run.take_job_waits());
                     if matches!(pause, Ok(true)) {
                         return Ok(());
                     }
@@ -374,6 +382,7 @@ impl Session {
         address: &str,
         epoch: u64,
         request: crate::query::PermissionRequest,
+        waits: crate::query::PausedJobWaits,
     ) -> Result<bool> {
         let mut state = self.inner.state.lock().unwrap();
         let agent = state.agent(address)?;
@@ -390,7 +399,9 @@ impl Session {
                 request,
             },
         )?;
-        state.agent_mut(address)?.active_epoch = None;
+        let agent = state.agent_mut(address)?;
+        agent.paused_job_waits = waits;
+        agent.active_epoch = None;
         Ok(true)
     }
 
@@ -410,8 +421,9 @@ impl Session {
             selection,
             config,
             resolved,
-            input_source: InputSource::User,
+            input_sources: Arc::from([InputSource::User]),
             input_skills: Vec::new(),
+            feedback_before_wait: false,
             resume_turn: false,
             resume_input_turn: None,
         })

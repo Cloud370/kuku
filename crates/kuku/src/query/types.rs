@@ -19,8 +19,9 @@ pub(crate) struct TurnSetup {
     pub(crate) config: Arc<Config>,
     pub(crate) selection: crate::AgentConfig,
     pub(crate) resolved: ResolvedRuntime,
-    pub(crate) input_source: crate::InputSource,
+    pub(crate) input_sources: Arc<[crate::InputSource]>,
     pub(crate) input_skills: Vec<String>,
+    pub(crate) feedback_before_wait: bool,
     pub(crate) resume_turn: bool,
     pub(crate) resume_input_turn: Option<u64>,
 }
@@ -266,7 +267,8 @@ pub(super) struct TurnState {
     pub(super) session: crate::Session,
     pub(super) execution: u64,
     pub(super) selection: crate::AgentConfig,
-    pub(super) input_source: crate::InputSource,
+    pub(super) input_sources: Arc<[crate::InputSource]>,
+    pub(super) source_fingerprint: std::sync::OnceLock<String>,
     pub(super) input_skills: Vec<String>,
     pub(super) resume_input_turn: Option<u64>,
     pub(super) events_path: PathBuf,
@@ -281,7 +283,7 @@ pub(super) struct TurnState {
     pub(super) skill_registry: Option<crate::skill::registry::SkillRegistry>,
     pub(super) skill_catalog_id: Option<String>,
     pub(super) bundled_skill_verified: bool,
-    /// Offer a status snapshot on the first silent wait after user or host steering.
+    /// Offer snapshots for the first silent batch of waits after user or host steering.
     pub(super) feedback_before_wait: bool,
     pub(super) stop: tokio::sync::watch::Receiver<Option<crate::StopSource>>,
     pub(super) model_request_count: u64,
@@ -302,11 +304,9 @@ pub(super) struct FailedCompaction {
 
 impl TurnState {
     pub(super) fn admitted(&mut self, input: crate::session::runtime::Admission) {
-        self.feedback_before_wait |= matches!(
-            input.source,
-            crate::InputSource::User | crate::InputSource::Host(_)
-        );
-        self.input_source = input.source;
+        self.feedback_before_wait |= input.has_feedback;
+        self.input_sources = input.sources;
+        self.source_fingerprint.take();
         for name in input.skills {
             if !self.input_skills.contains(&name) {
                 self.input_skills.push(name);
@@ -316,7 +316,7 @@ impl TurnState {
 
     pub(super) async fn verify_bundled_skill(&mut self) -> Result<()> {
         if !self.bundled_skill_verified
-            && let Some(registry) = self.skill_registry.as_ref()
+            && let Some(registry) = self.skill_registry.as_mut()
             && registry.docs_bundle().is_some()
         {
             registry.verify_docs_references(&self.kuku_home).await?;
@@ -388,7 +388,7 @@ impl QueuedToolCall {
 
 #[derive(Debug, Clone)]
 pub(super) struct ToolPreparation {
-    pub(super) source: crate::InputSource,
+    pub(super) source_fingerprint: String,
     pub(super) workspace: PathBuf,
     pub(super) args: serde_json::Value,
 }

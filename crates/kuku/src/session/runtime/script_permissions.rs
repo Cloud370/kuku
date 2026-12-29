@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 
 use crate::conversation::address::ConversationAddress;
 use crate::event::{EventPayload, EventStore};
-use crate::execution::{WorkspaceActionReceipt, WorkspaceActionState};
+use crate::execution::{InstructionDirs, WorkspaceActionReceipt, WorkspaceActionState};
 use crate::permission::DispatchAccess;
 use crate::query::PermissionRequest;
 use crate::tool::ToolResultEnvelope;
@@ -62,15 +62,26 @@ struct InterruptedScript {
 }
 
 impl InterruptedScript {
-    fn into_actions(self) -> Result<(Vec<WorkspaceScriptActionFacts>, Option<PathBuf>)> {
+    fn recover(self, content: &mut String) -> Result<(WorkspaceScriptFacts, InstructionDirs)> {
         let actions = self
             .actions
             .into_values()
             .map(|(receipt, truncated)| {
                 recovered_action(receipt, truncated, self.workspace.as_deref())
             })
-            .collect::<Result<_>>()?;
-        Ok((actions, self.workspace))
+            .collect::<Result<Vec<_>>>()?;
+        if actions
+            .iter()
+            .any(|action| action.status == WorkspaceScriptActionStatus::Unknown)
+        {
+            content.push_str(
+                "\nInspect the workspace or external service before retrying host actions with an unknown outcome.",
+            );
+        }
+        // Project from the receipts before bounding structured facts. The
+        // journal can survive a restart without the referenced output bytes.
+        append_recovery_evidence(content, &actions, false);
+        WorkspaceScriptFacts::recovered(actions, self.workspace.as_deref())
     }
 }
 
@@ -139,7 +150,11 @@ impl InterruptedScripts {
         Ok(())
     }
 
-    pub(super) fn take_job_result(&mut self, job: &JobSnapshot) -> Result<Option<Value>> {
+    pub(super) fn take_job_result(
+        &mut self,
+        job: &JobSnapshot,
+        content: &mut String,
+    ) -> Result<Option<Value>> {
         if job.tool != "run_js" {
             return Ok(None);
         }
@@ -148,9 +163,9 @@ impl InterruptedScripts {
             .get_mut(&(job.turn, job.agent.clone()))
             .and_then(|group| group.calls.remove(&job.tool_call_id))
             .ok_or_else(|| Error::InvalidEventStream("missing interrupted script Job".into()))?;
-        let (actions, workspace) = script.into_actions()?;
-        let (mut facts, dirs) = WorkspaceScriptFacts::recovered(actions, workspace.as_deref())?;
-        if dirs.is_empty() {
+        let (mut facts, dirs) = script.recover(content)?;
+        // A command or external action can have a receipt without a file write.
+        if facts.actions.is_empty() && dirs.is_empty() {
             return Ok(None);
         }
         // Acknowledged writes establish access, never completion of the Job.
@@ -206,7 +221,13 @@ impl ScriptOwner {
         {
             self.steered.store(true, Ordering::Release);
         }
-        self.steered.load(Ordering::Acquire)
+        // Returning a Job handle alone does not stop a script. Attribute the
+        // stop only when a pending action actually yields to new input.
+        if self.steered.load(Ordering::Acquire) {
+            let _ = self.stop.set(crate::StopSource::NewInput);
+            return true;
+        }
+        false
     }
 
     // Promotion and Job settlement both hold the Session state lock. A stopped
@@ -336,18 +357,8 @@ impl Session {
         stop_source: Option<crate::StopSource>,
     ) -> Result<()> {
         let mut outcome = ToolResultEnvelope::cancelled("run_js interrupted before settlement");
-        let (actions, workspace) = script.into_actions()?;
         outcome.model_content = RESTARTED_SCRIPT.into();
-        if actions
-            .iter()
-            .any(|action| action.status == WorkspaceScriptActionStatus::Unknown)
-        {
-            outcome.model_content.push_str(
-                "\nInspect the workspace or external service before retrying host actions with an unknown outcome.",
-            );
-        }
-        append_recovery_evidence(&mut outcome.model_content, &actions, false);
-        let (facts, directories) = WorkspaceScriptFacts::recovered(actions, workspace.as_deref())?;
+        let (facts, directories) = script.recover(&mut outcome.model_content)?;
         outcome.faults.cleanup_incomplete = facts.cleanup_incomplete;
         outcome.structured = Some(facts.into_structured(directories)?);
         let result = super::controls::cancelled_tool_result(agent, turn, id, outcome, stop_source)?;

@@ -28,7 +28,7 @@ To [resume an approval](../reference/sdk.md#resume-an-approval), find it in `ses
 
 - Set `SessionOptions.permission_mode` on open or `Session::set_permission_mode` while working. Switching to Read-only before dispatch blocks a write even if the host has already allowed it. Changing to Ask blocks a write that only had an automatic allow.
 - A Harness can [decline a whole plan](../reference/sdk.md#review-an-entire-tool-batch) before any call is prepared. Every call gets a blocked result. A review error also interrupts the Turn.
-- Submitting the plan binds each tool definition. Changing a read to a write requires a new proposal even if the name and schema match. The host's `SessionOptions.authorizer` can allow, deny or defer each prepared action based on its Session, Agent, trusted source, call ID, definition, final arguments and working directory.
+- Submitting the plan binds each tool definition. Changing a read to a write requires a new proposal even if the name and schema match. The host's `SessionOptions.authorizer` can allow, deny or defer each prepared action based on its Session, Agent, trusted input sources, call ID, definition, final arguments and working directory. Check all entries in `ToolAuthorization.sources` when your policy depends on who asked. They follow delivery order for the latest batch, including inputs that arrived together before the first request.
 
 ## MCP servers
 

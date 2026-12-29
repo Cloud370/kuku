@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::event::EventPayload;
 use crate::{BatchDecision, ProposedCall, Result, Turn};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::helpers::{display_summary, now_timestamp};
 use super::types::{ExecSlot, QueuedToolCall, SlotEvent, ToolCall, TurnState};
@@ -18,6 +18,13 @@ pub(super) struct ToolBatch {
     pub(super) slot_event_rx: mpsc::Receiver<(String, SlotEvent)>,
     // This worker observes the Session's wait until it wakes or yields for approval.
     pub(super) waiting_for_job_input: Option<String>,
+    pub(super) job_controls: Option<JobControls>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct JobControls {
+    pub(super) snapshot_waits: bool,
+    pub(super) completed: watch::Sender<Option<String>>,
 }
 
 impl ToolBatch {
@@ -32,6 +39,7 @@ impl ToolBatch {
             slot_event_tx,
             slot_event_rx,
             waiting_for_job_input,
+            job_controls: None,
         }
     }
 }

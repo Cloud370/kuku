@@ -30,6 +30,86 @@ async fn reopen_waiting(session: Session, mut options: SessionOptions) -> Sessio
 }
 
 #[tokio::test]
+async fn a_user_followup_does_not_grant_a_batched_external_request_write_access() {
+    use kuku::InputSource;
+    use kuku::permission::{AuthorizationDecision, ToolAuthorization, ToolAuthorizer};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Default)]
+    struct Policy(Mutex<Vec<Vec<InputSource>>>);
+    impl ToolAuthorizer for Policy {
+        fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+            if action.tool.name == "write_file" {
+                self.0.lock().unwrap().push(action.sources.to_vec());
+                if !action.sources.iter().all(InputSource::is_user) {
+                    return Ok(AuthorizationDecision::Deny);
+                }
+            }
+            Ok(AuthorizationDecision::Allow)
+        }
+    }
+
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let first = tool_batch(
+        &server,
+        json!([
+            {"type":"tool_use", "id":"write", "name":"write_file",
+             "input":{"path":"forbidden.txt", "content":"do not write"}}
+        ]),
+    )
+    .await;
+    let last = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/v1/messages")
+                .body_contains(r#""tool_use_id":"write""#)
+                .body_contains("the host denied this action");
+            then.status(200).body(common::anthropic_sse_response(json!({
+                "content": [{"type":"text","text":"settled"}]
+            })));
+        })
+        .await;
+    let policy = Arc::new(Policy::default());
+    let mut settings = options(workspace.path(), data.path(), server.base_url());
+    settings.authorizer = policy.clone();
+    let session = open_main(settings).await;
+    let origins = [InputSource::External("inbox".into()), InputSource::User];
+    for (id, source) in ["external", "user"].into_iter().zip(origins.iter()) {
+        session
+            .send(Input {
+                activation: Activation::Enqueue,
+                source: source.clone(),
+                ..Input::new(id, "main", id)
+            })
+            .unwrap();
+    }
+    session.advance("main").unwrap();
+    let state = session.wait_for_agent("main").await.unwrap();
+    assert_eq!(state.status, AgentStatus::Idle, "{:?}", state.last_error);
+    let prepared = session
+        .events(0, 100)
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match event.payload {
+            EventPayload::Unknown(value) if value["kind"] == "runtime.tool_prepared" => Some(value),
+            _ => None,
+        })
+        .expect("the denied write was prepared");
+    assert_eq!(
+        prepared["source_fingerprint"],
+        kuku::util::fingerprint(&origins).unwrap()
+    );
+    assert!(prepared.get("sources").is_none());
+    assert_eq!(*policy.0.lock().unwrap(), [origins]);
+    assert!(!workspace.path().join("forbidden.txt").exists());
+    first.assert_hits_async(1).await;
+    last.assert_hits_async(1).await;
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn successive_approvals_reopen_with_the_original_actions_and_continue_one_turn() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();

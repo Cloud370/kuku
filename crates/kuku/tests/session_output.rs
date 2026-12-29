@@ -405,7 +405,7 @@ async fn model_reads_and_searches_retained_command_output_without_consuming_ui_r
         .unwrap();
     assert_eq!("search_output", search_action.tool.name);
     assert_eq!("main", search_action.agent);
-    assert_eq!(InputSource::User, search_action.source);
+    assert_eq!(&[InputSource::User], search_action.sources.as_ref());
     assert_eq!(search_args, search_action.args);
     let actions = actions
         .iter()
@@ -414,7 +414,7 @@ async fn model_reads_and_searches_retained_command_output_without_consuming_ui_r
     assert_eq!(2, actions.len());
     for (action, requested_limit) in actions.into_iter().zip([None, Some(u64::MAX)]) {
         assert_eq!("main", action.agent);
-        assert_eq!(InputSource::User, action.source);
+        assert_eq!(&[InputSource::User], action.sources.as_ref());
         assert_eq!(id, action.args["id"]);
         assert_eq!(requested_limit, action.args["limit"].as_u64());
         assert_eq!(
