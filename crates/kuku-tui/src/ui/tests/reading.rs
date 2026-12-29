@@ -207,8 +207,25 @@ fn clicking_the_top_and_bottom_turns_moves_to_their_own_boundaries() {
             let text = buffer_rows(buffer).collect::<Vec<_>>();
             assert!(text[top.y as usize].contains("↑ Turn 1"), "{text:?}");
             assert!(text[bottom.y as usize].contains("↓ Turn 2"), "{text:?}");
+            assert!(text[usize::from(top.y) - 1].contains("kuku"), "{text:?}");
+            assert!(
+                text[top.y as usize].contains("Click to go to start"),
+                "{text:?}"
+            );
+            assert!(
+                text[bottom.y as usize].contains(if width >= 100 {
+                    "Click to go to end"
+                } else {
+                    "  End "
+                }),
+                "{text:?}"
+            );
+            assert_eq!(bottom.right(), app.reading_area.x);
+            assert_eq!(top.x, bottom.x);
+            assert!(top.right() >= app.reading_area.right());
             let hit = [top, bottom][edge];
-            click(&mut app, buffer, (hit.x, hit.y));
+            // Padding belongs to the target too, right up to the adjacent control.
+            click(&mut app, buffer, (hit.right() - 1, hit.y));
             let painted = screen(&mut app, width, 25);
             assert!(
                 painted.contains(["Task 1", "Reply 2 row 22"][edge]),

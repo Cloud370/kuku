@@ -1342,6 +1342,10 @@ def scroll_mixed_table(client):
         assert "preserve draft" in frame[editor_row], frame
         floating = next(row for row in frame if "↓ Turn 1" in row and "Ctrl+End" in row)
         start = floating.index("↓ Turn 1")
+        top = next(i for i, row in enumerate(frame) if "↑ Turn 1" in row)
+        assert top > 0 and "kuku" in frame[top - 1], frame
+        assert frame[top].index("↑ Turn 1") == start and "Click to go to start" in frame[top], frame
+        assert "  End " in floating, frame
         assert start == frame[editor_row].index("preserve draft") and not floating[:start].strip(), frame
         assert saw_border and saw_paragraph_break and any("preserve draft" in line for line in frame)
         terminal.press("\x1b[1;5F")

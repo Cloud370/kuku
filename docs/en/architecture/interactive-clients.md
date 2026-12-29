@@ -99,7 +99,7 @@ The terminal uses a flat workspace with a persistent Session identity, dividers 
 
 Keep the status line stable while editing. Use one row on desktop. At phone widths, group identity on the first row and workspace and usage on the second when terminal height permits. Use the composer for input and receipt feedback. Fields are configurable. Measure generation throughput across completed requests for the selected Agent. Use paired provider output counts and observed stream generation durations. Compute cache hit rate from requests that report both input tokens and cache-read tokens, using the same paired samples for both totals. Retain known usage on reconnect and identify missing measurements. Show connection and execution failures separately. On Windows, background command tools run without opening a console window.
 
-Show the available duration, input and output tokens, cache hit rate and actual tool-call count in the Turn summary. While reading history, the fixed statistics refer to the Turn at the reading position and are hidden when its original summary row is visible. The summary takes no input focus. On narrow terminals, give priority to the transcript text. Beside the activity mark, update the active Turn's elapsed time once per second, for example `1h 05m 54s`. Use the same Turn start across reasoning, reply output and tools, and restore that timing when switching back to the Agent.
+Show the available duration, input and output tokens, cache hit rate and actual tool-call count in the Turn summary. While reading history, put a clickable row below the Session header for the start of the first visible Turn. The row above the composer links to the end of the last visible Turn. Keep the return to live output separate. The summary takes no input focus. On narrow terminals, give priority to the transcript text. Beside the activity mark, update the active Turn's elapsed time once per second, for example `1h 05m 54s`. Use the same Turn start across reasoning, reply output and tools, and restore that timing when switching back to the Agent.
 
 Keep the activity line visually stable. Combine related phases and suppress flicker from brief changes while showing errors and requests for attention immediately. When reading earlier output, keep the return-to-latest action beside the composer. Clicking it or pressing Ctrl+End or Alt+Up resumes following the output.
 
@@ -132,7 +132,7 @@ rows share these roles with the Turn statistics and host actions inside `run_js`
 - Start the message on the same line as its mark. Keep streaming and settled replies aligned. Keep a steady, bounded opening excerpt of published thinking. Its full text stays available on demand.
 - Show the Skill name on successful load. Keep the contents and arguments in inspection. In script details, show status and the diagnostic first. Keep source behind the input row with its original line count. Expand code with syntax highlighting on request. Keep each host action and the result accessible.
 - Show the source line count beside a code language or Markdown preview title when it fits. Count before wrapping or truncation.
-- End a settled Turn with its statistics. While reading history, pin the reading
+- End a settled Turn with its statistics. While reading history, pin the last visible
   Turn's statistics above the composer only when its original statistics line is
   outside the viewport. Keep them in the reply footer when the reply is the last card. Show them after any later answer or compaction
   attached to that Turn.

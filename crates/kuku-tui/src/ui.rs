@@ -219,11 +219,11 @@ fn render_workspace(
     let composer = composer_block(area, composer_edge);
     let composer_content = composer.inner(area);
     let content_width = usize::from(composer_content.width);
-    let hint_limit = if content_width >= 70 {
-        content_width.saturating_sub(12).min(70)
-    } else {
-        content_width.saturating_sub(7)
-    };
+    // Leave room for the turn number and the short jump action on phones.
+    let hint_limit = content_width
+        .saturating_sub(15)
+        .clamp(Shortcut::LATEST.label.width(), 70)
+        .min(content_width);
     let reading = if browsing_edits {
         let hint = if app.pane().transcript.selected_edit().is_some() {
             ui().hint_edit()
@@ -404,18 +404,16 @@ fn render_workspace(
         Layout::horizontal([Constraint::Min(0), Constraint::Length(hint_width as u16)])
             .areas(dock_inner);
     if dock.is_some() || reading.is_some() {
-        frame.render_widget(
-            Block::new().style(Style::new().bg(crate::theme::TURN_CARD)),
-            dock_area,
-        );
+        frame.render_widget(Block::new().style(panel()), dock_area);
     }
-    if let Some((line, edge)) = dock {
-        let hit = Rect {
-            width: line.width() as u16,
-            ..stats_area
-        };
+    if let Some((line, edge)) = dock
+        && line.width() > 0
+        && !stats_area.is_empty()
+    {
+        // Keep the return-to-latest control independent of the end-of-turn jump.
+        let hit = Rect::new(dock_area.x, dock_area.y, reading_area.x - dock_area.x, 1);
         app.text_selection.turn_hits[1] = Some((hit, edge));
-        frame.render_widget(Paragraph::new(line), hit);
+        frame.render_widget(Paragraph::new(line), stats_area);
     }
     if let Some(line) = reading {
         frame.render_widget(Paragraph::new(line), reading_area);
@@ -599,8 +597,7 @@ fn render_workspace(
         banner_area,
         request_area,
         delivery_area,
-        stats_area,
-        reading_area,
+        dock_area,
         heading,
         inner,
         status,
@@ -643,10 +640,12 @@ fn render_transcript(
         app.transcript_area = (usize::from(area.width).max(1), 1);
         return (area, Vec::new(), None);
     }
-    let [_, header, _, body] = Layout::vertical([
+    let [_, header, turn_row, body] = Layout::vertical([
         Constraint::Length(u16::from(area.height >= 12)),
         Constraint::Length(header::session_rows(app, area.height)),
-        Constraint::Length(u16::from(area.height >= 8)),
+        Constraint::Length(u16::from(
+            area.height >= 8 || (dock_width.is_some() && area.height >= 4),
+        )),
         Constraint::Min(0),
     ])
     .areas(area);
@@ -676,8 +675,7 @@ fn render_transcript(
     let dock = dock_width.zip(view.edges[1]).map(|(width, edge)| {
         (
             transcript.turn_label(
-                edge.turn,
-                "↓ ",
+                edge,
                 width,
                 !view.visible_turn_summaries.contains(&edge.turn),
             ),
@@ -713,21 +711,20 @@ fn render_transcript(
     if view.lines.is_empty() && height > 0 {
         view.lines = header::empty_notice(app, width, show_service_problem);
     }
-    let mut header = sidebar::opener(frame, app, header);
+    let header = sidebar::opener(frame, app, header);
     if dock_width.is_some()
         && let Some(edge) = view.edges[0]
-        && header.width >= 12
-        && header.height > 0
+        && !turn_row.is_empty()
+        && composer_content.width > 0
     {
         let line =
             app.pane()
                 .transcript
-                .turn_label(edge.turn, "↑ ", usize::from(header.width / 2), false);
-        let width = line.width() as u16;
-        let hit = Rect::new(header.right() - width, header.y, width, 1);
-        header.width = header.width.saturating_sub(width + 1);
-        app.text_selection.turn_hits[0] = Some((hit, edge));
-        frame.render_widget(Paragraph::new(line), hit);
+                .turn_label(edge, usize::from(composer_content.width), false);
+        let inner = Rect::new(composer_content.x, turn_row.y, composer_content.width, 1);
+        app.text_selection.turn_hits[0] = Some((turn_row, edge));
+        frame.render_widget(Block::new().style(panel()), turn_row);
+        frame.render_widget(Paragraph::new(line), inner);
     }
     let messages_area = header::render_session(
         frame,

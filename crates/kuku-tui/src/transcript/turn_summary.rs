@@ -7,9 +7,9 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::text::{compact_token_count, format_elapsed};
-use crate::theme::{CardFrame, MUTED, TURN_CARD, TranscriptTone, USAGE, emphasis};
+use crate::theme::{ACCENT, CardFrame, MUTED, TranscriptTone, USAGE, emphasis};
 
-use super::{Body, Record, Transcript};
+use super::{Body, Record, Transcript, TurnEdge};
 use crate::text::shorten;
 
 impl Transcript {
@@ -29,16 +29,16 @@ impl Transcript {
                 .rev()
                 .find_map(|record| record.turn)?
         };
-        Some(self.turn_label(turn, "", width, true))
+        Some(self.turn_label(TurnEdge { turn, bottom: true }, width, true))
     }
 
-    pub(crate) fn turn_label(
-        &self,
-        turn: u64,
-        arrow: &str,
-        width: usize,
-        metrics: bool,
-    ) -> Line<'static> {
+    pub(crate) fn turn_label(&self, edge: TurnEdge, width: usize, metrics: bool) -> Line<'static> {
+        let t = ui();
+        let (arrow, action, short) = if edge.bottom {
+            ("↓ ", t.history_turn_end(), t.history_end())
+        } else {
+            ("↑ ", t.history_turn_start(), t.history_start())
+        };
         let window = self
             .reading
             .as_ref()
@@ -48,9 +48,9 @@ impl Transcript {
             .iter()
             .rev()
             .chain(self.recent.records.iter().rev())
-            .filter(|record| record.turn == Some(turn));
+            .filter(|record| record.turn == Some(edge.turn));
         let number = records.clone().find_map(|record| record.turn_number);
-        let title = number.map_or_else(|| ui().history_turn().into(), |n| ui().shell_turn(n));
+        let title = number.map_or_else(|| t.history_turn().into(), |n| t.shell_turn(n));
         let title = format!("{arrow}{title}");
         let title = if title.width() > width
             && let Some(n) = number
@@ -60,17 +60,35 @@ impl Transcript {
             title
         };
         let mut line = Line::from(Span::styled(shorten(&title, width), emphasis(USAGE)));
-        line.style = Style::new().bg(TURN_CARD);
-        if metrics
-            && let Some(summary) = records
+        let room = width.saturating_sub(line.width() + 2);
+        if room < short.width() {
+            return line;
+        }
+        // Expand the click hint only if it will not push a measured value off screen.
+        let stats = if metrics {
+            records
                 .filter_map(|record| record.turn_summary.as_ref())
                 .next()
-        {
-            let metrics = render_metrics(summary, width.saturating_sub(line.width() + 3));
-            if metrics.width() > 0 {
-                line.push_span("   ");
-                line.extend(metrics.spans);
-            }
+                .map(|summary| render_metrics(summary, room.saturating_sub(short.width() + 3)))
+                .unwrap_or_default()
+        } else {
+            Line::default()
+        };
+        let needed = if stats.width() == 0 {
+            0
+        } else {
+            stats.width() + 3
+        };
+        let hint = if action.width() + needed <= room {
+            action
+        } else {
+            short
+        };
+        line.push_span("  ");
+        line.push_span(Span::styled(hint, Style::new().fg(ACCENT)));
+        if needed > 0 {
+            line.push_span("   ");
+            line.extend(stats.spans);
         }
         line
     }
@@ -302,17 +320,20 @@ mod tests {
         let source = "## Final reply\n\nThe work is complete.";
         let mut transcript = Transcript::default();
         transcript.apply(entry(4, 1, json!({"type":"assistant","text":source})), None);
-        assert_eq!("Turn 1", transcript.turn_dock(65).unwrap().to_string());
+        assert_eq!(
+            "↓ Turn 1  Click to go to end",
+            transcript.turn_dock(65).unwrap().to_string()
+        );
         transcript.apply(entry(5, 1, json!({"type":"turn_summary","turn_summary":{
             "elapsed_ms":65400,"input_tokens":12500,"output_tokens":800,"cache_hit_percent":75.5,"tool_calls":2
         }})), None);
         assert!(rows(&mut transcript, 90).join("\n").contains("2 tools"));
         assert_eq!(
-            "Turn 1   1m 05s · 12.5K in · 800 out · Cache 75.5% · 2 tools",
+            "↓ Turn 1  Click to go to end   1m 05s · 12.5K in · 800 out · Cache 75.5% · 2 tools",
             transcript.turn_dock(90).unwrap().to_string()
         );
-        let narrow = transcript.turn_dock(18).unwrap();
-        assert!(narrow.width() <= 18 && narrow.to_string().contains("1m 05s"));
+        let narrow = transcript.turn_dock(23).unwrap();
+        assert!(narrow.width() <= 23 && narrow.to_string().contains("End   1m 05s"));
     }
 
     #[test]
@@ -335,7 +356,7 @@ mod tests {
             .unwrap();
         assert!(header < body);
         assert_eq!(
-            "Turn 2   1 tool",
+            "↓ Turn 2  Click to go to end   1 tool",
             transcript.turn_dock(64).unwrap().to_string()
         );
         assert!(transcript.toggle_source());
@@ -345,7 +366,7 @@ mod tests {
                 .any(|line| crate::transcript::tests::card_text(line) == "## Partial result")
         );
         assert_eq!(
-            "Turn 2   1 tool",
+            "↓ Turn 2  Click to go to end   1 tool",
             transcript.turn_dock(64).unwrap().to_string()
         );
     }
@@ -383,12 +404,12 @@ mod tests {
         assert_eq!(before, rows(&mut transcript, 60));
         transcript.scroll(-20, 60, 8);
         assert_eq!(
-            "Turn 1   0 tools",
+            "↓ Turn 1  Click to go to end   0 tools",
             transcript.turn_dock(60).unwrap().to_string()
         );
         transcript.show_latest();
         assert_eq!(
-            "Turn 2   8s · 3 tools",
+            "↓ Turn 2  Click to go to end   8s · 3 tools",
             transcript.turn_dock(60).unwrap().to_string()
         );
     }
