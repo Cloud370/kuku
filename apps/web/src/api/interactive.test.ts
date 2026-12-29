@@ -48,6 +48,25 @@ function postBody(fetchMock: ReturnType<typeof vi.fn>, call: number): unknown {
 }
 
 describe("shared interactive protocol", () => {
+  it("shows one catalog notice per update, including updates committed during compaction", () => {
+    const html = renderToStaticMarkup(
+      createElement(ConversationTimeline, {
+        target: intent,
+        view: {
+          ...emptyConversation,
+          entries: [
+            { id: 1, agent, type: "catalog_changed", catalog_changes: ["tools", "skills"] },
+            { id: 2, agent, type: "compaction", catalog_changes: null },
+            { id: 3, agent, type: "compaction", catalog_changes: ["skills"] },
+          ],
+        },
+      }),
+    );
+    expect(html.match(/Catalog updated/g)).toHaveLength(2);
+    expect(html).toContain("Catalog updated · Tools · Skills");
+    expect(html).toContain("Catalog updated · Skills");
+  });
+
   it("distinguishes identical inputs by their recorded author and purpose", () => {
     const render = (source: InputSource) =>
       renderToStaticMarkup(

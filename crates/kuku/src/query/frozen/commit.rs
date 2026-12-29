@@ -94,6 +94,9 @@ fn context_batch(
             facts.push(EventPayload::Unknown(value));
         }
     }
+    if !context.catalog_changes.is_empty() {
+        confirmation["catalog_changes"] = json!(context.catalog_changes);
+    }
     confirmation["segment"] = context.segment.id.into();
     confirmation["context_head"] = context.messages.len().into();
     confirmation["source_head"] = context.source_head.into();
@@ -166,6 +169,7 @@ pub(super) fn commit_context(
     let Some((first, count)) = batch else {
         return Ok(None);
     };
+    context.catalog_changes.clear();
     let segment_id = context.segment.id;
     let cursor = pending
         .context_cursor

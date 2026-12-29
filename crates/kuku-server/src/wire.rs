@@ -437,6 +437,11 @@ pub(crate) fn history_entry_for_agent(
                 _ => interaction_entry(record)?,
             }
         }
+        EventPayload::Unknown(value)
+            if value["kind"] == "runtime.step_prepared" && value["catalog_changes"].is_array() =>
+        {
+            json!({"type":"catalog_changed","turn":value["turn"],"catalog_changes":value["catalog_changes"]})
+        }
         EventPayload::Unknown(value) if value["kind"] == "runtime.model_retry" => json!({
             "type":"retry",
             "turn":value["turn"],
@@ -462,6 +467,7 @@ pub(crate) fn history_entry_for_agent(
                 "estimated_input_tokens_after":value["estimated_input_tokens_after"],
                 "summary_output_tokens":value["summary_output_tokens"],
                 "checkpointed_messages":value["checkpointed_messages"],
+                "catalog_changes":value["catalog_changes"],
                 "text":value["summary"],
             })
         }
@@ -1066,6 +1072,31 @@ mod retry_tests {
         );
         assert_eq!(frame["agent"], "reviewer");
         assert_eq!(frame["operation"], "job_output_published");
+    }
+
+    #[test]
+    fn catalog_change_is_one_agent_scoped_entry_without_private_request_fields() {
+        let event = StoredEvent {
+            id: 19,
+            payload: EventPayload::Unknown(json!({
+                "kind":"runtime.step_prepared","agent":"reviewer","turn":4,"request_id":"r",
+                "catalog_changes":["tools","skills"], "settings":"private"
+            })),
+        };
+        let turns = TurnLookup::Closed(Arc::default());
+        let frame = super::committed_frame(&event, Some("reviewer"), false, &turns);
+        assert_eq!(frame["entry"]["type"], "catalog_changed");
+        assert_eq!(
+            frame["entry"]["catalog_changes"],
+            json!(["tools", "skills"])
+        );
+        assert_eq!(
+            frame["entry"],
+            super::history_entry(&event, &turns).unwrap()
+        );
+        assert!(!frame.to_string().contains("private"));
+        let other = super::committed_frame(&event, Some("main"), true, &turns);
+        assert!(other.get("entry").is_none());
     }
 
     #[test]

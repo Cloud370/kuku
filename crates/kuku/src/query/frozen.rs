@@ -56,6 +56,7 @@ pub(super) struct ContextCommit {
     context_prepare_us: u64,
     events_read: u64,
     input_skills: Vec<String>,
+    catalog_changes: Vec<&'static str>,
 }
 
 pub(super) enum Preparation {
@@ -325,7 +326,23 @@ pub(super) async fn prepare(
         &segment.catalog,
         frozen_head,
     )?;
-    if let Some(directory) = &pending.resolved.directory {
+    let mut catalog_changes = Vec::new();
+    // Compare with the confirmed prefix. Rebuilding the same directory for a
+    // different model is not a change to the available tools.
+    let last_directory = cursor.tool_directory();
+    let emptied;
+    let directory = match &pending.resolved.directory {
+        Some(directory) => Some(directory),
+        None if last_directory.is_some() => {
+            emptied = CanonicalMessage::user_text(r#"{"deferred_tools":{}}"#);
+            Some(&emptied)
+        }
+        None => None,
+    };
+    let changed = directory != last_directory;
+    if let Some(directory) = directory
+        && (changed || rebuild)
+    {
         append_changed_notice(
             &mut messages,
             pending.turn,
@@ -334,10 +351,16 @@ pub(super) async fn prepare(
             frozen_head,
         );
     }
+    if changed && previous.is_some() {
+        catalog_changes.push("tools");
+    }
     // Admission repairs torn deliveries. Only the visible projection knows
     // which inputs survived rewinds and compaction.
     let mut current_input = preparation.current_input(&messages, pending.turn, &accepted)?;
     let notice = skill_catalog::append_notice(pending, &segment, &mut messages, frozen_head)?;
+    if notice.is_some() && previous.is_some() {
+        catalog_changes.push("skills");
+    }
     if notice.is_some_and(|index| index <= current_input) {
         current_input += 1;
     }
@@ -374,6 +397,7 @@ pub(super) async fn prepare(
         context_prepare_us: micros(started),
         events_read: cursor.events_read - read_before,
         input_skills,
+        catalog_changes,
     };
     pending.context_cursor = Some(cursor);
     Ok(PreparedContext { request, commit })

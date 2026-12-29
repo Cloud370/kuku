@@ -548,6 +548,115 @@ async fn changing_the_deferred_catalog_appends_one_notice_without_rewriting_the_
 }
 
 #[tokio::test]
+async fn default_discovery_survives_first_add_revision_and_last_removal() {
+    let fixture = Fixture::new().await;
+    let first = ticket("repo", "account", ToolAccess::Read);
+    let mut revised = first.clone();
+    revised.input_schema["properties"]["ticket"]["description"] = json!("schema_only_revised");
+    let mut rebound = revised.clone();
+    rebound.binding.as_mut().unwrap().scope = "other-account".into();
+    let finish = fixture.reply::<0>(&[]).await;
+    for (id, tools, changed) in [
+        ("empty", vec![], false),
+        ("add", vec![first], true),
+        ("update", vec![revised], true),
+        ("rebind", vec![rebound], true),
+        ("remove", vec![], true),
+        ("unchanged", vec![], false),
+    ] {
+        let session = Session::open(fixture.options(&tools)).await.unwrap();
+        if id == "empty" {
+            session
+                .create_agent("create", "main", AgentConfig::default())
+                .unwrap();
+        }
+        let start = session.events(0, 512).unwrap().last().unwrap().id;
+        send(&session, id);
+        done(&session).await;
+        let updates: Vec<_> = session
+            .events(start, 128)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                EventPayload::Unknown(data) if data["catalog_changes"].is_array() => {
+                    Some(data["catalog_changes"].clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            if changed {
+                vec![json!(["tools"])]
+            } else {
+                vec![]
+            },
+            "{id}"
+        );
+        session.close().await.unwrap();
+    }
+    finish.assert_hits_async(6).await;
+    let requests = fixture.requests();
+    for pair in requests.windows(2) {
+        assert_prefix(&pair[0], &pair[1]);
+    }
+    for helper in ["tool_search", "call_tool"] {
+        assert!(
+            requests[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == helper)
+        );
+    }
+    let notices: Vec<_> = messages(requests.last().unwrap())
+        .iter()
+        .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str()?).ok())
+        .filter(|value| value["deferred_tools"].is_object())
+        .collect();
+    assert_eq!(notices.len(), 4);
+    assert_ne!(notices[0]["revision"], notices[1]["revision"]);
+    assert_ne!(notices[1]["revision"], notices[2]["revision"]);
+    assert_eq!(notices[3], json!({"deferred_tools":{}}));
+    assert!(
+        !notices
+            .iter()
+            .any(|v| v.to_string().contains("other-account")
+                || v.to_string().contains("schema_only"))
+    );
+}
+
+#[tokio::test]
+async fn rebuilding_the_same_directory_does_not_announce_a_tool_update() {
+    let fixture = Fixture::new().await;
+    let tool = ticket("repo", "account", ToolAccess::Read);
+    let finish = fixture.reply::<0>(&[]).await;
+    let session = open(fixture.options(std::slice::from_ref(&tool)), &[&tool.name]).await;
+    send(&session, "first");
+    done(&session).await;
+    let mut config = session.agent("main").unwrap().config;
+    config.tools.as_mut().unwrap().push("read_file".into());
+    session
+        .configure_agent("allow-reading", "main", config)
+        .unwrap();
+    send(&session, "second");
+    done(&session).await;
+    finish.assert_hits_async(2).await;
+    let requests = fixture.requests();
+    assert_ne!(requests[0]["tools"], requests[1]["tools"]);
+    for request in requests {
+        assert_eq!(
+            request["messages"].to_string().matches(&tool.name).count(),
+            1
+        );
+    }
+    assert!(!session.events(0, 256).unwrap().iter().any(|event| {
+        matches!(&event.payload, EventPayload::Unknown(data) if data["catalog_changes"].is_array())
+    }));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_exact_lookup_can_retrieve_one_large_schema_with_a_small_batch_budget() {
     let fixture = Fixture::new().await;
     let mut spec = ticket("github", "org-a", ToolAccess::Read);

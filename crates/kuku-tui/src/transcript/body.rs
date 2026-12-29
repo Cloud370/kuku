@@ -36,6 +36,7 @@ pub(super) enum Body {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoticeKind {
+    Catalog,
     Question,
     Answer,
     Permission,
@@ -48,6 +49,7 @@ impl NoticeKind {
     pub(super) fn title(self) -> &'static str {
         let t = ui();
         match self {
+            Self::Catalog => t.history_catalog_changed(),
             Self::Question => t.history_question(),
             Self::Answer => t.history_answered(),
             Self::Permission => t.history_permission(),

@@ -1,5 +1,6 @@
 use std::io;
 use std::process::Stdio;
+use std::sync::Weak;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -9,7 +10,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::{Call, ToolOutput, ToolStatus, failure, output, write_bounded_json};
+use super::{Call, Client, ToolOutput, ToolStatus, failure, output, write_bounded_json};
 use crate::util::ProcessTree;
 
 const MAX_MESSAGE: usize = 1024 * 1024;
@@ -185,13 +186,35 @@ impl Connection {
         Err(io::Error::other("too many interleaved MCP messages"))
     }
 
-    async fn next_call(&mut self, ready: &mpsc::Sender<oneshot::Sender<Call>>) -> Option<Call> {
+    async fn next_call(
+        &mut self,
+        ready: &mpsc::Sender<oneshot::Sender<Call>>,
+        client: &Weak<Client>,
+    ) -> Option<Call> {
         let (slot, mut call) = oneshot::channel();
         ready.try_send(slot).ok()?;
         // Long-lived servers can ping indefinitely. The interleaving bound
         // protects a request awaiting its reply, not the connection's lifetime.
         loop {
+            if std::mem::take(&mut self.changed) {
+                let client = client.upgrade()?;
+                if !client.list_changed
+                    || !matches!(
+                        timeout(client.timeout, client.refresh(self)).await,
+                        Ok(Ok(()))
+                    )
+                {
+                    // A caller can already own the idle slot. It has not been dispatched.
+                    call.close();
+                    if let Ok(queued) = call.try_recv() {
+                        let _ = queued.reply.send(super::disconnected());
+                    }
+                    return None;
+                }
+            }
             let message = tokio::select! {
+                // Honor an already buffered list change before accepting a queued call.
+                biased;
                 message = self.read() => message.ok()?,
                 call = &mut call => return call.ok(),
             };
@@ -199,25 +222,32 @@ impl Connection {
                 .await
                 .ok()?
                 .ok()?;
-            if self.changed {
-                return None;
-            }
         }
     }
 
-    pub(super) async fn serve(mut self, ready: mpsc::Sender<oneshot::Sender<Call>>) {
+    pub(super) async fn serve(
+        mut self,
+        ready: mpsc::Sender<oneshot::Sender<Call>>,
+        client: Weak<Client>,
+    ) {
+        let retire = || {
+            if let Some(client) = client.upgrade() {
+                *client.tools.write().unwrap() = Default::default();
+            }
+        };
         #[derive(Serialize)]
         struct Params {
             name: String,
             arguments: Value,
         }
         while let Some(Call {
+            expected,
             name,
             arguments,
             deadline,
             cancellation,
             mut reply,
-        }) = self.next_call(&ready).await
+        }) = self.next_call(&ready, &client).await
         {
             if reply.is_closed() {
                 continue;
@@ -229,6 +259,20 @@ impl Connection {
                     failure(ToolStatus::Error, "MCP call timed out before dispatch")
                 };
                 let _ = reply.send(failure);
+                continue;
+            }
+            // This slot may have been offered before an idle list-change notification.
+            if !client.upgrade().is_some_and(|c| {
+                c.tools
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool.spec == expected)
+            }) {
+                let _ = reply.send(failure(
+                    ToolStatus::Blocked,
+                    "MCP tool changed. Look up the current definition before retrying.",
+                ));
                 continue;
             }
             let params = Params { name, arguments };
@@ -243,20 +287,21 @@ impl Connection {
                     Err(error) => Err(failure(ToolStatus::Error, &format!("MCP call failed ({error}). External outcome unknown."))),
                 },
             };
-            let unconfirmed = outcome.is_err();
             match outcome {
-                Ok(output) if !self.changed => {
+                Ok(output) => {
                     let _ = reply.send(output);
                 }
-                Ok(mut output) | Err(mut output) => {
+                Err(mut output) => {
+                    retire();
                     drop(ready);
-                    output.outcome_unknown = unconfirmed;
+                    output.outcome_unknown = true;
                     output.cleanup_incomplete = !self.close().await;
                     let _ = reply.send(output);
                     return;
                 }
             }
         }
+        retire();
         drop(ready);
         self.close().await;
     }

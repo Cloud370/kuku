@@ -36,7 +36,7 @@ To [resume an approval](../reference/sdk.md#resume-an-approval), find it in `ses
 
 Check `ToolAuthorization.binding` and the pending request’s `binding` for the server key, original tool name and account `scope`. Choose a non-secret scope and change it whenever the account, deployment or authority changes. Stdio adds a digest covering the scope, launch settings, working directory and reported server name and version. The host still has to identify the account behind a credential.
 
-On reopen, register the adapters again. An old request can still appear and its reply can have a receipt. A changed definition or destination blocks dispatch under that approval. Submit a new proposal for the new account.
+When reopening a Session, supply the trusted MCP connections again. If a tool changes while approval is pending, you may still see the request and receive a receipt for your reply. The old approval cannot run the changed tool. Review a fresh proposal for the current definition and account.
 
 ## Recovery and side effects
 

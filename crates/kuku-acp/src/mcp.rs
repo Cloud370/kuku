@@ -97,15 +97,15 @@ pub(crate) async fn install(options: &mut SessionOptions, servers: &[Value]) -> 
 
     // Discover serially under one deadline, independent of the server count.
     timeout(DISCOVERY_TIMEOUT, async {
-        let mut tools = Vec::new();
+        let mut connected = Vec::new();
         for (index, server) in prepared.into_iter().enumerate() {
-            let catalog = server
-                .tools()
+            let connection = server
+                .connect()
                 .await
                 .map_err(|_| format!("mcpServers[{index}]: MCP stdio discovery failed"))?;
-            tools.extend(catalog);
+            connected.push(connection);
         }
-        options.tools.extend(tools);
+        options.mcp_servers.extend(connected);
         Ok(())
     })
     .await

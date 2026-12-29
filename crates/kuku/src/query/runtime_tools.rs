@@ -75,7 +75,6 @@ pub(super) async fn advance(
     if queued.reviewed_definition.as_ref() != Some(&digest)
         || pending
             .session
-            .inner
             .tool_adapters
             .get(&definition.name)
             .is_some_and(|registered| !super::adapters::binding_matches(registered))
@@ -210,7 +209,6 @@ pub(super) async fn advance(
         ActionAuthorization::Allow => {
             if pending
                 .session
-                .inner
                 .tool_adapters
                 .get(&definition.name)
                 .is_some_and(|registered| !super::adapters::binding_matches(registered))
@@ -297,7 +295,7 @@ async fn dispatch(
         }
     } else if is_skill_tool(name) || is_inline(name) {
         Ok(Target::Inline)
-    } else if let Some(registered) = session.inner.tool_adapters.get(name) {
+    } else if let Some(registered) = session.tool_adapters.get(name) {
         output_spec(pending, &call.id).map(|output| Target::Adapter(registered, output))
     } else if let Some(control) = JobControl::for_tool(name) {
         Ok(Target::Control(control))
@@ -441,7 +439,7 @@ async fn dispatch(
 }
 
 pub(super) fn workspace_access(pending: &TurnState, name: &str) -> WorkspaceAccess {
-    pending.session.inner.tool_adapters.get(name).map_or_else(
+    pending.session.tool_adapters.get(name).map_or_else(
         || super::slots::workspace_access(name),
         |tool| super::adapters::workspace_access(tool.spec.access),
     )
@@ -514,7 +512,6 @@ pub(super) fn tool_authorization(
         tool_call_id: id,
         tool: schema(definition),
         binding: session
-            .inner
             .tool_adapters
             .get(&definition.name)
             .and_then(|registered| registered.spec.binding.clone()),
@@ -762,7 +759,7 @@ impl ActionContext<'_> {
         let invalid =
             |error: Error| ToolResultEnvelope::error("tool preparation failed", error.to_string());
         let name = definition.name.as_str();
-        let adapter = self.session.inner.tool_adapters.get(name);
+        let adapter = self.session.tool_adapters.get(name);
         let script_file = matches!(self.view, View::Script { .. }) && name == "read_file";
         if script_file && file_stream::requested(args) {
             file_stream::validate(args).map_err(invalid)?;
@@ -838,7 +835,6 @@ fn record_preparation(
     });
     if let Some(binding) = pending
         .session
-        .inner
         .tool_adapters
         .get(&call.name)
         .and_then(|registered| registered.spec.binding.as_ref())

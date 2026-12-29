@@ -216,6 +216,7 @@ export type Entry = EntryBase &
   (
     | { type: "user"; text: string; source: InputSource; command_id?: string }
     | { type: "assistant"; text?: string | null; thinking?: string | null; request_id?: string }
+    | { type: "catalog_changed" | "compaction"; catalog_changes?: ("tools" | "skills")[] | null }
     | ToolCall
     | ToolResult
     | { type: "question" | "permission"; text?: string | null }

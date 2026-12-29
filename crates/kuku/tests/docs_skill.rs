@@ -877,6 +877,18 @@ async fn catalog_announces_a_relocated_skill_without_changing_the_frozen_prefix(
         .send(Input::new("second", "main", "Second request."))
         .unwrap();
     settled(&session, AgentStatus::Idle).await;
+    let updates = session
+        .events(0, 128)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            EventPayload::Unknown(v) if v["catalog_changes"].is_array() => {
+                Some(v["catalog_changes"].clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(updates, [json!(["skills"])]);
     session.close().await.unwrap();
 
     let requests = model.requests.lock().unwrap();

@@ -110,6 +110,7 @@ fn handoff_and_checkpoint_keep_channels_next_to_surviving_user_messages() {
         context_prepare_us: 0,
         events_read: 0,
         input_skills: vec![],
+        catalog_changes: vec![],
     };
     commit.apply_checkpoint(
         &mut request,

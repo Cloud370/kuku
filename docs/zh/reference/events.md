@@ -46,7 +46,7 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 | `turn.started`、`message.user` | 新 Turn 和逐条接纳的消息，含[可信来源](#输入来源)。没有请求模型的 Turn 也有这些记录。 |
 | `turn.interrupted`、`turn.cancelled` | 中断原因和可选的限长 `partial_reply`，或取消时的 `stop_source` 和可选的 `stop_event_id`。 |
 | `runtime.skill_catalog`、`context.skills` | 每份新 [Skill 快照](skill-format.md#运行时快照)按 `part` 从零开始分块，内容存入 `data`。接下来的 `context.skills` 把 `catalog_id` 与 Turn 关联。后续 Turn 可直接引用，无需重写分块。 |
-| `runtime.context_segment`、`runtime.context_admitted`、`runtime.step_prepared` | 冻结的静态上下文、追加的消息和已准备的 Step 边界。`body_hash` 标识编码后的请求，`input_skills` 列出输入选中的 Skill。 |
+| `runtime.context_segment`、`runtime.context_admitted`、`runtime.step_prepared` | 冻结的静态上下文、追加的消息和已准备的 Step 边界。`body_hash` 标识编码后的请求，`input_skills` 列出输入选中的 Skill。 首次确认清单变更的 `runtime.step_prepared` 或 `runtime.compaction_finished` 带有 `catalog_changes`（`tools`、`skills`）。 |
 | `runtime.model_dispatched`、`model.response`、`model.error` | 派发标记、响应正文与 `stop_reason`，或请求失败信息。按 Agent、`turn` 和 `request_id` 匹配。 |
 | `runtime.provider_report`、`runtime.model_usage`、`runtime.provider_replay` | Provider 元数据、用量与可用的协议原生续接数据。 |
 | `runtime.model_retry`、`runtime.tool_arguments_rejected` | [重试阶段](#runtimemodel_retry-载荷)和执行前丢弃的无效工具参数。 |

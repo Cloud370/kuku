@@ -53,6 +53,24 @@ def startup_info(client):
         terminal.expect("New session", absent=("Actions and Skills",))
         sessions = client.request("GET", f"/sessions?{urlencode({'workspace': workspace})}").as_json()
         assert sessions["sessions"] == []
+        terminal.submit("Use the current catalog")
+        first = client.provider.next("Use the current catalog")
+        first.text("Catalog baseline ready.")
+        terminal.expect("Catalog baseline ready.", state="Finished", absent=("Catalog updated",))
+        add_skill("after-start")
+        terminal.submit("Continue after adding a Skill")
+        changed = client.provider.next("Continue after adding a Skill")
+        assert changed.request["tools"] == first.request["tools"]
+        assert changed.request["messages"][:len(first.request["messages"])] == first.request["messages"]
+        assert "after-start" in json.dumps(changed.request["messages"])
+        changed.text("Catalog update received.")
+        terminal.expect("Catalog update received.", state="Finished", also=("Catalog updated", "Skills"))
+        terminal.submit("Continue with no changes")
+        same = client.provider.next("Continue with no changes")
+        assert json.dumps(same.request["messages"]).count("<kuku_skill_changes>") == 1
+        same.text("Same catalog confirmed.")
+        final = terminal.expect("Same catalog confirmed.", state="Finished")["screen"]
+        assert final.count("Catalog updated") == 1, final
         terminal.exit_cleanly()
 
 

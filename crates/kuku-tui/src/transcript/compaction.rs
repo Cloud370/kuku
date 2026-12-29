@@ -24,6 +24,7 @@ pub(super) enum Compaction {
         summary_output_tokens: Option<u64>,
         messages: Option<u64>,
         summary: String,
+        catalog_changes: Option<String>,
     },
     Ended {
         elapsed_ms: Option<u64>,
@@ -60,6 +61,7 @@ impl Compaction {
                 summary_output_tokens: field("summary_output_tokens").as_u64(),
                 messages: field("checkpointed_messages").as_u64(),
                 summary: capped(entry.text.as_deref(), MAX_BODY_BYTES),
+                catalog_changes: super::catalog_changes(entry),
             },
             status @ ("failed" | "cancelled" | "interrupted") => Self::Ended {
                 elapsed_ms: field("elapsed_ms").as_u64(),
@@ -151,6 +153,7 @@ impl Compaction {
                 summary_output_tokens,
                 messages,
                 summary,
+                catalog_changes,
             } => {
                 let frame = CardFrame::timeline(width);
                 let width = frame.content_width();
@@ -161,6 +164,14 @@ impl Compaction {
                     heading.line.extend(Row::fit(timing, room).spans);
                 }
                 let mut rows = vec![heading];
+                if let Some(changes) = catalog_changes {
+                    rows.push(Row::caption(
+                        ui().history_catalog_changed(),
+                        changes,
+                        MUTED,
+                        width,
+                    ));
+                }
                 if let Some((before, after)) = input_tokens {
                     rows.push(context_tokens(*before, *after, width));
                 }

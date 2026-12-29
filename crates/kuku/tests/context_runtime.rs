@@ -517,7 +517,7 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
         ] {
             assert_eq!(1, description.matches(method).count(), "{description}");
         }
-        assert!(!description.contains("tools.tool_search("));
+        assert!(description.contains("tools.tool_search("));
         assert_eq!(
             usize::from(index > 0),
             encoded.matches("CHANGED_POLICY").count()

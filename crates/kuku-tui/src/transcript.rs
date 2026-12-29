@@ -695,6 +695,19 @@ impl Clone for Record {
     }
 }
 
+fn catalog_changes(entry: &HistoryEntry) -> Option<String> {
+    let kinds = entry.details.get("catalog_changes")?.as_array()?;
+    match (
+        kinds.iter().any(|k| k == "tools"),
+        kinds.iter().any(|k| k == "skills"),
+    ) {
+        (true, true) => Some(format!("{} · Skills", ui().history_catalog_tools())),
+        (true, false) => Some(ui().history_catalog_tools().into()),
+        (false, true) => Some("Skills".into()),
+        _ => None,
+    }
+}
+
 impl Record {
     fn from_entry(mut entry: HistoryEntry) -> Option<Self> {
         let mut key = Key::Event(entry.id);
@@ -760,6 +773,9 @@ impl Record {
                 Body::Tool(Box::new(Tool::from_entry(&entry)))
             }
             HistoryKind::JobFinished => Body::Job(JobNotice::from_entry(&entry)),
+            HistoryKind::CatalogChanged => {
+                Body::Notice(NoticeKind::Catalog, catalog_changes(&entry)?, MUTED)
+            }
             HistoryKind::Question => Body::Notice(NoticeKind::Question, text, WARNING),
             HistoryKind::Permission => Body::Notice(NoticeKind::Permission, text, WARNING),
             HistoryKind::QuestionReply => Body::Notice(NoticeKind::Answer, text, ACCENT),

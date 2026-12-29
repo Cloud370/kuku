@@ -47,6 +47,25 @@ fn compact(text: &str) -> String {
 }
 
 #[test]
+fn catalog_notices_are_visible_once_and_cannot_impersonate_a_message() {
+    let mut transcript = Transcript::default();
+    let entry: HistoryEntry = serde_json::from_value(json!({
+        "id": 7, "agent": "main", "turn": 1, "type": "catalog_changed",
+        "catalog_changes": ["tools", "skills"], "text": "not a user request"
+    }))
+    .unwrap();
+    transcript.apply(entry.clone(), None);
+    transcript.apply(entry, None);
+    let visible = rows(&mut transcript).join("\n");
+    assert_eq!(visible.matches("Catalog updated").count(), 1, "{visible}");
+    assert!(
+        visible.contains("Tools") && visible.contains("Skills"),
+        "{visible}"
+    );
+    assert!(!visible.contains("not a user request"));
+}
+
+#[test]
 fn compaction_progress_updates_the_same_card_and_reveals_the_checkpoint_on_request() {
     let mut transcript = Transcript::default();
     let started = serde_json::from_value(json!({

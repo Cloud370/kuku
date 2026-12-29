@@ -107,7 +107,7 @@ pub struct McpBinding {
     pub scope: String,
 }
 
-fn valid_tool_name(name: &str) -> bool {
+pub(crate) fn valid_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name
@@ -134,7 +134,7 @@ impl McpBinding {
     }
 }
 
-/// Immutable tool definition captured when the Session opens.
+/// An immutable tool definition for one catalog revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSpec {
     /// Unique tool name; built-in tool names cannot be replaced.
@@ -578,7 +578,7 @@ pub fn validate_model_config(
 #[derive(Debug, Clone)]
 pub(crate) struct RegisteredTool {
     pub(crate) fingerprint: String,
-    pub(crate) spec: ToolSpec,
+    pub(crate) spec: Arc<ToolSpec>,
     pub(crate) adapter: Arc<dyn ToolAdapter>,
 }
 

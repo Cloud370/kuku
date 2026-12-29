@@ -57,13 +57,15 @@ async fn reconnect_binds_the_effective_environment_without_exposing_launch_detai
     install(&mut original, std::slice::from_ref(&entry))
         .await
         .unwrap();
-    assert_eq!(original.tools.len(), 2);
-    let spec = original.tools[1].definition();
+    assert_eq!(original.mcp_servers.len(), 1);
+    let tools = original.mcp_servers[0].tools();
+    assert_eq!(tools.len(), 2);
+    let spec = &tools[1];
     assert_eq!(spec.name, "mcp__t3_code__Second.echo");
     assert!(spec.binding.is_some());
     let exposed = format!(
         "{:?} {}",
-        original.tools,
+        original.mcp_servers,
         serde_json::to_string(&spec).unwrap()
     );
     for secret in [
@@ -83,7 +85,7 @@ async fn reconnect_binds_the_effective_environment_without_exposing_launch_detai
         install(&mut reopened, std::slice::from_ref(&entry))
             .await
             .unwrap();
-        let current = reopened.tools[1].definition();
+        let current = &reopened.mcp_servers[0].tools()[1];
         assert_eq!(spec.input_schema, current.input_schema);
         assert_eq!(spec.binding == current.binding, same);
     }
@@ -136,7 +138,7 @@ async fn every_entry_is_checked_before_the_first_process_starts() {
         assert!(!error.contains("private"));
     }
     assert!(!root.path().join("started").exists());
-    assert!(options.tools.is_empty());
+    assert!(options.mcp_servers.is_empty());
 }
 
 #[tokio::test]
@@ -159,5 +161,5 @@ async fn oversized_or_failed_discovery_publishes_no_partial_catalog() {
         .await
         .unwrap_err();
     assert_eq!(error, "mcpServers[1]: MCP stdio discovery failed");
-    assert!(options.tools.is_empty());
+    assert!(options.mcp_servers.is_empty());
 }

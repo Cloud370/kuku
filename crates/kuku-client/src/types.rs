@@ -658,6 +658,8 @@ pub enum HistoryKind {
     Status,
     /// Persisted execution failure.
     Error,
+    /// Changes to the selected Agent's available tools or Skills.
+    CatalogChanged,
     /// A durable provider retry decision.
     Retry,
     /// Progress or a terminal outcome of context compaction.

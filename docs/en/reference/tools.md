@@ -55,7 +55,11 @@ An explicit `tools` list replaces the preset's list. With `tools: []` the Agent 
 
 Direct calls, discovery and scripts share the Agent's tool selection. Common tools include full definitions. For **deferred** tools, the model first sees names and short descriptions, or counts by source for a large directory. Looking up a definition leaves the original tool list and messages in place.
 
-`tool_search` appears when the selection includes deferred or scriptable external tools. Use a keyword query such as `tool_search({query: "echo", source: "repo"})` or supply 1–16 exact `names`. The optional `source` is a server key, `host` or `builtin`. To browse one source, pass just `source` and any paging options. Pages default to 6 definitions, at most 16. If the MCP server itself is named `host` or `builtin`, use `mcp:host` or `mcp:builtin` as its source. Copy the tool name unchanged.
+The default tool set includes `tool_search` and `call_tool` from the first request. If a host limits the tool set, selected deferred tools make both available. A scriptable external tool alone adds only search. An empty selection exposes neither.
+
+A new directory replaces the previous directory. A revision can indicate changed parameters, permissions or a server upgrade even when the names match. Check the current definition when you need a tool. An update requires no action.
+
+Use a keyword query such as `tool_search({query: "echo", source: "repo"})` or supply 1–16 exact `names`. The optional `source` is a server key, `host` or `builtin`. To browse one source, pass just `source` and any paging options. Pages default to 6 definitions, at most 16. If the MCP server itself is named `host` or `builtin`, use `mcp:host` or `mcp:builtin` as its source. Copy the tool name unchanged.
 
 If a result lists names without schemas, ask for one definition in a separate call with `names: [name], limit: 1`. A single definition can exceed the shared preview target. The model request still has to fit. A spelling suggestion never runs a tool on your behalf.
 

@@ -319,7 +319,7 @@ impl ToolAdapter for AppVersion {
 Make `options` mutable and insert `options.tools.push(std::sync::Arc::new(AppVersion));` before `Session::open`. In `run`, set `tools: Some(vec!["app_version".into(), "run_js".into()])` and ask “What version of the host app is running?”
 
 - `deferred(true)` lets the model look up the schema and call the tool without JavaScript. Names containing a dot or longer than 64 bytes always use discovery.
-- `scriptable(true)` also lets a selected `run_js` call the tool. Both options default to false on `ToolSpec::new`. Select the target by exact name. Kuku adds `tool_search` for either option and `call_tool` for deferred tools. Leave those helpers out of `AgentConfig.tools`. Inspect `session.agent_selection("main")?.tools` for the full selection, including deferred definitions. [Model calls and script syntax](tools.md#find-and-call-a-tool)
+- `scriptable(true)` also lets a selected `run_js` call the tool. Both options default to false on `ToolSpec::new`. Select the target by exact name. The default selection includes both discovery helpers. In explicit selections, kuku adds `tool_search` for either option and `call_tool` for deferred tools. Leave those helpers out of `AgentConfig.tools`. Inspect `session.agent_selection("main")?.tools` for the full selection, including deferred definitions. [Model calls and script syntax](tools.md#find-and-call-a-tool)
 - Keep `definition()` local and stable. Kuku checks it again before execution. Validate business rules and the full schema in your adapter. Kuku checks object arguments and common constraints, with limits of 32 nesting levels and 65,536 checks. It leaves references, patterns and composite schemas to the adapter.
 - Declare actual effects. Top-level `ToolAccess::Read` calls can overlap other tools. `Write` and `Execute` run in order with the Agent’s workspace changes. For long operations, listen for `cancellation.cancelled()`, clean up owned work before returning and set `ToolOutput.cleanup_incomplete` if cleanup failed. Set `ToolOutput.outcome_unknown` separately if the effect could not be confirmed.
 
@@ -342,17 +342,18 @@ let python = if cfg!(windows) { "python" } else { "python3" };
 let server = kuku::mcp::StdioServer::new(
     "repo", "team-a", python, ["-I", "-u", script, "normal", "demo"], &options.workspace,
 ).env("MCP_FIXTURE", "test-env-secret");
-options.tools.extend(server.tools().await?);
+options.mcp_servers.push(server.connect().await?);
 ```
 
 In `run`, set `tools: Some(vec!["mcp__repo__Second.echo".into()])` and ask “Call Second.echo with operation structured.” The [test fixture](../../../crates/kuku/tests/mcp_stdio.rs) expects the literal value above and writes marker files in the working directory.
 
-For your own server, substitute its key, account label, executable, arguments and environment. Inspect `tool.definition().name` on each returned adapter for the exact name to select. All discovered tools default to deferred and scriptable. Add `run_js` to use them in scripts.
+For your own server, substitute its key, account label, executable, arguments and environment. Call `tools()` on the connected server to inspect the exact names. All discovered tools default to deferred and scriptable. Add `run_js` to use them in scripts.
 
-- `tools().await` starts the process and lists its tools. The working directory must match the Agent’s workspace. The child inherits only `PATH`, `HOME`, `USERPROFILE`, `SYSTEMROOT`, `TEMP`, `TMP`, `TMPDIR` and `LANG` when set. Add server-specific variables with `.env(key, value)`.
+- `connect().await` starts the process and lists its tools. The working directory must match the Agent’s workspace. The child inherits only `PATH`, `HOME`, `USERPROFILE`, `SYSTEMROOT`, `TEMP`, `TMP`, `TMPDIR` and `LANG` when set. Add server-specific variables with `.env(key, value)`.
 - One connection runs calls serially. Discovery allows 64 pages and 128 tools, with a 1 MiB limit per message. Invalid, duplicate or incomplete catalogs fail discovery. `.timeout(duration)` sets the discovery deadline and each call’s deadline including queue time. The default is 30 seconds. Choose a positive duration up to one day. Cleanup has a separate grace period.
 - Text blocks become `ToolOutput.content`. Object-valued `structuredContent` becomes `ToolOutput.data`. Non-text blocks are marked as omitted. Tool errors and JSON-RPC errors return error status.
-- Dropping all adapters closes the connection. After a disconnect, a catalog change notice or an interrupted in-flight call, discover again and supply fresh adapters on reopen. Kuku never automatically replays the call.
+- For servers advertising `tools.listChanged`, `notifications/tools/list_changed` triggers a complete listing on the same connection. Subsequent Turns use the validated list. A queued call cannot run against a changed definition. Calls are never replayed.
+- Dropping the last server handle closes the connection. Reconnect on reopen after a disconnect, failed refresh or interrupted in-flight call. The host explicitly supplies new servers and changed launch settings.
 
 For your own transport, `spec.mcp(server, tool, scope)` sets the public name to `mcp__<server>__<tool>`, stores a `kuku::McpBinding` and enables both options. Your adapter still implements execution. The server key allows 1–64 ASCII letters, digits, hyphens or underscores, with no `__` or trailing underscore. The original tool name allows 1–128 of those characters plus dots. Use distinct server keys for accounts exposing the same tool. The [account scope](../how-it-works/permissions.md#mcp-servers) must be nonblank, at most 256 bytes and free of control characters.
 

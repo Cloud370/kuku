@@ -48,10 +48,11 @@ async fn marker(root: &Path, name: &str) {
 async fn discovery_binds_the_launch_target_and_rejects_incomplete_catalogs() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
-    let tools = server(root, "normal").tools().await.unwrap();
-    assert_eq!(tools.len(), 2);
-    assert_eq!(tools[0].definition().name, "mcp__repo__first");
-    let spec = tools[1].definition();
+    let tools = server(root, "normal").connect().await.unwrap();
+    let specs = tools.tools();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].name, "mcp__repo__first");
+    let spec = &specs[1];
     assert_eq!(spec.name, TOOL);
     assert!(spec.deferred && spec.scriptable);
     assert_eq!(spec.access, ToolAccess::Execute);
@@ -69,11 +70,8 @@ async fn discovery_binds_the_launch_target_and_rejects_incomplete_catalogs() {
 
     for mode in ["normal", "alternate"] {
         fs::remove_file(root.join("closed")).unwrap();
-        let tools = server(root, mode).tools().await.unwrap();
-        assert_eq!(
-            mode == "normal",
-            spec.binding == tools[1].definition().binding
-        );
+        let tools = server(root, mode).connect().await.unwrap();
+        assert_eq!(mode == "normal", spec.binding == tools.tools()[1].binding);
         drop(tools);
         marker(root, "closed").await;
     }
@@ -83,7 +81,7 @@ async fn discovery_binds_the_launch_target_and_rejects_incomplete_catalogs() {
         ("duplicate", "duplicate"),
         ("oversized", "oversized"),
     ] {
-        let error = server(root, mode).tools().await.unwrap_err().to_string();
+        let error = server(root, mode).connect().await.unwrap_err().to_string();
         assert!(error.contains(reason), "{mode}: {error}");
         assert!(!error.contains(SECRET));
     }
@@ -93,7 +91,7 @@ async fn discovery_binds_the_launch_target_and_rejects_incomplete_catalogs() {
 #[tokio::test]
 async fn idle_pings_do_not_exhaust_the_in_flight_reply_limit() {
     let root = tempfile::tempdir().unwrap();
-    let tools = server(root.path(), "idle").tools().await.unwrap();
+    let tools = server(root.path(), "idle").connect().await.unwrap();
     marker(root.path(), "alive").await;
     drop(tools);
     marker(root.path(), "closed").await;
@@ -159,7 +157,7 @@ async fn start_model(root: &Path, server: StdioServer, model: Model, tools: &[&s
     let mut config = common::test_config();
     common::set_test_model(&mut config, "openai", "fixture").think = kuku::config::ThinkLevel::Off;
     let mut options = SessionOptions::new(root, root.join("data"), config);
-    options.tools = server.tools().await.unwrap();
+    options.mcp_servers.push(server.connect().await.unwrap());
     options.model_adapter = Some(Arc::new(model));
     options.limits.max_requests_per_open = Some(2);
     let session = Session::open(options).await.unwrap();
@@ -326,17 +324,121 @@ async fn quickjs_discovers_and_calls_the_exact_stdio_tool_in_one_script() {
 }
 
 #[tokio::test]
+async fn an_idle_list_change_replaces_the_complete_selection_on_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut config = common::test_config();
+    common::set_test_model(&mut config, "openai", "fixture").think = kuku::config::ThinkLevel::Off;
+    let mut options = SessionOptions::new(root, root.join("data"), config);
+    options
+        .mcp_servers
+        .push(server(root, "watch").connect().await.unwrap());
+    options.model_adapter = Some(Arc::new(Model(vec![])));
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    session
+        .create_agent(
+            "child",
+            "child",
+            AgentConfig {
+                tools: Some(vec!["mcp__repo__first".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let child_tools = || {
+        session
+            .agent_selection("child")
+            .unwrap()
+            .tools
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>()
+    };
+    assert!(child_tools().iter().any(|name| name == "mcp__repo__first"));
+    let selected = || {
+        session
+            .agent_selection("main")
+            .unwrap()
+            .tools
+            .into_iter()
+            .filter(|t| t.name.starts_with("mcp__"))
+            .collect::<Vec<_>>()
+    };
+    assert!(selected().iter().any(|t| t.name == "mcp__repo__first"));
+    for id in ["first", "updated", "same"] {
+        if id == "updated" {
+            fs::write(root.join("refresh"), "").unwrap();
+            marker(root, "updated").await;
+            let tools = selected();
+            assert_eq!(child_tools(), ["tool_search", "call_tool"]);
+            assert_eq!(tools.len(), 2);
+            assert!(tools.iter().any(|t| t.name == "mcp__repo__added"));
+            assert!(tools.iter().any(
+                |t| t.name == TOOL && t.input_schema["properties"]["extra"]["type"] == "string"
+            ));
+        }
+        session.send(Input::new(id, "main", id)).unwrap();
+        session.wait_for_agent("main").await.unwrap();
+    }
+    let events = session.events(0, 256).unwrap();
+    let facts = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Unknown(v) => Some(v),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|v| v["kind"] == "runtime.context_segment")
+            .count(),
+        1
+    );
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|v| v["kind"] == "runtime.step_prepared")
+            .count(),
+        3
+    );
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|v| v["catalog_changes"] == json!(["tools"]))
+            .count(),
+        1
+    );
+    assert!(!root.join("calls").exists());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn broken_or_changed_connections_never_replay_or_redirect_a_call() {
     for (ops, expected) in [
         (&["disconnect", "later"], "error"),
         (&["changed", "later"], "ok"),
+        (&["broken-refresh", "later"], "ok"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let session = start(root, server(root, "normal"), ops).await;
         session.wait_for_agent("main").await.unwrap();
         result(&session, ops[0], expected);
-        result(&session, "later", "blocked");
+        let (blocked, _) = result(&session, "later", "blocked");
+        if ops[0] == "changed" {
+            assert!(blocked.contains("tool changed"), "{blocked}");
+            let selection = session.agent_selection("main").unwrap();
+            assert!(
+                selection
+                    .tools
+                    .iter()
+                    .any(|t| t.name == TOOL && t.description == "Revised definition")
+            );
+        }
         assert_eq!(
             fs::read_to_string(root.join("calls")).unwrap().trim(),
             ops[0]

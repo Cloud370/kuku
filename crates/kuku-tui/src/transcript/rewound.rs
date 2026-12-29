@@ -462,6 +462,7 @@ fn entry_text(entry: &HistoryEntry) -> Option<String> {
         HistoryKind::Error => ui().history_error_status(text.to_string()),
         HistoryKind::Retry => ui().history_retry_status(text.to_string()),
         HistoryKind::Compaction => ui().history_compact_status(text.to_string()),
+        HistoryKind::CatalogChanged => ui().history_catalog_changed().into(),
         HistoryKind::Other => return None,
     })
 }

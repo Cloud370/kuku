@@ -360,6 +360,7 @@ pub(super) fn tool_record(entry: &HistoryEntry) -> Option<OutputLine> {
         | HistoryKind::TurnSummary
         | HistoryKind::JobFinished
         | HistoryKind::Retry
+        | HistoryKind::CatalogChanged
         | HistoryKind::Compaction
         | HistoryKind::Other => return None,
     };

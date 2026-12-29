@@ -113,7 +113,7 @@ pub(crate) struct SessionInner {
     journal_failure: OnceLock<String>,
     live: broadcast::Sender<observe::LiveObservation>,
     pub(crate) model_capacity: Arc<Semaphore>,
-    pub(crate) tool_adapters: std::collections::BTreeMap<String, crate::adapter::RegisteredTool>,
+    host_tools: Arc<BTreeMap<String, crate::adapter::RegisteredTool>>,
     pub(crate) model_budget: crate::query::ModelBudget,
     lease: Mutex<Option<SessionLease>>,
     close_result: Mutex<Option<watch::Receiver<CloseOutcome>>>,
@@ -198,6 +198,8 @@ impl Worker {
 #[derive(Clone)]
 pub struct Session {
     pub(crate) inner: Arc<SessionInner>,
+    // Turn handles pin one selection for discovery, permission checks and execution.
+    pub(crate) tool_adapters: Arc<BTreeMap<String, crate::adapter::RegisteredTool>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -265,7 +267,8 @@ impl Session {
                 "host_guidance must be nonblank and at most 4096 bytes".into(),
             ));
         }
-        let tool_adapters = selection::register_tools(&options)?;
+        let host_tools = Arc::new(selection::register_tools(&options)?);
+        selection::current_tools(&options, &host_tools)?;
         options.workspace = std::fs::canonicalize(&options.workspace)
             .map_err(|_| Error::InvalidWorkspacePath(options.workspace.display().to_string()))?;
         crate::util::fs_sync::create_dir_all(&options.data_dir)?;
@@ -323,6 +326,7 @@ impl Session {
         let model_capacity = Arc::new(Semaphore::new(options.limits.max_model_requests));
         let model_budget = crate::query::ModelBudget::new(options.limits.max_requests_per_open);
         let session = Self {
+            tool_adapters: Arc::clone(&host_tools),
             inner: Arc::new(SessionInner {
                 id,
                 script_permission_replies: Mutex::new(HashMap::new()),
@@ -341,7 +345,7 @@ impl Session {
                 journal_failure: OnceLock::new(),
                 live,
                 model_capacity,
-                tool_adapters,
+                host_tools,
                 model_budget,
                 lease: Mutex::new(Some(lease)),
                 close_result: Mutex::new(None),

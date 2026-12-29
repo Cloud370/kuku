@@ -172,7 +172,10 @@ impl ToolIoObserver {
 
     fn publish(&self, phase: ToolIoPhase) {
         if let Some(inner) = self.runtime.upgrade() {
-            let session = Session { inner };
+            let session = Session {
+                tool_adapters: Arc::clone(&inner.host_tools),
+                inner,
+            };
             let mut state = session.inner.state.lock().unwrap();
             if !self.finished.load(Ordering::Acquire)
                 && let Some(agent) = state.agents.get_mut(&self.address)

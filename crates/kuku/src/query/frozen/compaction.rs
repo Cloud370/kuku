@@ -722,6 +722,7 @@ fn checkpoint_fixture(messages: Vec<AdmittedMessage>) -> ContextCommit {
         context_prepare_us: 0,
         events_read: 0,
         input_skills: vec![],
+        catalog_changes: vec![],
     }
 }
 

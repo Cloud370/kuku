@@ -260,6 +260,8 @@ pub struct SessionOptions {
     pub provider_trace: crate::ProviderTraceMode,
     /// Additional finite tool definitions captured when this runtime opens.
     pub tools: Vec<Arc<dyn crate::ToolAdapter>>,
+    /// Trusted, already connected MCP servers. Each Turn sees a fixed catalog.
+    pub mcp_servers: Vec<crate::mcp::Server>,
     /// Host-supplied behavior for specific Agent addresses on this open.
     pub harnesses: std::collections::BTreeMap<String, Arc<dyn crate::Harness>>,
     /// Whether ordinary messages from another Agent may start a worker directly.
@@ -319,6 +321,7 @@ impl SessionOptions {
             model_adapter: None,
             provider_trace: crate::ProviderTraceMode::Auto,
             tools: Vec::new(),
+            mcp_servers: Vec::new(),
             harnesses: Default::default(),
             message_activation: Activation::Wake,
             background_activation: Activation::Wake,

@@ -125,6 +125,17 @@ function transcriptMessage(entry: Entry) {
           {entry.allow ? "Allowed" : "Denied"} · {entry.request_id}
         </p>
       );
+    case "catalog_changed":
+    case "compaction": {
+      const changes = entry.catalog_changes;
+      if (!changes?.length) return null;
+      return (
+        <p className="text-xs text-[var(--color-text-muted)]">
+          Catalog updated{changes.includes("tools") && " · Tools"}
+          {changes.includes("skills") && " · Skills"}
+        </p>
+      );
+    }
     case "status": {
       if (entry.status === "cancelled" && entry.turn !== undefined && entry.turn !== null) {
         return <CancelledNotice turnNumber={entry.turn} />;

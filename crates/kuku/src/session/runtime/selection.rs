@@ -47,10 +47,36 @@ pub(super) fn register_tools(options: &SessionOptions) -> Result<BTreeMap<String
             spec.name.clone(),
             RegisteredTool {
                 fingerprint: crate::util::json::fingerprint(&spec)?,
-                spec,
+                spec: Arc::new(spec),
                 adapter: adapter.clone(),
             },
         );
+    }
+    Ok(tools)
+}
+
+pub(super) fn current_tools(
+    options: &SessionOptions,
+    host: &Arc<BTreeMap<String, RegisteredTool>>,
+) -> Result<Arc<BTreeMap<String, RegisteredTool>>> {
+    let mut tools = Arc::clone(host);
+    for server in &options.mcp_servers {
+        for tool in server.snapshot().iter() {
+            if tools.len() >= 128 {
+                return Err(Error::InvalidArgument(
+                    "at most 128 host tools are supported".into(),
+                ));
+            }
+            if Arc::make_mut(&mut tools)
+                .insert(tool.spec.name.clone(), tool.clone())
+                .is_some()
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "duplicate MCP tool '{}'",
+                    tool.spec.name
+                )));
+            }
+        }
     }
     Ok(tools)
 }
@@ -131,6 +157,12 @@ impl SessionOptions {
 }
 
 impl Session {
+    pub(super) fn with_current_tools(&self) -> Result<Self> {
+        let mut session = self.clone();
+        session.tool_adapters = current_tools(&self.inner.options, &self.inner.host_tools)?;
+        Ok(session)
+    }
+
     /// Inspect context settings for the next request using the current host limits.
     pub fn context_status(&self, view: &super::AgentView) -> Result<crate::adapter::ContextStatus> {
         let resolved = self.resolve_model(&view.snapshot.config)?;
@@ -162,9 +194,10 @@ impl Session {
     ) -> Result<AgentSelection> {
         let config = self.resolve_defaults(address, config)?;
         let resolved = self.resolve_model(&config)?;
+        let session = self.with_current_tools()?;
         let tools = crate::query::discovery::selection(
-            self,
-            &self.selected_tools(address, &config, &resolved)?,
+            &session,
+            &session.selected_tools(address, &config, &resolved)?,
         );
         Ok(AgentSelection {
             request_url: crate::provider::prepare::request_url(&resolved)
@@ -220,8 +253,7 @@ impl Session {
         };
         let available = session_tools(!config.no_skills)
             .chain(
-                self.inner
-                    .tool_adapters
+                self.tool_adapters
                     .values()
                     // Skip unselected external schemas before cloning their JSON trees.
                     .filter(|tool| {
@@ -241,6 +273,7 @@ impl Session {
                 )
             })
             .collect::<Vec<_>>();
+        let mut discovery = config.tools.is_none();
         let mut selected_tools = if let Some(selected) = &config.tools {
             for name in selected {
                 if disabled_collaboration_tool(name) {
@@ -249,6 +282,18 @@ impl Session {
                     )));
                 }
                 if !available.iter().any(|tool| tool.name == *name) {
+                    // A live MCP selection is an exact allowlist. Removing the
+                    // last match must leave the Agent usable and its prefix intact.
+                    if self
+                        .inner
+                        .options
+                        .mcp_servers
+                        .iter()
+                        .any(|server| server.owns(name))
+                    {
+                        discovery = true;
+                        continue;
+                    }
                     return Err(Error::InvalidArgument(format!(
                         "selected tool '{name}' is not available"
                     )));
@@ -266,7 +311,7 @@ impl Session {
         if address != "main" || !self.inner.options.allow_memory_writes {
             selected_tools.retain(|tool| tool.name != "update_memory");
         }
-        crate::query::discovery::install(self, &mut selected_tools);
+        crate::query::discovery::install(self, &mut selected_tools, discovery);
         crate::tool::run_js::describe_selected_tools(&mut selected_tools);
         Ok(selected_tools)
     }
@@ -314,7 +359,8 @@ impl Session {
                 .map_err(|_| Error::InvalidWorkspacePath(workspace.display().to_string()))?;
         }
         let resolved = self.resolve_model(&config)?;
-        self.selected_tools(address, &config, &resolved)?;
+        self.with_current_tools()?
+            .selected_tools(address, &config, &resolved)?;
         Ok(config)
     }
 }

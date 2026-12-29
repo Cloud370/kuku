@@ -12,7 +12,10 @@ use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Session, ToolSpec};
 
 fn spec<'a>(session: &'a Session, name: &str) -> Option<&'a ToolSpec> {
-    session.inner.tool_adapters.get(name).map(|tool| &tool.spec)
+    session
+        .tool_adapters
+        .get(name)
+        .map(|tool| tool.spec.as_ref())
 }
 
 fn external<'a>(
@@ -22,8 +25,9 @@ fn external<'a>(
     registry.iter().filter_map(|tool| spec(session, &tool.name))
 }
 
-pub(crate) fn install(session: &Session, registry: &mut Vec<ToolDefinition>) {
-    let deferred = external(session, registry).any(ToolSpec::is_deferred);
+pub(crate) fn install(session: &Session, registry: &mut Vec<ToolDefinition>, keep_discovery: bool) {
+    // The first deferred tool must not change the default provider declarations.
+    let deferred = keep_discovery || external(session, registry).any(ToolSpec::is_deferred);
     if !deferred && !external(session, registry).any(|spec| spec.scriptable) {
         return;
     }
@@ -117,13 +121,13 @@ pub(super) fn fingerprint(
     tool: &ToolDefinition,
 ) -> crate::Result<String> {
     use crate::util::json::fingerprint;
-    if let Some(adapter) = session.inner.tool_adapters.get(&tool.name) {
+    if let Some(adapter) = session.tool_adapters.get(&tool.name) {
         return Ok(adapter.fingerprint.clone());
     }
     if tool.name == "run_js" {
         let handles: Vec<_> = registry
             .iter()
-            .filter_map(|tool| session.inner.tool_adapters.get(&tool.name))
+            .filter_map(|tool| session.tool_adapters.get(&tool.name))
             .filter(|tool| tool.spec.scriptable)
             .map(|tool| &tool.fingerprint)
             .collect();
@@ -138,10 +142,17 @@ pub(super) fn fingerprint(
 pub(crate) fn directory(
     session: &Session,
     registry: &[ToolDefinition],
-) -> Option<CanonicalMessage> {
+) -> crate::Result<Option<CanonicalMessage>> {
+    let mut fingerprints = Vec::new();
     let mut entries = BTreeMap::new();
     let mut counts = BTreeMap::new();
-    for spec in external(session, registry).filter(|spec| spec.is_deferred()) {
+    for tool in registry
+        .iter()
+        .filter_map(|tool| session.tool_adapters.get(&tool.name))
+        .filter(|tool| tool.spec.is_deferred())
+    {
+        let spec = &tool.spec;
+        fingerprints.push(&tool.fingerprint);
         *counts.entry(source(Some(spec))).or_insert(0usize) += 1;
         let line = spec
             .description
@@ -152,13 +163,15 @@ pub(crate) fn directory(
         entries.insert(&spec.name, line.chars().take(96).collect::<String>());
     }
     if entries.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let mut text = json!({"deferred_tools":entries}).to_string();
+    // A schema, permission or binding change can leave every short label unchanged.
+    let revision = crate::util::json::fingerprint(&fingerprints)?;
+    let mut text = json!({"deferred_tools":entries, "revision":revision}).to_string();
     if text.len() > 6144 {
-        text = json!({"deferred_tools_by_source":counts}).to_string();
+        text = json!({"deferred_tools_by_source":counts,"revision":revision}).to_string();
     }
-    Some(CanonicalMessage::user_text(text))
+    Ok(Some(CanonicalMessage::user_text(text)))
 }
 
 /// A spelling hint never changes dispatch. Only compare names available to this Agent.

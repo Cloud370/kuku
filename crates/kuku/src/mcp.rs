@@ -1,5 +1,5 @@
 //! Opt-in [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
-//! tools for the `tools` field of [`SessionOptions`](crate::SessionOptions).
+//! tools for the `mcp_servers` field of [`SessionOptions`](crate::SessionOptions).
 //!
 //! The host chooses a trusted executable and account. Discovery starts that process
 //! immediately. Each returned adapter uses the Session's normal authorization and
@@ -12,7 +12,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -21,6 +21,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
 
+use crate::adapter::RegisteredTool;
 use crate::permission::ToolAuthorization;
 use crate::util::json::{fingerprint, write_bounded_json};
 use crate::{
@@ -39,7 +40,7 @@ const MAX_TOOLS: usize = 128;
 /// let server = kuku::mcp::StdioServer::new(
 ///     "projects", "work-account", "project-server", ["--stdio"], &options.workspace,
 /// );
-/// options.tools.extend(server.tools().await?);
+/// options.mcp_servers.push(server.connect().await?);
 /// # Ok(())
 /// # }
 /// ```
@@ -108,17 +109,16 @@ impl StdioServer {
         self
     }
 
-    /// Start the server and retrieve its complete, immutable tool catalog.
+    /// Start the server and validate its complete tool list.
     ///
-    /// Tools share one connection and run serially. Dropping all adapters closes
-    /// the connection. A disconnect, changed catalog or interrupted in-flight call
-    /// retires the connection. The host must explicitly discover a new catalog.
-    /// Calls are never replayed.
+    /// Tools share one serial connection. A server advertising `listChanged`
+    /// can update its catalog for future Turns. A disconnect, failed refresh
+    /// or interrupted in-flight call retires the connection. Calls are never replayed.
     ///
     /// Returns an error for invalid settings, failed negotiation or an incomplete,
     /// duplicate or oversized catalog. Messages are limited to 1 MiB, discovery to
     /// 64 pages and 128 tools. Launch parameters enter the binding as a digest.
-    pub async fn tools(mut self) -> Result<Vec<Arc<dyn ToolAdapter>>> {
+    pub async fn connect(mut self) -> Result<Server> {
         if !McpBinding::valid_server(&self.server) {
             return Err(Error::InvalidArgument("invalid MCP server key".into()));
         }
@@ -149,40 +149,70 @@ impl StdioServer {
             cwd.as_os_str(),
         ))?;
         let mut connection = stdio::Connection::spawn(&mut self.command)?;
-        let discovery = timeout_at(
-            deadline,
-            discover(&mut connection, &self.server, &self.scope, target),
-        )
-        .await;
-        let specs = match discovery.unwrap_or_else(|_| Err(discovery_timeout())) {
-            Ok(specs) if !specs.is_empty() => specs,
-            other => {
+        let (ready, slots) = mpsc::channel(1);
+        let discovery = timeout_at(deadline, async {
+            let (scope, list_changed) = initialize(&mut connection, &self.scope, target).await?;
+            let client = Arc::new(Client {
+                server: self.server,
+                scope,
+                list_changed,
+                cwd,
+                timeout: self.timeout,
+                slots: Mutex::new(slots),
+                tools: RwLock::default(),
+            });
+            client.refresh(&mut connection).await?;
+            Ok(Server(client))
+        })
+        .await
+        .unwrap_or_else(|_| Err(discovery_timeout()));
+        match discovery {
+            Ok(server) => {
+                tokio::spawn(connection.serve(ready, Arc::downgrade(&server.0)));
+                Ok(server)
+            }
+            Err(error) => {
                 if !connection.close().await {
                     return Err(io::Error::other(
                         "MCP discovery ended with unconfirmed process cleanup",
                     )
                     .into());
                 }
-                return other.map(|_| Vec::new());
+                Err(error)
             }
-        };
-        let (ready, slots) = mpsc::channel(1);
-        let client = Arc::new(Client {
-            cwd,
-            timeout: self.timeout,
-            slots: Mutex::new(slots),
-        });
-        tokio::spawn(connection.serve(ready));
-        Ok(specs
-            .into_iter()
-            .map(|(name, spec)| {
-                Arc::new(Tool {
-                    client: client.clone(),
-                    name,
-                    spec,
-                }) as Arc<dyn ToolAdapter>
+        }
+    }
+}
+
+/// A connected, host-authorized MCP server. Dropping the last handle closes it.
+#[derive(Clone)]
+pub struct Server(Arc<Client>);
+
+impl fmt::Debug for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("McpServer").field(&self.0.server).finish()
+    }
+}
+
+impl Server {
+    /// Inspect the most recently validated list without contacting the server.
+    pub fn tools(&self) -> Vec<ToolSpec> {
+        self.snapshot()
+            .iter()
+            .map(|tool| (*tool.spec).clone())
+            .collect()
+    }
+
+    pub(crate) fn owns(&self, name: &str) -> bool {
+        name.strip_prefix("mcp__")
+            .and_then(|name| name.split_once("__"))
+            .is_some_and(|(key, tool)| {
+                key == self.0.server && crate::adapter::valid_tool_name(tool)
             })
-            .collect())
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<[RegisteredTool]> {
+        Arc::clone(&self.0.tools.read().unwrap())
     }
 }
 
@@ -199,12 +229,11 @@ struct RemoteTool {
     input_schema: Value,
 }
 
-async fn discover(
+async fn initialize(
     connection: &mut stdio::Connection,
-    server: &str,
     scope: &str,
     target: String,
-) -> Result<Vec<(String, ToolSpec)>> {
+) -> Result<(String, bool)> {
     let init = connection
         .request(
             "initialize",
@@ -236,56 +265,79 @@ async fn discover(
         .send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
         .await?;
 
-    let mut params = json!({});
-    let mut seen = BTreeSet::new();
-    let mut cursors = BTreeSet::new();
-    let mut specs = Vec::new();
-    for _ in 0..MAX_PAGES {
-        let page = connection.request("tools/list", &params).await?.result()?;
-        let tools = page["tools"]
-            .as_array()
-            .ok_or_else(|| io::Error::other("invalid MCP tools/list"))?;
-        if tools.len() + specs.len() > MAX_TOOLS {
-            return Err(io::Error::other("too many MCP tools").into());
-        }
-        for item in tools {
-            let RemoteTool {
-                name,
-                description,
-                input_schema,
-            } = RemoteTool::deserialize(item)
-                .map_err(|_| io::Error::other("malformed MCP tool definition"))?;
-            let spec = ToolSpec::new(&name, description, input_schema, ToolAccess::Execute)
-                .mcp(server, &name, &scope);
-            if !spec.valid() || spec.input_schema["type"] != "object" || !seen.insert(name.clone())
-            {
-                return Err(io::Error::other("invalid or duplicate MCP tool definition").into());
+    Ok((scope, init["capabilities"]["tools"]["listChanged"] == true))
+}
+
+impl Client {
+    async fn refresh(self: &Arc<Self>, connection: &mut stdio::Connection) -> Result<()> {
+        let mut params = json!({});
+        let mut seen = BTreeSet::new();
+        let mut cursors = BTreeSet::new();
+        let mut specs = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let page = connection.request("tools/list", &params).await?.result()?;
+            let tools = page["tools"]
+                .as_array()
+                .ok_or_else(|| io::Error::other("invalid MCP tools/list"))?;
+            if tools.len() + specs.len() > MAX_TOOLS {
+                return Err(io::Error::other("too many MCP tools").into());
             }
-            specs.push((name, spec));
+            for item in tools {
+                let RemoteTool {
+                    name,
+                    description,
+                    input_schema,
+                } = RemoteTool::deserialize(item)
+                    .map_err(|_| io::Error::other("malformed MCP tool definition"))?;
+                let spec = ToolSpec::new(&name, description, input_schema, ToolAccess::Execute)
+                    .mcp(&self.server, &name, &self.scope);
+                if !spec.valid()
+                    || spec.input_schema["type"] != "object"
+                    || !seen.insert(name.clone())
+                {
+                    return Err(io::Error::other("invalid or duplicate MCP tool definition").into());
+                }
+                let spec = Arc::new(spec);
+                specs.push(RegisteredTool {
+                    fingerprint: fingerprint(spec.as_ref())?,
+                    adapter: Arc::new(Tool {
+                        client: Arc::downgrade(self),
+                        name,
+                        spec: Arc::clone(&spec),
+                    }),
+                    spec,
+                });
+            }
+            let Some(cursor) = page.get("nextCursor") else {
+                *self.tools.write().unwrap() = specs.into();
+                return Ok(());
+            };
+            let cursor = cursor
+                .as_str()
+                .ok_or_else(|| io::Error::other("invalid MCP pagination cursor"))?;
+            if cursor.len() > 4096 || !cursors.insert(cursor.to_owned()) {
+                return Err(io::Error::other("excessive or repeated MCP pagination cursor").into());
+            }
+            params = json!({"cursor":cursor});
         }
-        let Some(cursor) = page.get("nextCursor") else {
-            return Ok(specs);
-        };
-        let cursor = cursor
-            .as_str()
-            .ok_or_else(|| io::Error::other("invalid MCP pagination cursor"))?;
-        if cursor.len() > 4096 || !cursors.insert(cursor.to_owned()) {
-            return Err(io::Error::other("excessive or repeated MCP pagination cursor").into());
-        }
-        params = json!({"cursor":cursor});
+        Err(io::Error::other("MCP tools/list page limit exceeded").into())
     }
-    Err(io::Error::other("MCP tools/list page limit exceeded").into())
 }
 
 // The driver offers a single slot only while idle. Waiting for it can be
 // cancelled without dispatching a call or disturbing the active request.
 struct Client {
+    server: String,
+    scope: String,
+    list_changed: bool,
+    tools: RwLock<Arc<[RegisteredTool]>>,
     cwd: PathBuf,
     timeout: Duration,
     slots: Mutex<mpsc::Receiver<oneshot::Sender<Call>>>,
 }
 
 struct Call {
+    expected: Arc<ToolSpec>,
     name: String,
     arguments: Value,
     deadline: Instant,
@@ -294,9 +346,9 @@ struct Call {
 }
 
 struct Tool {
-    client: Arc<Client>,
+    client: Weak<Client>,
     name: String,
-    spec: ToolSpec,
+    spec: Arc<ToolSpec>,
 }
 
 impl fmt::Debug for Tool {
@@ -307,7 +359,7 @@ impl fmt::Debug for Tool {
 
 impl ToolAdapter for Tool {
     fn definition(&self) -> ToolSpec {
-        self.spec.clone()
+        (*self.spec).clone()
     }
 
     fn execute(
@@ -316,7 +368,10 @@ impl ToolAdapter for Tool {
         cancellation: ToolCancellation,
     ) -> AdapterFuture<'_, ToolOutput> {
         Box::pin(async move {
-            if action.workspace != self.client.cwd
+            let Some(client) = self.client.upgrade() else {
+                return Ok(disconnected());
+            };
+            if action.workspace != client.cwd
                 || action.binding != self.spec.binding
                 || action.tool.name != self.spec.name
                 || action.tool.input_schema != self.spec.input_schema
@@ -328,11 +383,11 @@ impl ToolAdapter for Tool {
                     "MCP authorization does not match the tool, arguments or workspace",
                 ));
             }
-            let deadline = Instant::now() + self.client.timeout;
+            let deadline = Instant::now() + client.timeout;
             let slot = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Ok(failure(ToolStatus::Cancelled, "MCP call cancelled before dispatch")),
-                result = timeout_at(deadline, async { self.client.slots.lock().await.recv().await }) => result,
+                result = timeout_at(deadline, async { client.slots.lock().await.recv().await }) => result,
             };
             let slot = match slot {
                 Ok(Some(slot)) => slot,
@@ -347,6 +402,7 @@ impl ToolAdapter for Tool {
             let (reply, response) = oneshot::channel();
             if slot
                 .send(Call {
+                    expected: Arc::clone(&self.spec),
                     name: self.name.clone(),
                     arguments: action.args,
                     deadline,

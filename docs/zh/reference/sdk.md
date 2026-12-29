@@ -319,7 +319,7 @@ impl ToolAdapter for AppVersion {
 把 `options` 声明为可变，在 `Session::open` 前加入 `options.tools.push(std::sync::Arc::new(AppVersion));`。在 `run` 中设置 `tools: Some(vec!["app_version".into(), "run_js".into()])`，然后问“宿主应用正在运行哪个版本？”
 
 - `deferred(true)` 让模型按需查询参数定义，无需写 JavaScript 就能调用。名称里有点号或超过 64 字节时，工具总是按需发现。
-- `scriptable(true)` 让选用了 `run_js` 的 Agent 也能在脚本中调用该工具。`ToolSpec::new` 默认关闭这两个选项。按精确名称选择目标工具。开启任一选项时，kuku 会添加 `tool_search`，有延迟工具时还会添加 `call_tool`。不要把这两个入口写进 `AgentConfig.tools`。用 `session.agent_selection("main")?.tools` 查看完整选择，包括延迟工具的定义。[模型调用与脚本写法](tools.md#查找和调用工具)
+- `scriptable(true)` 让选用了 `run_js` 的 Agent 也能在脚本中调用该工具。`ToolSpec::new` 默认关闭这两个选项。按精确名称选择目标工具。默认工具集已有两个发现入口。显式指定工具时，开启任一选项会添加 `tool_search`，有延迟工具时还会添加 `call_tool`。不要把这两个入口写进 `AgentConfig.tools`。用 `session.agent_selection("main")?.tools` 查看完整选择，包括延迟工具的定义。[模型调用与脚本写法](tools.md#查找和调用工具)
 - 保持 `definition()` 的返回值稳定，直接从本地读取。kuku 在执行前会再次核对定义。参数必须是对象，kuku 会检查常见约束，最多嵌套 32 层、检查 65,536 次。适配器负责业务规则和完整的 schema 校验，包括引用、模式匹配和组合条件。
 - 按真实影响声明权限。顶层 `ToolAccess::Read` 调用可以与其他工具并发。`Write` 和 `Execute` 与该 Agent 的工作区变更按序执行。长操作应监听 `cancellation.cancelled()`，返回前清理自己启动的工作。清理失败时设置 `ToolOutput.cleanup_incomplete`。无法确认操作结果时，单独设置 `ToolOutput.outcome_unknown`。
 
@@ -342,17 +342,18 @@ let python = if cfg!(windows) { "python" } else { "python3" };
 let server = kuku::mcp::StdioServer::new(
     "repo", "team-a", python, ["-I", "-u", script, "normal", "demo"], &options.workspace,
 ).env("MCP_FIXTURE", "test-env-secret");
-options.tools.extend(server.tools().await?);
+options.mcp_servers.push(server.connect().await?);
 ```
 
 在 `run` 中设置 `tools: Some(vec!["mcp__repo__Second.echo".into()])`，然后问“请调用 Second.echo，operation 传 structured”。[测试服务](../../../crates/kuku/tests/mcp_stdio.rs)要求环境变量的值与示例一致，并会在工作目录写入标记文件。
 
-接入自己的服务时，换成对应的服务标识、账号标识、可执行文件、参数和环境变量。用各适配器的 `tool.definition().name` 取得要选择的精确名称。发现的工具默认都延迟提供定义，且可在脚本中使用。需要脚本时加上 `run_js`。
+接入自己的服务时，换成对应的服务标识、账号标识、可执行文件、参数和环境变量。在已连接的服务上调用 `tools()` 查看工具的精确名称。发现的工具默认都延迟提供定义，且可在脚本中使用。需要脚本时加上 `run_js`。
 
-- `tools().await` 启动进程并获取工具清单。工作目录必须与 Agent 的工作区一致。子进程只继承已设置的 `PATH`、`HOME`、`USERPROFILE`、`SYSTEMROOT`、`TEMP`、`TMP`、`TMPDIR` 和 `LANG`。用 `.env(key, value)` 补充服务专用变量。
+- `connect().await` 启动进程并获取工具清单。工作目录必须与 Agent 的工作区一致。子进程只继承已设置的 `PATH`、`HOME`、`USERPROFILE`、`SYSTEMROOT`、`TEMP`、`TMP`、`TMPDIR` 和 `LANG`。用 `.env(key, value)` 补充服务专用变量。
 - 同一连接串行执行调用。发现时最多读取 64 页、128 个工具，每条消息最多 1 MiB。清单无效、有重名或不完整时，发现失败。`.timeout(duration)` 分别限制整个发现过程和每次调用，包含排队时间。默认 30 秒，必须大于零且不超过一天。清理另有宽限期。
 - 文本块写入 `ToolOutput.content`，对象形式的 `structuredContent` 写入 `ToolOutput.data`。非文本块会标明已省略。工具报错和 JSON-RPC 错误都会返回错误状态。
-- 所有适配器释放后连接关闭。断线、收到清单变更通知或在途调用被中断后，请重新发现工具，在重开时提供新的适配器。kuku 不会自动重放调用。
+- 如果服务声明了 `tools.listChanged`，收到 `notifications/tools/list_changed` 后，kuku 会在原连接上重新读取完整清单。校验通过后，新一轮才会使用它。旧调用的目标有变化时会被拦截。已执行的调用不会重放。
+- 最后一个服务句柄释放后，连接关闭。断线、刷新失败或在途调用被中断后，宿主需在重开时重新连接。添加新服务或更换启动参数也由宿主显式处理。
 
 自行实现传输时，用 `spec.mcp(server, tool, scope)` 将公开名称设为 `mcp__<server>__<tool>`，保存 `kuku::McpBinding` 并开启两个选项。适配器仍需实现执行逻辑。服务标识由 1–64 个 ASCII 字母、数字、连字符或下划线组成，不能含 `__` 或以下划线结尾。远端工具原名允许上述字符和点号，长度为 1–128 个字符。不同账号提供同名工具时，请用不同的服务标识。[账号范围](../how-it-works/permissions.md#mcp-服务)不能全为空白、超过 256 字节或含控制字符。
 

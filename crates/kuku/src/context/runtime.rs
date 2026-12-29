@@ -146,6 +146,7 @@ pub(crate) struct PrefixEncoding {
     // Index the trusted fact as the prefix is encoded, including on reopen
     // and rewind. Neither the Session tail nor input text identifies it.
     channel_notice: Option<usize>,
+    tool_directory: Option<usize>,
     instruction_indices: Arc<Vec<usize>>,
     hasher: Sha256,
     bytes: usize,
@@ -157,6 +158,7 @@ impl Default for PrefixEncoding {
         hasher.update(b"[");
         Self {
             channel_notice: None,
+            tool_directory: None,
             instruction_indices: Arc::default(),
             hasher,
             bytes: 0,
@@ -181,8 +183,10 @@ impl PrefixEncoding {
             }
             None => encoded.len(),
         };
-        if entry.origin == MessageOrigin::InputChannel {
-            self.channel_notice = Some(index);
+        match entry.origin {
+            MessageOrigin::InputChannel => self.channel_notice = Some(index),
+            MessageOrigin::ToolDirectory => self.tool_directory = Some(index),
+            _ => {}
         }
         if self.bytes != 0 {
             self.hasher.update(b",");
@@ -714,6 +718,12 @@ impl ContextCursor {
             .binary_search_by_key(&id, |source| source.event.id)
             .ok()
             .map(|i| &self.tail[i].event.payload)
+    }
+
+    pub(crate) fn tool_directory(&self) -> Option<&CanonicalMessage> {
+        self.admitted_encoding
+            .tool_directory
+            .map(|i| &self.admitted[i].message)
     }
 
     pub(crate) fn instruction_history(&self) -> impl Iterator<Item = &Arc<InstructionNotice>> {

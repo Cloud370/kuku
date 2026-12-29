@@ -208,7 +208,6 @@ impl WorkspaceHost {
     fn script_adapter(&self, name: &str) -> Option<&RegisteredTool> {
         self.actions
             .session
-            .inner
             .tool_adapters
             .get(name)
             .filter(|registered| registered.spec.scriptable && name != "call_tool")

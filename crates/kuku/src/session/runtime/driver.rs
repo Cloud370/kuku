@@ -412,9 +412,10 @@ impl Session {
     ) -> Result<TurnSetup> {
         let selection = self.resolve_defaults(address, selection)?;
         let config = Arc::new(self.current_model_config().into_owned());
-        let resolved = self.resolve_runtime(address, &selection, &config)?;
+        let session = self.with_current_tools()?;
+        let resolved = session.resolve_runtime(address, &selection, &config)?;
         Ok(TurnSetup {
-            session: self.clone(),
+            session,
             conversation: crate::conversation::address::ConversationAddress::parse(address)
                 .map_err(Error::InvalidArgument)?,
             workspace: self.workspace_for(&selection).to_owned(),
@@ -441,7 +442,7 @@ impl Session {
             self.inner.options.limits.max_output_tokens_per_request,
         )?;
         let registry = self.selected_tools(address, selection, &config)?;
-        let directory = crate::query::discovery::directory(self, &registry);
+        let directory = crate::query::discovery::directory(self, &registry)?;
         Ok(ResolvedRuntime {
             config,
             registry: registry.into(),

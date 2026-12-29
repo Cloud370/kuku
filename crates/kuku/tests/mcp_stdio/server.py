@@ -73,6 +73,22 @@ page = {"tools": [tool("first" if mode == "duplicate" else "Second.echo")]}
 if mode == "cycle":
     page["nextCursor"] = cursor
 send(id=second, result=page)
+if mode == "watch":
+    while not Path("refresh").exists():
+        time.sleep(0.01)
+    send(method="notifications/tools/list_changed")
+    request_id, params = request("tools/list")
+    assert params == {}
+    send(id=request_id, result={"tools": [tool("added")], "nextCursor": cursor})
+    request_id, params = request("tools/list")
+    assert params == {"cursor": cursor}
+    updated = tool("Second.echo")
+    updated["inputSchema"]["properties"]["extra"] = {"type": "string"}
+    send(id=request_id, result={"tools": [updated]})
+    # Ping acknowledges that the client returned to the idle loop.
+    send(id="updated", method="ping")
+    assert read() == {"jsonrpc": "2.0", "id": "updated", "result": {}}
+    Path("updated").touch()
 if mode == "idle":
     for ping in range(128):
         send(id=1000 + ping, method="ping")
@@ -103,7 +119,7 @@ while True:
     if op == "structured-large":
         send(id=index, result={"structuredContent": {"payload": "x" * 6000}})
         continue
-    if op == "changed":
+    if op in ("changed", "broken-refresh"):
         send(method="notifications/tools/list_changed")
     text = [{"type": "text", "text": s} for s in ("first line", "second line")]
     send(id=index, result={
@@ -111,3 +127,12 @@ while True:
         "structuredContent": {"operation": op},
         "isError": op == "tool-error",
     })
+    if op in ("changed", "broken-refresh"):
+        request_id, params = request("tools/list")
+        assert params == {}
+        updated = tool("Second.echo")
+        updated["description"] = "Revised definition"
+        if op == "broken-refresh":
+            send(id=request_id, result={"tools": [updated, updated]})
+        else:
+            send(id=request_id, result={"tools": [updated]})

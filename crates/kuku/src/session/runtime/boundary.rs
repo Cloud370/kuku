@@ -395,7 +395,7 @@ impl Session {
 
     pub(crate) fn can_run_during_job_review(&self, tool: &str, read_only: bool) -> bool {
         matches!(tool, "wait_job" | "cancel_job" | "run_js")
-            || read_only && !self.inner.tool_adapters.contains_key(tool)
+            || read_only && !self.tool_adapters.contains_key(tool)
     }
 
     pub(crate) fn mark_tool_dispatch(
