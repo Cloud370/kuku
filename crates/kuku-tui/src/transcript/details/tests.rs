@@ -615,6 +615,31 @@ fn agent_listings_show_recorded_status_and_preserve_the_original_result() {
 }
 
 #[test]
+fn agent_listing_distinguishes_pending_questions_from_suspended_work() {
+    let mut journal = Journal::default();
+    let page = agent_page(json!([
+        {"address":"main","status":"running"},
+        {"address":"worker","status":"running","needs_reply":true},
+        {"address":"reviewer","status":"waiting","needs_reply":true},
+        {"address":"writer","status":"waiting","needs_approval":true,"needs_reply":true}
+    ]));
+    journal.tool(
+        "list_agents",
+        json!({}),
+        json!({"status":"ok","summary":"session operation committed","structured":page}),
+    );
+    let view = text(&journal.load().project(160, 12));
+    for term in [
+        "4 agents · 3 need attention",
+        "worker (Running, Question pending)",
+        "reviewer (Waiting for reply)",
+        "writer (Waiting for approval)",
+    ] {
+        assert!(view.contains(term), "missing {term}\n{view}");
+    }
+}
+
+#[test]
 fn an_open_listing_group_reads_each_agent_check_once() {
     let mut journal = Journal::default();
     for name in ["tester-a", "tester-b"] {

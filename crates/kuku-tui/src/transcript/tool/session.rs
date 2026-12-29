@@ -138,14 +138,19 @@ fn listing(page: &Value) -> Option<Observation> {
             .as_str()
             .filter(|address| !address.is_empty())?;
         let state = AgentState::at_check(entry);
-        attention += usize::from(state.needs_attention());
-        let rank = shown.partition_point(|agent: &AgentFact| agent.state <= state);
+        let needs_reply = entry["needs_reply"] == true;
+        attention += usize::from(needs_reply || state.needs_attention());
+        let priority = state.priority(needs_reply);
+        let rank = shown.partition_point(|agent: &AgentFact| {
+            agent.state.priority(agent.needs_reply) <= priority
+        });
         if rank < MAX_AGENTS_SHOWN {
             shown.insert(
                 rank,
                 AgentFact {
                     address: clip(address, 22),
                     state,
+                    needs_reply,
                     queued: entry["pending_inputs"].as_u64().unwrap_or_default(),
                 },
             );
@@ -170,7 +175,6 @@ fn listing(page: &Value) -> Option<Observation> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AgentState {
     Approval,
-    Reply,
     Waiting,
     Interrupted,
     Stopped,
@@ -185,9 +189,6 @@ impl AgentState {
         if value["needs_approval"] == true {
             return Self::Approval;
         }
-        if value["needs_reply"] == true {
-            return Self::Reply;
-        }
         match value["status"].as_str() {
             Some("waiting") => Self::Waiting,
             Some("interrupted") => Self::Interrupted,
@@ -199,22 +200,22 @@ impl AgentState {
         }
     }
 
+    // Keep approvals and questions visible in the bounded preview, even
+    // when the Agent is still working on an independent step.
+    fn priority(self, needs_reply: bool) -> (bool, bool, Self) {
+        (self != Self::Approval, !needs_reply, self)
+    }
+
     fn needs_attention(self) -> bool {
         matches!(
             self,
-            Self::Approval
-                | Self::Reply
-                | Self::Waiting
-                | Self::Interrupted
-                | Self::Stopped
-                | Self::Failed
+            Self::Approval | Self::Waiting | Self::Interrupted | Self::Stopped | Self::Failed
         )
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Approval => ui().shell_waiting_approval(),
-            Self::Reply => ui().tool_reply(),
             Self::Waiting => ui().activity_waiting(),
             Self::Interrupted => ui().activity_interrupted(),
             Self::Stopped => ui().activity_stopped(),
@@ -230,12 +231,17 @@ impl AgentState {
 pub(super) struct AgentFact {
     address: String,
     state: AgentState,
+    needs_reply: bool,
     queued: u64,
 }
 
 impl AgentFact {
     fn label(&self) -> String {
-        let mut facts = self.state.label().to_owned();
+        let mut facts = match (self.state, self.needs_reply) {
+            (AgentState::Waiting, true) => ui().tool_reply().to_owned(),
+            (AgentState::Approval, _) | (_, false) => self.state.label().to_owned(),
+            (_, true) => format!("{}, {}", self.state.label(), ui().service_question()),
+        };
         if self.queued > 0 {
             facts.push_str(&format!(", {}", ui().shell_queue(self.queued)));
         }

@@ -82,7 +82,7 @@ Optional file restore covers only verifiable changes after the chosen Turn made 
 
 ## Waiting and replies
 
-[Answer the original question](../guides/manage-sessions.md#continue-a-session-or-reply-to-a-waiting-agent) using its Agent and request ID. A regular message adds context and leaves the question open. The first option is a recommendation. kuku never selects it for you. If several clients reply, the first recorded answer wins. Tool approvals are separate.
+[Answer the original question](../guides/manage-sessions.md#continue-a-session-or-reply-to-a-waiting-agent) using its Agent and request ID. A regular message adds context and leaves the question open. A required question stays open under the same ID if the Agent retries in a new Turn. The Agent can keep working on independent steps while it waits. The first option is a recommendation. kuku never selects it for you. If several clients reply, the first recorded answer wins. Tool approvals are separate.
 
 | Question | What happens while you decide |
 |---|---|

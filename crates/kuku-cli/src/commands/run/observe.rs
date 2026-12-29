@@ -78,7 +78,12 @@ impl RunResult {
 
     pub(super) fn waiting(agent: &AgentSnapshot) -> Self {
         Self {
-            questions: agent.questions.clone(),
+            questions: agent
+                .questions
+                .iter()
+                .filter(|q| q.agent == agent.address)
+                .cloned()
+                .collect(),
             permission: agent
                 .permission
                 .as_ref()
@@ -434,11 +439,11 @@ impl RunResult {
                 .as_ref()
                 .filter(|_| worker.status == AgentStatus::Waiting)
                 .or_else(|| blocking_script_approval(approvals, address, worker.turn));
-            // Optional questions can outlive the assignment that asked them.
-            let questions = worker
-                .questions
-                .iter()
-                .filter(|q| q.agent == worker.address && Some(q.turn) == worker.turn);
+            // Required questions follow a retry. Older optional questions can
+            // belong to a different assignment.
+            let questions = worker.questions.iter().filter(|q| {
+                q.agent == worker.address && (q.required || Some(q.turn) == worker.turn)
+            });
             let blocked = permission.is_some()
                 || (worker.status == AgentStatus::Waiting && questions.clone().any(|q| q.required));
             if !assigned {
@@ -467,7 +472,7 @@ impl RunResult {
         self.questions.sort_by_key(|q| !q.required);
         if self.blocked_by_worker
             || self.permission.is_some()
-            || (agent.status == AgentStatus::Waiting && agent.questions.iter().any(|q| q.required))
+            || (agent.status == AgentStatus::Waiting && self.questions.iter().any(|q| q.required))
         {
             return Ok(true);
         }
@@ -1006,6 +1011,10 @@ mod tests {
                 "text":"Proceed?","options":["yes","no"],"required":true}]
         }]))
         .unwrap();
+        snapshot
+            .agent
+            .questions
+            .push(snapshot.agents[0].questions[1].clone());
         assert!(
             result_without_lookup(&mut observed, &snapshot)
                 .await
@@ -1034,7 +1043,14 @@ mod tests {
         assert_eq!(1, waiting.questions.len());
         assert_eq!("worker", waiting.questions[0].agent);
         assert_eq!("question", waiting.questions[0].id);
+        // A retry can change the Turn without replacing the required question.
         snapshot.agents[0].turn = Some(10);
+        let retried = result_without_lookup(&mut observed, &snapshot)
+            .await
+            .unwrap();
+        assert_eq!(RunOutcome::Waiting, retried.outcome());
+        assert_eq!(waiting.questions, retried.questions);
+        snapshot.agents[0].questions[2].required = false;
         assert!(
             result_without_lookup(&mut observed, &snapshot)
                 .await
@@ -1171,7 +1187,7 @@ mod tests {
         snapshot.agents = serde_json::from_value(json!([{
             "address":"worker","creation_event_id":7,"turn":9,"status":"waiting","pending_inputs":1,
             "assignment":{"sender":"other","request":"private-task"},
-            "questions":[{"agent":"worker","turn":9,"tool_call_id":"ask","id":"private-question",
+            "questions":[{"agent":"worker","turn":8,"tool_call_id":"ask","id":"private-question",
                 "text":"Private choice","options":["private"],"required":true}]
         }]))
         .unwrap();

@@ -1008,8 +1008,20 @@ fn pending_question_does_not_mask_active_sibling_tools() {
     assert_eq!(Activity::Waiting, app.pane().activity());
     assert_eq!(Some(WaitKind::Question), app.pane().waiting_kind(&[]));
 
+    // Retrying the work changes the Turn but keeps the original question.
+    waiting.cursor = 17;
+    waiting.agent.turn = Some(16);
+    app.update(Update::Refreshed(app.selection(), Ok(waiting.clone())));
+    assert_eq!(Some(WaitKind::Question), app.pane().waiting_kind(&[]));
+
+    waiting.cursor += 1;
+    waiting.agent.questions[0].agent = "other".into();
+    app.update(Update::Refreshed(app.selection(), Ok(waiting.clone())));
+    assert_eq!(None, app.pane().waiting_kind(&[]));
+
     // A different wait must not be attributed to an optional question.
     waiting.cursor += 1;
+    waiting.agent.questions[0].agent = "main".into();
     waiting.agent.questions[0].required = false;
     app.update(Update::Refreshed(app.selection(), Ok(waiting)));
     assert!(app.open_questions().next().is_some());

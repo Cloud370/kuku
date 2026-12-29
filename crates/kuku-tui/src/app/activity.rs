@@ -1166,14 +1166,16 @@ impl Pane {
         {
             return Some(WaitKind::Permission);
         }
-        // A pending question can coexist with independent work, or outlive
-        // its turn entirely. Only a suspended turn is waiting for an answer.
+        // A required question can block a retry in a later Turn. Independent
+        // work can still run before the Agent suspends.
         if self.progress.tools.is_empty()
             && self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.agent.status == AgentStatus::Waiting
-                    && snapshot.agent.questions.iter().any(|request| {
-                        request.required && Some(request.turn) == snapshot.agent.turn
-                    })
+                    && snapshot
+                        .agent
+                        .questions
+                        .iter()
+                        .any(|request| request.required && request.agent == snapshot.agent.address)
             })
         {
             return Some(WaitKind::Question);
