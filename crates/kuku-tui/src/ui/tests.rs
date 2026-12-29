@@ -20,7 +20,7 @@ use ratatui::style::Modifier;
 use serde_json::json;
 use unicode_width::UnicodeWidthStr;
 
-use super::{ActivityFrame, render, render_at};
+use super::{ActivityFrame, render, render_at, sidebar::MENU_ICON};
 use crate::app::{Address, App, KeyboardFocus, Modal};
 use crate::jobs::{Job, Update};
 use crate::menu::{Choice, ChoiceKind, MessageAction, PickerKind};
@@ -472,6 +472,11 @@ fn clicking_the_queue_focuses_its_inline_editor_and_saves_the_exact_replacement(
 
 #[test]
 fn blank_welcome_scales_down_and_active_session_uses_one_branded_row() {
+    assert_eq!(
+        MENU_ICON.width(),
+        1,
+        "keep the sidebar icon in one terminal cell"
+    );
     let mut app = app();
     app.pane_mut().initial_config.connection = Some("work".into());
     app.pane_mut().initial_config.model = Some("fixture-model".into());
@@ -489,7 +494,7 @@ fn blank_welcome_scales_down_and_active_session_uses_one_branded_row() {
             "{}",
             rows[1]
         );
-        let (button, _) = cell(frame.buffer, "☰");
+        let (button, _) = cell(frame.buffer, MENU_ICON);
         assert!((0..button - 1).all(|x| frame.buffer[(x, 1)].bg == ratatui::style::Color::Reset));
         for (row, text) in [
             (3, "Workspace  /workspace"),
@@ -520,7 +525,7 @@ fn blank_welcome_scales_down_and_active_session_uses_one_branded_row() {
 
     let mut terminal = Terminal::new(TestBackend::new(118, 28)).unwrap();
     let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
-    click(&mut app, frame.buffer, cell(frame.buffer, "☰"));
+    click(&mut app, frame.buffer, cell(frame.buffer, MENU_ICON));
     assert_eq!(app.sidebar.show, Some(true));
     app.sidebar.show = Some(false);
     let short = screen(&mut app, 29, 6);
@@ -611,7 +616,7 @@ fn ten_conversations_fit_and_switch_by_address_with_separate_drafts() {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         if width == 39 {
             let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
-            click(&mut app, frame.buffer, cell(frame.buffer, "☰"));
+            click(&mut app, frame.buffer, cell(frame.buffer, MENU_ICON));
         }
         let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let rows: Vec<_> = buffer_rows(frame.buffer)

@@ -26,6 +26,9 @@ mod context;
 const MIN_WIDTH: u16 = 30;
 const MAIN_WIDTH: u16 = 58;
 const MIN_HEIGHT: u16 = 9;
+// ConPTY and Unicode width tables disagree on U+2630. One extra cell in a
+// full-screen repaint scrolls the viewport and shifts every mouse target.
+pub(super) const MENU_ICON: &str = "≡";
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
@@ -499,11 +502,11 @@ pub(super) fn opener(frame: &mut Frame<'_>, app: &mut App, area: Rect) -> Rect {
         .filter(|a| agents::pending(a) > 0)
         .count();
     let label = if pending != 0 {
-        format!(" ☰ {pending}◆ ")
+        format!(" {MENU_ICON} {pending}◆ ")
     } else if area.width >= 52 {
-        format!(" ☰ {} ", ui().side_menu())
+        format!(" {MENU_ICON} {} ", ui().side_menu())
     } else {
-        " ☰ ".to_owned()
+        format!(" {MENU_ICON} ")
     };
     let width = label.width() as u16;
     let button = Rect::new(area.right() - width, area.y, width, 1);

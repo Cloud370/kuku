@@ -156,7 +156,7 @@ Search matches both primary names and aliases; `Tab` completes the primary name 
 
 ### Sidebar
 
-Wide terminals show the sidebar beside the conversation. Drag the dividers to resize the panes. On narrow terminals, click `☰` or use `/sidebar` to open it over the conversation.
+Wide terminals show the sidebar beside the conversation. Drag the dividers to resize the panes. On narrow terminals, click `≡` or use `/sidebar` to open it over the conversation.
 
 Click an Agent to switch recipients, or use `/agents` with ↑/↓ and `Enter`. Titles can repeat, so check the address. Each Agent keeps its own draft and reading position.
 
