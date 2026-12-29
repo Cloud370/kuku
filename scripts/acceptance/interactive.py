@@ -292,6 +292,8 @@ def configure_statusline(client):
 
             prompt = "Measure status line usage."
             reply = "Measured status line usage."
+            # Exercise both footer widths with the sidebar open.
+            restored.request("resize", rows=32, cols=120)
             restored.submit(prompt)
             client.provider.next(prompt).text(reply, usage={
                 "input_tokens": 44_500, "cache_read_input_tokens": 133_500,
@@ -299,6 +301,8 @@ def configure_statusline(client):
             })
             restored.expect(reply, state="Finished")
             footer(restored, lambda line: "Ctx 92%" in line and "Cache 75%" in line)
+            restored.request("resize", rows=32, cols=140)
+            footer(restored, lambda line: "Context 92% used" in line and "Cache hit 75%" in line)
             restored.press("/sidebar\r")  # Give the status line the full terminal width.
             footer(restored, lambda line: "Context 178K/193K (92%)" in line and "Cache hit 75%" in line)
             followup = "Measure a second request."
