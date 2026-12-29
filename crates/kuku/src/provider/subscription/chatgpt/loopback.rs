@@ -11,13 +11,24 @@ use super::{
     BrowserAuthorization, CALLBACK_PATH, LOGIN_TIMEOUT, MAX_AUTH_BYTES, SubscriptionLogin, expired,
     parse_callback,
 };
-use crate::Result;
+use crate::{Error, Result};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl SubscriptionLogin {
+    /// Wait for this link to expire while accepting a manually pasted callback.
+    /// Take the deadline after reserving the port, since a collision may replace the link.
+    pub fn callback_expiration(&self) -> impl Future<Output = Error> + Send + Sync + use<> {
+        let deadline = self.browser.started + LOGIN_TIMEOUT;
+        async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            expired()
+        }
+    }
+
     /// Reserve this attempt's loopback port before showing the authorization URL.
-    /// A port collision may regenerate the link. If binding is unavailable, use manual paste.
+    /// A port collision may regenerate the link. Poll the future on Tokio with I/O and time enabled.
+    /// On `None` or a listener I/O error, keep accepting paste until [Self::callback_expiration].
     /// Drop the returned future to stop accepting callbacks, including when paste wins.
     pub fn listen_for_callback(
         &mut self,
@@ -39,20 +50,17 @@ impl SubscriptionLogin {
             if socket.set_nonblocking(true).is_err() {
                 return Ok(None);
             }
-            let Ok(listener) = TcpListener::from_std(socket) else {
-                return Ok(None);
-            };
             let redirect = self.browser.redirect.clone();
             let state = self.browser.state.clone();
             let client = self.pending.client_id.clone();
-            let deadline = self.browser.started + LOGIN_TIMEOUT;
+            let expiration = self.callback_expiration();
             return Ok(Some(async move {
-                tokio::time::timeout_at(
-                    deadline.into(),
-                    receive(listener, &redirect, &state, client.as_deref()),
-                )
-                .await
-                .map_err(|_| expired())?
+                let listener = TcpListener::from_std(socket)?;
+                tokio::select! {
+                    biased;
+                    error = expiration => Err(error),
+                    url = receive(listener, &redirect, &state, client.as_deref()) => url,
+                }
             }));
         }
         Ok(None)
@@ -67,11 +75,32 @@ async fn receive(
 ) -> Result<String> {
     let mut requests = JoinSet::new();
     let authority = listener.local_addr()?.to_string();
+    let mut failures = 0;
+    let mut accept_error = None;
     // Browsers may preconnect without sending a request. Bound both concurrency and idle time.
     loop {
+        if requests.is_empty()
+            && let Some(error) = accept_error.take()
+        {
+            return Err(error);
+        }
         tokio::select! {
-            accepted = listener.accept(), if requests.len() < 4 => {
-                let (stream, _) = accepted?;
+            accepted = listener.accept(), if accept_error.is_none() && requests.len() < 4 => {
+                let (stream, _) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        failures += 1;
+                        if failures >= 4 || !matches!(error.kind(),
+                            io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::Interrupted
+                        ) {
+                            // Finish any already accepted callback before falling back to paste.
+                            accept_error = Some(Error::Io(error));
+                        }
+                        continue;
+                    }
+                };
+                failures = 0;
                 let host = authority.clone();
                 requests.spawn(async move {
                     timeout(REQUEST_TIMEOUT, read_request(stream, &host)).await.ok().flatten()
@@ -227,8 +256,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_collision_renews_the_link_and_dropping_the_wait_releases_the_port() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut login = runtime
+            .block_on(SubscriptionLogin::start(
+                dir.path(),
+                SubscriptionChannel::ChatGpt,
+                None,
+                ProviderProxy::Direct,
+            ))
+            .unwrap();
+        let occupied = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let old_port = occupied.local_addr().unwrap().port();
+        login.browser.redirect.set_port(Some(old_port)).unwrap();
+        let original = login.authorization_url().to_owned();
+        // An SDK host may reserve the port between calls to block_on.
+        let mut wait = Box::pin(login.listen_for_callback().unwrap().unwrap());
+        let address = (Ipv4Addr::LOCALHOST, login.browser.redirect.port().unwrap());
+        assert_ne!(address.1, old_port);
+        assert_ne!(login.authorization_url(), original);
+        assert!(std::net::TcpListener::bind(address).is_err());
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut wait => panic!("callback should still be pending"),
+                () = std::future::ready(()) => {}
+            }
+        });
+        drop(wait);
+        std::net::TcpListener::bind(address).unwrap();
+    }
+
     #[tokio::test]
-    async fn a_collision_renews_the_link_and_dropping_the_wait_releases_the_port() {
+    async fn manual_and_automatic_callbacks_share_the_original_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let mut login = SubscriptionLogin::start(
             dir.path(),
@@ -238,16 +303,18 @@ mod tests {
         )
         .await
         .unwrap();
-        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let old_port = occupied.local_addr().unwrap().port();
-        login.browser.redirect.set_port(Some(old_port)).unwrap();
-        let original = login.authorization_url().to_owned();
-        let wait = login.listen_for_callback().unwrap().unwrap();
+        let listener = login.listen_for_callback().unwrap().unwrap();
         let address = (Ipv4Addr::LOCALHOST, login.browser.redirect.port().unwrap());
-        assert_ne!(address.1, old_port);
-        assert_ne!(login.authorization_url(), original);
-        assert!(std::net::TcpListener::bind(address).is_err());
-        drop(wait);
+        tokio::time::pause();
+        tokio::time::advance(LOGIN_TIMEOUT - Duration::from_secs(2)).await;
+        // Falling back to manual input near the deadline must not start a new timeout.
+        let (error, manual) = timeout(Duration::from_secs(3), async {
+            tokio::join!(listener, login.callback_expiration())
+        })
+        .await
+        .unwrap();
+        assert_eq!(expired().to_string(), error.unwrap_err().to_string());
+        assert_eq!(expired().to_string(), manual.to_string());
         std::net::TcpListener::bind(address).unwrap();
     }
 }

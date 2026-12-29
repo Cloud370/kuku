@@ -53,6 +53,8 @@ enum Stage {
         ProviderProxy,
         JoinHandle<kuku::Result<SubscriptionLoginProgress>>,
     ),
+    // A callback can still be in the terminal's input queue when the attempt ends.
+    Retry,
     Registered(ProviderProxy, SubscriptionLoginResult),
 }
 
@@ -180,7 +182,11 @@ impl Enrollment {
                 Some(Ok(()))
             }
             Err(error) => {
-                self.stage = Stage::Settings;
+                self.stage = if self.verifying() {
+                    Stage::Retry
+                } else {
+                    Stage::Settings
+                };
                 Some(Err(error))
             }
         }
@@ -333,6 +339,13 @@ impl Enrollment {
             Stage::Preparing(..) => line(frame, area, row, ui().setup_auth_preparing(), MUTED),
             Stage::Authorizing { .. } => unreachable!("authorization uses the full terminal width"),
             Stage::Verifying(..) => line(frame, area, row, ui().setup_auth_check(), MUTED),
+            Stage::Retry => line(
+                frame,
+                area,
+                row,
+                &format!("Enter · {}", ui().setup_retry()),
+                MUTED,
+            ),
             Stage::Registered(..) => line(frame, area, row, ui().setup_auth_save(), MUTED),
         }
     }
@@ -377,7 +390,7 @@ impl SetupState {
             }
         }
         self.problem = match (&flow.stage, event) {
-            (Stage::Settings, Event::Key(key)) if key.code == KeyCode::Enter => {
+            (Stage::Settings | Stage::Retry, Event::Key(key)) if key.code == KeyCode::Enter => {
                 flow.begin(settings, &self.proxy).err()
             }
             (Stage::Settings, Event::Key(key)) => {
@@ -408,13 +421,20 @@ impl SetupState {
             return std::future::pending().await;
         };
         let Stage::Authorizing {
-            listener: Some(listener),
-            ..
+            attempt, listener, ..
         } = &mut flow.stage
         else {
             return std::future::pending().await;
         };
-        let result = listener.await;
+        let result = match listener.as_mut() {
+            Some(wait) => wait.await,
+            None => Err(attempt.callback_expiration().await),
+        };
+        if matches!(result, Err(kuku::Error::Io(_))) {
+            // Only the automatic path failed. Keep the same link and any text already pasted.
+            *listener = None;
+            return;
+        }
         flow.callback.set_text(String::new());
         match result {
             Ok(url) => {
@@ -422,7 +442,7 @@ impl SetupState {
                 flow.submit(url);
             }
             Err(error) => {
-                flow.stage = Stage::Settings;
+                flow.stage = Stage::Retry;
                 self.problem = Some(error.to_string());
             }
         }
@@ -482,5 +502,117 @@ impl SetupState {
             self.problem = Some(ui().setup_auth_usage().into());
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    async fn authorizing_with_error(
+        error: kuku::Error,
+    ) -> (tempfile::TempDir, Settings, SetupState, String) {
+        let root = tempfile::tempdir().unwrap();
+        let settings = Settings::load(kuku_client::ConnectionOptions {
+            workspace: Some(root.path().to_owned()),
+            data_dir: Some(root.path().join("data")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut state = SetupState::new(&settings);
+        let channel = SubscriptionChannel::ChatGpt;
+        state.open_subscription(channel);
+        state.step = SetupStep::SubscriptionSignIn;
+        let attempt = SubscriptionLogin::start(
+            settings.private_data_dir().unwrap(),
+            channel,
+            None,
+            ProviderProxy::Direct,
+        )
+        .await
+        .unwrap();
+        let link = attempt.authorization_url().to_owned();
+        state.enrollment.as_mut().unwrap().stage = Stage::Authorizing {
+            proxy: ProviderProxy::Direct,
+            attempt: Box::new(attempt),
+            listener: Some(Box::pin(std::future::ready(Err(error)))),
+        };
+        (root, settings, state, link)
+    }
+
+    #[tokio::test]
+    async fn listener_failure_preserves_the_hidden_paste_and_escape_cancels() {
+        let error = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let (_root, settings, mut state, link) = authorizing_with_error(error.into()).await;
+        state.subscription_input(Event::Paste("private callback".into()), &settings);
+        state.wait_for_callback().await;
+        assert!(state.wait_for_callback().now_or_never().is_none());
+        let flow = state.enrollment.as_ref().unwrap();
+        assert!(matches!(&flow.stage,
+            Stage::Authorizing { attempt, listener: None, .. } if attempt.authorization_url() == link
+        ));
+        assert_eq!(flow.callback.text(), "private callback");
+        assert!(state.problem.is_none());
+        state.subscription_input(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &settings,
+        );
+        let flow = state.enrollment.as_ref().unwrap();
+        assert!(matches!(flow.stage, Stage::Settings));
+        assert!(flow.callback.text().is_empty());
+        assert!(!settings.config_path.exists());
+    }
+
+    #[tokio::test]
+    async fn expired_authorization_keeps_late_paste_out_of_the_account_name() {
+        use crate::setup::SetupMode;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let expired = kuku::Error::InvalidArgument("sign-in expired".into());
+        let message = expired.to_string();
+        let (_root, settings, mut state, _) = authorizing_with_error(expired).await;
+        state
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .name
+            .set_text("work".into());
+        state.subscription_input(Event::Paste("partial callback".into()), &settings);
+        state.wait_for_callback().await;
+
+        // The timer can win the select before the key or paste event reaches the old prompt.
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let callback = "http://127.0.0.1:44001/auth/callback?code=late-secret";
+        state.handle(
+            Event::Paste(callback.into()),
+            &settings,
+            SetupMode::FirstRun,
+        );
+        state.handle(key(KeyCode::Char('x')), &settings, SetupMode::FirstRun);
+        let flow = state.enrollment.as_ref().unwrap();
+        assert!(matches!(flow.stage, Stage::Retry));
+        assert!(flow.callback.text().is_empty());
+        assert_eq!(flow.name.text(), "work");
+        assert_eq!(state.problem.as_deref(), Some(message.as_str()));
+        assert!(state.subscription_deadline().is_none());
+        let mut terminal = Terminal::new(TestBackend::new(96, 32)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::setup::ui::render(frame, &settings, &mut state, SetupMode::FirstRun)
+            })
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("sign-in expired"));
+        assert!(!screen.contains("late-secret"));
+        assert!(!screen.contains("partial callback"));
+
+        state.handle(key(KeyCode::Esc), &settings, SetupMode::FirstRun);
+        let flow = state.enrollment.as_ref().unwrap();
+        assert!(matches!(flow.stage, Stage::Settings));
+        assert_eq!(flow.name.text(), "work");
+        assert!(state.problem.is_none());
+        assert!(!settings.config_path.exists());
     }
 }
