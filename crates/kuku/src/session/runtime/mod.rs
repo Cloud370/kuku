@@ -70,11 +70,10 @@ pub use record::InputWithValues;
 pub use turns::{HistoryPoint, TurnIndex};
 pub use types::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning,
-    ContextUsage, CostTotals, DelegationStatus, IfUnanswered, Input, InputSource, InputStatus,
-    InputTiming, JobPage, JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample,
-    PendingInput, QuestionRequest, QueuedEdit, Receipt, RuntimeLimits, SessionCostSummary,
-    SessionOptions, StopRequester, StopSource, TurnSummary, UsageTotals, Withdrawal,
-    WorkspaceIoLimits,
+    ContextUsage, CostTotals, DelegationStatus, Input, InputSource, InputStatus, InputTiming,
+    JobPage, JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample, PendingInput,
+    QuestionRequest, QueuedEdit, Receipt, RuntimeLimits, SessionCostSummary, SessionOptions,
+    StopRequester, StopSource, TurnSummary, UsageTotals, Withdrawal, WorkspaceIoLimits,
 };
 pub use values::{
     MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource,

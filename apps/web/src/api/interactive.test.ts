@@ -64,6 +64,12 @@ describe("shared interactive protocol", () => {
     expect(render({ kind: "external", identity: "issues" })).toContain("External issues");
     expect(
       render({
+        kind: "question_reply",
+        identity: { request: "q-1", turn: 5, question: "Time zone?", required: true },
+      }),
+    ).toContain("Answer · q-1");
+    expect(
+      render({
         kind: "result",
         identity: { agent: "reviewer", request: "review-7", status: "completed" },
       }),
@@ -96,7 +102,15 @@ describe("shared interactive protocol", () => {
       ...intent,
       command: { type: "reply_permission", request_id: "p", allow: true },
     });
-    expect(postBody(fetchMock, 0)).toHaveProperty("channel", "kuku Web");
+    expect(postBody(fetchMock, 0)).toEqual({
+      workspace,
+      agent,
+      command_id: commandId,
+      type: "reply_question",
+      request_id: "q",
+      text: "yes",
+      channel: "kuku Web",
+    });
     expect(postBody(fetchMock, 1)).not.toHaveProperty("channel");
   });
 

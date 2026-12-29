@@ -269,7 +269,6 @@ def serve(handler):
 
 class ProviderCall:
     def __init__(self, body, generate, index):
-        self.received_ms = time.time_ns() // 1_000_000
         self.request = json.loads(body)
         self.generate = generate
         self.id = f"msg_fixture_{index}"
@@ -285,6 +284,13 @@ class ProviderCall:
     def user_texts(self):
         return [block["text"] for message in self.request["messages"] if message["role"] == "user"
                 for block in message["content"] if block["type"] == "text"]
+
+    def expect_prefix(self, previous):
+        for field in ("tools", "system"):
+            assert self.request.get(field) == previous.request.get(field), field
+        messages = previous.request["messages"]
+        assert self.request["messages"][:len(messages)] == messages, "Committed messages changed"
+        return self
 
     def tool_result(self, call_id, *, error=False):
         results = [
@@ -650,10 +656,12 @@ class Provider:
             raise AssertionError(f"No provider call for {expected!r}") from error
         return call if expected is None else call.expect(expected)
 
-    def ask(self, call, call_id, question, options, *, if_unanswered="wait", response="Waiting for your decision."):
-        call.tool("ask_user", call_id, question=question, options=options, if_unanswered=if_unanswered)
+    def ask(self, call, call_id, question, options, *, response="Waiting for your decision."):
+        call.tool("ask_user", call_id, question=question, options=options, required=True)
         # The tool returns immediately. Only the following text response reaches the dependency.
-        self.next(call_id).expect_tool_output(call_id, "pending").text(response)
+        pending = self.next(call_id).expect_tool_output(call_id, "pending")
+        pending.text(response)
+        return pending
 
     def after_dispatch(self, call_id):
         first, second = self.next(), self.next()

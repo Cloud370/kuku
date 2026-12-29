@@ -232,8 +232,8 @@ async fn question_reply_waits_in_inbox_until_prior_authorization_is_settled() {
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let first = fixture(&server, |request| tool_count(request) == 0, json!({"tool_calls":[
-        tool("question", "ask_user", json!({"question":"Which color?","options":["First","Second"],"if_unanswered":"wait"})),
-        tool("format", "ask_user", json!({"question":"Which format?","options":["csv","txt"],"if_unanswered":"wait"})),
+        tool("question", "ask_user", json!({"question":"Which color?","options":["First","Second"],"required":true})),
+        tool("format", "ask_user", json!({"question":"Which format?","options":["csv","txt"],"required":true})),
         tool("command", "run_command", crate::common::shell_args("echo authorized"))
     ]}), "tool_calls").await;
     let last = fixture(
@@ -441,13 +441,13 @@ async fn independent_same_protocol_agents_restore_permissions_in_reverse_order()
 }
 
 #[tokio::test]
-async fn cancelling_a_durable_wait_expires_both_question_and_authorization() {
+async fn cancelling_a_durable_wait_clears_questions_queued_replies_and_authorization() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let model = fixture(&server, |_| true, json!({"tool_calls":[
-        tool("question", "ask_user", json!({"question":"Continue?","options":["First","Second"],"if_unanswered":"wait"})),
-        tool("fallback", "ask_user", json!({"question":"Which zone?","options":["local","UTC"],"if_unanswered":"use_first"})),
+        tool("question", "ask_user", json!({"question":"Continue?","options":["First","Second"],"required":true})),
+        tool("zone", "ask_user", json!({"question":"Which zone?","options":["local","UTC"],"required":false})),
         tool("command", "run_command", crate::common::shell_args("echo never-dispatched"))
     ]}), "tool_calls").await;
     let mut reopen = options(&server, workspace.path(), data.path());
@@ -462,13 +462,11 @@ async fn cancelling_a_durable_wait_expires_both_question_and_authorization() {
     let waiting = settled(&session, "main").await;
     assert_eq!(waiting.questions.len(), 2);
     let question = &waiting.questions[0];
-    let fallback = &waiting.questions[1];
+    let zone = &waiting.questions[1];
     let permission = waiting.permission.unwrap();
-    assert!(
-        session
-            .expire_question("main", &fallback.id, u64::MAX)
-            .unwrap()
-    );
+    session
+        .reply_question("zone-answer", "main", &zone.id, "UTC")
+        .unwrap();
     let waiting = session.agent("main").unwrap();
     assert_eq!(waiting.status, AgentStatus::Waiting);
     assert_eq!(waiting.permission.as_ref(), Some(&permission));

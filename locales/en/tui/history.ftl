@@ -1,8 +1,6 @@
 history-question = Question
-history-assumed = Assumed
 history-answered = Answered
 history-resolved = Answered question
-history-applied = Default applied
 history-permission = Permission
 history-decision = Decision
 history-allowed = Allowed
@@ -92,7 +90,6 @@ history-result = Tool result · { $tool }
 history-job-status = Status · Background job · { $job }
 history-question-status = Status · Question · { $text }
 history-permission-status = Status · Permission · { $text }
-history-assumed-status = Status · Assumed · { $text }
 history-answer-status = Status · Answer · { $text }
 history-decision-status = Status · Decision · { $text }
 history-status = Status · { $text }

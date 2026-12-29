@@ -571,7 +571,7 @@ fn jobs(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
     let t = ui();
     let b = &app.background;
     #[cfg(feature = "ui-lab")]
-    if app.replay_time.is_some() && b.fetched_at.is_none() {
+    if app.replaying && b.fetched_at.is_none() {
         frame.render_widget(
             Line::styled(t.lab_no_jobs(), Style::new().fg(MUTED)),
             row(area, 0),

@@ -619,11 +619,15 @@ fn interrupted_reply_does_not_claim_a_background_job_was_cancelled() {
 #[test]
 fn question_request_and_tool_result_render_readably_without_repeating_text() {
     let text = "Which target?\nPlease confirm the integration route.";
-    let request = json!({"id":"q-1","agent":"reviewer","turn":1,"tool_call_id":"ask","text":text});
+    let request = json!({
+        "id":"q-1","agent":"reviewer","turn":1,"tool_call_id":"ask",
+        "text":text,"options":["Rust tests"],"required":true
+    });
+    let receipt = json!({"id":"q-1","status":"pending","required":true});
     let entries = [
-        json!({"id":1,"agent":"reviewer","turn":1,"type":"tool_call","tool":"ask_user","tool_call_id":"ask","args":{"question":text}}),
+        json!({"id":1,"agent":"reviewer","turn":1,"type":"tool_call","tool":"ask_user","tool_call_id":"ask","args":{"question":text,"options":["Rust tests"],"required":true}}),
         json!({"id":2,"agent":"reviewer","turn":1,"type":"question","request":request,"text":text}),
-        json!({"id":3,"agent":"reviewer","turn":1,"type":"tool_result","tool":"ask_user","tool_call_id":"ask","status":"ok","summary":"session operation committed","structured":request,"model_content":request.to_string()}),
+        json!({"id":3,"agent":"reviewer","turn":1,"type":"tool_result","tool":"ask_user","tool_call_id":"ask","status":"ok","summary":"question submitted","structured":request,"model_content":receipt.to_string()}),
     ].into_iter().map(|event| serde_json::from_value::<HistoryEntry>(event).unwrap()).collect::<Vec<_>>();
     let answer = serde_json::from_value::<HistoryEntry>(json!({
         "id":4,"agent":"reviewer","type":"question_reply","request_id":"q-1","text":"Use Rust tests."
@@ -697,15 +701,15 @@ fn paged_ask_user_result_recovers_long_question_from_structured_facts_without_to
     let text = format!("{}\nFinal verification?", "x".repeat(13 * 1024));
     let request = json!({
         "id":"question:reviewer:5:ask","agent":"reviewer","turn":5,
-        "tool_call_id":"ask","text":text
+        "tool_call_id":"ask","text":text,"options":["Yes"],"required":false
     });
-    // Actual history wire shape when the ToolCall is on an older page.
-    // The rendered text must come from structured facts, before the generic
-    // tool detail cap truncates the JSON string in model_content.
+    // The compact receipt does not repeat the question. Recover it from the
+    // structured result even when the call and request are on an older page.
+    let receipt = json!({"id":request["id"],"status":"pending","required":false});
     let entry: HistoryEntry = serde_json::from_value(json!({
         "id":8,"agent":"reviewer","turn":5,"type":"tool_result",
-        "tool_call_id":"ask","status":"ok","summary":"session operation committed",
-        "structured":request,"model_content":request.to_string()
+        "tool_call_id":"ask","status":"ok","summary":"question submitted",
+        "structured":request,"model_content":receipt.to_string()
     }))
     .unwrap();
     transcript.replace_recent(HistoryPage {
@@ -1301,10 +1305,10 @@ fn a_completed_compaction_without_token_estimates_stops_the_clock() {
 }
 
 #[test]
-fn question_default_is_an_assumption_and_an_identical_user_message_survives_reopen() {
+fn question_reply_and_an_identical_user_message_survive_reopen() {
     let entries = [
         json!({"id":1,"agent":"main","turn":3,"turn_number":1,"type":"question","request":{"id":"q-a","tool_call_id":"ask"},"text":"Use which build?"}),
-        json!({"id":2,"agent":"main","turn":3,"turn_number":1,"type":"question_defaulted","request_id":"q-a","text":"beta"}),
+        json!({"id":2,"agent":"main","turn":3,"turn_number":1,"type":"question_reply","request_id":"q-a","text":"beta"}),
         json!({"id":3,"agent":"main","turn":7,"turn_number":2,"type":"user","source":{"kind":"user"},"text":"beta"}),
     ].into_iter().map(|entry| serde_json::from_value(entry).unwrap()).collect();
     let mut transcript = Transcript::default();
@@ -1321,9 +1325,7 @@ fn question_default_is_an_assumption_and_an_identical_user_message_survives_reop
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        view.contains("Default applied")
-            && view.contains("Assumed · Turn 1")
-            && !view.contains("Answered"),
+        view.contains("Answered question") && view.contains("Answered · Turn 1"),
         "{view}"
     );
     assert_eq!(view.matches("beta").count(), 2, "{view}");

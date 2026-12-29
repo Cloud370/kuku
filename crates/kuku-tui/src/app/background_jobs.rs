@@ -219,7 +219,7 @@ impl App {
 
     pub(crate) fn sync_jobs(&mut self, visible: bool) {
         #[cfg(feature = "ui-lab")]
-        if self.replay_time.is_some() {
+        if self.replaying {
             // Only recorded list replies can update an offline sidebar.
             return;
         }

@@ -40,7 +40,7 @@
 | `read_output` | `id` 或 `name` | `offset`、`limit` | `read` |
 | `save_value` | `name`，另选 `output_id` 或 `value` | `replace` | `session` |
 | `list_values` | — | `prefix`、`after`、`limit` | `read` |
-| `ask_user` | `question`、`options`、`if_unanswered` | — | `session` |
+| `ask_user` | `question`、`options`、`required` | — | `session` |
 | `delegate` | `task` | `to`、`values`、[创建选项](#新建-agent-时的选项) | `session` |
 | `send_message` | `to`、`message` | `wake`、`values` | `session` |
 | `list_agents` | — | `after`、`limit` | `session` |
@@ -293,13 +293,13 @@ return {tracked, output_ref};
 
 ### 询问用户
 
-`ask_user` 会立即返回 `id`、`status: "pending"`、`if_unanswered`、`deadline_ms` 和操作提示。传入一个非空问题和一到四个非空选项，推荐项放在第一位，总长度须在输入字节上限内。用户也可以自由输入答案。
+`ask_user` 会立即返回 `id`、`status: "pending"`、`required` 和操作提示。传入一个非空问题和一到四个非空选项，推荐项放在第一位，总长度须在输入字节上限内。用户也可以自由输入答案。
 
 ```json
-{"question":"报表用哪个时区？","options":["当地时间","UTC"],"if_unanswered":"wait"}
+{"question":"报表用哪个时区？","options":["当地时间","UTC"],"required":true}
 ```
 
-必须等用户回答时选 `wait`。若允许在答复窗口结束后采用第一个选项，选 `use_first`。窗口初始为 30 秒，可延长一次。没有答复也能完成任务时选 `skip`。等待期间可以继续做不依赖答案的事。[等待与回复](../how-it-works/sessions.md#等待与回复)
+缺少答复就无法交付时，将 `required` 设为 `true`。允许交付后再答时，设为 `false`。等待期间可以继续做不依赖答案的事。任何选项都不会被自动选中。[等待与回复](../how-it-works/sessions.md#等待与回复)
 
 ### 委派任务或补充信息
 

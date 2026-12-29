@@ -7,8 +7,8 @@ use std::time::Duration;
 use kuku::session::runtime::ModelRequestRoute;
 use kuku_client::{
     Acknowledgement, Action, AgentConfig, AgentSnapshot, AgentStatus, Command, Connection,
-    HistoryKind, IfUnanswered, InputDelivery, InputStatus, JobSnapshot, JobStatus, Observation,
-    PendingApproval, PermissionRequest, QuestionRequest, Receipt, Snapshot, UsageTotals, new_id,
+    HistoryKind, InputDelivery, InputStatus, JobSnapshot, JobStatus, Observation, PendingApproval,
+    PermissionRequest, QuestionRequest, Receipt, Snapshot, UsageTotals, new_id,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -411,7 +411,6 @@ impl RunResult {
         receipt: impl AsyncFn(&str) -> ReceiptLookup,
     ) -> Result<bool, kuku_client::Error> {
         // A delegation can put its sender in Waiting while its worker is still running.
-        let needs_answer = |q: &QuestionRequest| q.if_unanswered != IfUnanswered::Skip;
         let agent = &snapshot.agent;
         let mut pending: Vec<_> = agent
             .pending_delegations
@@ -441,7 +440,7 @@ impl RunResult {
                 .iter()
                 .filter(|q| q.agent == worker.address && Some(q.turn) == worker.turn);
             let blocked = permission.is_some()
-                || (worker.status == AgentStatus::Waiting && questions.clone().any(needs_answer));
+                || (worker.status == AgentStatus::Waiting && questions.clone().any(|q| q.required));
             if !assigned {
                 if blocked {
                     check_queue.push((request, address));
@@ -465,11 +464,10 @@ impl RunResult {
                     .map(|(request, target)| (&worker.address, request, target)),
             );
         }
-        self.questions
-            .sort_by_key(|request| request.if_unanswered == IfUnanswered::Skip);
+        self.questions.sort_by_key(|q| !q.required);
         if self.blocked_by_worker
             || self.permission.is_some()
-            || (agent.status == AgentStatus::Waiting && agent.questions.iter().any(needs_answer))
+            || (agent.status == AgentStatus::Waiting && agent.questions.iter().any(|q| q.required))
         {
             return Ok(true);
         }
@@ -1001,12 +999,13 @@ mod tests {
             "address":"worker","creation_event_id":7,"turn":9,"status":"waiting","pending_inputs":0,
             "assignment":{"sender":"main","request":"unrelated"},
             "questions":[{"agent":"worker","turn":8,"tool_call_id":"old","id":"previous",
-                "text":"Private question","options":["secret"],"if_unanswered":"skip","extended":false},
+                "text":"Private question","options":["secret"],"required":false},
                 {"agent":"other","turn":9,"tool_call_id":"foreign","id":"foreign",
-                "text":"Other Agent","options":["private"],"if_unanswered":"wait","extended":false},
+                "text":"Other Agent","options":["private"],"required":true},
                 {"agent":"worker","turn":9,"tool_call_id":"ask","id":"question",
-                "text":"Proceed?","options":["yes","no"],"if_unanswered":"wait","extended":false}]
-        }])).unwrap();
+                "text":"Proceed?","options":["yes","no"],"required":true}]
+        }]))
+        .unwrap();
         assert!(
             result_without_lookup(&mut observed, &snapshot)
                 .await
@@ -1021,6 +1020,13 @@ mod tests {
                 .is_none()
         );
         snapshot.agents[0].status = AgentStatus::Waiting;
+        snapshot.agents[0].questions[2].required = false;
+        assert!(
+            result_without_lookup(&mut observed, &snapshot)
+                .await
+                .is_none()
+        );
+        snapshot.agents[0].questions[2].required = true;
         let waiting = result_without_lookup(&mut observed, &snapshot)
             .await
             .unwrap();
@@ -1166,8 +1172,9 @@ mod tests {
             "address":"worker","creation_event_id":7,"turn":9,"status":"waiting","pending_inputs":1,
             "assignment":{"sender":"other","request":"private-task"},
             "questions":[{"agent":"worker","turn":9,"tool_call_id":"ask","id":"private-question",
-                "text":"Private choice","options":["private"],"if_unanswered":"wait","extended":false}]
-        }])).unwrap();
+                "text":"Private choice","options":["private"],"required":true}]
+        }]))
+        .unwrap();
         let ack = Acknowledgement {
             receipt: Receipt {
                 command_id: "review".into(),

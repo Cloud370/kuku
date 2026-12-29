@@ -79,7 +79,6 @@
 | `rename_agent` | `title` | 修改指定 Agent 的对话标题，不启动工作。 |
 | `configure` | `config` | 在安全边界修改模型或默认值。 |
 | `reply_question` | `request_id`、`text` | 回答精确的待决问题。 |
-| `extend_question` | `request_id` | 计时问题到期前可请求一次延期，由服务端提供时钟。 |
 | `memory` | `action` | 审核变更、编辑笔记或设置项目记忆模式。 |
 | `reply_permission` | `request_id`、`allow` | 决定精确的待决授权。 |
 | `withdraw` | `input_command_id` | 撤回排队输入或返回其当前状态。 |
@@ -164,13 +163,13 @@ Rust 客户端使用 `Action::CreateAgent { config, title }` 或 `Action::Rename
 
 指定 Agent 且设置 `include_agent_activity=true` 时，观察流也可以发送 `event.type` 为 `reply_preview` 的 `live` 行。阶段放在 `event.phase`，前缀放在 `event.content`，截断标志放在 `event.truncated`。用该前缀替换对应的内存预览，再应用后续增量。取得前缀与开始接收新增量共用同一接入边界。在此订阅范围内，实时 `thinking` 与 `tool_arguments` 事件仅报告活动。工具从已提交的派发开始执行。续读游标只随已提交记录推进。
 
-历史条目包含持久的 `id`、Agent 地址、可选的 Turn 标识、在该 Agent 内的显示序号（已知时提供 `turn_number`），以及 `user`、`assistant`、`tool_call`、`tool_result`、`question`、`permission`、`question_reply`、`question_defaulted`、`permission_reply`、`status` 或 `error` 等 `type`。工具结果可以包含摘要、结构化详情以及保留的 `output_id`。已提交条目也可以带有运行时 `operation` 或记录该轮结果的 `settlement`。
+历史条目包含持久的 `id`、Agent 地址、可选的 Turn 标识、在该 Agent 内的显示序号（已知时提供 `turn_number`），以及 `user`、`assistant`、`tool_call`、`tool_result`、`question`、`permission`、`question_reply`、`permission_reply`、`status` 或 `error` 等 `type`。工具结果可以包含摘要、结构化详情以及保留的 `output_id`。已提交条目也可以带有运行时 `operation` 或记录该轮结果的 `settlement`。
 
 在 `user` 条目中，`agent` 标识接收者，`source` 记录[输入来源](events.md#输入来源)。`pending[].input` 与实时提交条目使用同一字段。只有 `source.kind: "user"` 表示用户本人输入。用 `source.identity.request` 关联两边对话中的委派任务和结果。
 
 若有 `agent.pending_delegations`，其中的请求 ID 映射到接收方地址，直到委派者接纳对应结果。已接纳输入附带输出引用时，历史和实时观察条目的 `values` 保留这些引用。接收方的 `assignment` 标明当前正在处理的委派者 `sender` 和请求 `request`。查找阻塞本轮的提问或授权时，只跟踪匹配的委派。上一项结果被接纳前，接收方可能已经开始另一项任务。委派者停下来等某项结果时，状态变为 `waiting`。
 
-接收任务的 Agent 和委派者共享一个服务端执行名额。即使委派者出错，只要接收方还在执行，它就保留这个名额。整组都暂停或结束后，其他任务才能使用这个名额。收到答复、问题到期或委派结果返回后，服务端先取得名额再继续执行。
+接收任务的 Agent 和委派者共享一个服务端执行名额。即使委派者出错，只要接收方还在执行，它就保留这个名额。整组都暂停或结束后，其他任务才能使用这个名额。收到答复或委派结果返回后，服务端先取得名额再继续执行。
 
 显式打断可以产生 `status` 为 `"interrupted"` 的 `status` 条目，包含 `execution_id` 和 `stop_source`，也会提供已知的轮次标识和序号。`text` 保留最多 64 KiB 的中断回复，未保留可见正文时为 `null`。`truncated` 表示中断回复超过上限。原始日志可用 `stop_event_id` 将 `turn.cancelled` 对应到停止记录。
 
@@ -182,9 +181,9 @@ Agent 快照和摘要中都有可为空的 `title`。提交 `agent_renamed` 操�
 
 `assignment_task` 摘录当前 `assignment` 的任务，委派结束时清空。`admitted_task` 和 `queued_task` 分别摘录最近接纳的任务输入和仍在排队的最新任务输入。这些摘录长度有限，可为空，均不含问题回复。排队数量和待决事项分别读取 `pending_inputs`、`questions` 和 `permission`。
 
-`questions` 按创建顺序列出未解决的请求。每项包含 `id`、`agent`、原 `turn`、`tool_call_id`、`text`、`options`、`if_unanswered`、可为空的 `deadline_ms`（Unix 毫秒值）和 `extended`。有待答问题的 Agent 仍可能在工作。重连时刷新快照并使用它的游标。请求尚未打开的 Session 快照时，服务端可以恢复计时。
+`questions` 按创建顺序列出待答问题。每项包含 `id`、`agent`、原 `turn`、`tool_call_id`、`text`、`options` 和布尔值 `required`。必答问题会阻止最终交付，Agent 仍可继续做不依赖答复的工作。重连时刷新快照并使用它的游标。
 
-历史记录区分 `question_reply` 和 `question_defaulted` 假设。两者都带有原 `turn`、`request_id`、`question_text`、`command_id` 和 `text`。后续接纳不会再添加一条 `user` 记录。用户另发的同文消息仍是独立事件。[等待与回复](../how-it-works/sessions.md#等待与回复)
+`question_reply` 历史条目带有原 `turn`、`request_id`、`question_text`、`command_id` 和 `text`。后续接纳不会再添加一条 `user` 记录。用户另发的同文消息仍是独立事件。[等待与回复](../how-it-works/sessions.md#等待与回复)
 
 所选 Agent 的 `resume_blocked:true` 表示有工具结果未确认，无法正常继续；具体原因见 `last_error`。已提交的 `interrupt` 或 `cancel` 即使后续清理失败，也返回命令回执；清理失败由快照单独报告。
 

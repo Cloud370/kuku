@@ -146,7 +146,6 @@ impl App {
                     target: current,
                     request,
                     choice,
-                    ..
                 } = &mut prompt.kind
                 else {
                     return;

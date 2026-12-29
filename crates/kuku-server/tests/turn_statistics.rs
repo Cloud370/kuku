@@ -334,7 +334,11 @@ async fn stop_racing_a_model_response_counts_only_calls_committed_before_it() {
 async fn a_required_question_resumes_the_same_turn_with_one_combined_summary() {
     let (port, provider) = start_provider(
         [
-            tool_response("ask_user", "ask", json!({"question":"Which fact?","options":["recorded","new"],"if_unanswered":"wait"})),
+            tool_response(
+                "ask_user",
+                "ask",
+                json!({"question":"Which fact?","options":["recorded","new"],"required":true}),
+            ),
             text_response("Waiting for a decision."),
             text_response("Answer processed"),
         ]

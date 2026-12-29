@@ -39,13 +39,20 @@ async fn completion_without_an_observer_does_not_settle_the_turn() {
 async fn question_pause_releases_execution_and_returns_a_typed_exit() {
     let mut fixture = Fixture::new().await;
     let pending = &fixture.run.work;
-    pending.session.request_question(
-        "main", pending.execution, pending.turn, "ask",
-        serde_json::from_value(serde_json::json!({
-            "question": "Choose a target", "options": ["first", "second"], "if_unanswered": "wait"
-        })).unwrap(),
-        "Wait for a target.",
-    ).unwrap();
+    pending
+        .session
+        .request_question(
+            "main",
+            pending.execution,
+            pending.turn,
+            "ask",
+            serde_json::from_value(serde_json::json!({
+                "question": "Choose a target", "options": ["first", "second"], "required": true
+            }))
+            .unwrap(),
+            "Wait for a target.",
+        )
+        .unwrap();
     fixture.stream(reply());
     assert!(matches!(fixture.drive().await, Ok(WorkerExit::Paused)));
     assert!(fixture.session().active_executions().is_empty());

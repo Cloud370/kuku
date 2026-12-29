@@ -469,9 +469,7 @@ pub(super) fn input_fingerprint_with_values(
         ));
     }
     let identity = match &input.source {
-        InputSource::User
-        | InputSource::QuestionReply { .. }
-        | InputSource::QuestionDefault { .. } => "",
+        InputSource::User | InputSource::QuestionReply { .. } => "",
         InputSource::Host(identity)
         | InputSource::Agent(identity)
         | InputSource::Job(identity)
@@ -584,11 +582,6 @@ pub(super) fn validate_receipt_key(key: &str) -> Result<()> {
 
 pub(super) fn validate_key(key: &str) -> Result<()> {
     validate_receipt_key(key)?;
-    if key.starts_with(super::questions::DEFAULT_PREFIX) {
-        return Err(Error::InvalidArgument(
-            "command identity is reserved for question defaults".into(),
-        ));
-    }
     if key.starts_with(super::delegation::RESULT_PREFIX) {
         return Err(Error::InvalidArgument(
             "command identity is reserved for delegation results".into(),

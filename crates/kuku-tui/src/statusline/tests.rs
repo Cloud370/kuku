@@ -231,7 +231,7 @@ fn question_stays_visible_when_execution_is_hidden_or_the_service_is_offline() {
         0,
         json!({
             "id": "q-1", "agent": "main", "turn": 1, "tool_call_id": "tool-1",
-            "text": "Which test target?", "if_unanswered":"wait", "options":["All"], "extended":false,
+            "text": "Which test target?", "required":true, "options":["All"],
         }),
         UsageTotals::default(),
     );

@@ -229,7 +229,7 @@ pub(crate) fn replay(path: &std::path::Path) -> io::Result<()> {
                 locale.lab_replay()
             });
             let wall = wall_start.checked_add(elapsed).unwrap_or(wall_start);
-            app.replay_time = Some(wall);
+            app.replaying = true;
             let activity = clock.sample(&app, start + elapsed, wall);
             let animate = activity.changes_with_time() || clock.confirming_phase();
             terminal.draw(&mut app, activity, std::mem::take(&mut resized))?;

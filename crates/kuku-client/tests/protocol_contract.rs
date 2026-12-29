@@ -372,33 +372,65 @@ fn agent_titles_are_independent_of_configuration_and_tasks() {
 }
 
 #[test]
-fn optional_and_timed_questions_are_independent_of_agent_status() {
+fn required_and_optional_questions_keep_their_original_turns_while_running() {
+    let questions = json!([
+        {"id":"old","agent":"reviewer","turn":2,"tool_call_id":"a","text":"Language?",
+         "options":["English","Chinese"],"required":false},
+        {"id":"new","agent":"reviewer","turn":9,"tool_call_id":"b","text":"Zone?",
+         "options":["UTC"],"required":true}
+    ]);
     let summary: kuku_client::AgentSummary = serde_json::from_value(json!({
         "address":"reviewer","creation_event_id":1,"status":"running","turn":9,
-        "pending_inputs":0,"questions":[
-            {"id":"old","agent":"reviewer","turn":2,"tool_call_id":"a","text":"Language?",
-             "options":["English","Chinese"],"if_unanswered":"skip","deadline_ms":null,"extended":false},
-            {"id":"new","agent":"reviewer","turn":9,"tool_call_id":"b","text":"Zone?",
-             "options":["UTC"],"if_unanswered":"use_first","deadline_ms":31000,"extended":false}
-        ]
-    })).unwrap();
-    assert_eq!(2, summary.questions.len());
-    assert_eq!(
-        kuku_client::IfUnanswered::Skip,
-        summary.questions[0].if_unanswered
-    );
-    let action = Action::ExtendQuestion {
-        request_id: summary.questions[1].id.clone(),
+        "pending_inputs":0,"questions":questions
+    }))
+    .unwrap();
+    assert_eq!(questions, serde_json::to_value(&summary.questions).unwrap());
+    assert!(!summary.questions[0].required);
+    assert!(summary.questions[1].required);
+    let action = Action::ReplyQuestion {
+        request_id: summary.questions[0].id.clone(),
+        text: "Spanish".into(),
     };
     assert_eq!(
-        json!({"type":"extend_question","request_id":"new"}),
+        json!({"type":"reply_question","request_id":"old","text":"Spanish"}),
         serde_json::to_value(action).unwrap()
     );
-    let decision: kuku_client::HistoryEntry = serde_json::from_value(json!({
-        "id":20,"type":"question_defaulted","agent":"reviewer","request_id":"new","turn":9,"text":"UTC"
-    })).unwrap();
-    assert_eq!(HistoryKind::QuestionDefaulted, decision.kind);
-    assert!(!decision.is_user_input());
+    let reply: kuku_client::HistoryEntry = serde_json::from_value(json!({
+        "id":20,"type":"question_reply","agent":"reviewer","request_id":"old","turn":2,
+        "question_text":"Language?","text":"Spanish","command_id":"answer"
+    }))
+    .unwrap();
+    assert_eq!(HistoryKind::QuestionReply, reply.kind);
+    assert_eq!(Some(summary.questions[0].turn), reply.turn);
+    assert_eq!(summary.questions[0].id, reply.details["request_id"]);
+    assert!(!reply.is_user_input());
+}
+
+#[test]
+fn questions_and_reply_sources_require_an_explicit_boolean() {
+    let mut question = json!({
+        "id":"q","agent":"reviewer","turn":2,"tool_call_id":"a","text":"Language?",
+        "options":["English","Chinese"]
+    });
+    let mut source = json!({
+        "kind":"question_reply","identity":{"request":"q","turn":2,"question":"Language?"}
+    });
+    assert!(serde_json::from_value::<kuku_client::QuestionRequest>(question.clone()).is_err());
+    assert!(serde_json::from_value::<kuku_client::InputSource>(source.clone()).is_err());
+    question["required"] = json!("false");
+    source["identity"]["required"] = json!("false");
+    assert!(serde_json::from_value::<kuku_client::QuestionRequest>(question.clone()).is_err());
+    assert!(serde_json::from_value::<kuku_client::InputSource>(source.clone()).is_err());
+    for required in [false, true] {
+        question["required"] = json!(required);
+        source["identity"]["required"] = json!(required);
+        let request: kuku_client::QuestionRequest =
+            serde_json::from_value(question.clone()).unwrap();
+        let reply: kuku_client::InputSource = serde_json::from_value(source.clone()).unwrap();
+        assert_eq!(required, request.required);
+        assert_eq!(source, serde_json::to_value(&reply).unwrap());
+        assert!(!kuku_client::can_withdraw_input(&reply));
+    }
 }
 
 #[test]

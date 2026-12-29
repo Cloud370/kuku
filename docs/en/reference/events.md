@@ -76,8 +76,7 @@ Restoring `events.jsonl` alone recovers receipts, [named value](sdk.md#named-val
 | `source.kind` | `source.identity` |
 |---|---|
 | `user` | Omitted for human input |
-| `question_reply` | Object with `request`, original `turn`, `question` and `if_unanswered` |
-| `question_default` | Object with `request`, original `turn` and `question` for an assumption after the deadline |
+| `question_reply` | Object with `request`, original `turn`, `question` and `required` |
 | `host`, `external` | Host or external source name |
 | `agent` | Sender's Session address for an ordinary message |
 | `job` | Background Job ID |
@@ -86,7 +85,7 @@ Restoring `events.jsonl` alone recovers receipts, [named value](sdk.md#named-val
 
 For example, `{"kind":"result","identity":{"agent":"reviewer","request":"r1","status":"completed"}}` identifies the answer to `r1`. Verify the actual work separately.
 
-Question operations in `runtime.operation` include `question_requested`, `question_extended`, `question_waiting`, `question_replied` and `question_defaulted`. The subsequent `message.user` admission retains the source. Render a linked answer once. Memory uses `memory_updated` and `memory_mode`. Inspect `record.updates` in a `memory_updated` operation for saved changes and suggestions. Inspect the `update_memory` tool result for a failed tool action.
+Question operations in `runtime.operation` include `question_requested`, `question_waiting` and `question_replied`. The subsequent `message.user` admission retains the source. Render a linked answer once. Memory uses `memory_updated` and `memory_mode`. Inspect `record.updates` in a `memory_updated` operation for saved changes and suggestions. Inspect the `update_memory` tool result for a failed tool action.
 
 ## `runtime.model_retry` payload
 

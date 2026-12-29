@@ -130,47 +130,115 @@ async fn new_prompt_after_eof_can_reject_the_original_write_and_continue() {
     assert_eq!(follow.hits_async().await, 1);
 }
 
-fn question() -> Value {
+fn question(required: bool) -> Value {
     tool(
         "question",
         "ask_user",
         json!({
-            "question":"Which zone?","options":["local","UTC"],"if_unanswered":"wait"
+            "question":"Which zone?","options":["local","UTC"],"required":required
         }),
     )
 }
 
-async fn ask_for_zone(client: &mut Peer, root: &Path) -> Value {
+async fn ask_for_zone(client: &mut Peer, root: &Path, required: bool) -> Value {
     let session = new_session(client, root).await;
     client.prompt(&session, "Choose the report time zone").await;
     // Ask mode gates the session action separately from the user's answer.
     let permission = client.permission(&session, "ask_user").await;
+    assert_eq!(
+        permission["params"]["toolCall"]["rawInput"]["required"],
+        required
+    );
     client.select(&permission, "allow_once").await;
     session
 }
 
 #[tokio::test]
-async fn form_answer_continues_the_prompt_and_decline_cancels_it() {
+async fn optional_question_finishes_after_approval_without_a_form() {
     let (root, server) = fixture().await;
-    mock(&server, PATH, |r| results(r).is_empty(), question()).await;
+    mock(&server, PATH, |r| results(r).is_empty(), question(false)).await;
     mock(
         &server,
+        PATH,
+        |r| result_contains(r, "pending"),
+        json!({"content":"Report ready"}),
+    )
+    .await;
+    let mut client =
+        Peer::with_capabilities(root.path(), &[], json!({"elicitation":{"form":{}}})).await;
+    let session = ask_for_zone(&mut client, root.path(), false).await;
+    assert_eq!(client.response().await["stopReason"], "end_turn");
+    assert_eq!(
+        messages(&client, &session, "agent_message_chunk"),
+        "Report ready"
+    );
+    client.close().await;
+}
+
+async fn required_zone_mocks(server: &MockServer) -> (httpmock::Mock<'_>, httpmock::Mock<'_>) {
+    let asked = mock(server, PATH, |r| results(r).is_empty(), question(true)).await;
+    mock(
+        server,
         PATH,
         |r| result_contains(r, "pending") && !contains(r, "custom-zone"),
         json!({"content":"Waiting for a choice"}),
     )
     .await;
     let answered = mock(
-        &server,
+        server,
         PATH,
         |r| contains(r, "custom-zone"),
         json!({"content":"Choice recorded"}),
     )
     .await;
+    (asked, answered)
+}
+
+#[tokio::test]
+async fn form_after_eof_uses_a_new_callback_for_the_same_question() {
+    let (root, server) = fixture().await;
+    let (asked, answered) = required_zone_mocks(&server).await;
+    let forms = json!({"elicitation":{"form":{}}});
+    let mut client = Peer::with_capabilities(root.path(), &[], forms.clone()).await;
+    let session = ask_for_zone(&mut client, root.path(), true).await;
+    let original = client.receive().await;
+    assert_eq!(original["method"], "elicitation/create");
+    client.close().await;
+
+    let mut client = Peer::with_capabilities(root.path(), &[], forms).await;
+    client
+        .call(
+            "session/resume",
+            json!({"sessionId":session,"cwd":root.path().join("work"),"mcpServers":[]}),
+        )
+        .await;
+    client.prompt(&session, "Resume the report").await;
+    let pending = client.receive().await;
+    assert_eq!(pending["method"], "elicitation/create");
+    assert_eq!(pending["params"], original["params"]);
+    assert_ne!(pending["id"], original["id"]);
+    client.reply(&original, json!({"action":"decline"})).await;
+    client
+        .reply(
+            &pending,
+            json!({"action":"accept","content":{"answer":"custom-zone"}}),
+        )
+        .await;
+    assert_eq!(client.response().await["stopReason"], "end_turn");
+    assert!(messages(&client, &session, "agent_message_chunk").ends_with("Choice recorded"));
+    client.close().await;
+    assert_eq!(asked.hits_async().await, 1);
+    assert_eq!(answered.hits_async().await, 1);
+}
+
+#[tokio::test]
+async fn form_answer_continues_the_prompt_and_decline_cancels_it() {
+    let (root, server) = fixture().await;
+    let (_, answered) = required_zone_mocks(&server).await;
     let mut client =
         Peer::with_capabilities(root.path(), &[], json!({"elicitation":{"form":{}}})).await;
     for accept in [true, false] {
-        let session = ask_for_zone(&mut client, root.path()).await;
+        let session = ask_for_zone(&mut client, root.path(), true).await;
         let form = client.receive().await;
         assert_eq!(form["method"], "elicitation/create", "{form}");
         let params = &form["params"];
@@ -204,7 +272,7 @@ async fn form_answer_continues_the_prompt_and_decline_cancels_it() {
 #[tokio::test]
 async fn retried_prompt_can_answer_decline_or_cancel_the_original_question() {
     let (root, server) = fixture().await;
-    let asked = mock(&server, PATH, |r| results(r).is_empty(), question()).await;
+    let asked = mock(&server, PATH, |r| results(r).is_empty(), question(true)).await;
     let failed = server
         .mock_async(|when, then| {
             when.method(POST)
@@ -245,7 +313,7 @@ async fn retried_prompt_can_answer_decline_or_cancel_the_original_question() {
     ];
     let count = cases.len();
     for (reply, expected) in cases {
-        let session = ask_for_zone(&mut client, root.path()).await;
+        let session = ask_for_zone(&mut client, root.path(), true).await;
         client.expect_error(-32603).await;
         client.prompt(&session, "Resume the report").await;
         let form = client.receive().await;
@@ -273,7 +341,7 @@ async fn text_only_client_receives_a_direct_question_instead_of_a_form_wait() {
         &server,
         PATH,
         |r| results(r).is_empty() && contains(r, "Ask for decisions in your reply"),
-        question(),
+        question(true),
     )
     .await;
     mock(

@@ -423,10 +423,13 @@ async fn an_oversized_steer_blocks_only_its_own_wake_after_reopen() {
         .send(Input::new("second", "reviewer", "Choose a format."))
         .unwrap();
     let (request, propose) = next(&mut calls, "reviewer").await;
-    propose.send(Reply::Batch(vec![(
-        "format", "ask_user",
-        json!({"question":"Which format?", "options":["csv","txt"], "if_unanswered":"use_first"}),
-    )])).unwrap();
+    propose
+        .send(Reply::Batch(vec![(
+            "format",
+            "ask_user",
+            json!({"question":"Which format?", "options":["csv","txt"], "required":true}),
+        )]))
+        .unwrap();
     next(&mut calls, "reviewer")
         .await
         .1
@@ -436,11 +439,10 @@ async fn an_oversized_steer_blocks_only_its_own_wake_after_reopen() {
         wait(&session, &second).await,
         InputOutcome::Waiting { turn: request.turn }
     );
-    let deadlines = session.question_deadlines();
-    let [(agent, question, deadline)] = deadlines.as_slice() else {
-        panic!("expected one independent timer");
-    };
-    assert!(session.expire_question(agent, question, *deadline).unwrap());
+    let question = session.agent("reviewer").unwrap().questions.pop().unwrap();
+    session
+        .reply_question("format-answer", "reviewer", &question.id, "csv")
+        .unwrap();
     next(&mut calls, "reviewer")
         .await
         .1
@@ -450,7 +452,7 @@ async fn an_oversized_steer_blocks_only_its_own_wake_after_reopen() {
         wait(&session, &second).await,
         completed(request.turn, "CSV.")
     );
-    assert!(session.question_deadlines().is_empty());
+    assert!(session.agent("reviewer").unwrap().questions.is_empty());
     assert!(session.pending_wakes().is_empty());
 
     session.withdraw_input("withdraw", "main", "large").unwrap();
@@ -683,7 +685,7 @@ async fn a_review_during_a_required_question_is_admitted_once_without_resolving_
                     json!({
                         "question": "Which format?",
                         "options": ["csv", "txt"],
-                        "if_unanswered": "wait"
+                        "required": true
                     }),
                 ),
                 ("review", "delegate", json!({"to":"reviewer","task":TASK})),

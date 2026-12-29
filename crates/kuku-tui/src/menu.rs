@@ -653,8 +653,6 @@ pub(crate) enum PromptKind {
         request: Box<kuku_client::QuestionRequest>,
         target: Target,
         choice: Option<usize>,
-        extending: bool,
-        defaulted: bool,
     },
     QueuedInput {
         input_command_id: String,

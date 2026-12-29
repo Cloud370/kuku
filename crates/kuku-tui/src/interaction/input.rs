@@ -196,7 +196,9 @@ impl App {
                 prompt.editor.insert(text);
             } else if prompt.kind.multiline() {
                 prompt.editor.insert(text);
-                self.question_edited();
+                if let PromptKind::Question { choice, .. } = &mut prompt.kind {
+                    *choice = None;
+                }
             } else {
                 prompt.editor.insert(&text.replace(['\r', '\n'], " "));
             }

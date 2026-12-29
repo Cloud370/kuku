@@ -36,7 +36,7 @@ fn channel_input(id: u64, source: crate::InputSource, channel: Option<&str>) -> 
 
 #[test]
 fn channel_changes_follow_accepted_user_inputs_and_replies_only() {
-    use crate::{IfUnanswered, InputSource};
+    use crate::InputSource;
 
     let mut cursor = ContextCursor::default();
     let mut other = channel_input(7, InputSource::User, Some("other"));
@@ -47,7 +47,7 @@ fn channel_changes_follow_accepted_user_inputs_and_replies_only() {
         request: "choice".into(),
         turn: 1,
         question: "Continue?".into(),
-        if_unanswered: IfUnanswered::Wait,
+        required: true,
     };
     let queued = EventPayload::Unknown(json!({
         "kind":"runtime.operation", "record":{"operation":"input_delivered",

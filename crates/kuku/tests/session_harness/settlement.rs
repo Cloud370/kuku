@@ -270,7 +270,7 @@ async fn a_cancelled_turn_with_an_admitted_reply_never_consumes_the_next_turn() 
         "format",
         "ask_user",
         json!({
-            "question": "Which format?", "options": ["csv", "txt"], "if_unanswered": "wait"
+            "question": "Which format?", "options": ["csv", "txt"], "required": true
         }),
     )]))
     .unwrap();

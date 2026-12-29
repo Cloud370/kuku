@@ -611,11 +611,6 @@ impl App {
                     self.refresh();
                 }
             }
-            Action::ExtendQuestion { .. } => {
-                if !active && self.active.session == address.session {
-                    self.refresh();
-                }
-            }
             Action::Withdraw {
                 input_command_id,
                 draft,

@@ -79,7 +79,6 @@ Use `create: {}` for the Session default. The service enables [Agent Memory writ
 | `rename_agent` | `title` | Change the addressed Agent's conversation title without starting work. |
 | `configure` | `config` | Change model or defaults at a safe boundary. |
 | `reply_question` | `request_id`, `text` | Answer the exact pending question. |
-| `extend_question` | `request_id` | Request one extension for a timed question before expiry. The server supplies the clock. |
 | `memory` | `action` | Review a change, edit a note or set the project Memory mode. |
 | `reply_permission` | `request_id`, `allow` | Decide the exact pending authorization. |
 | `withdraw` | `input_command_id` | Withdraw a queued input or return its current status. |
@@ -163,13 +162,13 @@ The selected reply preview and matching `reply_preview` event include `output_by
 
 On an Agent-scoped attachment with `include_agent_activity=true`, the stream can also send a `live` line with `event.type` set to `reply_preview`, the phase in `event.phase`, the prefix in `event.content` and the limit flag in `event.truncated`. Replace the matching in-memory preview with this prefix, then apply later deltas. The stream captures the prefix and begins following new deltas at the same attachment boundary. In this scope, live `thinking` and `tool_arguments` events indicate activity only. Tool execution begins at committed dispatch. Only committed records advance the resume cursor.
 
-History entries carry a durable `id`, Agent address, optional Turn identity, its per-Agent display ordinal (`turn_number`) when known, and a `type` such as `user`, `assistant`, `tool_call`, `tool_result`, `question`, `permission`, `question_reply`, `question_defaulted`, `permission_reply`, `status` or `error`. A tool result can include a summary, structured details and a retained `output_id`. A committed frame can also carry the runtime `operation` or a `settlement` with the Turn result.
+History entries carry a durable `id`, Agent address, optional Turn identity, its per-Agent display ordinal (`turn_number`) when known, and a `type` such as `user`, `assistant`, `tool_call`, `tool_result`, `question`, `permission`, `question_reply`, `permission_reply`, `status` or `error`. A tool result can include a summary, structured details and a retained `output_id`. A committed frame can also carry the runtime `operation` or a `settlement` with the Turn result.
 
 In a `user` entry, `agent` identifies the recipient and `source` carries the [input source](events.md#input-sources). Read the same field on `pending[].input` and on committed entries. Only `source.kind: "user"` denotes human input. For a delegated task and its result, match `source.identity.request` across the two conversations.
 
 When present, `agent.pending_delegations` maps request IDs to recipient addresses until the delegator admits each result. History and observation entries for accepted inputs include `values` when the delivery grants output references. The recipient’s `assignment` identifies the `sender` and `request` it is currently handling. Follow only matching assignments to find a question or approval blocking this Turn. The recipient may already have started another task by the time its previous result is admitted. When a delegator pauses for a specific result its status becomes `waiting`.
 
-An active worker and its delegator share one server execution slot. If the sender fails while the worker is running, the worker keeps the slot. Other work can use it once everyone in the group has paused or finished. The server reserves capacity again before a reply, deadline or delegated result starts a worker.
+An active worker and its delegator share one server execution slot. If the sender fails while the worker is running, the worker keeps the slot. Other work can use it once everyone in the group has paused or finished. The server reserves capacity again before a reply or delegated result starts a worker.
 
 An explicit interruption can produce a `status` entry with `status: "interrupted"`, the `execution_id`, `stop_source`, and the Turn identity and number when available. Its `text` holds up to 64 KiB of the interrupted reply, or is `null` if no visible text was retained. `truncated` indicates a longer partial reply. The raw journal can link its `turn.cancelled` event to the stop record with `stop_event_id`.
 
@@ -181,9 +180,9 @@ Agent snapshots and summaries include a nullable `title`. A committed `agent_ren
 
 `assignment_task` previews the current `assignment` and clears when it ends. `admitted_task` and `queued_task` preview the latest admitted and still-queued task inputs independently. These excerpts are bounded, nullable and exclude question replies. Use `pending_inputs`, `questions` and `permission` for queue and decision state.
 
-`questions` lists unresolved requests in creation order. Each carries `id`, `agent`, original `turn`, `tool_call_id`, `text`, `options`, `if_unanswered`, nullable `deadline_ms` (Unix milliseconds) and `extended`. An open question alone does not mean the Agent is waiting. On reconnect, refresh the snapshot and use its cursor. The server can restore timers for an unopened Session when a snapshot is requested.
+`questions` lists unresolved requests in creation order. Each carries `id`, `agent`, the original `turn`, `tool_call_id`, `text`, `options` and the boolean `required`. A required answer blocks final delivery. The Agent can keep working on independent steps. On reconnect, refresh the snapshot and use its cursor.
 
-History distinguishes `question_reply` from a `question_defaulted` assumption. Both carry the original `turn`, `request_id`, `question_text`, `command_id` and `text`. The subsequent admission does not add another `user` entry. A separate message with identical text is still a separate event. [Waiting and replies](../how-it-works/sessions.md#waiting-and-replies)
+A `question_reply` history entry carries the original `turn`, `request_id`, `question_text`, `command_id` and `text`. The subsequent admission does not add another `user` entry. A separate message with identical text is still a separate event. [Waiting and replies](../how-it-works/sessions.md#waiting-and-replies)
 
 A selected Agent with `resume_blocked:true` has an unconfirmed tool result that prevents normal advancement. Inspect `last_error` for the reason. A committed `interrupt` or `cancel` returns its command receipt even if later cleanup fails; the snapshot reports that failure separately.
 

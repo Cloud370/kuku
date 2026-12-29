@@ -1,6 +1,9 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import type { QuestionRequest } from "@/api/sessions";
+import { CommandRecovery } from "@/components/CommandRecovery";
 import { useCommands } from "@/stores/commands";
 import { answerKey, useDrafts } from "@/stores/drafts";
 import { PendingQuestion } from "./PendingQuestion";
@@ -13,21 +16,25 @@ const question: QuestionRequest = {
   tool_call_id: "ask",
   text: "Time zone?",
   options: ["Local", "UTC"],
-  if_unanswered: "use_first",
-  deadline_ms: Date.now() + 30_000,
-  extended: false,
+  required: true,
 };
+const intent = {
+  ...target,
+  commandId: "one",
+  command: { type: "reply_question", request_id: question.id, text: "GMT" },
+} as const;
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  sessionStorage.clear();
+  useCommands.setState({ pending: [], outcome: undefined });
   useDrafts.setState({ answers: {} });
 });
 
-it("keeps each draft through remount and expiration without focusing or sending", () => {
+it("keeps drafts separate and read-only after another client answers without stealing focus", () => {
   const onAnswer = vi.fn();
-  const onExtend = vi.fn();
-  const props = { target, request: question, disabled: false, onAnswer, onExtend };
+  const props = { target, request: question, disabled: false, onAnswer };
   const { rerender } = render(<input aria-label="Message" defaultValue="keep" />);
   const message = screen.getByLabelText("Message");
   message.focus();
@@ -38,15 +45,21 @@ it("keeps each draft through remount and expiration without focusing or sending"
     </>,
   );
   expect(document.activeElement).toBe(message);
+  expect(screen.getByText(/Answer required before the task can finish/)).toBeTruthy();
   const input = screen.getByLabelText("Answer worker · Time zone?");
-  fireEvent.change(input, { target: { value: "G" } });
   fireEvent.change(input, { target: { value: "GMT" } });
-  expect(onExtend).toHaveBeenCalledTimes(1);
   rerender(<PendingQuestion {...props} request={{ ...question, id: "second" }} />);
   expect(screen.queryByDisplayValue("GMT")).toBeNull();
-  rerender(<PendingQuestion {...props} closed disabled />);
-  expect(screen.getByDisplayValue("GMT").hasAttribute("readonly")).toBe(true);
+  rerender(<PendingQuestion {...props} disabled />);
+  fireEvent.click(screen.getByText("Local (recommended)"));
+  fireEvent.click(screen.getByText("Send answer"));
+  rerender(<PendingQuestion {...props} closed />);
+  const draft = screen.getByDisplayValue<HTMLTextAreaElement>("GMT");
+  expect(draft.readOnly).toBe(true);
+  if (!draft.form) throw new Error("Missing draft form");
+  fireEvent.submit(draft.form);
   expect(screen.queryByText("Send answer")).toBeNull();
+  expect(screen.queryByText("Local (recommended)")).toBeNull();
   expect(onAnswer).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("Discard draft"));
   expect(useDrafts.getState().answers).toEqual({});
@@ -54,30 +67,25 @@ it("keeps each draft through remount and expiration without focusing or sending"
 
 it("submits the selected option or a custom answer only on explicit action", () => {
   const onAnswer = vi.fn();
-  const onExtend = vi.fn();
   render(
     <PendingQuestion
       target={target}
-      request={{ ...question, if_unanswered: "skip", deadline_ms: null }}
+      request={{ ...question, required: false }}
       disabled={false}
       onAnswer={onAnswer}
-      onExtend={onExtend}
     />,
   );
+  expect(screen.getByText(/Optional · you can answer after the task finishes/)).toBeTruthy();
+  expect(onAnswer).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("Local (recommended)"));
   expect(onAnswer).toHaveBeenCalledWith("Local");
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "GMT" } });
-  expect(onExtend).not.toHaveBeenCalled();
+  expect(onAnswer).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByText("Send answer"));
   expect(onAnswer).toHaveBeenLastCalledWith("GMT");
 });
 
 it("clears only the submitted draft after a receipt and keeps a losing client's answer", async () => {
-  const intent = {
-    ...target,
-    commandId: "one",
-    command: { type: "reply_question", request_id: question.id, text: "GMT" },
-  } as const;
   const fetch = vi
     .fn()
     .mockResolvedValueOnce(Response.json({ code: "reply_not_pending" }, { status: 409 }))
@@ -98,4 +106,27 @@ it("clears only the submitted draft after a receipt and keeps a losing client's 
   await submit({ ...intent, commandId: "two" });
   expect(useDrafts.getState().answers[answerKey(target, question.id)]).toBeUndefined();
   expect(useDrafts.getState().answers[answerKey(target, "other")]?.text).toBe("keep");
+});
+
+it("reports a stale resend and keeps the draft when another client answered first", async () => {
+  const fetch = vi.fn().mockResolvedValue(
+    Response.json({ code: "reply_not_pending", message: "Already answered" }, { status: 409 }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  useDrafts.getState().editAnswer(target, question, "GMT");
+  useCommands.setState({ pending: [{ intent, status: "missing" }] });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter>
+        <CommandRecovery />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  fireEvent.click(screen.getByText("Resend original"));
+  expect((await screen.findByRole("alert")).textContent).toContain("Already answered");
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(useCommands.getState().pending).toEqual([]);
+  expect(useDrafts.getState().answers[answerKey(target, question.id)]?.text).toBe("GMT");
+  fireEvent.click(screen.getByText("Dismiss"));
+  expect(screen.queryByRole("alert")).toBeNull();
 });

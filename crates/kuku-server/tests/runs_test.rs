@@ -1251,18 +1251,6 @@ async fn assert_replays(
     }
 }
 
-// Recover the actual journal after the reply committed but before its worker started.
-async fn restart_after_reply(server: &mut TestServer, id: &str, reply: &Value) {
-    server.restart().await;
-    let path = server.events_path(id);
-    let end = reply["receipt"]["event_id"].as_u64().unwrap();
-    let journal = std::fs::read_to_string(&path).unwrap();
-    let prefix: String = journal.split_inclusive('\n').take(end as usize).collect();
-    std::fs::write(&path, prefix).unwrap();
-    assert_eq!(end, EventStore::read_head(&path).unwrap());
-    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
-}
-
 #[test]
 #[ignore = "subprocess fixture for the background Job capacity test"]
 fn capacity_gate() {
@@ -1419,7 +1407,7 @@ async fn next_turn_send_cannot_wake_a_recovered_question_reply_at_capacity() {
     first.reply(mock_provider::tool_response(
         "ask_user",
         "question",
-        json!({"question":"Which name?","options":["Ada","Ren"],"if_unanswered":"wait"}),
+        json!({"question":"Which name?","options":["Ada","Ren"],"required":true}),
     ));
     provider
         .next()
@@ -1434,13 +1422,20 @@ async fn next_turn_send_cannot_wake_a_recovered_question_reply_at_capacity() {
     });
     let mut reply = server.submit(id, answer.clone()).await;
     finish_work(&server, id, provider.next().await).await;
-    restart_after_reply(&mut server, id, &reply).await;
+    server.restart_after_reply(id, &reply).await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
     assert_eq!(1, operations(&server, id, "question_replied"));
     // Opening the recovered Session makes its queued reply eligible for dispatch.
     let ongoing = start_work(&server, &mut provider, "occupied").await;
+    let recovered = server.snapshot(id, "main").await;
+    let input = &recovered["pending"][0]["input"];
+    assert_eq!("kuku Web", input["channel"]);
     assert_eq!(
-        "kuku Web",
-        server.snapshot(id, "main").await["pending"][0]["input"]["channel"]
+        json!({"kind":"question_reply","identity":{
+            "request":answer["request_id"],"turn":waiting["agent"]["turn"],
+            "question":"Which name?","required":true
+        }}),
+        input["source"]
     );
     reply["status"] = json!("queued");
     assert_replays(&server, id, answer, reply, ("channel", json!("kuku TUI"))).await;
@@ -1500,7 +1495,8 @@ async fn permission_replay_after_restart_waits_for_explicit_advance_at_capacity(
     });
     let original = server.submit(id, decision.clone()).await;
     finish_work(&server, id, provider.next().await).await;
-    restart_after_reply(&mut server, id, &original).await;
+    server.restart_after_reply(id, &original).await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
     // The approved write had not happened at this journal position.
     let proof = server.workspace.path().join("approved.txt");
     std::fs::remove_file(&proof).unwrap();

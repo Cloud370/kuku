@@ -176,11 +176,6 @@ pub enum Action {
         /// The user's answer.
         text: String,
     },
-    /// Request the one typing extension for a timed question.
-    ExtendQuestion {
-        /// The question whose answer the user has begun editing.
-        request_id: String,
-    },
     /// Decide one exact authorization request.
     ReplyPermission {
         /// The authorization being decided.
@@ -651,8 +646,6 @@ pub enum HistoryKind {
     Permission,
     /// A matching host answer to a retained question.
     QuestionReply,
-    /// The response window elapsed and the first option was assumed.
-    QuestionDefaulted,
     /// A matching host decision for a retained authorization.
     PermissionReply,
     /// Aggregate work measured for a settled Turn.

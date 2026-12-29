@@ -61,9 +61,6 @@ pub(crate) enum Command {
         text: String,
         channel: Option<String>,
     },
-    ExtendQuestion {
-        request_id: String,
-    },
     ReplyPermission {
         request_id: String,
         allow: bool,
@@ -293,11 +290,8 @@ pub(crate) fn history_entry_for_agent(
             images,
             ..
         } => {
-            // The linked decision already has its own history entry at delivery.
-            if matches!(
-                source,
-                kuku::InputSource::QuestionReply { .. } | kuku::InputSource::QuestionDefault { .. }
-            ) {
+            // The reply already has its own history entry at delivery.
+            if matches!(source, kuku::InputSource::QuestionReply { .. }) {
                 return None;
             }
             let mut entry = json!({"ts":ts,"type":"user","turn":turn,"text":text,"source":source});
@@ -594,12 +588,7 @@ pub(crate) fn committed_frame(
             value["state_changed"] = json!(true);
             let record = &payload["record"];
             value["operation"] = record["operation"].clone();
-            if (matches || include_agent_activity)
-                && matches!(
-                    record["operation"].as_str(),
-                    Some("question_replied" | "question_defaulted")
-                )
-            {
+            if (matches || include_agent_activity) && record["operation"] == "question_replied" {
                 value["request_id"] = record["request_id"].clone();
             }
             if matches {
@@ -769,8 +758,8 @@ fn interaction_entry(record: &Value) -> Option<Value> {
             "text":request["summary"],
             "request":request,
         })),
-        "question_replied" | "question_defaulted" => Some(json!({
-            "type":if record["operation"] == "question_replied" { "question_reply" } else { "question_defaulted" },
+        "question_replied" => Some(json!({
+            "type":"question_reply",
             "turn":record["turn"],
             "request_id":record["request_id"],
             "text":record["input"]["text"],
@@ -933,23 +922,28 @@ mod retry_tests {
     #[test]
     fn peer_question_activity_closes_the_exact_request_without_exposing_answer_text() {
         let turns = TurnLookup::Closed(Arc::default());
-        for operation in ["question_replied", "question_defaulted"] {
-            let event = StoredEvent {
-                id: 12,
-                payload: EventPayload::Unknown(json!({
-                    "kind":"runtime.operation",
-                    "record":{"operation":operation,"request_id":"q-9","turn":9,
-                        "input":{"target":"worker","text":"private choice"}}
-                })),
-            };
-            let peer = super::committed_frame(&event, Some("main"), true, &turns);
-            assert_eq!("worker", peer["agent"]);
-            assert_eq!("q-9", peer["request_id"]);
-            assert!(!peer.to_string().contains("private choice"));
-            let selected = super::committed_frame(&event, Some("worker"), true, &turns);
-            assert_eq!("private choice", selected["entry"]["text"]);
-            assert_eq!(9, selected["entry"]["turn"]);
-        }
+        let event = StoredEvent {
+            id: 12,
+            payload: EventPayload::Unknown(json!({
+                "kind":"runtime.operation",
+                "record":{"operation":"question_replied","request_id":"q-9","turn":9,
+                    "input":{"target":"worker","text":"private choice","command_id":"answer",
+                        "source":{"kind":"question_reply","identity":{
+                            "request":"q-9","turn":9,"question":"private question","required":false
+                        }}}}
+            })),
+        };
+        let hidden = super::committed_frame(&event, Some("main"), false, &turns);
+        assert!(hidden.get("request_id").is_none());
+        let peer = super::committed_frame(&event, Some("main"), true, &turns);
+        assert_eq!("worker", peer["agent"]);
+        assert_eq!("q-9", peer["request_id"]);
+        assert!(!peer.to_string().contains("private"));
+        let selected = super::committed_frame(&event, Some("worker"), true, &turns);
+        assert_eq!("question_reply", selected["entry"]["type"]);
+        assert_eq!("private choice", selected["entry"]["text"]);
+        assert_eq!("private question", selected["entry"]["question_text"]);
+        assert_eq!(9, selected["entry"]["turn"]);
     }
 
     #[test]

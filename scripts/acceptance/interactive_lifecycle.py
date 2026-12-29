@@ -129,12 +129,6 @@ def host_jobs(client):
                 return snapshot["cursor"], history(client, workspace, session, agent)
             return tuple(map(committed, ("main", "audit")))
 
-        def unchanged_prefix(first, following):
-            for field in ("tools", "system"):
-                assert first.request.get(field) == following.request.get(field), field
-            messages = first.request["messages"]
-            assert following.request["messages"][:len(messages)] == messages, "Committed messages changed"
-
         before = cursor()
         terminal.click_text(screen, f"{job}  @audit")
         terminal.expect("Background jobs", also=("All Agents", TOOL_PROGRAM, "Go to audit", draft))
@@ -170,10 +164,10 @@ def host_jobs(client):
         terminal.press("\x1b")
         terminal.expect(draft, absent=("后台任务",))
         result = client.provider.next("wait-cross-proof").expect_tool_output("wait-cross-proof", TOOL_OUTPUT)
-        unchanged_prefix(pending, result)
+        result.expect_prefix(pending)
         result.text("Verified.")
         delivered = client.provider.delegation_result("audit", request, "Verified.")
-        unchanged_prefix(parent, delivered)
+        delivered.expect_prefix(parent)
         delivered.text("One verified report.")
         terminal.expect("One verified report.", also=(draft,))
         terminal.exit_cleanly("\x03\x03")

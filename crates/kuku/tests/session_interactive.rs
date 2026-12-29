@@ -1406,7 +1406,7 @@ async fn queue_second_review(
         .response
         .send(Reply::Tool(
             "ask_user",
-            serde_json::json!({"question":"Which report?","options":["First","Second"],"if_unanswered":"wait"}),
+            serde_json::json!({"question":"Which report?","options":["First","Second"],"required":true}),
         ))
         .unwrap();
     next_call(calls)

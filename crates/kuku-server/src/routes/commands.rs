@@ -155,7 +155,6 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
         }
         Command::RenameAgent { .. }
         | Command::ReplyQuestion { .. }
-        | Command::ExtendQuestion { .. }
         | Command::ReplyPermission { .. }
         | Command::Withdraw { .. }
         | Command::RewindMessage { .. }

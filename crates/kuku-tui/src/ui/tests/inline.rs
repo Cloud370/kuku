@@ -1060,7 +1060,7 @@ fn peer_commit_invalidates_approval_and_deferred_full_reply_before_refresh() {
 
 #[test]
 fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
-    for operation in ["question_replied", "agent_stopped", "question_defaulted"] {
+    for operation in ["question_replied", "agent_stopped"] {
         let mut app = app();
         let question = json!({
             "id":"q-1", "agent":"main", "turn":1,
@@ -1080,15 +1080,9 @@ fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
             "id":"q-2", "agent":"main", "turn":2,
             "tool_call_id":"tool-2", "text":"What should run instead?"
         });
-        let entry = match operation {
-            "question_replied" => {
-                json!({"id":53,"agent":"main","type":"question_reply","request_id":"q-1","text":"Answered elsewhere"})
-            }
-            "question_defaulted" => {
-                json!({"id":53,"agent":"main","type":"question_defaulted","request_id":"q-1","text":"Rust tests"})
-            }
-            _ => json!(null),
-        };
+        let entry = (operation == "question_replied").then(|| {
+            json!({"id":53,"agent":"main","type":"question_reply","request_id":"q-1","text":"Answered elsewhere"})
+        });
         app.update(Update::Observation(
             app.selection(),
             serde_json::from_value(json!({
@@ -1112,11 +1106,6 @@ fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
         assert!(app.open_questions().next().is_none());
         let closed = screen(&mut app, 80, 20);
         assert!(closed.contains("Closed · draft kept"));
-        assert_eq!(
-            operation == "question_defaulted",
-            closed.contains("(assumed)"),
-            "{closed}"
-        );
         // Enter immediately, while the old snapshot is still installed.
         app.effects.clear();
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -1653,14 +1642,14 @@ fn questions_switch_across_agents_and_preserve_both_cursors_without_redirecting_
         &app,
         "idle",
         json!({
-            "id":"old","agent":"main","turn":1,"tool_call_id":"later","text":"Old feedback?","if_unanswered":"skip"
+            "id":"old","agent":"main","turn":1,"tool_call_id":"later","text":"Old feedback?","required":false
         }),
         json!(null),
     );
     state.agents.push(serde_json::from_value(json!({
         "address":"reviewer","creation_event_id":7,"status":"waiting","pending_inputs":0,
         "questions":[{"id":"new","agent":"reviewer","turn":4,"tool_call_id":"now","text":"现在选哪个时区？",
-            "options":["客户端当地时间（自动调整夏令时）","UTC"],"if_unanswered":"wait","extended":false}]
+            "options":["客户端当地时间（自动调整夏令时）","UTC"],"required":true}]
     })).unwrap());
     load(&mut app, state);
     event(&mut app, Event::Paste("abc".into()));
@@ -1711,31 +1700,40 @@ fn questions_switch_across_agents_and_preserve_both_cursors_without_redirecting_
 }
 
 #[test]
-fn question_extension_is_once_on_edit_and_default_preserves_the_unsent_draft() {
+fn optional_question_needs_explicit_input_and_keeps_a_draft_after_closure() {
     let mut app = app();
     let mut state = snapshot(
         &app,
-        "waiting",
+        "idle",
         json!({
-            "id":"timer","agent":"main","turn":1,"tool_call_id":"now","text":"Which label?",
-            "options":["gamma","omega"],"if_unanswered":"use_first","deadline_ms":u64::MAX
+            "id":"label","agent":"main","turn":1,"tool_call_id":"ask","text":"Which label?",
+            "options":["gamma","omega"],"required":false
         }),
         json!(null),
     );
     load(&mut app, state.clone());
     app.effects.clear();
     key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    assert!(screen(&mut app, 100, 20).contains("Option 1 in"));
-    assert!(app.next_deadline().is_some());
-    assert!(app.effects.is_empty());
+    let deadline = app.next_deadline();
+    let view = screen(&mut app, 100, 20);
+    assert!(
+        view.contains("Optional") && view.contains("gamma (recommended)"),
+        "{view}"
+    );
+    assert_eq!(app.next_deadline(), deadline);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.question_prompt().is_some() && app.effects.is_empty());
+    key(&mut app, KeyCode::Down, KeyModifiers::NONE);
     event(&mut app, Event::Paste("late".into()));
+    assert!(matches!(
+        &app.question_prompt().unwrap().kind,
+        PromptKind::Question { choice: None, .. }
+    ));
     key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     key(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
-    assert_eq!(1, app.effects.iter().filter(|effect| matches!(effect,
-        crate::jobs::Job::Save(command) if matches!(&command.action, Action::ExtendQuestion { request_id } if request_id == "timer"))).count());
-    app.effects.clear();
+    assert!(app.effects.is_empty());
     state.cursor += 1;
     state.agent.questions.clear();
     app.update(Update::Refreshed(app.selection(), Ok(state)));
@@ -1755,21 +1753,18 @@ fn question_extension_is_once_on_edit_and_default_preserves_the_unsent_draft() {
 }
 
 #[test]
-fn question_resolutions_never_duplicate_the_queue_or_hide_an_identical_user_message() {
+fn question_replies_never_duplicate_the_queue_or_hide_an_identical_user_message() {
     let mut app = app();
     let mut state = queued_state(&app, 3);
     state.agent.pending_inputs = state.pending.len();
-    state.pending[0].input.source = InputSource::QuestionReply {
-        if_unanswered: kuku::IfUnanswered::Wait,
-        request: "q1".into(),
-        turn: 1,
-        question: "Which?".into(),
-    };
-    state.pending[1].input.source = InputSource::QuestionDefault {
-        request: "q2".into(),
-        turn: 1,
-        question: "Which?".into(),
-    };
+    for (index, required) in [true, false].into_iter().enumerate() {
+        state.pending[index].input.source = InputSource::QuestionReply {
+            required,
+            request: format!("q{index}"),
+            turn: 1,
+            question: "Which?".into(),
+        };
+    }
     for entry in &mut state.pending {
         entry.input.text = "identical answer".to_owned();
     }
@@ -1804,9 +1799,9 @@ fn peer_question_commit_only_closes_that_request_and_tab_still_reaches_approval(
             "address":"reviewer","creation_event_id":7,"status":"waiting","pending_inputs":0,
             "questions":[
                 {"id":"q1","agent":"reviewer","turn":1,"tool_call_id":"a","text":"First choice?",
-                "options":["A"],"if_unanswered":"wait","extended":false},
+                "options":["A"],"required":true},
                 {"id":"q2","agent":"reviewer","turn":1,"tool_call_id":"b","text":"Second choice?",
-                "options":["B"],"if_unanswered":"wait","extended":false}
+                "options":["B"],"required":true}
             ]
         }))
         .unwrap(),
@@ -2186,15 +2181,18 @@ mod mouse {
             "idle",
             json!({
                 "id":"mine","agent":"main","turn":1,"tool_call_id":"later","text":"Which local tests?",
-                "if_unanswered":"skip"
+                "required":false
             }),
             json!(null),
         );
-        state.agents.push(serde_json::from_value(json!({
-            "address":"reviewer","creation_event_id":7,"status":"waiting","pending_inputs":0,
-            "questions":[{"id":"peer","agent":"reviewer","turn":2,"tool_call_id":"now",
-                "text":"What time?","options":["Tomorrow"],"if_unanswered":"wait","extended":false}]
-        })).unwrap());
+        state.agents.push(
+            serde_json::from_value(json!({
+                "address":"reviewer","creation_event_id":7,"status":"waiting","pending_inputs":0,
+                "questions":[{"id":"peer","agent":"reviewer","turn":2,"tool_call_id":"now",
+                    "text":"What time?","options":["Tomorrow"],"required":true}]
+            }))
+            .unwrap(),
+        );
         load(&mut app, state);
         app.pane_mut().draft.insert("keep composing");
         app.effects.clear();

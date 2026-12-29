@@ -455,7 +455,6 @@ fn entry_text(entry: &HistoryEntry) -> Option<String> {
         ),
         HistoryKind::Question => ui().history_question_status(text.to_string()),
         HistoryKind::Permission => ui().history_permission_status(text.to_string()),
-        HistoryKind::QuestionDefaulted => ui().history_assumed_status(text.to_string()),
         HistoryKind::QuestionReply => ui().history_answer_status(text.to_string()),
         HistoryKind::PermissionReply => ui().history_decision_status(text.to_string()),
         HistoryKind::TurnSummary => ui().history_summary_title().to_owned(),

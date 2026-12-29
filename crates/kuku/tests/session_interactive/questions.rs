@@ -5,14 +5,14 @@ async fn ask(
     request: Call,
     calls: &mut mpsc::UnboundedReceiver<Call>,
     question: &str,
-    policy: &str,
+    required: bool,
 ) -> Call {
     request
         .response
         .send(Reply::Tool(
             "ask_user",
             json!({
-                "question":question, "options":["local", "UTC"], "if_unanswered":policy,
+                "question":question, "options":["local", "UTC"], "required":required,
             }),
         ))
         .unwrap();
@@ -20,25 +20,24 @@ async fn ask(
     assert_eq!(request.request.turn, next.request.turn);
     let body = next.request.body.to_string();
     assert!(body.contains("pending") && body.contains("question:"));
-    assert!(body.contains(if policy == "skip" {
-        "Finish the current task without waiting"
-    } else {
+    assert!(body.contains(if required {
         "Continue independent work now"
+    } else {
+        "Finish the current task without waiting"
     }));
     next
 }
 
-async fn pause(
+async fn pause_for_required_question(
     session: &Session,
     calls: &mut mpsc::UnboundedReceiver<Call>,
     agent: &str,
-    policy: &str,
 ) -> kuku::QuestionRequest {
     session
         .send(Input::new(format!("task-{agent}"), agent, "prepare report"))
         .unwrap();
     let initial = next_call(calls).await;
-    let progress = ask(initial, calls, "Which zone?", policy).await;
+    let progress = ask(initial, calls, "Which zone?", true).await;
     progress
         .response
         .send(Reply::Text("waiting for a choice"))
@@ -52,7 +51,9 @@ async fn pause(
     );
     assert!(waiting.turn_elapsed_ms.is_none());
     assert_eq!(waiting.questions.len(), 1);
-    waiting.questions.into_iter().next().unwrap()
+    let question = waiting.questions.into_iter().next().unwrap();
+    assert!(question.required);
+    question
 }
 
 async fn reopen(
@@ -72,7 +73,7 @@ async fn reopen(
 #[tokio::test]
 async fn interrupted_foreground_question_recovers_the_pending_result() {
     let (root, session, mut calls, _) = open_model().await;
-    let question = pause(&session, &mut calls, "main", "wait").await;
+    let question = pause_for_required_question(&session, &mut calls, "main").await;
     let events = session.events(0, 128).unwrap();
     let boundary = events
         .iter()
@@ -103,7 +104,15 @@ async fn interrupted_foreground_question_recovers_the_pending_result() {
             .collect::<Vec<_>>()
     };
     let expected = results(&session);
-    assert_eq!(expected.len(), 1);
+    let [(status, content, Some(structured))] = expected.as_slice() else {
+        panic!("expected a single question receipt");
+    };
+    assert_eq!(status, "ok");
+    let receipt: serde_json::Value = serde_json::from_str(content).unwrap();
+    assert_eq!(receipt["id"], question.id);
+    assert_eq!(receipt["status"], "pending");
+    assert_eq!(receipt["required"], true);
+    assert_eq!(structured["required"], true);
     let (session, _) = reopen_through(&root, session, boundary + 1).await;
     assert_eq!(results(&session), expected);
     let (session, mut calls) = reopen(&root, session).await;
@@ -156,7 +165,7 @@ async fn interrupted_foreground_question_recovers_the_pending_result() {
         if turn == question.turn)
     );
     assert!(matches!(messages.next(), Some((
-        turn, InputSource::QuestionReply { request, turn: asked, .. }, "UTC"
+        turn, InputSource::QuestionReply { request, turn: asked, required: true, .. }, "UTC"
     )) if turn == resumed_turn && *asked == question.turn && request == &question.id));
     assert!(messages.next().is_none());
     assert!(calls.try_recv().is_err());
@@ -176,7 +185,7 @@ async fn immediate_reply_before_paused_worker_exit_settles_once_without_a_live_o
         let observer = disconnect.then(|| session.observe(task.event_id));
         let initial = next_call(&mut calls).await;
         let turn = initial.request.turn;
-        let progress = ask(initial, &mut calls, "Which zone?", "wait").await;
+        let progress = ask(initial, &mut calls, "Which zone?", true).await;
         let original = session.agent("main").unwrap().execution_id.unwrap();
 
         // Bind this waiter to the old worker before the reply can replace it.
@@ -279,18 +288,23 @@ async fn wait_releases_capacity_and_resumes_only_the_matching_turn_once() {
     session
         .create_agent("create-other", "other", AgentConfig::default())
         .unwrap();
-    let main = pause(&session, &mut calls, "main", "wait").await;
-    assert_eq!(main.deadline_ms, None);
-    assert!(!session.expire_question("main", &main.id, u64::MAX).unwrap());
-    assert!(session.question_deadlines().is_empty());
-    let other = pause(&session, &mut calls, "other", "wait").await;
+    let main = pause_for_required_question(&session, &mut calls, "main").await;
+    let other = pause_for_required_question(&session, &mut calls, "other").await;
     assert!(calls.try_recv().is_err());
     let (session, mut calls) = reopen(&root, session).await;
-    assert_eq!(
-        session.agent("main").unwrap().questions,
-        std::slice::from_ref(&main)
-    );
+    // Explicit advancement after reopen cannot select the recommended option.
+    session.advance("main").unwrap();
+    let waiting = session.agent("main").unwrap();
+    assert_eq!(waiting.status, AgentStatus::Waiting);
+    assert_eq!(waiting.questions, std::slice::from_ref(&main));
+    assert_eq!(waiting.pending_inputs, 0);
+    assert!(session.pending_wakes().is_empty());
+    assert!(session.active_executions().is_empty());
     assert!(calls.try_recv().is_err());
+    assert!(matches!(
+        session.reply_question("blank", "main", &main.id, "  "),
+        Err(Error::InvalidArgument(_))
+    ));
     assert!(
         session
             .reply_question("wrong-agent", "main", &other.id, "oops")
@@ -421,88 +435,13 @@ async fn wait_releases_capacity_and_resumes_only_the_matching_turn_once() {
 }
 
 #[tokio::test]
-async fn use_first_extends_once_and_commits_an_assumption_across_reopen() {
-    let (root, session, mut calls, _) = open_model().await;
-    let question = pause(&session, &mut calls, "main", "use_first").await;
-    let due = question.deadline_ms.unwrap();
-    assert!(
-        !session
-            .expire_question("main", &question.id, due - 1)
-            .unwrap()
-    );
-    let receipt = session
-        .extend_question("typing", "main", &question.id, due - 1)
-        .unwrap();
-    assert_eq!(
-        receipt,
-        session
-            .extend_question("typing", "main", &question.id, due + 1)
-            .unwrap()
-    );
-    assert!(
-        session
-            .extend_question("more-typing", "main", &question.id, due)
-            .is_err()
-    );
-    let (session, mut calls) = reopen(&root, session).await;
-    assert_eq!(
-        session.question_deadlines(),
-        [("main".to_string(), question.id.clone(), due + 30_000)]
-    );
-    assert!(session.agent("main").unwrap().questions[0].extended);
-    assert!(
-        !session
-            .expire_question("main", &question.id, due + 29_999)
-            .unwrap()
-    );
-    assert!(
-        session
-            .expire_question("main", &question.id, due + 30_000)
-            .unwrap()
-    );
-    assert!(
-        !session
-            .expire_question("main", &question.id, u64::MAX)
-            .unwrap()
-    );
-    assert!(
-        session
-            .reply_question("too-late", "main", &question.id, "UTC")
-            .is_err()
-    );
-    let resume = next_call(&mut calls).await;
-    assert_eq!(resume.request.turn, question.turn);
-    assert!(
-        resume
-            .request
-            .body
-            .to_string()
-            .contains("</kuku_question_default>")
-    );
-    resume.response.send(Reply::Text("assumed local")).unwrap();
-    let done = session.wait_for_agent("main").await.unwrap();
-    assert_eq!(done.status, AgentStatus::Idle);
-    let events = session.events(0, 512).unwrap();
-    assert!(events.iter().any(|e|matches!(&e.payload,EventPayload::MessageUser{source:InputSource::QuestionDefault{request,..},text,..} if request==&question.id && text=="local")));
-    assert!(!events.iter().any(|e| matches!(
-        &e.payload,
-        EventPayload::MessageUser {
-            source: InputSource::QuestionReply { .. },
-            ..
-        }
-    )));
-    assert!(calls.try_recv().is_err());
-    session.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn answer_during_independent_work_beats_timer_and_final_text() {
+async fn required_answer_after_independent_work_precedes_final_delivery() {
     let (_root, session, mut calls, tool) = open_model().await;
     session
         .send(Input::new("start", "main", "prepare report"))
         .unwrap();
     let initial = next_call(&mut calls).await;
-    let progress = ask(initial, &mut calls, "Which zone?", "use_first").await;
+    let progress = ask(initial, &mut calls, "Which zone?", true).await;
     progress
         .response
         .send(Reply::Tools(vec!["independent".into()]))
@@ -525,7 +464,6 @@ async fn answer_during_independent_work_beats_timer_and_final_text() {
     session
         .reply_question("answer", "main", &q.id, "Tokyo")
         .unwrap();
-    assert!(!session.expire_question("main", &q.id, u64::MAX).unwrap());
     before
         .response
         .send(Reply::Text("awaiting decision"))
@@ -544,7 +482,7 @@ async fn answer_during_independent_work_beats_timer_and_final_text() {
 #[tokio::test(flavor = "current_thread")]
 async fn withdrawing_steering_before_admission_preserves_the_question_wait() {
     let (_root, session, mut calls, _) = open_model().await;
-    let question = pause(&session, &mut calls, "main", "wait").await;
+    let question = pause_for_required_question(&session, &mut calls, "main").await;
 
     // No await between scheduling the worker and withdrawing its only input.
     let steering = session
@@ -582,9 +520,9 @@ async fn withdrawing_steering_before_admission_preserves_the_question_wait() {
 }
 
 #[tokio::test]
-async fn unrelated_steering_keeps_wait_open_and_stop_revokes_its_timer() {
+async fn unrelated_steering_keeps_the_question_open_until_stop() {
     let (_root, session, mut calls, _) = open_model().await;
-    let q = pause(&session, &mut calls, "main", "use_first").await;
+    let q = pause_for_required_question(&session, &mut calls, "main").await;
     let Some(kuku::ForegroundWait::Question { execution_id, .. }) =
         session.foreground_wait("main").unwrap()
     else {
@@ -626,8 +564,6 @@ async fn unrelated_steering_keeps_wait_open_and_stop_revokes_its_timer() {
         )
         .await
         .unwrap();
-    assert!(!session.expire_question("main", &q.id, u64::MAX).unwrap());
-    assert!(session.extend_question("typing", "main", &q.id, 0).is_err());
     assert!(
         session
             .reply_question("answer", "main", &q.id, "Tokyo")
@@ -646,7 +582,7 @@ async fn late_optional_answer_never_reopens_delivery_or_resolves_a_new_assignmen
         .response
         .send(Reply::Text("waiting for the build"))
         .unwrap();
-    let first = ask(worker, &mut calls, "Language for later reports?", "skip").await;
+    let first = ask(worker, &mut calls, "Language for later reports?", false).await;
     first.response.send(Reply::Text("build 42")).unwrap();
     let result = next_call(&mut calls).await;
     assert_eq!(result.request.agent, "main");
@@ -657,11 +593,7 @@ async fn late_optional_answer_never_reopens_delivery_or_resolves_a_new_assignmen
     assert_eq!(done.status, AgentStatus::Idle);
     assert!(done.assignment.is_none());
     let old = &done.questions[0];
-    assert!(
-        !session
-            .expire_question("worker", &old.id, u64::MAX)
-            .unwrap()
-    );
+    assert!(!old.required);
     let (session, mut calls) = reopen(&root, session).await;
     assert_eq!(
         session.agent("worker").unwrap().questions,
@@ -677,7 +609,7 @@ async fn late_optional_answer_never_reopens_delivery_or_resolves_a_new_assignmen
     )
     .await;
     parent.response.send(Reply::Text("waiting again")).unwrap();
-    let second = ask(worker, &mut calls, "Zone for this report?", "wait").await;
+    let second = ask(worker, &mut calls, "Zone for this report?", true).await;
     second
         .response
         .send(Reply::Text("waiting for zone"))
@@ -728,7 +660,7 @@ async fn optional_reply_wakes_the_original_idle_worker_only_once() {
     let (root, session, mut calls, _) = open_model().await;
     let (parent, worker) = start_delegation(&session, &mut calls).await;
     parent.response.send(Reply::Text("checking")).unwrap();
-    let first = ask(worker, &mut calls, "Next report language?", "skip").await;
+    let first = ask(worker, &mut calls, "Next report language?", false).await;
     first.response.send(Reply::Text("build 42")).unwrap();
     let delivery = next_call(&mut calls).await;
     delivery.response.send(Reply::Text("delivered")).unwrap();
@@ -738,7 +670,6 @@ async fn optional_reply_wakes_the_original_idle_worker_only_once() {
     assert_eq!(worker.last_output.as_deref(), Some("build 42"));
     let (session, mut calls) = reopen(&root, session).await;
     assert_eq!(session.agent("worker").unwrap().status, AgentStatus::Idle);
-    assert!(session.question_deadlines().is_empty());
     assert!(calls.try_recv().is_err());
     let receipt = session
         .reply_question("late", "worker", &old.id, "in English")
@@ -766,64 +697,73 @@ async fn optional_reply_wakes_the_original_idle_worker_only_once() {
     session.close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn two_clients_racing_a_timer_commit_exactly_one_resolution() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_clients_racing_to_answer_commit_exactly_one_reply() {
     let (_root, session, mut calls, _) = open_model().await;
-    let q = pause(&session, &mut calls, "main", "use_first").await;
-    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let q = pause_for_required_question(&session, &mut calls, "main").await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let mut competitors = tokio::task::JoinSet::new();
-    for command in ["one", "two", "timer"] {
+    for command in ["client-one", "client-two"] {
         let session = session.clone();
         let barrier = barrier.clone();
         let request = q.id.clone();
         competitors.spawn(async move {
             barrier.wait().await;
-            if command == "timer" {
-                session.expire_question("main", &request, u64::MAX).unwrap()
-            } else {
-                match session.reply_question(command, "main", &request, command) {
-                    Ok(_) => true,
-                    Err(Error::QuestionRequestNotPending(_)) => false,
-                    other => panic!("unexpected response: {other:?}"),
-                }
+            match session.reply_question(command, "main", &request, command) {
+                Ok(_) => Some(command),
+                Err(Error::QuestionRequestNotPending(_)) => None,
+                other => panic!("unexpected response: {other:?}"),
             }
         });
     }
-    let mut wins = 0;
+    let mut winners = Vec::new();
     while let Some(result) = competitors.join_next().await {
-        wins += usize::from(result.unwrap());
+        winners.extend(result.unwrap());
     }
-    assert_eq!(wins, 1);
+    assert_eq!(winners.len(), 1);
     let resume = next_call(&mut calls).await;
     assert_eq!(resume.request.turn, q.turn);
+    assert_eq!(
+        resume.request.body.to_string().matches(winners[0]).count(),
+        1
+    );
     resume.response.send(Reply::Text("done")).unwrap();
     session.wait_for_agent("main").await.unwrap();
     assert!(calls.try_recv().is_err());
     let events = session.events(0, 512).unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| matches!(
-                &e.payload,
-                EventPayload::MessageUser {
-                    source: InputSource::QuestionReply { .. } | InputSource::QuestionDefault { .. },
-                    ..
-                }
-            ))
-            .count(),
-        1
-    );
+    let replies = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::MessageUser {
+                source:
+                    InputSource::QuestionReply {
+                        request,
+                        required: true,
+                        ..
+                    },
+                text,
+                ..
+            } if request == &q.id => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(replies, winners);
     session.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn malformed_questions_never_create_a_wait() {
     for args in [
-        json!({"question":"no policy","options":["yes"]}),
-        json!({"question":"empty","options":[],"if_unanswered":"wait"}),
-        json!({"question":"too many","options":["1","2","3","4","5"],"if_unanswered":"skip"}),
-        json!({"question":"blank","options":["  "],"if_unanswered":"use_first"}),
-        json!({"question":"unknown","options":["yes"],"if_unanswered":"default"}),
+        json!({"question":"missing required","options":["yes"]}),
+        json!({"question":"missing options","required":true}),
+        json!({"options":["yes"],"required":false}),
+        json!({"question":"wrong type","options":["yes"],"required":"false"}),
+        json!({"question":"null","options":["yes"],"required":null}),
+        json!({"question":"unknown field","options":["yes"],"required":true,"extra":1}),
+        json!({"question":"  ","options":["yes"],"required":true}),
+        json!({"question":"empty","options":[],"required":true}),
+        json!({"question":"too many","options":["1","2","3","4","5"],"required":false}),
+        json!({"question":"blank","options":["  "],"required":false}),
     ] {
         let (_root, session, mut calls, _) = open_model().await;
         session.send(Input::new("start", "main", "report")).unwrap();
@@ -833,6 +773,11 @@ async fn malformed_questions_never_create_a_wait() {
             .send(Reply::Tool("ask_user", args))
             .unwrap();
         let retry = next_call(&mut calls).await;
+        assert!(session.events(0, 128).unwrap().iter().any(|e| matches!(
+            &e.payload,
+            EventPayload::ToolResult { tool_call_id, status, .. }
+                if tool_call_id == "assignment" && status == "error"
+        )));
         assert!(session.agent("main").unwrap().questions.is_empty());
         retry.response.send(Reply::Text("done")).unwrap();
         let done = session.wait_for_agent("main").await.unwrap();
@@ -848,7 +793,7 @@ async fn optional_reply_during_final_request_keeps_the_delegated_result_and_stat
         let (root, session, mut calls, _) = open_model().await;
         let (parent, worker) = start_delegation(&session, &mut calls).await;
         parent.response.send(Reply::Text("checking")).unwrap();
-        let build = ask(worker, &mut calls, "Future report language?", "skip").await;
+        let build = ask(worker, &mut calls, "Future report language?", false).await;
         let question = session.agent("worker").unwrap().questions.remove(0);
         let worker = if second_assignment {
             build.response.send(Reply::Text("build 42")).unwrap();
@@ -934,7 +879,7 @@ async fn optional_reply_during_final_request_keeps_the_delegated_result_and_stat
         let answers = events.iter().filter(|event| {
             matches!(&event.payload,
             EventPayload::MessageUser {source: InputSource::QuestionReply {
-                request, turn, if_unanswered: kuku::IfUnanswered::Skip, ..
+                request, turn, required: false, ..
             }, ..} if *request == question.id && *turn == question.turn)
         });
         assert_eq!(answers.count(), 1);

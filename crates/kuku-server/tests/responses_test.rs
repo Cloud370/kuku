@@ -3,24 +3,28 @@ mod common;
 use common::TestServer;
 use common::mock_provider::{self, ControlledProvider, text_response, tool_response};
 use httpmock::Method;
+use kuku_client::{HistoryEntry, HistoryKind, HistoryPage};
 use serde_json::{Value, json};
 
-// Reproduce the durable prefix after accepting a reply or a timeout but before
-// starting its continuation. Keep the real SDK event IDs and input provenance.
-async fn interrupt_question_wake(server: &mut TestServer, id: &str, operation: &str) {
-    server.restart().await;
-    let path = server.events_path(id);
-    let journal = std::fs::read_to_string(&path).unwrap();
-    let mut end = 0;
-    for line in journal.split_inclusive('\n') {
-        end += line.len();
-        let event: Value = serde_json::from_str(line).unwrap();
-        if event["record"]["operation"] == operation {
-            std::fs::write(path, &journal[..end]).unwrap();
-            return;
-        }
-    }
-    panic!("missing {operation}");
+async fn history(server: &TestServer, id: &str, agent: &str) -> Vec<HistoryEntry> {
+    server
+        .session_request(id, "history", &[("agent", agent)])
+        .send()
+        .await
+        .unwrap()
+        .json::<HistoryPage>()
+        .await
+        .unwrap()
+        .entries
+}
+
+fn only_question_reply(entries: &[HistoryEntry]) -> &HistoryEntry {
+    let mut replies = entries
+        .iter()
+        .filter(|entry| entry.kind == HistoryKind::QuestionReply);
+    let reply = replies.next().expect("missing question reply");
+    assert!(replies.next().is_none(), "duplicate question reply");
+    reply
 }
 
 #[tokio::test]
@@ -32,7 +36,7 @@ async fn simultaneous_question_replies_commit_once_through_durable_routing() {
     provider.next().await.reply(tool_response(
         "ask_user",
         "question",
-        json!({"question":"Which name?","options":["Ada","Ren"],"if_unanswered":"wait"}),
+        json!({"question":"Which name?","options":["Ada","Ren"],"required":true}),
     ));
     provider
         .next()
@@ -45,8 +49,15 @@ async fn simultaneous_question_replies_commit_once_through_durable_routing() {
         .await;
     let request = waiting["agent"]["questions"][0]["id"].as_str().unwrap();
     assert_eq!("reviewer", waiting["agent"]["questions"][0]["agent"]);
+    assert_eq!(true, waiting["agent"]["questions"][0]["required"]);
     server.restart().await;
+    let head = kuku::event::EventStore::read_head(server.events_path(id)).unwrap();
     let after_restart = server.snapshot(id, "reviewer").await;
+    assert_eq!(head, after_restart["cursor"]);
+    std::fs::File::open(server.events_path(id))
+        .unwrap()
+        .try_lock_shared()
+        .expect("reading an unanswered question must not require a writer");
     assert_eq!(request, after_restart["agent"]["questions"][0]["id"]);
     assert_eq!("waiting", after_restart["agent"]["status"]);
 
@@ -87,11 +98,13 @@ async fn simultaneous_question_replies_commit_once_through_durable_routing() {
         json!([]),
         server.snapshot(id, "reviewer").await["agent"]["questions"]
     );
-    interrupt_question_wake(&mut server, id, "question_replied").await;
+    server.restart_after_reply(id, &winner).await;
+    // A snapshot recovers queued work. No command retry or stream drives it.
+    server.snapshot(id, "reviewer").await;
+    let restored = provider.next().await;
     let retried = server.submit(id, command.clone()).await;
     assert_eq!(true, retried["replayed"]);
     assert_eq!(winner["receipt"], retried["receipt"]);
-    let restored = provider.next().await;
     assert_eq!(
         1,
         restored.request["messages"]
@@ -127,31 +140,19 @@ async fn simultaneous_question_replies_commit_once_through_durable_routing() {
             snapshot["agent"]["last_output"] == "ordinary message processed"
         })
         .await;
-    let history: Value = server
-        .session_request(id, "history", &[("agent", "reviewer")])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let entries = history["entries"].as_array().unwrap();
-    let replies: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry["type"] == "question_reply")
-        .collect();
-    assert_eq!(1, replies.len());
-    assert_eq!(request, replies[0]["request_id"]);
-    assert_eq!(command["command_id"], replies[0]["command_id"]);
-    assert_eq!(answer, replies[0]["text"]);
-    assert_eq!("Which name?", replies[0]["question_text"]);
-    assert_eq!(waiting["agent"]["turn"], replies[0]["turn"]);
+    let entries = history(&server, id, "reviewer").await;
+    let reply = only_question_reply(&entries);
+    assert_eq!(request, reply.details["request_id"]);
+    assert_eq!(command["command_id"], reply.details["command_id"]);
+    assert_eq!(Some(answer), reply.text.as_deref());
+    assert_eq!("Which name?", reply.details["question_text"]);
+    assert_eq!(waiting["agent"]["turn"].as_u64(), reply.turn);
     let ordinary: Vec<_> = entries
         .iter()
-        .filter(|entry| entry["type"] == "user" && entry["text"] == answer)
+        .filter(|entry| entry.kind == HistoryKind::User && entry.text.as_deref() == Some(answer))
         .collect();
     assert_eq!(1, ordinary.len());
-    assert_ne!(replies[0]["turn"], ordinary[0]["turn"]);
+    assert_ne!(reply.turn, ordinary[0].turn);
     provider.assert_idle();
 }
 
@@ -225,7 +226,7 @@ async fn waiting_for_reply_releases_host_execution_capacity_and_routes_questions
     provider.next().await.reply(tool_response(
         "ask_user",
         "question",
-        json!({"question":"Which name?","options":["Ada"],"if_unanswered":"use_first"}),
+        json!({"question":"Which name?","options":["Ada"],"required":true}),
     ));
     provider
         .next()
@@ -252,7 +253,7 @@ async fn waiting_for_reply_releases_host_execution_capacity_and_routes_questions
     provider.next().await.reply(tool_response(
         "ask_user",
         "question",
-        json!({"question":"Which zone?","options":["UTC"],"if_unanswered":"wait"}),
+        json!({"question":"Which zone?","options":["UTC"],"required":true}),
     ));
     provider
         .next()
@@ -297,144 +298,79 @@ async fn waiting_for_reply_releases_host_execution_capacity_and_routes_questions
 }
 
 #[tokio::test]
-async fn extended_question_deadline_survives_restart_and_commits_one_assumption() {
+async fn answering_a_question_at_capacity_cannot_bypass_a_separate_approval() {
     let mut provider = ControlledProvider::start().await;
-    let mut server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
-    let id = "timed-question";
+    let mut server =
+        TestServer::start_deferred(mock_provider::make_test_config(provider.port())).await;
+    let id = "question-and-approval";
     server
         .submit(
             id,
-            json!({"type":"send","command_id":"ask","text":"choose a format","create":{}}),
+            json!({"type":"send","command_id":"start","text":"ask and write a note","create":{}}),
         )
         .await;
     provider.next().await.reply(tool_response(
         "ask_user",
         "format",
-        json!({"question":"Format?","options":["SVG","PNG"],"if_unanswered":"use_first"}),
+        json!({"question":"Format?","options":["SVG","PNG"],"required":true}),
     ));
-    provider
-        .next()
-        .await
-        .reply(text_response("Waiting for a format."));
-    let waiting = server
-        .wait_for_snapshot(id, "main", |snapshot| {
-            snapshot["agent"]["status"] == "waiting"
-        })
+    let ask = server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["permission"].is_object())
         .await;
-    let question = &waiting["agent"]["questions"][0];
-    assert_eq!(question, &waiting["agents"][0]["questions"][0]);
-    let request = &question["id"];
-    let extend = json!({"type":"extend_question","command_id":"typing","request_id":request});
-    let receipt = server.submit(id, extend.clone()).await;
-    let replay = server.submit(id, extend).await;
-    assert_eq!(true, replay["replayed"]);
-    assert_eq!(receipt["receipt"], replay["receipt"]);
-    assert_eq!(
-        409,
-        server
-            .command(
-                id,
-                json!({"type":"extend_question","command_id":"twice","request_id":request})
-            )
-            .await
-            .0
-    );
-    let extended = server.snapshot(id, "main").await;
-    let updated = &extended["agent"]["questions"][0];
-    assert_eq!(true, updated["extended"]);
-    assert_eq!(
-        question["deadline_ms"].as_u64().unwrap() + 30_000,
-        updated["deadline_ms"]
-    );
-    provider.assert_idle();
-    server.restart().await;
-
-    // Rebuild this fixture as if the host had been offline for both windows.
-    // Keep the extension interval and all event identities intact.
-    let path = server.events_path(id);
-    // A public replay omits private catalog bytes. Edit only the two
-    // deadlines in the real journal so the recovered Session remains intact.
-    let events = std::fs::read_to_string(&path).unwrap();
-    let mut journal = Vec::new();
-    for line in events.lines() {
-        let mut event: Value = serde_json::from_str(line).unwrap();
-        if let Some(record) = event.get_mut("record") {
-            match record["operation"].as_str() {
-                Some("question_requested") => record["request"]["deadline_ms"] = json!(1_000),
-                Some("question_extended") => record["deadline_ms"] = json!(31_000),
-                _ => {}
-            }
-        }
-        serde_json::to_writer(&mut journal, &event).unwrap();
-        journal.push(b'\n');
-    }
-    std::fs::write(path, journal).unwrap();
-    let (_, _) = tokio::join!(server.snapshot(id, "main"), server.snapshot(id, "main"));
-    let resumed = provider.next().await;
-    assert!(
-        resumed.request["messages"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap()
-            .to_string()
-            .contains("SVG")
-    );
-    resumed.reply(text_response("Assumed SVG."));
+    assert_eq!("ask_user", ask["agent"]["permission"]["tool"]);
     server
-        .wait_for_snapshot(id, "main", |snapshot| {
-            snapshot["agent"]["last_output"] == "Assumed SVG."
-        })
-        .await;
-    interrupt_question_wake(&mut server, id, "question_defaulted").await;
-    let (_, _) = tokio::join!(server.snapshot(id, "main"), server.snapshot(id, "main"));
-    let restored = provider.next().await;
-    assert_eq!(
-        1,
-        restored.request["messages"]
-            .to_string()
-            .matches("</kuku_question_default>")
-            .count()
-    );
-    restored.reply(text_response("Recovered the original assumption."));
-    let completed = server
-        .wait_for_snapshot(id, "main", |snapshot| {
-            snapshot["agent"]["last_output"] == "Recovered the original assumption."
-        })
-        .await;
-    assert_eq!(question["turn"], completed["agent"]["turn"]);
-    let stale = server
-        .command(
+        .submit(
             id,
-            json!({"type":"reply_question","command_id":"late","request_id":request,"text":"PNG"}),
+            json!({"type":"reply_permission","command_id":"allow-ask","allow":true,
+                "request_id":ask["agent"]["permission"]["id"]}),
         )
         .await;
-    assert_eq!(409, stale.0);
-    let history: Value = server
-        .session_request(id, "history", &[("agent", "main")])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let entries = history["entries"].as_array().unwrap();
-    let decisions: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry["type"] == "question_defaulted" || entry["type"] == "question_reply")
-        .collect();
-    assert_eq!(1, decisions.len());
-    assert_eq!("question_defaulted", decisions[0]["type"]);
-    assert_eq!(request, &decisions[0]["request_id"]);
-    assert_eq!("SVG", decisions[0]["text"]);
-    assert_eq!(question["turn"], decisions[0]["turn"]);
-    assert_eq!(
-        1,
-        entries
-            .iter()
-            .filter(|entry| entry["type"] == "user")
-            .count()
-    );
+    provider.next().await.reply(tool_response(
+        "write_file",
+        "write",
+        json!({"path":"note.txt","content":"independent note","brief":"write a note"}),
+    ));
+    let waiting = server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["permission"].is_object())
+        .await;
+    let question = &waiting["agent"]["questions"][0];
+    let approval = &waiting["agent"]["permission"];
+    assert_eq!("write_file", approval["tool"]);
+    assert_eq!(question, &waiting["agents"][0]["questions"][0]);
+    assert_eq!(true, question["required"]);
+    server.restart().await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(0);
+
+    let answer = json!({"type":"reply_question","command_id":"answer",
+        "request_id":question["id"],"text":"user-picked-png"});
+    let receipt = server.submit(id, answer).await;
+    assert_eq!("queued", receipt["status"]);
+    let allow = json!({"type":"reply_permission","command_id":"allow-write",
+        "request_id":approval["id"],"allow":true});
+    let (status, error) = server.command(id, allow.clone()).await;
+    assert_eq!(429, status, "{error}");
+    assert_eq!("execution_limit", error["code"]);
+    server.restart().await;
+    let reopened = server.snapshot(id, "main").await;
+    assert_eq!("waiting", reopened["agent"]["status"]);
+    assert_eq!(approval, &reopened["agent"]["permission"]);
+    assert_eq!(json!([]), reopened["agent"]["questions"]);
+    assert_eq!(receipt["receipt"], reopened["pending"][0]["receipt"]);
+    let note = server.workspace.path().join("note.txt");
+    assert!(!note.exists());
+    provider.assert_idle();
+
+    server.submit(id, allow).await;
+    let resumed = provider.next().await;
+    let messages = resumed.request["messages"].to_string();
+    assert_eq!(1, messages.matches("user-picked-png").count());
+    assert_eq!("independent note", std::fs::read_to_string(note).unwrap());
+    resumed.reply(text_response("PNG selected."));
+    let done = server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["status"] == "idle")
+        .await;
+    assert_eq!(question["turn"], done["agent"]["turn"]);
+    assert_eq!(0, done["agent"]["pending_inputs"]);
     provider.assert_idle();
 }
 
@@ -450,7 +386,9 @@ async fn optional_question_remains_answerable_after_delivery_and_reopening() {
         )
         .await;
     provider.next().await.reply(tool_response(
-        "ask_user", "language", json!({"question":"Language next time?","options":["Chinese","English"],"if_unanswered":"skip"}),
+        "ask_user",
+        "language",
+        json!({"question":"Language next time?","options":["Chinese","English"],"required":false}),
     ));
     provider.next().await.reply(text_response("Build 132."));
     let done = server
@@ -460,15 +398,32 @@ async fn optional_question_remains_answerable_after_delivery_and_reopening() {
         })
         .await;
     let question = &done["agent"]["questions"][0];
-    assert!(question["deadline_ms"].is_null());
+    assert_eq!(false, question["required"]);
     server.restart().await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
+    server
+        .submit(
+            "occupied",
+            json!({"type":"send","command_id":"other","text":"other work","create":{}}),
+        )
+        .await;
+    let occupied = provider.next().await;
+    let answer = json!({"type":"reply_question","command_id":"language",
+        "request_id":question["id"],"text":"Spanish"});
+    let (status, error) = server.command(id, answer.clone()).await;
+    assert_eq!(429, status, "{error}");
+    assert_eq!("execution_limit", error["code"]);
     assert_eq!(
         question,
         &server.snapshot(id, "main").await["agent"]["questions"][0]
     );
     provider.assert_idle();
-    let answer = json!({"type":"reply_question","command_id":"language","request_id":question["id"],"text":"Spanish"});
-    server.submit(id, answer.clone()).await;
+    occupied.reply(text_response("Other work done."));
+    server
+        .wait_for_snapshot("occupied", "main", |view| view["agent"]["status"] == "idle")
+        .await;
+    let receipt = server.submit(id, answer.clone()).await;
+    assert_eq!(false, receipt["replayed"]);
     let resumed = provider.next().await;
     let text = resumed.request["messages"]
         .as_array()
@@ -486,14 +441,24 @@ async fn optional_question_remains_answerable_after_delivery_and_reopening() {
             snapshot["agent"]["last_output"] == "Future reports in Spanish."
         })
         .await;
+    assert_ne!(question["turn"], final_state["agent"]["turn"]);
     assert_eq!(json!([]), final_state["agent"]["questions"]);
-    assert_eq!(true, server.submit(id, answer).await["replayed"]);
+    server.restart().await;
+    let replay = server.submit(id, answer).await;
+    assert_eq!(true, replay["replayed"]);
+    assert_eq!(receipt["receipt"], replay["receipt"]);
+    let entries = history(&server, id, "main").await;
+    let reply = only_question_reply(&entries);
+    assert_eq!(question["id"], reply.details["request_id"]);
+    assert_eq!(question["turn"].as_u64(), reply.turn);
+    assert_eq!(question["text"], reply.details["question_text"]);
+    assert_eq!(Some("Spanish"), reply.text.as_deref());
     provider.assert_idle();
 }
 
 #[tokio::test]
 async fn delegated_question_shares_its_senders_single_execution_permit() {
-    let mut case = delegated_question_with_one_permit("wait").await;
+    let mut case = delegated_question_with_one_permit().await;
     // Both Agents are waiting. An independent submission can use the only permit.
     case.start_unrelated()
         .await
@@ -526,7 +491,7 @@ async fn delegated_question_shares_its_senders_single_execution_permit() {
 
 #[tokio::test]
 async fn delegated_question_cancellation_queues_the_result_until_capacity_returns() {
-    let mut case = delegated_question_with_one_permit("wait").await;
+    let mut case = delegated_question_with_one_permit().await;
     let unrelated = case.start_unrelated().await;
     // There is no matching result yet, so advance has no work to start.
     case.server
@@ -542,6 +507,16 @@ async fn delegated_question_cancellation_queues_the_result_until_capacity_return
                 "execution_id":case.worker["execution_id"]}),
         )
         .await;
+    let (status, error) = case
+        .server
+        .command(
+            DELEGATED_SESSION,
+            json!({"type":"reply_question","agent":"worker","command_id":"late",
+                "request_id":case.worker["questions"][0]["id"],"text":"too late"}),
+        )
+        .await;
+    assert_eq!(409, status, "{error}");
+    assert_eq!("reply_not_pending", error["code"]);
     let queued = case.server.snapshot(DELEGATED_SESSION, "main").await;
     assert_eq!("waiting", queued["agent"]["status"]);
     assert_eq!(case.main_turn, queued["agent"]["turn"]);
@@ -568,9 +543,8 @@ async fn delegated_question_cancellation_queues_the_result_until_capacity_return
 }
 
 #[tokio::test]
-#[ignore = "uses the real 30-second response window"]
-async fn delegated_question_timeout_shares_its_senders_single_execution_permit() {
-    let mut case = delegated_question_with_one_permit("use_first").await;
+async fn a_required_reply_shares_capacity_with_a_running_delegator() {
+    let mut case = delegated_question_with_one_permit().await;
     let id = DELEGATED_SESSION;
     case.server
         .submit(
@@ -594,8 +568,7 @@ async fn delegated_question_timeout_shares_its_senders_single_execution_permit()
     let question = &case.worker["questions"][0];
     assert_eq!(question, &waiting["agent"]["questions"][0]);
 
-    // Hold the parent's request across both deadlines. The earlier, independent
-    // timer needs a fresh permit, but the worker can share the parent's permit.
+    // The worker can resume while its delegator holds the only permit.
     case.server
         .submit(
             id,
@@ -608,31 +581,18 @@ async fn delegated_question_timeout_shares_its_senders_single_execution_permit()
             .to_string()
             .contains("check the plan too")
     );
-    let after = waiting["cursor"].to_string();
-    tokio::time::timeout(std::time::Duration::from_secs(35), async {
-        let mut stream = case
-            .server
-            .session_request(id, "observe", &[("agent", "worker"), ("after", &after)])
-            .send()
-            .await
-            .unwrap()
-            .bytes_stream();
-        let mut buffer = Vec::new();
-        loop {
-            let frame =
-                common::stream::next_json_line(&mut stream, &mut buffer, "worker deadline").await;
-            if frame["operation"] == "question_defaulted" && frame["request_id"] == question["id"] {
-                assert_eq!("quick", frame["entry"]["text"]);
-                break;
-            }
-        }
-    })
-    .await
-    .expect("the earlier timer must not block the delegated question");
-    case.server.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    assert_independent_work_blocked(&case.server).await;
+    case.server
+        .submit(
+            id,
+            json!({"type":"reply_question","agent":"worker","command_id":"reply",
+                "request_id":question["id"],"text":"run the full suite"}),
+        )
+        .await;
     let resumed = case.provider.next().await;
     let messages = resumed.request["messages"].to_string();
-    assert_eq!(1, messages.matches("</kuku_question_default>").count());
+    assert_eq!(1, messages.matches("</kuku_question_reply>").count());
+    assert_eq!(1, messages.matches("run the full suite").count());
     assert!(messages.contains("Which check?"));
     resumed.reply(text_response("Worker proof."));
     case.server
@@ -644,17 +604,6 @@ async fn delegated_question_timeout_shares_its_senders_single_execution_permit()
     case.provider.assert_idle();
     parent.reply(text_response("Plan checked."));
     case.finish_parent("Worker proof.").await;
-
-    let earlier = case.provider.next().await;
-    let messages = earlier.request["messages"].to_string();
-    assert!(messages.contains("Language?"));
-    assert_eq!(1, messages.matches("</kuku_question_default>").count());
-    earlier.reply(text_response("English."));
-    case.server
-        .wait_for_snapshot(id, "earlier", |snapshot| {
-            snapshot["agent"]["last_output"] == "English."
-        })
-        .await;
     case.provider.assert_idle();
 }
 
@@ -808,33 +757,12 @@ async fn a_worker_keeps_capacity_after_its_sender_fails() {
     provider.assert_idle();
 }
 
-async fn delegated_question_with_one_permit(policy: &str) -> DelegatedQuestion {
+async fn delegated_question_with_one_permit() -> DelegatedQuestion {
     let mut provider = ControlledProvider::start().await;
     let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
     *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
     let id = DELEGATED_SESSION;
-    let mut start = json!({"type":"send","command_id":"start","text":"parent-only instruction"});
-    if policy == "use_first" {
-        server.submit(id, json!({"type":"send","agent":"earlier","command_id":"earlier","text":"independent task","create":{}})).await;
-        provider.next().await.reply(tool_response(
-            "ask_user",
-            "independent",
-            json!({"question":"Language?","options":["English"],"if_unanswered":"use_first"}),
-        ));
-        provider
-            .next()
-            .await
-            .reply(text_response("Waiting for a language."));
-        server
-            .wait_for_snapshot(id, "earlier", |snapshot| {
-                snapshot["agent"]["status"] == "waiting"
-            })
-            .await;
-        start["create_agent_if_missing"] = json!(true);
-    } else {
-        start["create"] = json!({});
-    }
-    server.submit(id, start).await;
+    server.submit(id, json!({"type":"send","command_id":"start","text":"parent-only instruction","create":{}})).await;
     let (parent, worker) = start_delegation(&mut provider).await;
     parent.reply(text_response("Waiting for the worker."));
     let original = server
@@ -871,7 +799,7 @@ async fn delegated_question_with_one_permit(policy: &str) -> DelegatedQuestion {
     worker.reply(tool_response(
         "ask_user",
         "verify",
-        json!({"question":"Which check?","options":["quick","full"],"if_unanswered":policy}),
+        json!({"question":"Which check?","options":["quick","full"],"required":true}),
     ));
     provider
         .next()
@@ -883,7 +811,7 @@ async fn delegated_question_with_one_permit(policy: &str) -> DelegatedQuestion {
         })
         .await;
     let worker = &waiting["agent"];
-    assert_eq!(policy, worker["questions"][0]["if_unanswered"]);
+    assert_eq!(true, worker["questions"][0]["required"]);
     assert_eq!("main", worker["assignment"]["sender"]);
     assert_eq!("verify the change", worker["assignment_task"]);
     let peer = main["agents"]

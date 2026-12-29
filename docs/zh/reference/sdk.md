@@ -228,13 +228,10 @@ async fn respond(
 | `read_output(output_id, &OutputRead)` | 按字节范围读取，或从上一页的 `next_offset` 续读 |
 | `pending_approvals()` / `reply_permission(command_id, address, request_id, allow)` | 查看待审批操作或回复其中一项 |
 | `reply_question(command_id, address, request_id, text)` | 以关联输入投递精确问题回复 |
-| `question_deadlines()` | 读取宿主计时信息，每项包括 Agent 地址、请求 ID 和 Unix 毫秒截止时间 |
-| `extend_question(command_id, address, request_id, now_ms)` | 到期前为计时问题延长一次 |
-| `expire_question(address, request_id, now_ms)` | 到期后提交第一项假设，过早或已失效的回调返回 `false` |
 | `active_execution_groups()` | 按委派关系列出仍有成员在执行的各组 Agent 地址。排在其他任务之后的委派不会加入当前任务所在的组。 |
 | `advance_needs_capacity(address)` | 预估显式推进是否需要执行名额。这个判断不授予任何操作权限。 |
 | `input_retry_needs_capacity(&receipt)` | 核对原输入后，判断重发是否可能唤醒 Agent。返回 `false` 时，宿主可直接返回原回执。 |
-| `pending_wakes()` | 查看可以唤醒 Agent 的答复、超时决定、委派结果和 Job 完成通知。每个 Agent 至多返回一个 `Receipt`。 |
+| `pending_wakes()` | 查看可以唤醒 Agent 的消息、问题答复、匹配的委派结果和 Job 完成通知。每个 Agent 至多返回一个 `Receipt`。 |
 | `wake_input(&receipt)` | 复核入箱记录并激活对应 Agent。回执失效或 Agent 当前无法运行时返回 `false` |
 | `manage_memory(command_id, address, action).await` | 提交 `kuku::memory::MemoryAction`，取得持久回执 |
 | `cancel(address).await` / `close().await` | 等待所属清理与持久结算 |
@@ -247,7 +244,7 @@ async fn respond(
 
 `AgentSnapshot.assignment_task` 显示当前委派的任务摘录，委派结束时清空。后续输入可以单独更新 `admitted_task` 或 `queued_task`。执行控制操作时，用地址和对应的请求 ID 或执行 ID 定位目标。
 
-通过 `AgentSnapshot.questions` 查找待答请求。嵌入式宿主负责安排[问题计时](../how-it-works/sessions.md#等待与回复)，包括重开后的计时。延期后重新读取截止时间，使用宿主时钟传入 Unix 毫秒值。答复使用原 Agent 和请求 ID。
+通过 `AgentSnapshot.questions` 查找待答问题。查看 `required` 了解[任务是否需要答复才能完成](../how-it-works/sessions.md#等待与回复)。答复时使用原 Agent 和请求 ID。每个 Agent 的待答必答题、可选题和排队输入分别计数，各自的上限均为 `RuntimeLimits.max_pending_inputs`。
 
 答复入箱后，进程可能在执行前退出。重开 Session 时，查看 `AgentView.pending_wakes` 或调用 `pending_wakes()`。为就绪的 Agent 取得执行名额后，调用 `wake_input(&receipt)`。它会复核回执、等待条件和权限，不会绕过 Job 审阅、重启已停止或已中断的工作，也不会重复投递。
 
@@ -261,7 +258,7 @@ async fn respond(
 
 `AgentConfig` 还可设置预设、思考强度、服务档位、输出 token、指令、工作目录和 Skill 选项。`AgentConfig.tools` 覆盖预设的工具选择。创建或配置 Agent 时会解析并保存预设指令、连接与模型以及工具。重新应用预设时，文件上的修改才会生效。[Session 生命周期和回执](../how-it-works/sessions.md)
 
-`Input::new` 默认使用 `InputSource::User`。宿主输入、外部事件和普通 Agent 消息应分别将 `Input.source` 设为 `Host(name)`、`External(name)` 或 `Agent(address)`。运行时保留 `Job`、`Delegation`、`Result`、`QuestionReply` 和 `QuestionDefault` 用于内部投递。宿主可以单独创建 Agent，用 `Activation::Enqueue` 仅入箱，再自行决定何时推进。[输入来源](events.md#输入来源) · [委派的工作](../how-it-works/sessions.md#委派的工作)
+`Input::new` 默认使用 `InputSource::User`。宿主输入、外部事件和普通 Agent 消息应分别将 `Input.source` 设为 `Host(name)`、`External(name)` 或 `Agent(address)`。运行时保留 `Job`、`Delegation`、`Result` 和 `QuestionReply` 用于内部投递。宿主可以单独创建 Agent，用 `Activation::Enqueue` 仅入箱，再自行决定何时推进。[输入来源](events.md#输入来源) · [委派的工作](../how-it-works/sessions.md#委派的工作)
 
 `Input.timing` 区分默认的 `InputTiming::NextStep` 和 `InputTiming::NextTurn`。`AgentSnapshot.execution_id` 标识本次执行。`Observation::Live` 包含来源 Agent、执行标识、Turn 和发布该进度时最新的已提交游标。用 `agent_view` 取得与所选 Agent 状态对应的游标，从那里开始观察。
 

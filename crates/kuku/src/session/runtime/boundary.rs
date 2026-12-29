@@ -47,9 +47,9 @@ pub(crate) enum StepWait<'a> {
 
 impl StepWait<'_> {
     fn admits(self, source: &InputSource) -> bool {
-        // Resolving a choice can end wait_job. It never interrupts foreground
+        // A question reply can end wait_job. It never interrupts foreground
         // work, including a command or script already handed off to a Job.
-        if source.is_question_resolution() {
+        if matches!(source, InputSource::QuestionReply { .. }) {
             return matches!(self, Self::ExplicitJob(_));
         }
         match self {
@@ -72,8 +72,13 @@ impl InputWait {
             Self::Question => true,
             Self::Delegation(request) => match source {
                 InputSource::Result { request: reply, .. } => reply == request,
-                InputSource::User | InputSource::Host(_) | InputSource::Agent(_) => true,
-                source => source.is_question_resolution(),
+                InputSource::User
+                | InputSource::Host(_)
+                | InputSource::Agent(_)
+                | InputSource::QuestionReply { .. } => true,
+                InputSource::Job(_) | InputSource::External(_) | InputSource::Delegation { .. } => {
+                    false
+                }
             },
         }
     }
@@ -612,10 +617,6 @@ impl Session {
                                             | (
                                                 InputSource::QuestionReply { .. },
                                                 InputSource::QuestionReply { .. }
-                                            )
-                                            | (
-                                                InputSource::QuestionDefault { .. },
-                                                InputSource::QuestionDefault { .. }
                                             )
                                     ))
                     })
@@ -1222,9 +1223,9 @@ mod tests {
         enqueue(&session, "original", InputSource::User);
         let epoch = begin_execution(&session);
         let turn = session.accept_turn("main", epoch).unwrap().unwrap().turn;
-        for id in ["reply-a", "reply-b"] {
+        for (id, required) in [("reply-a", true), ("reply-b", false)] {
             let question = serde_json::from_value(serde_json::json!({
-                "question":"Which option?", "options":["same text"], "if_unanswered":"wait"
+                "question":"Which option?", "options":["same text"], "required":required
             }))
             .unwrap();
             session
@@ -1280,7 +1281,10 @@ mod tests {
         let session = Session::open(options.clone()).await.unwrap();
         let repaired = session.events(turn, 64).unwrap();
         assert!(matches!(&repaired.last().unwrap().payload,
-            EventPayload::MessageUser { conversation, turn: owner, delivery, .. }
+            EventPayload::MessageUser {
+                conversation, turn: owner, delivery,
+                source: InputSource::QuestionReply { required: false, .. }, ..
+            }
                 if conversation == "main" && *owner == turn
                     && delivery.command_id == "reply-b" && delivery.steering
                     && delivery.channel.as_deref() == Some("kuku TUI")

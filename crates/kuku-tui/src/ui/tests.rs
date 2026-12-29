@@ -168,8 +168,7 @@ fn snapshot(
     let questions = if question.is_null() {
         Vec::new()
     } else {
-        let mut request =
-            json!({"options":["Rust tests","All tests"], "if_unanswered":"wait","extended":false});
+        let mut request = json!({"options":["Rust tests","All tests"], "required":true});
         request
             .as_object_mut()
             .unwrap()

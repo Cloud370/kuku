@@ -67,7 +67,6 @@ actions-next-turn = Next Turn
 actions-rewind = Rewind conversation
 actions-settings = Change settings
 actions-limit = Change context input limit
-actions-extend = Extend question
 actions-answer = Answer question
 actions-approve = Respond to authorization
 actions-unqueue = Remove input from queue

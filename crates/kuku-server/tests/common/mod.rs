@@ -108,6 +108,17 @@ impl TestServer {
         self.handle = Some(handle);
     }
 
+    // Restore the durable prefix after accepting a reply but before starting its worker.
+    pub async fn restart_after_reply(&mut self, id: &str, reply: &Value) {
+        self.restart().await;
+        let path = self.events_path(id);
+        let end = reply["receipt"]["event_id"].as_u64().unwrap();
+        let journal = std::fs::read_to_string(&path).unwrap();
+        let prefix: String = journal.split_inclusive('\n').take(end as usize).collect();
+        std::fs::write(&path, prefix).unwrap();
+        assert_eq!(end, kuku::event::EventStore::read_head(&path).unwrap());
+    }
+
     pub async fn close(&mut self) {
         self.state
             .run_manager

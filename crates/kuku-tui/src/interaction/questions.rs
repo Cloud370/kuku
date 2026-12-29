@@ -1,6 +1,6 @@
 use crate::i18n::ui;
 use crossterm::event::KeyEvent;
-use kuku_client::{Action, IfUnanswered, Target};
+use kuku_client::{Action, Target};
 
 use super::{Address, App, Modal, Prompt, PromptKind, Shortcut};
 
@@ -10,7 +10,6 @@ impl App {
             target,
             request,
             choice,
-            ..
         } = &mut prompt.kind
         else {
             return;
@@ -46,8 +45,6 @@ impl App {
                         request,
                         target: target.clone(),
                         choice: None,
-                        extending: false,
-                        defaulted: false,
                     },
                     instructions_top: 0,
                     editor: Default::default(),
@@ -84,46 +81,6 @@ impl App {
         self.answer_question(&target, &id);
     }
 
-    pub(super) fn question_edited(&mut self) {
-        let Some(Modal::Prompt(prompt)) = &mut self.modal else {
-            return;
-        };
-        let PromptKind::Question {
-            request,
-            target,
-            choice,
-            extending,
-            ..
-        } = &mut prompt.kind
-        else {
-            return;
-        };
-        *choice = None;
-        if *extending
-            || prompt.editor.text().is_empty()
-            || request.if_unanswered != IfUnanswered::UseFirst
-        {
-            return;
-        }
-        let (target, id) = (target.clone(), request.id.clone());
-        if !self.available() || !self.open_questions().any(|item| item.id == id
-            && self.question_target(item) == target && !item.extended)
-            || self.pending.values().any(|item| item.command.target == target && matches!(
-                &item.command.action, Action::ExtendQuestion { request_id } if *request_id == id
-            )) {
-            return;
-        }
-        if let Some(Modal::Prompt(prompt)) = &mut self.modal
-            && let PromptKind::Question { extending, .. } = &mut prompt.kind
-        {
-            *extending = true;
-        }
-        self.issue(
-            Address::new(target.session_id, target.agent),
-            Action::ExtendQuestion { request_id: id },
-        );
-    }
-
     pub(super) fn question_key(&mut self, key: KeyEvent) {
         if let Some(direction) = Shortcut::tab_offset(key) {
             self.switch_question(direction);
@@ -153,7 +110,7 @@ impl App {
             *choice = ((current + step) % (count + 1)).checked_sub(1);
             prompt.instructions_top = usize::MAX;
         } else if super::edit(&mut prompt.editor, key, self.modal_editor_width, true) {
-            self.question_edited();
+            *choice = None;
         }
     }
 
@@ -165,7 +122,6 @@ impl App {
             target,
             request,
             choice,
-            ..
         } = &prompt.kind
         else {
             return;

@@ -751,10 +751,10 @@ fn checkpoint_uses_saved_value_receipts_but_never_adapter_data_or_script_returns
 
 #[test]
 fn only_a_task_response_consumes_job_and_delegation_results() {
+    use crate::DelegationStatus;
     use crate::context::runtime::ContextCursor;
     use crate::conversation::address::ConversationAddress;
     use crate::event::ModelStopReason;
-    use crate::{DelegationStatus, IfUnanswered};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.jsonl");
@@ -794,7 +794,7 @@ fn only_a_task_response_consumes_job_and_delegation_results() {
     for fact in [
         input(InputSource::User),
         input(InputSource::QuestionReply {
-            if_unanswered: IfUnanswered::Wait,
+            required: true,
             request: "question".into(),
             turn: 1,
             question: "Which scope?".into(),

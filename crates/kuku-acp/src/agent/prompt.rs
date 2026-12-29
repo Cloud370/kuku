@@ -1,5 +1,3 @@
-use std::time::{Duration, UNIX_EPOCH};
-
 use kuku::{
     ForegroundWait, Input, InputOutcome, Observation, PermissionRequest, QuestionRequest, Receipt,
     Session,
@@ -63,7 +61,7 @@ impl Prompt {
         }
     }
 
-    pub(super) async fn run(mut self, text: String, mut cancel: oneshot::Receiver<()>) -> Response {
+    pub(super) async fn run(self, text: String, mut cancel: oneshot::Receiver<()>) -> Response {
         let (_, cursor) = self.session.agent_with_cursor(MAIN)?;
         let mut observer = self.session.observe_agent(cursor, MAIN);
         let mut updates = Updates::default();
@@ -140,7 +138,7 @@ impl Prompt {
     }
 
     async fn follow(
-        &mut self,
+        &self,
         receipt: &Receipt,
         observer: &mut kuku::SessionObserver,
         updates: &mut Updates,
@@ -192,7 +190,7 @@ impl Prompt {
         Ok(())
     }
 
-    async fn resolve_waits(&mut self) -> Result<bool, Fault> {
+    async fn resolve_waits(&self) -> Result<bool, Fault> {
         match self.session.foreground_wait(MAIN)? {
             Some(ForegroundWait::Wake(wake)) => Ok(self.session.wake_input(&wake)?),
             Some(ForegroundWait::Permission(request)) => {
@@ -264,7 +262,7 @@ impl Prompt {
         Ok(())
     }
 
-    async fn question(&mut self, q: QuestionRequest, execution_id: u64) -> Result<(), Fault> {
+    async fn question(&self, q: QuestionRequest, execution_id: u64) -> Result<(), Fault> {
         if !self.forms {
             return Err(Fault(
                 -32603,
@@ -276,31 +274,15 @@ impl Prompt {
             "requestedSchema":{"type":"object","required":["answer"],
                 "properties":{"answer":{"type":"string","title":"Answer","description":q.options.join(" / ")}}}
         });
-        let deadline = q.deadline_ms.map(|ms| {
-            Duration::from_millis(ms).saturating_sub(UNIX_EPOCH.elapsed().unwrap_or_default())
-        });
-        let reply = if let Some(delay) = deadline {
-            match tokio::time::timeout(delay, self.request("elicitation/create", params)).await {
-                Ok(reply) => reply?,
-                Err(_) => {
-                    self.session.expire_question(
-                        &q.agent,
-                        &q.id,
-                        UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64,
-                    )?;
-                    return Ok(());
-                }
-            }
-        } else {
-            self.request("elicitation/create", params).await?
-        };
+        let reply = self.request("elicitation/create", params).await?;
         let Some(answer) = reply["content"]["answer"]
             .as_str()
             .filter(|s| reply["action"] == "accept" && !s.trim().is_empty())
         else {
             // A late decline must never cancel an execution that replaced the one shown.
             if matches!(self.session.foreground_wait(MAIN)?,
-                Some(ForegroundWait::Question { request, .. }) if request.id == q.id)
+                Some(ForegroundWait::Question { request, .. })
+                    if request.agent == q.agent && request.id == q.id)
             {
                 self.cancel_execution(&q.agent, execution_id).await?;
             }

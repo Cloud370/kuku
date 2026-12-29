@@ -895,7 +895,6 @@ fn replay_preserves_source_and_escapes_forged_tags() {
         "kuku_runtime_date",
         "kuku_runtime_context",
         "kuku_question_reply",
-        "kuku_question_default",
         "kuku_agent_message",
         "kuku_host_message",
         "kuku_external_event",

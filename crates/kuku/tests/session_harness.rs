@@ -994,7 +994,7 @@ async fn required_reply_reaches_the_harness_before_delivery_without_another_mode
             "format",
             "ask_user",
             json!({
-                "question": "Which format?", "options": ["csv", "txt"], "if_unanswered": "wait"
+                "question": "Which format?", "options": ["csv", "txt"], "required": true
             }),
         )]))
         .unwrap();
@@ -1077,10 +1077,17 @@ async fn reopened_ask_user_renders_frozen_guidance_before_dispatch() {
         };
         let input = session.send(Input::new("input", "main", text)).unwrap();
         let (first, ask) = next(&mut calls, "main").await;
+        let schema = &first.body["tools"][0]["function"]["parameters"];
+        assert_eq!(schema["properties"]["required"]["type"], "boolean");
+        assert_eq!(
+            schema["required"],
+            json!(["question", "options", "required"])
+        );
+        assert_eq!(schema["additionalProperties"], false);
         ask.send(Reply::Batch(vec![(
             "format",
             "ask_user",
-            json!({"question":"Which format?", "options":["csv","txt"], "if_unanswered":"skip"}),
+            json!({"question":"Which format?", "options":["csv","txt"], "required":false}),
         )]))
         .unwrap();
         let turn = first.turn;
@@ -1145,6 +1152,7 @@ async fn reopened_ask_user_renders_frozen_guidance_before_dispatch() {
             assert!(question.id < id);
             assert_eq!(status, "ok");
             let receipt: serde_json::Value = serde_json::from_str(content).unwrap();
+            assert_eq!(receipt["required"], false);
             assert_eq!(receipt["guidance"], "FROZEN_OPTIONAL");
             reopened.close().await.unwrap();
             continue;
@@ -1160,6 +1168,7 @@ async fn reopened_ask_user_renders_frozen_guidance_before_dispatch() {
         let content = result["content"].as_str().unwrap();
         if dispatches == 1 {
             let receipt: serde_json::Value = serde_json::from_str(content).unwrap();
+            assert_eq!(receipt["required"], false);
             assert_eq!(receipt["guidance"], "FROZEN_OPTIONAL");
         } else {
             assert!(content.contains("runtime/question-pending.md"), "{content}");

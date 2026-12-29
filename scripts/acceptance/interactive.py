@@ -15,7 +15,7 @@ from urllib.parse import urlencode, urlsplit
 from ci_plan import UI_LAB
 from interactive_composer import agent_setup, composer_actions, startup_info
 from interactive_permissions import workspace_permissions
-from interactive_questions import expect_decision, inline_questions, question_timeout
+from interactive_questions import expect_decision, inline_questions
 from interactive_stream import profile_markdown_stream
 from interactive_script import delegated_json, remote_authorization_and_script_json
 from interactive_review import dense_transcript, release_review, replay_release_review, write_renderings
@@ -631,7 +631,7 @@ def wait_restart_and_recover_crash(client, workspace, session, title):
         snapshot if (snapshot := client.snapshot(workspace, session))["status"] == "waiting" else None
     ))
     request, = waiting["questions"]
-    assert request["text"] == question and request["if_unanswered"] == "wait"
+    assert request["text"] == question and request["required"] is True
     original = client.connection()
     client.cli(workspace, "server", "restart")
     restarted = client.connection()
@@ -1381,8 +1381,6 @@ def main():
     if options.cases is not None:
         available = dict([*cases, *lifecycle, ("browser", browser)])
         available[UI_LAB] = lambda: native(UI_LAB, ui_lab)
-        # The real 60-second deadline is a focused installed check, outside the default suite.
-        available["question-timeout"] = lambda: native("question-timeout", question_timeout)
         names = list(dict.fromkeys(options.cases.split(",")))
         unknown = [name for name in names if name not in available]
         if unknown:

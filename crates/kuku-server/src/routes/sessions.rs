@@ -157,7 +157,7 @@ pub(super) async fn snapshot(
             SnapshotSource::Open(session)
         } else {
             let view = read?;
-            if !view.pending_wakes.is_empty() || view.agents.iter().any(needs_recovery) {
+            if !view.pending_wakes.is_empty() {
                 let options = super::session_options(&state, target.workspace.clone(), id.clone());
                 SnapshotSource::Open(manager.restore_session(&target.path, options).await?)
             } else {
@@ -166,16 +166,6 @@ pub(super) async fn snapshot(
         }
     };
     journal_task(move || session_snapshot(&state, &target, &id, query, source)).await
-}
-
-fn needs_recovery(agent: &AgentSnapshot) -> bool {
-    !matches!(
-        agent.status,
-        AgentStatus::Stopped | AgentStatus::Interrupted
-    ) && agent
-        .questions
-        .iter()
-        .any(|request| request.deadline_ms.is_some())
 }
 
 #[derive(Serialize)]

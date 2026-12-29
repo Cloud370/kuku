@@ -122,7 +122,6 @@ fn escape_user_tags(text: &str) -> Cow<'_, str> {
                     | "kuku_runtime_context"
                     | "kuku_channel"
                     | "kuku_question_reply"
-                    | "kuku_question_default"
                     | "kuku_memory_update"
                     | "kuku_agent_message"
                     | "kuku_host_message"
@@ -170,17 +169,8 @@ pub(crate) fn render_input(
             turn,
             question,
             ..
-        }
-        | InputSource::QuestionDefault {
-            request,
-            turn,
-            question,
         } => (
-            if matches!(source, InputSource::QuestionReply { .. }) {
-                "kuku_question_reply"
-            } else {
-                "kuku_question_default"
-            },
+            "kuku_question_reply",
             format!(
                 "request=\"{}\" turn=\"{turn}\" question=\"{}\"",
                 attribute(request),

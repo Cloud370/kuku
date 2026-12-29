@@ -493,7 +493,8 @@ impl Session {
             .map(|entry| entry.input.source.clone()))
     }
 
-    /// List retractable deliveries awaiting acceptance in receipt order.
+    /// List queued deliveries in receipt order. Question replies and other
+    /// runtime outcomes appear here but cannot be withdrawn.
     pub fn pending_inputs(&self, address: &str) -> Result<Vec<PendingInput>> {
         self.inner.state.lock().unwrap().pending_inputs(address)
     }

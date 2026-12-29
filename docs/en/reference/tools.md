@@ -40,7 +40,7 @@ An explicit `tools` list replaces the preset's list. With `tools: []` the Agent 
 | `read_output` | `id` or `name` | `offset`, `limit` | `read` |
 | `save_value` | `name` and either `output_id` or `value` | `replace` | `session` |
 | `list_values` | — | `prefix`, `after`, `limit` | `read` |
-| `ask_user` | `question`, `options`, `if_unanswered` | — | `session` |
+| `ask_user` | `question`, `options`, `required` | — | `session` |
 | `delegate` | `task` | `to`, `values`, [creation options](#options-for-a-new-agent) | `session` |
 | `send_message` | `to`, `message` | `wake`, `values` | `session` |
 | `list_agents` | — | `after`, `limit` | `session` |
@@ -293,13 +293,13 @@ To build a large output, start with `const {id} = await tools.create_output({})`
 
 ### Ask the user
 
-`ask_user` returns immediately with an `id`, `status: "pending"`, `if_unanswered`, `deadline_ms` and guidance. Supply a nonempty question and one to four nonempty options, recommended first, within the input byte limit. The user can also type an answer.
+`ask_user` returns immediately with an `id`, `status: "pending"`, `required` and guidance. Supply a nonempty question and one to four nonempty options, recommended first, within the input byte limit. The user can also type an answer.
 
 ```json
-{"question":"Which time zone should the report use?","options":["Local time","UTC"],"if_unanswered":"wait"}
+{"question":"Which time zone should the report use?","options":["Local time","UTC"],"required":true}
 ```
 
-Choose `wait` when the answer is required, `use_first` when the first choice is an acceptable default after the initial 30-second window (extendable once), or `skip` when the task can finish without a decision. Continue independent work while waiting. [Waiting and replies](../how-it-works/sessions.md#waiting-and-replies)
+Set `required` to `true` if the task needs the answer before delivery, or `false` if the user can reply after delivery. Continue independent work while waiting. No option is selected automatically. [Waiting and replies](../how-it-works/sessions.md#waiting-and-replies)
 
 ### Request a result or send an update
 

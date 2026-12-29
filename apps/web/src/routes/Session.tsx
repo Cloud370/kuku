@@ -74,16 +74,15 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
   const agents = snapshot?.agents ?? fallback.data?.agents ?? [];
   const status = snapshot?.agent.status;
   const execution = agents.find(({ address }) => address === agent)?.execution_id;
-  const questions = agents.flatMap((item) => item.questions)
-    .sort((a, b) => Number(a.if_unanswered === "skip") - Number(b.if_unanswered === "skip"));
+  const questions = agents
+    .flatMap((item) => item.questions)
+    .sort((a, b) => Number(b.required) - Number(a.required));
   const answers = useDrafts((state) => state.answers);
   const closedDrafts = Object.values(answers).filter(({ target: owner, request }) =>
     owner.session === session && owner.workspace === workspace &&
     !questions.some((item) => item.agent === owner.agent && item.id === request.id),
   );
-  const queued = snapshot?.pending.filter(({ input }) =>
-    input.source.kind !== "question_reply" && input.source.kind !== "question_default",
-  );
+  const queued = snapshot?.pending.filter(({ input }) => input.source.kind !== "question_reply");
   const permission = snapshot?.agent.permission;
   const busy = status === "running" || status === "waiting";
   const cleaning = snapshot?.cleaning_up === true;
@@ -405,10 +404,6 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
                   target={owner}
                   request={request}
                   disabled={!enabled || pendingAction("reply_question", request.id, request.agent)}
-                  onExtend={() => {
-                    if (!pendingAction("extend_question", request.id, request.agent))
-                      void dispatch({ type: "extend_question", request_id: request.id }, owner);
-                  }}
                   onAnswer={(text) => {
                     void dispatch({ type: "reply_question", request_id: request.id, text }, owner);
                   }}

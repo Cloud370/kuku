@@ -1,8 +1,6 @@
 history-question = 问题
-history-assumed = 按假设继续
 history-answered = 已答复
 history-resolved = 已答复的问题
-history-applied = 按默认选项继续
 history-permission = 授权请求
 history-decision = 授权决定
 history-allowed = 已允许
@@ -92,7 +90,6 @@ history-result = 工具结果 · { $tool }
 history-job-status = 状态 · 后台任务 · { $job }
 history-question-status = 状态 · 问题 · { $text }
 history-permission-status = 状态 · 授权 · { $text }
-history-assumed-status = 状态 · 按假设继续 · { $text }
 history-answer-status = 状态 · 答复 · { $text }
 history-decision-status = 状态 · 决定 · { $text }
 history-status = 状态 · { $text }

@@ -299,7 +299,11 @@ fn agent_choice(
         1 => label.push_str(&format!(" · {}", ui().service_question())),
         count => label.push_str(&format!(" · {}", ui().service_questions(count))),
     }
-    if let Some(request) = summary.questions.first() {
+    if let Some(request) = summary
+        .questions
+        .iter()
+        .min_by_key(|request| !request.required)
+    {
         details.push(single_line(&request.text));
     }
     if let Some(request) = &summary.permission {
@@ -1186,12 +1190,15 @@ mod tests {
                     "address":"reviewer","creation_event_id":2,"status":"waiting","pending_inputs":1,
                     "admitted_task":"Inspect receipts",
                     "queued_task":"Check retry behavior",
-                    "questions":[{"id":"question","agent":"reviewer","turn":5,"tool_call_id":"ask","text":"Which branch?","options":["main"],"if_unanswered":"wait","extended":false}]
+                    "questions":[
+                        {"id":"feedback","agent":"reviewer","turn":4,"tool_call_id":"earlier","text":"More feedback?","options":["No"],"required":false},
+                        {"id":"question","agent":"reviewer","turn":5,"tool_call_id":"ask","text":"Which branch?","options":["main"],"required":true}
+                    ]
                 }
             ]),
         );
         load(&mut app, waiting, Vec::new());
-        assert_eq!("Waiting · Question pending · 1 queued", choice(&app).0);
+        assert_eq!("Waiting · 2 questions · 1 queued", choice(&app).0);
         assert!(choice(&app).1.contains("Which branch?"));
         assert!(choice(&app).2.is_none());
         assert!(matches!(app.effects.as_slice(), [Job::PendingApprovals(_)]));

@@ -38,7 +38,6 @@ pub(super) enum Body {
 pub(super) enum NoticeKind {
     Question,
     Answer,
-    Assumed,
     Permission,
     Decision(Option<bool>),
     Interrupted,
@@ -51,7 +50,6 @@ impl NoticeKind {
         match self {
             Self::Question => t.history_question(),
             Self::Answer => t.history_answered(),
-            Self::Assumed => t.history_assumed(),
             Self::Permission => t.history_permission(),
             Self::Decision(_) => t.history_decision(),
             Self::Interrupted => t.history_interrupted(),

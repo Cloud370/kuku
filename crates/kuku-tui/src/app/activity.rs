@@ -619,20 +619,12 @@ impl App {
                     }
                 }
             }
-            if matches!(
-                operation.as_str(),
-                "question_replied" | "question_defaulted" | "agent_stopped"
-            ) {
+            if matches!(operation.as_str(), "question_replied" | "agent_stopped") {
                 let request = request_id.as_deref().or_else(|| {
                     entry
                         .as_ref()
                         .and_then(|entry| entry.details.get("request_id")?.as_str())
                 });
-                if operation == "question_defaulted"
-                    && let Some(id) = request
-                {
-                    self.question_defaulted(&address, id);
-                }
                 self.close_questions(&address, request, *id);
             }
         }
@@ -1180,8 +1172,7 @@ impl Pane {
             && self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.agent.status == AgentStatus::Waiting
                     && snapshot.agent.questions.iter().any(|request| {
-                        request.if_unanswered != kuku_client::IfUnanswered::Skip
-                            && Some(request.turn) == snapshot.agent.turn
+                        request.required && Some(request.turn) == snapshot.agent.turn
                     })
             })
         {

@@ -163,8 +163,8 @@ fn mixed_twenty_four_tools_compact_by_operation_and_remain_individually_inspecta
     journal.tool("read_file", json!({"path":"missing.txt"}), json!({"status":"error","summary":"File is missing","model_content":"No such file: missing.txt"}));
     journal.tool(
         "ask_user",
-        json!({"question":"Continue?"}),
-        json!({"status":"ok","summary":"session operation committed"}),
+        json!({"question":"Continue?","options":["Yes","No"],"required":true}),
+        json!({"status":"ok","summary":"question submitted"}),
     );
     journal.push(
         7,

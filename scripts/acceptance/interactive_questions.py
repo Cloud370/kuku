@@ -1,16 +1,14 @@
 """Exercise asynchronous questions through the installed terminal and service."""
 
 from concurrent.futures import ThreadPoolExecutor
-import time
 
 from interactive_fixture import delegate_reviewer, eventually, history
 from interactive_permissions import DOWN
 
 
-def expect_decision(call, question, text, *, default=False):
-    tag = "kuku_question_default" if default else "kuku_question_reply"
-    envelope = (f'<{tag} request="{question["id"]}" turn="{question["turn"]}" question="{question["text"]}">\n'
-                f'{text}\n</{tag}>')
+def expect_decision(call, question, text):
+    envelope = (f'<kuku_question_reply request="{question["id"]}" turn="{question["turn"]}" '
+                f'question="{question["text"]}">\n{text}\n</kuku_question_reply>')
     messages = call.user_texts()
     assert messages.count(envelope) == 1, messages
     assert text not in messages, "The decision also arrived as a normal message"
@@ -35,8 +33,11 @@ def inline_questions(client):
         terminal.expect("New session", state="Ready")
         terminal.submit(prompt)
         opening = provider.next(prompt)
+        schema = next(tool["input_schema"] for tool in opening.request["tools"] if tool["name"] == "ask_user")
+        assert set(schema["required"]) == set(schema["properties"]) == {"question", "options", "required"}, schema
+        assert schema["properties"]["required"]["type"] == "boolean"
         terminal.type(draft)
-        provider.ask(opening, "timezone", question, options)
+        pending = provider.ask(opening, "timezone", question, options).expect_prefix(opening)
         terminal.expect("Tab Reply", also=(draft, question))
         terminal.press("!")
         terminal.expect(draft + "!")
@@ -58,7 +59,7 @@ def inline_questions(client):
         terminal.request("resize", rows=56, cols=120)
         terminal.expect(answer, rows=56)
         terminal.press("\r\r")
-        continued = provider.next(answer)
+        continued = provider.next(answer).expect_prefix(pending)
         expect_decision(continued, request, answer)
         assert all(draft not in text for text in continued.user_texts())
         continued.text(final)
@@ -89,7 +90,7 @@ def inline_questions(client):
         assert replay["replayed"] and replay["receipt"]["command_id"] == decision["command_id"]
         provider.assert_idle(0.15)
         terminal.submit(answer)
-        normal = provider.next(answer)
+        normal = provider.next(answer).expect_prefix(continued)
         assert normal.user_texts().count(answer) == 1
         normal.text("Received the separate message.")
         screen = terminal.expect("Received the separate message.", also=("Turn 2",))["screen"]
@@ -101,6 +102,7 @@ def inline_questions(client):
     provider.assert_idle()
     print("One decision continued the original Turn. Reopening, retrying and sending identical ordinary text verified.")
     delegated_questions(client)
+    competing_replies(client)
 
 
 def delegated_questions(client):
@@ -114,14 +116,15 @@ def delegated_questions(client):
         parent, child, delegation = delegate_reviewer(provider, prompt, "Review the build.", "Read build.txt.")
         parent.text("Review requested.")
         child.tool("ask_user", "language", question="Next report language?", options=["Chinese", "English"],
-                   if_unanswered="skip")
+                   required=False)
         provider.next("language").expect_tool_output("language", "pending").tool("read_file", "build", path="build.txt")
-        provider.next("build").expect_tool_output("build", "build 417").text(result)
+        reviewed = provider.next("build").expect_tool_output("build", "build 417")
+        reviewed.text(result)
         returned = provider.delegation_result("reviewer", delegation, result)
         session = client.session(workspace)
         child_state = client.snapshot(workspace, session, "reviewer")
         optional, = child_state["questions"]
-        assert child_state["status"] == "idle" and optional["deadline_ms"] is None
+        assert child_state["status"] == "idle" and optional["required"] is False
 
         # The parent's approval and the reviewer's question have separate targets.
         terminal.press("/permissions ask\r")
@@ -168,7 +171,7 @@ def delegated_questions(client):
         terminal.press("\t")
         terminal.expect("Enter reply")
         terminal.submit("Bilingual")
-        awakened = provider.next("Bilingual")
+        awakened = provider.next("Bilingual").expect_prefix(reviewed)
         expect_decision(awakened, optional, "Bilingual")
         awakened.text("Preference received.")
         eventually("the original reviewer alone to resume", lambda: (
@@ -181,8 +184,8 @@ def delegated_questions(client):
     print("Required choice preceded older feedback. Late feedback woke only the original reviewer after restart.")
 
 
-def question_timeout(client):
-    workspace = client.workspace("work-question-timeout")
+def competing_replies(client):
+    workspace = client.workspace("work-competing-replies")
     provider = client.provider
     prompt = "Wait for review and choose a label"
     with client.terminal(workspace) as terminal:
@@ -190,28 +193,24 @@ def question_timeout(client):
         terminal.submit(prompt)
         parent, child, delegation = delegate_reviewer(provider, prompt, "Check the name.", "Ask which name.")
         provider.ask(child, "review-name", "Which name?", ["Alex", "Sam"])
-        started_ms = time.time_ns() // 1_000_000
-        provider.ask(parent, "label", "Which label?", ["gamma", "omega"], if_unanswered="use_first")
+        provider.ask(parent, "label", "Which label?", ["gamma", "omega"])
         session = client.session(workspace)
         required, = client.snapshot(workspace, session, "reviewer")["questions"]
         original, = client.snapshot(workspace, session)["questions"]
-        assert started_ms <= original["deadline_ms"] - 30_000 <= time.time_ns() // 1_000_000
-        terminal.expect("Tab Reply", also=("Question 1/2", "Option 1 in"))
+        assert original["required"] is required["required"] is True
+        terminal.expect("Tab Reply", also=("Question 1/2", "Which label?"))
         terminal.press("\t")
         terminal.expect("Enter reply", also=("omega",))
-        terminal.type("late")
-        extended = eventually("first typed input to extend the deadline", lambda: next(
-            (q for q in client.snapshot(workspace, session)["questions"] if q["extended"]), None))
-        assert extended["deadline_ms"] - original["deadline_ms"] == 30_000
-        terminal.press("-draft")
+        terminal.type("late-draft")
         terminal.expect("late-draft")
-        # Bound the wait independently of the service's wall-clock deadline.
-        # The first provider request must be the permitted assumption.
-        default = provider.next(timeout=90)
-        assert default.received_ms >= extended["deadline_ms"]
-        print(f'Deadline {extended["deadline_ms"]} ms, next provider request {default.received_ms} ms.')
-        expect_decision(default, original, "gamma", default=True)
-        default.text("Using the default label.")
+        provider.assert_idle(0.2)
+        assert client.snapshot(workspace, session)["questions"] == [original]
+        assert not any(e["type"] == "question_reply" for e in history(client, workspace, session))
+        # A second client answers while this terminal still has an unsent draft.
+        assert reply(client, workspace, session, original, "other-client", "omega").status == 200
+        resolved = provider.next("omega")
+        expect_decision(resolved, original, "omega")
+        resolved.text("Using the requested label.")
         terminal.expect("Closed · draft kept", also=("late-draft",))
         terminal.press("\r")
         terminal.expect("Tab Reply", absent=("late-draft",))
@@ -221,11 +220,10 @@ def question_timeout(client):
         terminal.expect("Closed · draft kept", also=("late-draft",))
         terminal.press("\x1b")
         terminal.expect("Tab Reply")
-        assert reply(client, workspace, session, original, "late", "omega").status == 409
+        assert reply(client, workspace, session, original, "late", "late-draft").status == 409
         entries = history(client, workspace, session)
-        assumed, = [e for e in entries if e["type"] == "question_defaulted"]
-        assert assumed["request_id"] == original["id"] and assumed["text"] == "gamma"
-        assert not any(e["type"] == "question_reply" for e in entries)
+        answer, = [e for e in entries if e["type"] == "question_reply"]
+        assert answer["request_id"] == original["id"] and answer["text"] == "omega"
         assert client.snapshot(workspace, session, "reviewer")["questions"] == [required]
         provider.assert_idle(0.2)
 
@@ -240,7 +238,7 @@ def question_timeout(client):
         expect_decision(continued, required, winner)
         continued.text("Name resolved.")
         provider.delegation_result("reviewer", delegation, "Name resolved.").text("Review complete.")
-        terminal.expect("Review complete.", also=("Assumed",))
+        terminal.expect("Review complete.", also=("Answer", "omega"))
         provider.assert_idle(0.2)
         terminal.exit_cleanly()
-    print("Typing extended the real deadline once. A default kept the draft and only one competing reply resumed review.")
+    print("Another client answered without discarding the draft. Only one competing reply resumed review.")

@@ -35,7 +35,7 @@ Work continues without observers. If you lose live updates, resume from the last
 
 Each successful [delegation](../reference/tools.md#session-coordination-tools) gives the sender a request ID. The recipient works in its own Turn and can reply even with no tools. If the Harness cannot delegate, the sender's Turn is interrupted with the reason.
 
-`WaitFor(request)` selects that request's result, even if several reviews went to the same Agent. A ready reply can be used immediately. Otherwise the sender waits without calling a model. The Harness can still respond to an ordinary `NextStep` message from a user, host or Agent, or to a resolved question. The review remains outstanding. Withdrawing the message before admission preserves the wait.
+`WaitFor(request)` selects that request's result, even if several reviews went to the same Agent. A ready reply can be used immediately. Otherwise the sender waits without calling a model. The Harness can still respond to an ordinary `NextStep` message from a user, host or Agent, or to a question reply. The review remains outstanding. Withdrawing the message before admission preserves the wait.
 
 An open request gets one [outcome](../reference/events.md#input-sources), even when the ordinary queue is full. Reopening restores pending requests and queued replies. If the coordinator receives a review and then fails, a retry gives it both the task and that review before it decides what to do. If a Harness delivers before an optional review finishes, the late result stays in the reviewer's history. It cannot wake the sender or join an unrelated Turn.
 
@@ -82,17 +82,16 @@ Optional file restore covers only verifiable changes after the chosen Turn made 
 
 ## Waiting and replies
 
-[Answer the original question](../guides/manage-sessions.md#continue-a-session-or-reply-to-a-waiting-agent) using its Agent and request ID. A regular message can add context, even while the Agent waits. It cannot resolve the question or approve a tool. The first committed answer or assumption wins across clients.
+[Answer the original question](../guides/manage-sessions.md#continue-a-session-or-reply-to-a-waiting-agent) using its Agent and request ID. A regular message adds context and leaves the question open. The first option is a recommendation. kuku never selects it for you. If several clients reply, the first recorded answer wins. Tool approvals are separate.
 
-| `if_unanswered` | What happens while you decide |
+| Question | What happens while you decide |
 |---|---|
-| `wait` | The Agent can do independent work. Delivery waits for your answer. |
-| `use_first` | After 30 seconds the host can assume the first option. Starting a free-text answer in the TUI can extend the deadline once by 30 seconds. |
-| `skip` | The task can finish with the question open. There is no deadline or automatic choice. |
+| Required | The Agent can do independent work. Delivery waits for your answer. |
+| Optional | The task can finish without an answer. You can still reply later. |
 
 A required reply received during generation reaches the Harness before delivery. It can answer without another model request. If you withdraw a follow-up before admission, the original wait remains. Waiting uses no model slot.
 
-An optional answer keeps the original question and Turn ID. It can wake an eligible idle Agent, but cannot replace or duplicate a result owed to a delegator. Reopening restores outstanding questions. The server restores eligible timers when it reconnects.
+An optional answer keeps the original question and Turn ID. It can wake an eligible idle Agent, but cannot replace or duplicate a result owed to a delegator. Reopening restores outstanding questions.
 
 ## Output and cleanup
 

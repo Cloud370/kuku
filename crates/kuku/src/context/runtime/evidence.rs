@@ -950,9 +950,9 @@ fn repeated_request_reductions_keep_the_original_cursors_and_capture_ids() {
 
 #[test]
 fn automatic_deliveries_share_the_tool_budget_and_keep_their_sources() {
+    use crate::OutputReference;
     use crate::conversation::address::ConversationAddress;
     use crate::event::EventStore;
-    use crate::{IfUnanswered, OutputReference};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.jsonl");
@@ -968,7 +968,7 @@ fn automatic_deliveries_share_the_tool_budget_and_keep_their_sources() {
             request: "q".into(),
             turn: 1,
             question: "Which file?".into(),
-            if_unanswered: IfUnanswered::Wait,
+            required: true,
         },
         InputSource::Delegation {
             agent: "parent".into(),

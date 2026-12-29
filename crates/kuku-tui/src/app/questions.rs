@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::time::Instant;
 
-use kuku_client::{AgentStatus, IfUnanswered, QuestionRequest, Snapshot, Target};
+use kuku_client::{AgentStatus, QuestionRequest, Snapshot, Target};
 
 use super::{Address, App, Modal};
 use crate::menu::{Prompt, PromptKind};
@@ -15,17 +14,12 @@ pub(crate) struct Questions {
     // The receipt or stream may win the race against an older HTTP snapshot.
     // Another question from the same Agent can still be answered meanwhile.
     settled: HashMap<(String, String), u64>,
-    pub(super) countdown_at: Option<Instant>,
 }
 
 impl Questions {
     pub(super) fn confirm(&mut self, snapshot: &Snapshot) {
         self.settled
             .retain(|(session, _), id| session != &snapshot.session_id || *id > snapshot.cursor);
-    }
-
-    pub(crate) fn schedule_countdown(&mut self, next: Option<Instant>) {
-        self.countdown_at = next;
     }
 }
 
@@ -48,34 +42,6 @@ fn snapshot_questions(snapshot: &Snapshot) -> impl Iterator<Item = &QuestionRequ
 }
 
 impl App {
-    pub(super) fn question_defaulted(&mut self, address: &Address, id: &str) {
-        let target = self.target(address);
-        let active = match &mut self.modal {
-            Some(Modal::Prompt(prompt)) => Some(prompt.as_mut()),
-            _ => None,
-        };
-        for prompt in self
-            .questions
-            .drafts
-            .get_mut(&(target.clone(), id.to_owned()))
-            .map(Box::as_mut)
-            .into_iter()
-            .chain(active)
-        {
-            if let PromptKind::Question {
-                request,
-                target: owner,
-                defaulted,
-                ..
-            } = &mut prompt.kind
-                && *owner == target
-                && request.id == id
-            {
-                *defaulted = true;
-            }
-        }
-    }
-
     pub(super) fn close_questions(
         &mut self,
         address: &Address,
@@ -132,15 +98,10 @@ impl App {
         }
     }
 
-    // Requested defaults have a short response window. Optional questions
-    // and retained drafts never stand in the way of a new required choice.
+    // Keep required questions ahead of optional ones and closed drafts.
     pub(crate) fn question_list(&self) -> Vec<&QuestionRequest> {
         let mut list: Vec<_> = self.open_questions().collect();
-        list.sort_by_key(|request| match request.if_unanswered {
-            IfUnanswered::UseFirst => (0, request.deadline_ms),
-            IfUnanswered::Wait => (1, None),
-            IfUnanswered::Skip => (2, None),
-        });
+        list.sort_by_key(|request| !request.required);
         let open = list.len();
         for prompt in self
             .questions

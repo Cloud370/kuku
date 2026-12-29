@@ -368,7 +368,9 @@ pub struct RuntimeLimits {
     pub workspace_io: WorkspaceIoLimits,
     /// Maximum agents retained by this session.
     pub max_agents: usize,
-    /// Maximum queued submissions per Agent, excluding a matching answer and runtime outcomes.
+    /// Per-Agent limit applied separately to queued submissions, open required questions
+    /// and open optional questions. Question replies and other runtime outcomes
+    /// do not consume submission slots.
     pub max_pending_inputs: usize,
     /// Maximum UTF-8 bytes in one input.
     pub max_input_bytes: usize,
@@ -628,17 +630,8 @@ pub enum InputSource {
     User,
     /// A user's answer to a specific question, possibly from an earlier Turn.
     QuestionReply {
-        /// Original delivery policy. Optional feedback cannot block a completed task.
-        if_unanswered: IfUnanswered,
-        /// Stable identity of the question.
-        request: String,
-        /// Turn that asked the question.
-        turn: u64,
-        /// Original wording, retained across context compaction.
-        question: String,
-    },
-    /// The runtime's first-option assumption after the response window elapsed.
-    QuestionDefault {
+        /// Whether the original task required this answer before delivery.
+        required: bool,
         /// Stable identity of the question.
         request: String,
         /// Turn that asked the question.
@@ -684,13 +677,9 @@ impl InputSource {
     }
 
     pub(super) fn is_outcome(&self) -> bool {
-        self.is_question_resolution() || matches!(self, Self::Job(_) | Self::Result { .. })
-    }
-
-    pub(super) fn is_question_resolution(&self) -> bool {
         matches!(
             self,
-            Self::QuestionReply { .. } | Self::QuestionDefault { .. }
+            Self::QuestionReply { .. } | Self::Job(_) | Self::Result { .. }
         )
     }
 
@@ -704,8 +693,7 @@ impl InputSource {
             | Self::Host(_)
             | Self::External(_)
             | Self::Job(_)
-            | Self::QuestionReply { .. }
-            | Self::QuestionDefault { .. } => None,
+            | Self::QuestionReply { .. } => None,
         }
     }
 }
@@ -1255,9 +1243,9 @@ pub struct AgentView {
     pub agents: Vec<AgentSnapshot>,
     /// Latest committed event covered by this view.
     pub cursor: u64,
-    /// Selected agent's retractable deliveries in receipt order.
+    /// Selected agent's queued deliveries in receipt order, including question replies.
     pub pending_inputs: Vec<PendingInput>,
-    /// Queued Agent messages, question resolutions, matching delegation results and Job completions.
+    /// Queued Agent messages, question replies, matching delegation results and Job completions.
     /// Includes at most one receipt per Agent across this Session.
     /// Offline views use the default input byte limit and have no external Harness bindings.
     pub pending_wakes: Vec<Receipt>,
@@ -1291,18 +1279,6 @@ impl AgentView {
     }
 }
 
-/// What happens when the user has not yet answered a question.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IfUnanswered {
-    /// The task cannot finish until the user decides.
-    Wait,
-    /// The host may commit the first option as an assumption after the deadline.
-    UseFirst,
-    /// The task can finish immediately and the user may answer later.
-    Skip,
-}
-
 /// A durable question addressed to the user, independent of the agent's current activity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionRequest {
@@ -1318,10 +1294,7 @@ pub struct QuestionRequest {
     pub text: String,
     /// One to four choices, recommended choice first. Free-form replies remain valid.
     pub options: Vec<String>,
-    /// Whether this choice is needed to complete the task.
-    pub if_unanswered: IfUnanswered,
-    /// Earliest Unix timestamp in milliseconds for committing a first-option assumption.
-    pub deadline_ms: Option<u64>,
-    /// Whether typing has already extended the deadline by 30 seconds.
-    pub extended: bool,
+    /// Whether delivery requires an answer. Independent work can continue while
+    /// waiting, and optional questions remain open after delivery.
+    pub required: bool,
 }

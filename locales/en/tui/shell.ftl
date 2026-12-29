@@ -34,7 +34,6 @@ shell-connecting = Reconnecting to kuku service
 shell-remote = Remote
 shell-local = Local
 shell-answer = Answer
-shell-assumption = Assumption
 shell-standard = Standard
 shell-tools = Using tools
 shell-file-content = Preparing file contents

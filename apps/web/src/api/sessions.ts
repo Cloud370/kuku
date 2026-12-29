@@ -30,9 +30,8 @@ export type InputSource =
   | { kind: "user" }
   | {
       kind: "question_reply";
-      identity: { request: string; turn: number; question: string; if_unanswered: QuestionRequest["if_unanswered"] };
+      identity: { request: string; turn: number; question: string; required: boolean };
     }
-  | { kind: "question_default"; identity: { request: string; turn: number; question: string } }
   | { kind: "host" | "external" | "agent" | "job"; identity: string }
   | { kind: "delegation"; identity: { agent: string; request: string } }
   | {
@@ -50,8 +49,6 @@ export function inputLabel(source: InputSource): string {
       return "You";
     case "question_reply":
       return `Answer · ${source.identity.request}`;
-    case "question_default":
-      return `Assumption · ${source.identity.request}`;
     case "host":
       return `Host ${source.identity}`;
     case "external":
@@ -72,7 +69,6 @@ export type SendTiming = "steer" | "next_turn";
 export type Command =
   | { type: "send"; text: string; timing: SendTiming; create?: AgentConfig }
   | { type: "create_agent" | "configure"; config: AgentConfig }
-  | { type: "extend_question"; request_id: string }
   | { type: "reply_question"; request_id: string; text: string }
   | { type: "reply_permission"; request_id: string; allow: boolean }
   | { type: "withdraw"; input_command_id: string }
@@ -109,9 +105,7 @@ export interface QuestionRequest {
   turn: number;
   tool_call_id: string;
   options: string[];
-  if_unanswered: "wait" | "use_first" | "skip";
-  deadline_ms: number | null;
-  extended: boolean;
+  required: boolean;
   text: string;
 }
 
@@ -225,7 +219,7 @@ export type Entry = EntryBase &
     | ToolCall
     | ToolResult
     | { type: "question" | "permission"; text?: string | null }
-    | { type: "question_reply" | "question_defaulted"; request_id: string; question_text: string; text: string }
+    | { type: "question_reply"; request_id: string; question_text: string; text: string }
     | { type: "permission_reply"; request_id: string; allow: boolean }
     | {
         type: "status";

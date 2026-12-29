@@ -228,13 +228,10 @@ If the response was lost, check `reply_permission_receipt` first. Repeating a sa
 | `read_output(output_id, &OutputRead)` | Read a byte range or continue at the previous page’s `next_offset` |
 | `pending_approvals()` / `reply_permission(command_id, address, request_id, allow)` | Inspect pending approvals or reply to one prepared action |
 | `reply_question(command_id, address, request_id, text)` | Exact question reply delivered as correlated input |
-| `question_deadlines()` | Read host timers as (Agent address, request ID, Unix deadline in milliseconds) |
-| `extend_question(command_id, address, request_id, now_ms)` | Extend a pending timed question once before its deadline |
-| `expire_question(address, request_id, now_ms)` | Commit a due first-option assumption. Early or stale callbacks return `false` |
 | `active_execution_groups()` | Read the Agent addresses in each delegation tree with a running worker. A task queued behind unrelated work does not join that work’s group. |
 | `advance_needs_capacity(address)` | Check whether explicit advancement may start a worker. This hint does not authorize an operation. |
 | `input_retry_needs_capacity(&receipt)` | After verifying the original input, check whether resending it may wake the Agent. If `false`, the Host can return the receipt directly. |
-| `pending_wakes()` | Find eligible replies, timeout decisions, delegation results and Job completions. Returns at most one `Receipt` per Agent. |
+| `pending_wakes()` | Find Agent messages, question replies, matching delegation results and Job completions that can wake an Agent. Returns at most one `Receipt` per Agent. |
 | `wake_input(&receipt)` | Recheck the queued delivery and activate its Agent. Returns `false` if the receipt is stale or the Agent cannot run |
 | `manage_memory(command_id, address, action).await` | Submit a `kuku::memory::MemoryAction` and receive a durable receipt |
 | `cancel(address).await` / `close().await` | Await owned cleanup and durable settlement |
@@ -247,7 +244,7 @@ Read the conversation title from `AgentSnapshot.title`. Supply a nonblank single
 
 `AgentSnapshot.assignment_task` previews the active delegation until it ends. Later inputs can change `admitted_task` or `queued_task` independently. Use the address and the matching request or execution ID for control actions.
 
-Use `AgentSnapshot.questions` to find open requests. An embedded host schedules [question timers](../how-it-works/sessions.md#waiting-and-replies), including after reopen. Read deadlines again after extensions and pass Unix milliseconds from the host clock. A reply uses the original Agent and request ID.
+Use `AgentSnapshot.questions` to find open requests. Check `required` to see [whether the task needs an answer](../how-it-works/sessions.md#waiting-and-replies). Reply using the original Agent and request ID. Each Agent has separate allowances for required questions, optional questions and queued submissions. Each allowance is `RuntimeLimits.max_pending_inputs`.
 
 A process can exit after a reply arrives but before the Agent resumes. After opening the Session, inspect `AgentView.pending_wakes` or call `pending_wakes()`. Reserve capacity and call `wake_input(&receipt)` for each ready Agent. This rechecks the receipt, wait and permissions. It cannot start a stopped or interrupted Agent, bypass Job review or deliver an input twice.
 
@@ -261,7 +258,7 @@ When you supply an `AgentConfig.workspace`, kuku resolves it to an absolute path
 
 `AgentConfig` can also set a preset, reasoning effort, service tier, output tokens, instructions, working directory, and Skill options. `AgentConfig.tools` overrides the preset's tool selection. The resolved preset instructions, model pair, and tools are stored when creating or configuring the Agent. Later file edits take effect when the preset is applied again. [Session lifecycle and receipts](../how-it-works/sessions.md)
 
-`Input::new` defaults to `InputSource::User`. Set `Input.source` to `Host(name)`, `External(name)` or `Agent(address)` for host input, an external event or an ordinary Agent message. The runtime reserves `Job`, `Delegation`, `Result`, `QuestionReply` and `QuestionDefault` for its own deliveries. Hosts can create an Agent separately, send with `Activation::Enqueue` and choose when to advance it. [Input sources](events.md#input-sources) · [Delegated work](../how-it-works/sessions.md#delegated-work)
+`Input::new` defaults to `InputSource::User`. Set `Input.source` to `Host(name)`, `External(name)` or `Agent(address)` for host input, an external event or an ordinary Agent message. The runtime reserves `Job`, `Delegation`, `Result` and `QuestionReply` for its own deliveries. Hosts can create an Agent separately, send with `Activation::Enqueue` and choose when to advance it. [Input sources](events.md#input-sources) · [Delegated work](../how-it-works/sessions.md#delegated-work)
 
 `Input.timing` distinguishes `InputTiming::NextStep`, the default, from `InputTiming::NextTurn`. `AgentSnapshot.execution_id` identifies the current execution. `Observation::Live` carries its source Agent, execution identity, Turn and latest committed cursor when the update was published. Use `agent_view` to start observation at the cursor that matches the selected Agent state.
 

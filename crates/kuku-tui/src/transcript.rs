@@ -674,9 +674,7 @@ impl Record {
                 .details
                 .get("request")
                 .and_then(|request| request["id"].as_str()),
-            HistoryKind::QuestionReply | HistoryKind::QuestionDefaulted => {
-                entry.details.get("request_id").and_then(Value::as_str)
-            }
+            HistoryKind::QuestionReply => entry.details.get("request_id").and_then(Value::as_str),
             _ => None,
         }
         .map(str::to_owned);
@@ -717,7 +715,6 @@ impl Record {
             HistoryKind::Question => Body::Notice(NoticeKind::Question, text, WARNING),
             HistoryKind::Permission => Body::Notice(NoticeKind::Permission, text, WARNING),
             HistoryKind::QuestionReply => Body::Notice(NoticeKind::Answer, text, ACCENT),
-            HistoryKind::QuestionDefaulted => Body::Notice(NoticeKind::Assumed, text, WARNING),
             HistoryKind::PermissionReply => {
                 let allowed = entry.details.get("allow").and_then(Value::as_bool);
                 Body::Notice(NoticeKind::Decision(allowed), String::new(), ACCENT)
@@ -1048,15 +1045,15 @@ impl Record {
                     message::render_execution_interruption(text, WARNING, width)
                 }
                 Body::Notice(NoticeKind::Question, text, _) => {
-                    let (state, color) = match question_link {
-                        QuestionLink::Answered => (ui().history_resolved(), ACCENT),
-                        QuestionLink::Defaulted => (ui().history_applied(), WARNING),
-                        _ => (ui().history_question(), WARNING),
+                    let (state, color) = if question_link == QuestionLink::Answered {
+                        (ui().history_resolved(), ACCENT)
+                    } else {
+                        (ui().history_question(), WARNING)
                     };
                     message::render_question(state, self.owner.as_deref(), text, color, width, None)
                 }
-                Body::Notice(kind @ (NoticeKind::Assumed | NoticeKind::Answer), text, color) => {
-                    let state = kind.title();
+                Body::Notice(NoticeKind::Answer, text, color) => {
+                    let state = ui().history_answered();
                     let title = self.turn_number.map_or_else(
                         || state.to_owned(),
                         |turn| format!("{state} · {}", ui().shell_turn(turn)),
@@ -1186,7 +1183,6 @@ enum QuestionLink {
     Recorded,
     Detached,
     Answered,
-    Defaulted,
 }
 
 fn body_inset(width: usize) -> u16 {

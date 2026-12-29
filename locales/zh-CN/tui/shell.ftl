@@ -34,7 +34,6 @@ shell-connecting = 正在重新连接 kuku 服务
 shell-remote = 远程
 shell-local = 本地
 shell-answer = 答复
-shell-assumption = 假设
 shell-standard = 标准
 shell-tools = 使用工具
 shell-file-content = 正在准备文件内容

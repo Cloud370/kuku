@@ -237,10 +237,10 @@ impl RunRenderer {
                     "pending question {} for {} ({}): {}",
                     request.id,
                     request.agent,
-                    match request.if_unanswered {
-                        kuku_client::IfUnanswered::Wait => "waiting for your decision",
-                        kuku_client::IfUnanswered::UseFirst => "first option after timeout",
-                        kuku_client::IfUnanswered::Skip => "optional",
+                    if request.required {
+                        "waiting for your decision"
+                    } else {
+                        "optional"
                     },
                     request.text
                 );
@@ -354,7 +354,6 @@ pub(super) fn tool_record(entry: &HistoryEntry) -> Option<OutputLine> {
         | HistoryKind::Question
         | HistoryKind::Permission
         | HistoryKind::QuestionReply
-        | HistoryKind::QuestionDefaulted
         | HistoryKind::PermissionReply
         | HistoryKind::Error
         | HistoryKind::Status

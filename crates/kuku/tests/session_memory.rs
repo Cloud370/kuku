@@ -1183,48 +1183,36 @@ async fn only_the_users_answer_can_turn_quoted_material_into_a_preference() {
         assert!(settled(&session, "main").await.updates.is_empty());
     }
 
-    for (id, human) in [("assumption", false), ("answer", true)] {
-        let call = f
-            .turn(&session, id, "Choose the benchmark reporting format.")
-            .await;
-        call.tool(
-            id,
+    f.turn(&session, "format", "Choose the benchmark reporting format.")
+        .await
+        .tool(
+            "ask",
             "ask_user",
             json!({
                 "question":"Which reporting convention should we follow?",
-                "options":[MEDIAN, "No preference."], "if_unanswered":"use_first"
+                "options":[MEDIAN, "No preference."], "required":false
             }),
         );
-        f.next().await.text("Waiting.");
-        let waiting = session.wait_for_agent("main").await.unwrap();
-        let question = &waiting.questions[0];
-        if human {
-            session
-                .reply_question("reply", "main", &question.id, MEDIAN)
-                .unwrap();
-        } else {
-            assert!(
-                session
-                    .expire_question("main", &question.id, u64::MAX)
-                    .unwrap()
-            );
-        }
-        let write = format!("save-{id}");
-        f.next().await.save(&write, MEDIAN);
-        let expected = if human { "saved" } else { "error" };
-        f.result(&session, &write, expected).await.text("Done.");
-        let snapshot = settled(&session, "main").await;
-        assert_eq!(f.project_path().exists(), human);
-        if human {
-            assert_eq!(snapshot.updates.len(), 1);
-            let event = snapshot.updates[0].change.origin.event;
-            assert!(session.events(0, 256).unwrap().iter().any(|e| e.id == event
-                && matches!(&e.payload, EventPayload::MessageUser {
-                    source: InputSource::QuestionReply { request, .. }, ..
-                } if request == &question.id)));
-        } else {
-            assert!(snapshot.updates.is_empty());
-        }
-    }
+    f.next().await.save("unanswered", MEDIAN);
+    f.result(&session, "unanswered", "error")
+        .await
+        .text("No preference recorded.");
+    assert!(settled(&session, "main").await.updates.is_empty());
+    assert!(!f.project_path().exists());
+
+    let question = session.agent("main").unwrap().questions.pop().unwrap();
+    session
+        .reply_question("reply", "main", &question.id, MEDIAN)
+        .unwrap();
+    f.next().await.save("confirmed", MEDIAN);
+    f.result(&session, "confirmed", "saved").await.text("Done.");
+    let snapshot = settled(&session, "main").await;
+    assert!(f.project_path().exists());
+    assert_eq!(snapshot.updates.len(), 1);
+    let event = snapshot.updates[0].change.origin.event;
+    assert!(session.events(0, 256).unwrap().iter().any(|e| e.id == event
+        && matches!(&e.payload, EventPayload::MessageUser {
+            source: InputSource::QuestionReply { request, turn, required: false, .. }, text, ..
+        } if request == &question.id && *turn == question.turn && text == MEDIAN)));
     session.close().await.unwrap();
 }

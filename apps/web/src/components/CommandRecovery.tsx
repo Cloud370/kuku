@@ -12,9 +12,6 @@ function describe(intent: Intent) {
   const command = intent.command;
   switch (command.type) {
     case "send":
-      return command.text;
-    case "extend_question":
-      return "Extend the response window";
     case "reply_question":
       return command.text;
     case "reply_permission":
@@ -87,9 +84,12 @@ export function CommandRecovery() {
   return (
     <div className="max-h-44 overflow-auto shrink-0 border-b border-[var(--color-border)] bg-[var(--color-surface-raised)]">
       {error && (
-        <p role="alert" className="px-4 py-2 text-xs text-red-400">
+        <div role="alert" className="flex items-center justify-between px-4 py-2 text-xs text-red-400">
           {error}
-        </p>
+          <Button variant="ghost" size="sm" onClick={() => { setError(undefined); }}>
+            Dismiss
+          </Button>
+        </div>
       )}
       {pending.map(({ intent, status, message }) => (
         <div
@@ -120,7 +120,10 @@ export function CommandRecovery() {
                 variant="secondary"
                 size="sm"
                 onClick={() => {
-                  void retry(intent.commandId);
+                  setError(undefined);
+                  void retry(intent.commandId).catch((error: unknown) => {
+                    setError(errorMessage(error));
+                  });
                 }}
               >
                 Resend original

@@ -552,7 +552,7 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
             tool_round(request) == 0
         });
         then.status(200).body(kuku::test_support::anthropic_sse_response(json!({
-            "id":"ask","type":"message","role":"assistant","content":[{"type":"tool_use","id":"ask-color","name":"ask_user","input":{"question":"Which color?","options":["red","blue"],"if_unanswered":"wait"}}],
+            "id":"ask","type":"message","role":"assistant","content":[{"type":"tool_use","id":"ask-color","name":"ask_user","input":{"question":"Which color?","options":["red","blue"],"required":true}}],
             "stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":6}
         })));
     });
@@ -592,6 +592,13 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     assert_eq!("waiting", waiting["event"]);
     let session_id = waiting["session_id"].as_str().unwrap();
     let request_id = waiting["questions"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        waiting["questions"],
+        json!([{
+            "id":request_id, "agent":"main", "turn":waiting["turns"], "tool_call_id":"ask-color",
+            "text":"Which color?", "options":["red","blue"], "required":true
+        }])
+    );
     let duplicate = result(&invoke(
         workspace.path(),
         home.path(),
@@ -620,7 +627,7 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
         ),
         3,
     );
-    assert_eq!(request_id, interrupted["questions"][0]["id"]);
+    assert_eq!(waiting["questions"], interrupted["questions"]);
     assert_eq!(waiting["turns"], interrupted["turns"]);
     assert!(interrupted["receipt"]["command_id"].is_string());
     independent.assert_hits(1);
@@ -655,7 +662,7 @@ async fn optional_question_does_not_set_a_waiting_exit_status() {
         0,
         json!([{
             "type":"tool_use","id":"ask","name":"ask_user",
-            "input":{"question":"Language next time?", "options":["en","fr"], "if_unanswered":"skip"}
+            "input":{"question":"Language next time?", "options":["en","fr"], "required":false}
         }]),
         "tool_use",
     );
@@ -668,15 +675,27 @@ async fn optional_question_does_not_set_a_waiting_exit_status() {
     let workspace = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let config = config_file(home.path(), mock.port(), mock.port());
-    let delivered = result(&invoke(
+    let output = invoke(
         workspace.path(),
         home.path(),
         &config,
-        &["--json", "report the build"],
-    ));
+        &["--stream-json", "report the build"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let records = json_lines(&output);
+    let delivered = records.last().unwrap();
     assert_eq!("completed", delivered["event"]);
     assert_eq!("Build 132.", delivered["response"]);
-    assert_eq!("skip", delivered["questions"][0]["if_unanswered"]);
+    let question = &delivered["questions"][0];
+    assert_eq!(false, question["required"]);
+    let result = records.iter().find(|r| r["type"] == "tool_result").unwrap();
+    let receipt: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["id"], question["id"]);
+    assert_eq!(receipt["status"], "pending");
+    assert_eq!(receipt["required"], false);
+    let mut structured = question.clone();
+    structured["status"] = json!("pending");
+    assert_eq!(result["structured"], structured);
     stop_managed(home.path()).await;
 }
 
@@ -703,7 +722,7 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
         &secondary,
         0,
         json!([{
-            "type":"tool_use","id":"ask","name":"ask_user","input":{"question":"Which color?","options":["red","blue"],"if_unanswered":"wait"}
+            "type":"tool_use","id":"ask","name":"ask_user","input":{"question":"Which color?","options":["red","blue"],"required":true}
         }]),
         "tool_use",
     );
@@ -727,6 +746,7 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
     );
     assert_eq!("waiting", waiting["event"]);
     assert_eq!("worker", waiting["questions"][0]["agent"]);
+    assert_eq!(true, waiting["questions"][0]["required"]);
     assert_eq!("Which color?", waiting["questions"][0]["text"]);
     // Answer the worker directly. The original CLI has exited, so only the
     // runtime can resume the parent and finish the delegated task.

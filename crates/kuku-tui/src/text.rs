@@ -52,7 +52,6 @@ pub(crate) fn input_heading(
     let (agent, kind, state, request) = match source {
         InputSource::User => return Line::raw(user.to_owned()),
         InputSource::QuestionReply { .. } => return Line::raw(t.shell_answer()),
-        InputSource::QuestionDefault { .. } => return Line::raw(t.shell_assumption()),
         InputSource::Host(name) => return Line::raw(format!("Host {}", single_line(name))),
         InputSource::External(name) => return Line::raw(t.history_external(single_line(name))),
         InputSource::Job(id) => return Line::raw(format!("Job {}", single_line(id))),

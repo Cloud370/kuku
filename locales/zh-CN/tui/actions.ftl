@@ -67,7 +67,6 @@ actions-next-turn = 下一轮
 actions-rewind = 回退对话
 actions-settings = 更改设置
 actions-limit = 更改上下文输入上限
-actions-extend = 延长答复时间
 actions-answer = 回答问题
 actions-approve = 处理授权
 actions-unqueue = 将输入移出队列

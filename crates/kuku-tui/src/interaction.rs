@@ -923,7 +923,6 @@ fn pending_label(item: &PendingItem) -> String {
         }
         Action::Configure { .. } => ui().actions_settings().to_owned(),
         Action::SetContextLimit { .. } => ui().actions_limit().to_owned(),
-        Action::ExtendQuestion { .. } => ui().actions_extend().to_owned(),
         Action::ReplyQuestion { .. } => ui().actions_answer().to_owned(),
         Action::ReplyPermission { .. } => ui().actions_approve().to_owned(),
         Action::Withdraw { .. } => ui().actions_unqueue().to_owned(),

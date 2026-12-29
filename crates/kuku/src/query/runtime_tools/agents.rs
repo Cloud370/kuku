@@ -381,11 +381,7 @@ fn add_state(item: &mut Value, agent: &AgentSnapshot) {
     if agent.permission.is_some() {
         item["needs_approval"] = true.into();
     }
-    if agent
-        .questions
-        .iter()
-        .any(|q| q.if_unanswered != crate::IfUnanswered::Skip)
-    {
+    if agent.questions.iter().any(|q| q.required) {
         item["needs_reply"] = true.into();
     }
     if let Some(error) = &agent.last_error {

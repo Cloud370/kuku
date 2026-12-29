@@ -619,9 +619,9 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
                 "properties":{
                     "question":{"type":"string","minLength":1},
                     "options":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":4},
-                    "if_unanswered":{"type":"string","enum":["wait","use_first","skip"]}
+                    "required":{"type":"boolean","description":"Does this task need the answer before delivery?"}
                 },
-                "required":["question","options","if_unanswered"],
+                "required":["question","options","required"],
                 "additionalProperties":false
             }),
         ),
@@ -652,7 +652,7 @@ fn prepare_question(pending: &TurnState, call: &ToolCall) -> Result<(AskUser, St
     };
     let guidance = renderer.render(
         "runtime/question-pending.md",
-        minijinja::context! { optional => args.if_unanswered == crate::IfUnanswered::Skip },
+        minijinja::context! { optional => !args.required },
     )?;
     Ok((args, guidance))
 }

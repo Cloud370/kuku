@@ -1,23 +1,19 @@
-//! Question resolution and queued results that can activate an Agent.
-//! The host owns timers. Resolution, extension and cancellation share the Session writer.
+//! User questions, replies and queued results that can activate an Agent.
 
 use super::record::{AgentState, InputWait, Record, State};
 use super::{
-    Activation, AgentStatus, IfUnanswered, Input, InputSource, JobStatus, QuestionRequest, Receipt,
+    Activation, AgentStatus, Input, InputSource, JobStatus, QuestionRequest, Receipt,
     RuntimeLimits, Session, SessionOptions, ensure_open,
 };
 use crate::tool::ToolResultEnvelope;
 use crate::{Error, Result};
-
-const WINDOW_MS: u64 = 30_000;
-pub(super) const DEFAULT_PREFIX: &str = "question-default:";
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AskUser {
     question: String,
     options: Vec<String>,
-    pub(crate) if_unanswered: IfUnanswered,
+    pub(crate) required: bool,
 }
 
 pub(crate) enum TextBoundary {
@@ -26,20 +22,13 @@ pub(crate) enum TextBoundary {
 }
 
 impl AgentState {
-    fn question(&self, id: &str) -> Option<&QuestionRequest> {
-        self.snapshot
-            .questions
-            .iter()
-            .find(|question| question.id == id)
-    }
-
     // A retry can admit the same work into a new Turn. The question keeps
     // its original identity both when pausing and when presenting the wait.
     pub(super) fn required_question(&self) -> Option<&QuestionRequest> {
         self.snapshot
             .questions
             .iter()
-            .find(|question| question.if_unanswered != IfUnanswered::Skip)
+            .find(|question| question.required)
     }
 
     // The delivery that requests activation must itself satisfy the current wait.
@@ -75,7 +64,7 @@ impl AgentState {
                 return None;
             }
             let ready = match &input.source {
-                InputSource::Agent(_) => true,
+                InputSource::Agent(_) | InputSource::QuestionReply { .. } => true,
                 InputSource::Result { agent, request, .. } => {
                     // Question waits allow independent work. The reply must
                     // still belong to an outstanding request of this Turn.
@@ -85,7 +74,10 @@ impl AgentState {
                     job.finished_at == Some(entry.receipt.event_id)
                         && job.status != JobStatus::Interrupted
                 }),
-                source => source.is_question_resolution(),
+                InputSource::User
+                | InputSource::Host(_)
+                | InputSource::External(_)
+                | InputSource::Delegation { .. } => false,
             };
             ready.then_some(&entry.receipt)
         })
@@ -117,8 +109,7 @@ impl State {
 impl QuestionRequest {
     pub(super) fn tool_result(&self, guidance: &str) -> Result<ToolResultEnvelope> {
         let receipt = serde_json::json!({
-            "id": self.id, "status": "pending", "if_unanswered": self.if_unanswered,
-            "deadline_ms": self.deadline_ms, "guidance": guidance,
+            "id": self.id, "status": "pending", "required": self.required, "guidance": guidance,
         });
         let mut structured = serde_json::to_value(self)?;
         structured["status"] = "pending".into();
@@ -143,7 +134,7 @@ impl Session {
         let AskUser {
             question,
             options,
-            if_unanswered,
+            required,
         } = args;
         let limits = &self.inner.options.limits;
         if question.trim().is_empty()
@@ -161,12 +152,11 @@ impl Session {
         let agent = self.executing_turn(&state, address, execution, turn)?;
         // Optional questions from previous assignments must never exhaust the
         // slots for choices that block the current task.
-        let optional = if_unanswered == IfUnanswered::Skip;
         if agent
             .snapshot
             .questions
             .iter()
-            .filter(|q| (q.if_unanswered == IfUnanswered::Skip) == optional)
+            .filter(|q| q.required == required)
             .count()
             >= limits.max_pending_inputs
         {
@@ -174,17 +164,6 @@ impl Session {
                 "too many outstanding questions".into(),
             ));
         }
-        let deadline_ms = (if_unanswered == IfUnanswered::UseFirst)
-            .then(|| {
-                let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-                u64::try_from(now)
-                    .ok()
-                    .and_then(|ms| ms.checked_add(WINDOW_MS))
-                    .ok_or_else(|| {
-                        Error::InvalidArgument("invalid system time for ask_user".into())
-                    })
-            })
-            .transpose()?;
         let request = QuestionRequest {
             id: format!("question:{address}:{turn}:{tool_call_id}"),
             agent: address.into(),
@@ -192,9 +171,7 @@ impl Session {
             tool_call_id: tool_call_id.into(),
             text: question,
             options,
-            if_unanswered,
-            deadline_ms,
-            extended: false,
+            required,
         };
         let result = request.tool_result(guidance)?;
         self.commit(
@@ -223,11 +200,7 @@ impl Session {
         if agent.inbox.iter().any(|entry| {
             matches!(
                 entry.input.source,
-                InputSource::QuestionDefault { .. }
-                    | InputSource::QuestionReply {
-                        if_unanswered: IfUnanswered::Wait | IfUnanswered::UseFirst,
-                        ..
-                    }
+                InputSource::QuestionReply { required: true, .. }
             )
         }) || agent.required_question().is_some()
         {
@@ -238,7 +211,7 @@ impl Session {
         Ok(TextBoundary::Finish)
     }
 
-    /// Find queued Agent messages, question resolutions, matching delegation results
+    /// Find queued Agent messages, question replies, matching delegation results
     /// and Job completions ready for activation, including after reopen.
     /// Returns at most one per Agent.
     pub fn pending_wakes(&self) -> Vec<Receipt> {
@@ -263,106 +236,6 @@ impl Session {
         }
         self.activate_delivery(&mut state, receipt, false)?;
         Ok(state.agent(&receipt.agent)?.active_epoch.is_some())
-    }
-
-    /// Return (agent, request ID, Unix deadline in milliseconds) for host timers.
-    /// Reading deadlines never advances execution.
-    pub fn question_deadlines(&self) -> Vec<(String, String, u64)> {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .agents
-            .values()
-            .filter(|agent| {
-                !matches!(
-                    agent.snapshot.status,
-                    AgentStatus::Stopped | AgentStatus::Interrupted
-                )
-            })
-            .flat_map(|agent| agent.snapshot.questions.iter())
-            .filter_map(|q| Some((q.agent.clone(), q.id.clone(), q.deadline_ms?)))
-            .collect()
-    }
-
-    /// Extend an open first-option window once by 30 seconds. The host supplies
-    /// Unix milliseconds. Retrying the same command returns the original receipt.
-    pub fn extend_question(
-        &self,
-        command_id: &str,
-        address: &str,
-        request_id: &str,
-        now_ms: u64,
-    ) -> Result<Receipt> {
-        let command = super::controls::command(
-            command_id,
-            address,
-            &("extend_question", address, request_id),
-        )?;
-        let mut state = self.inner.state.lock().unwrap();
-        ensure_open(&state)?;
-        if let Some(receipt) = state.retry(command_id, &command.fingerprint)? {
-            return Ok(receipt);
-        }
-        let agent = state.agent(address)?;
-        let deadline_ms = agent
-            .question(request_id)
-            .filter(|q| !q.extended)
-            .and_then(|q| q.deadline_ms)
-            .filter(|deadline| now_ms < *deadline)
-            .and_then(|deadline| deadline.checked_add(WINDOW_MS))
-            .ok_or_else(|| Error::QuestionRequestNotPending(request_id.into()))?;
-        self.commit(
-            &mut state,
-            Record::QuestionExtended {
-                command,
-                address: address.into(),
-                request_id: request_id.into(),
-                deadline_ms,
-            },
-        )?;
-        Ok(state.commands[command_id].1.clone())
-    }
-
-    /// Commit the first option as a runtime assumption if its deadline has
-    /// passed. Returns false for an early, stale, or inapplicable timer.
-    /// The first committed resolution wins against a simultaneous reply.
-    pub fn expire_question(&self, address: &str, request_id: &str, now_ms: u64) -> Result<bool> {
-        let mut state = self.inner.state.lock().unwrap();
-        ensure_open(&state)?;
-        let agent = state.agent(address)?;
-        let Some(question) = agent.question(request_id).filter(|q| {
-            !matches!(
-                agent.snapshot.status,
-                AgentStatus::Stopped | AgentStatus::Interrupted
-            ) && q.deadline_ms.is_some_and(|deadline| now_ms >= deadline)
-        }) else {
-            return Ok(false);
-        };
-        let turn = question.turn;
-        let mut input = Input::new(
-            format!("{DEFAULT_PREFIX}{request_id}"),
-            address,
-            &question.options[0],
-        );
-        input.correlation = Some(request_id.into());
-        input.source = InputSource::QuestionDefault {
-            request: request_id.into(),
-            turn,
-            question: question.text.clone(),
-        };
-        let command_id = input.command_id.clone();
-        self.commit(
-            &mut state,
-            Record::QuestionDefaulted {
-                request_id: request_id.into(),
-                turn,
-                input,
-            },
-        )?;
-        let receipt = state.commands[&command_id].1.clone();
-        self.activate_delivery(&mut state, &receipt, true)?;
-        Ok(true)
     }
 
     /// Deliver a user reply once to its original agent, including an optional
@@ -402,14 +275,17 @@ impl Session {
         }
         let question = state
             .agent(address)?
-            .question(request_id)
+            .snapshot
+            .questions
+            .iter()
+            .find(|question| question.id == request_id)
             .ok_or_else(|| Error::QuestionRequestNotPending(request_id.into()))?;
         let turn = question.turn;
         let mut input = Input::new(command_id, address, text);
         input.channel = channel.map(str::to_owned);
         input.correlation = Some(request_id.into());
         input.source = InputSource::QuestionReply {
-            if_unanswered: question.if_unanswered,
+            required: question.required,
             request: request_id.into(),
             turn,
             question: question.text.clone(),
@@ -426,5 +302,53 @@ impl Session {
         let receipt = state.commands[command_id].1.clone();
         self.activate_delivery(&mut state, &receipt, true)?;
         Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_limits_isolate_submissions_and_each_question_kind() {
+        let root = tempfile::tempdir().unwrap();
+        let mut options =
+            SessionOptions::new(root.path(), root.path(), crate::config::test_config());
+        options.limits.max_pending_inputs = 1;
+        let session = Session::open(options).await.unwrap();
+        let (execution, turn) = session.begin_test_turn("main");
+        let ask = |id: &str, required| {
+            let args = AskUser {
+                question: "Which option?".into(),
+                options: vec!["First".into()],
+                required,
+            };
+            session.request_question("main", execution, turn, id, args, "")
+        };
+
+        ask("optional", false).unwrap();
+        assert!(matches!(
+            ask("extra", false),
+            Err(Error::InvalidArgument(_))
+        ));
+        ask("required", true).unwrap();
+        let questions = session.agent("main").unwrap().questions;
+        session
+            .reply_question("reply", "main", &questions[0].id, "Other")
+            .unwrap();
+        session
+            .send(Input {
+                activation: Activation::Enqueue,
+                ..Input::new("submission", "main", "More context")
+            })
+            .unwrap();
+        ask("next", false).unwrap();
+        assert!(matches!(
+            ask("another", true),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(session.agent("main").unwrap().questions[0], questions[1]);
+        assert_eq!(session.pending_inputs("main").unwrap().len(), 2);
+        session.close().await.unwrap();
     }
 }

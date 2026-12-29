@@ -305,17 +305,6 @@ pub(super) enum Record {
         address: String,
         turn: u64,
     },
-    QuestionExtended {
-        command: Command,
-        address: String,
-        request_id: String,
-        deadline_ms: u64,
-    },
-    QuestionDefaulted {
-        request_id: String,
-        turn: u64,
-        input: Input,
-    },
     QuestionReplied {
         turn: u64,
         fingerprint: String,
@@ -442,8 +431,10 @@ impl AgentState {
             && turns.end_event_id(&self.snapshot.address, turn).is_none()
             && self.accepted.iter().rev().any(|entry| {
                 entry.accepted_turn == Some(turn)
-                    && (entry.input.source.is_question_resolution()
-                        || matches!(entry.input.source, InputSource::Result { .. }))
+                    && matches!(
+                        entry.input.source,
+                        InputSource::QuestionReply { .. } | InputSource::Result { .. }
+                    )
             })
     }
 
@@ -1154,8 +1145,9 @@ impl State {
                 let mut withdrawn = Vec::new();
                 agent.inbox.retain(|entry| {
                     // A retry may be queued but not yet readmitted. Its earlier
-                    // answers are part of that task, not pending resolutions.
-                    if entry.accepted_turn.is_none() && entry.input.source.is_question_resolution()
+                    // answers are already part of that task.
+                    if entry.accepted_turn.is_none()
+                        && matches!(entry.input.source, InputSource::QuestionReply { .. })
                     {
                         withdrawn.push(entry.input.command_id.clone());
                         return false;
@@ -1375,57 +1367,22 @@ impl State {
                 agent.snapshot.status = AgentStatus::Waiting;
                 agent.waiting_for = Some(InputWait::Question);
             }
-            Record::QuestionExtended {
-                command,
-                address,
-                request_id,
-                deadline_ms,
-            } => {
-                let question = self
-                    .agent_mut(&address)?
-                    .snapshot
-                    .questions
-                    .iter_mut()
-                    .find(|q| q.id == request_id)
-                    .ok_or(Error::QuestionRequestNotPending(request_id))?;
-                question.extended = true;
-                question.deadline_ms = Some(deadline_ms);
-                self.remember_command(command, event_id, address);
-            }
             Record::QuestionReplied {
                 fingerprint,
                 request_id,
+                turn,
                 input,
-                ..
             } => {
-                self.resolve_question(event_id, ts, fingerprint, request_id, input)?;
-            }
-            Record::QuestionDefaulted {
-                request_id, input, ..
-            } => {
-                self.resolve_question(event_id, ts, String::new(), request_id, input)?;
+                let questions = &mut self.agent_mut(&input.target)?.snapshot.questions;
+                let position = questions
+                    .iter()
+                    .position(|q| q.id == request_id && q.turn == turn)
+                    .ok_or(Error::QuestionRequestNotPending(request_id))?;
+                questions.remove(position);
+                self.deliver(event_id, ts, fingerprint, input, Vec::new())?;
             }
         }
         Ok(wake)
-    }
-
-    fn resolve_question(
-        &mut self,
-        event_id: u64,
-        ts: Option<&str>,
-        fingerprint: String,
-        request_id: String,
-        input: Input,
-    ) -> Result<()> {
-        let agent = self.agent_mut(&input.target)?;
-        let position = agent
-            .snapshot
-            .questions
-            .iter()
-            .position(|q| q.id == request_id)
-            .ok_or(Error::QuestionRequestNotPending(request_id))?;
-        agent.snapshot.questions.remove(position);
-        self.deliver(event_id, ts, fingerprint, input, Vec::new())
     }
 
     pub(super) fn agent_mut(&mut self, address: &str) -> Result<&mut AgentState> {

@@ -131,10 +131,6 @@ impl RunManager {
                 text,
                 channel.as_deref(),
             ),
-            Command::ExtendQuestion { request_id } => {
-                open.session
-                    .extend_question(command_id, address, &request_id, super::now_ms())
-            }
             Command::ReplyPermission { request_id, allow } => {
                 open.session
                     .reply_permission(command_id, address, &request_id, allow)
@@ -293,7 +289,6 @@ fn activating(command: &Command, session: &Session, address: &str) -> bool {
         | Command::Configure { .. }
         | Command::SetContextLimit { .. }
         | Command::Memory { .. }
-        | Command::ExtendQuestion { .. }
         | Command::Withdraw { .. }
         | Command::ReplaceQueued { .. }
         | Command::RewindMessage { .. }

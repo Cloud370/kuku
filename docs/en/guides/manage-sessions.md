@@ -26,9 +26,9 @@ kuku run --continue "continue"
 
 Pass `--agent reviewer` to create or address another Agent in the same Session. New Agents start with independent context; reopening an existing address keeps its own context and model settings.
 
-In the terminal UI, a question appears without taking focus. Click the question or press **Tab** from the composer. If an approval is also pending, **Tab** opens approvals and **Shift+Tab** opens questions. Use **Tab** or **Shift+Tab** to switch between requests across Agents. Check the Agent and the [unanswered policy](../how-it-works/sessions.md#waiting-and-replies).
+In the terminal UI, a question appears without taking focus. Click the question or press **Tab** from the composer. If an approval is also pending, **Tab** opens approvals and **Shift+Tab** opens questions. Use **Tab** or **Shift+Tab** to switch between requests across Agents. Check who is asking and [whether an answer is required](../how-it-works/sessions.md#waiting-and-replies).
 
-With the answer field empty, click an option or use **↑/↓** to select it. You can also type your own answer. Clicking an option leaves typed text intact. Click **Reply** or press **Enter** to submit. **Esc** keeps unsent text in this client under that request, separate from the ordinary message draft. Switching questions also keeps the text. Typing can extend a timed question once. If the first option takes effect or someone else answers first, the draft cannot replace that decision. Send a separate correction if needed.
+With the answer field empty, click an option or use **↑/↓** to select it. You can also type your own answer. Clicking an option leaves typed text intact. Click **Reply** or press **Enter** to submit. **Esc** keeps unsent text in this client under that request, separate from the ordinary message draft. Switching questions also keeps the text. If another client answers first, the draft cannot replace that decision. Send a separate correction if needed.
 
 In the CLI, use the exact request ID and Agent for a question or approval.
 

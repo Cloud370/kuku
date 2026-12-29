@@ -425,7 +425,7 @@ pub(crate) struct App {
     pub(crate) background: background_jobs::Browser,
     pub(crate) palette: crate::theme::Palette,
     #[cfg(feature = "ui-lab")]
-    pub(crate) replay_time: Option<std::time::SystemTime>,
+    pub(crate) replaying: bool,
     language: language::State,
     pub(crate) active: Address,
     pub(crate) panes: HashMap<Address, Pane>,
@@ -521,7 +521,7 @@ impl App {
             language: Default::default(),
             palette: Default::default(),
             #[cfg(feature = "ui-lab")]
-            replay_time: None,
+            replaying: false,
             sidebar: Default::default(),
             background: Default::default(),
             panes: HashMap::from([(active.clone(), Pane::default())]),
@@ -749,7 +749,6 @@ impl App {
             .into_iter()
             .chain(self.alias_hint.as_ref().and_then(Notice::deadline))
             .chain(self.pane().cleanup_at)
-            .chain(self.questions.countdown_at)
             .chain(self.background.deadline)
             .chain(self.sidebar.deadline)
             .chain(self.image_countdown_deadline(Instant::now()))
@@ -777,19 +776,9 @@ impl App {
             .model_editor
             .as_mut()
             .is_some_and(|editor| editor.poll_probes());
-        let countdown = self.questions.countdown_at.is_some_and(|at| at <= now);
-        if countdown {
-            self.questions.countdown_at = None;
-        }
         let jobs = self.tick_jobs(now);
         let pulse = self.sidebar.tick(now);
-        self.tick_image_countdown(now)
-            || pulse
-            || jobs
-            || countdown
-            || expired
-            || alias_expired
-            || probes
+        self.tick_image_countdown(now) || pulse || jobs || expired || alias_expired || probes
     }
 
     pub(crate) fn update(&mut self, update: Update) {

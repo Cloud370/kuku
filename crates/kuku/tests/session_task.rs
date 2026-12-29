@@ -159,7 +159,7 @@ async fn unanswered_question_returns_waiting_without_timing_out_or_resubmitting(
     let question = json!({"tool_calls": [{
         "id": "choice", "type": "function", "function": {
             "name": "ask_user",
-            "arguments": json!({"question": "Which one?", "options": ["A", "B"], "if_unanswered": "wait"}).to_string(),
+            "arguments": json!({"question": "Which one?", "options": ["A", "B"], "required": true}).to_string(),
         },
     }]});
     let mut mocks = Vec::new();

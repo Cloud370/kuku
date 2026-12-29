@@ -61,11 +61,11 @@ async fn resuming_an_independent_approval_preserves_the_foreground_workspace_wai
 }
 
 #[tokio::test]
-async fn question_resolution_yields_explicit_wait_but_preserves_the_foreground_workspace_wait() {
+async fn question_reply_yields_explicit_wait_but_preserves_the_foreground_workspace_wait() {
     let server = MockServer::start_async().await;
-    for (route, expire) in [
-        ("/job-question-reply", false),
-        ("/job-question-default", true),
+    for (route, required) in [
+        ("/job-required-question", true),
+        ("/job-optional-question", false),
     ] {
         let mut fixture = Fixture::new(&server, route, 80);
         // The first slot must transfer to job-1 before wait_job can start.
@@ -75,7 +75,7 @@ async fn question_resolution_yields_explicit_wait_but_preserves_the_foreground_w
                 "question",
                 "ask_user",
                 json!({
-                    "question":"Which report?", "options":["first","second"], "if_unanswered":"use_first"
+                    "question":"Which report?", "options":["first","second"], "required":required
                 }),
             ),
             tool_call(CALL, "run_command", command_args(false)),
@@ -102,25 +102,16 @@ async fn question_resolution_yields_explicit_wait_but_preserves_the_foreground_w
         })
         .await;
         let question = session.agent(AGENT).unwrap().questions.pop().unwrap();
-        let source = if expire {
-            assert!(
-                session
-                    .expire_question(AGENT, &question.id, question.deadline_ms.unwrap())
-                    .unwrap()
-            );
-            "question_default"
-        } else {
-            session
-                .reply_question("answer", AGENT, &question.id, "second")
-                .unwrap();
-            "question_reply"
-        };
+        session
+            .reply_question("answer", AGENT, &question.id, "second")
+            .unwrap();
         let yielded = committed(&mut observer, |event| {
             matches!(event, EventPayload::ToolResult { tool_call_id, .. } if tool_call_id == "wait")
         }).await;
         assert!(
             matches!(&yielded.payload, EventPayload::ToolResult { structured: Some(data), .. }
-            if data["kind"] == "wait_yielded" && data["incoming_source"]["kind"] == source
+            if data["kind"] == "wait_yielded" && data["incoming_source"]["kind"] == "question_reply"
+                && data["incoming_source"]["identity"]["required"] == required
                 && data["target"]["status"] == "running"),
             "{yielded:?}"
         );

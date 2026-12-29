@@ -498,20 +498,11 @@ impl Window {
                 ))
             })
             .collect::<std::collections::HashSet<_>>();
-        let resolutions = window_records
+        let answered = window_records
             .iter()
-            .filter_map(|record| {
-                let outcome = match &record.body {
-                    Body::Notice(NoticeKind::Answer, ..) => QuestionLink::Answered,
-                    Body::Notice(NoticeKind::Assumed, ..) => QuestionLink::Defaulted,
-                    _ => return None,
-                };
-                Some((
-                    (record.owner.clone()?, record.question_id.clone()?),
-                    outcome,
-                ))
-            })
-            .collect::<std::collections::HashMap<_, _>>();
+            .filter(|record| matches!(record.body, Body::Notice(NoticeKind::Answer, ..)))
+            .filter_map(|record| record.owner.clone().zip(record.question_id.clone()))
+            .collect::<std::collections::HashSet<_>>();
         let compact_files = compact_file_rows(window_records);
         let mut spans = groups(window_records)
             .into_iter()
@@ -686,16 +677,18 @@ impl Window {
                         QuestionLink::Recorded
                     }
                     // A later assignment may have intervened since this question.
-                    (Body::Notice(NoticeKind::Answer | NoticeKind::Assumed, ..), _) if new_turn => {
-                        QuestionLink::Detached
+                    (Body::Notice(NoticeKind::Answer, ..), _) if new_turn => QuestionLink::Detached,
+                    (Body::Notice(NoticeKind::Question, ..), _)
+                        if record
+                            .owner
+                            .as_ref()
+                            .zip(record.question_id.as_ref())
+                            .is_some_and(|(owner, id)| {
+                                answered.contains(&(owner.clone(), id.clone()))
+                            }) =>
+                    {
+                        QuestionLink::Answered
                     }
-                    (Body::Notice(NoticeKind::Question, ..), _) => record
-                        .owner
-                        .as_ref()
-                        .zip(record.question_id.as_ref())
-                        .and_then(|(owner, id)| resolutions.get(&(owner.clone(), id.clone())))
-                        .copied()
-                        .unwrap_or(QuestionLink::None),
                     _ => QuestionLink::None,
                 };
                 let (key, rows, detail) = record.render(

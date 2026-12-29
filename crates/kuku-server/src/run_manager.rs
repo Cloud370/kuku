@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use kuku::permission::PermissionMode;
@@ -27,16 +27,6 @@ use crate::wire::{Command, CommandResult};
 
 const RELEASE_INTERVAL: Duration = Duration::from_millis(100);
 const CLOSED_HISTORY_LIMIT: usize = 4;
-
-fn now_ms() -> u64 {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX)
-}
 
 /// Own the Sessions and concurrent execution allowance of one HTTP service.
 #[derive(Clone)]
@@ -470,7 +460,7 @@ impl RunManager {
         result
     }
 
-    /// Reopen a Session with timed questions or queued wakes before its first snapshot.
+    /// Reopen a Session with queued wakes before its first snapshot.
     pub(crate) async fn restore_session(
         &self,
         path: &Path,
@@ -518,14 +508,9 @@ impl RunManager {
     fn monitor(&self, path: PathBuf, slot: Arc<Slot>, mut changed: watch::Receiver<()>) {
         let manager = self.clone();
         tokio::spawn(async move {
-            let mut delay = RELEASE_INTERVAL;
             let mut reserved = None;
-            let mut timer_failed = false;
+            let mut wake_failed = false;
             'monitor: loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = changed.changed() => { timer_failed = false; }
-                }
                 // Take the same lock order as shutdown. Never hold admission
                 // while waiting for capacity or releasing an idle Session.
                 let Ok(admission) = manager.admission().enter().await else {
@@ -533,81 +518,48 @@ impl RunManager {
                     break;
                 };
                 let mut open = slot.open.lock().await;
-                // The sender belongs to this opening of the Session. A close
-                // or deletion retires the timer even if the slot was reused.
-                if changed.has_changed().is_err() {
+                // The sender belongs to this opening, even if the slot is reused.
+                let Ok(rescheduled) = changed.has_changed() else {
                     manager.release_slot(&path, &slot);
                     break;
+                };
+                if rescheduled {
+                    changed.mark_unchanged();
+                    wake_failed = false;
                 }
                 let entry = open.as_mut().expect("live Session monitor");
                 let busy = entry.release_idle_permits() || entry.session.has_active_jobs();
-                let mut next_check = busy.then_some(RELEASE_INTERVAL);
-                let mut permit = reserved.take();
                 let mut needs_permit = false;
-                if !timer_failed {
+                if !wake_failed {
                     // A delivery can become ready without an HTTP command,
                     // including during another Agent's Turn or after recovery.
                     for receipt in entry.session.pending_wakes() {
-                        if !entry.capacity.reserve_wake(&receipt.agent, &mut permit) {
+                        if !entry.capacity.reserve_wake(&receipt.agent, &mut reserved) {
                             needs_permit = true;
                             continue;
                         }
                         let _operation = SessionOperation::begin(&slot.active_operation);
                         if let Err(error) = entry.session.wake_input(&receipt) {
                             tracing::warn!(%error, session = %slot.session_id, agent = %receipt.agent, "Cannot activate queued input");
-                            timer_failed = true;
+                            wake_failed = true;
                         }
-                        delay = Duration::ZERO;
-                        continue 'monitor;
-                    }
-                    let mut deadlines = entry.session.question_deadlines();
-                    deadlines.sort_by_key(|(_, _, deadline)| *deadline);
-                    let now = now_ms();
-                    for (agent, request, deadline) in deadlines {
-                        if deadline > now {
-                            let remaining = Duration::from_millis(deadline - now);
-                            next_check =
-                                Some(next_check.map_or(remaining, |delay| remaining.min(delay)));
-                            break;
-                        }
-                        if entry.session.agent(&agent).is_ok_and(|snapshot| {
-                            matches!(
-                                snapshot.status,
-                                kuku::AgentStatus::Waiting | kuku::AgentStatus::Idle
-                            ) && snapshot.permission.is_none()
-                        }) && !entry.capacity.reserve_wake(&agent, &mut permit)
-                        {
-                            // A later delegation may already own the only permit.
-                            // Let it finish before queuing for the earlier deadline.
-                            needs_permit = true;
-                            continue;
-                        }
-                        let _operation = SessionOperation::begin(&slot.active_operation);
-                        if let Err(error) = entry.session.expire_question(&agent, &request, now) {
-                            tracing::warn!(%error, session = %slot.session_id, %agent, "Cannot apply question deadline");
-                            timer_failed = true;
-                        }
-                        delay = Duration::ZERO;
+                        // Reconcile the new execution group before the next wake.
                         continue 'monitor;
                     }
                 }
+                drop(reserved.take());
                 drop(admission);
-                if needs_permit {
-                    // No Session lock while waiting. A command, close or a newly
-                    // due question can change which continuation may advance.
+                if busy || needs_permit {
+                    // Only active SDK work can change readiness without a command.
+                    // An idle Session waiting for capacity needs no periodic check.
                     drop(open);
                     tokio::select! {
-                        _ = changed.changed() => {}
-                        _ = tokio::time::sleep(next_check.unwrap_or_default()), if next_check.is_some() => {}
-                        acquired = manager.inner.permits.clone().acquire_owned() => {
-                            reserved = acquired.ok();
+                        _ = changed.changed() => wake_failed = false,
+                        _ = tokio::time::sleep(RELEASE_INTERVAL), if busy => {}
+                        permit = manager.inner.permits.clone().acquire_owned(), if needs_permit => {
+                            reserved = permit.ok();
                         }
                     }
-                    delay = Duration::ZERO;
-                    continue;
-                }
-                if let Some(next) = next_check {
-                    delay = next;
                     continue;
                 }
                 let history = entry.session.history_snapshot().ok();

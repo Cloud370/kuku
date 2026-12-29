@@ -342,7 +342,7 @@ async fn restart_defers_during_execution_and_releases_a_durable_wait() {
     call.reply(tool_response(
         "ask_user",
         "ask-name",
-        json!({"question":"Which name?","options":["Ada","Ren"],"if_unanswered":"wait"}),
+        json!({"question":"Which name?","options":["Ada","Ren"],"required":true}),
     ));
     provider
         .next()
@@ -385,6 +385,7 @@ async fn restart_defers_during_execution_and_releases_a_durable_wait() {
     let agent = reopened.agent("main").unwrap();
     assert_eq!(AgentStatus::Waiting, agent.status);
     assert_eq!("Which name?", agent.questions[0].text);
+    assert!(agent.questions[0].required);
     reopened.close().await.unwrap();
     provider.assert_idle();
 }

@@ -204,7 +204,7 @@ class ProviderToolResultTests(unittest.TestCase):
 class PendingQuestionRestartTests(unittest.TestCase):
     def test_visible_question_waits_for_settlement_before_restart(self):
         client = MagicMock()
-        question = {"id": "pending-question", "text": "Which durable answer should I use?", "if_unanswered": "wait"}
+        question = {"id": "pending-question", "text": "Which durable answer should I use?", "required": True}
         client.snapshot.side_effect = [
             {"status": "running", "questions": [question]},
             {"status": "waiting", "questions": [question]},

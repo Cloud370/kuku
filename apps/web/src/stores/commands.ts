@@ -79,12 +79,11 @@ export const useCommands = create<CommandStore>((set, get) => {
       if (
         error instanceof ApiError &&
         error.code === "reply_not_pending" &&
-        (intent.command.type === "extend_question" || intent.command.type === "reply_question")
+        intent.command.type === "reply_question"
       ) {
-        // The timer or another client already won. Keep any draft available for review.
+        // The question closed elsewhere. Keep the draft available for review.
         forget(intent.commandId);
-        if (intent.command.type === "reply_question") throw error;
-        return;
+        throw error;
       }
       return get().check(intent.commandId, errorMessage(error));
     }
