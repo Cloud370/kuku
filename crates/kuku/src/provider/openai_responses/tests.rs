@@ -58,7 +58,7 @@ fn done_after_response_terminal_preserves_the_original_outcome() {
 }
 
 #[test]
-fn failed_response_emits_rate_limit_before_usage_metadata() {
+fn failed_response_emits_usage_before_the_terminal_rate_limit() {
     let mut parser = OpenAiResponsesSseParser::new();
     let chunks = parser
         .feed(concat!(
@@ -68,7 +68,7 @@ fn failed_response_emits_rate_limit_before_usage_metadata() {
         .unwrap();
 
     assert!(matches!(
-        chunks.first(),
+        chunks.last(),
         Some(ProviderChunk::ServerError { code, .. }) if code == "rate_limit_error"
     ));
     assert!(chunks.iter().any(|chunk| matches!(

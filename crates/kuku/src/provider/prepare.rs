@@ -115,6 +115,7 @@ fn prepare(
     if let Some(account) = &config.options.subscription {
         super::subscription::apply_request_shape(account.channel(), &mut body);
     }
+    let mut tool_image_ids = Default::default();
     if let Some(media) = media {
         let wire = ImageWire::for_kind(config.kind);
         media::attach_user_images(
@@ -131,7 +132,7 @@ fn prepare(
             .then(|| request.catalog.render_chat_tool_image_continuation())
             .transpose()
             .map_err(|error| invalid_request(&error.to_string()))?;
-            media::attach_tool_images(
+            tool_image_ids = media::attach_tool_images(
                 wire,
                 &mut body,
                 images.tools,
@@ -153,12 +154,14 @@ fn prepare(
                     .is_none_or(|parts| !parts.is_empty())
         });
     }
+    let mut body = PreparedBody::from_json(body);
+    body.tool_image_count = tool_image_ids.len() as u32;
     Ok(PreparedProviderRequest {
         kind: config.kind,
         connection_name: config.connection_name.clone(),
         model: config.model.clone(),
         url,
-        body: PreparedBody::from_json(body),
+        body,
         settings: config.settings.clone(),
         correlation_id: Some(correlation_id),
         fields,
@@ -196,11 +199,11 @@ pub(crate) fn adapt_new_segment_tools(
     }
     // OpenRouter's Gemini conversion turns a root oneOf into a required "input"
     // object. Keep the properties flat; the tool handlers still enforce exactly
-    // one selector before accessing or creating any retained output.
+    // one selector for retained output and one evidence source for memory.
     for tool in tools {
         if matches!(
             tool.name.as_str(),
-            "read_output" | "search_output" | "save_value"
+            "read_output" | "search_output" | "save_value" | "update_memory"
         ) {
             if let Some(schema) = tool.input_schema.as_object_mut() {
                 schema.remove("oneOf");
@@ -813,7 +816,6 @@ metadata = { scope = "{{session_id}}", number = 7 }
             ..Default::default()
         };
         config.capabilities.profile = ProviderProfile::OpenRouter;
-        config.think_level = crate::config::ThinkLevel::High;
         let history = [CanonicalMessage::user_text("fixed input")];
         let mut request = request(&config.model, &catalog, &history);
         let correlation = correlation(&config);

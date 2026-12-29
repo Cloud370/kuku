@@ -669,6 +669,79 @@ async fn context_rejection(case: OverflowCase) {
 }
 
 #[tokio::test]
+async fn manual_compaction_auth_failure_preserves_the_last_request() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut config, path) = options(&server, workspace.path(), data.path());
+    let key = data.path().join("fixture-key");
+    std::fs::write(&key, "fixture").unwrap();
+    config.config.providers.get_mut("openai").unwrap().api_key =
+        kuku::config::ApiKey::File(key.clone());
+    config.limits.max_requests_per_open = Some(3);
+    let model = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path);
+            then.status(200)
+                .body(response(json!({"content": EARLIER_REPLY}), "stop"));
+        })
+        .await;
+    let session = Session::open(config).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    session
+        .send(Input::new("first", "main", "MAIN_OLD. ".repeat(420)))
+        .unwrap();
+    idle(&session, "main").await;
+    session
+        .send(Input::new("second", "main", "MAIN_RECENT"))
+        .unwrap();
+    idle(&session, "main").await;
+    model.assert_hits_async(2).await;
+    model.delete_async().await;
+    let before = session.agent("main").unwrap().usage;
+    assert_eq!(2, before.model_requests);
+    let summary = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .body_contains("Write a checkpoint for the same agent");
+            then.status(200)
+                .body(response(json!({"content": CHECKPOINT}), "stop"));
+        })
+        .await;
+
+    std::fs::remove_file(&key).unwrap();
+    let failed = session.compact_command("missing-key", "main").unwrap();
+    idle(&session, "main").await;
+    let after = session.agent("main").unwrap();
+    assert!(after.last_error.unwrap().contains("credentials"));
+    assert_eq!(before, after.usage);
+    summary.assert_hits_async(0).await;
+    let events = session.events(failed.event_id, 128).unwrap();
+    for kind in [
+        "runtime.compaction_started",
+        "runtime.compaction_finished",
+        "runtime.model_dispatched",
+        "runtime.model_usage",
+    ] {
+        assert!(facts(&events, kind, "main").is_empty(), "{kind}");
+    }
+
+    std::fs::write(&key, "fixture").unwrap();
+    let retry = session.compact_command("restored-key", "main").unwrap();
+    idle(&session, "main").await;
+    let done = session.agent("main").unwrap();
+    assert_eq!(None, done.last_error);
+    assert_eq!(3, done.usage.model_requests);
+    summary.assert_hits_async(1).await;
+    let events = session.events(retry.event_id, 128).unwrap();
+    let finished = facts(&events, "runtime.compaction_finished", "main");
+    assert_eq!(1, finished.len());
+    assert_eq!("completed", finished[0]["status"]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn manual_compaction_only_summarizes_the_selected_agents_completed_work() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();

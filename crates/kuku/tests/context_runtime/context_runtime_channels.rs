@@ -70,6 +70,12 @@ async fn channels_and_settings_only_change_on_the_wire_when_needed_across_journa
     let data = tempfile::tempdir().unwrap();
     let destination = tempfile::tempdir().unwrap();
     let (mut options, path) = options(&server, workspace.path(), data.path());
+    options
+        .config
+        .models
+        .get_mut(&options.config.default_model)
+        .unwrap()
+        .context_window = Some(32_768);
     let provider = options.config.providers.get_mut("openai").unwrap();
     let secret = "test-channel-private-credential";
     provider.api_key = kuku::config::ApiKey::Plaintext(secret.into());

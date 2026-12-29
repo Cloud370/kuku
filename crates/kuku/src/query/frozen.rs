@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::config::MediaAdapterSupport;
 use crate::context::assembly::assemble_segment_context;
 use crate::context::runtime::{
-    AdmittedMessage, CheckpointFileChanges, FrozenSegment, MessageOrigin, RecentDirectory,
-    RouteSelectors, budget_new_evidence,
+    AdmittedMessage, CheckpointFileChanges, ConfirmedCatalog, ContextCursor, FrozenSegment,
+    MessageOrigin, RecentDirectory, RouteSelectors, budget_new_evidence,
 };
 use crate::context::{CanonicalMessage, ContextInput, EnvironmentSource, MessageBlock};
 use crate::prompt::PromptCatalog;
@@ -36,6 +36,19 @@ use commit::commit_context;
 pub(super) struct PreparedContext {
     pub(super) request: OwnedRequestBase,
     pub(super) commit: ContextCommit,
+    measured_tool_image_tokens: u32,
+    pub(super) tool_image_tokens: u32,
+}
+
+impl PreparedContext {
+    pub(super) fn account_tool_images(&mut self, prepared: &PreparedProviderRequest) {
+        self.tool_image_tokens = prepared.body.tool_image_count * super::request::IMAGE_TOKENS;
+        self.commit.estimated_input_tokens = self.request.with_tool_images(
+            self.commit.estimated_input_tokens,
+            self.measured_tool_image_tokens,
+            self.tool_image_tokens,
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -56,6 +69,8 @@ pub(super) struct ContextCommit {
     context_prepare_us: u64,
     events_read: u64,
     input_skills: Vec<String>,
+    confirmed_skills: Option<Arc<ConfirmedCatalog>>,
+    confirmed_tools: Option<Arc<ConfirmedCatalog>>,
     catalog_changes: Vec<&'static str>,
 }
 
@@ -223,9 +238,10 @@ pub(super) async fn prepare(
             !matches!(
                 entry.origin,
                 MessageOrigin::Memory | MessageOrigin::ToolDirectory
-            ) && (entry.origin != MessageOrigin::Runtime
-                || crate::skill::model_catalog::anchor(&entry.message).is_none()
-                    && !(date_in_policy && entry.message == date_message))
+            ) && !skill_catalog::is_notice(entry)
+                && !(entry.origin == MessageOrigin::Runtime
+                    && date_in_policy
+                    && entry.message == date_message)
         });
     }
     let handoff = route_changed || workspace_changed;
@@ -327,41 +343,30 @@ pub(super) async fn prepare(
         frozen_head,
     )?;
     let mut catalog_changes = Vec::new();
-    // Compare with the confirmed prefix. Rebuilding the same directory for a
-    // different model is not a change to the available tools.
-    let last_directory = cursor.tool_directory();
-    let emptied;
-    let directory = match &pending.resolved.directory {
-        Some(directory) => Some(directory),
-        None if last_directory.is_some() => {
-            emptied = CanonicalMessage::user_text(r#"{"deferred_tools":{}}"#);
-            Some(&emptied)
-        }
-        None => None,
+    // A manual checkpoint retains the last admitted directory. Let the next
+    // task request announce fresh tools and Skills together.
+    let confirmed_tools = if compact_only {
+        cursor.confirmed_tools.clone()
+    } else {
+        prepare_tool_directory(pending, &cursor, &mut messages, frozen_head, rebuild)?
     };
-    let changed = directory != last_directory;
-    if let Some(directory) = directory
-        && (changed || rebuild)
-    {
-        append_changed_notice(
-            &mut messages,
-            pending.turn,
-            directory,
-            MessageOrigin::ToolDirectory,
-            frozen_head,
-        );
-    }
-    if changed && previous.is_some() {
+    if confirmed_tools != cursor.confirmed_tools && previous.is_some() {
         catalog_changes.push("tools");
     }
     // Admission repairs torn deliveries. Only the visible projection knows
     // which inputs survived rewinds and compaction.
     let mut current_input = preparation.current_input(&messages, pending.turn, &accepted)?;
-    let notice = skill_catalog::append_notice(pending, &segment, &mut messages, frozen_head)?;
-    if notice.is_some() && previous.is_some() {
+    let skills = skill_catalog::append_notice(
+        pending,
+        &segment,
+        &mut messages,
+        frozen_head,
+        cursor.confirmed_skills.as_ref(),
+    )?;
+    if skills.changed {
         catalog_changes.push("skills");
     }
-    if notice.is_some_and(|index| index <= current_input) {
+    if skills.index.is_some_and(|index| index <= current_input) {
         current_input += 1;
     }
     let input_skills = append_input_skills(pending, &mut messages, &segment.prelude)?;
@@ -373,7 +378,8 @@ pub(super) async fn prepare(
         current_input,
     )?;
     let measured = cursor.measured_input.filter(|_| !new_segment);
-    let estimated_input_tokens = request.estimated_input_tokens(measured);
+    let estimated_input_tokens =
+        request.estimated_input_tokens(measured.map(|(head, tokens, _)| (head, tokens)));
     let commit = ContextCommit {
         segment,
         runtime_date_index: messages.iter().rposition(|entry| {
@@ -397,10 +403,19 @@ pub(super) async fn prepare(
         context_prepare_us: micros(started),
         events_read: cursor.events_read - read_before,
         input_skills,
+        confirmed_skills: skills.confirmed,
+        confirmed_tools,
         catalog_changes,
     };
     pending.context_cursor = Some(cursor);
-    Ok(PreparedContext { request, commit })
+    Ok(PreparedContext {
+        request,
+        commit,
+        measured_tool_image_tokens: measured.map_or(0, |(_, _, images)| {
+            images.saturating_mul(super::request::IMAGE_TOKENS)
+        }),
+        tool_image_tokens: 0,
+    })
 }
 
 pub(super) fn record_prepared(
@@ -425,7 +440,7 @@ pub(super) fn record_prepared(
         &prepared.url,
         pending.resolved.config.options.endpoint_url.is_some(),
     );
-    let payload = json!({"kind":"runtime.step_prepared","ts":now_timestamp()?,"agent":pending.conversation.as_str(),"turn":pending.turn,"request_id":request_id,
+    let mut payload = json!({"kind":"runtime.step_prepared","ts":now_timestamp()?,"agent":pending.conversation.as_str(),"turn":pending.turn,"request_id":request_id,
         "current_input":context.current_input,
         "connection":prepared.connection_name,"protocol":context.segment.protocol,"model":prepared.model,"url":url,"endpoint_hash":context.segment.endpoint_hash,
         "settings":prepared.settings,"correlation_id":prepared.correlation_id,
@@ -437,7 +452,11 @@ pub(super) fn record_prepared(
         "input_skills":context.input_skills});
     // Even a Step with no new admissions confirms which checkpoint results
     // are now visible to file tools, just as replaying its receipt does.
-    commit_context(pending, context, payload, Some(request_id))?;
+    let images = prepared.body.tool_image_count;
+    if images > 0 {
+        payload["tool_image_count"] = images.into();
+    }
+    commit_context(pending, context, payload, Some((request_id, images)))?;
     context.new_segment = false;
     context.prefix_context_head = context.messages.len();
     context.context_prepare_us = 0;
@@ -786,6 +805,74 @@ fn append_permission_mode(
     Ok(())
 }
 
+fn prepare_tool_directory(
+    pending: &TurnState,
+    cursor: &ContextCursor,
+    messages: &mut Vec<AdmittedMessage>,
+    frozen_head: usize,
+    rebuild: bool,
+) -> Result<Option<Arc<ConfirmedCatalog>>> {
+    let visible = cursor.tool_directory();
+    // Reopening can narrow the callable MCP registry to unchanged bindings.
+    // Keep that restriction in search and dispatch. This Turn already advertised
+    // its directory, even if the last directory message predates the Turn.
+    if cursor.confirmed_turn == Some(pending.turn) {
+        if rebuild && let Some((directory, _)) = visible {
+            append_changed_notice(
+                messages,
+                pending.turn,
+                directory,
+                MessageOrigin::ToolDirectory,
+                frozen_head,
+            );
+        }
+        return Ok(cursor.confirmed_tools.clone());
+    }
+    // A restored prefix may need an already announced directory, or already
+    // contain a revision to which the live catalog has just returned.
+    let empty;
+    let directory = match &pending.resolved.directory {
+        Some(directory) => directory,
+        None if cursor.confirmed_tools.is_some() => {
+            empty = CanonicalMessage::user_text(r#"{"deferred_tools":{}}"#);
+            &empty
+        }
+        None => return Ok(None),
+    };
+    let matching = visible.filter(|(message, _)| *message == directory);
+    let inserted = (rebuild || matching.is_none()).then(|| {
+        append_changed_notice(
+            messages,
+            pending.turn,
+            directory,
+            MessageOrigin::ToolDirectory,
+            frozen_head,
+        )
+    });
+    let id = match matching {
+        Some((_, id)) => Cow::Borrowed(id),
+        None => Cow::Owned(crate::util::json::fingerprint(directory)?),
+    };
+    if let Some(previous) = &cursor.confirmed_tools
+        && previous.id == id.as_ref()
+    {
+        return Ok(Some(Arc::clone(previous)));
+    }
+    let admitted_at = inserted.unwrap_or_else(|| {
+        admission::input_admissions(
+            &messages[frozen_head..],
+            pending.turn,
+            pending.resume_input_turn,
+        )
+        .next()
+        .map_or(pending.turn, |entry| entry.admitted_at)
+    });
+    Ok(Some(Arc::new(ConfirmedCatalog {
+        id: id.into_owned(),
+        admitted_at,
+    })))
+}
+
 // Use the journal origin rather than matching configurable text or external descriptions.
 fn append_changed_notice(
     messages: &mut Vec<AdmittedMessage>,
@@ -793,16 +880,19 @@ fn append_changed_notice(
     message: &CanonicalMessage,
     origin: MessageOrigin,
     frozen_head: usize,
-) {
+) -> u64 {
     let last = messages.iter().rposition(|entry| entry.origin == origin);
-    if last.is_some_and(|i| messages[i].message == *message) {
-        return;
+    if let Some(i) = last
+        && messages[i].message == *message
+    {
+        return messages[i].admitted_at;
     }
     // A new route can unfreeze the entire Turn. Its current facts must still
     // follow later Steps in that Turn which superseded the initial settings.
     let start = frozen_head.max(last.map_or(0, |i| i + 1));
     let tail = messages.last().map_or(0, |entry| entry.admitted_at);
-    insert_runtime_notice(messages, turn, message, origin, start, tail);
+    let index = insert_runtime_notice(messages, turn, message, origin, start, tail);
+    messages[index].admitted_at
 }
 
 fn insert_runtime_notice(
@@ -909,7 +999,7 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn new_openrouter_gemini_segments_keep_retained_output_selectors_flat() {
+    fn new_openrouter_gemini_segments_keep_output_and_memory_selectors_flat() {
         let (mut frozen, mut route, _) = snapshot_fixture();
         let registry = super::super::runtime_tools::definitions();
         frozen.tools = crate::tool::to_tool_schemas(&registry);
@@ -926,11 +1016,12 @@ mod snapshot_tests {
 
         route.base_url = "https://openrouter.ai/api/v1".into();
         adapt_new_segment_tools(&route, &mut declarations);
+        assert!(declarations.iter().any(|tool| tool.name == "update_memory"));
         for (before, after) in frozen.tools.iter().zip(&declarations) {
             assert_eq!(before.name, after.name);
             if matches!(
                 before.name.as_str(),
-                "read_output" | "search_output" | "save_value"
+                "read_output" | "search_output" | "save_value" | "update_memory"
             ) {
                 let mut expected = before.input_schema.clone();
                 assert!(expected.as_object_mut().unwrap().remove("oneOf").is_some());

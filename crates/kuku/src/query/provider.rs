@@ -69,7 +69,10 @@ pub(super) async fn compact_context(pending: &mut TurnState, closed_turn: bool) 
     let correlation = request_correlation(pending, &resolved);
     let before_bytes =
         match dispatch::prepare_request(pending, &resolved, &correlation, &context.request) {
-            Ok(request) => Some(request.body.as_bytes().len()),
+            Ok(request) => {
+                context.account_tool_images(&request);
+                Some(request.body.as_bytes().len())
+            }
             Err(crate::Error::Provider {
                 kind: crate::provider::types::ProviderFailureKind::ContextTooLarge,
                 ..

@@ -841,12 +841,13 @@ async fn local_rules_and_shadowed_definitions_preserve_the_request_prefix_on_reo
     }
 }
 
-#[tokio::test]
-async fn catalog_announces_a_relocated_skill_without_changing_the_frozen_prefix() {
-    let workspace = tempfile::tempdir().unwrap();
-    let data = tempfile::tempdir().unwrap();
-    let first_root = workspace.path().join(".first");
-    let second_root = workspace.path().join(".second");
+fn relocation_fixture(
+    workspace: &Path,
+    data: &Path,
+    requests: usize,
+) -> (SessionOptions, Arc<Model>, PathBuf, PathBuf) {
+    let first_root = workspace.join(".first");
+    let second_root = workspace.join(".second");
     let skill = first_root.join("skills/relocated");
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::create_dir_all(second_root.join("skills")).unwrap();
@@ -855,51 +856,321 @@ async fn catalog_announces_a_relocated_skill_without_changing_the_frozen_prefix(
         "---\nname: relocated\ndescription: Relocation fixture.\n---\nUse the files beside this Skill.\n",
     )
     .unwrap();
-    let model = Model::new(data.path(), [Reply::Text, Reply::Text]);
-    let mut options = options(
-        workspace.path(),
-        data.path(),
-        model.clone(),
-        Arc::new(Gate::default()),
-    );
+    let model = Model::new(data, (0..requests).map(|_| Reply::Text));
+    let mut options = options(workspace, data, model.clone(), Arc::new(Gate::default()));
     options.config.discovery.extra_project_paths = vec![first_root, second_root.clone()];
-    let session = Session::open(options).await.unwrap();
-    session
-        .create_agent("create", "main", AgentConfig::default())
-        .unwrap();
-    session
-        .send(Input::new("first", "main", "First request."))
-        .unwrap();
-    settled(&session, AgentStatus::Idle).await;
+    (options, model, skill, second_root.join("skills/relocated"))
+}
 
-    std::fs::rename(skill, second_root.join("skills/relocated")).unwrap();
+async fn catalog_turn(session: &Session, id: &str, text: impl Into<String>) -> u64 {
+    session.send(Input::new(id, "main", text)).unwrap();
+    settled(session, AgentStatus::Idle).await.turn.unwrap()
+}
+
+fn catalog_updates(session: &Session, expected: &[&str]) -> Vec<(String, u64)> {
     session
-        .send(Input::new("second", "main", "Second request."))
-        .unwrap();
-    settled(&session, AgentStatus::Idle).await;
-    let updates = session
-        .events(0, 128)
+        .events(0, 256)
         .unwrap()
         .into_iter()
         .filter_map(|e| match e.payload {
             EventPayload::Unknown(v) if v["catalog_changes"].is_array() => {
-                Some(v["catalog_changes"].clone())
+                assert_eq!(v["catalog_changes"], json!(expected));
+                Some((
+                    v["kind"].as_str().unwrap().to_owned(),
+                    v["turn"].as_u64().unwrap(),
+                ))
             }
             _ => None,
         })
-        .collect::<Vec<_>>();
-    assert_eq!(updates, [json!(["skills"])]);
+        .collect()
+}
+
+#[tokio::test]
+async fn catalog_announces_a_relocated_skill_without_changing_the_frozen_prefix() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut options, model, skill, destination) =
+        relocation_fixture(workspace.path(), data.path(), 4);
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    catalog_turn(&session, "first", "First request.").await;
+    std::fs::rename(skill, destination).unwrap();
+    let changed = catalog_turn(&session, "second", "Second request.").await;
+    session.compact_command("compact", "main").unwrap();
+    assert_eq!(settled(&session, AgentStatus::Idle).await.last_error, None);
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    // The checkpoint drops the delta. Restoring it on reopen is not a second change.
+    let session = Session::open(options).await.unwrap();
+    catalog_turn(&session, "third", "Continue.").await;
+    assert_eq!(
+        catalog_updates(&session, &["skills"]),
+        [("runtime.step_prepared".to_owned(), changed)]
+    );
     session.close().await.unwrap();
 
     let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
     let first = requests[0].0["messages"].as_array().unwrap();
     let second = requests[1].0["messages"].as_array().unwrap();
     assert!(second.starts_with(first));
-    let wire = requests[1].0.to_string();
+    for index in [1, 3] {
+        let wire = requests[index].0.to_string();
+        assert_eq!(wire.matches("<kuku_skill_catalog>").count(), 1);
+        assert_eq!(wire.matches("<kuku_skill_changes>").count(), 1);
+        assert!(wire.contains("Updated: relocated (new revision)"));
+        assert_eq!(wire.matches("Relocation fixture.").count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn catalog_rebuild_announces_only_actual_skill_revisions() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut options, model, skill, destination) =
+        relocation_fixture(workspace.path(), data.path(), 3);
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    catalog_turn(&session, "first", "First request.").await;
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    std::fs::rename(skill, destination).unwrap();
+    let session = Session::open(options).await.unwrap();
+    session
+        .configure_agent(
+            "shrink",
+            "main",
+            AgentConfig {
+                tools: Some(vec!["list_skills".into(), "use_skill".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let changed = catalog_turn(&session, "move", "Rebuild.").await;
+    session
+        .configure_agent("expand", "main", AgentConfig::default())
+        .unwrap();
+    catalog_turn(&session, "same", "Rebuild again.").await;
+    assert_eq!(
+        catalog_updates(&session, &["skills"]),
+        [("runtime.step_prepared".to_owned(), changed)]
+    );
+    session.close().await.unwrap();
+
+    let requests = model.requests.lock().unwrap();
+    assert_ne!(requests[0].0["tools"], requests[1].0["tools"]);
+    assert_ne!(requests[1].0["tools"], requests[2].0["tools"]);
+    for (body, _) in &requests[1..] {
+        let wire = body.to_string();
+        assert_eq!(wire.matches("Relocation fixture.").count(), 1);
+        assert_eq!(wire.matches("<kuku_skill_catalog>").count(), 1);
+        assert!(!wire.contains("<kuku_skill_changes>"));
+    }
+}
+
+#[tokio::test]
+async fn rebuilding_the_catalog_marks_loaded_skill_instructions_outdated_once() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (options, model, skill, _) = relocation_fixture(workspace.path(), data.path(), 3);
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    let mut first = Input::new("first", "main", "Load the Skill.");
+    first.bootstrap_skill = Some("relocated".into());
+    session.send(first).unwrap();
+    settled(&session, AgentStatus::Idle).await;
+
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: relocated\ndescription: Relocation fixture.\n---\nNEW_PRIVATE_BODY\n",
+    )
+    .unwrap();
+    session
+        .configure_agent(
+            "rebuild",
+            "main",
+            AgentConfig {
+                tools: Some(vec!["list_skills".into(), "use_skill".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let changed = catalog_turn(&session, "changed", "Continue with the new revision.").await;
+    catalog_turn(&session, "same", "Continue.").await;
+    assert_eq!(
+        catalog_updates(&session, &["skills"]),
+        [("runtime.step_prepared".to_owned(), changed)]
+    );
+    session.close().await.unwrap();
+
+    let requests = model.requests.lock().unwrap();
+    let revised = &requests[1].0;
+    common::assert_wire_prefix(revised, &requests[2].0);
+    let wire = revised["messages"].to_string();
+    let old = wire.find("Use the files beside this Skill.").unwrap();
+    let update = wire.find("Updated: relocated (new revision)").unwrap();
+    assert!(old < update && update < wire.find("Continue with the new revision.").unwrap());
+    assert_eq!(wire.matches("Relocation fixture.").count(), 1);
+    assert!(!wire.contains("NEW_PRIVATE_BODY"));
+    assert_eq!(
+        requests[2]
+            .0
+            .to_string()
+            .matches("Updated: relocated")
+            .count(),
+        1
+    );
+}
+
+#[derive(Debug)]
+struct DirectoryTool(&'static str);
+
+impl kuku::ToolAdapter for DirectoryTool {
+    fn definition(&self) -> kuku::ToolSpec {
+        kuku::ToolSpec::new(
+            "lookup",
+            self.0,
+            json!({"type":"object"}),
+            kuku::ToolAccess::Read,
+        )
+        .mcp("fixture", "lookup", "test")
+    }
+
+    fn execute(
+        &self,
+        _: ToolAuthorization,
+        _: kuku::ToolCancellation,
+    ) -> AdapterFuture<'_, kuku::ToolOutput> {
+        panic!("directory discovery must not execute the tool")
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_defers_catalog_changes_and_undo_preserves_their_confirmation() {
+    for return_to_original in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (mut options, model, skill, destination) =
+            relocation_fixture(workspace.path(), data.path(), 5);
+        options
+            .tools
+            .push(Arc::new(DirectoryTool("TOOL_REVISION_A")));
+        let session = Session::open(options.clone()).await.unwrap();
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        catalog_turn(&session, "first", "Previous detail. ".repeat(256)).await;
+        options.session_id = Some(session.id().into());
+        session.close().await.unwrap();
+
+        // Both catalogs changed while idle. The summary still belongs to the
+        // old Turn and the next task request must announce them together.
+        std::fs::rename(&skill, &destination).unwrap();
+        options.tools[0] = Arc::new(DirectoryTool("TOOL_REVISION_B"));
+        let session = Session::open(options.clone()).await.unwrap();
+        session.compact_command("compact", "main").unwrap();
+        assert_eq!(settled(&session, AgentStatus::Idle).await.last_error, None);
+        let changed = catalog_turn(&session, "changed", "First after checkpoint.").await;
+        session.restore_context_command("undo", "main").unwrap();
+        session.close().await.unwrap();
+
+        // Undo selects A's prefix while B remains the last confirmed catalog.
+        if return_to_original {
+            std::fs::rename(destination, skill).unwrap();
+            options.tools[0] = Arc::new(DirectoryTool("TOOL_REVISION_A"));
+        }
+        let session = Session::open(options).await.unwrap();
+        let restored = catalog_turn(&session, "restored", "Continue after undo.").await;
+        catalog_turn(&session, "same", "Continue.").await;
+        let mut expected = vec![("runtime.step_prepared".to_owned(), changed)];
+        if return_to_original {
+            expected.push(("runtime.step_prepared".to_owned(), restored));
+        }
+        assert_eq!(catalog_updates(&session, &["tools", "skills"]), expected);
+        session.close().await.unwrap();
+
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        let summary = requests[1].0["messages"].to_string();
+        assert!(summary.contains("TOOL_REVISION_A") && !summary.contains("TOOL_REVISION_B"));
+        let after = requests[2].0["messages"].to_string();
+        assert!(after.contains("TOOL_REVISION_A") && after.contains("TOOL_REVISION_B"));
+        common::assert_wire_prefix(&requests[0].0, &requests[3].0);
+        common::assert_wire_prefix(&requests[3].0, &requests[4].0);
+        let wire = requests[4].0["messages"].to_string();
+        assert_eq!(wire.matches("TOOL_REVISION_A").count(), 1);
+        assert_eq!(
+            wire.matches("TOOL_REVISION_B").count(),
+            usize::from(!return_to_original)
+        );
+    }
+}
+
+#[tokio::test]
+async fn automatic_checkpoint_confirms_the_skill_update_once_before_the_replacement_step() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut options, model, skill, destination) =
+        relocation_fixture(workspace.path(), data.path(), 5);
+    options.config.handoff.enabled = true;
+    options.limits.max_request_bytes = Some(64 * 1024);
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                tools: Some(vec!["list_skills".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    catalog_turn(&session, "first", "First request.").await;
+    std::fs::rename(skill, &destination).unwrap();
+    let moved = catalog_turn(&session, "move", "a".repeat(36 * 1024)).await;
+
+    // The new delta depends on an earlier one that the checkpoint will remove.
+    std::fs::write(
+        destination.join("SKILL.md"),
+        "---\nname: relocated\ndescription: Revised description.\n---\nRevised instructions.\n",
+    )
+    .unwrap();
+    let revised = catalog_turn(&session, "update", "b".repeat(36 * 1024)).await;
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    let session = Session::open(options).await.unwrap();
+    catalog_turn(&session, "same", "Continue.").await;
+    assert_eq!(
+        catalog_updates(&session, &["skills"]),
+        [
+            ("runtime.step_prepared".to_owned(), moved),
+            ("runtime.compaction_finished".to_owned(), revised),
+        ]
+    );
+    session.close().await.unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let replacement = &requests[3].0["messages"];
+    assert!(
+        requests[4].0["messages"]
+            .as_array()
+            .unwrap()
+            .starts_with(replacement.as_array().unwrap())
+    );
+    let wire = replacement.to_string();
+    assert_eq!(wire.matches("Revised description.").count(), 1);
     assert_eq!(wire.matches("<kuku_skill_catalog>").count(), 1);
     assert_eq!(wire.matches("<kuku_skill_changes>").count(), 1);
-    assert!(wire.contains("Updated: relocated (new revision)"));
-    assert_eq!(wire.matches("Relocation fixture.").count(), 1);
+    assert!(!wire.contains("Revised instructions."));
 }
 
 #[tokio::test]

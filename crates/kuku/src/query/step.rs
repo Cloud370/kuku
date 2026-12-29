@@ -154,6 +154,7 @@ pub(super) async fn finish_streaming(
         None
     };
 
+    pending.unsettled_usage = None;
     if let Some(ref u) = usage {
         if let Err(error) = accumulate_usage(&mut pending.cumulative, u) {
             pending.flush_runtime_logs();

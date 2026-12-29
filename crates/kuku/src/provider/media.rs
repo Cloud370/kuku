@@ -114,9 +114,9 @@ pub(super) fn attach_tool_images(
     limit: usize,
     load: &mut dyn FnMut(&ModelImage) -> crate::Result<Vec<u8>>,
     chat_continuation: Option<&str>,
-) {
+) -> HashSet<String> {
     if images.is_empty() {
-        return;
+        return HashSet::new();
     }
     let mut available = limit.saturating_sub(json_bytes(body));
     let mut attached = HashSet::new();
@@ -207,6 +207,7 @@ pub(super) fn attach_tool_images(
             items.insert(index, message);
         }
     }
+    attached
 }
 
 pub(super) fn attach_user_images(
@@ -333,7 +334,7 @@ mod tests {
             (ToolImageTarget::Item(1), image),
         ];
         let mut preview = body.clone();
-        attach_tool_images(
+        let attached = attach_tool_images(
             ImageWire::Responses,
             &mut preview,
             candidates.clone(),
@@ -341,6 +342,8 @@ mod tests {
             &mut |_| Ok(vec![0; 4]),
             None,
         );
+        assert_eq!(attached.len(), 1);
+        assert!(attached.contains("image"));
         let exact = json_bytes(&preview);
         assert_eq!(preview["input"][0]["output"], "first");
         assert_eq!(
@@ -362,7 +365,7 @@ mod tests {
         assert_eq!(limited["input"][1]["output"][1]["type"], "input_image");
 
         let mut recent_only = body.clone();
-        attach_tool_images(
+        let skipped = attach_tool_images(
             ImageWire::Responses,
             &mut recent_only,
             candidates.into_iter().skip(1).collect(),
@@ -370,6 +373,7 @@ mod tests {
             &mut |_| panic!("image above the byte limit must never load"),
             None,
         );
+        assert!(skipped.is_empty());
         assert_eq!(recent_only, body);
     }
 

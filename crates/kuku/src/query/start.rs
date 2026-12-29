@@ -151,6 +151,7 @@ impl TurnSetup {
             turn,
             request_num: resumed_request_num(&existing_events, turn, &conversation),
             cumulative,
+            unsettled_usage: None,
             resolved,
             admitted_tool_call_ids,
             feedback_before_wait,

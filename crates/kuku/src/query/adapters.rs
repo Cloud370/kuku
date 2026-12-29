@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -71,15 +72,28 @@ pub(super) fn workspace_access(access: crate::ToolAccess) -> WorkspaceAccess {
     }
 }
 
-pub(super) async fn model_stream(
+// Poll only after the Session has recorded the dispatch.
+type ModelDispatch<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = std::result::Result<crate::provider::ProviderChunkStream, ProviderFailure>,
+            > + Send
+            + 'a,
+    >,
+>;
+
+/// Resolve the default HTTP transport only after the final request has been
+/// selected. Host adapters own their credentials and bypass HTTP entirely.
+pub(super) async fn prepare_model_dispatch<'a>(
     pending: &mut TurnState,
     request_id: &str,
-    resolved: &ResolvedProvider,
-    prepared: &PreparedProviderRequest,
+    resolved: &'a ResolvedProvider,
+    prepared: &'a PreparedProviderRequest,
     trace: Option<crate::provider::trace::ProviderTraceMetadata>,
-) -> std::result::Result<crate::provider::ProviderChunkStream, ProviderFailure> {
+) -> std::result::Result<ModelDispatch<'a>, ProviderFailure> {
     let Some(adapter) = &pending.session.inner.options.model_adapter else {
-        return crate::provider::stream_prepared_provider(resolved, prepared, trace).await;
+        let request = crate::provider::transport::prepare(resolved, prepared, trace, false).await?;
+        return Ok(Box::pin(request.stream()));
     };
     let request = ModelRequest {
         session_id: pending.session_id.clone(),
@@ -94,15 +108,19 @@ pub(super) async fn model_stream(
         settings: prepared.settings.clone(),
         correlation_id: prepared.correlation_id.clone(),
     };
-    let stream = adapter.stream(request).await.map_err(model_failure)?;
-    Ok(Box::pin(stream.map(|result| {
-        result
-            .map(|chunk| ReceivedChunk {
-                chunk,
-                received_at: Instant::now(),
-            })
-            .map_err(model_failure)
-    })))
+    let adapter = Arc::clone(adapter);
+    Ok(Box::pin(async move {
+        let stream = adapter.stream(request).await.map_err(model_failure)?;
+        let chunks: crate::provider::ProviderChunkStream = Box::pin(stream.map(|result| {
+            result
+                .map(|chunk| ReceivedChunk {
+                    chunk,
+                    received_at: Instant::now(),
+                })
+                .map_err(model_failure)
+        }));
+        Ok(chunks)
+    }))
 }
 
 fn model_failure(error: crate::Error) -> ProviderFailure {

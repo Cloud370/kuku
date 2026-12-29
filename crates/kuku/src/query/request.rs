@@ -9,6 +9,8 @@ use crate::provider::config::ContextHeadroom;
 use crate::provider::replay::{AssistantReplay, assistant_replay, chat_reasoning};
 use crate::provider::types::{ProviderRequest, ResolvedProvider};
 
+pub(super) const IMAGE_TOKENS: u32 = 1_200;
+
 #[derive(Debug, Clone)]
 pub(super) struct OwnedRequestBase {
     segment: Arc<FrozenSegment>,
@@ -123,6 +125,17 @@ impl OwnedRequestBase {
             .saturating_add(estimate(request.history))
     }
 
+    /// All tool images use the same planning allowance. A replacement at the
+    /// attachment limit adds no extra image. If images disappear, the actual
+    /// charge for them is unknown, so use a fresh estimate instead of guessing
+    /// how much to subtract from the provider's measured prefix.
+    pub(super) fn with_tool_images(&self, estimate: u32, measured: u32, attached: u32) -> u32 {
+        match attached.checked_sub(measured) {
+            Some(added) => estimate.saturating_add(added),
+            None => self.estimated_input_tokens(None).saturating_add(attached),
+        }
+    }
+
     pub(super) fn limit_checkpoint_output(&mut self, available: u32) {
         self.max_output_tokens = self.max_output_tokens.map(|limit| limit.min(available));
     }
@@ -185,7 +198,7 @@ fn estimate_messages<'a>(
                 MessageBlock::ToolResult(result) => estimate_text(&result.model_content)
                     .saturating_add(estimate_text(&result.tool_call_id)),
                 MessageBlock::ProviderReplay { .. } => 0,
-                MessageBlock::InputImage(_) => 1_200,
+                MessageBlock::InputImage(_) => IMAGE_TOKENS,
             };
             tokens.saturating_add(addition)
         })
@@ -380,13 +393,32 @@ mod tests {
     }
 
     #[test]
+    fn image_estimate_tracks_replacements_additions_and_evictions() {
+        let current = CanonicalMessage::user_text("Inspect");
+        let (segment, _, _) = snapshot_fixture();
+        let base =
+            OwnedRequestBase::new(Arc::new(segment), vec![current.clone()], &current, None, 0)
+                .unwrap();
+        let full = 4 * IMAGE_TOKENS;
+        assert_eq!(6_000, base.with_tool_images(6_000, full, full));
+        assert_eq!(
+            7_200,
+            base.with_tool_images(6_000, full - IMAGE_TOKENS, full)
+        );
+        assert_eq!(
+            base.estimated_input_tokens(None) + IMAGE_TOKENS,
+            base.with_tool_images(6_000, full, IMAGE_TOKENS)
+        );
+    }
+
+    #[test]
     fn effective_context_limit_reserves_thinking_overhead() {
         let current = CanonicalMessage::user_text("task");
         let (segment, mut resolved, _) = snapshot_fixture();
         resolved.max_context_tokens = 10_000;
         resolved.route_context_window = Some(10_000);
         resolved.max_output_tokens = Some(1_000);
-        resolved.think_level = crate::config::ThinkLevel::Medium;
+        resolved.settings.reasoning_effort = Some("medium".into());
         let base = OwnedRequestBase::new(
             Arc::new(segment),
             vec![current.clone()],

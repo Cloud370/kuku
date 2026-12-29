@@ -15,7 +15,7 @@ mod config {
         ApiKey, CustomServiceTier, LogsConfig, MediaAdapterSupport, ModelPricing,
         ModelThinkingTest, PromptCacheScope, ProviderAuth, ProviderFormat, ProviderOptions,
         ProviderProfile, ProviderProxy, RequestFields, RequestedOutput, SubscriptionAccount,
-        SubscriptionChannel, ThinkLevel, resolve_request_url,
+        SubscriptionChannel, resolve_request_url,
     };
 }
 
@@ -176,24 +176,6 @@ mod provider {
     }
 
     pub(crate) use prepare::prepare_provider_request;
-
-    pub(crate) async fn stream_prepared_provider(
-        config: &types::ResolvedProvider,
-        request: &types::PreparedProviderRequest,
-        trace: Option<trace::ProviderTraceMetadata>,
-    ) -> Result<ProviderChunkStream, types::ProviderFailure> {
-        match request.kind {
-            types::ProviderKind::Anthropic => {
-                anthropic::stream_prepared(config, request, trace).await
-            }
-            types::ProviderKind::OpenAiCompatible => {
-                openai_compat::stream_prepared(config, request, trace).await
-            }
-            types::ProviderKind::OpenAiResponses => {
-                openai_responses::stream_prepared(config, request, trace).await
-            }
-        }
-    }
 
     use futures_core::Stream;
     use std::pin::Pin;

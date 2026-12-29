@@ -277,6 +277,8 @@ pub(super) struct TurnState {
     pub(super) turn: u64,
     pub(super) request_num: u64,
     pub(super) cumulative: CumulativeUsage,
+    // The worker outlives the futures dropped when Stop wins a select.
+    pub(super) unsettled_usage: Option<AttemptUsage>,
     pub(super) resolved: ResolvedRuntime,
     pub(super) admitted_tool_call_ids: HashSet<String>,
     pub(super) config: Arc<Config>,
@@ -296,6 +298,51 @@ pub(super) struct TurnState {
 }
 
 #[derive(Debug)]
+pub(super) struct AttemptUsage {
+    pub(super) request_id: String,
+    pub(super) attempt: u8,
+    pub(super) usage: Option<crate::provider::ProviderUsage>,
+    pub(super) cost_usd: Option<f64>,
+    pub(super) buffered_metadata: usize,
+}
+
+impl AttemptUsage {
+    pub(super) fn new(request_id: &str, attempt: u8) -> Self {
+        Self {
+            request_id: request_id.into(),
+            attempt,
+            usage: None,
+            cost_usd: None,
+            buffered_metadata: 0,
+        }
+    }
+
+    // Keep only cumulative counters and explicit charges, never raw reports or text.
+    pub(super) fn observe(&mut self, chunk: &ProviderChunk) {
+        match chunk {
+            ProviderChunk::Report { report } => {
+                self.cost_usd = report.cost_usd.or(self.cost_usd);
+            }
+            ProviderChunk::StreamUsage {
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            } => self
+                .usage
+                .get_or_insert_default()
+                .update(crate::provider::ProviderUsage {
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    cache_read_input_tokens: *cache_read_input_tokens,
+                    cache_creation_input_tokens: *cache_creation_input_tokens,
+                }),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct FailedCompaction {
     pub(super) segment: u64,
     pub(super) signature: String,
@@ -303,6 +350,24 @@ pub(super) struct FailedCompaction {
 }
 
 impl TurnState {
+    pub(super) fn observe_attempt(&mut self, chunk: &ProviderChunk) {
+        let Some(attempt) = &mut self.unsettled_usage else {
+            return;
+        };
+        attempt.observe(chunk);
+        if matches!(chunk, ProviderChunk::StreamUsage { .. })
+            && let Some(report) = &attempt.usage
+        {
+            self.session.preview_attempt_usage(
+                self.conversation.as_str(),
+                self.execution,
+                &attempt.request_id,
+                attempt.attempt,
+                report,
+            );
+        }
+    }
+
     pub(super) fn admitted(&mut self, input: crate::session::runtime::Admission) {
         self.feedback_before_wait |= input.has_feedback;
         self.input_sources = input.sources;

@@ -232,7 +232,10 @@ async fn collect_response(
     Vec<ToolUse>,
     Vec<super::provider::types::ProviderReport>,
 ) {
-    let mut stream = super::provider::stream_prepared_provider(config, request, None)
+    let mut stream = super::provider::transport::prepare(config, request, None, false)
+        .await
+        .unwrap()
+        .stream()
         .await
         .unwrap();
     let mut text = String::new();

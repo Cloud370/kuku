@@ -9,8 +9,8 @@ use super::chunk::ProviderChunk;
 use super::replay::{MAX_REPLAY_ITEMS, ReplayBudget, validate_replay_size};
 use super::report::ReportAccumulator;
 use super::sse::{parse_sse_frame, stream_sse_events};
-use super::transport::send_prepared;
-use super::types::{PreparedProviderRequest, ProviderFailure, ResolvedProvider};
+use super::transport::TransportResponse;
+use super::types::ProviderFailure;
 
 #[path = "openai_responses/reasoning.rs"]
 mod reasoning;
@@ -24,20 +24,15 @@ pub(crate) use render::render_body_with_images;
 
 const TRUNCATED_STREAM_MESSAGE: &str = "provider stream ended before response.completed";
 
-pub(crate) async fn stream_prepared(
-    config: &ResolvedProvider,
-    prepared: &PreparedProviderRequest,
-    trace_metadata: Option<super::trace::ProviderTraceMetadata>,
-) -> Result<super::ProviderChunkStream, ProviderFailure> {
-    let transport = send_prepared(config, prepared, trace_metadata).await?;
+pub(super) fn stream_response(transport: TransportResponse) -> super::ProviderChunkStream {
     let parser = Arc::new(Mutex::new(OpenAiResponsesSseParser::new()));
     let frame_parser = Arc::clone(&parser);
     let eof_parser = Arc::clone(&parser);
-    Ok(stream_sse_events(
+    stream_sse_events(
         transport,
         move |frame| frame_parser.lock().unwrap().feed(frame),
         move || eof_parser.lock().unwrap().finish(),
-    ))
+    )
 }
 
 struct ResponseFunctionCall {
@@ -576,11 +571,13 @@ impl OpenAiResponsesSseParser {
                     .and_then(Value::as_str)
                     .unwrap_or("server error")
                     .to_string();
-                self.chunks
-                    .push(ProviderChunk::ServerError { code, message });
                 if let Some(response) = data.get("response") {
                     self.push_usage(response)?;
                 }
+                // The error ends consumption of this attempt. Publish any
+                // accounting evidence from the same frame before it.
+                self.chunks
+                    .push(ProviderChunk::ServerError { code, message });
                 self.terminal_event = Some(if event_type == "response.failed" {
                     ResponseTerminalEvent::Failed
                 } else {

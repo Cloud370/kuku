@@ -193,6 +193,13 @@ fn unsupported_portable_thinking_preserves_the_request_without_a_native_value() 
             resolved.settings.requested_reasoning_effort.as_deref()
         );
         assert_eq!(None, resolved.settings.reasoning_effort);
+        let route = resolve_config(&cfg, ResolveConfigInput::default()).unwrap();
+        assert_eq!(
+            189_760,
+            route
+                .context_headroom(route.max_output_tokens)
+                .input_budget()
+        );
         assert!(
             !resolved
                 .capabilities
@@ -252,7 +259,7 @@ fn explicit_pair_inherits_its_model_settings() {
     )
     .unwrap();
     assert_eq!(resolved.model, "claude-haiku-4-5-20251001");
-    assert_eq!(resolved.think_level, ThinkLevel::Off);
+    assert_eq!(resolved.settings.reasoning_effort.as_deref(), Some("none"));
     assert_eq!(Some(32_000), resolved.max_output_tokens);
 }
 
@@ -500,6 +507,12 @@ fn explicit_native_settings_are_validated_without_changing_reasoning() {
     )
     .unwrap();
     assert_eq!(Some("low"), resolved.settings.reasoning_effort.as_deref());
+    assert_eq!(
+        188_736,
+        resolved
+            .context_headroom(resolved.max_output_tokens)
+            .input_budget()
+    );
     assert_eq!(Some("priority"), resolved.settings.service_tier.as_deref());
     for (reasoning, service) in [(Some("ultrafast"), None), (None, Some("ultrafast"))] {
         let result = resolve_config(
@@ -527,6 +540,12 @@ fn deepseek_portable_reasoning_is_separate_from_explicit_native_settings() {
         resolved.settings.requested_reasoning_effort.as_deref()
     );
     assert_eq!(Some("high"), resolved.settings.reasoning_effort.as_deref());
+    assert_eq!(
+        173_760,
+        resolved
+            .context_headroom(resolved.max_output_tokens)
+            .input_budget()
+    );
     for input in [
         ResolveConfigInput {
             reasoning_effort: Some("medium".into()),

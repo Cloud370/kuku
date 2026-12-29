@@ -428,6 +428,7 @@ impl TurnIndex {
             return;
         };
         let known = &mut turns[index];
+        // Cleanup can settle costs after a stop. Never change a published summary.
         if known.end.is_some() {
             return;
         }

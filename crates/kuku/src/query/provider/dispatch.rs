@@ -72,6 +72,9 @@ pub(super) async fn dispatch_provider_step(
         .elapsed()
         .as_micros()
         .min(u128::from(u64::MAX)) as u64;
+    if let Ok(request) = &prepared {
+        context.account_tool_images(request);
+    }
     let initial_bytes = prepared
         .as_ref()
         .ok()
@@ -166,32 +169,13 @@ async fn dispatch(
             });
         }
         let request_id = format!("req_{}", pending.request_num);
-        pending.session.inner.model_budget.reserve()?;
-        crate::query::frozen::record_prepared(
-            pending,
-            &request_id,
-            prepared,
-            &mut step.context.commit,
-            request_prepare_us,
-            input_limit,
-            resolved_config.route_context_window,
-        )?;
-        announce_request(pending, resolved_config, &request_id)?;
-        let provider_trace = Some(crate::provider::trace::ProviderTraceMetadata {
-            kuku_home: pending.kuku_home.clone(),
-            session_id: pending.session_id.clone(),
-            turn: pending.turn,
-            request_id: request_id.clone(),
-            logs: pending.config.logs(),
-            mode: pending.session.inner.options.provider_trace,
-        });
-
         let outcome = dispatch_prepared(
             pending,
             resolved_config,
             prepared,
             &request_id,
-            provider_trace,
+            &mut step.context,
+            request_prepare_us,
             step.recover_context,
         )
         .await?;
@@ -373,14 +357,60 @@ pub(super) fn prepare_request(
     })
 }
 
+pub(super) fn checked_attempt<T>(
+    pending: &TurnState,
+    resolved: &ResolvedProvider,
+    attempt: std::result::Result<T, ProviderFailure>,
+) -> Result<T> {
+    // Acquiring credentials can suspend. Only charge an attempt once local
+    // preparation is complete and this execution still owns the Turn.
+    super::require_runtime_execution(pending)?;
+    attempt.map_err(|failure| crate::Error::Provider {
+        kind: failure.kind,
+        message: failure.message,
+        provider: Some(resolved.connection_name.clone()),
+        model: Some(resolved.model.clone()),
+    })
+}
+
 async fn dispatch_prepared(
     pending: &mut TurnState,
     resolved: &ResolvedProvider,
     prepared: &PreparedProviderRequest,
     request_id: &str,
-    trace: Option<crate::provider::trace::ProviderTraceMetadata>,
+    context: &mut PreparedContext,
+    prepare_us: u64,
     recover_context: bool,
 ) -> Result<DispatchOutcome> {
+    let trace = crate::provider::trace::ProviderTraceMetadata {
+        kuku_home: pending.kuku_home.clone(),
+        session_id: pending.session_id.clone(),
+        turn: pending.turn,
+        request_id: request_id.into(),
+        logs: pending.config.logs(),
+        mode: pending.session.inner.options.provider_trace,
+    };
+    let mut failed_attempt = 1;
+    let first = crate::query::adapters::prepare_model_dispatch(
+        pending,
+        request_id,
+        resolved,
+        prepared,
+        Some(trace.clone()),
+    )
+    .await;
+    let mut attempt = checked_attempt(pending, resolved, first)?;
+    pending.session.inner.model_budget.reserve()?;
+    crate::query::frozen::record_prepared(
+        pending,
+        request_id,
+        prepared,
+        &mut context.commit,
+        prepare_us,
+        context.request.context_headroom(resolved).input_budget(),
+        resolved.route_context_window,
+    )?;
+    announce_request(pending, resolved, request_id)?;
     commit_model_fact(
         pending,
         EventPayload::Unknown(serde_json::json!({
@@ -391,28 +421,21 @@ async fn dispatch_prepared(
             "request_id": request_id,
         })),
     )?;
-    let mut failed_attempt = 1;
-    let mut started = Instant::now();
-    let mut result = crate::query::adapters::model_stream(
-        pending,
-        request_id,
-        resolved,
-        prepared,
-        trace.clone(),
-    )
-    .await;
     loop {
-        let failure = match result {
-            Ok(stream) => match preflight_stream(stream).await {
-                Ok(stream) => {
-                    return Ok(DispatchOutcome::Attempt(ProviderAttempt {
-                        stream,
-                        started,
-                        provider_attempt: failed_attempt,
-                    }));
+        let started = Instant::now();
+        let failure = match attempt.await {
+            Ok(stream) => {
+                match preflight_stream(stream, pending, request_id, failed_attempt).await? {
+                    Ok(stream) => {
+                        return Ok(DispatchOutcome::Attempt(ProviderAttempt {
+                            stream,
+                            started,
+                            provider_attempt: failed_attempt,
+                        }));
+                    }
+                    Err(failure) => failure,
                 }
-                Err(failure) => failure,
-            },
+            }
             Err(failure) => failure,
         };
         if recover_context && failure.kind == ProviderFailureKind::ContextTooLarge {
@@ -464,6 +487,33 @@ async fn dispatch_prepared(
         // The worker cancels the whole model step, including backoff and preflight.
         tokio::time::sleep(delay).await;
         super::require_runtime_execution(pending)?;
+        let next = crate::query::adapters::prepare_model_dispatch(
+            pending,
+            request_id,
+            resolved,
+            prepared,
+            Some(trace.clone()),
+        )
+        .await;
+        super::require_runtime_execution(pending)?;
+        attempt = match next {
+            Ok(attempt) => attempt,
+            Err(local) => {
+                record_retry_event(
+                    pending,
+                    RetryEvent {
+                        request_id,
+                        failure: &local,
+                        phase: RetryPhase::Stopped,
+                        attempt: failed_attempt,
+                        failed_attempt,
+                        delay: Duration::ZERO,
+                        stop_reason: Some(RetryStopReason::NonRetryable),
+                    },
+                )?;
+                return Ok(DispatchOutcome::Failure(local));
+            }
+        };
         if pending.session.inner.model_budget.reserve().is_err() {
             record_retry_event(
                 pending,
@@ -493,14 +543,5 @@ async fn dispatch_prepared(
             },
         )?;
         failed_attempt = next_attempt;
-        started = Instant::now();
-        result = crate::query::adapters::model_stream(
-            pending,
-            request_id,
-            resolved,
-            prepared,
-            trace.clone(),
-        )
-        .await;
     }
 }

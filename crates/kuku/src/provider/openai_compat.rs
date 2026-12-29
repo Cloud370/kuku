@@ -16,7 +16,7 @@ use super::replay::{
 };
 use super::report::ReportAccumulator;
 use super::sse::{parse_sse_frame, stream_sse_events};
-use super::transport::send_prepared;
+use super::transport::TransportResponse;
 use super::types::{PreparedProviderRequest, ProviderFailure, ProviderRequest, ResolvedProvider};
 
 const TRUNCATED_STREAM_MESSAGE: &str = "provider stream ended before [DONE]";
@@ -191,23 +191,22 @@ fn convert_assistant_message(message: &CanonicalMessage, has_tools: bool) -> Val
     msg
 }
 
-pub(crate) async fn stream_prepared(
+pub(super) fn stream_response(
     config: &ResolvedProvider,
     prepared: &PreparedProviderRequest,
-    trace_metadata: Option<super::trace::ProviderTraceMetadata>,
-) -> Result<super::ProviderChunkStream, ProviderFailure> {
-    let transport = send_prepared(config, prepared, trace_metadata).await?;
+    transport: TransportResponse,
+) -> super::ProviderChunkStream {
     let parser = Arc::new(Mutex::new(OpenAiCompatSseParser::new(
         config.capabilities.profile,
         &prepared.model,
     )));
     let frame_parser = Arc::clone(&parser);
     let eof_parser = Arc::clone(&parser);
-    Ok(stream_sse_events(
+    stream_sse_events(
         transport,
         move |frame| frame_parser.lock().unwrap().feed(frame),
         move || eof_parser.lock().unwrap().finish(),
-    ))
+    )
 }
 
 struct ChatToolCall {

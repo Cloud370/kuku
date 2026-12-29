@@ -100,7 +100,6 @@ pub(crate) struct ResolvedProvider {
     pub(crate) route_max_input_tokens: Option<u32>,
     pub(crate) max_output_tokens: Option<u32>,
     pub(crate) output: RequestedOutput,
-    pub(crate) think_level: crate::config::ThinkLevel,
     pub(crate) options: ProviderOptions,
     pub(crate) route_request: Option<crate::config::RequestFields>,
     pub(crate) settings: ProviderSettings,
@@ -137,7 +136,6 @@ impl Default for ResolvedProvider {
             route_max_input_tokens: None,
             max_output_tokens: None,
             output: RequestedOutput::Text,
-            think_level: crate::config::ThinkLevel::Off,
             options: Default::default(),
             route_request: None,
             settings: Default::default(),
@@ -278,6 +276,8 @@ pub(super) struct PreparedRequestFields {
 pub(crate) struct PreparedBody {
     json: Value,
     bytes: Bytes,
+    /// Number of tool images encoded after byte limits and deduplication.
+    pub(crate) tool_image_count: u32,
 }
 
 impl PreparedBody {
@@ -285,7 +285,11 @@ impl PreparedBody {
         let bytes = serde_json::to_vec(&json)
             .expect("provider request body is JSON")
             .into();
-        Self { json, bytes }
+        Self {
+            json,
+            bytes,
+            tool_image_count: 0,
+        }
     }
 
     pub(crate) fn as_json(&self) -> &Value {
@@ -339,6 +343,18 @@ pub struct ProviderUsage {
 }
 
 impl ProviderUsage {
+    /// A stream can report the same cumulative counters across multiple frames.
+    pub(crate) fn update(&mut self, next: Self) {
+        self.input_tokens = next.input_tokens.or(self.input_tokens);
+        self.output_tokens = next.output_tokens.or(self.output_tokens);
+        self.cache_read_input_tokens = next
+            .cache_read_input_tokens
+            .or(self.cache_read_input_tokens);
+        self.cache_creation_input_tokens = next
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+    }
+
     pub(crate) fn cache_input_counts(&self) -> Option<(u64, u64)> {
         let input = self.input_tokens?;
         let read = self.cache_read_input_tokens?;

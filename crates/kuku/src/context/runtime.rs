@@ -146,7 +146,7 @@ pub(crate) struct PrefixEncoding {
     // Index the trusted fact as the prefix is encoded, including on reopen
     // and rewind. Neither the Session tail nor input text identifies it.
     channel_notice: Option<usize>,
-    tool_directory: Option<usize>,
+    tool_directory: Option<(usize, Arc<str>)>,
     instruction_indices: Arc<Vec<usize>>,
     hasher: Sha256,
     bytes: usize,
@@ -185,7 +185,12 @@ impl PrefixEncoding {
         };
         match entry.origin {
             MessageOrigin::InputChannel => self.channel_notice = Some(index),
-            MessageOrigin::ToolDirectory => self.tool_directory = Some(index),
+            MessageOrigin::ToolDirectory => {
+                // Reuse the encoded bytes once. Unchanged Steps need only
+                // compare the admitted message and its cached digest.
+                let id = format!("{:x}", Sha256::digest(&encoded));
+                self.tool_directory = Some((index, id.into()));
+            }
             _ => {}
         }
         if self.bytes != 0 {
@@ -214,7 +219,7 @@ struct PreparedStep {
 
 #[derive(Debug)]
 enum StepSource {
-    Prefix(usize),
+    Prefix { head: usize, tool_images: u32 },
     Successor(Arc<ReplayRoute>),
 }
 
@@ -224,6 +229,14 @@ struct ReplayRoute {
     protocol: String,
     model: String,
     endpoint_hash: String,
+}
+
+/// The selected prefix may predate a confirmed change after undoing a
+/// checkpoint. Retain only its catalog digest and message rewind boundary.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub(crate) struct ConfirmedCatalog {
+    pub(crate) id: String,
+    pub(crate) admitted_at: u64,
 }
 
 impl PreparedStep {
@@ -236,7 +249,11 @@ impl PreparedStep {
             turn: value["turn"].as_u64()?,
             request_id: value["request_id"].as_str()?.into(),
             source: if selected {
-                StepSource::Prefix(usize::try_from(value["context_head"].as_u64()?).ok()?)
+                StepSource::Prefix {
+                    head: usize::try_from(value["context_head"].as_u64()?).ok()?,
+                    tool_images: u32::try_from(value["tool_image_count"].as_u64().unwrap_or(0))
+                        .ok()?,
+                }
             } else {
                 StepSource::Successor(Arc::new(ReplayRoute::deserialize(value).ok()?))
             },
@@ -249,6 +266,11 @@ pub(crate) struct ContextCursor {
     pub(crate) after: u64,
     pub(crate) segment: Option<Arc<FrozenSegment>>,
     pub(crate) admitted: Arc<Vec<AdmittedMessage>>,
+    pub(crate) confirmed_skills: Option<Arc<ConfirmedCatalog>>,
+    pub(crate) confirmed_tools: Option<Arc<ConfirmedCatalog>>,
+    // The selected prefix can confirm an unchanged directory without a new
+    // directory message. TurnStarted alone does not confirm that prefix.
+    pub(crate) confirmed_turn: Option<u64>,
     // Recent *accesses* include directories which had no rules when visited.
     // They carry no model text and change only on confirmed requests.
     pub(crate) recent_dirs: Arc<Vec<RecentDirectory>>,
@@ -258,7 +280,7 @@ pub(crate) struct ContextCursor {
     // last result event of each batch. No duplicate bodies or call IDs.
     prepared_results: Vec<usize>,
     configurations: HashMap<RouteSelectors, u64>,
-    pub(crate) measured_input: Option<(usize, u32)>,
+    pub(crate) measured_input: Option<(usize, u32, u32)>,
     prepared_step: Option<PreparedStep>,
     // Only unadmitted responses from other segments need a route of their own.
     successor_routes: BTreeMap<u64, Arc<ReplayRoute>>,
@@ -414,6 +436,7 @@ impl ContextCursor {
             if cut.message_rewind {
                 self.measured_input = None;
                 self.prepared_step = None;
+                self.confirmed_turn = None;
                 self.pending_admissions.clear();
                 self.pending_source_head = None;
                 self.pending_bytes = 0;
@@ -488,6 +511,7 @@ impl ContextCursor {
                 }
                 self.measured_input = None;
                 self.prepared_step = None;
+                self.confirmed_turn = None;
                 self.recount_after_rewind()?;
                 return Ok(());
             }
@@ -529,6 +553,11 @@ impl ContextCursor {
                 {
                     return self.observe_batch(event, max_bytes, None);
                 }
+                // Undoing compaction restores a different prefix but keeps
+                // subsequent Turns and their confirmed catalog changes.
+                if context_confirmation(value) {
+                    self.observe_catalogs(value, None)?;
+                }
                 if value["kind"] == "runtime.provider_replay" {
                     let Some(step) = self.prepared_step.as_ref().filter(|step| {
                         value["turn"] == step.turn && value["request_id"] == step.request_id
@@ -558,9 +587,9 @@ impl ContextCursor {
                 .take()
                 .filter(|step| step.matches(*turn, request_id));
             match step.map(|step| step.source) {
-                Some(StepSource::Prefix(head)) => {
+                Some(StepSource::Prefix { head, tool_images }) => {
                     self.measured_input = input_tokens_total
-                        .map(|tokens| (head, tokens.min(u64::from(u32::MAX)) as u32));
+                        .map(|tokens| (head, tokens.min(u64::from(u32::MAX)) as u32, tool_images));
                 }
                 Some(StepSource::Successor(route)) => {
                     // A complete assistant message uses the response event ID.
@@ -598,6 +627,33 @@ impl ContextCursor {
         Ok(())
     }
 
+    fn observe_catalogs(&mut self, value: &serde_json::Value, cut: Option<u64>) -> Result<()> {
+        for (field, confirmed) in [
+            ("confirmed_skills", &mut self.confirmed_skills),
+            ("confirmed_tools", &mut self.confirmed_tools),
+        ] {
+            let Some(reference) = value.get(field) else {
+                continue;
+            };
+            let catalog = ConfirmedCatalog::deserialize(reference)?;
+            if catalog.id.len() != 64
+                || !catalog.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || catalog.admitted_at == 0
+                || value["source_head"]
+                    .as_u64()
+                    .is_none_or(|head| catalog.admitted_at > head)
+            {
+                return Err(Error::InvalidEventStream(format!(
+                    "invalid {field} reference"
+                )));
+            }
+            if cut.is_none_or(|target| catalog.admitted_at < target) {
+                *confirmed = Some(Arc::new(catalog));
+            }
+        }
+        Ok(())
+    }
+
     fn observe_batch(
         &mut self,
         mut event: StoredEvent,
@@ -616,6 +672,8 @@ impl ContextCursor {
                 source_head,
                 rewind.as_ref().map(|(_, skipped)| &**skipped),
             )?;
+            self.observe_catalogs(value, rewind.as_ref().map(|(target, _)| *target))?;
+            self.confirmed_turn = value["turn"].as_u64();
             if let Some(dirs) = value.get("recent_dirs") {
                 let mut recent = Vec::<RecentDirectory>::deserialize(dirs)?;
                 if recent.len() > RECENT_SCOPES
@@ -720,10 +778,11 @@ impl ContextCursor {
             .map(|i| &self.tail[i].event.payload)
     }
 
-    pub(crate) fn tool_directory(&self) -> Option<&CanonicalMessage> {
+    pub(crate) fn tool_directory(&self) -> Option<(&CanonicalMessage, &str)> {
         self.admitted_encoding
             .tool_directory
-            .map(|i| &self.admitted[i].message)
+            .as_ref()
+            .map(|(i, id)| (&self.admitted[*i].message, id.as_ref()))
     }
 
     pub(crate) fn instruction_history(&self) -> impl Iterator<Item = &Arc<InstructionNotice>> {
@@ -887,7 +946,7 @@ impl ContextCursor {
         admitted: Arc<Vec<AdmittedMessage>>,
         source_head: u64,
         encoding: PrefixEncoding,
-        request: Option<(u64, &str)>,
+        request: Option<(u64, &str, u32)>,
     ) -> Result<()> {
         if self
             .segment
@@ -903,10 +962,14 @@ impl ContextCursor {
         self.latest_segment = self.latest_segment.max(Some(segment.id));
         self.segment = Some(segment);
         self.admitted = admitted;
-        self.prepared_step = request.map(|(turn, request_id)| PreparedStep {
+        self.confirmed_turn = request.map(|(turn, ..)| turn).or(self.latest_turn);
+        self.prepared_step = request.map(|(turn, request_id, tool_images)| PreparedStep {
             turn,
             request_id: request_id.into(),
-            source: StepSource::Prefix(self.admitted.len()),
+            source: StepSource::Prefix {
+                head: self.admitted.len(),
+                tool_images,
+            },
         });
         self.index_prepared_results(request.is_some());
         self.pending_admissions.clear();

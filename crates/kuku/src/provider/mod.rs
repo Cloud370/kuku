@@ -53,27 +53,10 @@ use std::pin::Pin;
 use futures_core::Stream;
 
 pub(crate) use error::classify_stream_error;
-use trace::ProviderTraceMetadata;
-use types::{PreparedProviderRequest, ProviderFailure, ProviderKind, ResolvedProvider};
+use types::ProviderFailure;
 
 pub(crate) type ProviderChunkStream =
     Pin<Box<dyn Stream<Item = Result<chunk::ReceivedChunk, ProviderFailure>> + Send>>;
-
-pub(crate) async fn stream_prepared_provider(
-    config: &ResolvedProvider,
-    request: &PreparedProviderRequest,
-    trace: Option<ProviderTraceMetadata>,
-) -> Result<ProviderChunkStream, ProviderFailure> {
-    match request.kind {
-        ProviderKind::Anthropic => anthropic::stream_prepared(config, request, trace).await,
-        ProviderKind::OpenAiCompatible => {
-            openai_compat::stream_prepared(config, request, trace).await
-        }
-        ProviderKind::OpenAiResponses => {
-            openai_responses::stream_prepared(config, request, trace).await
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -196,6 +179,7 @@ mod tests {
                 |_| panic!("no user attachments"),
             )
             .unwrap();
+            assert_eq!(prepared.body.tool_image_count, u32::from(tool_images));
             let body = prepared.body.as_json();
             let call = &body["input"][2];
             let result = &body["input"][3];

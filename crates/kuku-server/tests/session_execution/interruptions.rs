@@ -177,6 +177,9 @@ async fn cancelling_preserves_only_visible_text_once_and_keeps_it_out_of_the_nex
     assert_eq!(preview["execution_id"], entry["execution_id"]);
     assert_eq!(preview["turn"], entry["turn"]);
     assert_eq!(1, entry["turn_number"]);
+    // message_start has already reported input, but output is still unknown.
+    assert_eq!(8, entry["turn_summary"]["input_tokens"]);
+    assert!(entry["turn_summary"]["output_tokens"].is_null());
     assert_eq!(prefix, entry["text"]);
     assert_eq!(true, entry["truncated"]);
     assert_eq!(entry["id"], receipt["receipt"]["event_id"]);
@@ -207,6 +210,7 @@ async fn cancelling_preserves_only_visible_text_once_and_keeps_it_out_of_the_nex
                 .collect::<Vec<_>>()
         )
     );
+    assert_eq!(entry["turn_summary"], history["entries"][1]["turn_summary"]);
     assert_eq!(*entry, history["entries"][1]);
     let journal = EventStore::replay(server.events_path(id)).unwrap();
     assert!(journal.iter().any(|event| matches!(&event.payload,

@@ -2,7 +2,6 @@ mod config {
     pub use kuku::config::{
         ApiKey, CustomServiceTier, MediaAdapterSupport, ModelThinkingTest, ProviderFormat,
         ProviderOptions, ProviderProfile, RequestFields, RequestedOutput, SubscriptionChannel,
-        ThinkLevel,
     };
 }
 

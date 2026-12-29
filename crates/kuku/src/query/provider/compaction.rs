@@ -17,10 +17,10 @@ use crate::provider::types::{
 };
 use crate::query::frozen::{ContextCommit, PreparedContext};
 use crate::query::helpers::now_timestamp;
-use crate::query::request::OwnedRequestBase;
-use crate::query::types::TurnState;
+use crate::query::request::{IMAGE_TOKENS, OwnedRequestBase};
+use crate::query::types::{AttemptUsage, TurnState};
 
-use super::dispatch::prepare_request;
+use super::dispatch::{checked_attempt, prepare_request};
 
 const COMPACTION_RELIEF_TOKENS: u32 = 512;
 const MIN_RETRY_MATERIAL_TOKENS: u32 = 512;
@@ -74,6 +74,8 @@ pub(super) async fn compact(
     let PreparedContext {
         request: task,
         commit: context,
+        tool_image_tokens,
+        ..
     } = selection;
     let (session, execution) = (pending.session.clone(), pending.execution);
     let agent = pending.conversation.as_str().to_owned();
@@ -94,7 +96,9 @@ pub(super) async fn compact(
     let budget = headroom.input_budget();
     // Savings compare two local estimates. Only the original request can
     // reuse a provider measurement, never its rewritten successor.
-    let before_tokens = task.estimated_input_tokens(None);
+    let before_tokens = task
+        .estimated_input_tokens(None)
+        .saturating_add(*tool_image_tokens);
     let pressure = matches!(trigger, Trigger::Pressure) && context.estimated_input_tokens <= budget;
     let mut minimum_savings = 1;
     let material_tokens = if pressure {
@@ -159,6 +163,12 @@ pub(super) async fn compact(
         wire_limit.is_none_or(|limit| bytes <= limit)
             && (rejected_request.is_none() || before_bytes.is_none_or(|before| bytes < before))
     };
+    let prepare_candidate = |pending: &TurnState, next: &OwnedRequestBase, tokens: u32| {
+        let request = prepare_request(pending, resolved, correlation, next).ok()?;
+        let tokens = tokens.saturating_add(request.body.tool_image_count * IMAGE_TOKENS);
+        (fits_tokens(tokens) && fits_bytes(request.body.as_bytes().len()))
+            .then_some((request, tokens))
+    };
     // Release previously delivered directory rules before touching a pending
     // batch. Only a hard limit can require a bounded result preview.
     let turn = pending.turn;
@@ -169,11 +179,14 @@ pub(super) async fn compact(
                 && !pressure
                 && limits.any(|limit| candidate.limit_pending_results(next, turn, limit)))
     };
-    while !fits_tokens(next.estimated_input_tokens(None))
-        || (matches!(trigger, Trigger::RequestBytes)
-            && !prepare_request(pending, resolved, correlation, &next)
-                .is_ok_and(|request| fits_bytes(request.body.as_bytes().len())))
-    {
+    let check_body = matches!(trigger, Trigger::RequestBytes) || *tool_image_tokens > 0;
+    loop {
+        let tokens = next.estimated_input_tokens(None);
+        if fits_tokens(tokens)
+            && (!check_body || prepare_candidate(pending, &next, tokens).is_some())
+        {
+            break;
+        }
         if !reduce(&mut candidate, &mut next) {
             return Ok(Outcome::Keep);
         }
@@ -192,6 +205,26 @@ pub(super) async fn compact(
             }
             checkpoint.limit_checkpoint_output(context_limit - estimated_input);
             let prepared = prepare_request(pending, resolved, correlation, &checkpoint).ok()?;
+            // A reused prefix already includes its images. A changed summary
+            // must independently fit its actual media and reserved output.
+            let tokens = checkpoint.with_tool_images(
+                estimated_input,
+                if prefix.is_some() {
+                    *tool_image_tokens
+                } else {
+                    0
+                },
+                prepared.body.tool_image_count * IMAGE_TOKENS,
+            );
+            if tokens > budget
+                || tokens >= max_summary_input
+                || checkpoint
+                    .request()
+                    .max_output_tokens
+                    .is_some_and(|limit| limit > context_limit - tokens)
+            {
+                return None;
+            }
             wire_limit
                 .is_none_or(|limit| prepared.body.as_bytes().len() <= limit)
                 .then_some(prepared)
@@ -240,6 +273,15 @@ pub(super) async fn compact(
         )
     };
     super::require_runtime_execution(pending)?;
+    let mut cancellation = pending.stop.clone();
+    let first = tokio::select! {
+        biased;
+        _ = cancellation.wait_for(Option::is_some) => return Ok(Outcome::Cancelled),
+        result = crate::query::adapters::prepare_model_dispatch(
+            pending, &request_id, resolved, &prepared, None,
+        ) => result,
+    };
+    let attempt = checked_attempt(pending, resolved, first)?;
     if !pending
         .session
         .inner
@@ -266,14 +308,13 @@ pub(super) async fn compact(
         "request_hash":format!("{:x}", Sha256::digest(prepared.body.as_bytes())),
     }))])?;
     let mut summary = Summary::default();
-    let mut cancellation = pending.stop.clone();
+    pending.unsettled_usage = Some(AttemptUsage::new(&request_id, 1));
     let completed = tokio::select! {
         biased;
         _ = cancellation.wait_for(Option::is_some) => false,
         _ = async {
-            let stream = crate::query::adapters::model_stream(pending, &request_id, resolved, &prepared, None).await;
-            match stream {
-                Ok(stream) => summary.read(stream).await,
+            match attempt.await {
+                Ok(stream) => summary.read(stream, |chunk| pending.observe_attempt(chunk)).await,
                 Err(error) => summary.provider_failure(error.kind),
             }
         } => true,
@@ -286,16 +327,21 @@ pub(super) async fn compact(
         &prepared.url,
         prepared.settings.service_tier.as_deref(),
     );
-    let cost = pricing.cost(summary.usage.as_ref(), summary.report.as_ref());
-    session.commit_compaction_accounting(
+    let usage = pending
+        .unsettled_usage
+        .take()
+        .expect("summary attempt")
+        .usage;
+    let cost = summary.cost(&pricing, usage.as_ref(), completed);
+    session.commit_attempt_accounting(
         &agent,
         execution,
         EventPayload::Unknown(json!({
             "kind":"runtime.model_usage", "ts":now_timestamp()?, "agent":agent, "turn":pending.turn,
-            "request_id":request_id, "attempt":1, "usage":summary.usage, "cost":cost,
+            "request_id":request_id, "attempt":1, "usage":usage, "cost":cost,
         })),
     )?;
-    if let Some(usage) = &summary.usage {
+    if let Some(usage) = &usage {
         crate::query::step::accumulate_usage(&mut pending.cumulative, usage)?;
     }
     let mut finish = json!({
@@ -313,10 +359,9 @@ pub(super) async fn compact(
         let text = next.render_checkpoint(&summary_with_files)?;
         candidate.fill_checkpoint(&mut next, pending.turn, text);
         loop {
-            let after_tokens = next.estimated_input_tokens(None);
-            if fits_tokens(after_tokens)
-                && let Ok(body) = prepare_request(pending, resolved, correlation, &next)
-                && fits_bytes(body.body.as_bytes().len())
+            let tokens = next.estimated_input_tokens(None);
+            if fits_tokens(tokens)
+                && let Some((body, after_tokens)) = prepare_candidate(pending, &next, tokens)
             {
                 let bytes = body.body.as_bytes().len();
                 let mut confirmation = finish.clone();
@@ -331,7 +376,7 @@ pub(super) async fn compact(
                 .into();
                 confirmation["after_bytes"] = bytes.into();
                 confirmation["estimated_input_tokens_after"] = after_tokens.into();
-                if let Some(tokens) = summary.usage.as_ref().and_then(|usage| usage.output_tokens) {
+                if let Some(tokens) = usage.as_ref().and_then(|usage| usage.output_tokens) {
                     confirmation["summary_output_tokens"] = tokens.into();
                 }
                 confirmation["checkpointed_messages"] = candidate.checkpointed_messages().into();
@@ -339,6 +384,7 @@ pub(super) async fn compact(
                 match candidate.record_checkpoint(pending, confirmation) {
                     Ok(true) => {
                         candidate.estimated_input_tokens = after_tokens;
+                        *tool_image_tokens = after_tokens - tokens;
                         *context = candidate;
                         pending.failed_compaction = None;
                         *task = next;
@@ -350,7 +396,7 @@ pub(super) async fn compact(
                     }
                     Err(crate::Error::ExecutionNotActive(current)) if current == execution => {
                         finish["status"] = "cancelled".into();
-                        session.commit_compaction_accounting(
+                        session.commit_attempt_accounting(
                             &agent,
                             execution,
                             EventPayload::Unknown(finish),
@@ -389,7 +435,7 @@ pub(super) async fn compact(
             && wire_limit.is_none_or(|limit| before_bytes.is_some_and(|bytes| bytes <= limit)))
         .into();
     }
-    session.commit_compaction_accounting(&agent, execution, EventPayload::Unknown(finish))?;
+    session.commit_attempt_accounting(&agent, execution, EventPayload::Unknown(finish))?;
     Ok(outcome)
 }
 
@@ -459,7 +505,6 @@ fn prepare_isolated_summary(
 #[derive(Default)]
 struct Summary {
     text: String,
-    usage: Option<ProviderUsage>,
     report: Option<ProviderReport>,
     end: bool,
     stop: Option<ModelStopReason>,
@@ -467,7 +512,11 @@ struct Summary {
 }
 
 impl Summary {
-    async fn read(&mut self, mut stream: ProviderChunkStream) {
+    async fn read(
+        &mut self,
+        mut stream: ProviderChunkStream,
+        mut observe: impl FnMut(&ProviderChunk),
+    ) {
         let mut started = false;
         while let Some(item) = stream.next().await {
             let received = match item {
@@ -486,6 +535,7 @@ impl Summary {
                 self.problem = Some("The provider sent summary events out of order".into());
                 break;
             }
+            observe(&received.chunk);
             match received.chunk {
                 ProviderChunk::StreamStart { .. } => started = true,
                 ProviderChunk::TextDelta { text } => {
@@ -497,19 +547,6 @@ impl Summary {
                     if self.problem.is_none() {
                         self.text.push_str(&text);
                     }
-                }
-                ProviderChunk::StreamUsage {
-                    input_tokens,
-                    output_tokens,
-                    cache_read_input_tokens,
-                    cache_creation_input_tokens,
-                } => {
-                    self.usage = Some(ProviderUsage {
-                        input_tokens,
-                        output_tokens,
-                        cache_read_input_tokens,
-                        cache_creation_input_tokens,
-                    });
                 }
                 ProviderChunk::Report { report } => self.report = Some(report),
                 ProviderChunk::StopReason { reason } => self.stop = Some(reason),
@@ -527,6 +564,19 @@ impl Summary {
                 _ => {}
             }
         }
+    }
+
+    fn cost(
+        &self,
+        pricing: &RequestPricing,
+        usage: Option<&ProviderUsage>,
+        completed: bool,
+    ) -> crate::provider::RequestCost {
+        // Interrupted streams can report usage without confirming a charge.
+        pricing.cost(
+            usage.filter(|_| completed && self.usable()),
+            self.report.as_ref(),
+        )
     }
 
     fn usable(&self) -> bool {
@@ -561,7 +611,7 @@ mod tests {
     use super::*;
     use crate::provider::chunk::ReceivedChunk;
 
-    async fn read_summary(tail: Vec<ProviderChunk>) -> Summary {
+    async fn read_summary(tail: Vec<ProviderChunk>) -> (Summary, AttemptUsage) {
         let chunks = std::iter::once(ProviderChunk::TextDelta {
             text: "checkpoint".into(),
         })
@@ -573,8 +623,71 @@ mod tests {
             })
         });
         let mut summary = Summary::default();
-        summary.read(Box::pin(tokio_stream::iter(chunks))).await;
+        let mut accounting = AttemptUsage::new("summary", 1);
         summary
+            .read(Box::pin(tokio_stream::iter(chunks)), |chunk| {
+                accounting.observe(chunk)
+            })
+            .await;
+        (summary, accounting)
+    }
+
+    #[tokio::test]
+    async fn failed_or_cancelled_summary_only_counts_explicit_charges() {
+        use crate::config::{ModelPricing, ProviderOptions, TokenRates};
+        use crate::provider::RequestCost;
+        let mut options = ProviderOptions::default();
+        options.model_pricing.insert(
+            "test".into(),
+            ModelPricing::Configured {
+                rates: TokenRates {
+                    input: Some(2.0),
+                    output: Some(4.0),
+                    ..Default::default()
+                },
+            },
+        );
+        let pricing = RequestPricing::new(&options, "test", "https://example.com/responses", None);
+        let counters = ProviderChunk::StreamUsage {
+            input_tokens: Some(12),
+            output_tokens: Some(0),
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        };
+        let (failed, attempt) = read_summary(vec![
+            counters.clone(),
+            ProviderChunk::ServerError {
+                code: "rate_limit_error".into(),
+                message: "retry".into(),
+            },
+        ])
+        .await;
+        let usage = attempt.usage.as_ref();
+        assert_eq!(Some(12), usage.unwrap().input_tokens);
+        assert_eq!(RequestCost::Unknown, failed.cost(&pricing, usage, true));
+        let (mut completed, _) = read_summary(vec![
+            counters,
+            ProviderChunk::StopReason {
+                reason: ModelStopReason::EndTurn,
+            },
+            ProviderChunk::StreamEnd,
+        ])
+        .await;
+        assert!(matches!(
+            completed.cost(&pricing, usage, true),
+            RequestCost::Estimated { .. }
+        ));
+        assert_eq!(RequestCost::Unknown, completed.cost(&pricing, usage, false));
+        completed.report = Some(ProviderReport {
+            cost_usd: Some(0.00001),
+            ..Default::default()
+        });
+        assert_eq!(
+            RequestCost::Reported {
+                nanodollars: 10_000
+            },
+            completed.cost(&pricing, usage, false)
+        );
     }
 
     #[tokio::test]
@@ -590,9 +703,9 @@ mod tests {
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
         };
-        let valid = read_summary(vec![done.clone(), usage.clone(), StreamEnd]).await;
+        let (valid, accounting) = read_summary(vec![done.clone(), usage.clone(), StreamEnd]).await;
         assert!(valid.usable());
-        assert_eq!(valid.usage.unwrap().output_tokens, Some(7));
+        assert_eq!(accounting.usage.unwrap().output_tokens, Some(7));
         for tail in [
             vec![done.clone()],
             vec![done.clone(), done.clone(), StreamEnd],
@@ -621,7 +734,7 @@ mod tests {
             ],
             vec![done, StreamEnd, usage],
         ] {
-            assert!(!read_summary(tail).await.usable());
+            assert!(!read_summary(tail).await.0.usable());
         }
     }
 }

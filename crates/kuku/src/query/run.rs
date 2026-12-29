@@ -279,6 +279,7 @@ impl TurnWorker {
         // finish under its current owner and cannot be promoted while draining.
         self.work.flush_runtime_logs();
         self.phase = WorkerPhase::Finished;
+        let accounting = self.work.settle_abandoned_attempt();
         let drained = if self.batch.slots.is_empty() {
             Ok(())
         } else {
@@ -288,7 +289,7 @@ impl TurnWorker {
         };
         // A failed slot still leaves undispatched siblings to settle. Only
         // queue membership proves we can cancel without guessing an outcome.
-        self.cancel_queued(source).and(drained)
+        self.cancel_queued(source).and(drained).and(accounting)
     }
 
     pub(crate) async fn reply_permission(&mut self, request_id: &str, allow: bool) -> Result<()> {

@@ -894,7 +894,7 @@ impl Session {
                         turn,
                         text: preview.map_or_else(String::new, |preview| preview.text.clone()),
                         truncated: preview.is_some_and(|preview| preview.truncated),
-                        usage: agent.pending_usage(),
+                        usage: agent.model_usage.stop_totals(turn),
                     }
                 });
             let stop_jobs = expected.is_none();

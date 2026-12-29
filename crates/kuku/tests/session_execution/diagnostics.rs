@@ -66,6 +66,87 @@ async fn cancel_interrupts_stream_preflight_before_any_response_content() {
     session.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn cancellation_keeps_reported_usage_before_and_after_first_output_once() {
+    for streaming in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (session, stream) = controlled_session(workspace.path(), data.path()).await;
+        session.send(Input::new("input", "main", "wait")).unwrap();
+        timeout(WAIT, async {
+            stream
+                .send(Ok(ModelEvent::Report {
+                    report: kuku::ProviderReport {
+                        cost_usd: Some(0.00001),
+                        ..Default::default()
+                    },
+                }))
+                .await
+                .unwrap();
+            stream
+                .send(Ok(ModelEvent::StreamUsage {
+                    input_tokens: Some(40),
+                    output_tokens: None,
+                    cache_read_input_tokens: Some(10),
+                    cache_creation_input_tokens: None,
+                }))
+                .await
+                .unwrap();
+            if streaming {
+                stream
+                    .send(Ok(ModelEvent::TextDelta {
+                        text: "partial".into(),
+                    }))
+                    .await
+                    .unwrap();
+                stream
+                    .send(Ok(ModelEvent::StreamUsage {
+                        input_tokens: None,
+                        output_tokens: Some(2),
+                        cache_read_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                    }))
+                    .await
+                    .unwrap();
+            }
+            // The one-slot channel is empty after the worker consumes the last frame.
+            drop(stream.reserve().await.unwrap());
+            session.cancel("main").await.unwrap();
+        })
+        .await
+        .unwrap();
+        let stopped = session.agent("main").unwrap();
+        let usage = stopped.usage;
+        assert_eq!(AgentStatus::Stopped, stopped.status);
+        assert_eq!(1, usage.model_requests);
+        assert_eq!(u64::from(!streaming), usage.unreported_requests);
+        assert_eq!(Some(40), usage.input_tokens);
+        assert_eq!(streaming.then_some(2), usage.output_tokens);
+        assert_eq!(Some(25.0), usage.cache_hit_percent());
+        assert_eq!(10_000, usage.costs.reported_nanodollars);
+        assert_eq!(0, usage.costs.estimated_requests);
+        assert_eq!(0, usage.ttft_requests);
+        assert_eq!(0, usage.measured_elapsed_us);
+        let events = session.events(0, 128).unwrap();
+        assert_single_terminal(&events, stopped.turn.unwrap(), AgentStatus::Stopped);
+        assert_eq!(1, events.iter().filter(|event| matches!(
+            &event.payload, EventPayload::Unknown(value) if value["kind"] == "runtime.model_usage"
+        )).count());
+        let path = session.events_path().to_owned();
+        session.close().await.unwrap();
+        assert_eq!(
+            usage,
+            Session::read_view(&path, "main").unwrap().snapshot.usage
+        );
+        let (index, _) = kuku::session::TurnIndex::read(&path).unwrap();
+        let point = &index.history_points("main", u64::MAX, 1)[0];
+        let (_, summary) = index.summary_at(point.event_id).unwrap();
+        assert_eq!(usage.input_tokens, summary.input_tokens);
+        assert_eq!(usage.output_tokens, summary.output_tokens);
+        assert_eq!(usage.cache_hit_percent(), summary.cache_hit_percent);
+    }
+}
+
 async fn observed_request_log(observer: &mut SessionObserver, session: &Session) -> LogRecord {
     timeout(WAIT, async {
         let mut start = None;

@@ -38,6 +38,15 @@ impl TurnWorker {
                 continue;
             }
 
+            // Preflight replays its metadata for the normal stream consumer.
+            // An earlier frame must not roll back a later observed counter.
+            if let Some(attempt) = &mut pending.unsettled_usage
+                && attempt.buffered_metadata > 0
+            {
+                attempt.buffered_metadata -= 1;
+            } else {
+                pending.observe_attempt(&received.chunk);
+            }
             if let Some(timing) = &mut streaming.request_timing {
                 timing.observe(&received.chunk, received.received_at);
             }
@@ -157,29 +166,15 @@ impl TurnWorker {
                     cache_read_input_tokens,
                     cache_creation_input_tokens,
                 } => {
-                    let entry =
-                        streaming
-                            .usage
-                            .get_or_insert(crate::provider::types::ProviderUsage {
-                                input_tokens: None,
-                                output_tokens: None,
-                                cache_read_input_tokens: None,
-                                cache_creation_input_tokens: None,
-                            });
-                    if input_tokens.is_some() {
-                        entry.input_tokens = input_tokens;
-                    }
+                    let entry = streaming.usage.get_or_insert_default();
                     let updated_output =
                         output_tokens.filter(|count| entry.output_tokens != Some(*count));
-                    if output_tokens.is_some() {
-                        entry.output_tokens = output_tokens;
-                    }
-                    if cache_read_input_tokens.is_some() {
-                        entry.cache_read_input_tokens = cache_read_input_tokens;
-                    }
-                    if cache_creation_input_tokens.is_some() {
-                        entry.cache_creation_input_tokens = cache_creation_input_tokens;
-                    }
+                    entry.update(crate::provider::ProviderUsage {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_input_tokens,
+                        cache_creation_input_tokens,
+                    });
                     if let Some(output_tokens) = updated_output {
                         return Ok(Some(UiEvent::ModelOutputUsage { output_tokens }));
                     }
@@ -200,7 +195,7 @@ impl TurnWorker {
                         [EventPayload::Unknown(serde_json::json!({
                             "kind": "runtime.provider_report", "ts": now_timestamp()?,
                             "agent": pending.conversation.as_str(), "turn": pending.turn,
-                            "request_id": streaming.request_id, "report": report,
+                            "request_id": streaming.request_id, "attempt": streaming.provider_attempt, "report": report,
                         }))],
                     )?;
                     streaming.accounting.report = Some(report);
@@ -224,6 +219,7 @@ fn stream_failure(
     if let Err(error) = record_failure(pending, streaming, &failure) {
         return error.into();
     }
+    pending.unsettled_usage = None;
     let error = Error::Provider {
         kind: failure.kind,
         message: failure.message,
@@ -265,7 +261,7 @@ fn record_failure(
     let usage = EventPayload::Unknown(serde_json::json!({
         "kind": "runtime.model_usage", "ts": ts, "agent": address, "turn": turn,
         "request_id": streaming.request_id, "attempt": streaming.provider_attempt,
-        "cost": streaming.accounting.cost(None),
+        "usage": streaming.usage, "cost": streaming.accounting.cost(None),
     }));
     let error = EventPayload::ModelError {
         conversation: address.into(),

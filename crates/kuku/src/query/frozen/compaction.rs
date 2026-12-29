@@ -231,12 +231,13 @@ impl ContextCommit {
         .into_iter()
         .flatten()
         .collect();
-        // Keep an interrupted Turn out of both summaries. Rules still need
-        // to be resolved across the entire visible history.
-        retained
-            .extend((end..self.messages.len()).filter(|&index| {
-                self.messages[index].origin != MessageOrigin::ProjectInstructions
-            }));
+        // Keep an interrupted Turn out of both summaries. Recompute rules
+        // and catalog deltas against what survives the checkpoint.
+        retained.extend((end..self.messages.len()).filter(|&index| {
+            let entry = &self.messages[index];
+            entry.origin != MessageOrigin::ProjectInstructions
+                && !super::skill_catalog::is_notice(entry)
+        }));
 
         let recent = retain_pending(
             &self.messages,
@@ -435,7 +436,9 @@ impl ContextCommit {
             &self.segment,
             Arc::make_mut(&mut self.messages),
             0,
-        )?;
+            self.confirmed_skills.as_ref(),
+        )?
+        .index;
         if restored.is_some_and(|index| index <= self.current_input) {
             self.current_input += 1;
         }
@@ -671,7 +674,10 @@ fn retain_pending(
                 retained.insert(index);
                 has_input = true;
             }
-            MessageOrigin::Runtime if !sampled => {
+            // A pending delta can depend on a catalog that this checkpoint
+            // removes. Rebase the pinned catalog on the surviving prelude in
+            // restore_selected_skills instead of retaining a partial chain.
+            MessageOrigin::Runtime if !sampled && !super::skill_catalog::is_notice(entry) => {
                 retained.insert(index);
             }
             _ => {}
@@ -722,6 +728,8 @@ fn checkpoint_fixture(messages: Vec<AdmittedMessage>) -> ContextCommit {
         context_prepare_us: 0,
         events_read: 0,
         input_skills: vec![],
+        confirmed_skills: None,
+        confirmed_tools: None,
         catalog_changes: vec![],
     }
 }

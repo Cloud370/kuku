@@ -1,4 +1,4 @@
-use crate::config::{Config, ModelRef, RequestedOutput};
+use crate::config::{Config, ModelRef, RequestedOutput, ThinkLevel};
 use crate::error::{Error, Result};
 
 use super::capabilities::{resolve_capabilities, resolve_settings};
@@ -149,7 +149,6 @@ fn resolve(
         route_max_input_tokens,
         max_output_tokens,
         output,
-        think_level: model_config.think,
         options: options.clone(),
         route_request: model_config.request.clone(),
         settings,
@@ -292,8 +291,16 @@ impl ResolvedProvider {
         let output_reserve = max_output_tokens
             .unwrap_or(CONTEXT_OUTPUT_RESERVE_TOKENS)
             .min(CONTEXT_OUTPUT_RESERVE_TOKENS);
+        // Only reserve a known planning allowance for the effort actually sent.
+        // A portable preference can be overridden, translated or omitted.
+        let thinking = match self.settings.reasoning_effort.as_deref() {
+            Some("low") => ThinkLevel::Low,
+            Some("medium") => ThinkLevel::Medium,
+            Some("high") => ThinkLevel::High,
+            _ => ThinkLevel::ProviderDefault,
+        };
         let window = match self.route_context_window {
-            Some(window) => window.saturating_sub(self.think_level.overhead_tokens()),
+            Some(window) => window.saturating_sub(thinking.overhead_tokens()),
             // Without a declared window, the configured ceiling limits input alone.
             None => input_limit
                 .saturating_add(CONTEXT_MARGIN_TOKENS)

@@ -47,6 +47,9 @@ pub(super) struct AgentUsage {
     settled: bool,
     attempts: HashMap<String, ModelAttempt>,
     latest_request: Option<String>,
+    // Snapshot only. The durable model_usage event owns accounting.
+    #[serde(skip)]
+    live_report: Option<ProviderUsage>,
     totals: UsageTotals,
     #[serde(default)]
     thinking_duration_ms: u64,
@@ -65,7 +68,7 @@ struct ModelAttempt {
     input_limit_tokens: Option<u32>,
     #[serde(default)]
     compaction: bool,
-    retry: Option<u64>,
+    number: u64,
     finished: bool,
 }
 
@@ -86,6 +89,22 @@ impl AgentUsage {
         }
     }
 
+    pub(super) fn stop_totals(&self, turn: Option<u64>) -> UsageTotals {
+        let mut totals = self.turn_totals(turn);
+        if self.has_turn(turn)
+            && let Some(report) = &self.live_report
+        {
+            // A malformed provider count must never prevent cancellation.
+            if add_totals(&mut totals, &reported_counts(report)).is_err() {
+                return self.totals.clone();
+            }
+            if report.input_tokens.is_some() && report.output_tokens.is_some() {
+                totals.unreported_requests -= 1;
+            }
+        }
+        totals
+    }
+
     fn prepare(
         &mut self,
         request: &str,
@@ -103,10 +122,12 @@ impl AgentUsage {
                 context_window_tokens,
                 input_limit_tokens,
                 compaction,
+                number: 1,
                 ..ModelAttempt::default()
             },
         );
         self.latest_request = Some(request.into());
+        self.live_report = None;
         self.totals.latest_request = None;
         usage.latest_request = None;
         self.count_request(usage)
@@ -116,9 +137,17 @@ impl AgentUsage {
         let attempt = self
             .attempts
             .get_mut(request)
-            .filter(|attempt| !attempt.finished && attempt.retry.is_none_or(|old| retry > old));
+            .filter(|attempt| retry > attempt.number);
         if let Some(attempt) = attempt {
-            attempt.retry = Some(retry);
+            // The preceding attempt can have reported usage before the retry.
+            // Attempts for a prepared request run in strict journal order.
+            attempt.number = retry;
+            attempt.finished = false;
+            if self.latest_request.as_deref() == Some(request) {
+                self.live_report = None;
+                self.totals.latest_request = None;
+                usage.latest_request = None;
+            }
             self.count_request(usage)?;
         }
         Ok(())
@@ -127,6 +156,7 @@ impl AgentUsage {
     fn finish(
         &mut self,
         request: &str,
+        number: u64,
         report: ProviderUsage,
         timing: RequestTiming,
         cost: RequestCost,
@@ -136,7 +166,7 @@ impl AgentUsage {
             self.prepare(request, None, None, false, usage)?;
         }
         let attempt = self.attempts.get_mut(request).expect("prepared request");
-        if attempt.finished {
+        if attempt.number != number || attempt.finished {
             return Ok(());
         }
         attempt.finished = true;
@@ -149,6 +179,7 @@ impl AgentUsage {
         let ttft_us = ttft_us.filter(|first| elapsed_us.is_some_and(|end| *first <= end));
         self.thinking_duration_ms = checked_add(self.thinking_duration_ms, thinking_duration_ms)?;
         if self.latest_request.as_deref() == Some(request) {
+            self.live_report = None;
             let latest = ModelUsageSample {
                 input_tokens: report.input_tokens,
                 output_tokens: report.output_tokens,
@@ -179,8 +210,6 @@ impl AgentUsage {
             (Some(output), Some(elapsed)) => (output, elapsed),
             _ => (0, 0),
         };
-        let (cache_measured_read_tokens, cache_measured_input_tokens) =
-            report.cache_input_counts().unwrap_or_default();
         let costs = match cost {
             RequestCost::Reported { nanodollars } => CostTotals {
                 reported_nanodollars: nanodollars,
@@ -195,20 +224,12 @@ impl AgentUsage {
             RequestCost::Unknown => CostTotals::default(),
         };
         let delta = UsageTotals {
-            input_tokens: report.input_tokens,
-            output_tokens: report.output_tokens,
-            cache_read_input_tokens: report.cache_read_input_tokens,
-            cache_creation_input_tokens: report.cache_creation_input_tokens,
-            input_reported_requests: u64::from(report.input_tokens.is_some()),
-            output_reported_requests: u64::from(report.output_tokens.is_some()),
-            cache_measured_input_tokens,
-            cache_measured_read_tokens,
             measured_output_tokens,
             measured_elapsed_us,
             ttft_total_us: ttft_us.unwrap_or_default(),
             ttft_requests: u64::from(ttft_us.is_some()),
             costs,
-            ..UsageTotals::default()
+            ..reported_counts(&report)
         };
         for total in [&mut self.totals, usage] {
             add_totals(total, &delta)?;
@@ -234,7 +255,47 @@ impl AgentUsage {
     }
 }
 
+fn reported_counts(report: &ProviderUsage) -> UsageTotals {
+    let (cache_measured_read_tokens, cache_measured_input_tokens) =
+        report.cache_input_counts().unwrap_or_default();
+    UsageTotals {
+        input_tokens: report.input_tokens,
+        output_tokens: report.output_tokens,
+        cache_read_input_tokens: report.cache_read_input_tokens,
+        cache_creation_input_tokens: report.cache_creation_input_tokens,
+        input_reported_requests: u64::from(report.input_tokens.is_some()),
+        output_reported_requests: u64::from(report.output_tokens.is_some()),
+        cache_measured_input_tokens,
+        cache_measured_read_tokens,
+        ..UsageTotals::default()
+    }
+}
+
 impl Session {
+    pub(crate) fn preview_attempt_usage(
+        &self,
+        address: &str,
+        execution: u64,
+        request: &str,
+        attempt: u8,
+        report: &ProviderUsage,
+    ) {
+        let mut state = self.inner.state.lock().unwrap();
+        let Ok(agent) = state.agent_mut(address) else {
+            return;
+        };
+        let ledger = &mut agent.model_usage;
+        if agent.snapshot.execution_id == Some(execution)
+            && ledger.latest_request.as_deref() == Some(request)
+            && ledger
+                .attempts
+                .get(request)
+                .is_some_and(|a| !a.finished && a.number == u64::from(attempt))
+        {
+            ledger.live_report = Some(report.clone());
+        }
+    }
+
     pub(crate) fn resumed_usage(&self, address: &str, turn: u64) -> Result<(ProviderUsage, u64)> {
         let state = self.inner.state.lock().unwrap();
         let ledger = &state.agent(address)?.model_usage;
@@ -370,7 +431,8 @@ impl Session {
         Ok(event)
     }
 
-    pub(crate) fn commit_compaction_accounting(
+    // A stopped worker still owns its final accounting until it releases the execution.
+    pub(crate) fn commit_attempt_accounting(
         &self,
         address: &str,
         execution: u64,
@@ -613,6 +675,7 @@ fn reduce_model_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
                 .unwrap_or_default();
             ledger.finish(
                 request,
+                value["attempt"].as_u64().unwrap_or(1),
                 report,
                 RequestTiming {
                     elapsed_us: value["elapsed_us"].as_u64(),
@@ -814,7 +877,7 @@ mod tests {
         let model_facts = [
             json!({"kind":"runtime.step_prepared","context_window_tokens":128,"input_limit_tokens":100}),
             json!({"kind":"runtime.model_retry","phase":"started","attempt":2}),
-            json!({"kind":"runtime.model_usage","usage":{"input_tokens":8,"cache_read_input_tokens":3},"thinking_duration_ms":41}),
+            json!({"kind":"runtime.model_usage","attempt":2,"usage":{"input_tokens":8,"cache_read_input_tokens":3},"thinking_duration_ms":41}),
         ];
         for fact in model_facts {
             model_fact(&mut store, "main", turn, "req_1", fact.clone());
@@ -844,6 +907,45 @@ mod tests {
             before,
             Session::read_view(&path, "main").unwrap().snapshot.usage
         );
+    }
+
+    #[test]
+    fn retry_replay_keeps_failed_counters_without_timing_or_duplicate_charges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut store = EventStore::open(&path).unwrap();
+        create_agent(&mut store, "main");
+        let turn = begin_turn(&mut store, "main");
+        let failed = json!({
+            "kind":"runtime.model_usage","attempt":1,
+            "usage":{"input_tokens":10,"output_tokens":4,"cache_read_input_tokens":8},
+            "cost":{"source":"reported","nanodollars":17}
+        });
+        let success = json!({
+            "kind":"runtime.model_usage","attempt":2,
+            "usage":{"input_tokens":30,"output_tokens":6,"cache_read_input_tokens":2},
+            "elapsed_us":2_000_000,"ttft_us":100_000
+        });
+        for fact in [
+            json!({"kind":"runtime.step_prepared"}),
+            failed.clone(),
+            json!({"kind":"runtime.model_retry","phase":"started","attempt":2}),
+            failed,
+            success.clone(),
+            success,
+        ] {
+            model_fact(&mut store, "main", turn, "retry", fact);
+        }
+        let usage = Session::read_view(&path, "main").unwrap().snapshot.usage;
+        assert_eq!(2, usage.model_requests);
+        assert_eq!(0, usage.unreported_requests);
+        assert_eq!(Some(40), usage.input_tokens);
+        assert_eq!(Some(10), usage.output_tokens);
+        assert_eq!(Some(25.0), usage.cache_hit_percent());
+        assert_eq!(17, usage.costs.reported_nanodollars);
+        assert_eq!(1, usage.ttft_requests);
+        assert_eq!(6, usage.measured_output_tokens);
+        assert_eq!(2_000_000, usage.measured_elapsed_us);
     }
 
     #[test]

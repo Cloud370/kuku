@@ -1459,6 +1459,77 @@ async fn queued_images_follow_the_edit_and_stay_in_separate_messages() {
 }
 
 #[tokio::test]
+async fn local_auth_failure_keeps_an_unsent_image_required_on_retry() {
+    const PATH: &str = "/image-auth-retry/responses";
+    let server = MockServer::start_async().await;
+    let _mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(PATH)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(IMAGE_DONE);
+        })
+        .await;
+    for reopen in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut config = media_config(&server, "/image-auth-retry");
+        let key = data.path().join("fixture-key");
+        config.providers.get_mut("openai").unwrap().api_key =
+            kuku::config::ApiKey::File(key.clone());
+        config.handoff.enabled = false;
+        let mut options = SessionOptions::new(work.path(), data.path(), config);
+        options.limits.max_requests_per_open = Some(2);
+        options.limits.retry_transient_provider_errors = false;
+        // Each input fits separately. Adding the second one to the first
+        // request would silently evict the image if it counted as history.
+        options.limits.max_request_bytes = Some(92_000);
+        let mut session = Session::open(options.clone()).await.unwrap();
+        session
+            .create_agent("create", "main", tool_free_agent())
+            .unwrap();
+        let mut first = Input::new("one", "main", "What is this fixture?");
+        let png = png_with_comment(48_000, b'K');
+        first
+            .images
+            .push(session.save_input_image("main", &png).await.unwrap());
+        session.send(first).unwrap();
+        let failed = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(failed.status, AgentStatus::Interrupted);
+        assert_eq!(failed.usage.model_requests, 0);
+        assert!(failed.last_error.unwrap().contains("credentials"));
+        assert!(common::take_http_requests(PATH).is_empty());
+        assert!(!session.events(0, 100).unwrap().iter().any(|event|
+            matches!(&event.payload, EventPayload::Unknown(v) if v["kind"] == "runtime.model_dispatched")
+        ));
+        if reopen {
+            options.session_id = Some(session.id().into());
+            session.close().await.unwrap();
+            session = Session::open(options).await.unwrap();
+        }
+        std::fs::write(key, "test-units-only").unwrap();
+        let follow = "x".repeat(40_000);
+        session.send(Input::new("follow", "main", &follow)).unwrap();
+        let done = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(done.status, AgentStatus::Idle, "{:?}", done.last_error);
+        let requests = common::take_http_requests(PATH);
+        let retry = requests.first().expect("retry request").to_string();
+        assert!(retry.contains("What is this fixture?"));
+        assert!(retry.contains(&STANDARD.encode(&png)));
+        assert!(!retry.contains(&follow));
+        assert!(
+            requests
+                .iter()
+                .skip(1)
+                .any(|body| body.to_string().contains(&follow))
+        );
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn history_images_yield_request_budget_to_the_current_input() {
     const PATH: &str = "/media-budget/responses";
     let server = MockServer::start_async().await;

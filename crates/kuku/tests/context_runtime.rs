@@ -153,6 +153,13 @@ async fn step_settings_change_without_readmitting_history_across_reopen() {
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let (mut options, path) = options(&server, workspace.path(), data.path());
+    // Leave room for the 16k planning reserve after switching to high.
+    options
+        .config
+        .models
+        .get_mut(&options.config.default_model)
+        .unwrap()
+        .context_window = Some(32_768);
     options
         .config
         .providers

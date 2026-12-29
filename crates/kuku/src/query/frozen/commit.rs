@@ -97,6 +97,24 @@ fn context_batch(
     if !context.catalog_changes.is_empty() {
         confirmation["catalog_changes"] = json!(context.catalog_changes);
     }
+    for (field, current, previous) in [
+        (
+            "confirmed_skills",
+            &context.confirmed_skills,
+            &cursor.confirmed_skills,
+        ),
+        (
+            "confirmed_tools",
+            &context.confirmed_tools,
+            &cursor.confirmed_tools,
+        ),
+    ] {
+        if let Some(catalog) = current
+            && (context.new_segment || current != previous)
+        {
+            confirmation[field] = serde_json::to_value(catalog)?;
+        }
+    }
     confirmation["segment"] = context.segment.id.into();
     confirmation["context_head"] = context.messages.len().into();
     confirmation["source_head"] = context.source_head.into();
@@ -113,7 +131,7 @@ pub(super) fn commit_context(
     pending: &mut TurnState,
     context: &mut ContextCommit,
     confirmation: serde_json::Value,
-    request_id: Option<&str>,
+    request: Option<(&str, u32)>,
 ) -> Result<Option<u64>> {
     // Reuse the prefix hash's serialization outside the journal lock. Only
     // near-limit messages need block sizing, and only a committed batch may
@@ -157,7 +175,7 @@ pub(super) fn commit_context(
     let mut batch = None;
     session.commit_model_batch(pending.conversation.as_str(), execution, |first| {
         let payloads = context_batch(pending, context, confirmation, first, &large)?;
-        if request_id.is_none() {
+        if request.is_none() {
             match EventStore::validate_batch_records(first, &payloads) {
                 Err(Error::InvalidArgument(_)) => return Ok(Vec::new()),
                 result => result?,
@@ -180,9 +198,13 @@ pub(super) fn commit_context(
         context.messages.clone(),
         context.source_head,
         encoding,
-        request_id.map(|id| (pending.turn, id)),
+        request.map(|(id, images)| (pending.turn, id, images)),
     )?;
     cursor.recent_dirs = Arc::clone(&context.recent_dirs);
+    cursor
+        .confirmed_skills
+        .clone_from(&context.confirmed_skills);
+    cursor.confirmed_tools.clone_from(&context.confirmed_tools);
     // commit installs the confirmed segment, admissions
     // and source watermark. Never skip an intervening write from another task.
     if cursor.after == context.source_head && first - 1 == cursor.after {

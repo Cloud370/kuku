@@ -52,7 +52,7 @@ Before writing any code:
 每个新 Turn 开始时，kuku 重新发现 Skill，`plugin.enabled = true` 时也会纳入包内的 Skill。[Session 日志](file-layout.md#session-layout)中每个不同的 Skill 目录只存一次。使用相同目录的 Turn 都引用 `events.jsonl` 中的同一份不可变快照。
 
 - 默认 Session 的首次模型上下文列出所有可用 Skill 的完整名称。描述共用约 8,192 tokens 的预算；放得下就保留完整描述，缩短时会标记，不会为了预算省略名称。正文仍按需加载。
-- 新 Turn 的首个请求会追加一条相对上次模型可见目录的新增、版本变更和移除通知，不回写已冻结的前缀。同一 Turn 沿用当前目录；只有排序变化时不发通知。
+- 新 Turn 的首个请求会追加一条相对上次模型可见目录的新增、版本变更和移除通知，不回写已冻结的前缀。同一 Turn 沿用当前目录。只调整顺序，或在压缩后恢复相同目录，都不会重复通知。手动压缩会把新的修订通知留给下一次任务请求。通知会提醒 Agent 已经读过的指令是否过期。
 - `list_skills`、`search_skills` 与 `use_skill` 均读取当前 Turn 的快照，不中途重读磁盘。
 - 恢复既有 Turn 时沿用其持久化的快照。
 - 磁盘上的修改在下一次新 Turn 生效。

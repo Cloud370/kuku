@@ -1497,7 +1497,7 @@ fn an_orphan_segment_does_not_hide_a_later_prepared_head_of_the_active_segment()
     writer
         .append(EventPayload::Unknown(json!({
             "kind":"runtime.step_prepared","agent":"main","segment":first.id,
-            "turn":1,"request_id":"reply","context_head":1,"source_head":first.id
+            "turn":1,"request_id":"reply","context_head":1,"source_head":first.id,"tool_image_count":4
         })))
         .unwrap();
     let reply = writer
@@ -1529,7 +1529,7 @@ fn an_orphan_segment_does_not_hide_a_later_prepared_head_of_the_active_segment()
         cursor.segment.as_ref().map(|segment| segment.id)
     );
     assert_eq!(2, cursor.admitted.len());
-    assert_eq!(cursor.measured_input, Some((1, 100)));
+    assert_eq!(cursor.measured_input, Some((1, 100, 4)));
     assert_eq!(
         CanonicalMessage::assistant(vec![MessageBlock::Text("accepted response".into())]),
         cursor.history(&ConversationAddress::MAIN)[1].message
@@ -1549,7 +1549,7 @@ fn an_orphan_segment_does_not_hide_a_later_prepared_head_of_the_active_segment()
     }
     writer.append(unrelated).unwrap();
     cursor.refresh(&path, "main", 16 * 1024).unwrap();
-    assert_eq!(cursor.measured_input, Some((1, 100)));
+    assert_eq!(cursor.measured_input, Some((1, 100, 4)));
     let history = cursor.history(&ConversationAddress::MAIN);
     assert_eq!(history[2].message, history[1].message);
 }
